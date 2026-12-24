@@ -51,7 +51,8 @@ pub async fn delete_platform_image(
     Path(image): Path<String>,
     q: Params<DeleteQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    delete(&st, &by, Scope::Platform, &image, q).await
+    delete(&st, &by, Scope::Platform, &image, q).await?;
+    Ok(Json(serde_json::json!({})))
 }
 
 pub async fn put_platform_part(

@@ -16,6 +16,12 @@
 //!    identity providers and role bindings) is removed, in pages. Nothing is removed before the
 //!    end, so an object put back has everything it had.
 //!
+//! The mark is proved ([`crate::auth::proof`]). What follows it is not, also when an earlier delete
+//! made it and this one goes on: the mark was made by someone who proved the right to it, and what
+//! follows ends the object if it is empty or puts it back if not, whoever sends the delete again.
+//! That one is decided at the gate alone. A project's end is to be made by another program (R3-3c),
+//! which cannot carry this one's proof, and a new mark to carry it would stop an end still being made.
+//!
 //! A delete cut between two steps is sent again: one left `deleting` goes on from step 2; where the
 //! object is gone, the clear goes on. A create of a project clears first too
 //! ([`clear_before_create`]). Nothing deletes in the background, and no delete removes a resource.
@@ -29,7 +35,6 @@ use torngat_api::operation::Operation as LongRunning;
 use torngat_api::tenancy::{State as Life, StateKey};
 use torngat_api::view::Deleted;
 use torngat_api::{Etag, Name, Scope};
-use torngat_iam::Principal;
 use torngat_store::{Condition, Key, MAX_OPERATIONS, Operation, Prefix, StoreError, Versioned};
 use uuid::Uuid;
 
@@ -38,6 +43,7 @@ use super::{
     state_now, unreadable, write_at,
 };
 use crate::answer::Show;
+use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::handlers::{DEFAULT_PAGE, in_own_task, last_segment, now, project_scope, query};
 use crate::platform::organizations::CreateRequest;
@@ -91,7 +97,7 @@ pub struct DeleteTenancyQuery {
 /// delete is sent again.
 pub async fn delete_project(
     State(st): State<AppState>,
-    Extension(by): Extension<Principal>,
+    Extension(by): Extension<Authorized>,
     Path((org, p)): Path<(String, String)>,
     q: Params<DeleteTenancyQuery>,
 ) -> Result<Show<Deleted>, ApiError> {
@@ -138,7 +144,7 @@ async fn to_delete(
 /// The delete of `of`, a project or an organization, as `asked`.
 pub(crate) async fn delete(
     st: &AppState,
-    by: &Principal,
+    by: &Authorized,
     of: &Scope,
     asked: DeleteTenancyQuery,
 ) -> Result<Deleted, ApiError> {
@@ -174,8 +180,8 @@ pub(crate) async fn delete(
                 return Err(not_empty(of, &left));
             }
             let mark = state_as(of, uid, Life::Deleting(now()))?;
-            let done = write_at(st, of, Some(at), as_asked, vec![mark]).await?;
-            log_write(by, of, uid, "marked for deletion", &done);
+            let done = write_at(by, of, Some(at), as_asked, vec![mark]).await?;
+            log_write(by.principal(), of, uid, "marked for deletion", &done);
             match done {
                 Err(StoreError::ConditionFailed { .. }) => continue,
                 done => done?,
@@ -183,13 +189,16 @@ pub(crate) async fn delete(
         } else {
             at
         };
+        // What follows only ends what the mark began, or takes it off. The right to that was proved
+        // when the mark was made, also where an earlier delete made it.
+        let by = by.finishing();
         let left = what_is_in(st, of).await?;
         if !left.is_empty() {
-            put_back(st, by, of, uid, marked, NOT_EMPTY).await?;
+            put_back(st, &by, of, uid, marked, NOT_EMPTY).await?;
             return Err(not_empty(of, &left));
         }
-        let done = end(st, of, uid, marked).await?;
-        log_write(by, of, uid, "deleted", &done);
+        let done = end(&by, of, uid, marked).await?;
+        log_write(by.principal(), of, uid, "deleted", &done);
         return match done {
             Ok(gone_at) => {
                 let gone = matches!(of, Scope::Organization { .. }).then_some((uid, gone_at));
@@ -204,7 +213,7 @@ pub(crate) async fn delete(
                     return Err(changed(of));
                 }
                 if is_frozen(st, of).await? {
-                    put_back(st, by, of, uid, marked, FROZEN).await?;
+                    put_back(st, &by, of, uid, marked, FROZEN).await?;
                     return Err(frozen(of));
                 }
                 // The freeze that refused the write is lifted since.
@@ -256,15 +265,15 @@ const FROZEN: &str = "active again, as it is frozen";
 /// it again since; one that ended it, or that the name has another object, is [`to_delete`]'s error.
 async fn put_back(
     st: &AppState,
-    by: &Principal,
+    by: &Authorized,
     of: &Scope,
     uid: Uuid,
     marked: u64,
     why: &'static str,
 ) -> Result<(), ApiError> {
     let active = vec![state_as(of, uid, Life::Active)?];
-    let done = write_at(st, of, Some(marked), None, active).await?;
-    log_write(by, of, uid, why, &done);
+    let done = write_at(by, of, Some(marked), None, active).await?;
+    log_write(by.principal(), of, uid, why, &done);
     match done {
         Err(StoreError::ConditionFailed { .. }) => {
             to_delete(st, of, Some(uid)).await?;
@@ -324,7 +333,7 @@ fn under(keyspace: &str, segs: Vec<&str>) -> Result<Prefix, ApiError> {
 /// R3-3c replaces the project's by the controller program's `Project.End`, which destroys the
 /// project's key in the same write, on its own checks.
 pub(super) async fn end(
-    st: &AppState,
+    by: &Authorized,
     of: &Scope,
     uid: Uuid,
     marked: u64,
@@ -340,7 +349,7 @@ pub(super) async fn end(
     let writes = vec![Operation::Delete { key: record }, state];
     let key = freeze_key(of)?;
     write_at(
-        st,
+        by,
         of,
         Some(marked),
         Some(Condition::Absent { key }),
@@ -436,7 +445,7 @@ async fn clear(
                 Scope::Organization { .. } => gone.map(|(_, at)| at),
                 _ => None,
             };
-            match write_at(st, &owner, at, None, page).await? {
+            match write_at(&st.seam, &owner, at, None, page).await? {
                 Ok(_) => {}
                 Err(StoreError::ConditionFailed { .. }) => return Ok(true),
                 Err(e) => return Err(e.into()),
@@ -483,7 +492,7 @@ async fn clear_request(st: &AppState, of: &Scope, uid: Uuid, at: u64) -> Result<
             match CreateRequest::decode(&v.value) {
                 Ok(made) if made.uid == uid => {
                     let record = vec![Operation::Delete { key }];
-                    write_at(st, of, Some(at), None, record).await??;
+                    write_at(&st.seam, of, Some(at), None, record).await??;
                     return Ok(());
                 }
                 Ok(_) => {}

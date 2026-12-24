@@ -171,20 +171,6 @@ impl Resolved {
             ..self
         }
     }
-
-    /// The same one as it is now ([`resolve`]), for a write tried again: `ABORTED` when another one
-    /// has the name by now.
-    pub(crate) async fn afresh(self, st: &AppState) -> Result<Self, ApiError> {
-        // On the heap: in the future of every write here, it passes the compiler's limit of depth.
-        let now = Box::pin(resolve(st, &self.of)).await?;
-        if now.uid != self.uid {
-            return Err(changed(&self.of));
-        }
-        Ok(Self {
-            again: self.again,
-            ..now
-        })
-    }
 }
 
 /// The uid of the organization or project `of`, to write in it or on it, from its state as read:
@@ -243,9 +229,10 @@ pub(crate) async fn transact_within(
 /// Writes `operations` on the condition that the state key of `of` is at the revision `at`
 /// (`None`: that there is none), and on `more`. The store's own answer. For a delete, which writes
 /// the state key, or writes when there is none any more; every other write goes through
-/// [`transact_within`].
+/// [`transact_within`]. `kv`: the request's [`Authorized`], or the store's handle for what an object
+/// that is gone left, which is nobody's.
 async fn write_at(
-    st: &AppState,
+    kv: &impl torngat_store::Kv,
     of: &Scope,
     at: Option<u64>,
     more: Option<Condition>,
@@ -258,7 +245,7 @@ async fn write_at(
     };
     let conditions = [state].into_iter().chain(more).collect();
     let txn = Transaction::new(conditions, operations);
-    Ok(st.seam.transact(txn).await)
+    answered(kv.transact(txn).await)
 }
 
 /// Writes `value` over what `key` held at `revision`, as [`transact_within`] does; the answer is a
@@ -712,7 +699,9 @@ pub(crate) mod race_tests {
 
     use super::*;
     use crate::auth::proof::let_in;
-    use crate::platform::organizations::{CreateOrganizationQuery, create_organization};
+    use crate::platform::organizations::{
+        CreateOrganizationQuery, create_organization, create_organization_as,
+    };
 
     /// What is written to the state key between a request's reading of it and its write.
     #[derive(Debug, Clone, Copy)]
@@ -770,7 +759,7 @@ pub(crate) mod race_tests {
         let dir = tempfile::TempDir::new().unwrap();
         let store = crate::testing::open_store(dir.path()).await;
         let st = crate::testing::state(&store, dir.path());
-        let by = crate::testing::principal();
+        let by = let_in(&st, &Scope::Platform).await.unwrap();
         let before = store.export().await.unwrap();
         for name in torngat_api::tenancy::RESERVED_ORGANIZATION_NAMES {
             let input = serde_json::from_value(json!({"spec": {}})).unwrap();

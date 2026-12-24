@@ -527,7 +527,7 @@ impl Kind {
         scope: &Scope,
         n: &Name,
         revision: u64,
-    ) -> Result<Json<serde_json::Value>, ApiError> {
+    ) -> Result<(), ApiError> {
         by.delete(self.key(scope, n)?, Precondition::Revision(revision))
             .await
             .map_err(|e| match e {

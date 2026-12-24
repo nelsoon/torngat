@@ -1,4 +1,4 @@
-//! I8: the first write of a request holds only while what decided it does (`crate::proof`). Each
+//! I8: the first write of a request holds only while what decided it does (`crate::auth::proof`). Each
 //! request here is decided, stops at its handler's first read, and goes on once something changed.
 
 use std::time::Duration;
@@ -24,6 +24,7 @@ const NODE_KEY: &str = "platform/nodes/n1";
 const IDENTITY_KEY: &str = "platform/nodeidentities/n1";
 const UPLOAD_KEY: &str = "images/orgs/acme/projects/web/images/up";
 const FINISH: &str = "/v1/orgs/acme/projects/web/images/up/upload:finish";
+const CORP_KEY: &str = "iam/orgs/acme/providers/corp";
 const VOLUME_KEY: &str = "storage/orgs/acme/projects/web/volumes/v1";
 
 const OTHER_KEY: AdminFingerprint = AdminFingerprint([9; 32]);
@@ -178,6 +179,42 @@ async fn a_write_decided_before_its_grant_went_is_refused() {
             assert_eq!(status, StatusCode::OK, "{what}: {body}");
             e.store.shutdown().await.unwrap();
         }
+    }
+}
+
+/// The same for a provider's stop and its start: the role on the organization taken away between the
+/// decision and the commit refuses them, and the provider stays as it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stop_or_a_start_decided_before_its_grant_went_is_refused() {
+    for (stop, uri) in [
+        (true, "/v1/orgs/acme/identityProviders/corp:disable"),
+        (false, "/v1/orgs/acme/identityProviders/corp:enable"),
+    ] {
+        let e = Env::new().await;
+        let mut corp = provider(&org(), Uuid::from_u128(9));
+        corp["metadata"]["name"] = json!("corp");
+        corp["spec"]["disabled"] = json!(!stop);
+        e.put(CORP_KEY, corp).await;
+        let read = e.store.get(&at(CORP_KEY)).await.unwrap().unwrap();
+        let etag = crate::revision::etag(e.st.cluster, read.revision);
+        let body = if stop {
+            json!({})
+        } else {
+            json!({"etag": etag})
+        };
+        let asked = ("POST", uri, body, CORP_KEY);
+        let admin = e.grant(&org(), "admin", "ann").await;
+        let taken = async || e.revoke(&org(), &admin).await;
+        let (status, body) = e.call_then(e.user("ann"), asked.clone(), taken).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+        assert_eq!(e.value(CORP_KEY).await, Some(read.value), "{uri}");
+        e.grant(&org(), "admin", "ann").await;
+        let other = async || e.moves(&org(), Vec::new()).await;
+        let (status, body) = e.call_then(e.user("ann"), asked, other).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        let now: Value = serde_json::from_slice(&e.value(CORP_KEY).await.unwrap()).unwrap();
+        assert_eq!(now["spec"]["disabled"], json!(stop), "{uri}");
+        e.store.shutdown().await.unwrap();
     }
 }
 

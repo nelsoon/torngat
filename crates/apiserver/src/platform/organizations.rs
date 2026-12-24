@@ -179,7 +179,7 @@ pub async fn list_organizations(
 /// `DELETE` of an organization. Its name is never another's, so the uid is not required.
 pub async fn delete_organization(
     State(st): State<AppState>,
-    Extension(by): Extension<Principal>,
+    Extension(by): Extension<Authorized>,
     Path(org): Path<String>,
     q: Params<DeleteTenancyQuery>,
 ) -> Result<Json<Deleted>, ApiError> {

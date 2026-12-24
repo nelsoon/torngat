@@ -585,7 +585,9 @@ async fn set_disabled(
     start: Option<Etag>,
 ) -> Result<Show<IdentityProviderView>, ApiError> {
     let at = at(&p)?;
-    let mut within = within.put_again();
+    // Each change of a provider moves the organization's state key too: a try that meets one is
+    // decided again by the write itself, and only its own record is read again here.
+    let within = within.put_again();
     let (disabled, change) = match start {
         None => (true, "changed, disabled"),
         Some(_) => (false, "changed, enabled"),
@@ -593,9 +595,6 @@ async fn set_disabled(
     for failed in 0..CAS_RETRIES {
         if failed > 0 {
             retry_wait(failed).await;
-            // Each change of a provider moves the organization's state key too: with both as they are
-            // now, only a change made between here and the write fails this try.
-            within = within.afresh(st).await?;
         }
         let cur = at.find(st).await?;
         check_etag(st.cluster, start.as_ref(), &cur)?;
@@ -612,7 +611,7 @@ async fn set_disabled(
         new.metadata.update_time = Some(now());
         new.metadata.etag = None;
         let (key, value) = (at.key.clone(), serde_json::to_vec(&new)?);
-        let done = put_within(st, within.clone(), key, value, revision).await?;
+        let done = put_within(&within, key, value, revision).await?;
         log_change(by, KIND, &at.path, new.metadata.uid, change, &done);
         match done {
             Ok(revision) => {

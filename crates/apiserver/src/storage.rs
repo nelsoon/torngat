@@ -156,9 +156,9 @@ pub async fn create_volume(
     let input = body(b)?;
     input.spec.validate()?;
     let Some(rid) = q.request_id else {
-        return VOLUMES
-            .create(&st, &authorized, n, Uuid::now_v7(), input)
-            .await;
+        let made = VOLUMES.create(&st, &authorized, n, Uuid::now_v7(), input);
+        let made: Json<Volume> = made.await?;
+        return Ok(made.into());
     };
     let within = authorized.within()?;
     let request = RequestId::new("volumerequests", &within, rid);
@@ -374,8 +374,10 @@ pub async fn delete_volume(
     if v.status.pool.is_some() {
         // Its blocks, then its reservation, are released first.
         v.status.phase = VolumePhase::Deleting;
-        return VOLUMES.delete_later(&by, &scope, &n, rev, v).await;
+        VOLUMES.delete_later(&by, &scope, &n, rev, v).await?;
+        return Ok(Show(Empty {}));
     }
     // A pool chosen after this read changes the revision, so the delete fails.
-    VOLUMES.delete(&by, &scope, &n, rev).await
+    VOLUMES.delete(&by, &scope, &n, rev).await?;
+    Ok(Show(Empty {}))
 }

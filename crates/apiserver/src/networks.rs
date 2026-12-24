@@ -89,9 +89,9 @@ pub async fn create_network(
             }
         }
     }
-    NETWORKS
-        .create(&st, &authorized, n, Uuid::now_v7(), input)
-        .await
+    let made = NETWORKS.create(&st, &authorized, n, Uuid::now_v7(), input);
+    let made: Json<Network> = made.await?;
+    Ok(made.into())
 }
 
 pub async fn get_network(
@@ -155,5 +155,6 @@ pub async fn delete_network(
             "{n} is used by instances"
         )));
     }
-    NETWORKS.delete(&by, &scope, &n, rev).await
+    NETWORKS.delete(&by, &scope, &n, rev).await?;
+    Ok(Show(Empty {}))
 }

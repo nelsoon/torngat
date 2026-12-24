@@ -48,7 +48,7 @@ fn function(code: &str, at: usize) -> &str {
 /// is called on the handle, or what it is handed to (for one that is given a name, whatever call is
 /// open there).
 fn uses_of_the_store() -> BTreeSet<String> {
-    const READS: [&str; 4] = ["get", "list", "read_prefixes", "node"];
+    const READS: [&str; 5] = ["get", "list", "read_prefixes", "node", "view"];
     let mut uses = BTreeSet::new();
     each_file(|file, code| {
         // A line that breaks before the dot is one call.
@@ -113,11 +113,10 @@ const KNOWN: &[&str] = &[
     "platform/nodes.rs on_node: to on_node",
     "platform/settings.rs get_level: to read",
     // A node's removal, begun by a proved write (`remove_node`): its end, in the controller program,
-    // and the mark taken back when that fails.
+    // and the mark taken back when that fails (`undecommission`).
     "platform/nodes.rs finish_removal: clone",
     "platform/nodes.rs finish_removal: remove_node",
     "platform/nodes.rs remove_node: clone",
-    "platform/nodes.rs undecommission: put",
     // The member's record that follows a node's roles, written with proof by `update_node`, and the
     // roles as they were when that fails. An update that changes nothing writes nothing, and the
     // record follows the stored roles all the same: not proved.
@@ -140,7 +139,9 @@ const KNOWN: &[&str] = &[
 ];
 
 /// What a request writes without the proof follows its first commit: in each function that goes on
-/// without it, that is said right after a write with it was made, and nowhere else.
+/// without it, that is said right after a write with it was made, and nowhere else. The one that may
+/// have made none is a delete of a project or an organization that goes on from the mark of an earlier
+/// one, which was proved (`tenancy/delete.rs`).
 #[test]
 fn a_second_write_follows_its_first_commit() {
     let mut found = Vec::new();
@@ -149,7 +150,12 @@ fn a_second_write_follows_its_first_commit() {
             let name = function(code, at);
             let body = &code[code[..at].rfind("fn ").unwrap()..at];
             // The latest write before it, with the request's own handle.
-            let writes = ["by.put(", "by .put(", "VOLUMES.create_in("];
+            let writes = [
+                "by.put(",
+                "by .put(",
+                "VOLUMES.create_in(",
+                "write_at(by, of, Some(at)",
+            ];
             let first = writes.iter().filter_map(|w| body.rfind(w)).max();
             assert!(first.is_some(), "{file} {name}: nothing was written before");
             found.push(format!("{file} {name}"));
@@ -162,6 +168,7 @@ fn a_second_write_follows_its_first_commit() {
             "platform/nodes.rs remove_node",
             "platform/volume_types.rs delete_type_then",
             "storage.rs create_requested",
+            "tenancy/delete.rs delete",
         ]
     );
 }
@@ -235,6 +242,42 @@ mod stored {
             (now.times, now.also[0].2[0].stamp.revision)
         };
         assert_eq!(read, (2, Some(moved)));
+        store.shutdown().await.unwrap();
+    }
+
+    /// A condition of the handler's own on a key of the proof (a delete of a project has one on its
+    /// state key) is written once. When it is older than what was decided on it fails; when it is
+    /// newer the request is decided again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_condition_on_a_key_of_the_proof_is_told_apart_from_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        crate::testing::write_project(&store, "acme", "web").await;
+        let st = crate::testing::state(&store, dir.path());
+        let org = torngat_api::Name::new("acme").unwrap();
+        let acme = Scope::Organization { org };
+        let state = crate::tenancy::state_key(&acme).unwrap();
+        let read = store.get(&state).await.unwrap().unwrap();
+        let again = async |by: &Authorized, revision: u64| {
+            let at = Precondition::Revision(revision);
+            by.put(state.clone(), read.value.clone(), at).await
+        };
+        let failed_at = |r: Result<u64, StoreError>| match r {
+            Err(StoreError::PreconditionFailed { current }) => current,
+            r => unreachable!("{r:?}"),
+        };
+        let by = let_in(&st, &acme).await.unwrap();
+        let first = again(&by, read.revision).await.unwrap();
+        assert_eq!(by.proof.now().times, 1);
+        // Both are out of date now, then only the decision is.
+        assert_eq!(failed_at(again(&by, read.revision).await), Some(first));
+        let by = let_in(&st, &acme).await.unwrap();
+        let value = read.value.clone();
+        let moved = store.put(state.clone(), value, Precondition::None);
+        let moved = moved.await.unwrap();
+        let last = again(&by, moved).await.unwrap();
+        assert_eq!(by.proof.now().times, 2);
+        assert_eq!(failed_at(again(&by, moved).await), Some(last));
         store.shutdown().await.unwrap();
     }
 

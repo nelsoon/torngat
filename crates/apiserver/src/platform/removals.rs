@@ -118,10 +118,10 @@ pub(crate) async fn post_member(
 async fn force_remove_role(
     st: &AppState,
     node: &str,
-    by: Authorized,
+    authorized: Authorized,
     b: Result<Json<ForceRemoveRole>, JsonRejection>,
 ) -> Result<Json<RoleRemoval>, ApiError> {
-    let by = author(&by)?;
+    let by = author(authorized.principal())?;
     let n = name("node", node)?;
     let req = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
@@ -136,14 +136,15 @@ async fn force_remove_role(
                 id,
                 How::Forced,
                 Some(kind),
-                by.principal().clone(),
+                by,
                 req.drop_report_time,
             )
             .await
         }
         _ => {
             let wait = req.wait_seconds.unwrap_or(FORCE_WAIT_DEFAULT_SECONDS);
-            force_compute(st, &n, req.number.unwrap_or_default(), wait, &by).await
+            let number = req.number.unwrap_or_default();
+            force_compute(st, &n, number, wait, &authorized, by).await
         }
     }
 }
@@ -202,6 +203,7 @@ async fn force_compute(
     number: u64,
     wait_seconds: u64,
     authorized: &Authorized,
+    (by_name, by): (&Name, AdminFingerprint),
 ) -> Result<Json<RoleRemoval>, ApiError> {
     // A node that holds `compute` again has nothing to force: its removal is ended `cancelled`
     // by the leader's round (the API gives the role back and cancels in one write; this is a
@@ -227,8 +229,6 @@ async fn force_compute(
     let wait = i64::try_from(wait_seconds)
         .map(Duration::seconds)
         .map_err(|_| ApiError::InvalidArgument("`wait_seconds` is out of range".into()))?;
-    let by = authorized.principal();
-    let admin = Some(by.fingerprint());
     let (r, applied) = compute_step(authorized, n, |l| {
         (l.number == number && !l.is_over() && l.force_started.is_none())
             .then(|| l.with_force(now, Some(by), wait))
@@ -614,11 +614,12 @@ mod tests {
         let store = crate::testing::open_store(dir.path()).await;
         let st = crate::testing::state(&store, dir.path());
         let app = || crate::testing::service_account(1);
+        let let_in = || Authorized::of(&st, app());
         let member = sent(json!({"role": "controller", "member": 2}));
         let compute = sent(json!({"role": "compute", "number": 1}));
         for refused in [
-            force_remove_role(&st, "n1", app(), member).await,
-            force_remove_role(&st, "n1", app(), compute).await,
+            force_remove_role(&st, "n1", let_in(), member).await,
+            force_remove_role(&st, "n1", let_in(), compute).await,
             forget(&st, "n1", app(), sent(json!({"member": 2}))).await,
         ] {
             let e = refused.unwrap_err();
@@ -628,7 +629,7 @@ mod tests {
         let withdrawn = withdraw_force(
             &st,
             "n1",
-            app(),
+            let_in(),
             sent(json!({"role": "compute", "number": 1})),
         )
         .await;

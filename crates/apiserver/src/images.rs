@@ -117,8 +117,8 @@ pub async fn create_image(
     Extension(authorized): Extension<Authorized>,
     q: Params<CreateImageQuery>,
     b: Body<Input<ImageSpec>>,
-) -> Result<Json<Image>, ApiError> {
-    create(&st, &authorized, q, b).await
+) -> Result<Show<ImageView>, ApiError> {
+    create(&st, &authorized, q, b).await.map(Into::into)
 }
 
 pub async fn get_image(
@@ -142,8 +142,9 @@ pub async fn update_image(
     Extension(by): Extension<Authorized>,
     Path((org, project, image)): Path<(String, String, String)>,
     b: Body<Update<ImageSpec>>,
-) -> Result<Json<Image>, ApiError> {
-    update(&st, &by, project_scope(&org, &project)?, &image, b).await
+) -> Result<Show<ImageView>, ApiError> {
+    let changed = update(&st, &by, project_scope(&org, &project)?, &image, b).await;
+    changed.map(Into::into)
 }
 
 pub async fn delete_image(
@@ -151,8 +152,9 @@ pub async fn delete_image(
     Extension(by): Extension<Authorized>,
     Path((org, project, image)): Path<(String, String, String)>,
     q: Params<DeleteQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    delete(&st, &by, project_scope(&org, &project)?, &image, q).await
+) -> Result<Show<Empty>, ApiError> {
+    delete(&st, &by, project_scope(&org, &project)?, &image, q).await?;
+    Ok(Show(Empty {}))
 }
 
 // ---------- uploads ----------
@@ -321,6 +323,7 @@ pub async fn finish_upload(
     State(st): State<AppState>,
     Extension(by): Extension<Authorized>,
     Path((org, project, image)): Path<(String, String, String)>,
-) -> Result<Json<Image>, ApiError> {
-    finish(&st, &by, project_scope(&org, &project)?, &image).await
+) -> Result<Show<ImageView>, ApiError> {
+    let finished = finish(&st, &by, project_scope(&org, &project)?, &image).await;
+    finished.map(Into::into)
 }

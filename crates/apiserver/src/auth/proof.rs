@@ -16,14 +16,15 @@
 //!
 //! Only the first commit of a request is proved. A later write that ends what that commit began is
 //! made with [`Authorized::finishing`], or on the store itself: a role taken away in between must
-//! not leave half a change. Each such place is named in this module's test.
+//! not leave half a change. Each such place is named in this module's test, with the one that goes on
+//! from another request's first commit: the delete of a project or an organization sent again.
 
 use std::pin::Pin;
 use std::sync::{MutexGuard, PoisonError};
 
 use torngat_store::{
-    Condition, Key, Kv, Leadership, NodeId, Operation, Precondition, Prefix, Rows, StoreError,
-    Transaction, Versioned,
+    Condition, FailedCondition, Key, Kv, Leadership, NodeId, Operation, Precondition, Prefix, Rows,
+    StoreError, Transaction, Versioned,
 };
 
 use super::*;
@@ -47,6 +48,14 @@ impl Again {
             let state = state.clone();
             Box::pin(async move { authenticate(&state, presented, check, None).await })
         }))
+    }
+
+    /// A check that answers at once, with nothing read.
+    #[cfg(test)]
+    pub(super) fn answering(
+        answer: impl Fn() -> Result<Caller, ApiError> + Send + Sync + 'static,
+    ) -> Self {
+        Self(Arc::new(move || Box::pin(std::future::ready(answer()))))
     }
 
     pub(super) fn check(&self) -> Checking {
@@ -277,15 +286,34 @@ impl Authorized {
     /// of `txn` is answered with its position there, once the proof holds. A refusal by a new
     /// decision is an error that `ApiError::from` gives back as it was ([`refusal`]).
     pub(crate) async fn transact(&self, txn: Transaction) -> Result<u64, StoreError> {
-        let own = txn.conditions.len();
+        let own = &txn.conditions;
         let mut failures = 0;
         loop {
-            let mut proved = txn.clone();
-            proved.conditions.extend(self.proof.conditions());
-            match self.gate.state.seam.transact(proved).await {
-                Err(StoreError::ConditionFailed { failed })
-                    if failed.iter().any(|f| f.position >= own) => {}
-                done => return done,
+            let mut proof = self.proof.conditions();
+            // A transaction has a key once among its conditions, and a delete of a project has its
+            // state key among its own. Where the two differ, one is out of date: the decision's,
+            // unless it was made after `txn` was.
+            let proved = |own: &Condition| proof.iter().find(|p| p.key() == own.key());
+            let differs = |own: &Condition| proved(own).is_some_and(|p| p != own);
+            if let Some(position) = own.iter().position(differs) {
+                if failures > 0 {
+                    let current = match proved(&own[position]) {
+                        Some(Condition::Revision { revision, .. }) => Some(*revision),
+                        _ => None,
+                    };
+                    let failed = vec![FailedCondition { position, current }];
+                    return Err(StoreError::ConditionFailed { failed });
+                }
+            } else {
+                let shared: Vec<bool> = own.iter().map(|o| proved(o).is_some()).collect();
+                proof.retain(|p| own.iter().all(|o| o.key() != p.key()));
+                let mut with = txn.clone();
+                with.conditions.extend(proof);
+                match self.gate.state.seam.transact(with).await {
+                    Err(StoreError::ConditionFailed { failed })
+                        if (failed.iter()).any(|f| *shared.get(f.position).unwrap_or(&true)) => {}
+                    done => return done,
+                }
             }
             failures += 1;
             retry_wait(failures).await;
@@ -416,19 +444,56 @@ impl Leadership for Authorized {
     }
 }
 
+#[cfg(feature = "test-util")]
+fn test_gate(st: &AppState) -> Gate {
+    Gate {
+        state: st.clone(),
+        table: Arc::default(),
+        evaluator: Arc::new(torngat_iam::Roles::default()),
+    }
+}
+
+#[cfg(test)]
+impl Authorized {
+    /// What the handler of a request of `principal` on the platform gets, nothing read for it: for
+    /// one whom the gate lets through nowhere yet.
+    pub(crate) fn of(st: &AppState, principal: Principal) -> Self {
+        let caller = Caller {
+            principal,
+            checked: None,
+        };
+        let same = caller.clone();
+        let again = Again::answering(move || Ok(same.clone()));
+        let asked = (
+            Permission::TenancyOrganizationsGet,
+            On::Node(Scope::Platform),
+        );
+        let decided = Decided {
+            caller,
+            nodes: Vec::new(),
+        };
+        Self::new(test_gate(st), again, asked, decided)
+    }
+}
+
 /// A request of the test's administrator key on `on`, let in now: for tests that call what is
 /// behind the gate.
 #[cfg(feature = "test-util")]
 pub(crate) async fn let_in(st: &AppState, on: &Scope) -> Result<Authorized, ApiError> {
-    let gate = Gate {
-        state: st.clone(),
-        table: Arc::default(),
-        evaluator: Arc::new(torngat_iam::Roles::default()),
-    };
+    let gate = test_gate(st);
     let key = Some(crate::testing::admin_key().1);
     let again = Again::by(st.clone(), key, KeyCheck::Current);
     let asked = (Permission::TenancyOrganizationsGet, On::Node(on.clone()));
-    let caller = again.check().await?;
+    // The stores of some tests of other crates hold no administrator key.
+    let keys = crate::admin_keys::admin_keys_key();
+    let keys = keys.map_err(|e| ApiError::Internal(e.to_string()))?;
+    let caller = match st.seam.get(&keys).await? {
+        Some(_) => again.check().await?,
+        None => Caller {
+            principal: crate::testing::principal(),
+            checked: None,
+        },
+    };
     let decided = authorize(&gate, caller, || again.check(), asked.0, &asked.1).await?;
     Ok(Authorized::new(gate, again, asked, decided))
 }

@@ -879,7 +879,7 @@ mod tests {
         let (held, st, key, _, _) = node(json!(["compute"])).await;
         let app = crate::testing::service_account(1);
         let update = async |roles: serde_json::Value| {
-            let authorized = Extension(Authorized::of(app.clone()));
+            let authorized = Extension(Authorized::of(&st, app.clone()));
             let (path, by) = (Path("n1".into()), Extension(app.clone()));
             let body = Ok(Json(json!({"spec": {"roles": roles}})));
             update_node(State(st.clone()), path, by, authorized, body).await

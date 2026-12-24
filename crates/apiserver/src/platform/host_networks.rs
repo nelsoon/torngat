@@ -117,5 +117,6 @@ pub async fn delete_host_network(
         .await?;
     HOST_NETWORKS
         .delete(&by, &Scope::Platform, &n, cur.revision)
-        .await
+        .await?;
+    Ok(Json(serde_json::json!({})))
 }
