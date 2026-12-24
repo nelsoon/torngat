@@ -77,28 +77,41 @@ fn who(by: &Principal) -> String {
 /// The field `event` of every line of a freeze, of a change of it and of a lift, for an alert on it.
 const EVENT: &str = "operator_freeze";
 
-/// Logs a freeze of `of`, its change or its lift (`change`), as [`crate::tenancy::log_change`] does a
-/// write, but always as a warning: each is rare, and somebody should look. `hold`: its record, with
-/// what it says now, if it can be read. Never a reason or a note.
+/// The level and the deletes that `t` says, for the log.
+fn words(t: Terms) -> (&'static str, &'static str) {
+    let level = match t.level {
+        Level::Changes => "changes",
+        Level::Stopped => "stopped",
+    };
+    let deletes = match t.deletes {
+        Deletes::Refused => "refused",
+        Deletes::Allowed => "allowed",
+    };
+    (level, deletes)
+}
+
+/// Logs a freeze of `of`, its change or its lift (`change`), as [`crate::tenancy::log_change`] does
+/// a write, but always as a warning: each is rare, and somebody should look. `hold`: its record,
+/// with what it says now, if it can be read; `from`: what it said before a change. Never a reason or
+/// a note.
 fn log(
     by: &Principal,
     of: &Scope,
     hold: Option<&Hold>,
+    from: Option<Terms>,
     change: &str,
     done: &Result<u64, StoreError>,
 ) {
     let (object, by_name) = (path(of), by.name());
     let uid = hold.map_or_else(|| "unreadable".to_owned(), |h| h.uid.to_string());
-    let level = match hold.map_or(Terms::UNREADABLE, Hold::terms).level {
-        Level::Changes => "changes",
-        Level::Stopped => "stopped",
-    };
+    let (level, deletes) = words(hold.map_or(Terms::UNREADABLE, Hold::terms));
+    let (from_level, from_deletes) = from.map(words).unzip();
     let known = match done {
         Ok(_) => "",
         Err(e) if changed_nothing(e) => return,
         Err(_) => "not known to be ",
     };
-    tracing::warn!(event = EVENT, %object, %uid, level, %by_name,
+    tracing::warn!(event = EVENT, %object, %uid, level, deletes, from_level, from_deletes, %by_name,
         "freeze {known}{change}");
 }
 
@@ -314,7 +327,7 @@ async fn create(st: &AppState, by: &Authorized, asked: NewFreeze) -> Result<Free
             Deletes::Refused => "made",
             Deletes::Allowed => "made, with deletes allowed",
         };
-        log(by.principal(), &of, Some(&hold), made, &done);
+        log(by.principal(), &of, Some(&hold), None, made, &done);
         if matches!(done, Err(StoreError::ConditionFailed { .. })) {
             if Instant::now() >= give_up {
                 return Err(changed(&of));
@@ -485,11 +498,8 @@ async fn change(
         };
         let at = state.map(|(_, at)| at);
         let done = write_at(by, &of, at, Some(as_read), writes).await?;
-        let said = match hold.deletes {
-            Deletes::Refused => "changed: deletes refused",
-            Deletes::Allowed => "changed: deletes allowed",
-        };
-        log(by.principal(), &of, Some(&hold), changed, &done);
+        let was = Some(from);
+        log(by.principal(), &of, Some(&hold), was, "changed", &done);
         if matches!(done, Err(StoreError::ConditionFailed { .. })) {
             if Instant::now() >= give_up {
                 return Err(changed(&of));
@@ -598,7 +608,7 @@ async fn lift(
         let at = state.map(|s| s.revision);
         let done = write_at(by, &of, at, Some(as_read), writes).await?;
         let id = hold.as_ref().map(|h| h.uid);
-        log(by.principal(), &of, hold.as_ref(), "lifted", &done);
+        log(by.principal(), &of, hold.as_ref(), None, "lifted", &done);
         if matches!(done, Err(StoreError::ConditionFailed { .. })) {
             continue;
         }

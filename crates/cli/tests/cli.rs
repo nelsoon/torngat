@@ -961,7 +961,7 @@ async fn a_freeze_s_level_is_changed() {
         }
     }
     let o = e.ok(&["freeze", "lift", &uid, "--reason", "x"]).await;
-    let said = "No other is on acme/web: it had stopped no instance.";
+    let said = "No other is on acme/web: this freeze was not stopping any instance.";
     assert!(o.stderr.contains(said), "{}", o.stderr);
     e.store.shutdown().await.unwrap();
 }

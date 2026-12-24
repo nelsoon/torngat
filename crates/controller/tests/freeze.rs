@@ -1,7 +1,8 @@
 //! The operator's freeze of an organization or a project, end to end (#552 R3-12): the real
 //! agent's session against the real controller, with the fake runtime. A freeze stops what runs, a
 //! lift starts it again, and nothing under a freeze starts, whatever comes with it or while a pass
-//! is in flight. One that refuses changes alone lets everything run. The freezes are records written by the test: nothing writes one yet.
+//! is in flight. One that refuses changes alone lets everything run. The freezes are records that
+//! the test writes itself.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 

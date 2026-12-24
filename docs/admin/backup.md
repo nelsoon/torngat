@@ -192,9 +192,11 @@ The cluster is then as it was at the backup:
 - **The freezes are those of then.** One that was lifted since is back: the customer's instances stop again. One that was
   made since is gone: **the instances it kept stopped start** as soon as their node connects. Compare
   `torngat freeze list` with the list you saved as soon as the restored controller answers, if you can before the other
-  nodes reach it (step 4): freeze again what is missing, and lift what came back. Without a saved list, the logs of the
-  old API servers have a line with `operator_freeze` for each freeze and each lift. A later version will compare them
-  for you.
+  nodes reach it (step 4): freeze again what is missing, and lift what came back. Compare LEVEL and DELETES too, and set
+  them right with `torngat freeze change`: a freeze is back as it was then. **One that you raised to `stopped` since is at
+  `changes` again, and its instances run**; one that you made refuse deletes since can allow them again. Without a saved
+  list, the logs of the old API servers have a line with `operator_freeze` for each freeze, each change and each lift. A
+  later version will compare them for you.
 - Volumes made since then are unknown, and their keys are gone: their data is lost. So is that of a volume which was made
   before the backup and first used after it: it is still listed, but with an error, as its disk does not open.
   If an instance that uses such a volume still runs after the restore, copy its data off before the instance stops: the

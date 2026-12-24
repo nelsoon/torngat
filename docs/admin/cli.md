@@ -539,8 +539,9 @@ torngat freeze change ID|ORG|ORG/PROJECT [--level stopped|changes] [--deletes al
 torngat freeze lift ID|ORG|ORG/PROJECT --reason TEXT
 ```
 
-- A freeze stops the instances of the organization or the project, and none starts until it is lifted. It deletes nothing.
-- With `--level changes` it refuses the customer's changes and the instances run. That keeps no evidence: what is inside them
+- A freeze refuses the customer's changes until it is lifted. It deletes nothing. At its usual level, `stopped`, it also stops
+  the instances of the organization or the project, and none starts.
+- With `--level changes` the instances run. That keeps no evidence: what is inside them
   can still change.
 - `freeze change` takes `--level`, `--deletes` or both. `--level stopped` asks for the name again; `--level changes` starts
   everything that should run, at once.

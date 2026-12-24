@@ -187,14 +187,17 @@ torngat freeze lift acme/web --reason "paid"
 - A freeze of an organization is on all its projects, also on those made later. A project can have a freeze of its own at
   the same time: it then stays frozen until both are lifted, and the stricter level counts: with one at `changes` and one at
   `stopped`, the instances are off. A lift says so when another freeze is left.
-- A [restore](backup.md#restore) brings back the freezes of the backup's day, and loses later ones: compare them after it.
+- A [restore](backup.md#restore) brings back the freezes of the backup's day, at their level and `deletes` of then, and
+  loses later ones. Compare them after it, the level and `deletes` too, and set those right with `torngat freeze change`: a
+  freeze that you raised to `stopped` after the backup is at `changes` again, and its instances run.
 - An organization or a project that is being deleted cannot be frozen. One that is frozen is not deleted: lift the freeze
   first.
 - Removing a node, or its `compute` role, waits for the frozen instances on it, at both levels, and the customer cannot stop
   or delete them. Force the removal; or lift the freeze; or allow deletes, so that they can be deleted. The level `stopped`
   alone does not help: the removal waits for instances that their owner wants running, also when a freeze stopped them.
 - There can be 6,000 freezes at a time. Freeze an organization rather than each of its projects.
-- Each freeze, each change of one and each lift is a line in the API server's log, with `operator_freeze`, what it is on, the freeze's id and
+- Each freeze, each change of one and each lift is a line in the API server's log, with `operator_freeze`, what it is on, the freeze's id, its
+  `level` and `deletes` (of a change also what they were, `from_level` and `from_deletes`) and
   the name of the administrator key. `torngat freeze list --lifted` shows those that were lifted, until the organization
   is deleted: they go with it, and so do your notes. A later version has an activity log that keeps this history.
 

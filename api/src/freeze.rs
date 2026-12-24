@@ -254,11 +254,12 @@ pub struct Lifted {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FrozenInstances {
     pub total: u64,
-    /// On no node: none starts.
+    /// On no node. At the level `stopped` none starts; at `changes` one that should run does.
     pub not_placed: u64,
     /// On a node that last reported them stopped.
     pub reported_stopped: u64,
-    /// On a node that has not reported them stopped: they may still run.
+    /// On a node that has not reported them stopped: they may still run, and at `changes` they are
+    /// meant to.
     pub not_reported_stopped: u64,
     /// The nodes of those, by name.
     pub nodes: Vec<Name>,

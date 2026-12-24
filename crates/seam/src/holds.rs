@@ -15,9 +15,10 @@
 //! ([`Change`]) that there was room for, the first one first; what the record itself says is what
 //! the last change made of it.
 //!
-//! **What freezes is the record's key** ([`Frozen`]): a record of another version, one that does not
-//! decode or one over a bound freezes the scope its key names all the same, at `stopped` and with
-//! deletes refused, whatever it said before. Only a record that can be read is less. Its reason is never logged and sent to no node; the customer reads it.
+//! **What freezes is the record's key** ([`Frozen`]): a record of another version, one that does
+//! not decode or one over a bound freezes the scope its key names all the same, at `stopped` and
+//! with deletes refused, whatever it said before. Only a record that can be read is less. Its
+//! reason is never logged and sent to no node; the customer reads it.
 //!
 //! A freeze that is lifted moves to `holds/ended/` and the same path, with its id ([`ended_key`]):
 //! the same record with one field more, `"lifted":{"by":"..","time":"..","reason":".."}`, of the
@@ -378,7 +379,8 @@ pub struct Frozen(BTreeSet<Scope>);
 impl Frozen {
     /// Applies the freeze record at `key` (`None`: deleted): any value stops the scope the key
     /// names, also one that does not decode (logged, never its content), but one that says that it
-    /// does not. The scope, if this stopped it or ended that. A key of another shape names no scope: logged, nothing is frozen.
+    /// does not. The scope, if this stopped it or ended that. A key of another shape names no scope:
+    /// logged, nothing is frozen.
     pub fn apply(&mut self, key: &Key, value: Option<&[u8]>) -> Option<Scope> {
         let Some((scope, true)) = scope_at(key) else {
             tracing::error!(
@@ -746,8 +748,8 @@ mod tests {
         assert_eq!(terms_in(b"no record"), strict);
     }
 
-    /// A freeze that refuses changes alone stops nothing. Made to stop, or damaged, it does; made to
-    /// refuse changes alone again, it ends that as a lift does.
+    /// A freeze that refuses changes alone stops nothing. Made to stop, or damaged, it does; made
+    /// to refuse changes alone again, it ends that as a lift does.
     #[test]
     fn a_freeze_of_changes_stops_nothing() {
         let v1 = String::from_utf8(V1.to_vec()).unwrap();

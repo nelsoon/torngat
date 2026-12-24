@@ -912,7 +912,7 @@ pub fn lifted_line(lifted: &Value, left: Option<&[Value]>) -> String {
                     Some(f) => format!("Changes are still refused by the one on {}", frozen(f)),
                 };
                 let instances = if runs(lifted) {
-                    "it had stopped no instance"
+                    "this freeze was not stopping any instance"
                 } else {
                     "what should run starts again"
                 };
@@ -1962,7 +1962,11 @@ mod tests {
                 vec![changes.clone(), of("web")],
                 "but acme/web is still frozen",
             ),
-            (&changes, vec![], "it had stopped no instance."),
+            (
+                &changes,
+                vec![],
+                "this freeze was not stopping any instance.",
+            ),
         ] {
             let line = lifted_line(lifted, Some(&left));
             assert!(line.contains(want), "{line}");
