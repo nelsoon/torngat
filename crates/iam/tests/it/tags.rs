@@ -249,6 +249,8 @@ fn no_decision_reads_a_label() {
         "role_bindings.rs",
         "custom_roles.rs",
         "identity_providers.rs",
+        "platform/identity_providers.rs",
+        "platform/state.rs",
     ];
     files.extend(gate.map(|f| crates.join("apiserver/src").join(f)));
     for file in files {
