@@ -4220,8 +4220,7 @@ async fn a_delete_in_the_project_of_the_variable_is_careful() {
     };
     let uid = "00000000-0000-0000-0000-000000000009";
     for (delete, what) in [
-        ("instance delete vm", "instances/vm".to_owned()),
-        ("image delete mine", "images/mine".into()),
+        ("image delete mine", "images/mine".to_owned()),
         ("network delete lan", "networks/lan".into()),
         (
             &format!("access revoke {uid}"),
@@ -4266,25 +4265,27 @@ async fn a_delete_in_the_project_of_the_variable_is_careful() {
     e.ok(&pool).await;
     e.ok(&["volume-type", "create", "fast", "--pool=p"]).await;
     e.ok(&[&volume[..], &[project]].concat()).await;
-    let before = e.ok(&["volume", "get", "data", project]).await.stdout;
-    let untyped = ["volume", "delete", "data"];
-    for o in [
-        of_variable("volume delete data").await,
-        e.run(&untyped).await,
-    ] {
-        assert_eq!((o.code, o.stdout.as_str()), (2, ""), "{}", o.stderr);
-        for part in [
-            "--project ORG/PROJECT",
-            "TORNGAT_PROJECT",
-            "Nothing was sent",
-        ] {
-            assert!(o.stderr.contains(part), "{part}: {}", o.stderr);
+    let instance = ["instance", "create", "vm", "--vcpus=1", "--memory-mib=512"];
+    e.ok(&[&instance[..], &[project]].concat()).await;
+    for (kind, name) in [("volume", "data"), ("instance", "vm")] {
+        let before = e.ok(&[kind, "get", name, project]).await.stdout;
+        let untyped = [kind, "delete", name];
+        for o in [of_variable(&untyped.join(" ")).await, e.run(&untyped).await] {
+            assert_eq!((o.code, o.stdout.as_str()), (2, ""), "{}", o.stderr);
+            for part in [
+                kind,
+                "--project ORG/PROJECT",
+                "TORNGAT_PROJECT",
+                "Nothing was sent",
+            ] {
+                assert!(o.stderr.contains(part), "{part}: {}", o.stderr);
+            }
         }
+        let after = e.ok(&[kind, "get", name, project]).await.stdout;
+        assert_eq!(after, before);
+        let o = e.ok(&[&untyped[..], &[project]].concat()).await;
+        assert_eq!(o.stderr, "");
     }
-    let after = e.ok(&["volume", "get", "data", project]).await.stdout;
-    assert_eq!(after, before);
-    let o = e.ok(&[&untyped[..], &[project]].concat()).await;
-    assert_eq!(o.stderr, "");
     e.store.shutdown().await.unwrap();
 }
 

@@ -91,8 +91,8 @@ no option to skip the check.
   `--organization`; this version's API does not answer it yet), and `torngat logout` removes a session.
 - `--project ORG/PROJECT` (`TORNGAT_PROJECT`): for volumes, instances, and the images and networks of a project. A delete
   (`access revoke` and `tag detach` too) in the project of the variable first prints on standard error what goes, whole:
-  `deleting orgs/acme/projects/web/networks/lan (project of TORNGAT_PROJECT)`. `volume delete` does not take the variable:
-  give `--project`.
+  `deleting orgs/acme/projects/web/networks/lan (project of TORNGAT_PROJECT)`. `volume delete` and
+  `instance delete` do not take the variable: give `--project`.
 - `-o table|json`: lists are tables by default. `get` (also `show`) always prints JSON. With `-o json`, a list is a JSON array.
 
 Errors go to standard error as `error: <status>: <message>`, with exit code 1. Failures with no HTTP status (the API is
@@ -633,13 +633,15 @@ torngat instance list
 torngat instance stop vm-1
 torngat instance start vm-1
 torngat instance console vm-1 --bytes 65536
-torngat instance delete vm-1
+torngat instance delete vm-1 --project acme/web
 ```
 
 - `--boot-type` and `--boot-size-gib` make a boot disk. `--image` copies it from an image of the project; add
   `--platform-image` for the platform's. `--disk` attaches an existing volume and may be repeated, as may
   `--ssh-key-file` (one key per line).
 - `--stopped` creates the instance stopped.
+- `instance delete` needs `--project` on the command line, also when the boot disk stays (`keep`). With `TORNGAT_PROJECT`
+  alone it is refused before anything is sent (exit code 2).
 - `instance delete` does not remove an instance that is on a node at once: it prints `instance vm-1 is being deleted
   (operation ID: waiting for the instance's node to stop it)` and how to follow the operation. The instance stays, with
   the phase `deleting` in `instance list` and `instance get`, until its node has stopped it. An instance that was on no node

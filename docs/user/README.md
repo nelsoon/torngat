@@ -167,7 +167,8 @@ To stop it, send a `PATCH`:
 
 ### Deleting an instance
 
-`DELETE .../instances/{name}` (or `torngat instance delete {name}`) answers an operation.
+`DELETE .../instances/{name}` (or `torngat instance delete {name} --project ORG/PROJECT`) answers an operation.
+The command wants the project typed; the one of `TORNGAT_PROJECT` is not taken for it.
 
 - An instance that runs on a node is not removed at once. It stays, with `status.phase` `deleting`, until its node has
   stopped it. Then it disappears and its operation is done. Until then the operation is not done and its `message`
