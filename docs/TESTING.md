@@ -66,6 +66,8 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
 - The memory of a virtual machine can change while a test runs on it, and an agent reports it: such a
   report is not one of the writes a test counts (`but_for_the_memory` in
   `crates/controller/tests/host_status.rs`).
+- A case that is only there when two things happen within a time measures that time, and is made again
+  when the machine took longer (`a_session_its_node_closed_just_before_the_change_is_closed_with_1012`).
 - A write that answered `Unavailable` may not be committed yet, and a read made then may answer the
   old value: a test that needs it committed and not applied waits until a read index is past it,
   with a deadline (`callers_of_a_cached_value_share_a_failed_read`).

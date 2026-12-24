@@ -1554,27 +1554,42 @@ async fn a_console_through_a_follower_ends_with_its_leader() {
 /// #139 (Q458): the node ends its sessions with its controller session, which can be before the
 /// leader sees that it lost the lead. A session its node closed just before that is still closed
 /// with code 1012, not 1000.
+///
+/// Just before: within the time a session waits for that (`JUST_BEFORE`). A change for which a busy
+/// machine takes longer is another case, in which 1000 is right: the test then makes another change,
+/// with a new session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_session_its_node_closed_just_before_the_change_is_closed_with_1012() {
+    /// `NODE_CLOSE_SETTLE` of `crates/apiserver/src/console.rs`.
+    const JUST_BEFORE: Duration = Duration::from_secs(1);
     let (three, nodes) = Three::with_consoles(LONG).await;
-    let old = three.leader_id().await;
-    let mut ws = three.session(three.api(old), CONSOLE).await.unwrap();
-    let ends = nodes[&old].last();
-    assert!(
-        stays_open(&mut ws, Duration::from_millis(300)).await,
-        "while it leads"
-    );
-    // The node's side goes first; the leader has not yet seen the change.
-    drop(ends);
-    let next = three.others(old)[0];
-    three
-        .store(old)
-        .transfer_leader(next, Duration::from_secs(10))
-        .await
-        .unwrap();
-    let close = close_of(&mut ws, Duration::from_secs(5)).await;
-    assert_eq!(u16::from(close.code), 1012);
-    assert_eq!(close.reason.as_str(), torngat_apiserver::NO_LONGER_LEADS);
+    for changes in 1.. {
+        let old = three.leader_id().await;
+        let mut ws = three.session(three.api(old), CONSOLE).await.unwrap();
+        let ends = nodes[&old].last();
+        assert!(
+            stays_open(&mut ws, Duration::from_millis(300)).await,
+            "while it leads"
+        );
+        // The node's side goes first; the leader has not yet seen the change.
+        let closed = Instant::now();
+        drop(ends);
+        let next = three.others(old)[0];
+        three
+            .store(old)
+            .transfer_leader(next, Duration::from_secs(10))
+            .await
+            .unwrap();
+        // The leader has seen the change by now.
+        let seen = closed.elapsed();
+        let close = close_of(&mut ws, Duration::from_secs(5)).await;
+        if seen < JUST_BEFORE {
+            assert_eq!(u16::from(close.code), 1012);
+            assert_eq!(close.reason.as_str(), torngat_apiserver::NO_LONGER_LEADS);
+            break;
+        }
+        assert!(changes < 10, "no change was seen in time: {seen:?}");
+    }
     three.shutdown().await;
 }
 
