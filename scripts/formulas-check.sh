@@ -39,8 +39,10 @@ unformatted=$(find . -name vendor -prune -o -name '*.go' -exec gofmt -l {} +)
 go vet ./...
 TORNGAT_FORMULAS=100000 go test -count=1 ./...
 CGO_ENABLED=1 go test -count=1 -race ./internal/serve ./internal/wire
-go test ./internal/formula -run '^$' -fuzz '^FuzzFormula$' -fuzztime "${TORNGAT_FUZZ:-20s}"
-go test ./internal/serve -run '^$' -fuzz '^FuzzFrame$' -fuzztime "${TORNGAT_FUZZ:-20s}"
+# Inputs are not made shorter: Go fails with "context deadline exceeded" when the time ends meanwhile.
+fuzz() { go test "$1" -run '^$' -fuzz "^$2\$" -fuzztime "${TORNGAT_FUZZ:-20s}" -fuzzminimizetime 1x; }
+fuzz ./internal/formula FuzzFormula
+fuzz ./internal/serve FuzzFrame
 
 # The same program from two places, static.
 build() { (cd "$1" && go build -trimpath -buildvcs=false -ldflags=-s -o "$2" ./cmd/torngat-formulas); }
