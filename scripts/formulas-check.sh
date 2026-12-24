@@ -44,9 +44,8 @@ go test ./internal/serve -run '^$' -fuzz '^FuzzFrame$' -fuzztime "${TORNGAT_FUZZ
 # The same program from two places, static.
 build() { (cd "$1" && go build -trimpath -buildvcs=false -ldflags=-s -o "$2" ./cmd/torngat-formulas); }
 build . "$tmp/one"
-mkdir "$tmp/other"
-cp -r . "$tmp/other/formulas"
-GOCACHE="$tmp/cache" build "$tmp/other/formulas" "$tmp/two"
+cp -r . "$tmp/other"
+GOCACHE="$tmp/cache" build "$tmp/other" "$tmp/two"
 cmp "$tmp/one" "$tmp/two"
 if readelf -lW "$tmp/one" | grep -E 'INTERP|DYNAMIC' >&2; then
   echo "formulas-check: the program is not static" >&2

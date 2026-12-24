@@ -4,16 +4,14 @@
 //!
 //! `program PROGRAM TESTDATA`: the program, and `formulas/internal/formula/testdata`.
 
-use std::io;
 use std::path::Path;
 use std::process::{Child, Command};
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
-use torngat_api::custom_limit::{LimitedKind, scan};
-use torngat_formula_client::client::Down;
-use torngat_formula_client::{CallError, Checked, Evaluated, Formulas, MAX_FORMULAS, Reason};
+use torngat_api::custom_limit::LimitedKind;
+use torngat_formula_client::{CallError, Checked, Down, Evaluated, Formulas, MAX_FORMULAS, Reason};
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -49,27 +47,22 @@ impl Running {
         }
         Err("the program does not serve its socket".into())
     }
-
-    fn kill(&mut self) -> io::Result<()> {
-        self.0.kill()?;
-        self.0.wait().map(drop)
-    }
 }
 
 impl Drop for Running {
     fn drop(&mut self) {
         // Nothing to do about one that is gone.
-        let _ = self.kill();
+        let _ = self.0.kill().and_then(|()| self.0.wait());
     }
 }
 
 /// Whether the program says of `v` what `v` says. A formula that the scan refuses is never sent.
 async fn holds(formulas: &Formulas, v: &Vector, input: &Value) -> Result<bool, CallError> {
     let one = [v.formula.as_str()];
-    if scan(one[0]).is_err() {
-        return Ok(v.refused.is_some() && formulas.check(VM, &one).await == Err(CallError::Unasked));
-    }
-    let checked = formulas.check(VM, &one).await?.results;
+    let checked = match formulas.check(VM, &one).await {
+        Err(CallError::Unasked) => return Ok(v.refused.is_some()),
+        said => said?.results,
+    };
     let ran = formulas.evaluate(VM, &one, input).await?.results;
     let as_checked = match (&checked[..], v.refused) {
         ([Checked::Measured(m)], None) => m.names == v.reads,
@@ -101,7 +94,7 @@ async fn main() -> Result<(), Failure> {
 
     let dir = tempfile::tempdir()?;
     let socket = dir.path().join("s");
-    let mut running = Running::start(program, &socket).await?;
+    let running = Running::start(program, &socket).await?;
     let mut formulas = Formulas::new(socket.clone());
     formulas.set_within(WITHIN);
     let mut wrong = 0;
@@ -124,7 +117,7 @@ async fn main() -> Result<(), Failure> {
     if !all_pass(formulas.evaluate(VM, &many, &input).await?.results) {
         return Err("a full request does not pass".into());
     }
-    running.kill()?;
+    drop(running);
     if formulas.evaluate(VM, &many, &input).await != Err(CallError::Down(Down::NoSocket)) {
         return Err("a program that is gone is not down".into());
     }
