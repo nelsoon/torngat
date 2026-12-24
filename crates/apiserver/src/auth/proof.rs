@@ -438,10 +438,11 @@ impl Authorized {
     }
 
     /// Asks the controller program an operation that writes only while the proof it is given holds.
-    /// When it does not, nothing was written: the request is decided again, and `ask` called with
-    /// the new proof. Any other answer, a lost one too, is given as it is; the outer error is the
-    /// new decision's refusal. A decision that gives no condition is a fault of this program: without
-    /// one the operation would write whatever changed.
+    /// When it does not, nothing was written, but for a report time that `Members.EndWait` may have
+    /// cleared before: the request is decided again, and `ask` called with the new proof. Any other
+    /// answer, a lost one too, is given as it is; the outer error is the new decision's refusal. A
+    /// decision that gives no condition is a fault of this program: without one the operation would
+    /// write whatever changed.
     pub(crate) async fn operate<T, F>(
         &self,
         ask: impl Fn(torngat_seam::Proof) -> F,

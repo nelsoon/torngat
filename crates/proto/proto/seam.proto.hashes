@@ -11,4 +11,4 @@
 7 92c671abb4666ec43aafed67bce8ff0e6bfaaff0c30c8e0567fc16c5ffcb962e number raised: the serving caller's ReadSet, several keys and prefixes from one view behind a read index, within bounds of rows and bytes, and the store failure that names the bound passed (#556 R3-5b)
 8 7797219f1ebe017fa35c53c8677cf79101b82c0adbe83fca304c0f7ea95ed61c number raised: Project.End, the end of a project and of its key in one write, one at a time (#555 R3-3c)
 13 8262834313e21002a3c22d108298b1598b414fcc3e95f8cd47141c4209ededfc number raised: what a request was decided from in Node.RenewalToken and Level.Hold, which write only while it holds, and the failure that says it changed (#556 R3-5e)
-14 33b79257e9f2e2f648c51286df3de8ac334f0551da76441aea18103c202b4d31 number raised: what a request was decided from in Members.Renew, which has a request of its own, and in Members.EndWait (#556 R3-5e)
+14 a6fb6693128302397729371b52d35aea8eb54741e6ead55f28300f3479fcdc95 number raised: what a request was decided from in Members.Renew, which has a request of its own, and in Members.EndWait (#556 R3-5e)

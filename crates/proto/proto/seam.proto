@@ -726,8 +726,9 @@ message OpFailure {
     StoreFailure store = 12;
     string internal = 13;
     string lost = 14;
-    // What the request was decided from (`Proof`) is not as it was read: nothing was
-    // written, and the serving program decides the request again.
+    // What the request was decided from (`Proof`) is not as it was read (protocol 13): nothing was
+    // written, but for a report time that `MembersEndWait` may have cleared before, and the serving
+    // program decides the request again.
     Unit proof_moved = 15;
   }
 }
