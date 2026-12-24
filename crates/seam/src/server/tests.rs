@@ -2175,6 +2175,58 @@ async fn a_proof_crosses_the_socket_as_the_handle_takes_it() {
     s.stop().await;
 }
 
+/// The same for the two operations on a member that have a proof (#556): the renewal and the end of a
+/// wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_operation_s_proof_crosses_the_socket_as_the_handle_takes_it() {
+    let s = serve(With::default()).await;
+    let c = s.client().await;
+    let h = Seam::serving(s.store.clone(), None);
+    m::prepare(&s.store).await;
+    m::standby(&s.store, "n1", "file").await;
+    let ready = m::record(&s.store, "n1", MemberKind::NonVoting, MemberState::Ready).await;
+    m::standby(&s.store, "n2", "file").await;
+    let gone = m::record(&s.store, "n2", MemberKind::NonVoting, MemberState::Removed).await;
+    let ending = || crate::EndWait {
+        how: How::Forgotten,
+        kind: None,
+        by: None,
+        drop_report_time: false,
+    };
+    let absent = |keys: &[String]| {
+        let absent = |k: &String| torngat_store::Condition::Absent { key: key(k) };
+        crate::Proof::new(keys.iter().map(absent).collect())
+    };
+    let many = |count| -> Vec<_> { (0..count).map(|i| format!("iam/platform/{i}")).collect() };
+    let (n1, n2) = (n("n1"), n("n2"));
+    for (keys, want) in [
+        (vec!["platform/nodes/n1".to_owned()], "Err(ProofMoved)"),
+        (vec!["keys/platform".into()], "Err(Store(Refused("),
+        (many(16), "Err(Internal(\"a proof of 16 conditions"),
+    ] {
+        let renewed = alike(
+            None,
+            c.member_renew(&n1, absent(&keys)),
+            h.member_renew(&n1, absent(&keys)),
+        );
+        let ended = alike(
+            None,
+            c.member_end_wait(&n2, gone, ending(), absent(&keys)),
+            h.member_end_wait(&n2, gone, ending(), absent(&keys)),
+        );
+        for shown in [renewed.await, ended.await] {
+            assert!(shown.starts_with(want), "{shown}");
+        }
+    }
+    let most = absent(&many(15));
+    let (id, record) = c.member_renew(&n1, most.clone()).await.unwrap();
+    assert_eq!((id, record.state), (ready, MemberState::Removing));
+    let (_, mark) = c.member_end_wait(&n2, gone, ending(), most).await.unwrap();
+    assert_eq!(mark.how, How::Forgotten);
+    assert_eq!(c.fault(), None);
+    s.stop().await;
+}
+
 /// `Project.End` across the socket gives what the handle gives (a project not there, one that is
 /// none, one ended), and is one at a time on the server: a second, of another project, asked while
 /// one runs is answered `conflict` and writes nothing, also once the first one's caller went away;
@@ -2986,7 +3038,10 @@ async fn the_member_operations_cross_the_socket_as_the_handle_gives_them() {
         by: Some(by.clone()),
         drop_report_time: false,
     };
-    let (r, mark) = c.member_end_wait(&n("n1"), id, ending).await.unwrap();
+    let (r, mark) = c
+        .member_end_wait(&n("n1"), id, ending, crate::Proof::default())
+        .await
+        .unwrap();
     assert_eq!(r, stored(store, id).await);
     assert_eq!((mark.how, mark.by.clone()), (How::Forgotten, Some(by)));
     assert!(mark.time >= before, "{mark:?}");
@@ -2995,7 +3050,10 @@ async fn the_member_operations_cross_the_socket_as_the_handle_gives_them() {
     // Members.Renew, of a standby's record.
     m::standby(store, "n2", "tpm").await;
     let id2 = m::record(store, "n2", MemberKind::NonVoting, MemberState::Ready).await;
-    let (same, r) = c.member_renew(&n("n2")).await.unwrap();
+    let (same, r) = c
+        .member_renew(&n("n2"), crate::Proof::default())
+        .await
+        .unwrap();
     assert_eq!((same, r.state), (id2, MemberState::Removing));
     assert_eq!(r, stored(store, id2).await);
     // AdminKeys.Replace, over the revision read.
@@ -3108,11 +3166,21 @@ async fn every_refusal_of_a_member_operation_crosses_the_socket_as_itself() {
     );
     // Members.Renew: no node (Refused), a controller's record (Member with its id).
     check(
-        alike(None, c.member_renew(&n("x1")), h.member_renew(&n("x1"))).await,
+        alike(
+            None,
+            c.member_renew(&n("x1"), crate::Proof::default()),
+            h.member_renew(&n("x1"), crate::Proof::default()),
+        )
+        .await,
         "Refused",
     );
     check(
-        alike(None, c.member_renew(&n("n2")), h.member_renew(&n("n2"))).await,
+        alike(
+            None,
+            c.member_renew(&n("n2"), crate::Proof::default()),
+            h.member_renew(&n("n2"), crate::Proof::default()),
+        )
+        .await,
         "Member(Controller",
     );
     // Members.SetAddress: an address the node does not ask for (Conflict), a record no longer
@@ -3185,8 +3253,8 @@ async fn every_refusal_of_a_member_operation_crosses_the_socket_as_itself() {
     check(
         alike(
             None,
-            c.member_end_wait(&n("n1"), standby, ending()),
-            h.member_end_wait(&n("n1"), standby, ending()),
+            c.member_end_wait(&n("n1"), standby, ending(), crate::Proof::default()),
+            h.member_end_wait(&n("n1"), standby, ending(), crate::Proof::default()),
         )
         .await,
         "Member(NotEnded",
@@ -3243,7 +3311,12 @@ async fn every_refusal_of_a_member_operation_crosses_the_socket_as_itself() {
         "Internal",
     );
     check(
-        alike(None, c.member_renew(&n("n1")), h.member_renew(&n("n1"))).await,
+        alike(
+            None,
+            c.member_renew(&n("n1"), crate::Proof::default()),
+            h.member_renew(&n("n1"), crate::Proof::default()),
+        )
+        .await,
         "Internal",
     );
     check(
@@ -3281,8 +3354,8 @@ async fn every_refusal_of_a_member_operation_crosses_the_socket_as_itself() {
     check(
         alike(
             None,
-            c.member_end_wait(&n("n2"), controller, ending()),
-            h.member_end_wait(&n("n2"), controller, ending()),
+            c.member_end_wait(&n("n2"), controller, ending(), crate::Proof::default()),
+            h.member_end_wait(&n("n2"), controller, ending(), crate::Proof::default()),
         )
         .await,
         "Refused",
@@ -3321,7 +3394,10 @@ async fn the_eight_are_refused_to_another_caller_before_their_body() {
         ops.members_mark_removing(mark).await.unwrap_err(),
         "MarkRemoving",
     );
-    let renew = v1::NodeRequest { node: long.clone() };
+    let renew = v1::MemberRenewRequest {
+        node: long.clone(),
+        proof: Some(v1::Proof::default()),
+    };
     denied(ops.members_renew(renew).await.unwrap_err(), "Renew");
     let address = v1::MemberAddressRequest {
         id: 1,
@@ -3340,6 +3416,7 @@ async fn the_eight_are_refused_to_another_caller_before_their_body() {
         node: long.clone(),
         id: 1,
         how: 1,
+        proof: Some(v1::Proof::default()),
         ..Default::default()
     };
     denied(ops.members_end_wait(end).await.unwrap_err(), "EndWait");

@@ -255,10 +255,10 @@ impl v1::operations_server::Operations for Ops {
 
     async fn members_renew(
         &self,
-        r: Request<v1::NodeRequest>,
+        r: Request<v1::MemberRenewRequest>,
     ) -> Result<Response<v1::MemberRenewAnswer>, Status> {
-        self.op(r, wire::node_from_wire, |seam, node| async move {
-            seam.member_renew(&node).await.to_wire()
+        self.op(r, Wire::from_wire, |seam, (node, proof)| async move {
+            seam.member_renew(&node, proof).await.to_wire()
         })
         .await
     }
@@ -289,9 +289,15 @@ impl v1::operations_server::Operations for Ops {
         &self,
         r: Request<v1::MemberEndWaitRequest>,
     ) -> Result<Response<v1::MemberEndWaitAnswer>, Status> {
-        self.op(r, Wire::from_wire, |seam, (node, id, ending)| async move {
-            seam.member_end_wait(&node, id, ending).await.to_wire()
-        })
+        self.op(
+            r,
+            Wire::from_wire,
+            |seam, (node, id, ending, proof)| async move {
+                seam.member_end_wait(&node, id, ending, proof)
+                    .await
+                    .to_wire()
+            },
+        )
         .await
     }
 

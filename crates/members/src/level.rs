@@ -193,7 +193,7 @@ pub async fn set_hold(
             return Ok(stored);
         }
         let now = Stored { hold, ..stored };
-        match proved::put(store, key()?, encode(&now)?, revision, proof).await {
+        match proved::put(store, key()?, encode(&now)?, Some(revision), proof).await {
             Ok(()) => {
                 tracing::info!(level = %now.level, hold, "cluster level hold changed");
                 return Ok(now);

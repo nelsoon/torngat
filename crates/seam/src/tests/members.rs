@@ -479,7 +479,7 @@ async fn a_standby_s_record_becomes_a_controller_s_only_under_a_controller_s_che
 async fn a_renewal_is_refused_by_the_operation_s_own_reads() {
     let (_dir, store, seam) = env().await;
     let n1 = n("n1");
-    let r = seam.member_renew(&n1).await;
+    let r = seam.member_renew(&n1, crate::Proof::default()).await;
     assert!(refused_with(&r, "there is no node n1"), "{r:?}");
     standby(&store, "n1", "tpm").await;
     let id = record(&store, "n1", MemberKind::NonVoting, MemberState::Ready).await;
@@ -506,17 +506,20 @@ async fn a_renewal_is_refused_by_the_operation_s_own_reads() {
         ),
     ] {
         put(&store, node_key("n1"), value).await;
-        let r = seam.member_renew(&n1).await;
+        let r = seam.member_renew(&n1, crate::Proof::default()).await;
         assert!(refused_with(&r, words), "{words}: {r:?}");
         assert_eq!(record_bytes(&store, id).await, before, "{words}");
     }
     standby(&store, "n1", "tpm").await;
-    let (same, r) = seam.member_renew(&n1).await.unwrap();
+    let (same, r) = seam
+        .member_renew(&n1, crate::Proof::default())
+        .await
+        .unwrap();
     assert_eq!((same, r.state), (id, MemberState::Removing));
     // A controller's record.
     standby(&store, "n2", "tpm").await;
     record(&store, "n2", MemberKind::Controller, MemberState::Learner).await;
-    let r = seam.member_renew(&n("n2")).await;
+    let r = seam.member_renew(&n("n2"), crate::Proof::default()).await;
     assert!(
         matches!(
             r,
@@ -541,7 +544,9 @@ async fn the_wait_is_ended_through_the_operation_with_the_mark_s_by() {
         by: Some(by.clone()),
         drop_report_time: false,
     };
-    let r = seam.member_end_wait(&n("n1"), id, ending.clone()).await;
+    let r = seam
+        .member_end_wait(&n("n1"), id, ending.clone(), crate::Proof::default())
+        .await;
     assert!(
         matches!(
             r,
@@ -560,7 +565,10 @@ async fn the_wait_is_ended_through_the_operation_with_the_mark_s_by() {
     )
     .await
     .unwrap();
-    let (record, mark) = seam.member_end_wait(&n("n1"), id, ending).await.unwrap();
+    let (record, mark) = seam
+        .member_end_wait(&n("n1"), id, ending, crate::Proof::default())
+        .await
+        .unwrap();
     assert_eq!(record.state, MemberState::Removed);
     assert_eq!((mark.how, mark.by.clone()), (How::Forgotten, Some(by)));
     let members = torngat_members::read(&store).await.unwrap();
@@ -630,7 +638,9 @@ async fn the_wait_is_not_ended_while_a_record_cannot_be_read() {
         by: None,
         drop_report_time: false,
     };
-    let r = seam.member_end_wait(&n("n1"), id, ending).await;
+    let r = seam
+        .member_end_wait(&n("n1"), id, ending, crate::Proof::default())
+        .await;
     assert!(
         matches!(&r, Err(OpError::Refused(m)) if m.contains("cannot be read")),
         "{r:?}"
@@ -676,7 +686,9 @@ async fn the_wait_is_not_ended_for_a_node_with_two_current_records() {
         by: None,
         drop_report_time: false,
     };
-    let r = seam.member_end_wait(&n("n1"), id, ending).await;
+    let r = seam
+        .member_end_wait(&n("n1"), id, ending, crate::Proof::default())
+        .await;
     assert!(
         matches!(&r, Err(OpError::Refused(m)) if m.contains("more than one member record")),
         "{r:?}"
@@ -854,7 +866,10 @@ async fn a_serving_program_names_the_administrator_of_a_forced_end() {
         by: Some(anyone.clone()),
         drop_report_time: false,
     };
-    let (_, mark) = seam.member_end_wait(&n("n1"), id, ending).await.unwrap();
+    let (_, mark) = seam
+        .member_end_wait(&n("n1"), id, ending, crate::Proof::default())
+        .await
+        .unwrap();
     assert_eq!((mark.how, mark.by), (How::Forced, Some(anyone)));
     store.shutdown().await.unwrap();
 }

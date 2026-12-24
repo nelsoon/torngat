@@ -38,9 +38,10 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_api::node::{MemberKind, MemberState};
-use torngat_store::{Key, KeyError, NodeId, Precondition, Prefix, Store, StoreError};
+use torngat_pki::admin::AdminFingerprint;
+use torngat_store::{Condition, Key, KeyError, NodeId, Prefix, Store};
 
-use crate::author::{self, Author};
+use crate::proved::{self, PutError};
 use crate::{ATTEMPTS, FormatError, MemberError, bad_form, decode, format_error, record_key};
 
 /// The format version of a mark, of an administrator key or of nobody.
@@ -192,6 +193,16 @@ pub fn decode_mark(value: &[u8]) -> Result<Mark, FormatError> {
 /// be read is an error, and nothing is written over it. Returns the mark stored, and whether this
 /// call wrote it.
 pub async fn mark(store: &Store, id: NodeId, m: &Mark) -> Result<(Mark, bool), MemberError> {
+    mark_while(store, id, m, &[]).await
+}
+
+/// [`mark`], written while `proof`, what a request was decided from, holds.
+async fn mark_while(
+    store: &Store,
+    id: NodeId,
+    m: &Mark,
+    proof: &[Condition],
+) -> Result<(Mark, bool), MemberError> {
     let key = mark_key(id)?;
     let value = encode_mark(m).map_err(bad_form(WHAT, key.as_str()))?;
     let rkey = record_key(id)?;
@@ -209,14 +220,12 @@ pub async fn mark(store: &Store, id: NodeId, m: &Mark) -> Result<(Mark, bool), M
             let stored = decode_mark(&v.value).map_err(bad_form(WHAT, key.as_str()))?;
             return Ok((stored, false));
         }
-        match store
-            .put(key.clone(), value.clone(), Precondition::Absent)
-            .await
-        {
-            Ok(_) => return Ok((m.clone(), true)),
+        match proved::put(store, key.clone(), value.clone(), None, proof).await {
+            Ok(()) => return Ok((m.clone(), true)),
             // Another writer was first: its mark is read at the next attempt.
-            Err(StoreError::PreconditionFailed { .. }) => continue,
-            Err(e) => return Err(e.into()),
+            Err(PutError::Changed) => {}
+            Err(PutError::ProofMoved) => return Err(MemberError::ProofMoved),
+            Err(PutError::Store(e)) => return Err(e.into()),
         }
     }
     Err(MemberError::Contended)
@@ -258,11 +267,12 @@ fn node_key(node: &Name) -> Result<Key, KeyError> {
 /// is stamped more than [`REPORT_AHEAD_LIMIT`] ahead of `now`, its update time set to `now`; the
 /// rest of the record is kept as it is. Returns the time cleared: `None` without a record or with
 /// no such time (a registration meanwhile stamps one that is not ahead, which is kept). A record
-/// that does not decode is refused, and nothing is written over it.
+/// that does not decode is refused, and nothing is written over it. Written while `proof` holds.
 async fn clear_report_time(
     store: &Store,
     node: &Name,
     now: OffsetDateTime,
+    proof: &[Condition],
 ) -> Result<Option<OffsetDateTime>, MemberError> {
     let key = node_key(node)?;
     let unreadable = |_| bad_form(crate::Form::NodeRecord, key.as_str())(FormatError);
@@ -289,14 +299,12 @@ async fn clear_report_time(
             meta.insert("update_time".into(), rfc3339(now).into());
         }
         let value = serde_json::to_vec(&record).map_err(unreadable)?;
-        match store
-            .put(key.clone(), value, Precondition::Revision(v.revision))
-            .await
-        {
-            Ok(_) => return Ok(Some(ahead)),
+        match proved::put(store, key.clone(), value, Some(v.revision), proof).await {
+            Ok(()) => return Ok(Some(ahead)),
             // Written meanwhile (a registration): read again.
-            Err(StoreError::PreconditionFailed { .. }) => continue,
-            Err(e) => return Err(e.into()),
+            Err(PutError::Changed) => {}
+            Err(PutError::ProofMoved) => return Err(MemberError::ProofMoved),
+            Err(PutError::Store(e)) => return Err(e.into()),
         }
     }
     Err(MemberError::Contended)
@@ -366,7 +374,7 @@ pub async fn end_wait(
         now,
         drop_report_time: false,
     };
-    end_wait_as(store, node, id, ending).await
+    end_wait_as(store, node, id, ending, &[]).await
 }
 
 /// An administrator's end of a wait, as [`end_wait_as`] takes it: [`end_wait`]'s arguments, and
@@ -400,11 +408,16 @@ pub struct Ending {
 /// A refusal after the clear, or a mark that fails to be written, leaves the time cleared: the
 /// node is refused until it reports again, and a retry works. The time cleared is logged with
 /// `by`.
+///
+/// Each of the two writes is made only while `proof`, what the request was decided from, holds
+/// ([`MemberError::ProofMoved`]): the mark, which ends the wait, is never written for someone who
+/// lost the right to it after the clear. What is left then is the state above.
 pub async fn end_wait_as(
     store: &Store,
     node: &Name,
     id: NodeId,
     ending: Ending,
+    proof: &[Condition],
 ) -> Result<(crate::Record, Mark), MemberError> {
     let Ending {
         how,
@@ -463,7 +476,7 @@ pub async fn end_wait_as(
     let ahead = |r: &OffsetDateTime| far_ahead(*r, now);
     let mut reported = report_time(store, node).await?;
     if drop_report_time && reported.as_ref().is_some_and(ahead) {
-        if let Some(dropped) = clear_report_time(store, node, now).await? {
+        if let Some(dropped) = clear_report_time(store, node, now, proof).await? {
             tracing::info!(node = %node, member = id, dropped = %rfc3339(dropped),
                 by = %by.as_ref().map_or_else(|| "-".to_owned(), |b| b.to_string()),
                 "an administrator dropped the node's report time, stamped far ahead");
@@ -478,7 +491,7 @@ pub async fn end_wait_as(
         });
     }
     let time = after_report(now, reported);
-    match mark(store, id, &Mark { how, time, by }).await? {
+    match mark_while(store, id, &Mark { how, time, by }, proof).await? {
         (stored, true) => Ok((record, stored)),
         (stored, false) => Err(ended(&stored)),
     }

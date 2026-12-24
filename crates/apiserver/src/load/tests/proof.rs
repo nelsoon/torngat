@@ -3,6 +3,8 @@
 
 use std::time::Duration;
 
+use time::OffsetDateTime;
+use torngat_api::node::{MemberKind, MemberState};
 use torngat_api::tenancy::State as Life;
 use torngat_pki::admin::AdminFingerprint;
 use torngat_store::{Operation, Transaction};
@@ -36,9 +38,7 @@ const GONE_OPS_KEY: &str = "iam/gone/platform/providers/ops";
 const OPS_LAST_KEY: &str = "iam/platform/providerchange";
 const VOLUME_KEY: &str = "storage/orgs/acme/projects/web/volumes/v1";
 
-const FREEZES: &str = "/v1/platform/freezes";
-const WEB_FREEZE: &str = "holds/orgs/acme/projects/web";
-
+const FORCE: &str = "/v1/platform/nodes/n1:forceRemoveRole";
 const OTHER_KEY: AdminFingerprint = AdminFingerprint([9; 32]);
 
 fn admin_key(name: &str, fingerprint: AdminFingerprint) -> AdminKey {
@@ -857,6 +857,199 @@ async fn an_operation_is_decided_again_ten_times_at_most() {
         let list = at("platform/settings/adminkeys");
         e.gives_up(list, method, uri, body).await;
         assert_eq!(e.value(key).await, before, "{uri}");
+        e.store.shutdown().await.unwrap();
+    }
+}
+
+impl Env {
+    /// The node `n1`, a standby whose report is stamped at `reported`, and its member record, in
+    /// state `state`: its id.
+    async fn member(&self, state: MemberState, reported: OffsetDateTime) -> u64 {
+        let now = OffsetDateTime::now_utc();
+        let member = |node: &str, kind| torngat_members::NewMember {
+            node: Name::new(node).unwrap(),
+            kind,
+            address: Some("10.0.0.9:7445".parse().unwrap()),
+            spki_sha256: "cd".repeat(32),
+        };
+        let first = member("c0", MemberKind::Controller);
+        torngat_members::init_first(&self.store, first, now)
+            .await
+            .unwrap();
+        let rfc3339 = &time::format_description::well_known::Rfc3339;
+        let tpm = json!({"required": false});
+        self.put("platform/settings/tpm", tpm).await;
+        let node = json!({
+            "metadata": {"name": "n1", "scope": Scope::Platform, "uid": Uuid::from_u128(1)},
+            "spec": {"roles": ["standby-controller"], "peer_address": "10.0.0.9:7445"},
+            "status": {"phase": "active", "membership": {},
+                "membership_time": reported.format(rfc3339).unwrap()},
+        });
+        self.put(NODE_KEY, node).await;
+        let identity = json!({
+            "spki_sha256": "cd".repeat(32), "key_storage": "file", "node_uid": Uuid::from_u128(1),
+            "issue_time": "2026-12-01T00:00:00Z", "not_after": "2027-12-01T00:00:00Z",
+        });
+        self.put(IDENTITY_KEY, identity).await;
+        let made = member("n1", MemberKind::NonVoting);
+        let id = torngat_members::create(&self.store, &made, now)
+            .await
+            .unwrap();
+        let from = [MemberState::Adding];
+        let set = torngat_members::set_state(&self.store, id, &from, state, now);
+        set.await.unwrap();
+        id
+    }
+}
+
+/// The three requests that change a member record or end the wait for one, decided before their
+/// caller's role or key went: nothing is written. With it still there, another's changed meanwhile,
+/// they do it. Forgetting is a key's alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_request_decided_before_its_grant_went_writes_nothing() {
+    let olga = || As::operator("olga");
+    let ours = admin_key("test", testing::admin_key().1);
+    let other = admin_key("other", OTHER_KEY);
+    for (what, by_key) in [
+        ("renew", false),
+        ("renew", true),
+        ("force", false),
+        ("force", true),
+        ("forget", true),
+    ] {
+        let e = Env::new().await;
+        let now = OffsetDateTime::now_utc();
+        let state = match what {
+            "renew" => MemberState::Ready,
+            _ => MemberState::Removed,
+        };
+        let id = e.member(state, now).await;
+        let (uri, body) = match what {
+            "renew" => ("/v1/platform/members/n1:renew", json!({})),
+            "force" => (FORCE, json!({"role": "standby-controller", "member": id})),
+            _ => ("/v1/platform/members/n1:forget", json!({"member": id})),
+        };
+        let asked: Asked = ("POST", uri, body, NODE_KEY);
+        let stored = async || {
+            let mut found = Vec::new();
+            for key in [
+                torngat_members::record_key(id).unwrap(),
+                torngat_members::cleared::mark_key(id).unwrap(),
+            ] {
+                found.push(e.store.get(&key).await.unwrap().map(|v| v.value));
+            }
+            found
+        };
+        let before = stored().await;
+        let what = format!("{what}, by a key: {by_key}");
+        if by_key {
+            let write = async |keys: Vec<AdminKey>| {
+                testing::write_keys(&e.store, &AdminKeys::new(keys).unwrap()).await;
+            };
+            let removed = async || write(vec![other.clone()]).await;
+            let (status, body) = e.call_then(Roles::default(), asked.clone(), removed).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{what}: {body}");
+            assert_eq!(stored().await, before, "{what}");
+            write(vec![ours.clone()]).await;
+            // A refusal is from a list kept for a second.
+            e.st.admin_keys.forget().await;
+            let added = async || write(vec![ours.clone(), other.clone()]).await;
+            let (status, body) = e.call_then(Roles::default(), asked, added).await;
+            assert_eq!(status, StatusCode::OK, "{what}: {body}");
+        } else {
+            let admin = e.grant(&Scope::Platform, "platform.admin", "olga").await;
+            let taken = async || e.revoke(&Scope::Platform, &admin).await;
+            let (status, body) = e.call_then(olga(), asked.clone(), taken).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {body}");
+            assert_eq!(stored().await, before, "{what}");
+            e.grant(&Scope::Platform, "platform.admin", "olga").await;
+            let moved = async || e.moves(&Scope::Platform, Vec::new()).await;
+            let (status, body) = e.call_then(olga(), asked, moved).await;
+            assert_eq!(status, StatusCode::OK, "{what}: {body}");
+        }
+        assert_ne!(stored().await, before, "{what}");
+        e.store.shutdown().await.unwrap();
+    }
+}
+
+/// The end of a wait writes twice when it drops the node's report time, and the second write, the
+/// mark, rests on the decision as the first does: a role taken away between them leaves the time
+/// cleared and no mark. The same request of someone who has the right then ends the wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_taken_away_before_the_mark_leaves_the_wait_open() {
+    let e = Env::new().await;
+    let far = OffsetDateTime::now_utc() + time::Duration::days(365);
+    let id = e.member(MemberState::Removed, far).await;
+    let mark = torngat_members::cleared::mark_key(id).unwrap();
+    let time = async || {
+        let node = e.value(NODE_KEY).await.unwrap();
+        let node: Value = serde_json::from_slice(&node).unwrap();
+        node["status"].get("membership_time").cloned()
+    };
+    let role = "standby-controller";
+    let body = json!({"role": role, "member": id, "drop_report_time": true});
+    let before = time().await;
+    assert!(before.is_some());
+    // Taken away before the first write: the time stays too.
+    let admin = e.grant(&Scope::Platform, "platform.admin", "olga").await;
+    let taken = async || e.revoke(&Scope::Platform, &admin).await;
+    let asked = ("POST", FORCE, body.clone(), NODE_KEY);
+    let (status, said) = e.call_then(As::operator("olga"), asked, taken).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{said}");
+    assert_eq!(time().await, before);
+    let admin = e.grant(&Scope::Platform, "platform.admin", "olga").await;
+    let (cleared, go) = e.store.pause_after_next_put(at(NODE_KEY));
+    let meanwhile = async {
+        cleared.await.unwrap();
+        e.revoke(&Scope::Platform, &admin).await;
+        drop(go);
+    };
+    let asked = ("POST", FORCE, body.clone());
+    let answer = e.call_beside(As::operator("olga"), asked, meanwhile);
+    let (status, said) = answer.await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{said}");
+    assert_eq!(time().await, None);
+    assert!(e.store.get(&mark).await.unwrap().is_none());
+    e.grant(&Scope::Platform, "platform.admin", "olga").await;
+    let (status, _, said) = e.call(As::operator("olga"), "POST", FORCE, body).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    let stored = e.store.get(&mark).await.unwrap().unwrap();
+    let stored: Value = serde_json::from_slice(&stored.value).unwrap();
+    assert_eq!(stored["how"], "forced");
+    e.store.shutdown().await.unwrap();
+}
+
+/// The end of a node's removal (`Node.Remove`) takes no proof: it follows a commit that did, the node
+/// decommissioned, or, where only the identity is left, the delete of the absent record. A role taken
+/// away before that commit removes nothing; after it, the removal is ended.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_is_removed_only_after_a_proved_commit() {
+    for recorded in [true, false] {
+        let e = Env::enrolled().await;
+        if !recorded {
+            e.delete(NODE_KEY).await;
+        }
+        let left = async || [e.value(NODE_KEY).await, e.value(IDENTITY_KEY).await];
+        let before = left().await;
+        let admin = e.grant(&Scope::Platform, "platform.admin", "olga").await;
+        let taken = async || e.revoke(&Scope::Platform, &admin).await;
+        let asked = ("DELETE", NODE, json!({}), NODE_KEY);
+        let (status, body) = e.call_then(As::operator("olga"), asked, taken).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{recorded}: {body}");
+        assert_eq!(left().await, before, "{recorded}");
+        let admin = e.grant(&Scope::Platform, "platform.admin", "olga").await;
+        let (committed, go) = e.store.pause_after_next_put(at(NODE_KEY));
+        let meanwhile = async {
+            committed.await.unwrap();
+            assert!(e.value(IDENTITY_KEY).await.is_some());
+            e.revoke(&Scope::Platform, &admin).await;
+            drop(go);
+        };
+        let asked = ("DELETE", NODE, json!({}));
+        let answer = e.call_beside(As::operator("olga"), asked, meanwhile);
+        let (status, body) = answer.await;
+        assert_eq!(status, StatusCode::OK, "{recorded}: {body}");
+        assert_eq!(left().await, [None, None], "{recorded}");
         e.store.shutdown().await.unwrap();
     }
 }

@@ -387,7 +387,7 @@ fn seam_member_operations_encode_as_known_answers() {
         kind: Some(v1::MemberKind::NonVoting.into()),
         by_sha256: Some(vec![9]),
         drop_report_time: true,
-        ..Default::default()
+        proof: None,
     };
     assert_eq!(
         end.encode_to_vec(),
@@ -758,4 +758,34 @@ fn seam_proof_encodes_as_known_answers() {
         kind: Some(v1::op_failure::Kind::ProofMoved(v1::Unit {})),
     };
     assert_eq!(moved.encode_to_vec(), [0x7a, 0]);
+}
+
+/// Protocol 14 (#556 R3-5e): the encoding of what a request was decided from in `Members.Renew` and
+/// `Members.EndWait`. Added beside the vectors above, which are never edited.
+#[test]
+fn seam_member_proof_encodes_as_known_answers() {
+    let proof = || {
+        Some(v1::Proof {
+            conditions: vec![v1::Condition {
+                key: "a".into(),
+                kind: Some(v1::condition::Kind::Absent(v1::Unit {})),
+            }],
+        })
+    };
+    let bytes = [0x0a, 5, 0x0a, 1, b'a', 0x1a, 0]; // conditions[0] { key, absent {} }
+    let renew = v1::MemberRenewRequest {
+        node: "n".into(),
+        proof: proof(),
+    };
+    let mut want = vec![0x0a, 1, b'n', 0x12, 7]; // node, proof
+    want.extend(bytes);
+    assert_eq!(renew.encode_to_vec(), want);
+    let end = v1::MemberEndWaitRequest {
+        id: 2,
+        proof: proof(),
+        ..Default::default()
+    };
+    let mut want = vec![0x10, 2, 0x3a, 7]; // id, proof
+    want.extend(bytes);
+    assert_eq!(end.encode_to_vec(), want);
 }

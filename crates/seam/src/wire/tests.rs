@@ -280,6 +280,7 @@ fn member_refusals() -> Vec<torngat_members::MemberError> {
             | MemberError::Restore(_)
             | MemberError::Recover(_)
             | MemberError::Key(_)
+            | MemberError::ProofMoved
             | MemberError::Store(_) => panic!("not a refusal: {e:?}"),
         }
     }
@@ -1262,7 +1263,7 @@ mod members {
     use torngat_pki::admin::AdminFingerprint;
 
     use super::*;
-    use crate::{AdminKey, AdminKeys, EndWait};
+    use crate::{AdminKey, AdminKeys, EndWait, Proof};
 
     fn n(s: &str) -> Name {
         Name::new(s).expect("name")
@@ -1349,8 +1350,12 @@ mod members {
                         by,
                         drop_report_time,
                     };
-                    let (node, id, back) = round((n("n2"), 5u64, ending.clone()));
+                    let at = super::key("a");
+                    let proof = || Proof::new(vec![Condition::Absent { key: at.clone() }]);
+                    let sent = (n("n2"), 5u64, ending.clone(), proof());
+                    let (node, id, back, held) = round(sent);
                     assert_eq!((node, id), (n("n2"), 5));
+                    assert_eq!(held.conditions(), proof().conditions());
                     assert_eq!(format!("{back:?}"), format!("{ending:?}"));
                 }
             }
@@ -1438,14 +1443,21 @@ mod members {
             kind: None,
             by_sha256: None,
             drop_report_time: false,
-            by_person: None,
+            proof: Some(v1::Proof::default()),
         };
-        let named = |label: &str, uid| {
-            let label = label.into();
-            Some(v1::PersonAuthor { label, uid })
+        type End = (Name, u64, EndWait, crate::Proof);
+        assert!(End::from_wire(end.clone()).is_ok());
+        let renew = |proof| v1::MemberRenewRequest {
+            node: "n1".into(),
+            proof,
         };
-        assert!(<(Name, u64, EndWait)>::from_wire(end.clone()).is_ok());
+        assert!(<(Name, crate::Proof)>::from_wire(renew(end.proof.clone())).is_ok());
+        assert!(refused_as::<(Name, crate::Proof)>(renew(None)));
         for wrong in [
+            v1::MemberEndWaitRequest {
+                proof: None,
+                ..end.clone()
+            },
             v1::MemberEndWaitRequest {
                 how: 0,
                 ..end.clone()
@@ -1484,10 +1496,7 @@ mod members {
                 ..end.clone()
             },
         ] {
-            assert!(
-                refused_as::<(Name, u64, EndWait)>(wrong.clone()),
-                "{wrong:?}"
-            );
+            assert!(refused_as::<End>(wrong.clone()), "{wrong:?}");
         }
         let admin = |name: &str, b: u8| v1::AdminKey {
             name: name.into(),

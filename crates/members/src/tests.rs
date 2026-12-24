@@ -357,7 +357,7 @@ async fn a_standby_becomes_a_controller_only_once_it_holds_a_copy() {
     );
     // A controller's membership is not renewed.
     assert!(matches!(
-        renew(&s, &name("n1"), at(6)).await,
+        renew(&s, &name("n1"), at(6), &[]).await,
         Err(MemberError::Controller(i)) if i == id
     ));
     // A controller already, the first member (a voter), one being removed, a removed one.
@@ -2300,6 +2300,7 @@ fn every_member_error_is_sorted_as_a_refusal_or_not() {
             error: FormatError,
         },
         MemberError::Duplicate(node.clone()),
+        MemberError::ProofMoved,
         MemberError::Contended,
         MemberError::AddressFixed {
             id,
@@ -2389,6 +2390,7 @@ fn every_member_error_is_sorted_as_a_refusal_or_not() {
             | MemberError::Restore(_)
             | MemberError::Recover(_)
             | MemberError::Key(_)
+            | MemberError::ProofMoved
             | MemberError::Store(_) => (false, false),
         };
         assert_eq!((e.is_refusal(), e.renewal_refusal()), sorted, "{e:?}");

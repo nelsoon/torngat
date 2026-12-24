@@ -148,10 +148,12 @@ impl Client {
     }
 
     /// `Members.Renew`, as [`crate::Seam::member_renew`]: the record's id and the record.
-    pub async fn member_renew(&self, node: &Name) -> Result<(NodeId, Record), OpError> {
-        let request = v1::NodeRequest {
-            node: node.as_str().to_owned(),
-        };
+    pub async fn member_renew(
+        &self,
+        node: &Name,
+        proof: Proof,
+    ) -> Result<(NodeId, Record), OpError> {
+        let request = (node.clone(), proof).to_wire();
         self.operation(
             request,
             |mut rpc, r| async move { rpc.members_renew(r).await },
@@ -186,8 +188,9 @@ impl Client {
         node: &Name,
         id: NodeId,
         ending: EndWait,
+        proof: Proof,
     ) -> Result<(Record, Mark), OpError> {
-        let request = (node.clone(), id, ending).to_wire();
+        let request = (node.clone(), id, ending, proof).to_wire();
         self.operation(request, |mut rpc, r| async move {
             rpc.members_end_wait(r).await
         })

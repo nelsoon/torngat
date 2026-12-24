@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use super::operations::answer;
 use super::{Wire, WireError, refused, required, unknown};
-use crate::{AdminKey, AdminKeys, EndWait, OpError};
+use crate::{AdminKey, AdminKeys, EndWait, OpError, Proof};
 
 /// A key's fingerprint: exactly 32 bytes, or refused.
 impl Wire for AdminFingerprint {
@@ -219,12 +219,26 @@ impl Wire for (NodeId, SocketAddr) {
     }
 }
 
-/// `Members.EndWait`: the node, the record's id and the end (`by` the serving program's word).
-impl Wire for (Name, NodeId, EndWait) {
+/// `Members.Renew`: the node, and what the request was decided from (which must be set).
+impl Wire for (Name, Proof) {
+    type Message = v1::MemberRenewRequest;
+    fn to_wire(self) -> v1::MemberRenewRequest {
+        v1::MemberRenewRequest {
+            node: self.0.to_wire(),
+            proof: Some(self.1.to_wire()),
+        }
+    }
+    fn from_wire(m: v1::MemberRenewRequest) -> Result<Self, WireError> {
+        Ok((Name::from_wire(m.node)?, required(m.proof, "a proof")?))
+    }
+}
+
+/// `Members.EndWait`: the node, the record's id, the end (`by` the serving program's word), and what
+/// the request was decided from (which must be set).
+impl Wire for (Name, NodeId, EndWait, Proof) {
     type Message = v1::MemberEndWaitRequest;
     fn to_wire(self) -> v1::MemberEndWaitRequest {
-        let (node, id, e) = self;
-        let (by_sha256, by_person) = by_to_wire(e.by);
+        let (node, id, e, proof) = self;
         v1::MemberEndWaitRequest {
             node: node.to_wire(),
             id,
@@ -232,7 +246,7 @@ impl Wire for (Name, NodeId, EndWait) {
             kind: e.kind.map(Wire::to_wire),
             by_sha256,
             drop_report_time: e.drop_report_time,
-            by_person,
+            proof: Some(proof.to_wire()),
         }
     }
     fn from_wire(m: v1::MemberEndWaitRequest) -> Result<Self, WireError> {
@@ -245,6 +259,7 @@ impl Wire for (Name, NodeId, EndWait) {
                 by: by_from_wire(m.by_sha256, m.by_person)?,
                 drop_report_time: m.drop_report_time,
             },
+            required(m.proof, "a proof")?,
         ))
     }
 }

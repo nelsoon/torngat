@@ -37,7 +37,7 @@ use torngat_members::cleared::{Ending, How, Mark};
 use torngat_members::{Author, MemberError, Record};
 use torngat_store::{Key, NodeId, Store};
 
-use super::OpError;
+use super::{OpError, Proof};
 
 /// An administrator's end of the wait for a removed member record, as `Members.EndWait` takes it:
 /// `torngat_members::cleared::Ending` without its time, which the controller program stamps.
@@ -166,18 +166,20 @@ pub async fn mark_member_removing(
 /// (`torngat_members::renew`). Checked on its own reads, by the API's rules
 /// (`torngat_members::admit::renewable`): a node that is there, not being removed, holds the role
 /// `standby-controller`, has no controller's record, reports its membership, and would pass the
-/// grant's checks now. The record's id and the record as written.
+/// grant's checks now. Written while `proof` holds ([`OpError::ProofMoved`]). The record's id and
+/// the record as written.
 pub async fn renew_member(
     store: &Store,
     node: &Name,
     now: OffsetDateTime,
+    proof: &Proof,
 ) -> Result<(NodeId, Record), OpError> {
     let Some(n) = read_node(store, node).await? else {
         return Err(OpError::Refused(format!("there is no node {node}")));
     };
     let members = torngat_members::read(store).await?;
     admit::renewable(store, &n, &members).await?;
-    Ok(torngat_members::renew(store, node, now).await?)
+    Ok(torngat_members::renew(store, node, now, proof.conditions()).await?)
 }
 
 /// `Members.SetAddress`: member record `id`'s peer address set to `address` (only while it is
@@ -230,13 +232,16 @@ pub async fn make_member_controller(
 /// (`torngat_members::cleared::end_wait_as`, which reads the members and the node's report time
 /// itself and refuses from that one view). A member record of the node that cannot be read, or two
 /// current ones, decide nothing: refused ([`OpError::Refused`], with the error's text), not an
-/// internal error. The record and the mark as stored.
+/// internal error. Each of its writes, the report time cleared (when asked) and the mark, is made
+/// while `proof` holds: [`OpError::ProofMoved`] after the first leaves the time cleared and no mark,
+/// which is safe, and the same end asked again finishes it. The record and the mark as stored.
 pub async fn end_member_wait(
     store: &Store,
     node: &Name,
     id: NodeId,
     ending: EndWait,
     now: OffsetDateTime,
+    proof: &Proof,
 ) -> Result<(Record, Mark), OpError> {
     let EndWait {
         how,
@@ -251,7 +256,7 @@ pub async fn end_member_wait(
         now,
         drop_report_time,
     };
-    torngat_members::cleared::end_wait_as(store, node, id, ending)
+    torngat_members::cleared::end_wait_as(store, node, id, ending, proof.conditions())
         .await
         .map_err(|e| match e {
             e @ (MemberError::Format { .. } | MemberError::Duplicate(_)) => {

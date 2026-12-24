@@ -428,7 +428,7 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
     ),
     (
         "crates/members/src/cleared.rs",
-        "mark",
+        "mark_while",
         &[Controller, Op("Members.*")],
     ),
     (
@@ -522,11 +522,17 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
     ("crates/members/src/lib.rs", "restore", &[Controller]),
     ("crates/members/src/lib.rs", "set_first", &[Controller]),
     ("crates/members/src/peerkeys.rs", "pin", &[Controller]),
-    // The write of the operations that rest on a request's decision (#556).
+    // The write of the operations that rest on a request's decision (#556), and of a member record's
+    // state and a cleared mark for whoever writes one.
     (
         "crates/members/src/proved.rs",
         "put",
-        &[Op("Level.Hold"), Op("Node.RenewalToken")],
+        &[
+            Controller,
+            Op("Level.Hold"),
+            Op("Members.*"),
+            Op("Node.RenewalToken"),
+        ],
     ),
     (
         "crates/members/src/recovery.rs",

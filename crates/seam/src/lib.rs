@@ -1399,13 +1399,18 @@ impl Seam {
     }
 
     /// `Members.Renew` ([`operations::renew_member`]): the record's id and the record as written.
-    pub async fn member_renew(&self, node: &Name) -> Result<(NodeId, Record), OpError> {
+    pub async fn member_renew(
+        &self,
+        node: &Name,
+        proof: Proof,
+    ) -> Result<(NodeId, Record), OpError> {
         self.may_operate("MembersRenew")?;
         match &self.form {
             Form::Here(h) => {
-                operations::renew_member(&h.store, node, OffsetDateTime::now_utc()).await
+                self.may_rest_on(&proof)?;
+                operations::renew_member(&h.store, node, OffsetDateTime::now_utc(), &proof).await
             }
-            Form::There(c) => c.member_renew(node).await,
+            Form::There(c) => c.member_renew(node, proof).await,
         }
     }
 
@@ -1449,14 +1454,16 @@ impl Seam {
         node: &Name,
         id: NodeId,
         ending: EndWait,
+        proof: Proof,
     ) -> Result<(Record, Mark), OpError> {
         self.may_operate("MembersEndWait")?;
         match &self.form {
             Form::Here(h) => {
+                self.may_rest_on(&proof)?;
                 let now = OffsetDateTime::now_utc();
-                operations::end_member_wait(&h.store, node, id, ending, now).await
+                operations::end_member_wait(&h.store, node, id, ending, now, &proof).await
             }
-            Form::There(c) => c.member_end_wait(node, id, ending).await,
+            Form::There(c) => c.member_end_wait(node, id, ending, proof).await,
         }
     }
 

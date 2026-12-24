@@ -210,7 +210,7 @@ service Operations {
   rpc BackupMake(BackupRequest) returns (stream BackupPart);
   rpc MembersCreate(MemberCreateRequest) returns (MemberIdAnswer);
   rpc MembersMarkRemoving(MemberKindRequest) returns (MemberRecordAnswer);
-  rpc MembersRenew(NodeRequest) returns (MemberRenewAnswer);
+  rpc MembersRenew(MemberRenewRequest) returns (MemberRenewAnswer);
   rpc MembersSetAddress(MemberAddressRequest) returns (MemberRecordAnswer);
   rpc MembersMakeController(MemberRequest) returns (MemberRecordAnswer);
   rpc MembersEndWait(MemberEndWaitRequest) returns (MemberEndWaitAnswer);
@@ -1170,6 +1170,11 @@ message MemberRequest {
   uint64 id = 1;
 }
 
+message MemberRenewRequest {
+  string node = 1;
+  Proof proof = 2;
+}
+
 message MemberEndWaitRequest {
   string node = 1;
   uint64 id = 2;
@@ -1179,15 +1184,9 @@ message MemberEndWaitRequest {
   // The administrator's key fingerprint (SHA-256, 32 bytes): public. Unset: none.
   optional bytes by_sha256 = 5;
   bool drop_report_time = 6;
-  // Who asked it, if not a key. Never with `by_sha256`.
-  optional PersonAuthor by_person = 7;
-}
-
-// A person who signed in (`torngat_members::Person`).
-message PersonAuthor {
-  string label = 1;
-  // Of the person's identity provider: 16 bytes.
-  bytes uid = 2;
+  // Of both its writes: the report time cleared, and the mark. `OpFailure.proof_moved` after the
+  // first leaves the time cleared and no mark.
+  Proof proof = 7;
 }
 
 // One administrator key: its label and its fingerprint (SHA-256, 32 bytes): public.

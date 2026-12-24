@@ -33,6 +33,7 @@ use torngat_members::admit::Grant;
 use torngat_members::{MemberError, Members, NewMember};
 use torngat_seam::OpError;
 
+use crate::auth::Authorized;
 use crate::handlers::{decode, name, node_key};
 use crate::{ApiError, AppState};
 
@@ -290,6 +291,7 @@ const RENEW: &str = ":renew";
 pub(crate) async fn renew(
     axum::extract::State(st): axum::extract::State<AppState>,
     axum::extract::Path(path): axum::extract::Path<String>,
+    by: &Authorized,
 ) -> Result<axum::Json<MemberStatus>, ApiError> {
     let Some(node) = path.strip_suffix(RENEW) else {
         return Err(ApiError::NotFound("resource".into()));
@@ -308,7 +310,8 @@ pub(crate) async fn renew(
     torngat_members::admit::renewable(&st.seam, &found, &members)
         .await
         .map_err(refusal)?;
-    let (id, r) = st.seam.member_renew(&n).await.map_err(|e| match e {
+    let ask = |proof| st.seam.member_renew(&n, proof);
+    let (id, r) = by.operate(ask).await?.map_err(|e| match e {
         OpError::Member(MemberError::State { id, .. }) => ApiError::FailedPrecondition(format!(
             "member {id} of node {n} is already being removed (a renewal, or its role taken \
                  away, under way): try again once it has ended"
@@ -2001,7 +2004,10 @@ mod tests {
             follow_roles(&st, &n1, None).await.map(drop)
         ));
         trace.push(record_of(&store).await);
-        let renewed = st.seam.member_renew(&n1).await;
+        let renewed = st
+            .seam
+            .member_renew(&n1, torngat_seam::Proof::default())
+            .await;
         trace.push(format!(
             "{:?}",
             renewed.map(|(id, r)| (id, r.kind, r.state, r.address))

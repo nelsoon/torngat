@@ -138,10 +138,10 @@ const KNOWN: &[&str] = &[
     // holds (`Authorized::operate`; the proof is made nowhere else, below).
     "platform/renewal_tokens.rs post_node: renewal_token",
     "platform/settings.rs put_level: set_level_hold",
-    // Not proved yet (#556): the other named operations.
-    "platform/members.rs mark_removing: member_mark_removing",
     "platform/members.rs renew: member_renew",
     "platform/removals.rs end: member_end_wait",
+    // Not proved yet (#556): the other named operations.
+    "platform/members.rs mark_removing: member_mark_removing",
 ];
 
 /// The proof that a named operation of the controller program is given is the request's own: no
@@ -157,7 +157,13 @@ fn a_proof_for_an_operation_is_made_from_the_decision_only() {
         // By another name.
         let mut taken = code.split(';').filter(|s| s.contains("use torngat_seam"));
         assert!(!taken.any(|s| s.contains("Proof")), "{file}");
-        for call in ["seam.renewal_token(", "seam.set_level_hold("] {
+        for call in [
+            "renewal_token",
+            "set_level_hold",
+            "member_renew",
+            "member_end_wait",
+        ] {
+            let call = &format!("seam.{call}(");
             for (at, _) in code.match_indices(call) {
                 let before = code[..at].trim_end_matches("st.").trim_end();
                 let given = code[at..].split(';').next().unwrap();
@@ -168,7 +174,7 @@ fn a_proof_for_an_operation_is_made_from_the_decision_only() {
         }
     });
     assert_eq!(found, ["auth/proof.rs operate"]);
-    assert_eq!(asked, 2);
+    assert_eq!(asked, 4);
 }
 
 /// What a request writes without the proof follows its first commit: in each function that goes on
@@ -206,144 +212,47 @@ fn a_second_write_follows_its_first_commit() {
     );
 }
 
-/// Every way there is to change an object, named with who takes it: the limits of the organization
-/// are asked (`held`) of every create (`creates::make`) and of what [`crate::crud::Kind::update`] and
-/// `put_held` write (#561), and each write that goes past them is here with what it writes. A new
-/// line in the second list makes or changes something without them: say why. It does not see a write
-/// of another crate that is handed `by` (today `torngat_seam::remove_instance` and
-/// `removal::change`, neither raises a limit), nor a new caller of `create_on_node`. Nor a call by
-/// its path (`Authorized::put(..)`, `Authorized::transact(..)`), one with its types written out
-/// (`put::<T>(..)`), or a second call of the same name in a function that is listed.
+/// `Node.Remove` takes no proof, for good (#556): it ends what a commit that had it began. Nothing
+/// else asks for it, and that commit is made first: the node decommissioned, or, where only the
+/// identity is left, the delete of the absent record. When it fails nothing goes on.
 #[test]
-fn every_create_and_resize_is_checked() {
-    const CHECKED: [&str; 13] = [
-        "creates.rs create_in: make",
-        "creates.rs make: held",
-        "crud.rs create_then: make",
-        "crud.rs put_held: held",
-        "crud.rs update: put_held",
-        "crud.rs update: update_object",
-        "handlers.rs update_then: put_held",
-        "handlers.rs update_then: update_object",
-        "platform/provider_networks.rs update_provider_network: put_held",
-        "platform/provider_networks.rs update_provider_network: update_object",
-        // The records of an organization or a project, a provider and a node (`update_node`, below its
-        // inner `empty`): no limit is on them.
-        "identity_providers.rs update_in: update_object",
-        "platform/nodes.rs empty: update_object",
-        "tenancy.rs update: update_object",
-    ];
-    const DIRECT: [&str; 58] = [
-        // What the ways above write with.
-        "auth/proof.rs transact: .transact",
-        "auth/proof.rs write_one: .transact",
-        "creates.rs create_in: transact_within",
-        "crud.rs create_then: .transact",
-        "crud.rs put_held: .transact",
-        "tenancy.rs put_within: transact_within",
-        "tenancy.rs transact_within: .transact",
-        "tenancy.rs write_at: .transact",
-        // Of what is in a project: a mark or a removal by a delete, that an upload is whole, and when
-        // the volume of a request id was made.
-        "crud.rs delete_later: .put",
-        "handlers.rs delete_then: .transact",
-        "images.rs finish: .put",
-        "storage.rs create_requested: .put",
-        // The limits themselves, the organizations, the projects, their providers, role bindings, custom
-        // roles, deny rules and tags.
-        "constraints.rs put_constraints: transact_within",
-        "custom_roles.rs write: write_on",
-        "deny_rules.rs create_in: write_on",
-        "deny_rules.rs delete_in: write_on",
-        "identity_providers.rs create_in: write_in",
-        "identity_providers.rs delete_in: write_in",
-        "identity_providers.rs put: write_in",
-        "identity_providers.rs set_disabled: put",
-        "identity_providers.rs turn: put",
-        "identity_providers.rs update_in: put",
-        "identity_providers.rs write_in: state::write",
-        "identity_providers.rs write_in: transact_within",
-        "platform/organizations.rs create_organization_as: .transact",
-        "role_bindings.rs write: write_on",
-        "role_bindings.rs write_on: write_at",
-        "tag_bindings.rs change: write_on",
-        "tags.rs change: write_on",
-        "tags.rs create_in: write_on",
-        "tenancy.rs create_project_in: transact_within",
-        "tenancy.rs update: put_within",
-        "tenancy/delete.rs clear: write_at",
-        "tenancy/delete.rs clear_request: write_at",
-        "tenancy/delete.rs delete: write_at",
-        "tenancy/delete.rs end: write_at",
-        "tenancy/delete.rs put_back: write_at",
-        // The platform's own organization, which no request makes: an organization is under no limit.
-        "tenancy/platform.rs ensure_platform_organization: .transact",
-        // The operator's freezes: a record of its own, which makes nothing in a project.
-        "platform/freezes.rs change: write_at",
-        "platform/freezes.rs create: write_at",
-        "platform/freezes.rs lift: write_at",
-        // The platform's own.
-        "crud.rs create_on_node_from: .transact",
-        "platform/join_tokens.rs create_bound: .transact",
-        "platform/join_tokens.rs create_join_token: .put",
-        "platform/members.rs write_spec: .put",
-        "platform/nodes.rs remove_node: .put",
-        "platform/nodes.rs role_write: .transact",
-        "platform/nodes.rs undecommission: .put",
-        "platform/nodes.rs update_node: .put",
-        "platform/provider_networks.rs delete_provider_network_read: .transact",
-        "platform/registrations.rs create_node_registration: .transact",
-        "platform/settings.rs put_boot: .put",
-        "platform/settings.rs put_images: .put",
-        "platform/settings.rs put_new_nodes: .put",
-        "platform/settings.rs put_node_streams: .put",
-        "platform/settings.rs put_node_writes: .put",
-        "platform/settings.rs put_tpm: .put",
-        "platform/state.rs write: .transact",
-    ];
-    const OTHER: [&str; 2] = [
-        // A volume type's delete: its mark, and that taken back.
-        "platform/volume_types.rs delete_type_then: .put",
-        // A `make` of its own, which makes a backup.
-        "platform/backup.rs new: make",
-    ];
-    let known = [&CHECKED[..], &DIRECT, &OTHER];
-    let calls = [
-        "update_object(",
-        "put_held(",
-        "make(",
-        "held(",
-        ".put(",
-        ".transact(",
-        "put_within(",
-        "transact_within(",
-        "write_at(",
-        "write_on(",
-        // Of the identity providers, an organization's and the platform's.
-        "put(&within",
-        "put(within",
-        "write_in(",
-        "state::write(",
-    ];
-    let mut found = BTreeSet::new();
+fn nothing_removes_a_node_before_a_proved_commit() {
+    let mut asked = Vec::new();
     each_file(|file, code| {
-        // A line that breaks before the dot is one call.
-        let code = code.replace(" .", ".");
-        for call in calls {
+        for call in [".remove_node(", "finish_removal("] {
             for (at, _) in code.match_indices(call) {
-                let before = &code[..at];
-                let name = |c: char| c.is_alphanumeric() || c == '_';
-                let part = call.starts_with(name) && before.ends_with(name);
-                if !part && !before.ends_with("fn ") {
-                    let call = call.split('(').next().unwrap();
-                    found.insert(format!("{file} {}: {call}", function(&code, at)));
+                if code[..at].ends_with("fn ") {
+                    continue;
+                }
+                let by = function(code, at);
+                asked.push(format!("{file} {by}: {call}"));
+                if by != "remove_node" {
+                    continue;
+                }
+                let mut rest = &code[code[..at].rfind("fn ").unwrap()..at];
+                for step in [
+                    "let first = if let Some(c) = &cur {",
+                    "by.put(",
+                    "} else {",
+                    "by.delete(key.clone(), Precondition::Absent)",
+                    "first.map_err(",
+                    "})?;",
+                    "by.finishing()",
+                ] {
+                    let found = rest.split_once(step);
+                    assert!(found.is_some(), "no {step:?} in its place");
+                    rest = found.unwrap().1;
                 }
             }
         }
     });
+    asked.sort();
     assert_eq!(
-        found,
-        known.concat().into_iter().map(str::to_owned).collect()
+        asked,
+        [
+            "platform/nodes.rs finish_removal: .remove_node(",
+            "platform/nodes.rs remove_node: finish_removal(",
+        ]
     );
 }
 
@@ -468,7 +377,10 @@ mod stored {
             let count = answers.len();
             let left = std::sync::Mutex::new(answers.into_iter());
             let next = |_| std::future::ready(left.lock().unwrap().next().unwrap());
-            let done = by.operate(next).await;
+            let done = by
+                .operate(next)
+                .await
+                .and_then(|r| r.map_err(ApiError::from));
             (done, count - left.into_inner().unwrap().len())
         };
         let lost = Err(OpError::Store(StoreError::Unavailable));

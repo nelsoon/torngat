@@ -42,10 +42,9 @@ use torngat_api::join::CreateRenewalTokenRequest;
 use time::Duration;
 use torngat_api::compute::Instance;
 use torngat_api::node::{
-    FORCE_WAIT_DEFAULT_SECONDS, ForceRemoveRole, ForgetMember, MemberKind, MemberState,
-    MembershipReport, Node, RemovalHolder, Role, RoleRemoval, RoleRemovalList, WithdrawForce,
+    FORCE_WAIT_DEFAULT_SECONDS, ForceRemoveRole, ForgetMember, MemberState, MembershipReport, Node,
+    RemovalHolder, Role, RoleRemoval, RoleRemovalList, WithdrawForce,
 };
-use torngat_iam::Principal;
 use torngat_members::cleared::How;
 use torngat_members::removal::Removal;
 use torngat_members::{Author, MemberError, Members, removal};
@@ -93,19 +92,19 @@ pub(crate) async fn post_node(
 }
 
 /// `POST /v1/platform/members/{node}`: `{node}:forget` ([`forget`]), else the renewal's method
-/// (`super::members::renew`, unchanged).
+/// (`super::members::renew`).
 pub(crate) async fn post_member(
     State(st): State<AppState>,
     Path(path): Path<String>,
-    Extension(by): Extension<Principal>,
+    Extension(by): Extension<Authorized>,
     req: Request,
 ) -> Response {
     match path.strip_suffix(FORGET) {
         Some(node) => {
             let b = Json::<ForgetMember>::from_request(req, &st).await;
-            forget(&st, node, by, b).await.into_response()
+            forget(&st, node, &by, b).await.into_response()
         }
-        None => super::members::renew(State(st), Path(path))
+        None => super::members::renew(State(st), Path(path), &by)
             .await
             .into_response(),
     }
@@ -147,16 +146,13 @@ async fn force_remove_role(
     }
     match (req.role.member_kind(), req.member) {
         (Some(kind), Some(id)) => {
-            end(
-                st,
-                &n,
-                id,
-                How::Forced,
-                Some(kind),
-                by,
-                req.drop_report_time,
-            )
-            .await
+            let ending = EndWait {
+                how: How::Forced,
+                kind: Some(kind),
+                by: Some(author.1),
+                drop_report_time: req.drop_report_time,
+            };
+            end(st, &by, &n, id, ending).await
         }
         _ => {
             let wait = req.wait_seconds.unwrap_or(FORCE_WAIT_DEFAULT_SECONDS);
@@ -422,54 +418,42 @@ fn unreadable(key: &torngat_store::Key) -> RoleRemoval {
 async fn forget(
     st: &AppState,
     node: &str,
-    by: Principal,
+    by: &Authorized,
     b: Result<Json<ForgetMember>, JsonRejection>,
 ) -> Result<Json<RoleRemoval>, ApiError> {
-    let (by_name, key) = admin_keys::author(&by)?;
-    let asked = (by_name.to_string(), key.into());
+    let (_, key) = author(by.principal())?;
     let n = name("node", node)?;
     let req = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
-    end(
-        st,
-        &n,
-        req.member,
-        How::Forgotten,
-        None,
-        asked,
-        req.drop_report_time,
-    )
-    .await
+    let ending = EndWait {
+        how: How::Forgotten,
+        kind: None,
+        by: Some(key),
+        drop_report_time: req.drop_report_time,
+    };
+    end(st, by, &n, req.member, ending).await
 }
 
-/// Ends the wait for member `id` of node `n`, asked by `by`: `how`, `kind` and
-/// `drop_report_time` as `torngat_members::cleared::end_wait_as` takes them. The answer is the removal as it ended ([`removal::ended`]), with what the machine may
-/// still hold; the node's report is not read (only its stored time, by `end_wait_as`).
+/// Ends the wait for member `id` of node `n` as `ending` says (its `by` the administrator whose key
+/// the connection proved), while what let the request in holds. The answer is the removal as it
+/// ended ([`removal::ended`]), with what the machine may still hold; the node's report is not read
+/// (only its stored time, by `end_wait_as`).
 async fn end(
     st: &AppState,
+    by: &Authorized,
     n: &Name,
     id: torngat_store::NodeId,
-    how: How,
-    kind: Option<MemberKind>,
-    (by_name, by): Asked,
-    drop_report_time: bool,
+    ending: EndWait,
 ) -> Result<Json<RoleRemoval>, ApiError> {
-    let ending = EndWait {
-        how,
-        kind,
-        by: Some(by.clone()),
-        drop_report_time,
-    };
-    let (record, mark) = st
-        .seam
-        .member_end_wait(n, id, ending)
-        .await
-        .map_err(|e| match e {
-            OpError::Member(e) => ended_err(n, e),
-            e => e.into(),
-        })?;
-    tracing::info!(node = %n, member = id, how = how.token(), %by,
-        %by_name, drop_report_time,
+    let ask = |proof| st.seam.member_end_wait(n, id, ending.clone(), proof);
+    let (record, mark) = by.operate(ask).await?.map_err(|e| match e {
+        OpError::Member(e) => ended_err(n, e),
+        e => e.into(),
+    })?;
+    let by_name = by.principal().name();
+    let by = ending.by.as_ref().map(tracing::field::display);
+    tracing::info!(node = %n, member = id, how = ending.how.token(), by,
+        %by_name, drop_report_time = ending.drop_report_time,
         "the wait for a removed member was ended by an administrator: nothing was erased on its node");
     removal::ended(id, &record, &mark, None)
         .map(Json)
@@ -631,14 +615,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::testing::open_store(dir.path()).await;
         let st = crate::testing::state(&store, dir.path());
-        let app = || crate::testing::service_account(1);
-        let let_in = || Authorized::of(&st, app());
+        let by = || crate::auth::proof::of(&st, crate::testing::service_account(1));
         let member = sent(json!({"role": "controller", "member": 2}));
         let compute = sent(json!({"role": "compute", "number": 1}));
         for refused in [
-            force_remove_role(&st, "n1", let_in(), member).await,
-            force_remove_role(&st, "n1", let_in(), compute).await,
-            forget(&st, "n1", app(), sent(json!({"member": 2}))).await,
+            force_remove_role(&st, "n1", by(), member).await,
+            force_remove_role(&st, "n1", by(), compute).await,
+            forget(&st, "n1", &by(), sent(json!({"member": 2}))).await,
         ] {
             let e = refused.unwrap_err();
             assert!(matches!(e, ApiError::AdminKeyOnly), "{e:?}");

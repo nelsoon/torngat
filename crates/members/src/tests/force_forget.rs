@@ -269,7 +269,7 @@ async fn dropping_the_report_time_ends_the_wait_and_the_gate_waits_for_a_report(
             now,
             drop_report_time,
         };
-        let r = cleared::end_wait_as(&s, &name(n), id, ending(false)).await;
+        let r = cleared::end_wait_as(&s, &name(n), id, ending(false), &[]).await;
         assert!(
             matches!(r, Err(MemberError::ReportAhead { .. })),
             "{n}: {r:?}"
@@ -277,7 +277,7 @@ async fn dropping_the_report_time_ends_the_wait_and_the_gate_waits_for_a_report(
         assert_eq!(mark_value(&s, id).await, None, "{n}: nothing written");
         assert_eq!(cleared::report_time(&s, &name(n)).await.unwrap(), Some(far));
         // With the flag: the time cleared, the mark at `now`.
-        let (_, m) = cleared::end_wait_as(&s, &name(n), id, ending(true))
+        let (_, m) = cleared::end_wait_as(&s, &name(n), id, ending(true), &[])
             .await
             .unwrap();
         assert_eq!((m.how, m.time, m.by), (how, now, Some(admin("ab"))));
@@ -322,7 +322,7 @@ async fn dropping_the_report_time_keeps_a_time_not_far_ahead() {
             now,
             drop_report_time: true,
         };
-        let (_, m) = cleared::end_wait_as(&s, &name(n), id, ending)
+        let (_, m) = cleared::end_wait_as(&s, &name(n), id, ending, &[])
             .await
             .unwrap();
         assert_eq!(m.time, time, "{n}");

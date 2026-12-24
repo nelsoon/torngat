@@ -63,7 +63,7 @@ pub async fn post_node(
     // identity read: a node removed meanwhile gets no token, and one renewed meanwhile keeps its new
     // expiry. And only while what let the request in holds.
     let ask = |proof| st.seam.renewal_token(&n, rec.clone(), proof);
-    let replaced = by.operate(ask).await?;
+    let replaced = by.operate(ask).await??;
     tracing::info!(node = %n, expire_time = %rec.expire_time, replaced, "renewal token created");
     // The secret appears in this response only: never cache it.
     Ok((
