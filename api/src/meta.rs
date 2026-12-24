@@ -37,8 +37,8 @@ impl Cell {
     }
 }
 
-/// Metadata common to all objects. Fields marked *server-set* are ignored on create/update and
-/// filled by the platform.
+/// Metadata common to all objects. Fields marked *server-set* are filled by the platform,
+/// and refused at a create and at an update.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ObjectMeta {
     pub name: Name,

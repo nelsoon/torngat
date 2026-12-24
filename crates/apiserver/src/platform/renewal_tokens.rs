@@ -16,6 +16,7 @@ use torngat_api::node::{Node, NodePhase};
 use torngat_pki::RenewalToken;
 
 use crate::handlers::{body, decode, name, node_key};
+use crate::merge::Only;
 use crate::{ApiError, AppState};
 
 /// The custom method on a node: `{node}:renewalToken`.
@@ -27,13 +28,13 @@ const METHOD: &str = ":renewalToken";
 pub async fn post_node(
     State(st): State<AppState>,
     Path(path): Path<String>,
-    b: Result<Json<CreateRenewalTokenRequest>, JsonRejection>,
+    b: Result<Json<Only<CreateRenewalTokenRequest>>, JsonRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
     let Some(node) = path.strip_suffix(METHOD) else {
         return Err(ApiError::NotFound("resource".into()));
     };
     let n = name("node", node)?;
-    let req = body(b)?;
+    let Only(req) = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
     // `torngatd renew` refuses to run there: a token would only wait to expire.
     if st.seam.node() == Some(&n) {

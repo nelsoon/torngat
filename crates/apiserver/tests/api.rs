@@ -5357,6 +5357,8 @@ async fn renewal_tokens_are_made_for_enrolled_nodes_only_and_shown_once() {
         json!({"ttl_seconds": 1}),
         json!({"ttl_seconds": 99_999_999}),
         json!({"node": "n2"}),
+        // A list is not taken for the fields in their order.
+        json!([3600]),
     ] {
         let (s, v) = call(&e.app, "POST", T, Some(bad.clone()), true).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{bad} -> {v}");

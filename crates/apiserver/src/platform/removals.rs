@@ -56,6 +56,7 @@ use super::members::{logged, member_err, nodes};
 use super::node_records::NodeRecords;
 use crate::auth::Authorized;
 use crate::handlers::{body, name, node_key, query};
+use crate::merge::Only;
 use crate::{ApiError, AppState};
 
 /// The custom method on a node: `{node}:forceRemoveRole`.
@@ -83,7 +84,7 @@ pub(crate) async fn post_node(
             force_remove_role(&st, node, by, b).await.into_response()
         }
         None => {
-            let b = Json::<CreateRenewalTokenRequest>::from_request(req, &st).await;
+            let b = Json::<Only<CreateRenewalTokenRequest>>::from_request(req, &st).await;
             super::renewal_tokens::post_node(State(st), Path(path), b)
                 .await
                 .into_response()

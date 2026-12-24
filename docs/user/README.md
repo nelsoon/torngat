@@ -48,7 +48,8 @@ value), is refused with `400 INVALID_ARGUMENT` and one fixed message, `invalid r
 request takes (what was sent is not repeated)`: the answer repeats nothing you sent. Check the body against the
 request's form. The create of an object takes its `labels` and its `spec`: `metadata`, `status`, `etag` and `uid`, which
 the platform sets, are refused by name. To make an object from one you read, send its `spec`, and its `metadata.labels`
-as `labels`.
+as `labels`; for a role binding, leave out the `provider_uid` of its `principal` and its `role_uid`, which the platform
+sets too.
 
 To read something at least as new as a change you made, give `min_revision` with the `etag` the change answered,
 without its quotes: the answer then holds that change and everything before it. The `etag` is opaque: copy it as you

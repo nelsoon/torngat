@@ -276,7 +276,7 @@ pub struct InstanceStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<crate::Name>,
     /// The unique id of the node `node` names (#181), server-set: copied from that node's
-    /// record when the instance is placed, stripped from what a client sends, cleared with `node`. A reference is
+    /// record when the instance is placed, never taken from a client, cleared with `node`. A reference is
     /// to the node only while its record under that name holds this id: without it, or with
     /// another, the instance is on no node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
