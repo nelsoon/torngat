@@ -896,7 +896,7 @@ async fn one_search_for_who_names_a_provider_at_a_time() {
     e.given(&org(), "viewer", "vera").await;
     e.put_provider(true).await;
     let too_many = StatusCode::TOO_MANY_REQUESTS;
-    let search = e.st.loads.search(&Name::new("acme").unwrap()).unwrap();
+    let search = e.st.loads.search(&org()).unwrap();
     let (status, body) = e.delete_provider().await;
     assert_eq!(status, too_many, "{body}");
     assert!(body.contains("another delete"), "{body}");

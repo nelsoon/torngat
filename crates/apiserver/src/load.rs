@@ -63,8 +63,8 @@ pub struct Loads {
     sets: Arc<Semaphore>,
     key_sets: Arc<Semaphore>,
     given: Arc<Semaphore>,
-    /// The organizations being searched, [`SEARCHES`] at most.
-    search: Arc<Mutex<BTreeSet<Name>>>,
+    /// Whose role bindings are being searched: the platform, and [`SEARCHES`] organizations at most.
+    search: Arc<Mutex<BTreeSet<Option<Name>>>>,
     within: Duration,
     /// The damaged role bindings and roles logged since the time beside them.
     damaged: Arc<Mutex<(Instant, BTreeSet<String>)>>,
@@ -76,9 +76,9 @@ impl Default for Loads {
     }
 }
 
-/// A search of the organization `1`, until it is dropped.
+/// A search of the organization `1`, or of the platform, until it is dropped.
 #[derive(Debug)]
-pub(crate) struct SearchTurn(Arc<Mutex<BTreeSet<Name>>>, Name);
+pub(crate) struct SearchTurn(Arc<Mutex<BTreeSet<Option<Name>>>>, Option<Name>);
 
 impl Drop for SearchTurn {
     fn drop(&mut self) {
@@ -225,8 +225,9 @@ impl Loads {
             Scope::Organization { org } | Scope::Project { org, .. } => Some(org.clone()),
         };
         let mut searched = self.search.lock().unwrap_or_else(PoisonError::into_inner);
-        let free = searched.len() < SEARCHES && searched.insert(org.clone());
-        free.then(|| SearchTurn(self.search.clone(), org.clone()))
+        let organizations = searched.iter().flatten().count();
+        let free = (root.is_none() || organizations < SEARCHES) && searched.insert(root.clone());
+        free.then(|| SearchTurn(self.search.clone(), root))
     }
 
     /// Logs the role bindings a decision passed over, each at most once every [`DAMAGED_EVERY`],

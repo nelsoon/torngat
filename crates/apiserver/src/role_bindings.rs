@@ -405,8 +405,9 @@ const NAMED: usize = 10;
 /// How many rows one read of the search for them has.
 const SEARCH: usize = 500;
 
-/// The role bindings, on the organization `org` and in it, that `rests` on what is being deleted:
-/// their paths, one more than [`NAMED`] at most.
+/// The role bindings, on `root` and in it, that `rests` on what is being deleted: their paths, one
+/// more than [`NAMED`] at most. Of the platform's, only those on the platform itself: an
+/// organization's role bindings name its own providers alone.
 ///
 /// Not among them are those that cannot be read, as nobody can say what they name: how many is
 /// logged. Nor are those of an object that is gone or was made again, which give nothing.
@@ -415,12 +416,14 @@ const SEARCH: usize = 500;
 /// route that makes one there.
 async fn resting(
     st: &AppState,
-    org: &Name,
+    root: &Scope,
     rests: impl Fn(&BindingRecord) -> bool,
 ) -> Result<Vec<String>, ApiError> {
-    let root = Scope::Organization { org: org.clone() };
-    let below = Prefix::new("iam", ["orgs", org.as_str(), "projects"])
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let mut places = vec![given_on(root, "bindings")?];
+    if let Scope::Organization { org } = root {
+        let below = Prefix::new("iam", ["orgs", org.as_str(), "projects"]);
+        places.push(below.map_err(|e| ApiError::Internal(e.to_string()))?);
+    }
     let (mut found, mut damaged) = (Vec::new(), 0_u32);
     // The node of the last one found and, if it is there, what a role binding on it has as the
     // node's uid: the platform has none.
@@ -465,7 +468,7 @@ async fn resting(
         }
     }
     if damaged > 0 {
-        tracing::warn!(%org, damaged,
+        tracing::warn!(owner = %path(root), damaged,
             "role bindings that cannot be read do not hold back a delete");
     }
     Ok(found)
@@ -503,7 +506,7 @@ pub(crate) async fn none_names(
     uid: Uuid,
     what: &str,
 ) -> Result<(), ApiError> {
-    let found = searched(st, org, |b| match &b.principal {
+    let found = searched(st, root, |b| match &b.principal {
         Grantee::User(who) | Grantee::Group(who) => who.provider_uid == Some(uid),
         Grantee::ServiceAccount(_) => false,
     });
@@ -520,17 +523,17 @@ pub(crate) async fn none_names(
 /// [`resting`], in its turn.
 async fn searched(
     st: &AppState,
-    org: &Name,
+    root: &Scope,
     rests: impl Fn(&BindingRecord) -> bool,
 ) -> Result<Vec<String>, ApiError> {
-    let Some(_turn) = st.loads.search(org) else {
+    let Some(_turn) = st.loads.search(root) else {
         return Err(ApiError::TooSoon {
             why: "another delete is looking for the role bindings that rest on what it deletes"
                 .into(),
             wait: 1,
         });
     };
-    resting(st, org, rests).await
+    resting(st, root, rests).await
 }
 
 fn some_of(mut found: Vec<String>) -> String {
@@ -554,7 +557,8 @@ pub(crate) async fn none_gives(
     (role, uid): (&RoleName, Option<Uuid>),
     what: &str,
 ) -> Result<(), ApiError> {
-    let found = searched(st, org, |b| {
+    let root = Scope::Organization { org: org.clone() };
+    let found = searched(st, &root, |b| {
         b.role_owner == Some(RoleOwner::Organization)
             && b.role == *role
             && uid.is_none_or(|uid| b.role_uid == Some(uid))
@@ -563,7 +567,6 @@ pub(crate) async fn none_gives(
     if found.is_empty() {
         return Ok(());
     }
-    let root = Scope::Organization { org: org.clone() };
     let list = Permission::IamRoleBindingsList;
     let mut may_list = by.also(list, &root).await;
     // Not in one view with the decision, which a role binding found may have come after: both again,
@@ -713,7 +716,7 @@ async fn create_in(
     CreateRoleBindingRequest { spec }: CreateRoleBindingRequest,
 ) -> Result<Show<RoleBinding>, ApiError> {
     let gives = Gives::Role(spec.role.clone(), spec.role_owner);
-    authorized.giving(gives).await?;
+    authorized.giving(gives.clone()).await?;
     let uid = Uuid::now_v7();
     let key = binding_key(&on.of, &uid.to_string())?;
     for failed in 0..CAS_RETRIES {

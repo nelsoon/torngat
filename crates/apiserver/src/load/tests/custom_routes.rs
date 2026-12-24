@@ -297,17 +297,24 @@ async fn an_organization_s_search_holds_up_no_other() {
     e.makes(&new, READS).await;
     let theirs = format!("{theirs}/ops");
     let delete = async |uri: &str| e.says(Roles::default(), ("DELETE", uri, json!({}))).await;
-    let turn = |org: &str| e.st.loads.search(&Name::new(org).unwrap());
+    let turn = |org: &str| {
+        let org = Name::new(org).unwrap();
+        e.st.loads.search(&Scope::Organization { org })
+    };
     let ours = turn("acme").unwrap();
     assert!(turn("acme").is_none());
     refused(delete(OPS).await, 429, "another delete");
     assert_eq!(delete(&theirs).await.0, 200);
     e.makes(&new, READS).await;
     let others = ["a", "b", "c"].map(|org| turn(org).unwrap());
+    // The platform's is none of the four, and takes none of their places.
+    let platform = e.st.loads.search(&Scope::Platform).unwrap();
+    assert!(e.st.loads.search(&Scope::Platform).is_none());
     refused(delete(&theirs).await, 429, "another delete");
     drop(others);
+    let others = ["a", "b"].map(|org| turn(org).unwrap());
     assert_eq!(delete(&theirs).await.0, 200);
-    drop(ours);
+    drop((ours, others, platform));
     assert_eq!(delete(OPS).await.0, 200);
     e.store.shutdown().await.unwrap();
 }
