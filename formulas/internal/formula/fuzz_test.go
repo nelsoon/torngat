@@ -32,13 +32,10 @@ func FuzzFormula(f *testing.F) {
 		add(name, k)
 	}
 	f.Fuzz(func(t *testing.T, text string) {
-		start := time.Now()
-		// Much more than what it takes: a fuzzer runs beside others.
-		defer func() {
-			if took := time.Since(start); took > 3*time.Second {
-				t.Fatalf("took %s", took)
-			}
-		}()
+		// Much more than what it takes: a fuzzer runs beside others. It ends the process, as a formula
+		// that never comes back would only look like the end of the fuzzer's time.
+		late := time.AfterFunc(3*time.Second, func() { panic("no end after 3 s: " + text) })
+		defer late.Stop()
 		m, failed := v.make(text)
 		if failed != nil {
 			if failed.At != nil && (*failed.At < 0 || int(*failed.At) > utf8.RuneCountInString(text)) {
