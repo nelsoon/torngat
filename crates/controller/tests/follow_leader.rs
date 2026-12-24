@@ -3043,6 +3043,51 @@ async fn a_cut_off_controller_removes_nothing_then_cleans_up() {
     .await;
 }
 
+/// A controller that does not lead reads the freezes behind the leader too (#552): an unfinished
+/// upload that it holds, long untouched, stays while its image's organization is frozen, and goes
+/// once it is untouched for as long after the lift.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_upload_on_a_controller_that_does_not_lead_outlasts_a_freeze() {
+    let three = Three::form().await;
+    let _recorders = recorders(&three);
+    let web = torngat_api::Scope::Project {
+        org: n("acme"),
+        project: n("web"),
+    };
+    let freeze = torngat_store::Key::new("holds", ["orgs", "acme"]).unwrap();
+    three.write(&freeze, b"no record".to_vec()).await;
+    let mut up = image_of("up", None, b"some parts");
+    up.metadata.scope = web.clone();
+    let uid = up.metadata.uid;
+    let at = keys::image(&web, &n("up")).unwrap();
+    three.write(&at, serde_json::to_vec(&up).unwrap()).await;
+    let a = three.leader_id_but(&[]).await;
+    hand_to(&three, (1..=3).find(|id| *id != a).unwrap()).await;
+    let uploads = uploads_of(&three, a);
+    uploads.put_part(uid, 1, &b"some"[..]).await.unwrap();
+    let days_pass = || {
+        let old = std::time::SystemTime::now() - Duration::from_secs(3 * 24 * 3600);
+        let of = three.uploads.path().join(format!("m{a}"));
+        let of = of.join(uid.to_string());
+        for path in [of.join("part-00001"), of] {
+            // Gone once it is cleaned up.
+            if let Ok(file) = std::fs::File::open(path) {
+                file.set_modified(old).unwrap();
+            }
+        }
+    };
+    days_pass();
+    a_control_goes(&three, a, "control").await;
+    assert!(holds(&three, a, uid).await, "removed while frozen");
+    let leader = three.leader().await;
+    leader.delete(freeze, Precondition::None).await.unwrap();
+    until("removed after the lift", Duration::from_secs(20), || {
+        days_pass();
+        holds_nothing(&three, a, uid)
+    })
+    .await;
+}
+
 /// #443 (T5): a controller that was down while the image of the parts it holds was deleted
 /// removes them once it runs again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

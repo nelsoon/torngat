@@ -6,15 +6,16 @@
 //!
 //! One pass ([`sweep_once`]), in this order, which is its safety rule:
 //! 1. the uploads on this controller's disk are listed (none: the pass ends, nothing is read);
-//! 2. every image and every freeze is read linearizably, after the listing ([`read_images`]): on the leader through
-//!    the store, on another controller behind a read index of the leader asked now. A read that
-//!    fails removes nothing; this replica's copy as it is is never read;
+//! 2. every image and every freeze is read linearizably, after the listing ([`read_images`]): on
+//!    the leader through the store, on another controller behind a read index of the leader asked
+//!    now. A read that fails removes nothing; this replica's copy as it is is never read;
 //! 3. each upload listed, and only those, is decided from that read ([`verdict`]): its image gone,
 //!    being deleted, ready, failed or downloaded from its URL, it goes; pending or importing, it
 //!    stays (unless never finished and untouched for [`UPLOAD_STALE`]).
 //!
 //! While the operator freezes the image's project or organization (#552), nobody can go on with its
-//! upload: it stays, and has the whole [`UPLOAD_STALE`] again from the last pass that found the freeze.
+//! upload: it stays, and has the whole [`UPLOAD_STALE`] again from the last pass that found the
+//! freeze.
 //!
 //! Why it never removes an upload in progress: the API makes an upload's directory only after it
 //! read the image linearizably, so the image's creation was committed before the directory was
@@ -132,11 +133,11 @@ impl Images {
     }
 }
 
-/// One clean-up of `uploads`: lists them, then calls `read` for every image record and every freeze (it must
-/// read linearizably, and is called only after the listing, only if there is something listed),
-/// then removes the uploads listed that no image takes any more. Returns how many it removed. A
-/// failed read removes nothing ([`CleanUpError::Read`]); an upload that cannot be removed is
-/// logged and tried again at the next pass.
+/// One clean-up of `uploads`: lists them, then calls `read` for every image record and every
+/// freeze (it must read linearizably, and is called only after the listing, only if there is
+/// something listed), then removes the uploads listed that no image takes any more. Returns how
+/// many it removed. A failed read removes nothing ([`CleanUpError::Read`]); an upload that cannot
+/// be removed is logged and tried again at the next pass.
 pub async fn sweep_once<F>(
     uploads: &Uploads,
     read: impl FnOnce() -> F,
@@ -165,25 +166,12 @@ where
     Ok(swept.removed)
 }
 
-/// What a clean-up reads the images by: every image's record, or with `projects` those of projects'
-/// images alone. An upload of an image it does not read is removed.
-struct Read {
-    seam: Seam,
-    current: Current,
-    projects: bool,
-}
-
-/// The image records of `by` and every freeze in force, read linearizably: through the store while
-/// this replica takes itself for the leader (refused if it does not lead), otherwise behind a read
-/// index of the leader asked now ([`torngat_members::leader::Current::read_prefixes`]), by
+/// Every image record and every freeze in force, read linearizably for `ctl`: through the store
+/// while this replica takes itself for the leader (refused if it does not lead), otherwise behind a
+/// read index of the leader asked now ([`torngat_members::leader::Current::read_prefixes`]), by
 /// [`READ_WITHIN`]. Never from this replica's copy as it is.
-async fn read_images(by: &Read) -> Result<Rows, String> {
-    let images = if by.projects {
-        keys::project_images()
-    } else {
-        keys::all_images()
-    };
-    let all = [images, holds::prefix()].into_iter();
+async fn read_images(ctl: &Serving) -> Result<Rows, String> {
+    let all = [keys::all_images(), holds::prefix()].into_iter();
     let all: Vec<_> = all.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
     let read = if by.seam.believes_leader() {
         by.seam.read_prefixes(&all).await.map_err(|e| e.to_string())
