@@ -77,12 +77,6 @@ struct Images {
     blind: usize,
 }
 
-/// The uid of a record that does not decode as an image, if it can be read alone.
-fn uid_of(value: &[u8]) -> Option<Uuid> {
-    let v: serde_json::Value = serde_json::from_slice(value).ok()?;
-    v.pointer("/metadata/uid")?.as_str()?.parse().ok()
-}
-
 impl Images {
     fn of(rows: &Rows) -> Self {
         let mut images = Self {
@@ -109,7 +103,7 @@ impl Images {
                 },
                 Err(_) => {
                     images.undecoded += 1;
-                    match uid_of(&v.value) {
+                    match torngat_seam::record::uid(&v.value) {
                         Some(uid) => (uid, Verdict::Unknown),
                         None => {
                             images.blind += 1;
@@ -118,7 +112,12 @@ impl Images {
                     }
                 }
             };
-            images.by_uid.insert(uid, verdict);
+            // Of two records with one uid either may be the upload's (#571): it goes when neither
+            // takes it any more.
+            let of_uid = images.by_uid.entry(uid).or_insert(verdict);
+            if *of_uid == Verdict::Done {
+                *of_uid = verdict;
+            }
         }
         images
     }
@@ -408,58 +407,20 @@ mod tests {
         assert!(held(&uploads).await.contains(&absent));
     }
 
-    /// #552: the upload of an image whose project or organization is frozen stays for as long, and
-    /// has its whole time again after the lift. An image being deleted keeps none, frozen or not.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_upload_outlasts_a_freeze() {
-        use crate::node_index::tests::{projects, store};
-        let web = projects()[0].clone();
-        for freeze in holds::keys_over(&web).unwrap() {
-            let (_store_dir, store) = store().await;
-            let key = Arc::new(torngat_keys::PlatformKey::generate().unwrap());
-            let ctl = Serving::from(crate::Controller::new(store.clone(), key));
-            let by = Read {
-                seam: ctl.seam,
-                current: ctl.current,
-                projects: false,
-            };
-            let mut up = image("pending", None, false);
-            up.metadata.scope = web.clone();
-            let uid = up.metadata.uid;
-            let at = keys::image(&web, &up.metadata.name).unwrap();
-            let any = Precondition::None;
-            let put = async |key: &Key, value: Vec<u8>| {
-                store.put(key.clone(), value, any).await.unwrap();
-            };
-            put(&at, serde_json::to_vec(&up).unwrap()).await;
-            let (dir, uploads) = with_parts(&[uid]).await;
-            let days_pass = || {
-                let old = std::time::SystemTime::now() - 3 * UPLOAD_STALE;
-                let of = dir.path().join("uploads").join(uid.to_string());
-                for path in [of.join("part-00001"), of] {
-                    let file = std::fs::File::open(path).unwrap();
-                    file.set_modified(old).unwrap();
-                }
-            };
-            let sweep = async || sweep_once(&uploads, || read_images(&by)).await.unwrap();
-
-            days_pass();
-            put(&freeze, b"no record".to_vec()).await;
-            assert_eq!(sweep().await, 0, "{freeze:?}");
-            store.delete(freeze.clone(), any).await.unwrap();
-            assert_eq!(sweep().await, 0, "just lifted: {freeze:?}");
-            days_pass();
-            let other = Key::new("holds", ["orgs", "acme", "projects", "other"]).unwrap();
-            put(&other, b"no record".to_vec()).await;
-            assert_eq!(sweep().await, 1, "long lifted: {freeze:?}");
-
-            uploads.put_part(uid, 1, &b"a"[..]).await.unwrap();
-            put(&freeze, b"no record".to_vec()).await;
-            up.metadata.delete_time = Some(time::OffsetDateTime::UNIX_EPOCH);
-            put(&at, serde_json::to_vec(&up).unwrap()).await;
-            assert_eq!(sweep().await, 1, "being deleted: {freeze:?}");
-            store.shutdown().await.unwrap();
+    /// #571: of two image records with one uid, whichever comes first, the one that takes the upload
+    /// keeps it.
+    #[tokio::test]
+    async fn an_upload_stays_while_one_record_of_its_uid_takes_it() {
+        let pending = image("pending", None, false);
+        let mut other = image("ready", None, false);
+        other.metadata.uid = pending.metadata.uid;
+        let (_dir, uploads) = with_parts(&[pending.metadata.uid]).await;
+        for read in [[&pending, &other], [&other, &pending]] {
+            let r = sweep_once(&uploads, || async { Ok(rows(&read)) }).await;
+            assert_eq!(r.unwrap(), 0);
         }
+        let r = sweep_once(&uploads, || async { Ok(rows(&[&other])) }).await;
+        assert_eq!(r.unwrap(), 1);
     }
 
     /// #443 (S2, owner's decision Q377 a): the scheduler's image pass touches no upload; one

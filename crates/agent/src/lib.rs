@@ -5377,6 +5377,61 @@ mod tests {
         }
     }
 
+    /// A disk that leaves the node's set (#571: another record says its uid) does not leave the running
+    /// instance that has it, which goes on, and says what it waits for.
+    #[tokio::test]
+    async fn a_running_instance_keeps_a_disk_that_leaves_the_set() {
+        let inst: Instance = serde_json::from_value(serde_json::json!({
+            "metadata": {"name": "vm", "uid": Uuid::now_v7(), "generation": 1,
+                         "scope": {"kind": "project", "org": "acme", "project": "web"}},
+            "spec": {"vcpus": 1, "memory_mib": 64, "power_state": "running",
+                     "disks": [{"volume": "data"}]},
+            "status": {},
+        }))
+        .unwrap();
+        let disk = runtime::Disk {
+            volume: Uuid::now_v7(),
+            path: "/dev/none".into(),
+            boot: false,
+            size: 1 << 30,
+            throttle: Default::default(),
+        };
+        let runtime = runtime::FakeRuntime::default();
+        runtime
+            .start(&inst, std::slice::from_ref(&disk))
+            .await
+            .unwrap();
+        let mut client =
+            ControlClient::new(Channel::from_static("http://127.0.0.1:9").connect_lazy());
+        let gone = |_: &Instance| Disks {
+            ready: Vec::new(),
+            waiting: Some("waiting for volume data".into()),
+        };
+        // Reported already, so that nothing is sent (no controller here).
+        let now = (
+            "running".to_owned(),
+            1,
+            "waiting for volume data".to_owned(),
+        );
+        let mut reported = Reported::from([(inst.metadata.uid, now)]);
+        let waiting = reconcile(
+            &mut client,
+            &runtime,
+            std::slice::from_ref(&inst),
+            gone,
+            &mut reported,
+            |_| holds::Standing::Free,
+            || false,
+            || None,
+            &mut budget::HeldBack::default(),
+        )
+        .await
+        .unwrap();
+        assert!(waiting);
+        assert_eq!(runtime.running().await, [inst.metadata.uid]);
+        assert_eq!(runtime.disks(inst.metadata.uid), Some(vec![disk]));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_new_certificate_on_disk_ends_the_wait_within_a_second() {
         let r = Renewing::new();

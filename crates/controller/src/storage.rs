@@ -23,6 +23,7 @@ use torngat_seam::record::Record;
 use torngat_store::{Key, Kv, Precondition, StoreError, Versioned};
 use uuid::Uuid;
 
+use crate::one_uid::Unused;
 use crate::scheduler::{ScheduleError, list_all};
 use crate::{Sched, keys};
 
@@ -307,7 +308,9 @@ pub async fn storage_once(s: &Sched) -> Result<usize, ScheduleError> {
         changed += usize::from(pool_step(kv, p, v.revision, in_use, off).await?);
     }
 
-    for (v, _) in &volumes {
+    // Not one that says another's uid (#571): what is reserved for that uid is the other's.
+    let unused = Unused::of::<Volume>(volumes.iter().map(|(v, _)| &v.metadata));
+    for (v, _) in volumes.iter().filter(|(v, _)| !unused.has(&v.metadata)) {
         let step = match v.status.phase {
             VolumePhase::Placing => finish_placing(kv, v).await.map(|_| false),
             VolumePhase::Placed | VolumePhase::Ready => grow(kv, v).await,
@@ -793,8 +796,10 @@ pub(crate) async fn assigned_storage(
     let volumes = all::<Volume>(kv, &keys::all_volumes()?)
         .await?
         .ok_or_else(unreadable)?;
+    let unused = Unused::of::<Volume>(volumes.iter().map(|(v, _)| &v.metadata));
     let volumes = volumes
         .into_iter()
+        .filter(|(v, _)| !unused.has(&v.metadata))
         .filter(|(v, _)| {
             v.status
                 .pool

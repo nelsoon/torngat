@@ -1582,6 +1582,13 @@ pub(crate) async fn assigned_to(
     };
     let rows = crate::scheduler::list_all(store, &prefix).await?;
     let mut out = Vec::new();
+    let uid = |k: &torngat_store::Key, v: &torngat_store::Versioned| {
+        Some(Instance::decode(k, &v.value).ok()?.metadata.uid)
+    };
+    let mut said = std::collections::BTreeMap::<_, Vec<_>>::new();
+    for (k, v) in &rows {
+        said.entry(uid(k, v)).or_default().push(k.clone());
+    }
     for (k, v) in rows {
         let on = match Instance::decode(&k, &v.value) {
             Ok(i) => me.is_some_and(|u| {
@@ -1603,8 +1610,12 @@ pub(crate) async fn assigned_to(
                 return Ok(Err(crate::node_index::Held));
             }
         };
-        if on {
-            out.push(for_node(&v.value));
+        // Of those with its uid (#571), the one used; the node is held when there is none.
+        match torngat_seam::record::used(&said[&uid(&k, &v)]) {
+            _ if !on => {}
+            None => return Ok(Err(crate::node_index::Held)),
+            Some(used) if *used == k => out.push(for_node(&v.value)),
+            Some(_) => {}
         }
     }
     Ok(Ok(out))

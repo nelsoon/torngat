@@ -33,6 +33,7 @@ pub mod member_certs;
 pub mod membership;
 mod node_index;
 mod node_refs;
+mod one_uid;
 mod ops;
 pub mod reachability;
 pub mod removals;

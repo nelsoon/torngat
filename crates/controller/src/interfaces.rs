@@ -32,6 +32,7 @@ use torngat_store::{
 use uuid::Uuid;
 
 use crate::disks::{changed, tell};
+use crate::one_uid::Unused;
 use crate::scheduler::{ScheduleError, list_all};
 use crate::storage::{CAS_RETRIES, PlaceError, all, modify, unreadable};
 use crate::{Sched, keys};
@@ -404,7 +405,9 @@ pub async fn interfaces_once(s: &Sched) -> Result<usize, ScheduleError> {
     let mut wanted: BTreeSet<(Key, Uuid)> = BTreeSet::new();
     // Instances that name a network this pass did not read (made after it): which provider
     // network it is on is not known, so none of their provider addresses is freed in this pass.
-    let mut unknown: BTreeSet<Uuid> = BTreeSet::new();
+    // Nor of a uid that two instances say (#571): it is not known which one has them.
+    let unused = Unused::of::<Instance>(instances.iter().map(|(i, _)| &i.metadata));
+    let mut unknown: BTreeSet<Uuid> = unused.uids().clone();
     for (inst, _) in &instances {
         for iref in &inst.spec.interfaces {
             let key = match nets
@@ -432,7 +435,7 @@ pub async fn interfaces_once(s: &Sched) -> Result<usize, ScheduleError> {
     // One being deleted keeps the addresses it has (in `wanted`, above) and gets no more.
     for (inst, _) in instances
         .iter()
-        .filter(|(i, _)| i.metadata.delete_time.is_none())
+        .filter(|(i, _)| i.metadata.delete_time.is_none() && !unused.has(&i.metadata))
     {
         // `Err(None)`: nothing for it in this pass; `Err(Some(problem))`: it is told.
         let r: Result<Vec<InterfaceStatus>, Option<String>> = async {
@@ -852,6 +855,52 @@ mod tests {
     async fn record(store: &Store) -> Option<(Value, u64)> {
         let v = store.get(&record_key()).await.unwrap()?;
         Some((serde_json::from_slice(&v.value).unwrap(), v.revision))
+    }
+
+    /// #571: an instance with the uid of another (here a customer's of the platform's own organization)
+    /// is given no address, takes none of the other's and has none of its taken back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_instance_with_another_s_uid_gets_no_address_and_frees_none() {
+        let (_dir, store) = store().await;
+        let ctl = controller(&store);
+        public(&store, Uuid::now_v7(), 20).await;
+        on_wan(&store, "vm").await;
+        let system = Scope::Project {
+            org: n("system"),
+            project: n("tools"),
+        };
+        // The other: the same uid, on no network of its project that there is.
+        let mut real = json!(instance_of(&store, "vm").await);
+        real["metadata"]["scope"] = json!(system);
+        real["spec"]["interfaces"] = json!([]);
+        let at = keys::instance(&system, &n("vm")).unwrap();
+        put(&store, at.clone(), &real).await;
+        interfaces_once(ctl.sched()).await.unwrap();
+        assert_eq!(address(&instance_of(&store, "vm").await), None);
+        assert!(
+            record(&store)
+                .await
+                .is_none_or(|(r, _)| r["allocations"] == json!({}))
+        );
+        // The control: alone, it gets one; and keeps it once the other is there again.
+        store.delete(at.clone(), Precondition::None).await.unwrap();
+        interfaces_once(ctl.sched()).await.unwrap();
+        let given = record(&store).await.unwrap();
+        assert_eq!(
+            given.0["allocations"],
+            json!({"203.0.113.10": uid_of("vm")})
+        );
+        put(&store, at, &real).await;
+        let vm = keys::instance(&project(), &n("vm")).unwrap();
+        put(&store, vm, &{
+            let mut v = json!(instance_of(&store, "vm").await);
+            v["spec"]["interfaces"] = json!([]);
+            v
+        })
+        .await;
+        interfaces_once(ctl.sched()).await.unwrap();
+        assert_eq!(record(&store).await.unwrap(), given);
+        store.shutdown().await.unwrap();
     }
 
     /// F: an address on a provider network is given in its record; the provider network's object

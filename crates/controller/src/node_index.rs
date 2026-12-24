@@ -347,13 +347,23 @@ impl<G: Hash + Eq> Groups<G> {
         }
     }
 
-    fn get(&self, g: &G) -> impl Iterator<Item = &Key> {
+    fn get<'a>(&'a self, g: &G) -> impl Iterator<Item = &'a Key> + use<'a, G> {
         self.0.get(g).into_iter().flatten()
     }
 
     fn any(&self, g: &G) -> bool {
         self.0.contains_key(g)
     }
+}
+
+/// Whether the object at `key` is the one used of those that say `uid` (#571): no other reaches a node.
+fn is_used(by_uid: &Groups<Uuid>, uid: Uuid, key: &Key) -> bool {
+    record::used(by_uid.get(&uid)) == Some(key)
+}
+
+/// The other objects that say the `uid` of the one at `key`: which one is used changes with it.
+fn others<'a>(by_uid: &'a Groups<Uuid>, uid: Uuid, key: &'a Key) -> impl Iterator<Item = &'a Key> {
+    by_uid.get(&uid).filter(move |k| *k != key)
 }
 
 /// Rows of one kind, by key: `Err` for a value that does not decode.
@@ -511,6 +521,7 @@ pub(crate) struct World {
     pools_by_uid: Groups<Uuid>,
     volumes: Table<Vol>,
     volumes_on: Groups<Uuid>,
+    volumes_by_uid: Groups<Uuid>,
     volume_types: Table<VType>,
     /// `None`: not stored (the defaults).
     settings: Option<Result<Arc<[u8]>, ()>>,
@@ -1141,6 +1152,9 @@ impl World {
                     self.instances_on.set((n.clone(), u), key, add);
                 }
                 self.instances_by_uid.set(i.uid, key, add);
+                for k in others(&self.instances_by_uid, i.uid, key) {
+                    t.node(self.instances.ok(k).and_then(|i| i.node.as_ref()));
+                }
                 for r in &i.networks {
                     self.instances_with.set(r.clone(), key, add);
                 }
@@ -1176,6 +1190,11 @@ impl World {
             Ok(v) => {
                 if let Some(u) = v.pool {
                     self.volumes_on.set(u, key, add);
+                }
+                self.volumes_by_uid.set(v.uid, key, add);
+                let others = others(&self.volumes_by_uid, v.uid, key);
+                let pools = others.filter_map(|k| self.volumes.ok(k)?.pool);
+                for u in v.pool.into_iter().chain(pools) {
                     for p in self.pools_by_uid.get(&u) {
                         t.node(self.pools.ok(p).map(|p| &p.node));
                     }
@@ -1192,6 +1211,9 @@ impl World {
                     self.images_on.set((n.clone(), u), key, add);
                 }
                 self.images_by_uid.set(i.uid, key, add);
+                for k in others(&self.images_by_uid, i.uid, key) {
+                    t.node(self.images.ok(k).and_then(|i| i.node.as_ref()));
+                }
                 t.node(i.node.as_ref());
             }
             Err(()) => t.all = true,
@@ -1484,16 +1506,15 @@ impl World {
 
     #[cfg(test)]
     fn instances_of(&self, node: &Name) -> Result<Vec<Vec<u8>>, Held> {
-        if self.instances_held.any(&None)
-            || self.instances_held.any(&Some(node.clone()))
-            || self.own_record_unreadable(node)
-        {
+        if self.instances_unreadable(node) {
             return Err(Held);
         }
         Ok(self
             .instances_on
             .on(node, self.node_uid(node))
-            .filter_map(|k| self.instances.ok(k))
+            .filter_map(|k| Some((k, self.instances.ok(k)?)))
+            .filter(|(k, i)| is_used(&self.instances_by_uid, i.uid, k))
+            .map(|(_, i)| i)
             .map(|i| i.bytes.to_vec())
             .collect())
     }
@@ -1519,11 +1540,7 @@ impl World {
             .map(|p| (p.bytes.to_vec(), p.uid))
             .unzip();
         let on: BTreeSet<&Key> = mine.iter().flat_map(|u| self.volumes_on.get(u)).collect();
-        let volumes: Vec<&Vol> = on
-            .into_iter()
-            .filter_map(|k| self.volumes.ok(k))
-            .filter(|v| v.sent)
-            .collect();
+        let volumes: Vec<&Vol> = on.into_iter().filter_map(|k| self.volume_sent(k)).collect();
         let used: BTreeSet<&Name> = volumes.iter().map(|v| &v.volume_type).collect();
         let volume_types = self
             .volume_types
@@ -1536,7 +1553,9 @@ impl World {
         let images = self
             .images_on
             .on(node, self.node_uid(node))
-            .filter_map(|k| self.images.ok(k))
+            .filter_map(|k| Some((k, self.images.ok(k)?)))
+            .filter(|(k, i)| is_used(&self.images_by_uid, i.uid, k))
+            .map(|(_, i)| i)
             .filter(|i| i.importing)
             .map(|i| i.bytes.to_vec())
             .collect();

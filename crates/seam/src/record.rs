@@ -18,6 +18,7 @@ use torngat_api::settings::ImageSettings;
 use torngat_api::storage::{StoragePool, Volume, VolumeType};
 use torngat_api::{Name, Object, ObjectMeta, Scope};
 use torngat_store::{Key, KeyError};
+use uuid::Uuid;
 
 /// `compute/<scope>/instances/<name>`.
 pub fn instance_key(scope: &Scope, name: &Name) -> Result<Key, KeyError> {
@@ -118,6 +119,12 @@ pub fn read<T: Scoped>(key: &Key, bytes: &[u8]) -> Result<Read<T>, serde_json::E
     Ok(Read { record, corrected })
 }
 
+/// The uid that a stored object says, read alone: also of one that does not decode as its kind.
+pub fn uid(value: &[u8]) -> Option<Uuid> {
+    let v: serde_json::Value = serde_json::from_slice(value).ok()?;
+    v.pointer("/metadata/uid")?.as_str()?.parse().ok()
+}
+
 /// What a store record is decoded as, with its key.
 pub trait Record: DeserializeOwned {
     fn decode(_key: &Key, bytes: &[u8]) -> Result<Self, serde_json::Error> {
@@ -149,6 +156,22 @@ scoped!(
     // A network whose status alone is changed: its spec stays as it is stored.
     Object<serde_json::Value, NetworkStatus>: network_key
 );
+
+/// Of the records of one kind that say one uid, at `keys`, the one that is used (#571): the only one, or
+/// the only one at a key that the customers' caller cannot write. `None`: which one is honest cannot
+/// be told.
+pub fn used<'a>(keys: impl IntoIterator<Item = &'a Key>) -> Option<&'a Key> {
+    let mut keys = keys.into_iter();
+    let first = keys.next()?;
+    let Some(second) = keys.next() else {
+        return Some(first);
+    };
+    let mut ours = [first, second]
+        .into_iter()
+        .chain(keys)
+        .filter(|k| !crate::TENANT_WRITES.holds_key(k.as_str()));
+    ours.next().filter(|_| ours.next().is_none())
+}
 
 // Of the platform alone, which no customers' program writes: as they are stored.
 impl Record for HostNetwork {}
@@ -190,6 +213,34 @@ mod tests {
         (image_key, "images"),
         (network_key, "networks"),
     ];
+
+    /// Of the records of one uid, one at a key that the customers' caller cannot write is the one used
+    /// (#571), wherever it is among them; without exactly one such record, none is, unless it is alone.
+    /// The kinds this is asked of are on that caller's list under `orgs` alone, and not under the
+    /// platform's own organization: the rule rests on it.
+    #[test]
+    fn a_customers_record_is_never_used_before_one_of_the_platform() {
+        let [platform, _, acme, system, other] = scopes();
+        for (build, kind) in &KINDS[..3] {
+            let at = |s: &Scope, name| build(s, &n(name)).unwrap();
+            for s in scopes() {
+                let customers = s != platform && s != system;
+                let listed = crate::TENANT_WRITES.holds_key(at(&s, "a").as_str());
+                assert_eq!(listed, customers, "{kind} of {s:?}");
+            }
+            for ours in [at(&platform, "a"), at(&system, "a")] {
+                let (x, y) = (at(&acme, "a"), at(&other, "a"));
+                for keys in [[&ours, &x, &y], [&x, &ours, &y], [&x, &y, &ours]] {
+                    assert_eq!(used(keys), Some(&ours));
+                }
+                assert_eq!(used([&ours]), Some(&ours));
+                assert_eq!(used([&x]), Some(&x));
+                assert_eq!(used([&x, &y]), None);
+            }
+            assert_eq!(used([&at(&system, "a"), &at(&platform, "a")]), None);
+        }
+        assert_eq!(used([]), None);
+    }
 
     /// Each builder's key reads back as what it was built of, whatever the scope, also under names
     /// that are words of a key; and no other builder's reads it.

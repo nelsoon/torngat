@@ -91,7 +91,7 @@ pub use signing::{Certificate, FirstCertificates, OpFuture, Operations};
 pub(crate) use signing::{NO_MEMBER_CERTIFICATES, NO_RENEWAL, NO_SERVER_CERTIFICATES};
 #[cfg(test)]
 pub(crate) use volume::destroy_between;
-pub use volume::{VolumeKeyRecord, destroy_volume_key};
+pub use volume::{VolumeKeyRecord, destroy_volume_key, is_a_platform_volume_s};
 
 /// Why an operation did not do what it was asked. Its text names no secret: no key material, no
 /// token, no value.

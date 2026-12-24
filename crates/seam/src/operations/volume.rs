@@ -2,12 +2,14 @@
 
 use serde::{Deserialize, Deserializer, Serialize};
 use torngat_api::storage::{Volume, VolumePhase};
+use torngat_api::tenancy::SYSTEM_ORGANIZATION;
 use torngat_api::{Name, Scope};
 use torngat_keys::Wrapped;
 use torngat_store::{Key, KeyError, Precondition, Prefix, Store, StoreError};
 use uuid::Uuid;
 
 use super::OpError;
+use crate::project_key;
 use crate::record::{self, Record};
 
 /// The record of a volume's key, by the volume's uid (`keys/volumes/<uid>`): the key wrapped by
@@ -50,6 +52,46 @@ pub(super) fn volume_keys() -> Result<Prefix, KeyError> {
 /// changed between the two.
 pub(super) const TRIES: usize = 8;
 
+/// Whether `uid` is that of a volume of the platform or of its own organization, and `name` of `scope`
+/// is a record that the customers' caller can write (#571), and so can give a uid that is not its own.
+/// Asked before a first key record is made under `uid`, live or a tombstone: either would keep that
+/// volume from a key of its own. It refuses no uid that only customers' records say.
+///
+/// Read after the record of `name`, so that no race is left: a volume's uid is random and made with
+/// its record, so that one can only say the uid of a volume whose record was there to be read, and
+/// this read, linearizable and later, shows it, unless it went meanwhile, which leaves a tombstone:
+/// the caller's write, on the condition that there is no key record, then fails.
+///
+/// Of each record only its uid is read, so one that does not decode as a volume counts too. One whose
+/// uid cannot be read is passed over with a warning: every customer's first key would wait for it.
+pub async fn is_a_platform_volume_s(
+    store: &Store,
+    scope: &Scope,
+    name: &Name,
+    uid: Uuid,
+) -> Result<bool, OpError> {
+    if !crate::TENANT_WRITES.holds_key(record::volume_key(scope, name)?.as_str()) {
+        return Ok(false);
+    }
+    let is = |at: &Key, value: &[u8]| {
+        let found = record::uid(value);
+        if found.is_none() {
+            tracing::warn!(
+                key = at.as_str(),
+                "the uid of a volume of the platform cannot be read: a first key is made without \
+                 knowing whether it is this volume's"
+            );
+        }
+        found == Some(uid)
+    };
+    for under in [vec!["orgs", SYSTEM_ORGANIZATION], vec!["volumes"]] {
+        if project_key::any(store, &Prefix::new("storage", under)?, is).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// `Volume.DestroyKey`: destroys the key of the volume `name` of `scope` whose uid is `uid`, or
 /// makes sure none is ever made for that uid, before its object is removed (the key first, then
 /// the object: `remove_volume` in the controller's `storage.rs`). Checked on its own reads:
@@ -59,7 +101,9 @@ pub(super) const TRIES: usize = 8;
 /// - that volume must be being deleted under `uid`, or, when a key record names it, gone (the
 ///   leader's pass destroys such keys too);
 /// - with no key record, the volume must be present, under `uid`, being deleted: a deletion writes
-///   the tombstone before it deletes the record, so none is needed for a volume that is gone.
+///   the tombstone before it deletes the record, so none is needed for a volume that is gone;
+/// - with no key record, no volume of the platform has `uid` ([`is_a_platform_volume_s`]): the
+///   tombstone would keep that one from its first key.
 ///
 /// Otherwise refused, nothing written. It clears the wrapped key or writes the record without one
 /// (a tombstone) and never deletes the record.
@@ -111,6 +155,9 @@ pub(crate) async fn destroy_between(
             }
             None if rec.is_none() => return Err(refused("no such volume is being deleted")),
             None => {}
+        }
+        if rec.is_none() && is_a_platform_volume_s(store, scope, name, uid).await? {
+            return Err(refused("the uid is that of a volume of the platform"));
         }
         let (rec, pre) = match (found, rec) {
             (Some(v), Some(mut rec)) => {

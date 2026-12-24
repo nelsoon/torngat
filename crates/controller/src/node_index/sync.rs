@@ -248,11 +248,24 @@ fn id(uid: Uuid) -> String {
     uid.hyphenated().to_string()
 }
 impl World {
-    /// Some instance that may be on `node` does not decode: what is wanted there is not known.
-    fn instances_unreadable(&self, node: &Name) -> bool {
+    /// The volume at `key`, if it is one that its node is sent.
+    pub(super) fn volume_sent(&self, key: &Key) -> Option<&Vol> {
+        let v = self.volumes.ok(key)?;
+        (v.sent && is_used(&self.volumes_by_uid, v.uid, key)).then_some(v)
+    }
+
+    /// Some instance that may be on `node` does not decode, or says a uid that others say too and none
+    /// of them is the one used (#571): what is wanted there is not known. Without either of these, the
+    /// node would stop the machine and forget it.
+    pub(super) fn instances_unreadable(&self, node: &Name) -> bool {
         self.instances_held.any(&None)
             || self.instances_held.any(&Some(node.clone()))
             || self.own_record_unreadable(node)
+            || self
+                .instances_on
+                .on(node, self.node_uid(node))
+                .filter_map(|k| self.instances.ok(k))
+                .any(|i| record::used(self.instances_by_uid.get(&i.uid)).is_none())
     }
 
     /// What `node` is wanted to hold, as [`World::set_for`] gives it, object by object: the
@@ -267,7 +280,9 @@ impl World {
             for i in self
                 .instances_on
                 .on(node, self.node_uid(node))
-                .filter_map(|k| self.instances.ok(k))
+                .filter_map(|k| Some((k, self.instances.ok(k)?)))
+                .filter(|(k, i)| is_used(&self.instances_by_uid, i.uid, k))
+                .map(|(_, i)| i)
             {
                 objects.insert((PKind::Instance, id(i.uid)), (i.rev, i.bytes.clone()));
             }
@@ -293,11 +308,7 @@ impl World {
             for p in pools {
                 objects.insert((PKind::Pool, id(p.uid)), (p.rev, p.bytes.clone()));
             }
-            for v in on
-                .into_iter()
-                .filter_map(|k| self.volumes.ok(k))
-                .filter(|v| v.sent)
-            {
+            for v in on.into_iter().filter_map(|k| self.volume_sent(k)) {
                 used.insert(&v.volume_type);
                 objects.insert((PKind::Volume, id(v.uid)), (v.rev, v.bytes.clone()));
             }
@@ -314,7 +325,9 @@ impl World {
             for i in self
                 .images_on
                 .on(node, self.node_uid(node))
-                .filter_map(|k| self.images.ok(k))
+                .filter_map(|k| Some((k, self.images.ok(k)?)))
+                .filter(|(k, i)| is_used(&self.images_by_uid, i.uid, k))
+                .map(|(_, i)| i)
                 .filter(|i| i.importing)
             {
                 objects.insert((PKind::Image, id(i.uid)), (i.rev, i.bytes.clone()));

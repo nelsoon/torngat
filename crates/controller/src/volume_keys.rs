@@ -10,6 +10,7 @@ use torngat_api::storage::{StoragePool, Volume, VolumePhase};
 use torngat_api::tenancy::{State, StateKey, TenancyKind};
 use torngat_api::{Name, Scope};
 use torngat_keys::{PlatformKey, Purpose, Secret, Wrapped};
+use torngat_seam::operations::is_a_platform_volume_s;
 use torngat_seam::project_key::{LiveProjectKey, ProjectKeyRecord, is_a_system_project_s};
 use torngat_seam::record::Record;
 use torngat_seam::{
@@ -279,6 +280,10 @@ async fn check_and_get(
         }
         if old.as_ref().is_some_and(|r| r.wrapped.is_none()) {
             return Err(OpError::Refused("the volume's key is destroyed".into()));
+        }
+        if old.is_none() && is_a_platform_volume_s(store, scope, name, uid).await? {
+            tracing::error!(volume = %uid, "the volume's uid is that of a volume of the platform");
+            return Err(denied());
         }
         let needs = old.as_ref().map(|r| r.project_key);
         let parent = match scope {

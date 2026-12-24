@@ -385,6 +385,50 @@ async fn volume_key_is_refused_under_another_volume_s_name() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A customers' record with the uid of a volume of the platform, or of its own organization, that has no
+/// key yet (#571): a node that asks for that record's key gets none, and its deletion is refused; neither
+/// leaves a key record under the uid, so the platform's volume still gets its first key. Also when the
+/// platform's record does not decode as a volume. One whose uid cannot be read keeps no customer's
+/// volume from its first key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_platform_volume_s_uid_said_elsewhere_still_gets_its_first_key() {
+    let (e, p, _) = ready().await;
+    let tools = Scope::Project {
+        org: n("system"),
+        project: n("tools"),
+    };
+    name_project(&e, &tools, Uuid::now_v7()).await;
+    for (i, scope) in [tools, Scope::Platform].into_iter().enumerate() {
+        let real = volume(&e, &scope, "real", &p, true).await;
+        let at = keys::volume(&scope, &n("real")).unwrap();
+        let mut lie = volume(&e, &web(), "lie", &p, true).await;
+        lie.metadata.uid = real.metadata.uid;
+        let mut deleting = lie.clone();
+        deleting.status.phase = VolumePhase::Deleting;
+        let before = key_records(&e).await;
+        let mut later = json!(real);
+        later["status"]["phase"] = json!("resting");
+        for record in [json!(real), later] {
+            put(&e.store, at.clone(), &record).await;
+            save(&e, &lie).await;
+            assert_eq!(refusal(ask(&e, "n1", &lie).await), not_on_node());
+            save(&e, &deleting).await;
+            let seam = &e.ctl.seam;
+            let r = seam
+                .destroy_volume_key(&web(), &n("lie"), lie.metadata.uid)
+                .await;
+            assert!(matches!(r, Err(OpError::Refused(_))), "{r:?}");
+            assert_eq!(key_records(&e).await, before);
+        }
+        put(&e.store, at, &"no record").await;
+        let own = volume(&e, &web(), &format!("own-{i}"), &p, true).await;
+        given(ask(&e, "n1", &own).await);
+        save(&e, &real).await;
+        given(ask(&e, "n1", &real).await);
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// A volume `formatted`, or whose first format began, without a key record: refused with the
 /// text the node shows, no write counted, and neither the volume's key record nor its project's
 /// made (the check comes before the project's key is read or made).
