@@ -228,23 +228,30 @@ async fn a_stored_rule_hides_what_it_refuses_to_list() {
     e.store.shutdown().await.unwrap();
 }
 
-/// The same for what decides others' requests: a role given or made, and the stop of an identity
-/// provider. A rule made between the decision and the commit refuses each, and nothing is written.
+/// The same for what decides others' requests: a role given, one made or changed, and the change and
+/// the stop of an identity provider. A rule made between the decision and the commit refuses each, and nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_of_who_may_what_is_refused_by_a_rule_made_meanwhile() {
     const ORG_STATE: &str = "tenancy/state/organizations/acme";
+    const HELD: &str = "/v1/orgs/acme/roles/held";
+    let labels = json!({"labels": {"env": "dev"}});
     let role = json!({"permissions": ["network.networks.get"]});
     let stop = "/v1/orgs/acme/identityProviders/idp:disable";
     let new_role = "/v1/orgs/acme/roles?role_id=ops";
     for asked in [
         ("POST", ACME, give("viewer", "user", "vic"), ORG_STATE),
         ("POST", WEB, give("viewer", "user", "vic"), WEB_STATE),
-        ("POST", new_role, role, ORG_STATE),
+        ("POST", new_role, role.clone(), ORG_STATE),
+        ("PATCH", HELD, json!({"title": "Held"}), ORG_STATE),
+        ("PATCH", PROVIDER, labels, IDP_KEY),
         ("POST", stop, json!({}), IDP_KEY),
     ] {
         let what = format!("{} {}", asked.0, asked.1);
         let e = Env::new().await;
         e.grant(&org(), "admin", "ada").await;
+        let held = "/v1/orgs/acme/roles?role_id=held";
+        let made = e.call(Roles::default(), "POST", held, role.clone()).await;
+        assert_eq!(made.0, StatusCode::OK, "{}", made.2);
         let stored = async || {
             let all = Prefix::new("iam", ["orgs", "acme"]).unwrap();
             let rows = e.st.seam.list(&all, None, 100).await.unwrap();
