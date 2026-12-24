@@ -12,8 +12,8 @@
 //!    what remains, or the freeze; or **end**, on the mark's revision and while no freeze is on it:
 //!    the object is gone, and a project's name free. An organization's state key says `gone` for
 //!    ever, so its name never is;
-//! 4. **clear**: what no longer belongs to anyone (request records, operations, an organization's
-//!    identity providers and role bindings) is removed, in pages. Nothing is removed before the
+//! 4. **clear**: what no longer belongs to anyone (role bindings, request records, operations, an
+//!    organization's identity providers) is removed, in pages. Nothing is removed before the
 //!    end, so an object put back has everything it had.
 //!
 //! The mark is proved ([`crate::auth::proof`]). What follows it is not, also when an earlier delete
@@ -34,7 +34,7 @@ use tokio::time::Instant;
 use torngat_api::operation::Operation as LongRunning;
 use torngat_api::tenancy::{State as Life, StateKey};
 use torngat_api::view::Deleted;
-use torngat_api::{Etag, Name, Scope};
+use torngat_api::{Etag, Scope};
 use torngat_store::{Condition, Key, MAX_OPERATIONS, Operation, Prefix, StoreError, Versioned};
 use uuid::Uuid;
 
@@ -46,6 +46,7 @@ use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::handlers::{DEFAULT_PAGE, in_own_task, last_segment, now, project_scope, query};
+use crate::load::given_on;
 use crate::platform::organizations::CreateRequest;
 use crate::revision::check_etag;
 use crate::{ApiError, AppState};
@@ -65,12 +66,15 @@ const LEFT: [(&str, &str); 3] = [
 ];
 const OPERATIONS: &str = "operations";
 
-/// All that `iam` holds of the organization `org`, each with what is there before the object's
-/// path: its identity providers, the role bindings on it and in it, and the names of its deleted
-/// providers. It keeps no organization from being deleted, and goes after it as the rows of
-/// [`LEFT`] do. Written out for the scan of what the serving program touches
-/// (`crates/torngatd/tests/store_sides.rs`).
-fn access_of(org: &Name) -> Result<Vec<(Prefix, &'static str)>, ApiError> {
+/// What `iam` holds of `of`, each with what is there before the object's path. Of a project the
+/// role bindings on it; of an organization everything: its identity providers, the role bindings on
+/// it and in it, and the names of its deleted providers. It keeps no object from being deleted, and
+/// goes after it, before the rows of [`LEFT`]. Written out for the scan of what the serving program
+/// touches (`crates/torngatd/tests/store_sides.rs`).
+fn access_of(of: &Scope) -> Result<Vec<(Prefix, &'static str)>, ApiError> {
+    let Scope::Organization { org } = of else {
+        return Ok(vec![(given_on(of, "bindings")?, "")]);
+    };
     let org = org.as_str();
     let kept = Prefix::new("iam", ["orgs", org]).map(|p| (p, ""));
     let gone = Prefix::new("iam", ["gone", "orgs", org]).map(|p| (p, "gone"));
@@ -392,8 +396,8 @@ pub(super) async fn clear_before_create(st: &AppState, of: &Scope) -> Result<(),
 
 /// Removes what `of` left, now that it is gone: `gone` is an organization's uid and the revision of
 /// its `gone` state key, `None` for a project. The record with an organization's texts goes first,
-/// then the rest of an organization ([`access_of`]), then the rows of [`LEFT`]: by key, whether it
-/// decodes or not, in pages of one transaction, before each of which `more` is asked. Each page is
+/// then what `iam` holds ([`access_of`]), then the rows of [`LEFT`]: by key, whether it decodes or
+/// not, in pages of one transaction, before each of which `more` is asked. Each page is
 /// of one object ([`owner_of`]), on the condition that it is gone: a project, that there is none of
 /// the name (once there is one, the page removes nothing), and an organization, that its state key
 /// is at `gone`'s revision. Whether nothing is left to remove.
@@ -406,10 +410,7 @@ async fn clear(
     if let Some((uid, at)) = gone {
         clear_request(st, of, uid, at).await?;
     }
-    let mut left = match of {
-        Scope::Organization { org } => access_of(org)?,
-        _ => Vec::new(),
-    };
+    let mut left = access_of(of)?;
     for (keyspace, family) in LEFT {
         let prefix = under(keyspace, [vec![family], of.segments()].concat())?;
         left.push((prefix, family));
@@ -514,9 +515,8 @@ mod tests {
 
     /// Every keyspace that the serving program writes, but the platform's, says what a project's
     /// delete does with it: what is there keeps the project from being deleted, or goes with it
-    /// (`ops`: [`LEFT`]), or is the project itself (`tenancy`). What is in `iam` goes with the
-    /// organization ([`access_of`]): a role binding on a project names its uid, so it gives nothing
-    /// in a later one of the name. A new one fails here.
+    /// (`ops`: [`LEFT`], and the role bindings in `iam/orgs`: [`access_of`]), or is the project
+    /// itself (`tenancy`), or is of organizations alone (`iam/gone/orgs`). A new one fails here.
     #[test]
     fn every_serving_keyspace_says_whether_it_holds_project_content() {
         let written = torngat_seam::SERVING_WRITES.allowed.iter().copied();
