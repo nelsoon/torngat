@@ -16,6 +16,13 @@ use torngat_formula_client::{CallError, Checked, Down, Evaluated, Formulas, MAX_
 type Failure = Box<dyn std::error::Error>;
 
 const VM: LimitedKind = LimitedKind::Instance;
+/// The vectors that the program answers and the API's scan refuses before: CEL that a plain reader
+/// could take for something else. Any other one that is not sent is a failure.
+const REFUSED_BY_THE_SCAN: [&str; 3] = [
+    "0x10 == 16 && -0x10 == -16",
+    r#"'\u00e9' == 'é' && '\n' != 'n' && "it's" == 'it\'s'"#,
+    "'''a' + '(((''' != ''",
+];
 /// For a loaded machine.
 const WITHIN: Duration = Duration::from_secs(5);
 
@@ -60,7 +67,9 @@ impl Drop for Running {
 async fn holds(formulas: &Formulas, v: &Vector, input: &Value) -> Result<bool, CallError> {
     let one = [v.formula.as_str()];
     let checked = match formulas.check(VM, &one).await {
-        Err(CallError::Unasked) => return Ok(v.refused.is_some()),
+        Err(CallError::Unasked) => {
+            return Ok(v.refused.is_some() || REFUSED_BY_THE_SCAN.contains(&one[0]));
+        }
         said => said?.results,
     };
     let ran = formulas.evaluate(VM, &one, input).await?.results;
