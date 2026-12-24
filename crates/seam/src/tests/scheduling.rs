@@ -503,10 +503,14 @@ async fn a_barrier_that_waits_too_long_answers_unavailable_and_the_next_is_taken
 
 async fn a_barrier_that_waits_too_long_answers_unavailable_and_the_next_is_taken_in(form: Form) {
     let dir = TempDir::new().unwrap();
-    let store = open(dir.path())
-        .await
-        .with_timeouts(Duration::from_secs(5), Duration::from_secs(2));
+    let store = open(dir.path()).await;
     let seam = form.scheduling(&store).await;
+    // The short bound is only for the barrier that is to wait too long, on a handle of its own
+    // behind the same fence (one per store): on a busy disk any other call can need more.
+    let short = store
+        .clone()
+        .with_timeouts(Duration::from_secs(5), Duration::from_secs(2));
+    let hurried = form.scheduling(&short).await;
     let run = Run::new();
     let (v1, v2) = (Fence { run, view: 1 }, Fence { run, view: 2 });
     let lead = lead(&seam).await;
@@ -518,7 +522,7 @@ async fn a_barrier_that_waits_too_long_answers_unavailable_and_the_next_is_taken
     let writes = store.op_counts().1;
     let asked = Instant::now();
     assert!(matches!(
-        seam.barrier(v2).await,
+        hurried.barrier(v2).await,
         Err(StoreError::Unavailable)
     ));
     assert!(asked.elapsed() >= Duration::from_secs(2));
