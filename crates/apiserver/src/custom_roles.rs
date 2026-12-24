@@ -385,7 +385,8 @@ pub async fn update_custom_role(
 
 /// The rest of [`update_custom_role`]. A list that is sent replaces the whole one, and with it the
 /// names that were set aside, which are none that a request can send: one that is known again by now
-/// is added like any other. Without a list, the stored one stays as it is, those names too.
+/// is added like any other. Without a list, the stored one stays as it is, those names too. When
+/// nothing would change, nothing is written, as in [`crate::crud::update_object`].
 async fn update_in(
     st: &AppState,
     by: &Principal,
@@ -402,12 +403,13 @@ async fn update_in(
         resolved(&on.of, Some(at.0))?;
         let old = stored(st, named).await?;
         check_etag(st.cluster, asked.etag.as_ref(), &old)?;
-        let Some((held, mut role)) = named.read(&old.value) else {
+        let Some((held, before)) = named.read(&old.value) else {
             return Err(ApiError::FailedPrecondition(format!(
                 "{} has a record that cannot be read: it can only be deleted",
                 named.path()
             )));
         };
+        let mut role = before.clone();
         let mut change = "changed".to_owned();
         if let (Some(holds), Some(names)) = (&holds, &asked.permissions) {
             let added = holds.difference(&held.permissions).copied().collect();
@@ -422,6 +424,9 @@ async fn update_in(
         }
         role.title = asked.title.clone().unwrap_or(role.title);
         role.description = asked.description.clone().unwrap_or(role.description);
+        if role == before {
+            return Ok(Show(shown(st, &named.org, named.role.clone(), &old)));
+        }
         (role.update_time, role.updated_by) = (now(), by.author());
         let (key, value) = (named.stored_at()?, encoded(&role)?);
         let was = as_read(key.clone(), old.revision);

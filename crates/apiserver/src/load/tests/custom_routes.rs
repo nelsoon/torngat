@@ -8,6 +8,7 @@ use super::custom::{READS, give_own};
 use super::grants::{ACME, WEB, parsed};
 use super::proof::moves;
 use super::*;
+use crate::revision::etag;
 use crate::tenancy::race_tests::{Meanwhile, change_state};
 
 const ROLES: &str = "/v1/orgs/acme/roles";
@@ -603,6 +604,45 @@ async fn a_role_change_on_a_stale_etag_is_refused() {
     let (_, v) = key("PATCH", OPS, of(READS)).await;
     assert_eq!(v["title"], "Operations");
     assert_eq!(v["inactive_permissions"], json!(null));
+    e.store.shutdown().await.unwrap();
+}
+
+/// A change that changes nothing writes nothing, as with every other kind: its etag stays the
+/// role's, with who changed it last and when. An etag that is no longer the role's is refused all
+/// the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_change_that_changes_nothing_writes_nothing() {
+    let e = Env::new().await;
+    let later = [READS, &["later.things.get"]].concat();
+    e.role("ops", 1, &later).await;
+    let key = async |method, uri: &str, body| e.says(Roles::default(), (method, uri, body)).await;
+    let (_, set) = key(
+        "PATCH",
+        OPS,
+        json!({"title": "Ops", "description": "Nights"}),
+    )
+    .await;
+    let (before, state) = (e.raw(OPS_KEY).await, e.raw(ACME_STATE).await);
+    let same = [
+        json!({}),
+        json!({"title": "Ops"}),
+        json!({"description": "Nights", "etag": set["etag"]}),
+    ];
+    for body in same {
+        assert_eq!(key("PATCH", OPS, body).await, (StatusCode::OK, set.clone()));
+    }
+    let stale = json!({"title": "Ops", "etag": etag(e.st.cluster, before.revision - 1)});
+    assert_eq!(key("PATCH", OPS, stale).await.0, 409);
+    assert_eq!(e.raw(OPS_KEY).await, before);
+    assert_eq!(e.raw(ACME_STATE).await, state);
+
+    // The same list drops what was set aside: that is a change, once.
+    let (_, listed) = key("PATCH", OPS, of(READS)).await;
+    assert_ne!(listed["etag"], set["etag"]);
+    let before = e.raw(OPS_KEY).await;
+    let again = key("PATCH", OPS, of(READS)).await;
+    assert_eq!(again, (StatusCode::OK, listed));
+    assert_eq!(e.raw(OPS_KEY).await, before);
     e.store.shutdown().await.unwrap();
 }
 
