@@ -38,5 +38,10 @@ Go is the version in `go.mod`. Nothing is fetched: every module is in `vendor/`.
 - **Another version of cel-go** has a pull request of its own: `go.mod`, `vendor/`, `licences.toml`
   and the name in `internal/formula/formula.go`. It changes no vector and no number in `conformance-answered.json`. If
   one would change, the owner decides: stored formulas would mean something else.
+  `scripts/formulas-check.sh` runs `internal/scancheck` too, which must find nothing: the API's scan
+  counts well only as long as it reads a formula as this version's reader does.
+- **The bounds stand alone.** The program does not repeat the API's scan, and takes more than it
+  (`0x10`, `'\u00e9'`, texts in triple quotes). `crates/formula-client/examples/program.rs` names the
+  vectors that the scan refuses first.
 - **What cel-go does and the language does not say:** the smallest whole number `% -1` is an
   overflow; `[1, 2,]` is a list; an index past the end of a list fails as `other`, not `missing_key`.

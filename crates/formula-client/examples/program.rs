@@ -126,6 +126,25 @@ async fn main() -> Result<(), Failure> {
     if !all_pass(formulas.evaluate(VM, &many, &input).await?.results) {
         return Err("a full request does not pass".into());
     }
+    let told = [
+        "project.name == 'shop'",
+        "project.name == 'x'",
+        "1 / 0 == 1",
+    ];
+    for order in [[0, 1, 2], [2, 0, 1], [1, 2, 0], [2, 1, 0]] {
+        let said = formulas
+            .evaluate(VM, &order.map(|i| told[i]), &input)
+            .await?;
+        let places = said.results.iter().map(|r| match r {
+            Evaluated::Truth(t) => usize::from(!t.value),
+            Evaluated::Failed(_) => 2,
+        });
+        if !places.eq(order) {
+            return Err(
+                format!("the answers are not in the order asked: {:?}", said.results).into(),
+            );
+        }
+    }
     drop(running);
     if formulas.evaluate(VM, &many, &input).await != Err(CallError::Down(Down::NoSocket)) {
         return Err("a program that is gone is not down".into());
