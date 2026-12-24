@@ -1593,7 +1593,15 @@ async fn claims_are_refused_at_a_create_and_at_a_change() {
     .await;
     let (s, v) = call(&e.app, "GET", &one, None, true).await;
     assert_eq!((s, &v["spec"]["claims"]), (StatusCode::OK, &json!(["gpu"])));
-    refused(call(&e.app, "PATCH", &one, Some(with), true).await);
+    // The stored spec sent back whole changes nothing: nothing is written, the claims stay.
+    let (s, again) = call(&e.app, "PATCH", &one, Some(with.clone()), true).await;
+    assert_eq!((s, &again), (StatusCode::OK, &v));
+    // With a change it is refused, the claims in it or left out.
+    let mut changed = with;
+    changed["spec"]["vcpus"] = json!(4);
+    for body in [changed, same] {
+        refused(call(&e.app, "PATCH", &one, Some(body), true).await);
+    }
     let labels = json!({"labels": {"env": "dev"}});
     for (body, claims) in [(labels, json!(["gpu"])), (without, json!([]))] {
         let (s, v) = call(&e.app, "PATCH", &one, Some(body), true).await;
