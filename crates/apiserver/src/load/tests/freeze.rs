@@ -279,7 +279,7 @@ async fn a_frozen_thing_is_not_deleted() {
 
 /// The platform's own organization (#553) is frozen as any other: the administrator's key, the only
 /// way in, is refused its changes there, and still freezes and lifts, on the platform's routes. Its
-/// delete is refused before the freeze and under it.
+/// delete is no freeze's to refuse: it never passes, frozen or not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_platform_organization_is_frozen_as_any_other() {
     const SYSTEM: &str = "/v1/platform/organizations/system";
@@ -294,10 +294,13 @@ async fn the_platform_organization_is_frozen_as_any_other() {
     let key = Roles::default;
     let (status, _, body) = e.call(key(), "POST", NEW, new.clone()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    let own = "orgs/system is the platform's own organization";
-    let (status, _, body) = e.call(key(), "DELETE", SYSTEM, json!({})).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(body.contains(own), "{body}");
+    let undeleted = async || {
+        let (status, _, body) = e.call(key(), "DELETE", SYSTEM, json!({})).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        let own = "orgs/system is the platform's own organization";
+        assert!(body.contains(own), "{body}");
+    };
+    undeleted().await;
 
     let freeze = e.freeze(&system).await;
     let before = e.everything().await;
@@ -309,12 +312,17 @@ async fn the_platform_organization_is_frozen_as_any_other() {
             "/v1/orgs/system/projects/tools/networks?network_id=n1",
             network(),
         ),
-        ("DELETE", SYSTEM, json!({})),
+        (
+            "DELETE",
+            "/v1/orgs/system/projects/tools/networks/n1",
+            json!({}),
+        ),
     ] {
         let (status, _, told) = e.call(key(), method, uri, body).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {told}");
         assert!(told.contains("FROZEN"), "{uri}: {told}");
     }
+    undeleted().await;
     assert_eq!(e.everything().await, before);
     let status = e
         .status(key(), "GET", "/v1/orgs/system/projects/tools")
