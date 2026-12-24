@@ -13,10 +13,15 @@ impl Env {
     /// Freezes `on` as the operator does: the freeze's id.
     async fn freeze(&self, on: &Scope) -> String {
         let mut body = json!({
-            "organization": "acme", "level": "stopped", "reason": "unpaid", "note": "ticket 4711",
+            "level": "stopped", "reason": "unpaid", "note": "ticket 4711",
         });
-        if *on != org() {
-            body["project"] = json!("web");
+        match on {
+            Scope::Organization { org } => body["organization"] = json!(org),
+            Scope::Project { org, project } => {
+                body["organization"] = json!(org);
+                body["project"] = json!(project);
+            }
+            Scope::Platform => panic!("the platform is not frozen"),
         }
         let key = Roles::default();
         let (status, _, made) = self.call(key, "POST", FREEZES, body).await;
@@ -274,4 +279,54 @@ async fn a_frozen_thing_is_not_deleted() {
         assert_eq!(status, StatusCode::OK, "{body}");
         e.store.shutdown().await.unwrap();
     }
+}
+
+/// The platform's own organization (#553) is frozen as any other: the administrator's key, the only
+/// way in, is refused its changes there, and still freezes and lifts, on the platform's routes. Its
+/// delete is refused before the freeze and under it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_platform_organization_is_frozen_as_any_other() {
+    const SYSTEM: &str = "/v1/platform/organizations/system";
+    const NEW: &str = "/v1/orgs/system/projects?project_id=tools";
+    let e = Env::new().await;
+    let made = crate::ensure_platform_organization(&e.store).await;
+    assert_eq!(made.unwrap(), crate::PlatformOrganization::Made);
+    let system = Scope::Organization {
+        org: Name::new("system").unwrap(),
+    };
+    let new = json!({"spec": {}});
+    let key = Roles::default;
+    let (status, _, body) = e.call(key(), "POST", NEW, new.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let own = "orgs/system is the platform's own organization";
+    let (status, _, body) = e.call(key(), "DELETE", SYSTEM, json!({})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains(own), "{body}");
+
+    let freeze = e.freeze(&system).await;
+    let before = e.everything().await;
+    for (method, uri, body) in [
+        ("POST", "/v1/orgs/system/projects?project_id=more", new),
+        ("PATCH", "/v1/orgs/system", labels()),
+        (
+            "POST",
+            "/v1/orgs/system/projects/tools/networks?network_id=n1",
+            network(),
+        ),
+        ("DELETE", SYSTEM, json!({})),
+    ] {
+        let (status, _, told) = e.call(key(), method, uri, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {told}");
+        assert!(told.contains("FROZEN"), "{uri}: {told}");
+    }
+    assert_eq!(e.everything().await, before);
+    let status = e
+        .status(key(), "GET", "/v1/orgs/system/projects/tools")
+        .await;
+    assert_eq!(status, StatusCode::OK);
+
+    e.lift(&freeze).await;
+    let (status, _, body) = e.call(key(), "PATCH", "/v1/orgs/system", labels()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    e.store.shutdown().await.unwrap();
 }

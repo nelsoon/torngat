@@ -83,6 +83,8 @@ torngat project create system/tools
 - **It cannot be deleted**, and **no identity provider can be recorded in it**: the people in it are the platform's own.
   Today that is an administrator's key, the only way in: `torngat login` refuses `system`, before it contacts anything.
 - `torngat org list` shows it, and `GET /v1/platform/organizations` too: leave it out of what you bill.
+- A [freeze](#freeze-a-customer) works on it as on a customer: its machines stop, and changes in it are refused to your
+  key too, until you lift it.
 - Customers' machines and yours share the same nodes. Nothing keeps room for yours: when the nodes are full, yours do not
   start either.
 - Do not run there what you need to repair the platform, such as the only copy of its [backups](backup.md): it is not
