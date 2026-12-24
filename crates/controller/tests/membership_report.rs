@@ -404,7 +404,7 @@ async fn register_cannot_clear_another_node_s_record() {
     assert_eq!(pass().await.unwrap(), vec![(gone, How::Reported)]);
     let m = torngat_members::read(&e.store).await.unwrap();
     let mark = m.cleared(gone).unwrap().unwrap();
-    assert_eq!((mark.how, mark.by), (How::Reported, None));
+    assert_eq!((mark.how, mark.by.clone()), (How::Reported, None));
     // Again: nothing more is written.
     assert_eq!(pass().await.unwrap(), Vec::new());
     // A later removal of n2, reported cleared beside a part this release does not know (a later
@@ -451,7 +451,7 @@ async fn the_scheduler_s_rounds_run_the_removal_pass() {
         let m = torngat_members::read(&e.store).await.unwrap();
         if let Some(mark) = m.cleared(id).unwrap() {
             assert_eq!(
-                (mark.how, mark.by),
+                (mark.how, mark.by.clone()),
                 (torngat_members::cleared::How::NeverJoined, None)
             );
             break;

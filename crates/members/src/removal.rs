@@ -3,18 +3,22 @@
 //! and the state of a removal, computed from stored facts.
 //!
 //! The removal record, `platform/roleremovals/<node>/<role>`, is a small JSON value with a format
-//! version. **Version 2** is written always (#240 RR-6, owner's decision Q247 b):
+//! version. **Version 2** is written but for the case below (#240 RR-6, owner's decision Q247 b):
 //! `{"version":2,"number":3,"requested":"<rfc3339>"}`, and once a force is asked also
 //! `"forced":"<rfc3339>"` (when the force was last asked), `"by"` (optional: the fingerprint of
 //! the administrator's key that asked it, `torngatk1-sha256:<64 lowercase hex>` as the API writes
-//! it, [`AdminFingerprint`], #141) and `"force_at"` (when it is due: the request's time plus its
-//! wait, at most [`FORCE_WAIT_MAX`] after `forced`); once the leader started it,
-//! `"force_started"` (not before `force_at`); and once ended, `"ended"` and `"how"` (`done`,
-//! `forced` or `cancelled`, together or neither). Refused, never read as something else: number
-//! 0; `forced` without `force_at` or the reverse; `by` empty, of another form, or without
-//! `forced`; `force_at` before `forced` or more than [`FORCE_WAIT_MAX`] after it;
-//! `force_started` without `force_at` or before it; an end `forced` without `force_started`; an
-//! end `done` with it; an end `cancelled` with any force.
+//! it, [`torngat_pki::admin::AdminFingerprint`], #141) and `"force_at"` (when it is due: the
+//! request's time plus its wait, at most [`FORCE_WAIT_MAX`] after `forced`); once the leader
+//! started it, `"force_started"` (not before `force_at`); and once ended, `"ended"` and `"how"`
+//! (`done`, `forced` or `cancelled`, together or neither). Refused, never read as something else:
+//! number 0; `forced` without `force_at` or the reverse; `by` empty, of another form, or without
+//! `forced`; `force_at` before `forced` or more than [`FORCE_WAIT_MAX`] after it; `force_started`
+//! without `force_at` or before it; an end `forced` without `force_started`; an end `done` with it;
+//! an end `cancelled` with any force.
+//!
+//! **Version 3** is the same with a `by` that is no key's but a person's ([`Author`], #557), and is
+//! written for those alone: a `by` of the other version's form is refused, and a record whose force
+//! is withdrawn is version 2 again.
 //!
 //! **Version 1** is still read, by its own rules, unchanged ([`decode_removal`]): no `force_at`
 //! nor `force_started`; `by` only with `forced`; an end `forced` only of a forced removal, an end
@@ -46,17 +50,21 @@ use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 use torngat_api::Name;
 use torngat_api::node::{MemberState, MembershipReport, Role};
-use torngat_pki::admin::AdminFingerprint;
 use torngat_store::{Key, KeyError, Kv, NodeId, Precondition, Prefix, StoreError};
 
+use crate::author::{self, Author};
 use crate::cleared::{How, Mark};
 use crate::{ATTEMPTS, FormatError, MemberError, Record, bad_form};
 
 /// What a removal record is called in an error.
 const WHAT: crate::Form = crate::Form::RemovalRecord;
 
-/// The format version of a removal record, the one written (owner's decision Q247 b).
+/// The format version of a removal record, the one written (owner's decision Q247 b) unless a
+/// person asked its force.
 pub const REMOVAL_VERSION: u32 = 2;
+
+/// The format version of a removal record whose force a person asked.
+pub const REMOVAL_VERSION_PERSON: u32 = 3;
 
 /// The earlier format version of a removal record: still read, by its own rules, never written.
 pub const REMOVAL_VERSION_1: u32 = 1;
@@ -125,8 +133,8 @@ pub struct Removal {
     pub requested: OffsetDateTime,
     /// When an administrator last asked to force it; `None`: no force asked (or withdrawn).
     pub forced: Option<OffsetDateTime>,
-    /// The administrator's key that asked the force, if known; only with `forced`.
-    pub by: Option<AdminFingerprint>,
+    /// Who asked the force, if known; only with `forced`.
+    pub by: Option<Author>,
     /// When the force is due: the request's time plus its wait; with `forced` (version 2). A
     /// version 1 record with `forced` has none, and never starts.
     pub force_at: Option<OffsetDateTime>,
@@ -172,7 +180,7 @@ impl Removal {
     pub fn with_force(
         &self,
         now: OffsetDateTime,
-        by: Option<AdminFingerprint>,
+        by: Option<Author>,
         wait: Duration,
     ) -> Option<Self> {
         if !(FORCE_WAIT_MIN..=FORCE_WAIT_MAX).contains(&wait) {
@@ -196,8 +204,17 @@ impl Removal {
         }
     }
 
-    /// Whether its fields agree under version 2's rules (see the module's documentation): what
-    /// is written, and what a version 2 value must hold.
+    /// The version it is written in.
+    fn version(&self) -> u32 {
+        if self.by.as_ref().is_some_and(Author::is_person) {
+            REMOVAL_VERSION_PERSON
+        } else {
+            REMOVAL_VERSION
+        }
+    }
+
+    /// Whether its fields agree under the rules of versions 2 and 3 (see the module's
+    /// documentation): what is written, and what a value of either must hold.
     fn well_formed(&self) -> bool {
         let wait = match (self.forced, self.force_at) {
             (Some(f), Some(a)) => (FORCE_WAIT_MIN..=FORCE_WAIT_MAX).contains(&(a - f)),
@@ -229,6 +246,7 @@ impl Removal {
             && self.force_at.is_none()
             && self.force_started.is_none()
             && (self.by.is_none() || self.forced.is_some())
+            && self.version() == REMOVAL_VERSION
             && match self.ended {
                 Some((_, End::Forced)) => self.forced.is_some(),
                 Some((_, End::Cancelled)) => self.forced.is_none(),
@@ -237,7 +255,7 @@ impl Removal {
     }
 }
 
-/// The stored form of a [`Removal`], of either version.
+/// The stored form of a [`Removal`], of any version.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RemovalValue {
@@ -252,7 +270,7 @@ struct RemovalValue {
     )]
     forced: Option<OffsetDateTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    by: Option<String>,
+    by: Option<author::Stored>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -275,18 +293,18 @@ struct RemovalValue {
     how: Option<End>,
 }
 
-/// The stored form of `r`, always version 2; an error for a removal whose fields do not agree
-/// under version 2's rules (a version 1 force without a due moment among them).
+/// The stored form of `r`, version 2, or 3 by its author; an error for a removal whose fields do
+/// not agree under their rules (a version 1 force without a due moment among them).
 pub fn encode_removal(r: &Removal) -> Result<Vec<u8>, FormatError> {
     if !r.well_formed() {
         return Err(FormatError);
     }
     serde_json::to_vec(&RemovalValue {
-        version: REMOVAL_VERSION,
+        version: r.version(),
         number: r.number,
         requested: r.requested,
         forced: r.forced,
-        by: r.by.map(|f| f.to_string()),
+        by: r.by.as_ref().map(Into::into),
         force_at: r.force_at,
         force_started: r.force_started,
         ended: r.ended.map(|(t, _)| t),
@@ -295,7 +313,7 @@ pub fn encode_removal(r: &Removal) -> Result<Vec<u8>, FormatError> {
     .map_err(|_| FormatError)
 }
 
-/// The removal a stored value holds: version 2 by its rules, version 1 by its own.
+/// The removal a stored value holds: versions 2 and 3 by their rules, version 1 by its own.
 pub fn decode_removal(value: &[u8]) -> Result<Removal, FormatError> {
     let v: RemovalValue = serde_json::from_slice(value).map_err(|_| FormatError)?;
     let ended = match (v.ended, v.how) {
@@ -303,20 +321,18 @@ pub fn decode_removal(value: &[u8]) -> Result<Removal, FormatError> {
         (None, None) => None,
         _ => return Err(FormatError),
     };
-    let by = crate::admin_fingerprint(v.by)?;
     let r = Removal {
         number: v.number,
         requested: v.requested,
         forced: v.forced,
-        by,
+        by: v.by.map(Author::try_from).transpose()?,
         force_at: v.force_at,
         force_started: v.force_started,
         ended,
     };
     let good = match v.version {
-        REMOVAL_VERSION => r.well_formed(),
         REMOVAL_VERSION_1 => r.well_formed_v1(),
-        _ => false,
+        version => version == r.version() && r.well_formed(),
     };
     good.then_some(r).ok_or(FormatError)
 }
@@ -335,7 +351,8 @@ pub fn follows(last: Option<&Removal>, next: &Removal) -> bool {
         None => opens(1),
         Some(l) if l.is_over() => l.number.checked_add(1).is_some_and(opens),
         Some(l) => {
-            let same_force = (next.forced, next.by, next.force_at) == (l.forced, l.by, l.force_at);
+            let same_force =
+                (next.forced, &next.by, next.force_at) == (l.forced, &l.by, l.force_at);
             next.number == l.number
                 && next.requested == l.requested
                 && match (l.force_started, next.force_started) {
@@ -543,7 +560,7 @@ pub fn ended(
         },
         error: None,
         how: Some(mark.how.token().to_owned()),
-        by: mark.by.map(|b| b.to_string()),
+        by: mark.by.as_ref().map(ToString::to_string),
         ended: Some(mark.time),
         compute: None,
     })
@@ -641,7 +658,7 @@ pub fn compute_shown(
             End::Forced => Some(HOW_FORCED.to_owned()),
             End::Cancelled => None,
         }),
-        by: r.by.map(|b| b.to_string()),
+        by: r.by.as_ref().map(ToString::to_string),
         ended: r.ended.map(|(t, _)| t),
         compute: Some(ComputeRemoval {
             number: r.number,

@@ -809,7 +809,7 @@ async fn a_restore_makes_the_restored_node_a_new_member_and_ends_the_others() {
     for old_id in backup_ids {
         let mark = m.cleared(old_id).unwrap().unwrap();
         assert_eq!(
-            (mark.how, mark.time, mark.by),
+            (mark.how, mark.time, mark.by.clone()),
             (crate::cleared::How::Restore, at(10), None)
         );
     }

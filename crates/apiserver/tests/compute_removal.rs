@@ -306,7 +306,7 @@ async fn a_force_waits_60_minutes_from_its_request_by_default() {
     let (asked, due) = (r.forced.unwrap(), r.force_at.unwrap());
     assert_eq!(due - asked, time::Duration::minutes(60));
     let admin = testing::admin().0.unwrap();
-    assert_eq!(r.by, Some(admin));
+    assert_eq!(r.by, Some(admin.into()));
     assert_eq!(v["by"], json!(admin.to_string()));
     assert_eq!(v["state"], "forced");
     assert_eq!(v["node"], "n1");

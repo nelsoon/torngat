@@ -34,20 +34,19 @@ use torngat_api::Name;
 use torngat_api::node::{MemberKind, MemberState, Node, NodePhase};
 use torngat_members::admit::{self, Grant, Refusal};
 use torngat_members::cleared::{Ending, How, Mark};
-use torngat_members::{MemberError, Record};
-use torngat_pki::admin::AdminFingerprint;
+use torngat_members::{Author, MemberError, Record};
 use torngat_store::{Key, NodeId, Store};
 
 use super::OpError;
 
 /// An administrator's end of the wait for a removed member record, as `Members.EndWait` takes it:
 /// `torngat_members::cleared::Ending` without its time, which the controller program stamps.
-/// `by` is the serving program's word (the fingerprint of the key its client proved).
+/// `by` is the serving program's word (who its client proved to be).
 #[derive(Debug, Clone)]
 pub struct EndWait {
     pub how: How,
     pub kind: Option<MemberKind>,
-    pub by: Option<AdminFingerprint>,
+    pub by: Option<Author>,
     pub drop_report_time: bool,
 }
 

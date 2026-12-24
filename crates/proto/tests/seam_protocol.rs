@@ -350,6 +350,29 @@ fn seam_operations_encode_as_known_answers() {
     assert_eq!(key.encode_to_vec(), [0x08, 2, 0x12, 2, 7, 7]); // writes: 2, key: [7, 7]
 }
 
+/// Protocol 8 (#557 R3-8g3): an end of a wait that names a person, and its mark. Added beside the
+/// vectors below, which are never edited.
+#[test]
+fn seam_people_as_authors_encode_as_known_answers() {
+    let by = || {
+        Some(v1::PersonAuthor {
+            label: "u".into(),
+            uid: vec![7],
+        })
+    };
+    let end = v1::MemberEndWaitRequest {
+        by_person: by(),
+        ..Default::default()
+    };
+    // by_person { label: "u", uid: [7] }
+    assert_eq!(end.encode_to_vec(), [0x3a, 6, 0x0a, 1, b'u', 0x12, 1, 7]);
+    let mark = v1::ClearedMark {
+        by_person: by(),
+        ..Default::default()
+    };
+    assert_eq!(mark.encode_to_vec(), [0x22, 6, 0x0a, 1, b'u', 0x12, 1, 7]);
+}
+
 /// Protocol 4 (#144 S2-5d): the encoding of the eight operations of S2-3c on the wire and of what
 /// `Describe` adds: an end of a wait with every field, a member record, a list of two
 /// administrator keys, a stored level, and a description that says it signs. Added beside the
@@ -363,6 +386,7 @@ fn seam_member_operations_encode_as_known_answers() {
         kind: Some(v1::MemberKind::NonVoting.into()),
         by_sha256: Some(vec![9]),
         drop_report_time: true,
+        ..Default::default()
     };
     assert_eq!(
         end.encode_to_vec(),

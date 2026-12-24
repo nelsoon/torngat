@@ -313,7 +313,8 @@ torngat node eligible n2
 What is closed is the stricter of the two: a node that is `ineligible` takes no new instance whatever its `compute`
 says. `torngat node list` shows the node's own placement in its `PLACEMENT` column; `torngat node get` shows both
 (`spec.placement`, and `spec.role_placement` for `compute`). Each change is in the controller's log, with the
-fingerprint of the administrator's key that made it.
+fingerprint of the administrator's key that made it, or, for a person, what they are called and the uid of their identity
+provider.
 
 **What it does not do.** Nothing on the node is stopped or moved, and the node is not told:
 
@@ -517,7 +518,8 @@ that still hold the node (`org/project/name`, and whether each has a disk on the
 - **Giving `compute` back** cancels a removal that has no force, in the same write. It is refused while a force
   waits (`withdraw the force first`) and once the force has started (`the removal cannot be cancelled`): give it back
   once the removal is over.
-- The controller logs every step with the fingerprint of the administrator's key that asked it (`by`).
+- The controller logs every step with the fingerprint of the administrator's key that asked it (`by`), or, for a
+  person, what they are called and the uid of their identity provider.
 - A removal record that this release cannot read (damaged, or written by a newer release) decides nothing: no role
   change, no force, no node removal. `torngat node removals` shows `cannot be read` in its `SINCE` column and the
   error under the table (the API gives the time `1970-01-01T00:00:00Z` there, with the error in `error`). Update the
@@ -886,7 +888,8 @@ Until then:
 
 Once a removal is over, `torngat node removals --ended` (or `torngat member list --removed`) shows how it ended
 (`reported`: the node said so; `never joined`; `restore`: a restore ended it; `forced` or `forgotten`: an
-administrator ended the wait, with the fingerprint of the key that did) and when.
+administrator ended the wait, with the fingerprint of the key that did, or, for a person, what they are called and
+the uid of their identity provider) and when.
 
 A node that reports no membership at all runs an earlier release, or could not read its `node.json` (its log says
 so): update it. A node that reports holding nothing has not reported that membership cleared: it does not end the

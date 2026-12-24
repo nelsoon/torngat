@@ -508,7 +508,7 @@ fn refusal(e: torngat_members::admit::Refusal) -> ApiError {
 }
 
 /// What an update of a node wrote, so that it can be undone ([`follow_roles`]): the spec it
-/// replaced, and the generation it wrote; and the name of the administrator key it was made with,
+/// replaced, and the generation it wrote; and who made it ([`torngat_iam::Principal::author`]),
 /// for the log.
 #[derive(Debug, Clone)]
 pub(crate) struct Undo {

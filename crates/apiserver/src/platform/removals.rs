@@ -13,7 +13,7 @@
 //! - `POST /v1/platform/nodes/{node}:forceRemoveRole` ([`force_remove_role`]) and
 //!   `POST /v1/platform/members/{node}:forget` ([`forget`]) end the wait for one removed member
 //!   record of the node, named by its id (one per call, owner's decision Q81 a), by writing its
-//!   cleared mark (`forced`, `forgotten`) with the key the API connection's client proved
+//!   cleared mark (`forced`, `forgotten`) with who asked it, the caller the gate knows
 //!   (`torngat_members::cleared::end_wait`). Nothing is sent to the node and nothing is erased
 //!   there: the machine may still hold its copy of the store and its member keys, and a
 //!   controller's the cluster CA's key and the platform key, until it reports that membership
@@ -48,11 +48,10 @@ use torngat_api::node::{
 use torngat_iam::Principal;
 use torngat_members::cleared::How;
 use torngat_members::removal::Removal;
-use torngat_members::{MemberError, Members, removal};
-use torngat_pki::admin::AdminFingerprint;
+use torngat_members::{Author, MemberError, Members, removal};
 use torngat_seam::{EndWait, OpError};
 
-use super::admin_keys::author;
+use super::admin_keys;
 use super::members::{logged, member_err, nodes};
 use super::node_records::NodeRecords;
 use crate::auth::Authorized;
@@ -111,6 +110,23 @@ pub(crate) async fn post_member(
     }
 }
 
+/// Who asked, as the log calls them, and as the record of what they ask keeps them.
+type Asked = (String, Author);
+
+/// Who `by` is: an administrator key by its fingerprint, a person by what they are called and the
+/// uid of their provider ([`Principal::author`]). `403` for a service account, the author of no
+/// record.
+fn asked(by: &Principal) -> Result<Asked, ApiError> {
+    let author = match by {
+        Principal::User(person) => Author::person(by.name().to_string(), person.provider_uid)
+            .map_err(|_| ApiError::Internal("a caller that no record can name".into()))?,
+        Principal::AdminKey { .. } | Principal::ServiceAccount { .. } => {
+            admin_keys::author(by)?.1.into()
+        }
+    };
+    Ok((by.name().to_string(), author))
+}
+
 /// `POST /v1/platform/nodes/{node}:forceRemoveRole` (body [`ForceRemoveRole`]): for a member role,
 /// ends the wait for member `member` of the node, as forced ([`end`]). `404` for a node that does
 /// not exist (`forget` is the command for a record whose node record is gone). For `compute`,
@@ -121,7 +137,7 @@ async fn force_remove_role(
     authorized: Authorized,
     b: Result<Json<ForceRemoveRole>, JsonRejection>,
 ) -> Result<Json<RoleRemoval>, ApiError> {
-    let by = author(authorized.principal())?;
+    let by = asked(authorized.principal())?;
     let n = name("node", node)?;
     let req = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
@@ -191,8 +207,8 @@ fn not_applied(n: &Name, number: u64, r: Option<&Removal>, what: &str) -> ApiErr
     }
 }
 
-/// The force of removal `number` of `compute` on node `n`, asked now by the administrator whose
-/// key the connection proved (`by`), due `wait_seconds` from now (validated: 0 to 24 hours): one
+/// The force of removal `number` of `compute` on node `n`, asked now by the request's caller
+/// (`by`), due `wait_seconds` from now (validated: 0 to 24 hours): one
 /// compare-and-swap of the removal record writes `forced`, `by` and `force_at` (owner's decisions
 /// Q235, Q238), replacing a force that waits (Q239 c). Refused for a removal that is not that
 /// one, not open, or whose force has started. The leader's round starts it once due. The answer
@@ -203,7 +219,7 @@ async fn force_compute(
     number: u64,
     wait_seconds: u64,
     authorized: &Authorized,
-    (by_name, by): (&Name, AdminFingerprint),
+    (by_name, by): Asked,
 ) -> Result<Json<RoleRemoval>, ApiError> {
     // A node that holds `compute` again has nothing to force: its removal is ended `cancelled`
     // by the leader's round (the API gives the role back and cancels in one write; this is a
@@ -231,7 +247,7 @@ async fn force_compute(
         .map_err(|_| ApiError::InvalidArgument("`wait_seconds` is out of range".into()))?;
     let (r, applied) = compute_step(authorized, n, |l| {
         (l.number == number && !l.is_over() && l.force_started.is_none())
-            .then(|| l.with_force(now, Some(by), wait))
+            .then(|| l.with_force(now, Some(by.clone()), wait))
             .flatten()
     })
     .await?;
@@ -251,8 +267,9 @@ async fn force_compute(
 /// compare-and-swap of the removal record; the removal is a normal one again, and the role can be
 /// given back. Refused for a node that does not exist (`404`), a removal that is not that one or
 /// not open, one with no force, and one whose force has started. Logged at info with who
-/// asked, by label, and the fingerprint of an administrator key (the record keeps no trace of it).
-/// The answer is the removal as now written.
+/// asked, by label, and the fingerprint of an administrator key: the record keeps no trace of it, so
+/// a service account may withdraw a force, unlike the acts whose author a record names. The answer
+/// is the removal as now written.
 async fn withdraw_force(
     st: &AppState,
     node: &str,
@@ -275,7 +292,7 @@ async fn withdraw_force(
         other => return Err(not_applied(&n, number, other.as_ref(), "withdrawn")),
     };
     let by_key = by.admin_key().map(|(_, key)| tracing::field::display(key));
-    tracing::info!(node = %n, number, by = by_key, by_name = %by.name(),
+    tracing::info!(node = %n, number, by = by_key, by_name = %by.author(),
         "the force of a removal of compute was withdrawn: a normal removal again");
     shown(st, &n, &r, OffsetDateTime::now_utc()).await
 }
@@ -407,7 +424,8 @@ async fn forget(
     by: Principal,
     b: Result<Json<ForgetMember>, JsonRejection>,
 ) -> Result<Json<RoleRemoval>, ApiError> {
-    let by = author(&by)?;
+    let (by_name, key) = admin_keys::author(&by)?;
+    let asked = (by_name.to_string(), key.into());
     let n = name("node", node)?;
     let req = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
@@ -417,15 +435,14 @@ async fn forget(
         req.member,
         How::Forgotten,
         None,
-        by,
+        asked,
         req.drop_report_time,
     )
     .await
 }
 
-/// Ends the wait for member `id` of node `n` by the administrator whose key the connection proved
-/// (`by`): `how`, `kind` and `drop_report_time` as `torngat_members::cleared::end_wait_as` takes
-/// them. The answer is the removal as it ended ([`removal::ended`]), with what the machine may
+/// Ends the wait for member `id` of node `n`, asked by `by`: `how`, `kind` and
+/// `drop_report_time` as `torngat_members::cleared::end_wait_as` takes them. The answer is the removal as it ended ([`removal::ended`]), with what the machine may
 /// still hold; the node's report is not read (only its stored time, by `end_wait_as`).
 async fn end(
     st: &AppState,
@@ -433,13 +450,13 @@ async fn end(
     id: torngat_store::NodeId,
     how: How,
     kind: Option<MemberKind>,
-    (by_name, by): (&Name, AdminFingerprint),
+    (by_name, by): Asked,
     drop_report_time: bool,
 ) -> Result<Json<RoleRemoval>, ApiError> {
     let ending = EndWait {
         how,
         kind,
-        by: Some(by),
+        by: Some(by.clone()),
         drop_report_time,
     };
     let (record, mark) = st
@@ -601,6 +618,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::testing::{operator, person, principal};
 
     fn sent<T: DeserializeOwned>(body: serde_json::Value) -> Result<Json<T>, JsonRejection> {
         Ok(Json(serde_json::from_value(body).unwrap()))
@@ -635,6 +653,125 @@ mod tests {
         .await;
         let e = withdrawn.unwrap_err();
         assert!(matches!(e, ApiError::NotFound(_)), "{e:?}");
+        store.shutdown().await.unwrap();
+    }
+
+    /// A record names its author as everything else made does ([`Principal::author`]), an
+    /// administrator key by its fingerprint: two people of one label at two providers are two, and
+    /// the longest identifier has room.
+    #[test]
+    fn a_record_names_whoever_asked() {
+        let key = principal();
+        let fingerprint = key.admin_key().unwrap().1;
+        assert_eq!(asked(&key).unwrap().1, Author::Key(fingerprint));
+        let longest = "\"".repeat(255);
+        for by in [
+            operator(7, "ann"),
+            operator(8, "ann"),
+            operator(7, &longest),
+            person(7, "ann"),
+        ] {
+            assert_eq!(asked(&by).unwrap().1.to_string(), by.author());
+        }
+        let [one, two] = [7, 8].map(|p| asked(&operator(p, "ann")).unwrap().1);
+        assert_ne!(one, two);
+    }
+
+    /// A store that holds node `n1`, without a role.
+    async fn with_node() -> (tempfile::TempDir, torngat_store::Store, AppState, Name) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let n = Name::new("n1").unwrap();
+        let node = json!({
+            "metadata": {"name": "n1", "scope": {"kind": "platform"}, "uid": uuid::Uuid::now_v7()},
+            "spec": {"roles": []},
+        });
+        let node = serde_json::to_vec(&node).unwrap();
+        let absent = torngat_store::Precondition::Absent;
+        store
+            .put(node_key(&n).unwrap(), node, absent)
+            .await
+            .unwrap();
+        (dir, store, st, n)
+    }
+
+    /// An operator who signed in ends the wait for a member role: the cleared mark, version 2, and
+    /// the answer name them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_force_of_a_member_role_names_the_person_who_asked() {
+        use torngat_api::node::MemberState::{Adding, Removed, Removing};
+        let (_dir, store, st, n) = with_node().await;
+        let now = OffsetDateTime::now_utc();
+        let member = |node, kind| torngat_members::NewMember {
+            node,
+            kind,
+            address: Some("10.0.0.9:7445".parse().unwrap()),
+            spki_sha256: "ab".repeat(32),
+        };
+        let first = member(Name::new("c1").unwrap(), MemberKind::Controller);
+        torngat_members::init_first(&store, first, now)
+            .await
+            .unwrap();
+        let new = member(n, MemberKind::NonVoting);
+        let id = torngat_members::create(&store, &new, now).await.unwrap();
+        for (from, to) in [(Adding, Removing), (Removing, Removed)] {
+            torngat_members::set_state(&store, id, &[from], to, now)
+                .await
+                .unwrap();
+        }
+
+        let ann = operator(7, "ann");
+        let by = Authorized::of(&st, ann.clone());
+        let force = sent(json!({"role": "standby-controller", "member": id}));
+        let Json(shown) = force_remove_role(&st, "n1", by, force).await.unwrap();
+        assert_eq!(shown.by, Some(ann.author()));
+        let key = torngat_members::cleared::mark_key(id).unwrap();
+        let stored = store.get(&key).await.unwrap().unwrap().value;
+        let value: serde_json::Value = serde_json::from_slice(&stored).unwrap();
+        assert_eq!(
+            (&value["version"], &value["how"]),
+            (&json!(2), &json!("forced"))
+        );
+        let mark = torngat_members::cleared::decode_mark(&stored).unwrap();
+        assert_eq!(mark.by, Some(asked(&ann).unwrap().1));
+        store.shutdown().await.unwrap();
+    }
+
+    /// An operator who signed in forces a removal of `compute` and withdraws it: the record and
+    /// the answer name them. To forget a member stays an administrator key's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_force_names_the_person_who_asked() {
+        let (_dir, store, st, n) = with_node().await;
+        let requested = OffsetDateTime::now_utc();
+        removal::change(&store, &n, Role::Compute, |_| {
+            Some(Removal::open(1, requested))
+        })
+        .await
+        .unwrap();
+
+        let ann = || Authorized::of(&st, operator(7, "ann"));
+        let force = json!({"role": "compute", "number": 1, "wait_seconds": 60});
+        let Json(shown) = force_remove_role(&st, "n1", ann(), sent(force))
+            .await
+            .unwrap();
+        assert_eq!(shown.by, Some(operator(7, "ann").author()));
+        let key = removal::removal_key(&n, Role::Compute).unwrap();
+        let read = async || {
+            let stored = store.get(&key).await.unwrap().unwrap();
+            removal::decode_removal(&stored.value).unwrap()
+        };
+        let by = asked(&operator(7, "ann")).unwrap().1;
+        assert_eq!(read().await.by, Some(by));
+
+        let b = sent(json!({"role": "compute", "number": 1}));
+        let Json(shown) = withdraw_force(&st, "n1", ann(), b).await.unwrap();
+        assert_eq!(shown.by, None);
+        assert_eq!(read().await, Removal::open(1, requested));
+
+        let b = sent(json!({"member": 1}));
+        let told = forget(&st, "n1", operator(7, "ann"), b).await;
+        assert!(matches!(told, Err(ApiError::AdminKeyOnly)), "{told:?}");
         store.shutdown().await.unwrap();
     }
 }

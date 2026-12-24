@@ -5,9 +5,11 @@
 //! A small JSON value with a format version, `{"version":1,"how":"reported","time":"<rfc3339>"}`,
 //! and for an administrator's act (`forced`, `forgotten`) optionally `"by"`: the fingerprint of the
 //! administrator's key, as the API writes it (`torngatk1-sha256:<64 lowercase hex>`,
-//! [`AdminFingerprint`], #141). A value of another version or shape (an unknown field, an unknown
-//! `how`, a `by` that is empty, of another form, or on a mark no administrator made) is refused,
-//! never read as something else.
+//! [`torngat_pki::admin::AdminFingerprint`], #141). **Version 2** is the same with a `by` that is
+//! no key's but a person's ([`Author`], #557), and is written for those alone. A value of another
+//! version or shape (an unknown field, an unknown `how`, a `by` that is empty, of another form or
+//! of the other version's, or on a mark no administrator made) is refused, never read as something
+//! else.
 //!
 //! The rules:
 //!
@@ -36,13 +38,16 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_api::node::{MemberKind, MemberState};
-use torngat_pki::admin::AdminFingerprint;
 use torngat_store::{Key, KeyError, NodeId, Precondition, Prefix, Store, StoreError};
 
+use crate::author::{self, Author};
 use crate::{ATTEMPTS, FormatError, MemberError, bad_form, decode, format_error, record_key};
 
-/// The format version of a mark.
+/// The format version of a mark, of an administrator key or of nobody.
 pub const MARK_VERSION: u32 = 1;
+
+/// The format version of a mark by a person.
+pub const MARK_VERSION_PERSON: u32 = 2;
 
 /// What a mark is called in an error.
 pub(crate) const WHAT: crate::Form = crate::Form::ClearedMark;
@@ -105,17 +110,17 @@ pub(crate) fn rfc3339(t: OffsetDateTime) -> String {
 }
 
 /// A cleared mark: how the wait ended, when (the writer's clock), and for an administrator's act
-/// whose key, if known.
+/// who asked it, if known.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mark {
     pub how: How,
     pub time: OffsetDateTime,
-    /// The administrator's key that forced or forgot it; `None` for any other mark.
-    pub by: Option<AdminFingerprint>,
+    /// Who forced or forgot it; `None` for any other mark.
+    pub by: Option<Author>,
 }
 
 impl Mark {
-    /// A mark without an administrator's key.
+    /// A mark that names nobody.
     pub fn new(how: How, time: OffsetDateTime) -> Self {
         Mark {
             how,
@@ -128,6 +133,14 @@ impl Mark {
         // Only an administrator's act names one.
         self.by.is_none() || self.how.by_administrator()
     }
+
+    fn version(&self) -> u32 {
+        if self.by.as_ref().is_some_and(Author::is_person) {
+            MARK_VERSION_PERSON
+        } else {
+            MARK_VERSION
+        }
+    }
 }
 
 /// The stored form of a [`Mark`].
@@ -139,7 +152,7 @@ struct MarkValue {
     #[serde(with = "time::serde::rfc3339")]
     time: OffsetDateTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    by: Option<String>,
+    by: Option<author::Stored>,
 }
 
 /// The stored form of `m`; an error for a mark that names an administrator for an act that is not
@@ -149,10 +162,10 @@ pub fn encode_mark(m: &Mark) -> Result<Vec<u8>, FormatError> {
         return Err(FormatError);
     }
     serde_json::to_vec(&MarkValue {
-        version: MARK_VERSION,
+        version: m.version(),
         how: m.how,
         time: m.time,
-        by: m.by.map(|f| f.to_string()),
+        by: m.by.as_ref().map(Into::into),
     })
     .map_err(|_| FormatError)
 }
@@ -160,13 +173,12 @@ pub fn encode_mark(m: &Mark) -> Result<Vec<u8>, FormatError> {
 /// The mark a stored value holds.
 pub fn decode_mark(value: &[u8]) -> Result<Mark, FormatError> {
     let v: MarkValue = serde_json::from_slice(value).map_err(|_| FormatError)?;
-    let by = crate::admin_fingerprint(v.by)?;
     let m = Mark {
         how: v.how,
         time: v.time,
-        by,
+        by: v.by.map(Author::try_from).transpose()?,
     };
-    (v.version == MARK_VERSION && m.well_formed())
+    (v.version == m.version() && m.well_formed())
         .then_some(m)
         .ok_or(FormatError)
 }
@@ -344,7 +356,7 @@ pub async fn end_wait(
     id: NodeId,
     how: How,
     kind: Option<MemberKind>,
-    by: Option<AdminFingerprint>,
+    by: Option<Author>,
     now: OffsetDateTime,
 ) -> Result<(crate::Record, Mark), MemberError> {
     let ending = Ending {
@@ -363,7 +375,7 @@ pub async fn end_wait(
 pub struct Ending {
     pub how: How,
     pub kind: Option<MemberKind>,
-    pub by: Option<AdminFingerprint>,
+    pub by: Option<Author>,
     pub now: OffsetDateTime,
     /// Clear the node's stored report time (`status.membership_time`) before the mark is written,
     /// if it is stamped more than [`REPORT_AHEAD_LIMIT`] ahead of `now` (owner's decision Q140 c:

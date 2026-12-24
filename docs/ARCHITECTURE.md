@@ -1107,11 +1107,11 @@ instance's link cleared (one transaction).
   and the crate's documentation says how these hold under concurrent writers. For removing a
   role, two more versioned values are defined: a cleared mark per member record that ended,
   written once (`platform/raft/cleared/<id>`, how and when the cluster stopped waiting for its
-  node, and for an administrator's act the fingerprint of the administrator's key;
-  `crates/members/src/cleared.rs`), and a removal record per node for `compute`, the one role
+  node, and for an administrator's act the fingerprint of the administrator's key, or, in version 2, the person
+  who asked it; `crates/members/src/cleared.rs`), and a removal record per node for `compute`, the one role
   without a member record
-  (`platform/roleremovals/<node>/compute`, version 2, its number, changed by compare-and-swap or
-  with the node record in one transaction; `crates/members/src/removal.rs`, with the time limit,
+  (`platform/roleremovals/<node>/compute`, version 2, or 3 when a person asked its force; its
+  number, changed by compare-and-swap or with the node record in one transaction; `crates/members/src/removal.rs`, with the time limit,
   the force's due moment and start and the state of a removal computed from them). The API server
   opens a removal of `compute` in the same write as the role is taken away (none for a node still
   `joining`, #167: nothing can have been placed there), cancels one without a

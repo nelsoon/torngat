@@ -332,6 +332,19 @@ of its reads, lists, creates and changes:
 - When the server undoes an update that changed `compute`, its line for `compute` put back has no `by_name=`; the
   `node update undone` line after it has.
 
+## A role removal can name a person who forced it
+
+- When a person who signed in forces the removal of a role, the record names them: what they are called, and the uid of
+  their identity provider. **Nobody can write such a record yet**, since nobody can sign in as an operator: today there
+  is nothing to do.
+- **Update every controller before a person forces a removal.** A controller of an earlier release cannot read such a
+  record.
+- After that, going back to an earlier release has a cost. The record of a forced removal of `compute` (version 3)
+  stays until that node's next removal of `compute`, or until the node is deleted. The mark that ends the wait for a
+  controller or standby controller role (version 2) stays for good. While one is there, an earlier release refuses to
+  change the roles of that node or to remove it, and it refuses to restore a backup that holds such a mark. An
+  administrator key's force is written as before.
+
 ## The scheduling runs in a program of its own (breaking)
 
 - A controller has a third program: the scheduling program, `torngatd schedule`, unit

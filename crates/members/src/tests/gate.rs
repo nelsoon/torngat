@@ -661,7 +661,7 @@ async fn a_restore_marks_every_record_of_the_backup() {
     for id in [FIRST_ID, removed, leaving, standby] {
         let mark = m.cleared(id).unwrap().unwrap();
         assert_eq!(
-            (mark.how, mark.time, mark.by),
+            (mark.how, mark.time, mark.by.clone()),
             (How::Restore, at(10), None),
             "{id}"
         );
