@@ -165,6 +165,20 @@ impl JoinTokenRecord {
     }
 }
 
+/// `parts` with a `.` between them, erased when dropped. Sized once, so that no copy of a secret in
+/// them is left behind by a reallocation.
+pub(crate) fn dotted(parts: &[&str]) -> zeroize::Zeroizing<String> {
+    let len = parts.iter().map(|part| part.len() + 1).sum();
+    let mut text = zeroize::Zeroizing::new(String::with_capacity(len));
+    for (i, part) in parts.iter().enumerate() {
+        if i > 0 {
+            text.push('.');
+        }
+        text.push_str(part);
+    }
+    text
+}
+
 /// Prefix of renewal tokens: another than join tokens', so that neither is taken for the other.
 pub const RENEWAL_PREFIX: &str = "torngatr1";
 
@@ -207,15 +221,7 @@ impl RenewalToken {
     /// The text an operator gives to `torngatd renew`, erased when dropped.
     pub fn encode(&self) -> zeroize::Zeroizing<String> {
         let secret = zeroize::Zeroizing::new(hex(self.secret.as_ref()));
-        let node = self.node.as_str();
-        // Sized once, so that no copy of the secret is left behind by a reallocation.
-        let mut s = zeroize::Zeroizing::new(String::with_capacity(
-            RENEWAL_PREFIX.len() + node.len() + secret.len() + 2,
-        ));
-        for part in [RENEWAL_PREFIX, ".", node, ".", secret.as_str()] {
-            s.push_str(part);
-        }
-        s
+        dotted(&[RENEWAL_PREFIX, self.node.as_str(), &secret])
     }
 
     /// Parses the text form (surrounding white space ignored).

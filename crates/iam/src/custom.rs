@@ -82,8 +82,9 @@ pub struct Custom {
     pub inactive: BTreeSet<String>,
 }
 
-/// The version of the format of a [`StoredRole`], of a [`crate::BindingRecord`] and of the records of
-/// tags ([`crate::StoredTagKey`], [`crate::encode_tags`]): `1`, and no other is read.
+/// The version of a stored record's format ([`StoredRole`], [`crate::BindingRecord`],
+/// [`crate::StoredTagKey`], [`crate::encode_tags`], [`crate::StoredSession`],
+/// [`crate::SessionCount`]): `1`, and no other is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "u32", into = "u32")]
 pub struct Format;

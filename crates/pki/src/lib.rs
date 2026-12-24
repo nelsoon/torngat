@@ -18,6 +18,7 @@
 //!   secret. The token text also pins the CA, so a joining node can authenticate the controller
 //!   before it sends the secret. Renewal tokens ([`RenewalToken`]) give a node that is already
 //!   enrolled a certificate for its enrolled key once, also when its certificate has expired.
+//! - [`session`]: the token of a signed-in person's session, stored as a hash like a join token's.
 //!
 //! A node's identity is its certificate name **and** the public key recorded at join
 //! ([`NodeIdentity`]): the controller checks both on every call, which also makes deleting the
@@ -28,6 +29,7 @@
 pub mod admin;
 pub mod ca;
 pub mod member;
+pub mod session;
 pub mod tls;
 pub mod token;
 
@@ -37,6 +39,7 @@ use time::OffsetDateTime;
 
 pub use ca::{Ca, Issued, LEAF_LIFETIME, ServerRole, Validity, renew_due};
 pub use member::{MEMBER_LIFETIME, MemberServer, PeerCert};
+pub use session::{Holder, SessionId, SessionToken};
 pub use token::{CaHash, JoinToken, JoinTokenRecord, RenewalToken, RenewalTokenRecord};
 
 /// DNS name the controller's certificate is issued for.
@@ -66,6 +69,8 @@ pub enum PkiError {
     BadToken,
     #[error("malformed renewal token")]
     BadRenewalToken,
+    #[error("malformed session token")]
+    BadSessionToken,
     #[error("tls: {0}")]
     Tls(#[from] rustls::Error),
     #[error("randomness unavailable")]

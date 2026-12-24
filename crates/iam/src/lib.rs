@@ -3,9 +3,9 @@
 //! is made from.
 //!
 //! The gate's evaluator is [`Roles`]: the roles there are ([`Catalogue`]) and what decides with them
-//! ([`decide`]). In this version one kind of principal reaches it, the administrator's key: no key of
-//! a service account ([`Account`]) is checked yet, and a person's token ([`Person`]) only where the
-//! program gives the gate the keys to check it with. No program does so yet.
+//! ([`decide`]). In this version one kind of principal reaches it, the administrator's
+//! key: no key of a service account ([`Account`]), no person's token ([`Person`]) and no session
+//! ([`StoredSession`]) is checked yet.
 
 #![forbid(unsafe_code)]
 
@@ -19,6 +19,7 @@ mod permission;
 mod person;
 mod record;
 mod role;
+mod session;
 mod tag;
 
 use std::collections::BTreeSet;
@@ -52,6 +53,11 @@ pub use permission::Permission;
 pub use person::{BadSubject, Person, PersonOwner, Subject};
 pub use record::Misread;
 pub use role::{Catalogue, CatalogueError, KEY_ONLY, Role};
+pub use session::{
+    MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN, NewSessionError, PLATFORM_SESSION_COUNT_PATH,
+    SessionCount, SessionDamage, SignIn, StoredSession, platform_session_path, session_count_path,
+    session_path,
+};
 pub use tag::{
     MAX_NODE_TAGS_RECORD_LEN, MAX_TAG_KEY_RECORD_LEN, StoredTagKey, StoredTagValue, TagDamage,
     Tags, decode_node_tags, decode_tags, encode_tags,

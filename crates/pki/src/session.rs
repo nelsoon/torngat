@@ -1,0 +1,224 @@
+//! Session tokens: Torngat's own credential for a person who signed in.
+//!
+//! Text form: `torngatu1.<holder>.<id>.<secret>`
+//! - `holder`: whose session it is, a SHA-256 (64 hex, [`Holder`]); not secret.
+//! - `id`: 16 random bytes (32 hex). With `holder`, the lookup key; not secret.
+//! - `secret`: 32 random bytes (64 hex). Only its SHA-256 is stored.
+//!
+//! The secret's size, hash at rest and constant-time comparison are a join token's
+//! ([`crate::token`]). Nothing makes or takes one yet (#558).
+
+use std::fmt;
+
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::token::dotted;
+use crate::{PkiError, digest_eq, hex, hex_sha256, random, unhex};
+
+/// Another than the join and the renewal tokens', so that none is taken for another.
+pub const SESSION_PREFIX: &str = "torngatu1";
+
+/// Whose session it is: a label of the person, the same for all their sessions, and no secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holder(String);
+
+impl Holder {
+    /// The person `subject` of the identity provider whose record has the uid `provider_uid`:
+    /// SHA-256 over `torngat/subject/v1`, a zero byte, the uid as text (lowercase, with hyphens),
+    /// a zero byte, and the subject.
+    pub fn person(provider_uid: Uuid, subject: &str) -> Self {
+        let uid = provider_uid.hyphenated();
+        Self(hex_sha256(
+            format!("torngat/subject/v1\0{uid}\0{subject}").as_bytes(),
+        ))
+    }
+
+    /// Its 64 hex digits, as the 2 and the 62 that are two segments of a store key: one segment
+    /// has at most 63 characters.
+    pub fn parts(&self) -> (&str, &str) {
+        self.0.split_at(2)
+    }
+}
+
+/// Which session: what its record is looked up with. Shown as `<holder>.<id>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionId {
+    holder: Holder,
+    id: String,
+}
+
+impl SessionId {
+    pub fn parse(holder: &str, id: &str) -> Result<Self, PkiError> {
+        if unhex::<32>(holder).is_none() || unhex::<16>(id).is_none() {
+            return Err(PkiError::BadSessionToken);
+        }
+        Ok(Self {
+            holder: Holder(holder.to_owned()),
+            id: id.to_owned(),
+        })
+    }
+
+    pub fn holder(&self) -> &Holder {
+        &self.holder
+    }
+
+    /// The session's own part, which tells it from its holder's others.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+impl fmt::Display for SessionId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}", self.holder.0, self.id)
+    }
+}
+
+/// A session token as its holder has it. The secret is erased when the token is dropped and leaves
+/// it only through [`SessionToken::encode`].
+pub struct SessionToken {
+    id: SessionId,
+    secret: Zeroizing<[u8; 32]>,
+}
+
+impl fmt::Debug for SessionToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SessionToken")
+            .field("id", &format_args!("{}", self.id))
+            .finish_non_exhaustive()
+    }
+}
+
+impl SessionToken {
+    pub fn generate(holder: Holder) -> Result<Self, PkiError> {
+        Ok(Self {
+            id: SessionId {
+                holder,
+                id: hex(&random::<16>()?),
+            },
+            secret: Zeroizing::new(random::<32>()?),
+        })
+    }
+
+    pub fn id(&self) -> &SessionId {
+        &self.id
+    }
+
+    /// The text its holder sends, erased when dropped.
+    pub fn encode(&self) -> Zeroizing<String> {
+        let secret = Zeroizing::new(hex(self.secret.as_ref()));
+        dotted(&[SESSION_PREFIX, &self.id.holder.0, &self.id.id, &secret])
+    }
+
+    /// Parses the text form, exactly: no space around it.
+    pub fn parse(s: &str) -> Result<Self, PkiError> {
+        let mut it = s.split('.');
+        let (Some(SESSION_PREFIX), Some(holder), Some(id), Some(secret), None) =
+            (it.next(), it.next(), it.next(), it.next(), it.next())
+        else {
+            return Err(PkiError::BadSessionToken);
+        };
+        let secret = Zeroizing::new(unhex::<32>(secret).ok_or(PkiError::BadSessionToken)?);
+        let id = SessionId::parse(holder, id)?;
+        Ok(Self { id, secret })
+    }
+
+    /// What is stored of the secret: its SHA-256, lowercase hex.
+    pub fn secret_sha256(&self) -> String {
+        hex_sha256(self.secret.as_ref())
+    }
+
+    /// Whether the secret is the one whose SHA-256 is `stored`. Without one (no such session) the
+    /// same hash and constant-time comparison are made, and the answer is no.
+    pub fn proves(&self, stored: Option<&str>) -> bool {
+        const NONE: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+        digest_eq(stored.unwrap_or(NONE), &self.secret_sha256()) & stored.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+    use crate::{CaHash, JoinToken, RenewalToken};
+
+    const HOLDER: &str = "8affd3fbc3028d0e54b22a9e377e530f8e24ad7461e3917c01a5b7669f633a22";
+
+    fn ann() -> Holder {
+        Holder::person(Uuid::from_u128(7), "ann")
+    }
+
+    /// Formats that are stored or held by clients: vectors are only ever added.
+    #[test]
+    fn the_session_token_known_answer() {
+        assert_eq!(ann().0, HOLDER);
+        assert_eq!(ann().parts(), HOLDER.split_at(2));
+        assert_eq!(
+            Holder::person(Uuid::from_u128(7), "é \"x\"").0,
+            "162a162509aca03336f07de7ea8f21327056bb51d9f3e5eb21f4ac8113a9a94c"
+        );
+        let (id, secret) = ("05".repeat(16), "09".repeat(32));
+        let text = format!("torngatu1.{HOLDER}.{id}.{secret}");
+        let token = SessionToken::parse(&text).unwrap();
+        assert_eq!(token.encode().as_str(), text);
+        assert_eq!((token.id().holder(), token.id().id()), (&ann(), &*id));
+        assert_eq!(token.id().to_string(), format!("{HOLDER}.{id}"));
+        let digest = "8c0cc17a04942cc4f8e0fe0b302606d3108860c126428ba2ceeb5f9ed41c2b05";
+        assert_eq!(token.secret_sha256(), digest);
+        assert!(token.proves(Some(digest)));
+    }
+
+    #[test]
+    fn a_session_token_is_taken_in_its_exact_form_alone() {
+        let token = SessionToken::generate(ann()).unwrap();
+        let s = token.encode();
+        assert_eq!(s.len(), 172);
+        assert_eq!(SessionToken::parse(&s).unwrap().encode(), s);
+        let id = token.id().id();
+        let renewal = RenewalToken::generate(torngat_api::Name::new("n1").unwrap());
+        let renewal = renewal.unwrap().encode();
+        let join = JoinToken::generate().unwrap().encode(&CaHash([7; 32]));
+        assert!(JoinToken::parse(&s).is_err() && RenewalToken::parse(&s).is_err());
+        for bad in [
+            "",
+            "torngatu1",
+            &join,
+            &renewal,
+            &s.replacen("torngatu1", "torngatu2", 1),
+            &s.replacen(HOLDER, &HOLDER[2..], 1),
+            &s.replacen(HOLDER, "", 1),
+            &s.replacen(HOLDER, &HOLDER.to_uppercase(), 1),
+            &s.replacen(id, &id[2..], 1),
+            &s.replacen(id, &format!("/{}", &id[1..]), 1),
+            &format!("{}.x", s.as_str()),
+            &format!("{}\n", s.as_str()),
+            &format!(" {}", s.as_str()),
+            &s.to_uppercase(),
+            &s[..s.len() - 1],
+        ] {
+            assert!(SessionToken::parse(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn a_session_token_hides_its_secret() {
+        let token = SessionToken::generate(ann()).unwrap();
+        let secret = hex(token.secret.as_ref());
+        for shown in [format!("{token:?}"), format!("{token:#?}")] {
+            assert!(shown.contains(HOLDER) && !shown.contains(&secret));
+            assert!(!shown.contains(&token.secret_sha256()));
+        }
+        let cut = SessionToken::parse(&token.encode()[1..]).unwrap_err();
+        assert_eq!(cut.to_string(), "malformed session token");
+    }
+
+    #[test]
+    fn a_session_is_proved_by_its_own_secret_alone() {
+        let [token, other] = [(); 2].map(|()| SessionToken::generate(ann()).unwrap());
+        assert_ne!(token.id(), other.id());
+        assert!(token.proves(Some(&token.secret_sha256())));
+        assert!(!other.proves(Some(&token.secret_sha256())));
+        assert!(!token.proves(None) && !token.proves(Some("")));
+    }
+}

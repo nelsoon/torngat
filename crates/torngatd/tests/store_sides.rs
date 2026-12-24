@@ -3857,6 +3857,12 @@ const RESERVED_WORDS: &[(&str, &str, usize, &str)] = &[
         1,
         "whose person it is, in their text",
     ),
+    (
+        "crates/iam/src/session.rs",
+        "platform",
+        2,
+        "the paths of the sessions of the platform's own people, and of their count",
+    ),
     ("crates/pki/src/lib.rs", "platform", 3, "a keyspace"),
     (
         "crates/pki/src/lib.rs",
