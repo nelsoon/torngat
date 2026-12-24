@@ -17,9 +17,10 @@ pub const SIGNED_IN: &str = "Asks no permission: for people who are signed in, a
 /// Of one that also asks that they belong to the organization in the path.
 pub const BELONGS: &str = "Asks no permission: for people who are signed in to this organization, \
     whatever their roles, and for an administrator's key.";
-/// Of a call whose handler refuses everyone but an administrator's key.
-pub const KEY_ALONE: &str = "Only an administrator's key can make this change: anyone else is \
-    refused, also with the permission.";
+/// Of a call for an administrator's key alone: no role holds its permission, or its handler refuses
+/// everyone else.
+pub const KEY_ALONE: &str = "Only an administrator's key can make this call: anyone else is \
+    refused, whatever their roles.";
 
 /// Of the body of a change.
 pub const MERGE_PATCH: &str = "A JSON merge patch (RFC 7396): what is sent changes, the rest \

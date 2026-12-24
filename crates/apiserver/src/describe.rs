@@ -21,7 +21,8 @@ use serde_json::{Map, Value, json};
 use torngat_api::describe as texts;
 use torngat_api::error::ErrorBody;
 use torngat_api::read::ReadParams;
-use torngat_api::{Name, Operation};
+use torngat_api::{Etag, Name, Operation};
+use torngat_iam::{Class, Permission};
 
 use crate::ApiError;
 use crate::platform::nodes::NodeUpdateBody;
@@ -439,6 +440,15 @@ fn operation(table: &Table, call: &Call, writer: &mut Writer) -> Result<Value, S
             }
             .into();
         }
+        Access::Needs(needs) => {
+            operation["x-torngat-permission"] = needs.permission.name().into();
+            operation["x-torngat-scope"] = scope(needs.scope).into();
+        }
+    }
+    let no_role_holds = permission(call).is_some_and(|p| p.class() == Class::KeyOnly);
+    if call.key_alone || no_role_holds {
+        operation["x-torngat-access"] = "admin-key".into();
+        operation["description"] = texts::KEY_ALONE.into();
     }
     if call.shape.answer.starts_with("torngat_api::view::List<") {
         operation["x-torngat-paged"] = true.into();

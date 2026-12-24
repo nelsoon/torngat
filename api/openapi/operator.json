@@ -1700,7 +1700,7 @@
             "$ref": "#/components/schemas/Checksum"
           },
           "url": {
-            "description": "The `https` address that the image is downloaded from: a public one, but for the platform's own images if its settings allow others. Without one, the image is uploaded through the API.",
+            "description": "The `https` address that the image is downloaded from, a public one. Without one, the image is uploaded through the API.",
             "type": [
               "string",
               "null"
@@ -1719,7 +1719,7 @@
             "$ref": "#/components/schemas/ChecksumInput"
           },
           "url": {
-            "description": "The `https` address that the image is downloaded from: a public one, but for the platform's own images if its settings allow others. Without one, the image is uploaded through the API.",
+            "description": "The `https` address that the image is downloaded from, a public one. Without one, the image is uploaded through the API.",
             "type": [
               "string",
               "null"
@@ -1769,6 +1769,56 @@
           "source",
           "volume_type"
         ],
+        "type": "object"
+      },
+      "ImageSpecPatch": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "source": {
+            "additionalProperties": false,
+            "description": "Where the image comes from.",
+            "properties": {
+              "checksum": {
+                "anyOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "sha256": {
+                        "type": "string"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "sha512": {
+                        "type": "string"
+                      }
+                    },
+                    "type": "object"
+                  }
+                ],
+                "description": "The expected digest of the downloaded file, lowercase hex."
+              },
+              "url": {
+                "description": "The `https` address that the image is downloaded from, a public one. Without one, the image is uploaded through the API.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "volume_type": {
+            "$ref": "#/components/schemas/Name",
+            "description": "Where the image is kept. Boot disks made from it can be of any type."
+          }
+        },
         "type": "object"
       },
       "ImageStatus": {
@@ -2690,6 +2740,7 @@
             "type": "object"
           },
           "roles": {
+            "description": "The roles that the node is meant to have. Only an administrator's key can give it `controller` or `standby-controller`.",
             "items": {
               "$ref": "#/components/schemas/NodeRole"
             },
@@ -2741,6 +2792,7 @@
             "type": "object"
           },
           "roles": {
+            "description": "The roles that the node is meant to have. Only an administrator's key can give it `controller` or `standby-controller`.",
             "items": {
               "$ref": "#/components/schemas/NodeRoleInput"
             },
@@ -5176,6 +5228,7 @@
   "paths": {
     "/v1/platform/adminKeys": {
       "get": {
+        "description": "Only an administrator's key can make this call: anyone else is refused, whatever their roles.",
         "operationId": "platform.adminKeys.list",
         "parameters": [
           {
@@ -5250,10 +5303,12 @@
             "adminKey": []
           }
         ],
+        "x-torngat-access": "admin-key",
         "x-torngat-permission": "platform.adminKeys.list",
         "x-torngat-scope": "platform"
       },
       "post": {
+        "description": "Only an administrator's key can make this call: anyone else is refused, whatever their roles.",
         "operationId": "platform.adminKeys.create",
         "parameters": [],
         "requestBody": {
@@ -5325,6 +5380,7 @@
     },
     "/v1/platform/adminKeys/{name}": {
       "delete": {
+        "description": "Only an administrator's key can make this call: anyone else is refused, whatever their roles.",
         "operationId": "platform.adminKeys.delete",
         "parameters": [
           {
@@ -5405,6 +5461,7 @@
     },
     "/v1/platform/backup": {
       "get": {
+        "description": "Only an administrator's key can make this call: anyone else is refused, whatever their roles.",
         "operationId": "platform.backup.download",
         "parameters": [
           {
@@ -5483,6 +5540,7 @@
             "adminKey": []
           }
         ],
+        "x-torngat-access": "admin-key",
         "x-torngat-permission": "platform.backup.download",
         "x-torngat-scope": "platform"
       }
@@ -7088,6 +7146,7 @@
     },
     "/v1/platform/members/{node}:forget": {
       "post": {
+        "description": "Only an administrator's key can make this call: anyone else is refused, whatever their roles.",
         "operationId": "platform.members.forget",
         "parameters": [
           {
@@ -7957,6 +8016,7 @@
     },
     "/v1/platform/nodes/{node}:forceRemoveRole": {
       "post": {
+        "description": "Only an administrator's key can make this call: anyone else is refused, whatever their roles.",
         "operationId": "platform.nodes.forceRemoveRole",
         "parameters": [
           {

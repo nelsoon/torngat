@@ -288,6 +288,42 @@
           }
         ]
       },
+      "CreateRoleBindingRequest": {
+        "additionalProperties": false,
+        "description": "The body that makes a role binding. The caller must have every permission of the role there; a role that has none yet is given by an administrator's key alone.",
+        "properties": {
+          "spec": {
+            "$ref": "#/components/schemas/NewRoleBindingSpec"
+          }
+        },
+        "required": [
+          "spec"
+        ],
+        "type": "object"
+      },
+      "CreateRoleRequest": {
+        "additionalProperties": false,
+        "description": "The body that makes a custom role. Its name and its owner are in the address.",
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "permissions": {
+            "description": "The names of the permissions it holds.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "title": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "permissions"
+        ],
+        "type": "object"
+      },
       "Deleted": {
         "description": "The answer of a delete that also removes what the object leaves behind: `{}` once nothing is left of it.",
         "properties": {
@@ -720,7 +756,7 @@
             "$ref": "#/components/schemas/Checksum"
           },
           "url": {
-            "description": "The `https` address that the image is downloaded from: a public one, but for the platform's own images if its settings allow others. Without one, the image is uploaded through the API.",
+            "description": "The `https` address that the image is downloaded from, a public one. Without one, the image is uploaded through the API.",
             "type": [
               "string",
               "null"
@@ -739,7 +775,7 @@
             "$ref": "#/components/schemas/ChecksumInput"
           },
           "url": {
-            "description": "The `https` address that the image is downloaded from: a public one, but for the platform's own images if its settings allow others. Without one, the image is uploaded through the API.",
+            "description": "The `https` address that the image is downloaded from, a public one. Without one, the image is uploaded through the API.",
             "type": [
               "string",
               "null"
@@ -789,6 +825,56 @@
           "source",
           "volume_type"
         ],
+        "type": "object"
+      },
+      "ImageSpecPatch": {
+        "additionalProperties": false,
+        "properties": {
+          "description": {
+            "type": "string"
+          },
+          "source": {
+            "additionalProperties": false,
+            "description": "Where the image comes from.",
+            "properties": {
+              "checksum": {
+                "anyOf": [
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "sha256": {
+                        "type": "string"
+                      }
+                    },
+                    "type": "object"
+                  },
+                  {
+                    "additionalProperties": false,
+                    "properties": {
+                      "sha512": {
+                        "type": "string"
+                      }
+                    },
+                    "type": "object"
+                  }
+                ],
+                "description": "The expected digest of the downloaded file, lowercase hex."
+              },
+              "url": {
+                "description": "The `https` address that the image is downloaded from, a public one. Without one, the image is uploaded through the API.",
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "type": "object"
+          },
+          "volume_type": {
+            "$ref": "#/components/schemas/Name",
+            "description": "Where the image is kept. Boot disks made from it can be of any type."
+          }
+        },
         "type": "object"
       },
       "ImageStatusView": {
@@ -1374,7 +1460,7 @@
             ]
           },
           "name": {
-            "description": "Server-set. Its resource name: `orgs/<org>/projects/<project>/operations/<id>`, or `platform/operations/<id>`.",
+            "description": "Server-set. Its resource name, such as `orgs/<org>/projects/<project>/operations/<id>`.",
             "type": [
               "string",
               "null"

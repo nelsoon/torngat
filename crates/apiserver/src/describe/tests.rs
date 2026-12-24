@@ -723,6 +723,37 @@ fn an_operation_says_how_it_is_called() {
     assert!(read["x-torngat-long-running"].is_null());
 }
 
+/// A call whose permission no role can hold is told as the key's alone, and beside those only the
+/// ones that the route table marks.
+#[test]
+fn a_call_that_no_role_can_hold_is_told_as_the_keys_alone() {
+    let operator = of(Side::Platform);
+    let table = crate::routes::table();
+    let mut unmarked = Vec::new();
+    for c in table.calls() {
+        let of_the_key = permission(c).is_some_and(|p| p.class() == Class::KeyOnly);
+        let call = format!("{} {}{}", c.verb.method(), c.path, c.suffix);
+        if of_the_key || c.key_alone {
+            let told = operation(&operator, &call);
+            assert_eq!(told["x-torngat-access"], "admin-key", "{call}");
+            assert_eq!(told["description"], texts::KEY_ALONE, "{call}");
+        }
+        if of_the_key && !c.key_alone {
+            unmarked.push(call);
+        }
+    }
+    assert_eq!(
+        unmarked,
+        ["GET /v1/platform/backup", "GET /v1/platform/adminKeys"]
+    );
+    let all = operations(&operator);
+    let told = all
+        .iter()
+        .filter(|(_, o)| o["x-torngat-access"] == "admin-key");
+    let marked = table.calls().iter().filter(|c| c.key_alone);
+    assert_eq!(told.count(), marked.count() + unmarked.len());
+}
+
 /// The numbers in the texts of the parameters are the code's.
 #[test]
 fn the_limits_told_are_the_servers() {

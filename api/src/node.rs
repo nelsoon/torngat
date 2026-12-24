@@ -1064,6 +1064,10 @@ impl NodeHolds {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct NodeSpec {
+    /// The roles that the node is meant to have. Only an administrator's key can give it `controller`
+    /// or `standby-controller`.
+    ///
+    /// The permission of that is `platform.nodes.makeController`, which no role holds.
     pub roles: BTreeSet<Role>,
     /// The address (`ip:port`) at which the other members of the store's group reach the node once
     /// it is one of them (a role such as `standby-controller`), set by an administrator. Absent:

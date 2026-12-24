@@ -456,6 +456,11 @@ pub struct Call {
     pub answer: Answer,
     /// The types it takes and answers.
     pub shape: Shape,
+    /// Its handler refuses everyone but an administrator's key, also with the permission
+    /// ([`ApiError::AdminKeyOnly`]). The gate does not ask it: this is for who reads the table. Not
+    /// every call for the key alone: the gate itself refuses everyone else where no role holds the
+    /// permission (`Class::KeyOnly`), as on a read of the keys.
+    pub key_alone: bool,
     /// As [`Route::handler`].
     pub handler: &'static str,
 }
@@ -2925,6 +2930,116 @@ mod tests {
             ),
         ];
         assert_eq!(found, want);
+    }
+
+    /// The files of the crate, each by its module, but for those of tests alone.
+    fn sources() -> Vec<(String, String)> {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let (mut dirs, mut all) = (vec![src.clone()], Vec::new());
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let module = path.strip_prefix(&src).unwrap().with_extension("");
+                let module = module.to_str().unwrap().replace('/', "::");
+                if !module.split("::").any(|m| m == "tests") {
+                    all.push((module, std::fs::read_to_string(&path).unwrap()));
+                }
+            }
+        }
+        all
+    }
+
+    /// The top-level functions of the crate, tests aside, each by its full path, with its text.
+    fn functions() -> Vec<(String, String)> {
+        const BEFORE: [&str; 6] = [
+            "",
+            "async ",
+            "pub ",
+            "pub async ",
+            "pub(crate) ",
+            "pub(crate) async ",
+        ];
+        let mut all = Vec::new();
+        for (module, code) in sources() {
+            let code = code.split("\n#[cfg(test)]").next().unwrap();
+            let starts = code.match_indices("fn ").map(|(at, _)| at);
+            let before = |at: &usize| code[..*at].rsplit('\n').next().unwrap();
+            let mut starts: Vec<_> = starts.filter(|at| BEFORE.contains(&before(at))).collect();
+            starts.push(code.len());
+            for w in starts.windows(2) {
+                let text = &code[w[0] + "fn ".len()..w[1]];
+                let name = text.split(['(', '<']).next().unwrap();
+                let path = format!("torngat_apiserver::{module}::{name}");
+                all.push((path, text.to_owned()));
+            }
+        }
+        all
+    }
+
+    /// Where the refusal of everyone but an administrator's key is made. A new place is a call, or a
+    /// case of one, that the description must tell of: by the mark ([`Call::key_alone`]) or in a text.
+    #[test]
+    fn the_refusal_for_the_key_alone_is_made_in_two_places() {
+        // In two parts, or this line would be found.
+        let refusal = ["AdminKey", "Only"].concat();
+        let mut found = Vec::new();
+        // `error` defines it.
+        for (module, code) in sources().iter().filter(|(module, _)| module != "error") {
+            let lines = code.lines().map(str::trim);
+            let made = lines.filter(|l| l.contains(&refusal) && !l.starts_with("//"));
+            // A test that looks at an answer.
+            let made = made.filter(|l| !l.starts_with("assert!(matches!("));
+            found.extend(made.map(|_| module.clone()));
+        }
+        found.sort();
+        // The gate, of a role that holds nothing yet and is given by someone else; and `author`,
+        // which the calls with the mark ask.
+        assert_eq!(found, ["auth", "platform::admin_keys"]);
+    }
+
+    /// The mark in the table and the code say the same: a call is marked when its handler asks for
+    /// the administrator's key itself (`admin_keys::author`, or a function that asks it), and no
+    /// other is. That such a handler refuses everyone else is
+    /// `a_service_account_is_no_administrator_key` and `a_service_account_is_the_author_of_no_removal`.
+    #[test]
+    fn a_call_for_a_key_alone_is_marked_so() {
+        // A method (`by.author()`) is another.
+        let calls = |text: &str, name: &str| {
+            text.match_indices(&format!("{name}(")).any(|(at, _)| {
+                let before = text[..at].chars().next_back();
+                before.is_some_and(|c| !c.is_alphanumeric() && !"._".contains(c))
+            })
+        };
+        let (table, functions) = (table(), functions());
+        let is_handler = |path: &str| table.calls().iter().any(|c| c.handler == path);
+        let (mut asks, mut found) = (vec!["author"], BTreeSet::new());
+        while let Some(asked) = asks.pop() {
+            for (path, _) in functions.iter().filter(|(_, text)| calls(text, asked)) {
+                if found.insert(path.as_str()) && !is_handler(path) {
+                    asks.push(path.rsplit("::").next().unwrap());
+                }
+            }
+        }
+        let named = |of: &dyn Fn(&&Call) -> bool| {
+            let found = table.calls().iter().filter(of);
+            let found = found.map(|c| format!("{} {}{}", c.verb.method(), c.path, c.suffix));
+            found.collect::<Vec<_>>()
+        };
+        let marked = named(&|c| c.key_alone);
+        assert_eq!(named(&|c| found.contains(c.handler)), marked);
+        assert_eq!(
+            marked,
+            [
+                "POST /v1/platform/nodes/{node}:forceRemoveRole",
+                "POST /v1/platform/members/{node}:forget",
+                "POST /v1/platform/adminKeys",
+                "DELETE /v1/platform/adminKeys/{name}",
+            ]
+        );
     }
 
     fn no_routes() -> Routes {
