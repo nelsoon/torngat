@@ -528,13 +528,13 @@ async fn searched(
     root: &Scope,
     rests: impl Fn(&BindingRecord) -> bool,
 ) -> Result<Vec<String>, ApiError> {
-    let _turn = turn(st, org)?;
-    resting(st, org, rests).await
+    let _turn = turn(st, root)?;
+    resting(st, root, rests).await
 }
 
-/// The turn to search `org` for what rests on what is being deleted ([`crate::load::Loads::search`]).
-pub(crate) fn turn(st: &AppState, org: &Name) -> Result<SearchTurn, ApiError> {
-    let turn = st.loads.search(org);
+/// The turn to search `root` for what rests on what is being deleted ([`crate::load::Loads::search`]).
+pub(crate) fn turn(st: &AppState, root: &Scope) -> Result<SearchTurn, ApiError> {
+    let turn = st.loads.search(root);
     turn.ok_or_else(|| ApiError::TooSoon {
         why: "another delete is looking for what rests on what it deletes".into(),
         wait: 1,

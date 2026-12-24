@@ -433,7 +433,7 @@ async fn none_has(
     what: &str,
 ) -> Result<(), ApiError> {
     let found = {
-        let _turn = turn(st, org)?;
+        let _turn = turn(st, &Scope::Organization { org: org.clone() })?;
         attached(st, org, gone).await?
     };
     if found.is_empty() {
