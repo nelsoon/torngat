@@ -1334,18 +1334,14 @@ impl Run {
     }
 }
 
-/// Whether the instances need a pass though nothing changed, by one look at what runs: the process
-/// of one of `runs` ended since the last pass (#701), or what runs could not be listed for so long
-/// that the pass tells of it.
+/// Whether the process of one of `runs` ended since the last pass (#701): one look at what runs. A
+/// list that failed tells nothing.
 async fn one_ended(runtime: &impl Runtime, runs: &Runs) -> bool {
     if runs.is_empty() {
         return false;
     }
     let up = runtime.running().await;
-    match runtime.unlisted_for() {
-        Some(since) => since >= crate::runtime::UNLISTED_LONG,
-        None => runs.keys().any(|u| !up.contains(u)),
-    }
+    runtime.unlisted_for().is_none() && runs.keys().any(|u| !up.contains(u))
 }
 
 /// What is said of `inst`, which is to run, while the node cannot tell what runs
