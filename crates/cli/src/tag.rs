@@ -8,7 +8,7 @@ use torngat_api::Name;
 use crate::Cli;
 use crate::access::On;
 use crate::common::{
-    answer, org_and_project, parse, parse_name, place, print_json, say_what_goes, show_list,
+    answer, org_and_project, parse, parse_name, place, print_json, say_of_variable, show_list,
 };
 use crate::http::Client;
 use crate::members::confirm;
@@ -180,13 +180,15 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &TagCmd) -> Result<(), Strin
             c.request("POST", &path, Some(body.into_bytes())).await?
         }
         TagCmd::Detach { which, confirm, on } => {
-            let on = if which.all {
+            let node = if which.all {
                 on.typed_path(cli)?
             } else {
                 on.path(cli)?
             };
-            let path = detach_path(which, &on, confirm.as_ref())?;
-            say_what_goes(cli, &path);
+            let path = detach_path(which, &node, confirm.as_ref())?;
+            if on.of_variable(cli) {
+                say_of_variable("deleting", &path);
+            }
             c.request("DELETE", &path, None).await?
         }
     };

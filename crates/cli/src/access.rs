@@ -9,7 +9,7 @@ use torngat_api::iam::{Identity, Principal, RoleBindingError, RoleName};
 use crate::Cli;
 use crate::common::{
     RMW_TRIES, answer, encode, list_all, org_and_project, parse, parse_name, print_json,
-    project_path, say_what_goes, show_items, show_list,
+    project_path, say_of_variable, show_items, show_list,
 };
 use crate::http::Client;
 use crate::members::confirm;
@@ -411,7 +411,9 @@ pub(crate) async fn access(c: &Client, cli: &Cli, cmd: &AccessCmd) -> Result<(),
         AccessCmd::Revoke { id, on } => {
             let roles = format!("{}/roleBindings", on.path(cli)?);
             let path = format!("{roles}/{}", encode(id));
-            say_what_goes(cli, &path);
+            if on.of_variable(cli) {
+                say_of_variable("deleting", &path);
+            }
             answer(&c.request("DELETE", &path, None).await?);
             warn_of_few(c, on, &roles).await;
             Ok(())

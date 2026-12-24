@@ -4240,12 +4240,14 @@ async fn a_delete_in_the_project_of_the_variable_is_careful() {
         let o = of_variable(&format!("{delete} --project acme/web")).await;
         assert!(!o.stderr.contains("deleting"), "{delete}: {}", o.stderr);
     }
-    // Not in the project of the variable.
+    // Not in the project of the variable. An organization can be called `projects`.
     for delete in [
         "image --platform delete mine",
         "node delete n9",
         "tag detach env --org acme",
+        "tag detach env --org projects",
         &format!("access revoke {uid} --org acme"),
+        &format!("access revoke {uid} --org projects"),
     ] {
         let o = of_variable(delete).await;
         assert_eq!(o.code, 1, "{delete}: {}", o.stdout);

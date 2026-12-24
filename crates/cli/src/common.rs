@@ -212,12 +212,10 @@ pub(crate) fn place(path: &str) -> &str {
     path.trim_start_matches("/v1/")
 }
 
-/// Before the delete of the object at `path`: says the whole of it when its project is the one of
-/// `TORNGAT_PROJECT`, which the command line does not show.
-pub(crate) fn say_what_goes(cli: &Cli, path: &str) {
-    if path.contains("/projects/") && !cli.project_typed {
-        eprintln!("deleting {} (project of TORNGAT_PROJECT)", place(path));
-    }
+/// Before a change in the project of `TORNGAT_PROJECT`, which the command line does not show: says on
+/// standard error what is done (`doing`) to what is at `path`, the whole of it.
+pub(crate) fn say_of_variable(doing: &str, path: &str) {
+    eprintln!("{doing} {} (project of TORNGAT_PROJECT)", place(path));
 }
 
 pub(crate) async fn crud(c: &Client, kind: &Kind, cli: &Cli, cmd: &Crud) -> Result<(), String> {
@@ -232,7 +230,9 @@ pub(crate) async fn crud(c: &Client, kind: &Kind, cli: &Cli, cmd: &Crud) -> Resu
         }
         Crud::Delete(a) => {
             let path = kind.item_path(project, &a.name)?;
-            say_what_goes(cli, &path);
+            if kind.project && !cli.project_typed {
+                say_of_variable("deleting", &path);
+            }
             answer(&c.request("DELETE", &path, None).await?);
         }
     }
