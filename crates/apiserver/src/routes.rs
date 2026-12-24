@@ -206,6 +206,9 @@ pub enum Access {
     /// No permission: a person of the organization in the path, with a token of their provider, which
     /// is exchanged for a session. An administrator's key needs none, and is told so.
     Exchange,
+    /// No permission: a person of the organization in the path, about the session they came with. An
+    /// administrator's key has none, and is told so.
+    Session,
     /// A permission, on the scope the path names.
     Needs(Needs),
 }
@@ -291,7 +294,7 @@ impl Access {
     /// The same, for a path that `methods` share ([`Needs::methods`]).
     const fn with_methods(self, methods: &'static [(&'static str, Permission)]) -> Self {
         match self {
-            Self::AnyCaller | Self::SignedIn { .. } | Self::Exchange => self,
+            Self::AnyCaller | Self::SignedIn { .. } | Self::Exchange | Self::Session => self,
             Self::Needs(needs) => Self::Needs(Needs { methods, ..needs }),
         }
     }
@@ -387,13 +390,10 @@ impl Route {
                 scope: ScopeFrom::Organization | ScopeFrom::Project,
                 ..
             })
-            | Access::SignedIn {
-                scope: Some(ScopeFrom::Organization | ScopeFrom::Project),
-            }
-            | Access::Exchange => Credential::TenantOrAdministrator,
-            Access::Needs(_) | Access::SignedIn { .. } | Access::AnyCaller => {
-                Credential::Administrator
-            }
+            | Access::SignedIn { .. }
+            | Access::Exchange
+            | Access::Session => Credential::TenantOrAdministrator,
+            Access::Needs(_) | Access::AnyCaller => Credential::Administrator,
         }
     }
 
@@ -690,6 +690,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const PLATFORM_PROVIDER: &str = "/v1/platform/identityProviders/{provider}";
     const WHOAMI: &str = "/v1/orgs/{org}/whoami";
     const SESSIONS: &str = "/v1/orgs/{org}/sessions";
+    const OWN_SESSION: &str = "/v1/orgs/{org}/sessions/current";
     const IDENTITY_PROVIDERS: &str = "/v1/orgs/{org}/identityProviders";
     const IDENTITY_PROVIDER: &str = "/v1/orgs/{org}/identityProviders/{provider}";
     const FREEZES: &str = "/v1/platform/freezes";
@@ -1485,6 +1486,20 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
+        OWN_SESSION,
+        Reads,
+        Access::Session,
+        crate::auth::session::get_current,
+    )
+    .add(
+        Delete,
+        OWN_SESSION,
+        Writes,
+        Access::Session,
+        crate::auth::session::end_current,
+    )
+    .add(
+        Get,
         IDENTITY_PROVIDERS,
         Reads,
         organization(IamProvidersList),
@@ -2082,7 +2097,7 @@ mod tests {
     fn every_route_names_its_permission() {
         let table = table();
         let (mut any_caller, mut signed_in) = (Vec::new(), Vec::new());
-        let mut exchange = Vec::new();
+        let (mut exchange, mut session) = (Vec::new(), Vec::new());
         let mut used = BTreeSet::new();
         for r in table.routes() {
             let needs = match r.access {
@@ -2092,6 +2107,10 @@ mod tests {
                 }
                 Access::Exchange => {
                     exchange.push((r.verb, r.path));
+                    continue;
+                }
+                Access::Session => {
+                    session.push((r.verb, r.path));
                     continue;
                 }
                 Access::SignedIn { scope } => {
@@ -2174,6 +2193,8 @@ mod tests {
             ]
         );
         assert_eq!(exchange, [(Verb::Post, "/v1/orgs/{org}/sessions")]);
+        let own = "/v1/orgs/{org}/sessions/current";
+        assert_eq!(session, [(Verb::Get, own), (Verb::Delete, own)]);
         // Asked by a handler once it has read the body (`Authorized::also`), each with a test of
         // its own.
         let after_the_body = [
@@ -2208,10 +2229,8 @@ mod tests {
                     assert_eq!(r.path, "/v1/version", "both sides serve {r:?}");
                     &[Side::Tenant, Side::Platform]
                 }
-                // What every platform has: operators ask it too.
-                Access::SignedIn { scope: None } => &[Side::Tenant, Side::Platform],
-                Access::SignedIn { scope: Some(scope) } => side(scope),
-                Access::Exchange => side(ScopeFrom::Organization),
+                // A person who signed in belongs to an organization, never to the platform.
+                Access::SignedIn { .. } | Access::Exchange | Access::Session => &[Side::Tenant],
                 Access::Needs(needs) => {
                     let want = side(needs.scope);
                     let methods = needs.methods.iter().map(|(_, p)| *p);
@@ -2297,6 +2316,7 @@ mod tests {
 /v1/orgs/{org}/projects/{project}/volumes
 /v1/orgs/{org}/projects/{project}/volumes/{volume}
 /v1/orgs/{org}/sessions
+/v1/orgs/{org}/sessions/current
 /v1/orgs/{org}/whoami
 /v1/orgs/{org}/policy
 /v1/orgs/{org}/roleBindings
@@ -2628,8 +2648,8 @@ DELETE /v1/orgs/{org}/projects/{project} tenancy.projects.delete
 GET /v1/version any-caller
 GET /v1/orgs/{org}/whoami signed-in
 POST /v1/orgs/{org}/sessions exchange
-GET /v1/roles signed-in
-GET /v1/roles/{role} signed-in
+GET /v1/orgs/{org}/sessions/current own-session
+DELETE /v1/orgs/{org}/sessions/current own-session
 GET /v1/operations/{id} ops.operations.get
 GET /v1/platform/nodes platform.nodes.list
 GET /v1/platform/nodes/{node} platform.nodes.get
@@ -2713,6 +2733,7 @@ GET /v1/orgs/{org}/catalog/networks/{network} tenancy.organizations.get
                 Access::AnyCaller => found.push(format!("{verb} {path} any-caller")),
                 Access::SignedIn { .. } => found.push(format!("{verb} {path} signed-in")),
                 Access::Exchange => found.push(format!("{verb} {path} exchange")),
+                Access::Session => found.push(format!("{verb} {path} own-session")),
                 Access::Needs(needs) => {
                     found.push(format!("{verb} {path} {}", needs.permission));
                     for (suffix, permission) in needs.methods {
@@ -2933,8 +2954,8 @@ DELETE /v1/orgs/{org}/projects/{project}/networks/{network}: editor, admin
 GET /v1/version: any authenticated caller
 GET /v1/orgs/{org}/whoami: who belongs
 POST /v1/orgs/{org}/sessions: a provider's token
-GET /v1/roles: who signed in
-GET /v1/roles/{role}: who signed in
+GET /v1/orgs/{org}/sessions/current: whose session it is
+DELETE /v1/orgs/{org}/sessions/current: whose session it is
 GET /v1/operations/{id}: the administrator's key only
 GET /v1/platform/nodes: platform.viewer, platform.admin
 GET /v1/platform/nodes/{node}: platform.viewer, platform.admin
@@ -3023,6 +3044,7 @@ GET /v1/orgs/{org}/catalog/networks/{network}: viewer, editor, admin, auditor
                     found.push(format!("{verb} {path}: who belongs"));
                 }
                 Access::Exchange => found.push(format!("{verb} {path}: a provider's token")),
+                Access::Session => found.push(format!("{verb} {path}: whose session it is")),
                 Access::Needs(needs) => {
                     let may = who_may(needs.scope, needs.permission);
                     found.push(format!("{verb} {path}: {may}"));

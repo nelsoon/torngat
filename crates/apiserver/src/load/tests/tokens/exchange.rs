@@ -15,24 +15,12 @@ use crate::auth::exchange::{
 };
 use crate::body_time::{BODY_TIME, SIGN_IN_BODY_TIME};
 
-const SESSIONS: &str = "/v1/orgs/acme/sessions";
 const COUNT_KEY: &str = "iam/orgs/acme/sessioncount";
 
-pub(super) fn exchange(token: &str) -> Request<Body> {
-    let asked = json!({"grant": "provider_token", "client": "cli"});
-    request("POST", SESSIONS, token, asked)
-}
-
 impl SignedIn {
-    async fn exchange(&self, token: &str) -> Answered {
-        self.send(exchange(token)).await
-    }
-
     /// The token of a new session of `subject`, who has one place each time.
     async fn session(&self, subject: &str) -> SessionToken {
-        let (status, _, v) = self.exchange(&self.token(subject)).await;
-        assert_eq!(status, 201, "{v}");
-        SessionToken::parse(v["token"].as_str().unwrap()).unwrap()
+        SessionToken::parse(&self.signed(subject).await).unwrap()
     }
 
     /// The sessions stored for `acme`, by key.
@@ -228,7 +216,9 @@ async fn a_token_in_its_leeway_makes_no_session() {
     let s = SignedIn::new().await;
     let ends = now().unix_timestamp() - 5;
     let late = s.token_with(json!({"iat": ends - 60, "exp": ends}));
-    assert_eq!(s.get(WHOAMI, &late).await.0, 200, "it is in its leeway");
+    let presented = SignIn::new(s.keys.clone()).presented(taken(&late), acme());
+    let still = presented.check(&s.e.st.seam, false).await;
+    assert!(still.is_ok(), "it is in its leeway: {still:?}");
     let (status, _, v) = s.exchange(&late).await;
     assert_eq!(
         (status.as_u16(), reason(&v)),
@@ -765,6 +755,7 @@ async fn one_organization_s_exchanges_leave_places_to_others() {
     assert_eq!((0..8).flat_map(four).count(), 32);
 
     let mut s = SignedIn::new().await;
+    let session = s.signed("ann").await;
     let held = s.held_after_reading();
     let four = (0..4).map(|n| {
         let token = s.token(&format!("p{n}"));
@@ -784,7 +775,7 @@ async fn one_organization_s_exchanges_leave_places_to_others() {
             "nothing was read: {v}"
         );
         // The decisions of those who are signed in have their own.
-        assert_eq!(s.get(NETWORKS, &s.token("ann")).await.0, 403);
+        assert_eq!(s.get(NETWORKS, &session).await.0, 403);
         held.go.add_permits(1000);
     };
     let (made, ()) = tokio::join!(futures_util::future::join_all(four), fifth);
@@ -933,7 +924,8 @@ impl Leadership for Sees {
 }
 
 /// Where a bearer cannot be judged, off the leader, it is told to come again, `503` and never `401`,
-/// which the CLI would take for "over": a good one as a bad one, and none is counted. One without a
+/// which the CLI would take for "over": a good one as a bad one, at the exchange and on the routes about
+/// one's own session, and none is counted. One without a
 /// bearer, and a bearer on another route, are refused as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn off_the_leader_a_bearer_is_told_to_come_again() {
@@ -970,10 +962,16 @@ async fn off_the_leader_a_bearer_is_told_to_come_again() {
         };
         for token in [&*s.token("ann"), "x"] {
             for _ in 0..crate::auth::MAX_REFUSALS + 1 {
-                let told = send(exchange(token)).await;
-                assert_eq!(told.status(), 503, "{sees:?} {peer:?}");
-                assert_eq!(told.headers()["retry-after"], "1");
-                assert!(told.headers().get("location").is_none());
+                for req in [
+                    exchange(token),
+                    request("GET", CURRENT, token, json!(null)),
+                    request("DELETE", CURRENT, token, json!(null)),
+                ] {
+                    let told = send(req).await;
+                    assert_eq!(told.status(), 503, "{sees:?} {peer:?}");
+                    assert_eq!(told.headers()["retry-after"], "1");
+                    assert!(told.headers().get("location").is_none());
+                }
             }
         }
         if sees.is_some() {
@@ -1084,11 +1082,17 @@ fn every_writer_of_a_session_writes_the_count() {
     }
     assert!(read > 100, "{read} files");
     named.sort();
-    let known = ["apiserver/src/auth/exchange.rs", "torngatd/src/backup.rs"];
+    let known = [
+        "apiserver/src/auth/exchange.rs",
+        "apiserver/src/auth/session.rs",
+        "torngatd/src/backup.rs",
+    ];
     assert_eq!(named.len(), known.len(), "{named:?}");
     for (path, known) in named.iter().zip(known) {
         assert!(path.ends_with(known), "{path:?}");
     }
+    let session = include_str!("../../../auth/session.rs");
+    assert!(!session.contains("Transaction::new(") && !session.contains(".transact("));
     let source = include_str!("../../../auth/exchange.rs");
     let count = |what| source.matches(what).count();
     assert_eq!((count("Transaction::new("), count(".transact(")), (1, 1));

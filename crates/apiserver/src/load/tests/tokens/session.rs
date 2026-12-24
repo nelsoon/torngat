@@ -1,0 +1,388 @@
+//! A session as the credential of a request (`crate::auth::session`).
+
+use torngat_api::session::SESSION_ENDED;
+use torngat_pki::SessionToken;
+
+use super::*;
+use crate::auth::session::READS;
+
+fn ended(status: StatusCode, v: &Value) -> bool {
+    (status.as_u16(), reason(v)) == (401, &json!(SESSION_ENDED))
+}
+
+/// The key of the session `text`.
+fn key_of(text: &str) -> String {
+    let token = SessionToken::parse(text).unwrap();
+    let org = acme();
+    let (keyspace, path) = torngat_iam::session_path(&org, token.id());
+    format!("{keyspace}/{}", path.join("/"))
+}
+
+/// The answer to a request without a credential.
+async fn nothing(s: &SignedIn) -> Value {
+    let mut without = request("GET", WHOAMI, "", json!(null));
+    without.headers_mut().remove(header::AUTHORIZATION);
+    s.send(without).await.2
+}
+
+/// N1: walks the table. A provider's token is a credential on the exchange alone; on every other route it
+/// is told what a request without one is, whatever its person may do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_token_is_a_credential_on_the_exchange_alone() {
+    let s = SignedIn::new().await;
+    s.e.grant(&org(), "admin", "ann").await;
+    let ann = s.token("ann");
+    let nothing = nothing(&s).await;
+    let table = crate::routes::table();
+    let (mut refused, mut taken) = (0, Vec::new());
+    for route in table.routes() {
+        let named = route.path.replace("{org}", "acme");
+        let named = named.replace("{project}", "web").replace("{part}", "1");
+        let uri = named.replace(['{', '}'], "");
+        let method = format!("{:?}", route.verb).to_uppercase();
+        let asked = json!({"grant": "provider_token", "client": "cli"});
+        let (status, _, v) = s.send(request(&method, &uri, &ann, asked)).await;
+        if status == 201 {
+            taken.push(route.path);
+            continue;
+        }
+        assert_eq!(
+            (status.as_u16(), v),
+            (401, nothing.clone()),
+            "{method} {uri}"
+        );
+        refused += 1;
+    }
+    assert_eq!(taken, ["/v1/orgs/{org}/sessions"]);
+    assert!(refused > 60, "{refused}");
+    s.end().await;
+}
+
+/// N3: a session is looked up under the organization of the path: on another's it is nobody's, also
+/// where the same provider vouches for the same person.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_is_401_on_another_organization() {
+    let s = SignedIn::new().await;
+    testing::write_project(&s.e.store, "beta", "web").await;
+    let beta = Scope::Organization {
+        org: Name::new("beta").unwrap(),
+    };
+    s.e.put("iam/orgs/beta/providers/idp", s.record(&beta, IDP))
+        .await;
+    let ann = s.signed("ann").await;
+    // Copied there, as whoever could write the store might.
+    let there = s.e.store.get(&at(&key_of(&ann))).await.unwrap().unwrap();
+    let nothing = nothing(&s).await;
+    let uri = "/v1/orgs/beta/whoami";
+    let (status, _, v) = s.get(uri, &ann).await;
+    assert_eq!((status.as_u16(), &v), (401, &nothing));
+    let copied = key_of(&ann).replace("orgs/acme", "orgs/beta");
+    s.e.put_raw(&copied, there.value).await;
+    let (status, _, v) = s.get(uri, &ann).await;
+    assert_eq!((status.as_u16(), &v), (401, &nothing));
+    assert_eq!(s.get(WHOAMI, &ann).await.0, 200);
+    s.end().await;
+}
+
+/// N4: a session ends when the token it was made from does, without that token's minute, and nothing it
+/// is used for moves that. The routes about sessions are pinned: none of them could.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_ends_at_its_token_s_bound() {
+    let s = SignedIn::new().await;
+    let ends = now().unix_timestamp() + 3;
+    let ann = s.exchanged(&s.token_with(json!({"exp": ends}))).await;
+    let kept = async || s.e.store.get(&at(&key_of(&ann))).await.unwrap().unwrap();
+    let was = kept().await;
+    let (status, _, v) = s.get(CURRENT, &ann).await;
+    assert_eq!(status, 200, "{v}");
+    assert!(v["expires_in"].as_u64().unwrap() <= 3, "{v}");
+    let (_, _, who) = s.get(WHOAMI, &ann).await;
+    assert_eq!(v["expire_time"], who["until"]);
+    while now().unix_timestamp() < ends {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    for uri in [WHOAMI, CURRENT, NETWORKS] {
+        let (status, _, v) = s.get(uri, &ann).await;
+        assert!(ended(status, &v), "{uri}: {v}");
+    }
+    assert_eq!(kept().await, was);
+    let table = crate::routes::table();
+    let about: Vec<_> = (table.routes().iter())
+        .filter(|r| r.path.contains("session"))
+        .map(|r| format!("{:?} {}", r.verb, r.path))
+        .collect();
+    let want = [
+        "Post /v1/orgs/{org}/sessions",
+        "Get /v1/orgs/{org}/sessions/current",
+        "Delete /v1/orgs/{org}/sessions/current",
+    ];
+    assert_eq!(about, want);
+    s.end().await;
+}
+
+/// N5: a session ends with any change of its provider's settings, a stop or "everybody signs in again"
+/// among them, and with the provider, from the commit on; and it does not come back when the change is
+/// undone. What no person changes, the generation of its keys, ends none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_ends_with_its_provider_s_settings() {
+    let s = SignedIn::new().await;
+    s.e.grant(&web(), "viewer", "ann").await;
+    let later = json!("2100-01-01T00:00:00Z");
+    for (field, value) in [
+        ("disabled", json!(true)),
+        ("tokens_not_before", later),
+        ("max_token_age_seconds", json!(7200)),
+    ] {
+        let ann = s.signed("ann").await;
+        for uri in [WHOAMI, NETWORKS, CURRENT] {
+            assert_eq!(s.get(uri, &ann).await.0, 200, "{field} {uri}");
+        }
+        let was = s.e.store.get(&at(IDP_KEY)).await.unwrap().unwrap().value;
+        let was: Value = serde_json::from_slice(&was).unwrap();
+        s.change(|r| r["spec"][field] = value).await;
+        for undone in [false, true] {
+            for uri in [WHOAMI, NETWORKS, CURRENT] {
+                let (status, _, v) = s.get(uri, &ann).await;
+                assert!(ended(status, &v), "{field} {uri} {undone}: {v}");
+            }
+            s.change(|r| r["spec"] = was["spec"].clone()).await;
+        }
+        tokio::time::sleep(crate::tokens::KEPT).await;
+    }
+    let ann = s.signed("ann").await;
+    s.change(|r| r["status"]["keys_generation"] = json!(1))
+        .await;
+    assert_eq!(s.get(NETWORKS, &ann).await.0, 200);
+    let gone = Operation::Delete { key: at(IDP_KEY) };
+    s.e.moves(&org(), vec![gone]).await;
+    for uri in [WHOAMI, NETWORKS, CURRENT] {
+        let (status, _, v) = s.get(uri, &ann).await;
+        assert!(ended(status, &v), "{uri}: {v}");
+    }
+    s.end().await;
+}
+
+/// N5: its holder ends a session: nothing is let in with it from then on, a write that was let in before
+/// is not made, and the count goes with it, made again when it is damaged. Another session of theirs
+/// goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_that_its_holder_ended_is_nobody_s() {
+    let s = SignedIn::new().await;
+    s.e.grant(&web(), "editor", "ann").await;
+    let (ann, other) = (s.signed("ann").await, s.signed("ann").await);
+    let new = request("POST", NEW_NETWORK, &ann, network());
+    assert_eq!(s.send(new).await.0, 200);
+    let stored = async || s.e.store.get(&at(NETWORK_KEY)).await.unwrap().unwrap();
+    let was = stored().await;
+    let count = async || {
+        let v = s.e.store.get(&at("iam/orgs/acme/sessioncount")).await;
+        torngat_iam::SessionCount::decode(&v.unwrap().unwrap().value).map(|c| c.0)
+    };
+    assert_eq!(count().await.unwrap(), 2);
+
+    let out = async |text: &str| s.send(request("DELETE", CURRENT, text, json!(null))).await;
+    let meanwhile = async || {
+        let (status, _, v) = out(&ann).await;
+        assert_eq!((status.as_u16(), v), (200, json!({})));
+    };
+    let (status, v) = s.patch(&ann, meanwhile).await;
+    let nothing = nothing(&s).await;
+    assert_eq!((status, &v), (401, &nothing));
+    assert_eq!(stored().await, was);
+    assert_eq!(count().await.unwrap(), 1);
+    for uri in [WHOAMI, NETWORKS, CURRENT] {
+        let (status, _, v) = s.get(uri, &ann).await;
+        assert_eq!((status.as_u16(), &v), (401, &nothing), "{uri}");
+    }
+    assert_eq!(out(&ann).await.0, 401);
+    assert_eq!(s.get(NETWORKS, &other).await.0, 200);
+
+    s.e.put_raw("iam/orgs/acme/sessioncount", b"{}".to_vec())
+        .await;
+    assert_eq!(out(&other).await.0, 200);
+    assert_eq!(count().await.unwrap(), 0);
+    s.end().await;
+}
+
+/// The caller's own session as it is shown, without anything secret; a key has none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_is_shown_to_its_holder_alone() {
+    let s = SignedIn::new().await;
+    let ann = s.signed("ann").await;
+    let (status, _, v) = s.get(CURRENT, &ann).await;
+    assert_eq!(status, 200, "{v}");
+    let token = SessionToken::parse(&ann).unwrap();
+    assert_eq!(v["id"], token.id().id());
+    let mut fields: Vec<_> = v.as_object().unwrap().keys().collect();
+    fields.sort();
+    let want = ["client", "create_time", "expire_time", "expires_in", "id"];
+    assert_eq!(fields, want);
+    for method in ["GET", "DELETE"] {
+        let mut by_key = request(method, CURRENT, "", json!(null));
+        by_key.extensions_mut().insert(testing::admin());
+        let (status, _, v) = s.send(by_key).await;
+        assert_eq!(status, 400, "{v}");
+        let said = v["error"]["message"].as_str().unwrap();
+        assert!(said.contains("has no session"), "{said}");
+    }
+    s.end().await;
+}
+
+/// N2, N8: an unknown session, a wrong secret, and a stored one that is damaged, of another version or
+/// has a field that nothing enforces yet are told the same, and nothing of why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_that_does_not_hold_is_told_nothing() {
+    let s = SignedIn::new().await;
+    let nothing = nothing(&s).await;
+    let ann = s.signed("ann").await;
+    let (id, secret) = ann.rsplit_once('.').unwrap();
+    let (holder, own) = id.rsplit_once('.').unwrap();
+    let zeros = |n: usize| "0".repeat(n);
+    let refused = async |text: &str, what: &str| {
+        let (status, _, v) = s.get(WHOAMI, text).await;
+        assert_eq!((status.as_u16(), &v), (401, &nothing), "{what}");
+    };
+    refused(&format!("{id}.{}", zeros(64)), "a wrong secret").await;
+    refused(&format!("{holder}.{}.{secret}", zeros(32)), "unknown").await;
+    refused(
+        &format!("torngatu1.{}.{own}.{secret}", zeros(64)),
+        "another's",
+    )
+    .await;
+    refused("torngatu1.x", "no session").await;
+    refused(&ann.replace("torngatu1", "torngatu2"), "another form").await;
+
+    let key = key_of(&ann);
+    let was = s.e.store.get(&at(&key)).await.unwrap().unwrap().value;
+    for (field, value) in [
+        ("ceiling", json!("read")),
+        ("bound_key", json!("k")),
+        ("acting_for", json!("bob")),
+        ("v", json!(2)),
+        ("more", json!(true)),
+        ("owner_uid", json!(Uuid::from_u128(9))),
+    ] {
+        let mut record: Value = serde_json::from_slice(&was).unwrap();
+        record[field] = value;
+        s.e.put(&key, record).await;
+        refused(&ann, field).await;
+    }
+    s.e.put_raw(&key, was).await;
+    assert_eq!(s.get(WHOAMI, &ann).await.0, 200);
+    s.end().await;
+}
+
+impl SignedIn {
+    /// The same API, every read of a set counted and held until it is let go.
+    fn held(&mut self) -> Arc<Held> {
+        let held = Held::new(&self.e.store);
+        self.e.st.seam = self.e.st.seam.clone().with_read_index(held.clone());
+        self.app = crate::customers_router(self.e.st.clone(), self.keys.clone());
+        held
+    }
+}
+
+/// N6: a guess costs one small read, and begins none for a decision, which only a session whose secret held
+/// does. At most 64 of the first are made at once: one more is told to come again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guessed_session_takes_no_place() {
+    let mut s = SignedIn::new().await;
+    s.e.grant(&web(), "viewer", "ann").await;
+    let ann = s.signed("ann").await;
+    let (id, _) = ann.rsplit_once('.').unwrap();
+    let guess = format!("{id}.{}", "0".repeat(64));
+    let held = s.held();
+    assert_eq!(READS, 64);
+    let guesses: Vec<_> = (0..READS)
+        .map(|_| {
+            let sent = s.app.clone();
+            tokio::spawn(sent.oneshot(request("GET", NETWORKS, &guess, json!(null))))
+        })
+        .collect();
+    held.until_entered(READS).await;
+    let (status, head, _) = s.get(NETWORKS, &ann).await;
+    assert_eq!(status, 503);
+    assert_eq!(head["retry-after"], "1");
+    held.go.add_permits(READS);
+    for told in guesses {
+        assert_eq!(told.await.unwrap().unwrap().status(), 401);
+    }
+    assert_eq!(held.entered.load(Ordering::SeqCst), READS);
+    held.go.add_permits(2);
+    assert_eq!(s.get(NETWORKS, &ann).await.0, 200);
+    assert_eq!(held.entered.load(Ordering::SeqCst), READS + 2);
+    s.end().await;
+}
+
+/// N6: a guess counts against its address, as a refused key does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guessed_session_costs_its_source_a_refusal() {
+    let s = SignedIn::new().await;
+    let ann = s.signed("ann").await;
+    let guess = format!("{}.{}", ann.rsplit_once('.').unwrap().0, "0".repeat(64));
+    let limited = Limited {
+        limit: RefusalLimit::default(),
+        source: Source::of([192, 0, 2, 1].into()),
+    };
+    let send = async |text: &str| {
+        let mut req = request("GET", WHOAMI, text, json!(null));
+        req.extensions_mut().insert(limited.clone());
+        s.send(req).await.0.as_u16()
+    };
+    for _ in 0..2 * crate::auth::MAX_REFUSALS {
+        assert_eq!(send(&ann).await, 200);
+    }
+    for _ in 0..crate::auth::MAX_REFUSALS {
+        assert_eq!(send(&guess).await, 401);
+    }
+    assert_eq!(send(&ann).await, 429);
+    s.end().await;
+}
+
+/// A session that cannot be read is nobody's refusal: `503` to come again, on the routes about it too, and
+/// never `401`, which a client takes for "over".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_that_cannot_be_read_is_told_to_come_again() {
+    let mut s = SignedIn::new().await;
+    let ann = s.signed("ann").await;
+    let whole = s.app.clone();
+    let fails = Arc::new(Fails(AtomicUsize::new(0)));
+    let seam = s.e.st.seam.clone();
+    s.e.st.seam = seam.clone().with_read_index(fails);
+    s.app = crate::customers_router(s.e.st.clone(), s.keys.clone());
+    let again = async |s: &SignedIn, method: &str, uri: &str| {
+        let (status, head, v) = s.send(request(method, uri, &ann, json!(null))).await;
+        assert_eq!(status, 503, "{method} {uri}: {v}");
+        assert_eq!(head["retry-after"], "1");
+    };
+    for (method, uri) in [
+        ("GET", WHOAMI),
+        ("GET", NETWORKS),
+        ("GET", CURRENT),
+        ("DELETE", CURRENT),
+    ] {
+        again(&s, method, uri).await;
+    }
+    s.app = whole;
+    let state = state_key(&org()).unwrap();
+    let was = s.e.store.get(&state).await.unwrap().unwrap().value;
+    s.e.put_raw(state.as_str(), b"{}".to_vec()).await;
+    again(&s, "GET", CURRENT).await;
+    s.e.put_raw(state.as_str(), was).await;
+    assert_eq!(s.get(CURRENT, &ann).await.0, 200);
+    s.end().await;
+}
+
+/// N7: a request with a session writes nothing for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_with_a_session_writes_nothing() {
+    let s = SignedIn::new().await;
+    s.e.grant(&web(), "viewer", "ann").await;
+    let ann = s.signed("ann").await;
+    let (_, writes) = s.e.store.op_counts();
+    for uri in [WHOAMI, NETWORKS, CURRENT] {
+        assert_eq!(s.get(uri, &ann).await.0, 200);
+    }
+    assert_eq!(s.e.store.op_counts().1, writes);
+    s.end().await;
+}

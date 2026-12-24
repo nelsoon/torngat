@@ -1062,7 +1062,7 @@ async fn no_tenant_route_shows_an_operator_field() {
             walked += 1;
             continue;
         }
-        if route.access == Access::Exchange {
+        if matches!(route.access, Access::Exchange | Access::Session) {
             // Its administrator is told to use the key. What a person is told:
             // `a_provider_token_is_exchanged_for_a_session`.
             let at = uri(route.path, &names);
