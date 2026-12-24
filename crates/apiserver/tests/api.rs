@@ -661,15 +661,22 @@ fn other_key_of(b: u8) -> ClientKey {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_get_update_delete() {
     let e = env().await;
-    // Server-set fields in the body are ignored.
-    let (s, op) = call(
-        &e.app,
-        "POST",
-        &format!("{BASE}?instance_id=vm-1"),
-        Some(json!({"spec": spec(), "labels": {"env": "dev"}, "status": {"phase": "running"}, "metadata": {"uid": "00000000-0000-0000-0000-000000000001"}})),
-        true,
-    )
-    .await;
+    let uri = format!("{BASE}?instance_id=vm-1");
+    let body = json!({"spec": spec(), "labels": {"env": "dev"}});
+    // With what the server sets: refused, and the same request without it makes the instance.
+    for (field, forged) in [
+        ("status", json!({"phase": "running"})),
+        (
+            "metadata",
+            json!({"uid": "00000000-0000-0000-0000-000000000001"}),
+        ),
+    ] {
+        let mut body = body.clone();
+        body[field] = forged;
+        let (s, v) = call(&e.app, "POST", &uri, Some(body), true).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    }
+    let (s, op) = call(&e.app, "POST", &uri, Some(body), true).await;
     assert_eq!(s, StatusCode::OK, "{op}");
     assert_eq!(op["target"], "orgs/acme/projects/web/instances/vm-1");
     assert_eq!(op["done"], false);
@@ -1230,22 +1237,22 @@ async fn deleting_an_instance_on_a_node_marks_it_and_one_without_is_removed_at_o
     e.store.shutdown().await.unwrap();
 }
 
-/// Clients cannot mark an instance deleted, nor set its generation: `metadata` in a create or an
-/// update body is ignored, as every server-set field.
+/// Clients cannot mark an instance deleted, nor set its generation: a create or an update with
+/// `metadata` in its body is refused, as with every server-set field.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_cannot_set_delete_time() {
     let e = env().await;
     let meta = json!({"delete_time": "2026-12-04T00:00:00Z", "generation": 7});
-    let (s, v) = call(
-        &e.app,
-        "POST",
-        &format!("{BASE}?instance_id=vm-1"),
-        Some(json!({"spec": spec(), "metadata": meta})),
-        true,
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK, "{v}");
+    let uri = format!("{BASE}?instance_id=vm-1");
     let one = format!("{BASE}/vm-1");
+    let forged = json!({"spec": spec(), "metadata": meta});
+    let (s, v) = call(&e.app, "POST", &uri, Some(forged), true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let (s, _) = call(&e.app, "GET", &one, None, true).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let honest = json!({"spec": spec()});
+    let (s, v) = call(&e.app, "POST", &uri, Some(honest), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
     let (s, v) = call(
         &e.app,
         "PATCH",
@@ -4797,7 +4804,7 @@ async fn placed(e: &Env, kind: &str) -> Value {
 }
 
 /// #181: `node_uid` is server-set. A client that sends one, on the create or the update of a pool
-/// or a host network, or on the create of an instance, has it ignored: a pool and a host network
+/// or a host network, or on the create of an instance, is refused: a pool and a host network
 /// take the id of their node's record when they are made, and keep it through an update; an
 /// instance is on no node until the controller places it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4826,6 +4833,8 @@ async fn the_api_strips_a_node_uid_a_client_sends() {
             json!({"spec": spec.clone(), "status": {"node_uid": forged}}),
         )
         .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        let (s, v) = call("POST", create, json!({"spec": spec.clone()})).await;
         assert_eq!(s, StatusCode::OK, "{v}");
         assert_eq!(v["status"]["node_uid"], json!(uid_of("n1")), "{v}");
         let (s, v) = call(
@@ -4840,12 +4849,11 @@ async fn the_api_strips_a_node_uid_a_client_sends() {
         let (_, v) = e_get(&e, one).await;
         assert_eq!(v["status"]["node_uid"], json!(uid_of("n1")), "{v}");
     }
-    let (s, v) = call(
-        "POST",
-        &format!("{BASE}?instance_id=vm-1"),
-        json!({"spec": spec(), "status": {"node": "n1", "node_uid": forged}}),
-    )
-    .await;
+    let uri = format!("{BASE}?instance_id=vm-1");
+    let status = json!({"node": "n1", "node_uid": forged});
+    let (s, v) = call("POST", &uri, json!({"spec": spec(), "status": status})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let (s, v) = call("POST", &uri, json!({"spec": spec()})).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let v = placed(&e, "instances").await;
     assert_eq!(v["name"], "vm-1");

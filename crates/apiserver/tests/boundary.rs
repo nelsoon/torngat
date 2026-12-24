@@ -1,5 +1,5 @@
 //! The API boundary (`docs/SECURITY-NOTES.md`, **apiserver**): what a client may not set is
-//! ignored at the create and refused at the update, and every `validate()` runs, for every kind of object with a spec that a client creates
+//! refused at the create and at the update, and every `validate()` runs, for every kind of object with a spec that a client creates
 //! or changes; and for the requests that carry no such object.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -315,7 +315,7 @@ async fn stored(e: &Env, one: &str) -> Option<Value> {
 }
 
 /// Every object as read back after its create and after an update, each body passed through
-/// `send` first; a tenant's also as it is stored. An update whose body `send` changed is refused,
+/// `send` first; a tenant's also as it is stored. A write whose body `send` changed is refused,
 /// and changes nothing; then it is made as it was.
 async fn made(send: fn(Value) -> Value) -> Vec<Value> {
     let e = env().await;
@@ -329,16 +329,16 @@ async fn made(send: fn(Value) -> Value) -> Vec<Value> {
         }
         for (method, uri, mut body) in writes {
             let honest = json!({"spec": body["spec"], "labels": body["labels"]});
-            if method == Method::PATCH && body != honest {
+            if body != honest {
                 let before = call(&e.app, Method::GET, &k.one, None).await;
                 for part in body.as_object().unwrap().keys() {
                     if honest.get(part).is_none() {
                         let mut one = honest.clone();
                         one[part] = body[part].clone();
-                        refused(&uri, &call(&e.app, Method::PATCH, &uri, Some(&one)).await);
+                        refused(&uri, &call(&e.app, method.clone(), &uri, Some(&one)).await);
                     }
                 }
-                refused(&uri, &call(&e.app, Method::PATCH, &uri, Some(&body)).await);
+                refused(&uri, &call(&e.app, method.clone(), &uri, Some(&body)).await);
                 assert_eq!(call(&e.app, Method::GET, &k.one, None).await, before);
                 body = honest;
             }
@@ -355,8 +355,8 @@ async fn made(send: fn(Value) -> Value) -> Vec<Value> {
 }
 
 /// A client sets an object's labels and spec, nothing else: with the metadata and the status of
-/// its own making in the body (and their fields beside them), a create makes the object that the same
-/// request without them makes, and an update is refused, for every kind.
+/// its own making in the body (and their fields beside them), a create and an update are refused,
+/// for every kind, and what is made after is as if they had not been sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_the_server_sets_is_never_taken_from_a_client() {
     let (honest, forged) = (made(|b| b).await, made(forge).await);
@@ -457,13 +457,28 @@ fn the_creates_checked_are_every_create() {
     assert_eq!(found, creates.len());
 }
 
+/// What only the server sets, by the names it has in an object or in its metadata.
+const SERVER_SET: [&str; 9] = [
+    "metadata",
+    "status",
+    "etag",
+    "uid",
+    "cell",
+    "generation",
+    "create_time",
+    "update_time",
+    "delete_time",
+];
+
 /// A create with a field that the kind does not have, or with a name twice, in any object of its
-/// body, is refused with the fixed message, for every kind, and makes nothing: its collection
+/// body, or with what only the server sets, is refused with a fixed message, for every kind, and makes nothing: its collection
 /// reads the same after. The same request without it makes the object, which the collection shows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_create_with_an_unknown_field_or_a_name_twice_makes_nothing() {
     const SAID: &str = "invalid request body: it is not the JSON this request takes (what was \
                         sent is not repeated)";
+    const SET: &str = "metadata, status, etag and what else the platform sets are refused in a \
+                       create: labels, where an object has them, go in labels at the top level";
     let e = env().await;
     for (uri, good) in creates() {
         let collection = uri.split('?').next().unwrap();
@@ -492,6 +507,14 @@ async fn a_create_with_an_unknown_field_or_a_name_twice_makes_nothing() {
         for body in bad {
             let answer = send(&e.app, Method::POST, &uri, Body::from(body.clone())).await;
             assert_eq!(refused(&body, &answer), SAID, "{uri}: {body}");
+        }
+        for name in SERVER_SET {
+            for value in [json!(FORGED_ID), json!({"labels": {"a": "1"}}), Value::Null] {
+                let mut body = good.clone();
+                body[name] = value;
+                let answer = call(&e.app, Method::POST, &uri, Some(&body)).await;
+                assert_eq!(refused(name, &answer), SET, "{uri}: {body}");
+            }
         }
         assert_eq!(list().await, before, "{uri}");
         let (s, v) = call(&e.app, Method::POST, &uri, Some(&good)).await;
