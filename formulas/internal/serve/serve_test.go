@@ -275,7 +275,6 @@ func TestFourRequestsRunAtOnce(t *testing.T) {
 	}
 }
 
-// The formulas that a request has no time left for have no answer.
 func TestTheAPIWaitsLongerThanARequestMayTake(t *testing.T) {
 	client, err := os.ReadFile("../../../crates/formula-client/src/client.rs")
 	if err != nil {
@@ -291,6 +290,7 @@ func TestTheAPIWaitsLongerThanARequestMayTake(t *testing.T) {
 	}
 }
 
+// The formulas that a request has no time left for have no answer.
 func TestARequestHasSoMuchTime(t *testing.T) {
 	s := start(t)
 	s.within = time.Nanosecond
