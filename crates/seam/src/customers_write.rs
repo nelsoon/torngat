@@ -2,19 +2,27 @@
 //! image or a network, checked by the controller program beside the caller's lists.
 //!
 //! - The write says the exact state of the key it changes: its revision, or that nothing is there. A
-//!   put is compared with what is stored at that revision. When the key is at another one, the
+//!   write is compared with what is stored at that revision. When the key is at another one, the
 //!   answer is that the condition failed and nothing is sent: a revision is the number of a log
 //!   entry and can be guessed, and what someone else then writes there was not compared.
 //! - What it puts decodes as its key's kind and says its key's scope and name.
-//! - A record written again keeps its uid and the time it was made.
+//! - A record written again keeps its uid, its cell and the time it was made; its generation is one
+//!   more with a change of the spec and with an instance's mark as being deleted, else the same; a
+//!   mark stays.
+//! - Its status is the one stored, or its kind's default in a new record, but for what [`Status::take`]
+//!   lets through.
+//! - A record goes only while nothing of it can be on a node ([`Status::stays`]): the others are the
+//!   controller's to remove, once their node let go of them.
 //! - A new record says a uid that this program gave ([`crate::issued`]), once. That is checked whatever
 //!   is stored, which may go before the write arrives.
 
-use torngat_api::ObjectMeta;
-use torngat_api::compute::Instance;
-use torngat_api::image::Image;
-use torngat_api::network::Network;
-use torngat_api::storage::Volume;
+use torngat_api::compute::{InstanceSpec, InstanceStatus};
+use torngat_api::image::{ImagePhase, ImageSpec, ImageStatus};
+use torngat_api::meta::Cell;
+use torngat_api::network::{NetworkSpec, NetworkStatus};
+use torngat_api::operation::Operation as OperationRecord;
+use torngat_api::storage::{VolumeOwner, VolumePhase, VolumeSpec, VolumeStatus};
+use torngat_api::{Object, ObjectMeta, Scope};
 use torngat_store::{
     Condition, FailedCondition, Key, Operation, Precondition, Store, StoreError, Transaction,
     Versioned,
@@ -79,30 +87,167 @@ impl<'a> Written<'a> {
     }
 }
 
-/// The metadata of the record `bytes` at `key`, and whether it says another scope or name than the
-/// key. `None`: it does not decode, or the key is of none of the four kinds.
-fn metadata(key: &Key, bytes: &[u8]) -> Option<(ObjectMeta, bool)> {
-    fn of<T: Scoped>(key: &Key, bytes: &[u8]) -> Option<(ObjectMeta, bool)> {
-        let mut read = record::read::<T>(key, bytes).ok()?;
-        Some((read.record.metadata().clone(), read.corrected))
-    }
-    match key.as_str().split('/').next()? {
-        "compute" => of::<Instance>(key, bytes),
-        "storage" => of::<Volume>(key, bytes),
-        "images" => of::<Image>(key, bytes),
-        "network" => of::<Network>(key, bytes),
-        _ => None,
+/// The other writes of a transaction that decide what a status may become.
+#[derive(Default)]
+struct Beside<'a> {
+    /// The instances whose records it removes.
+    removed: Vec<ObjectMeta>,
+    /// The operations it records, each at the key it is put at.
+    operations: Vec<(&'a Key, OperationRecord)>,
+}
+
+/// What else a write does.
+struct With<'a> {
+    /// It makes the record.
+    makes: bool,
+    /// It sets the record's `delete_time`.
+    marks: bool,
+    beside: &'a Beside<'a>,
+    /// Of the record.
+    scope: &'a Scope,
+    key: &'a Key,
+}
+
+impl With<'_> {
+    /// Whether the operation `id`, on this very object, is recorded in the same transaction.
+    fn records(&self, id: Uuid) -> bool {
+        let at = crate::operation_key(self.scope, id).ok();
+        // An instance's path is its key without the keyspace.
+        let path = self.key.as_str().split_once('/').map(|(_, path)| path);
+        let mut operations = self.beside.operations.iter();
+        operations.any(|(key, o)| Some(*key) == at.as_ref() && Some(o.target.as_str()) == path)
     }
 }
 
-/// What `key` holds, when that is at `revision`: this replica's copy says it without the leader, as
-/// one revision has one value.
-async fn held(store: &Store, key: &Key, revision: u64) -> Result<Option<Versioned>, StoreError> {
-    let ours = crate::from_its_copy(store, key).await?.into_stale_value();
-    match ours.filter(|v| v.revision == revision) {
-        Some(v) => Ok(Some(v)),
-        None => store.get(key).await,
+/// The status of one of the four kinds: the platform's to write, but for what [`Status::take`] lets
+/// through.
+trait Status: Default + PartialEq {
+    /// What the write that marks a record as being deleted adds to its generation. `None`: the
+    /// customers' API never marks one of this kind.
+    const MARK: Option<u64>;
+
+    /// Whether the record is the controller's to remove: something of it is, or may be, on a node.
+    fn stays(&self) -> bool;
+
+    /// Takes over from `new` what the customers' API may write.
+    fn take(&mut self, new: &Self, with: &With<'_>);
+}
+
+impl Status for InstanceStatus {
+    // Its node reports it stopped at that generation.
+    const MARK: Option<u64> = Some(1);
+
+    fn stays(&self) -> bool {
+        self.node.is_some()
     }
+
+    /// The operation of its create, then that of its delete.
+    fn take(&mut self, new: &Self, with: &With<'_>) {
+        let its_own = new.pending_operation.is_some_and(|id| with.records(id));
+        if (with.makes || with.marks) && its_own {
+            self.pending_operation = new.pending_operation;
+        }
+    }
+}
+
+impl Status for VolumeStatus {
+    const MARK: Option<u64> = Some(0);
+
+    fn stays(&self) -> bool {
+        self.pool.is_some()
+    }
+
+    /// The phase of a mark; and whose a boot volume is, beside the removal of its instance
+    /// ([`crate::remove_instance`]).
+    fn take(&mut self, new: &Self, with: &With<'_>) {
+        if with.marks && new.phase == VolumePhase::Deleting {
+            self.phase = new.phase;
+        }
+        let owner = self.owner.and_then(|o| o.instance());
+        let mut removed = with.beside.removed.iter();
+        let goes = removed.any(|i| owner == Some(i.uid) && i.scope == *with.scope);
+        let with_it = owner.map(|instance| VolumeOwner::Instance {
+            instance,
+            delete_with_it: true,
+        });
+        if goes && (new.owner.is_none() || new.owner == with_it) {
+            self.owner = new.owner;
+        }
+    }
+}
+
+impl Status for ImageStatus {
+    const MARK: Option<u64> = Some(0);
+
+    fn stays(&self) -> bool {
+        self.node.is_some()
+    }
+
+    /// The phase of a mark; and the end of an upload, which another request may have written
+    /// meanwhile: its size is then what is stored.
+    fn take(&mut self, new: &Self, with: &With<'_>) {
+        if with.marks && new.phase == ImagePhase::Deleting {
+            self.phase = new.phase;
+        }
+        if !with.makes
+            && !with.marks
+            && new.uploaded
+            && new.download_bytes.is_some()
+            && new.message.is_none()
+        {
+            if !self.uploaded {
+                self.download_bytes = new.download_bytes;
+            }
+            (self.uploaded, self.message) = (true, None);
+        }
+    }
+}
+
+impl Status for NetworkStatus {
+    const MARK: Option<u64> = None;
+
+    fn stays(&self) -> bool {
+        !self.allocations.is_empty()
+    }
+
+    fn take(&mut self, _: &Self, _: &With<'_>) {}
+}
+
+/// Whether `new` keeps what the customers' API may not change of the metadata of `old`, its uid and the
+/// time it was made aside.
+fn keeps_metadata<S: PartialEq, So: Status>(old: &Object<S, So>, new: &Object<S, So>) -> bool {
+    let (was, now) = (&old.metadata, &new.metadata);
+    let mark = match was.delete_time {
+        None if now.delete_time.is_some() => So::MARK,
+        _ => (was.delete_time == now.delete_time).then_some(0),
+    };
+    let raise = mark.map(|by| by.max(u64::from(old.spec != new.spec)));
+    let generation = raise.and_then(|by| was.generation.checked_add(by));
+    was.cell == now.cell && generation == Some(now.generation)
+}
+
+/// What `key` holds at `revision`. At another one, the store's answer to a write on the condition at
+/// `position` (`None`: to one with a precondition). This replica's copy says it without the leader, as
+/// one revision has one value.
+async fn held(
+    store: &Store,
+    key: &Key,
+    revision: u64,
+    position: Option<usize>,
+) -> Result<Versioned, StoreError> {
+    let at = |v: &Versioned| v.revision == revision;
+    let ours = crate::from_its_copy(store, key).await?.into_stale_value();
+    if let Some(v) = ours.filter(at) {
+        return Ok(v);
+    }
+    let now = store.get(key).await?;
+    let current = now.as_ref().map(|v| v.revision);
+    now.filter(at).ok_or_else(|| match position {
+        None => StoreError::PreconditionFailed { current },
+        Some(position) => StoreError::ConditionFailed {
+            failed: vec![FailedCondition { position, current }],
+        },
+    })
 }
 
 impl Seam {
@@ -113,69 +258,145 @@ impl Seam {
         h: &Here,
         writes: Vec<Written<'_>>,
     ) -> Result<Spent, StoreError> {
+        let is_record = |w: &Written<'_>| RECORDS.holds_key(w.key.as_str());
+        if self.caller != Caller::Tenant || !writes.iter().any(is_record) {
+            return Ok(Spent::default());
+        }
+        let (mut records, others): (Vec<_>, Vec<_>) = writes.into_iter().partition(is_record);
+        // The removals first: what else may be written depends on them.
+        records.sort_by_key(|w| w.value.is_some());
+        let operation = |w: &Written<'_>| serde_json::from_slice(w.value?).ok();
+        let operations = others.iter().filter_map(|w| Some((w.key, operation(w)?)));
+        let mut beside = Beside {
+            removed: Vec::new(),
+            operations: operations.collect(),
+        };
         let (mut uids, mut first) = (Vec::new(), None);
-        if self.caller == Caller::Tenant {
-            for w in writes {
-                if RECORDS.holds_key(w.key.as_str()) {
-                    let key = w.key;
-                    if let Some(uid) = new_uid_of(&h.store, w).await? {
-                        uids.push(uid);
-                        first.get_or_insert(key);
-                    }
-                }
+        for w in &records {
+            let Some(of) = w.checked(&h.store, &beside).await? else {
+                continue;
+            };
+            if w.value.is_some() {
+                uids.push(of.uid);
+                first.get_or_insert(w);
+            } else if w.keyspace() == "compute" {
+                beside.removed.push(of);
             }
         }
         let spent = h.issued.spend(&h.store, &uids);
-        if let (Err(StoreError::UidNotIssued), Some(key)) = (&spent, first) {
-            log_refusal(key, "uid");
+        if let (Err(StoreError::UidNotIssued), Some(w)) = (&spent, first) {
+            w.log_refusal("uid");
         }
         spent
     }
 }
 
-/// One line for a write that is refused: its key (the first it makes, of several) and the part of the
-/// rule it broke, never what it puts.
-fn log_refusal(key: &Key, why: &str) {
-    let key = key.as_str();
-    tracing::warn!(key, why, "a write of the customers' API was refused");
-}
+impl Written<'_> {
+    fn keyspace(&self) -> &str {
+        self.key.as_str().split('/').next().unwrap_or_default()
+    }
 
-/// The uid that `w` makes a record with; `None` for a write that makes none and passes the rule.
-async fn new_uid_of(store: &Store, w: Written<'_>) -> Result<Option<Uuid>, StoreError> {
-    let refused = |why: &str| {
-        let key = w.key.as_str();
-        log_refusal(w.key, why);
-        Err(StoreError::Refused(format!(
-            "the customers' API may not write {key} so: {why}"
-        )))
-    };
-    let Some(on) = &w.on else {
-        return refused("condition");
-    };
-    let Some(value) = w.value else {
-        return Ok(None);
-    };
-    let Some((new, false)) = metadata(w.key, value) else {
-        return refused("record");
-    };
-    let (revision, position) = match on {
-        On::Absent => return Ok(Some(new.uid)),
-        On::Revision(revision, position) => (*revision, *position),
-    };
-    let held = match held(store, w.key, revision).await? {
-        Some(v) if v.revision == revision => v,
-        other => {
-            let current = other.map(|v| v.revision);
-            return Err(match position {
-                None => StoreError::PreconditionFailed { current },
-                Some(position) => StoreError::ConditionFailed {
-                    failed: vec![FailedCondition { position, current }],
-                },
-            });
+    /// One line for a write that is refused: its key (the first it makes, of several) and the part of
+    /// the rule it broke, never what it puts.
+    fn log_refusal(&self, why: &str) {
+        let key = self.key.as_str();
+        tracing::warn!(key, why, "a write of the customers' API was refused");
+    }
+
+    fn refused(&self, why: &str) -> StoreError {
+        self.log_refusal(why);
+        let key = self.key.as_str();
+        StoreError::Refused(format!("the customers' API may not write {key} so: {why}"))
+    }
+
+    /// Checks this write. The metadata of the record it makes or removes, if it does.
+    async fn checked(
+        &self,
+        store: &Store,
+        beside: &Beside<'_>,
+    ) -> Result<Option<ObjectMeta>, StoreError> {
+        match self.keyspace() {
+            "compute" => {
+                self.checked_as::<InstanceSpec, InstanceStatus>(store, beside)
+                    .await
+            }
+            "storage" => {
+                self.checked_as::<VolumeSpec, VolumeStatus>(store, beside)
+                    .await
+            }
+            "images" => {
+                self.checked_as::<ImageSpec, ImageStatus>(store, beside)
+                    .await
+            }
+            "network" => {
+                self.checked_as::<NetworkSpec, NetworkStatus>(store, beside)
+                    .await
+            }
+            _ => Err(self.refused("record")),
         }
-    };
-    match metadata(w.key, &held.value) {
-        Some((old, _)) if (old.uid, old.create_time) == (new.uid, new.create_time) => Ok(None),
-        _ => refused("uid"),
+    }
+
+    /// [`Written::checked`] of one kind.
+    async fn checked_as<S: PartialEq, So: Status>(
+        &self,
+        store: &Store,
+        beside: &Beside<'_>,
+    ) -> Result<Option<ObjectMeta>, StoreError>
+    where
+        Object<S, So>: Scoped,
+    {
+        let Some(on) = &self.on else {
+            return Err(self.refused("condition"));
+        };
+        let read = |value| record::read::<Object<S, So>>(self.key, value);
+        let new = match self.value.map(read) {
+            None => None,
+            Some(Ok(new)) if !new.corrected => Some(new.record),
+            Some(_) => return Err(self.refused("record")),
+        };
+        let old = match on {
+            On::Absent => None,
+            On::Revision(revision, position) => {
+                let held = held(store, self.key, *revision, *position).await?;
+                let old = read(&held.value).map_err(|_| self.refused("stored"))?;
+                Some(old.record)
+            }
+        };
+        let Some(new) = new else {
+            return match old {
+                Some(old) if old.status.stays() => Err(self.refused("removal")),
+                old => Ok(old.map(|o| o.metadata)),
+            };
+        };
+        let now = &new.metadata;
+        let mut with = With {
+            makes: old.is_none(),
+            marks: false,
+            beside,
+            scope: &now.scope,
+            key: self.key,
+        };
+        let mut status = So::default();
+        if let Some(old) = old {
+            let was = &old.metadata;
+            if (was.uid, was.create_time) != (now.uid, now.create_time) {
+                return Err(self.refused("uid"));
+            }
+            if !keeps_metadata(&old, &new) {
+                return Err(self.refused("metadata"));
+            }
+            with.marks = was.delete_time != now.delete_time;
+            status = old.status;
+        } else {
+            let other = |cell: &Cell| *cell != Cell::default_cell();
+            if now.delete_time.is_some() || now.cell.as_ref().is_some_and(other) {
+                return Err(self.refused("metadata"));
+            }
+        }
+        status.take(&new.status, &with);
+        if status != new.status {
+            return Err(self.refused("status"));
+        }
+        Ok(with.makes.then_some(new.metadata))
     }
 }

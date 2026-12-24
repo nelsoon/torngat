@@ -337,3 +337,373 @@ async fn a_refused_uid_is_logged_with_its_key() {
     }
     store.shutdown().await.unwrap();
 }
+impl Kind {
+    /// The record `a` of `acme/web`, its generation 3, as [`Kind::record`] but with a `status`.
+    fn with_status(&self, uid: Uuid, metadata: &Value, status: &Value) -> Vec<u8> {
+        let mut record: Value = serde_json::from_slice(&self.record("a", uid, json!({}))).unwrap();
+        let (first, all) = (json!({"generation": 3}), record.as_object_mut().unwrap());
+        for changes in [&first, metadata] {
+            for (field, value) in changes.as_object().unwrap() {
+                all["metadata"][field] = value.clone();
+            }
+        }
+        all.insert("status".into(), status.clone());
+        serde_json::to_vec(&record).unwrap()
+    }
+
+    /// Stores that record behind the seam's back; its revision.
+    async fn placed(&self, store: &Store, uid: Uuid, status: &Value) -> u64 {
+        let record = self.with_status(uid, &json!({}), status);
+        let put = store.put(self.key("a"), record, Precondition::None);
+        put.await.unwrap()
+    }
+
+    fn segment(&self) -> String {
+        self.key("a").as_str().split('/').next().unwrap().to_owned()
+    }
+}
+
+/// The operation `id`, recorded in the project of `acme/web` as one on `target`.
+fn operation(id: Uuid, target: &str) -> Operation {
+    let at = crate::operation_key(&project("acme"), id).unwrap();
+    let now = time::OffsetDateTime::UNIX_EPOCH;
+    let o = torngat_api::operation::Operation::in_project(
+        &project("acme"),
+        None,
+        id,
+        target.into(),
+        now,
+    );
+    Operation::Put {
+        key: at,
+        value: serde_json::to_vec(&o).unwrap(),
+    }
+}
+
+const NOW: &str = "2026-02-01T00:00:00Z";
+
+/// Everything the customers' caller may write in a status, of all that is in one: when it makes a
+/// record, changes one, and marks one as being deleted. A longer list is a decision of its own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_honest_list_is_pinned() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::serving(store.clone(), None).of_caller(Caller::Tenant);
+    let (id, checked) = (Uuid::now_v7(), "2026-01-02T00:00:00Z");
+    let port = json!([{"network": "a", "network_uid": id, "mac": "02:00:00:00:00:01"}]);
+    let fields = [
+        json!([
+            {"phase": "running"}, {"phase": "stopped", "observed_generation": 9}, {"phase": "deleting"},
+            {"node": "n1"}, {"node_uid": id}, {"runtime": "qemu"}, {"observed_generation": 3},
+            {"message": "x"}, {"interfaces": port}, {"pending_operation": id}
+        ]),
+        json!([
+            {"phase": "ready"}, {"phase": "deleting"}, {"pool": {"name": "p", "uid": id}},
+            {"granted_bytes": 1}, {"size_bytes": 1}, {"formatted": true}, {"format_started": true},
+            {"attached_to": id}, {"open": true}, {"owner": {"image": id}},
+            {"owner": {"instance": id, "delete_with_it": true}},
+            {"fill": {"image": id, "volume": id, "size_bytes": 1}}, {"filled": true}, {"message": "x"}
+        ]),
+        json!([
+            {"phase": "ready"}, {"phase": "deleting"}, {"node": "n1"}, {"node_uid": id},
+            {"download_bytes": 1}, {"format": "raw"}, {"size_bytes": 1}, {"message": "x"},
+            {"uploaded": true}, {"uploaded": true, "download_bytes": 1},
+            {"uploaded": true, "download_bytes": 1, "size_bytes": 1}, {"progress_time": checked}
+        ]),
+        json!([{"allocations": {"10.0.0.2": id}}, {"message": "x"}]),
+    ];
+    let mut passed = Vec::new();
+    for (kind, fields) in kinds().iter().zip(&fields) {
+        kind.stored(&store, "first").await;
+        let key = kind.key("a");
+        let raise = u64::from(kind.segment() == "compute");
+        let marked = json!({"delete_time": NOW, "generation": 3 + raise});
+        let made = issued(&seam).await;
+        for status in fields.as_array().unwrap() {
+            for (does, metadata) in [
+                ("makes", json!({})),
+                ("changes", json!({"labels": {"x": "y"}})),
+                ("marks", marked.clone()),
+            ] {
+                let (uid, on) = if does == "makes" {
+                    store.delete(key.clone(), Precondition::None).await.unwrap();
+                    (made, Precondition::Absent)
+                } else {
+                    let uid = Uuid::now_v7();
+                    let at = kind.placed(&store, uid, &json!({})).await;
+                    (uid, Precondition::Revision(at))
+                };
+                let value = kind.with_status(uid, &metadata, status);
+                match seam.put(key.clone(), value, on).await {
+                    Ok(_) => passed.push(format!("{} {does} {status}", kind.segment())),
+                    e => assert!(refused(e), "{does} {status}"),
+                }
+            }
+        }
+    }
+    let honest = [
+        r#"storage marks {"phase":"deleting"}"#,
+        r#"images marks {"phase":"deleting"}"#,
+        r#"images changes {"download_bytes":1,"uploaded":true}"#,
+    ];
+    assert_eq!(passed, honest);
+    store.shutdown().await.unwrap();
+}
+
+/// What the platform wrote stays: a status is not cleared either. Two requests may end one upload:
+/// the second clears the message again, and changes neither the size nor that it is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_status_written_by_the_platform_stays() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::serving(store.clone(), None).of_caller(Caller::Tenant);
+    let uid = Uuid::now_v7();
+    let ended = json!({"uploaded": true, "download_bytes": 5, "message": "x", "node": "n1"});
+    let [compute, storage, images, network] = kinds();
+    for (kind, old, new, passes) in [
+        (&compute, json!({"node": "n1"}), json!({}), false),
+        (&storage, json!({"formatted": true}), json!({}), false),
+        (
+            &network,
+            json!({"allocations": {"10.0.0.2": uid}}),
+            json!({}),
+            false,
+        ),
+        (&images, ended.clone(), json!({"message": null}), true),
+        (
+            &images,
+            ended.clone(),
+            json!({"message": null, "download_bytes": 6}),
+            false,
+        ),
+        (
+            &images,
+            ended.clone(),
+            json!({"message": null, "uploaded": false}),
+            false,
+        ),
+        (&images, ended.clone(), json!({"message": "y"}), false),
+    ] {
+        let at = Precondition::Revision(kind.placed(&store, uid, &old).await);
+        let mut status = if kind.segment() == "images" {
+            old
+        } else {
+            json!({})
+        };
+        for (field, value) in new.as_object().unwrap() {
+            status[field] = value.clone();
+        }
+        let value = kind.with_status(uid, &json!({}), &status);
+        let put = seam.put(kind.key("a"), value, at).await;
+        assert_eq!(put.is_ok(), passes, "{status}: {put:?}");
+        assert_eq!(refused(put), !passes);
+    }
+    store.shutdown().await.unwrap();
+}
+
+/// The operation an instance names is the one recorded for it in the same transaction, when it is made
+/// and when it is marked; at no other write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_instance_names_only_an_operation_recorded_with_it() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::serving(store.clone(), None).of_caller(Caller::Tenant);
+    let [kind, ..] = kinds();
+    kind.stored(&store, "b").await;
+    let (key, ours) = (kind.key("a"), "orgs/acme/projects/web/instances/a");
+    let marked = json!({"delete_time": NOW, "generation": 4});
+    let made = issued(&seam).await;
+    for (metadata, makes, may) in [
+        (json!({}), true, true),
+        (marked, false, true),
+        (json!({"labels": {"x": "y"}}), false, false),
+    ] {
+        let id = Uuid::now_v7();
+        let theirs = "orgs/acme/projects/web/instances/b";
+        for (operations, its_own) in [
+            (vec![], false),
+            (vec![operation(id, theirs)], false),
+            (vec![operation(Uuid::now_v7(), ours)], false),
+            (vec![operation(id, ours)], true),
+        ] {
+            let (uid, on) = if makes {
+                store.delete(key.clone(), Precondition::None).await.unwrap();
+                (made, Condition::Absent { key: key.clone() })
+            } else {
+                let uid = Uuid::now_v7();
+                (uid, on(&key, kind.placed(&store, uid, &json!({})).await))
+            };
+            let value = kind.with_status(uid, &metadata, &json!({"pending_operation": id}));
+            let mut writes = vec![Operation::Put {
+                key: key.clone(),
+                value,
+            }];
+            writes.extend(operations);
+            let answer = seam.transact(Transaction::new(vec![on], writes)).await;
+            assert_eq!(answer.is_ok(), may && its_own, "{metadata}: {answer:?}");
+            assert_eq!(refused(answer), !(may && its_own));
+        }
+    }
+    store.shutdown().await.unwrap();
+}
+
+/// A mark stays, and is on no network; the generation is one more with a change of the spec and with an
+/// instance's mark, else the same; the cell is kept, and nothing is made marked or in another cell.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_the_platform_reads_of_the_metadata_is_kept() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::serving(store.clone(), None).of_caller(Caller::Tenant);
+    let mark = |generation: u64| json!({"delete_time": NOW, "generation": generation});
+    for kind in &kinds() {
+        kind.stored(&store, "first").await;
+        let compute = kind.segment() == "compute";
+        let marks = kind.segment() != "network";
+        let key = kind.key("a");
+        for (metadata, other_spec, passes) in [
+            (json!({"generation": 3}), false, true),
+            (json!({"generation": 2}), false, false),
+            (json!({"generation": 4}), false, false),
+            (json!({"generation": 3}), true, false),
+            (json!({"generation": 4}), true, true),
+            (json!({"generation": 5}), true, false),
+            (json!({"cell": "c1"}), false, false),
+            (mark(3), false, marks && !compute),
+            (mark(4), false, compute),
+            (mark(4), true, marks),
+        ] {
+            let uid = Uuid::now_v7();
+            let at = Precondition::Revision(kind.placed(&store, uid, &json!({})).await);
+            let mut value: Value =
+                serde_json::from_slice(&kind.with_status(uid, &metadata, &json!({}))).unwrap();
+            if other_spec {
+                value["spec"] = match kind.segment().as_str() {
+                    "compute" => json!({"vcpus": 2, "memory_mib": 64}),
+                    "storage" => json!({"volume_type": "fast", "size_gib": 2}),
+                    "images" => {
+                        let source = json!({"checksum": {"sha256": "cd".repeat(32)}});
+                        json!({"source": source, "volume_type": "fast"})
+                    }
+                    _ => json!({"private": {"cidr": "10.0.1.0/24"}}),
+                };
+            }
+            let value = value.to_string().into_bytes();
+            let put = seam.put(key.clone(), value, at).await;
+            assert_eq!(
+                put.is_ok(),
+                passes,
+                "{key} {metadata} {other_spec}: {put:?}"
+            );
+            assert_eq!(refused(put), !passes);
+        }
+        let uid = Uuid::now_v7();
+        let marked = kind.with_status(uid, &mark(3), &json!({}));
+        let at = store.put(key.clone(), marked, Precondition::None).await;
+        let cleared = kind.with_status(uid, &json!({}), &json!({}));
+        let on = Precondition::Revision(at.unwrap());
+        assert!(refused(seam.put(key.clone(), cleared, on).await));
+        store.delete(key.clone(), Precondition::None).await.unwrap();
+        for metadata in [mark(3), json!({"cell": "c1"})] {
+            let value = kind.with_status(issued(&seam).await, &metadata, &json!({}));
+            assert!(refused(
+                seam.put(key.clone(), value, Precondition::Absent).await
+            ));
+        }
+    }
+    store.shutdown().await.unwrap();
+}
+
+/// A record of which something may be on a node is the controller's to remove, and so is one that does
+/// not decode; also among honest writes, which are then refused with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_record_goes_only_while_nothing_of_it_is_on_a_node() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let (here, over) = forms(&store, Caller::Tenant, &Default::default()).await;
+    let uid = Uuid::now_v7();
+    let placed = [
+        json!({"node": "n1"}),
+        json!({"pool": {"name": "p", "uid": uid}}),
+        json!({"node": "n1"}),
+        json!({"allocations": {"10.0.0.2": uid}}),
+    ];
+    for (kind, placed) in kinds().iter().zip(placed) {
+        let (key, other) = (kind.key("a"), kind.key("b"));
+        for seam in [&here, &over.seam] {
+            let delete = |key: &Key| Operation::Delete { key: key.clone() };
+            for decodes in [false, true] {
+                let at = if decodes {
+                    kind.placed(&store, uid, &placed).await
+                } else {
+                    let junk = store.put(key.clone(), b"{}".to_vec(), Precondition::None);
+                    junk.await.unwrap()
+                };
+                let alone = seam.delete(key.clone(), Precondition::Revision(at));
+                assert!(refused(alone.await));
+                let (_, theirs) = kind.stored(&store, "b").await;
+                let both = Transaction::new(
+                    vec![on(&other, theirs), on(&key, at)],
+                    vec![delete(&other), delete(&key)],
+                );
+                assert!(refused(seam.transact(both).await));
+                assert!(store.get(&other).await.unwrap().is_some());
+            }
+            let at = kind.placed(&store, uid, &json!({})).await;
+            let guessed = seam
+                .delete(key.clone(), Precondition::Revision(at + 1))
+                .await;
+            let conflict = matches!(guessed, Err(StoreError::PreconditionFailed { .. }));
+            assert!(conflict, "{guessed:?}");
+            let gone = seam.delete(key.clone(), Precondition::Revision(at));
+            gone.await.unwrap();
+        }
+    }
+    drop(over);
+    store.shutdown().await.unwrap();
+}
+
+/// A boot volume changes its owner only in the write that removes the instance that owns it: to none, or
+/// to go with it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_volume_s_owner_changes_only_beside_its_instance_s_removal() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::serving(store.clone(), None).of_caller(Caller::Tenant);
+    let [instances, volumes, ..] = kinds();
+    let volume = Uuid::now_v7();
+    let of = |owner: Uuid, with_it: bool| json!({"instance": owner, "delete_with_it": with_it});
+    for (owns, says_with_it, removes, passes) in [
+        (true, None, true, true),
+        (true, Some(true), true, true),
+        (true, Some(false), true, false),
+        (true, None, false, false),
+        (true, Some(true), false, false),
+        (false, None, true, false),
+        (false, Some(true), true, false),
+    ] {
+        let (owner, instance) = (Uuid::now_v7(), instances.stored(&store, "a").await);
+        let owner = if owns { instance.0 } else { owner };
+        let pool = json!({"name": "p", "uid": volume});
+        // Never a write that changes nothing.
+        let old = json!({"owner": of(owner, says_with_it == Some(false)), "pool": pool});
+        let at = volumes.placed(&store, volume, &old).await;
+        let mut new = json!({"pool": pool});
+        if let Some(with_it) = says_with_it {
+            new["owner"] = of(owner, with_it);
+        }
+        let (ikey, vkey) = (instances.key("a"), volumes.key("a"));
+        let mut writes = vec![Operation::Put {
+            key: vkey.clone(),
+            value: volumes.with_status(volume, &json!({}), &new),
+        }];
+        if removes {
+            writes.push(Operation::Delete { key: ikey.clone() });
+        }
+        let conditions = vec![on(&ikey, instance.1), on(&vkey, at)];
+        let answer = seam.transact(Transaction::new(conditions, writes)).await;
+        assert_eq!(answer.is_ok(), passes, "{owns} {new} {removes}: {answer:?}");
+        assert_eq!(refused(answer), !passes);
+        assert_eq!(store.get(&ikey).await.unwrap().is_none(), passes);
+    }
+    store.shutdown().await.unwrap();
+}
