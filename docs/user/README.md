@@ -108,8 +108,13 @@ A change is a `PATCH` that holds only what you change (a JSON merge patch, RFC 7
   label; `"labels": null` removes them all. On any other field it is refused: to turn `delete_protection` off, send
   `false`.
 - A field that the object does not have is refused, wherever it is in the `spec`, and so is a name sent twice in one
-  object. So are `metadata`, `status` and `uid`:
-  the platform sets them, and labels go at the top level, not in `metadata`.
+  object.
+- **Send only `labels`, `spec` and an `etag`.** `metadata` and `status` are the platform's. An object sent back as you read
+  it is taken, and they are ignored; a field of them that is not what the object has now refuses the change with `400`,
+  and the message names it: remove it, or read the object again. The platform changes them at any time, so an object sent
+  back whole can be refused while it starts or is busy. If the answer to a change was lost and you send the change again
+  with its `metadata`, it can be refused because the first one was made. Labels are changed in `labels`, not in
+  `metadata.labels`.
 - With an `etag` (the object's `metadata.etag`), the change is made only if the object is still the one you read, else
   it is refused with `409 ABORTED`: read it again. Send it when your change depends on what you read. Without one, the
   change is made to the object as it is when the request is handled, also when someone else changed it at the same

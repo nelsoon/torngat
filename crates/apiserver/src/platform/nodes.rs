@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::node_records::NodeRecords;
 use crate::auth::Authorized;
-use crate::crud::{CAS_RETRIES, Kind, retry_wait};
+use crate::crud::{CAS_RETRIES, Kind, retry_wait, update_object};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, body, decode, in_own_task, list, name, node_key, query,
     store_key,
@@ -183,9 +183,10 @@ pub async fn update_node(
         seen.get_or_init(|| node.spec.roles.clone());
         Ok(node)
     };
-    let Json(mut node) = NODES
-        .update_writing(&st, (&Scope::Platform, &n), upd, read, check, write)
-        .await?;
+    let show = async |node: Node| shown(&st, node).await;
+    let at = NODES.at(&Scope::Platform, &n)?;
+    let by = (&authorized, show);
+    let Json(mut node) = update_object(&st, at, upd, by, read, check, write).await?;
     // As written (`write` dropped the same entries).
     node.spec.drop_unheld_placements();
     // Logged once written, before `follow_roles`: an update it keeps with an error is logged
@@ -466,11 +467,15 @@ pub async fn get_node(
         .get(&node_key(&n)?)
         .await?
         .ok_or_else(|| ApiError::NotFound(format!("platform/nodes/{n}")))?;
-    let mut node: Node = decode(&st, v)?;
-    let members = super::members::read(&st).await?;
-    let records = NodeRecords::read(&st, &[&node.metadata.name]).await?;
-    with_server_status(&st, &mut node, &members, &records, &mut None).await?;
-    Ok(Json(node))
+    shown(&st, decode(&st, v)?).await.map(Json)
+}
+
+/// The node as a `GET` answers it.
+async fn shown(st: &AppState, mut node: Node) -> Result<Node, ApiError> {
+    let members = super::members::read(st).await?;
+    let records = NodeRecords::read(st, &[&node.metadata.name]).await?;
+    with_server_status(st, &mut node, &members, &records, &mut None).await?;
+    Ok(node)
 }
 
 /// Shows what the server keeps of a node apart from its record: its certificate, from its

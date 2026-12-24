@@ -21,7 +21,7 @@ use uuid::Uuid;
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::creates::{NotMade, RequestId, create_in};
-use crate::crud::{CAS_RETRIES, Input, Kind, invalid, new_object, retry_wait};
+use crate::crud::{CAS_RETRIES, Input, Kind, new_object, retry_wait, update_object};
 use crate::merge::{Update, server_set_in};
 use crate::revision::{check_etag, etag};
 use crate::tenancy::delete::is_under_a_freeze;
@@ -472,9 +472,9 @@ async fn update_then(
         Ok(by.put(key, value, Precondition::Revision(rev)).await)
     };
     let read = |v| decode(st, v);
-    INSTANCES
-        .update_writing(st, (scope, n), upd, read, check, write)
-        .await
+    let show = async |vm: Instance| Ok(InstanceView::from(vm));
+    let at = INSTANCES.at(scope, n)?;
+    update_object(st, at, upd, (&by, show), read, check, write).await
 }
 
 #[derive(Debug, Deserialize)]

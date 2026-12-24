@@ -120,16 +120,10 @@ pub async fn update_network(
     b: Body<Update<NetworkSpec>>,
 ) -> Result<Show<NetworkView>, ApiError> {
     let n = name("network", &net)?;
+    let scope = project_scope(&org, &project)?;
     let check = async |old: Network, new: NetworkSpec| Ok(old.spec.validate_update(&new)?);
     NETWORKS
-        .update(
-            &st,
-            &by,
-            &project_scope(&org, &project)?,
-            &n,
-            body(b)?,
-            check,
-        )
+        .update::<NetworkView, _, _, _>(&st, &by, (&scope, &n), body(b)?, check)
         .await
         .map(Into::into)
 }

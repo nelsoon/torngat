@@ -81,7 +81,7 @@ pub async fn update_type(
     let check =
         async |old: VolumeType, new: VolumeTypeSpec| check_type(&st, &new, &old.spec.pools).await;
     TYPES
-        .update(&st, &by, &Scope::Platform, &n, body(b)?, check)
+        .update::<VolumeType, _, _, _>(&st, &by, (&Scope::Platform, &n), body(b)?, check)
         .await
 }
 

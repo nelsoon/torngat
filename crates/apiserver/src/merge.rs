@@ -11,7 +11,8 @@
 //! is conditioned on.
 //!
 //! What is sent changes, the rest stays. An object is merged field by field, a list replaced whole.
-//! `null` clears a field that can be without a value, and is refused on any other.
+//! `null` clears a field that can be without a value, and is refused on any other. What only the
+//! server sets may be sent as it was read, and is refused when it is not what the object has.
 //!
 //! [`crate::crud::update_object`] applies it, for every kind, to the object as read for that write.
 
@@ -27,6 +28,7 @@ use serde_json::{Map, Value};
 use torngat_api::Etag;
 
 use crate::ApiError;
+use crate::auth::Authorized;
 use crate::handlers::UNREADABLE_BODY;
 
 /// What only the server sets, by the names it has in an object as read.
@@ -119,10 +121,10 @@ struct Sent {
     labels: Option<Labels>,
     #[serde(default, deserialize_with = "distinct")]
     spec: Option<Value>,
-    #[serde(default, deserialize_with = "present")]
-    metadata: Option<IgnoredAny>,
-    #[serde(default, deserialize_with = "present")]
-    status: Option<IgnoredAny>,
+    #[serde(default, deserialize_with = "distinct")]
+    metadata: Option<Value>,
+    #[serde(default, deserialize_with = "distinct")]
+    status: Option<Value>,
     #[serde(default, deserialize_with = "present")]
     uid: Option<IgnoredAny>,
 }
@@ -225,16 +227,39 @@ impl<S> Update<S> {
         self.sent.etag.as_ref()
     }
 
-    /// Refuses what only the server sets. Not ignored: whoever changes `metadata.labels` and sends
-    /// the object back would change nothing, and not know.
-    pub(crate) fn check(&self) -> Result<(), ApiError> {
+    /// Whether what only the server sets is to be compared ([`Update::compare`]). Refused for a
+    /// caller who may not read the object, as the answer would tell of it; and a `uid`, which no
+    /// object has at its top.
+    pub(crate) async fn compares(&self, by: &Authorized) -> Result<bool, ApiError> {
         let sent = &self.sent;
-        if sent.metadata.is_some() || sent.status.is_some() || sent.uid.is_some() {
+        let compares = sent.metadata.is_some() || sent.status.is_some();
+        if sent.uid.is_some() || (compares && !by.may_read().await?) {
             return Err(ApiError::InvalidArgument(
                 "metadata and status are set by the platform: a change has labels, spec and etag \
                  at the top level"
                     .into(),
             ));
+        }
+        Ok(compares)
+    }
+
+    /// Refuses what was sent of the metadata and the status if it is not what `shown`, the object as
+    /// the caller reads it, has. The same is ignored: an object can be sent back as it was read.
+    /// Another is not: whoever changes `metadata.labels` would change nothing, and not know.
+    pub(crate) fn compare(&self, shown: &impl Serialize) -> Result<(), ApiError> {
+        let shown = serde_json::to_value(shown)?;
+        let parts = [
+            ("metadata", &self.sent.metadata),
+            ("status", &self.sent.status),
+        ];
+        for (name, sent) in parts {
+            let differs = sent.as_ref().and_then(|s| differs(s, &shown[name], name));
+            if let Some(at) = differs {
+                return Err(ApiError::InvalidArgument(format!(
+                    "{at} is not what the object has now: remove it, or read the object again \
+                     (labels are changed in labels, at the top level)"
+                )));
+            }
         }
         Ok(())
     }
@@ -271,6 +296,21 @@ impl<S: Serialize + DeserializeOwned> Update<S> {
         let mut spec = known(merged).ok_or_else(unreadable)?;
         (self.tidy)(&mut spec);
         Ok(Some(spec))
+    }
+}
+
+/// Where `sent`, at the path `at`, is not what is `shown`. Of an object only the fields sent are
+/// compared, but the labels whole: one taken away is no change of them either. A `null` is what is
+/// not shown. A field that is not shown is not named, as its name may be a text sent by mistake.
+fn differs(sent: &Value, shown: &Value, at: &str) -> Option<String> {
+    match (sent, shown) {
+        (Value::Object(sent), Value::Object(shown)) if at != "metadata.labels" => {
+            sent.iter().find_map(|(name, sent)| match shown.get(name) {
+                Some(shown) => differs(sent, shown, &format!("{at}.{name}")),
+                None => (!sent.is_null()).then(|| at.to_owned()),
+            })
+        }
+        _ => (sent != shown).then(|| at.to_owned()),
     }
 }
 
