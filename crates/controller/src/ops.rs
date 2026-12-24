@@ -120,12 +120,6 @@ fn decoded(v: &Versioned) -> Option<Operation> {
     serde_json::from_slice(&v.value).ok()
 }
 
-/// Whether the operation `id` of `scope` is recorded as done; one that does not decode is not.
-pub(crate) async fn is_done(kv: &impl Kv, scope: &Scope, id: Uuid) -> Result<bool, ScheduleError> {
-    let read = kv.get(&keys::operation(scope, id)?).await?;
-    Ok(read.as_ref().and_then(decoded).is_some_and(|op| op.done))
-}
-
 /// The instances among `rows` (as read) whose operation is due under the freezes `frozen`, at
 /// their revision. Tests only: what the scheduler's view must hold as due.
 #[cfg(test)]
@@ -374,7 +368,9 @@ mod tests {
         }
         assert_eq!(complete_operations_once(ctl.sched()).await.unwrap(), 1);
         assert_eq!(store.get(&okey(op.id)).await.unwrap().unwrap().value, said);
-        assert!(is_done(&store, of, op.id).await.unwrap());
+        let key = keys::operation(of, op.id).unwrap();
+        let there = store.get(&key).await.unwrap().unwrap();
+        assert!(decoded(&there).unwrap().done);
         store.shutdown().await.unwrap();
     }
 
