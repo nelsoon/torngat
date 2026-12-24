@@ -762,6 +762,128 @@ fn refused(what: &str, (s, v): &(StatusCode, Value)) -> String {
     v["error"]["message"].as_str().unwrap().to_owned()
 }
 
+/// Every route of the table, whatever it does: a parameter that it does not take, and one twice, are
+/// refused before anything is done. The answer names the parameter and never says its value, nor a
+/// name that is no parameter's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_route_refuses_a_parameter_it_does_not_take_and_one_twice() {
+    let e = env().await;
+    // An operation is looked for before its query is.
+    for uri in [
+        "/v1/platform/organizations?organization_id=acme",
+        "/v1/orgs/acme/projects?project_id=web",
+    ] {
+        let (s, v) = call(&e.app, Method::POST, uri, Some(&json!({"spec": {}}))).await;
+        assert_eq!(s, StatusCode::OK, "{uri}: {v}");
+    }
+    let uri = format!("{PROJECT}/instances?instance_id=vm");
+    let vm = json!({"spec": {"vcpus": 1, "memory_mib": 512}});
+    let (s, operation) = call(&e.app, Method::POST, &uri, Some(&vm)).await;
+    assert_eq!(s, StatusCode::OK, "{operation}");
+    let operation = operation["id"].as_str().unwrap();
+    let names = [("{org}", "acme"), ("{project}", "web"), ("{id}", operation)];
+    let mut reading = 0;
+    for r in routes::table().routes() {
+        let at = names.iter().fold(r.path.to_owned(), |at, (param, name)| {
+            at.replace(param, name)
+        });
+        let at: Vec<_> = at.split('/').collect();
+        let at: Vec<_> = at
+            .iter()
+            .map(|s| if s.starts_with('{') { "x1" } else { s })
+            .collect();
+        let at = at.join("/");
+        let ask = async |query: String| {
+            let answer = call(&e.app, r.verb.method(), &format!("{at}?{query}"), None).await;
+            let said = refused(&format!("{:?} {at}?{query}", r.verb), &answer);
+            assert!(!said.contains("s3cret"), "{said}");
+            said
+        };
+        let unknown = "invalid query: this request does not take the parameter request_idd";
+        assert_eq!(ask("request_idd=s3cret".into()).await, unknown);
+        let also = r
+            .query
+            .iter()
+            .map(|name| format!("{name}=s3cret&"))
+            .collect::<String>();
+        assert_eq!(ask(format!("{also}request_idd=s3cret")).await, unknown);
+        for no_name in [
+            "s3cret",
+            "=s3cret",
+            "S3cret=1",
+            "%FF=s3cret",
+            "a%20s3cret=1",
+        ] {
+            let said = ask(no_name.into()).await;
+            assert_eq!(
+                said,
+                "invalid query: this request does not take one of its parameters"
+            );
+        }
+        for name in r.query {
+            let said = ask(format!("{name}=s3cret&{name}=s3cret")).await;
+            assert_eq!(
+                said,
+                format!("invalid query: it has the parameter {name} twice")
+            );
+        }
+        reading += usize::from(!r.query.is_empty());
+    }
+    assert!(reading > 40, "{reading} routes read a query");
+    // What it costs to ignore one: a create taken for one that is safe to send again.
+    let lan = json!({"spec": {"ipv4_cidr": "10.0.0.0/24"}});
+    let id = "0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b";
+    for (collection, query, body) in [
+        ("networks", format!("network_id=lan&request_id={id}"), lan),
+        (
+            "instances",
+            format!("instance_id=other&request_idd={id}"),
+            vm,
+        ),
+    ] {
+        let list = format!("{PROJECT}/{collection}");
+        let before = call(&e.app, Method::GET, &list, None).await;
+        let made = call(
+            &e.app,
+            Method::POST,
+            &format!("{list}?{query}"),
+            Some(&body),
+        )
+        .await;
+        refused(&query, &made);
+        assert_eq!(call(&e.app, Method::GET, &list, None).await, before);
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// The parameters that a route takes are read from its handler: known answers of some.
+#[test]
+fn the_parameters_of_some_routes_known_answer() {
+    let table = routes::table();
+    let network = "/v1/orgs/{org}/projects/{project}/networks";
+    let one = format!("{network}/{{network}}");
+    for (method, path, takes) in [
+        (Method::GET, network, &["page_size", "page_token"][..]),
+        (Method::POST, network, &["network_id"]),
+        (Method::GET, &one, &[]),
+        (Method::PATCH, &one, &[]),
+        (Method::DELETE, &one, &["etag"]),
+        (
+            Method::DELETE,
+            "/v1/orgs/{org}/projects/{project}",
+            &["uid", "etag"],
+        ),
+        (Method::GET, "/v1/version", &[]),
+        (Method::POST, "/v1/platform/nodes/{node}", &[]),
+    ] {
+        assert_eq!(
+            table.find(&method, path).unwrap().query,
+            takes,
+            "{method} {path}"
+        );
+    }
+}
+
 /// A spec that deserializes and that its `validate()` refuses, and labels the metadata's refuses,
 /// are refused at the create and at the update, for every kind, and nothing is written. (A
 /// network's update is refused because its spec never changes.)

@@ -432,8 +432,8 @@ async fn a_key_that_cannot_be_checked_now_is_a_503_with_retry_after() {
 
 /// #144 8d: `consistency=leader` is accepted on every route (every read is the leader's in this
 /// version); any other value, an empty one or the parameter twice is `400`, only once the caller
-/// is authenticated (a caller without a key is refused `401` first). Other query parameters are
-/// left to the routes.
+/// is authenticated (a caller without a key is refused `401` first). Another parameter that the
+/// route does not take is refused later (`every_route_refuses_a_parameter_it_does_not_take_and_one_twice`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_consistency_parameter_is_checked_after_authentication() {
     let e = env().await;

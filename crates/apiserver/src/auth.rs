@@ -41,7 +41,7 @@ use crate::load::{NodeRead, Stamp};
 use crate::role_bindings::role_as;
 use crate::routes::{self, Access, Place};
 use crate::tenancy::path;
-use crate::{ApiError, AppState, Gate, Listener, body_time, places};
+use crate::{ApiError, AppState, Gate, Listener, body_time, places, query};
 
 pub(crate) mod proof;
 
@@ -341,7 +341,8 @@ pub struct ClientKey(pub Option<AdminFingerprint>);
 ///    on a controller that then sends the request on. A name in that scope that is none is `400`
 ///    before anything is read. The handler gets what was decided on ([`Authorized`]). The body of
 ///    a request refused here is dropped as below.
-/// 5. Then it is served here or, for the administrator on a controller that does not lead, sent
+/// 5. Then it is served here, but for a query with a parameter that the route does not take, or one
+///    twice, which is `400` ([`crate::query`]); or, for the administrator on a controller that does not lead, sent
 ///    `307` to the same path and query on the leader's API, before the body is read (the client
 ///    proves its key there again; nothing is done here, nothing is written for the leader), or
 ///    answered `503` with `Retry-After` when no leader is known; in both cases the body is read
@@ -390,6 +391,13 @@ pub async fn gate(
         Place::Here => {
             if let Some(answer) = unreadable {
                 return Ok(answer);
+            }
+            // Only by who serves it: this member's version may know fewer than the leader's.
+            if let Some(route) = admitted.route
+                && let Err(e) = query::check(req.uri(), route.query)
+            {
+                drain(req.into_body());
+                return Err(e);
             }
             req.extensions_mut().insert(caller.principal);
             if held.is_none() {
@@ -1189,6 +1197,7 @@ mod tests {
             access: Access::AnyCaller,
             handler: "",
             answer: crate::routes::Answer::Shown,
+            query: &[],
         };
         let groups = [
             Group::Writes,
@@ -2439,6 +2448,7 @@ mod tests {
                     scope: Some(routes::ScopeFrom::Organization),
                 },
                 answer: routes::Answer::Shown,
+                query: &[],
                 handler: "",
             };
             let credential = whoami.credential();

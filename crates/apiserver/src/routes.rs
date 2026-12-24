@@ -307,6 +307,9 @@ pub struct Route {
     /// Of its handler: only a route under a permission on the platform may answer a stored object
     /// (`a_tenant_route_never_answers_a_stored_object`).
     pub answer: Answer,
+    /// The parameters of the query that its handler reads. Every route takes those of
+    /// [`torngat_api::read`] too, and no other ([`crate::query`]).
+    pub query: &'static [&'static str],
     /// The handler, by its full path in the code; only the tests ask.
     pub handler: &'static str,
 }
@@ -561,6 +564,7 @@ impl Routes {
             group,
             access,
             answer: H::ANSWER,
+            query: H::query(),
             handler: std::any::type_name::<H>(),
         });
         self
@@ -1924,6 +1928,7 @@ mod tests {
                 group: Group::Writes,
                 access,
                 answer: Answer::Shown,
+                query: &[],
                 handler: "",
             })
         };
@@ -1962,6 +1967,7 @@ mod tests {
                 group: Group::Reads,
                 access: Access::needs(scope, Permission::ComputeInstancesGet),
                 answer: Answer::Shown,
+                query: &[],
                 handler: "",
             };
             assert_eq!(route.credential(), want, "{scope:?}");
