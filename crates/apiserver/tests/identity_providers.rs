@@ -944,7 +944,13 @@ async fn a_change_of_the_spec_does_not_change_disabled() {
         let mut spec = read["spec"].clone();
         spec["disabled"] = json!(!now);
         let etag = &read["metadata"]["etag"];
-        for body in [json!({"spec": spec, "etag": etag}), json!({"spec": spec})] {
+        let one = json!({"disabled": !now});
+        for body in [
+            json!({"spec": spec, "etag": etag}),
+            json!({"spec": spec}),
+            json!({"spec": one, "etag": etag}),
+            json!({"spec": one}),
+        ] {
             let (code, text) = refusal(&e.call("PATCH", CORP, Some(body.clone())).await);
             assert_eq!(code, 400, "{text}");
             // Without the etag, it is refused for that first.
@@ -1011,56 +1017,70 @@ async fn each_write_of_a_provider_moves_the_organization_s_state_key() {
     e.store.shutdown().await.unwrap();
 }
 
-/// The one field of the emergency stop needs no etag and keeps the rest, a sign-out later than now
-/// too. What takes a stop or a sign-out back needs the etag, also as the one field sent.
+/// The emergency stop needs no etag and keeps the rest, a sign-out later than now too. What takes a
+/// stop or a sign-out back needs the etag, also as the one field sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_patch_of_one_field_keeps_the_stop_and_the_sign_out() {
     let e = Env::with_corp().await;
-    let blind = async |spec: Value| e.call("PATCH", CORP, Some(json!({ "spec": spec }))).await;
+    let enable = format!("{CORP}:enable");
     let later = json!("2099-01-01T00:00:00Z");
     e.edit(RECORD, |v| v["spec"]["tokens_not_before"] = later.clone())
         .await;
     let before = e.ok("GET", CORP, None).await["spec"].take();
-    let (code, _, stopped) = blind(json!({"disabled": true})).await;
+    let (code, _, stopped) = e.disable(CORP).await;
     assert_eq!(code, 200, "{stopped}");
     let mut want = before;
     want["disabled"] = json!(true);
     assert_eq!(stopped["spec"], want);
     e.a_minute_later().await;
     let stored = e.stored().await;
+    // The method, the path, the body but for its etag, and what it changes.
+    let one_field = json!({"spec": {"tokens_not_before": null}});
     let takes_back = [
-        json!({"disabled": false}),
-        json!({"tokens_not_before": null}),
+        ("POST", &enable[..], json!({}), ("disabled", json!(false))),
+        ("PATCH", CORP, one_field, ("tokens_not_before", Value::Null)),
     ];
-    for spec in &takes_back {
-        let (code, text) = refusal(&blind(spec.clone()).await);
+    for (method, uri, body, _) in &takes_back {
+        let (code, text) = refusal(&e.call(method, uri, Some(body.clone())).await);
         assert_eq!(code, 400, "{text}");
         assert!(text.starts_with("FAILED_PRECONDITION"), "{text}");
         assert!(text.contains("metadata.etag"), "{text}");
     }
     assert_eq!(e.stored().await, stored);
-    for spec in takes_back {
-        let etag = e.ok("GET", CORP, None).await["metadata"]["etag"].take();
-        let body = json!({"etag": etag, "spec": spec});
-        let changed = e.ok("PATCH", CORP, Some(body)).await;
-        for (field, value) in spec.as_object().unwrap() {
-            want[field] = value.clone();
-        }
+    for (method, uri, mut body, (field, value)) in takes_back {
+        body["etag"] = e.ok("GET", CORP, None).await["metadata"]["etag"].take();
+        let changed = e.ok(method, uri, Some(body)).await;
+        want[field] = value;
         assert_eq!(changed["spec"], want);
     }
     e.store.shutdown().await.unwrap();
 }
 
-/// A change without an etag that lost its write to another is judged again on what is stored then:
-/// a sign-out moved further meanwhile is not taken back, and a stop keeps it.
+/// A change without an etag that another one comes before is made on what is stored then, or
+/// refused: a sign-out moved further meanwhile is not taken back, and a stop keeps it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_patch_is_judged_on_the_provider_as_it_is_written() {
     let e = Env::with_corp().await;
     let time = |h: u32| json!(format!("2026-12-22T{h:02}:00:00Z"));
-    for (disabled, sent, code) in [
-        (true, json!({"tokens_not_before": time(10)}), 400),
-        (true, json!({"max_token_age_seconds": 600}), 200),
-        (false, json!({"disabled": true}), 200),
+    let stop = format!("{CORP}:disable");
+    let spec = |spec: Value| json!({ "spec": spec });
+    for (disabled, method, uri, sent, code) in [
+        (
+            true,
+            "PATCH",
+            CORP,
+            spec(json!({"tokens_not_before": time(10)})),
+            400,
+        ),
+        (
+            true,
+            "PATCH",
+            CORP,
+            spec(json!({"max_token_age_seconds": 600})),
+            400,
+        ),
+        (true, "PATCH", CORP, json!({"labels": {"a": "b"}}), 200),
+        (false, "POST", &stop, json!({}), 200),
     ] {
         e.edit(RECORD, |v| {
             v["spec"]["disabled"] = json!(disabled);
@@ -1068,8 +1088,8 @@ async fn a_patch_is_judged_on_the_provider_as_it_is_written() {
         })
         .await;
         let (read, go) = e.store.pause_after_next_get(iam(RECORD));
-        let patch = e.call("PATCH", CORP, Some(json!({ "spec": sent })));
-        let (answer, ()) = tokio::join!(patch, async {
+        let change = e.call(method, uri, Some(sent.clone()));
+        let (answer, ()) = tokio::join!(change, async {
             let bound = std::time::Duration::from_secs(20);
             let read = tokio::time::timeout(bound, read).await;
             read.expect("nothing was read").unwrap();

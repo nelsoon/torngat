@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use torngat_api::{Name, NameError};
 
 /// Tries of a read-modify-write: the first, and retries after `409`.
-pub(crate) const RMW_TRIES: u32 = 4;
+const RMW_TRIES: u32 = 4;
 const PAGE_SIZE: u32 = 100;
 
 #[derive(Args, Debug)]
@@ -255,7 +255,7 @@ pub(crate) fn answer(body: &[u8]) {
 
 /// Sends a change of the object at `path`, and prints the answer. `change` holds only what changes:
 /// the server keeps the rest as it is.
-pub(crate) async fn patch(c: &Client, path: &str, change: &Value) -> Result<Vec<u8>, ApiError> {
+async fn patch(c: &Client, path: &str, change: &Value) -> Result<Vec<u8>, ApiError> {
     let body = change.to_string().into_bytes();
     let out = c.request("PATCH", path, Some(body)).await?;
     answer(&out);

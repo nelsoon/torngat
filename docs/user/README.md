@@ -59,6 +59,36 @@ the object again.
 No field of an answer says on which node of the platform an instance, a volume or an image is: only the operator can
 read that. The text of a `status.message` or of an operation's error can still name a part of the platform.
 
+## Signing in
+
+Your own account at your organization's identity provider will be a way in beside the key; it is not yet. See
+[Signing in](sign-in.md) for the sessions the command-line client keeps.
+
+## What the platform offers
+
+The images, volume types and provider networks that your operator made for every project are in the catalog. Read it in your
+organization: you need the permission `tenancy.organizations.get` on the organization itself, which the roles viewer, editor,
+admin and auditor have (a role on a project only is not enough). It is the same in every one:
+
+```
+GET /v1/orgs/{org}/catalog/images          GET /v1/orgs/{org}/catalog/images/{image}
+GET /v1/orgs/{org}/catalog/volumeTypes     GET /v1/orgs/{org}/catalog/volumeTypes/{type}
+GET /v1/orgs/{org}/catalog/networks        GET /v1/orgs/{org}/catalog/networks/{network}
+```
+
+- **Images** to make a boot disk from (`"image": {"name": "debian-13", "platform": true}`): `spec.description`, and
+  `status.size_bytes`, which the boot disk's `size_gib` must hold.
+- **Volume types**, for `volume_type`: `spec.description`, and `spec.limits`, what each disk of the type may do. A limit is
+  a `value` for every disk, or `per_gib` of the volume's size, from `min` to `max`; `burst` lets a disk go `factor` times
+  faster for some `seconds`. Without `limits` there is no limit.
+- **Networks**, for a network of yours on a provider network: `spec.pool.scope` is `external` when its addresses reach
+  outside the operator's networks, else `internal`.
+- Each has its `metadata.name`, `uid` and `create_time`. An image that is not ready, a network that is not open to
+  projects, and anything being deleted is not in the catalog: it answers `404 NOT_FOUND`.
+- Lists take `page_size` (100, at most 1000) and `page_token`: while an answer has a `next_page_token`, ask again with it.
+- With the [command-line client](../admin/cli.md#what-the-platform-offers): `torngat catalog images --org acme`,
+  `catalog volume-types`, `catalog networks`, and with a name, such as `catalog images debian-13 --org acme`, that one whole.
+
 ## Changing an object
 
 A change is a `PATCH` that holds only what you change (a JSON merge patch, RFC 7396; the content type is

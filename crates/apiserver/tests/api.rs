@@ -1576,13 +1576,15 @@ async fn claims_are_refused_at_a_create_and_at_a_change() {
     let mut claims = spec();
     claims["claims"] = json!(["gpu"]);
     let with = json!({"spec": claims});
-    let without = json!({"spec": spec()});
+    // Of a change: a field left out is kept.
+    let same = json!({"spec": {"vcpus": 4}});
+    let without = json!({"spec": {"claims": []}});
     let uri = format!("{BASE}?instance_id=vm-1");
     refused(call(&e.app, "POST", &uri, Some(with.clone()), true).await);
     let one = format!("{BASE}/vm-1");
     let (s, _) = call(&e.app, "GET", &one, None, true).await;
     assert_eq!(s, StatusCode::NOT_FOUND);
-    let (s, v) = call(&e.app, "POST", &uri, Some(without.clone()), true).await;
+    let (s, v) = call(&e.app, "POST", &uri, Some(json!({"spec": spec()})), true).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     refused(call(&e.app, "PATCH", &one, Some(with.clone()), true).await);
 

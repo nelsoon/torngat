@@ -12,7 +12,7 @@
 //! ([`BETWEEN_CHANGES`]), by times that are in the store: a restart or another leader forgets
 //! nothing.
 
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::OnceLock;
 
 use axum::Json;
 use axum::body::Bytes;
@@ -31,14 +31,18 @@ use uuid::Uuid;
 
 use crate::answer::Show;
 use crate::auth::Authorized;
-use crate::crud::{At, Input, NewStatus, Params, invalid, new_object, update_object};
+use crate::crud::{
+    At, CAS_RETRIES, Input, NewStatus, Params, invalid, new_object, retry_wait, update_object,
+};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, body, in_own_task, last_segment, name, now, page, query,
     resource_path, store_key,
 };
 use crate::merge::Update;
-use crate::revision::etag;
-use crate::tenancy::{Body, Resolved, log_change, put_within, transact_within, unreadable};
+use crate::revision::{check_etag, etag};
+use crate::tenancy::{
+    Body, Resolved, log_change, put_within, refuse_for_the_platform_s, transact_within, unreadable,
+};
 use crate::{ApiError, AppState};
 
 /// A provider by its organization's name and its own.
@@ -478,15 +482,11 @@ async fn update_in(
     let at = at(&p)?;
     let what = at.path.clone();
     let has_etag = upd.etag().is_some();
-    // Every attempt is on the same object ([`update_object`]), whose spec another change may have
-    // altered since: what the log says of the change is of the last attempt.
-    let (uid, change) = (OnceLock::new(), Mutex::new(""));
-    let change = || change.lock().unwrap_or_else(PoisonError::into_inner);
+    // Every attempt is on the same object ([`update_object`]).
+    let uid = OnceLock::new();
     let read = |v| {
         let old = record(st, &p, v)?;
         uid.get_or_init(|| old.metadata.uid);
-        // Of the labels alone, unless the check says more.
-        *change() = "changed";
         Ok(old)
     };
     let check = async |old: IdentityProvider, new: IdentityProviderSpec| {
@@ -508,19 +508,13 @@ async fn update_in(
                  {what}{ENABLE}"
             )));
         }
-        match (old.spec.disabled, new.disabled) {
-            (false, true) => *change() = "changed, disabled",
-            (true, false) => *change() = "changed, enabled",
-            _ => {}
-        }
         status_after(&what, &old, &new, now()).map(NewStatus)
     };
     let write = async |key: Key, value: Vec<u8>, revision: u64| {
         let within = within.clone().put_again();
         let done = put_within(&within, key, value, revision).await?;
         let uid = uid.get().copied().unwrap_or_default();
-        let change = *change();
-        log_change(by, KIND, &what, uid, change, &done);
+        log_change(by, KIND, &what, uid, "changed", &done);
         Ok(done)
     };
     let changed = update_object(st, at, upd, read, check, write).await;

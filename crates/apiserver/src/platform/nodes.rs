@@ -42,6 +42,7 @@ pub async fn update_node(
     b: Result<Json<Update<NodeSpec>>, JsonRejection>,
 ) -> Result<Json<Node>, ApiError> {
     let n = name("node", &node)?;
+    let by_name = by.name();
     let upd = body(b)?.tidied(|spec: &mut NodeSpec| {
         // The target is cleared with the empty string too.
         spec.host_version.take_if(|v| v.is_empty());
@@ -860,8 +861,8 @@ mod tests {
         let update = async |roles: serde_json::Value| {
             let authorized = Extension(Authorized::of(&st, app.clone()));
             let (path, by) = (Path("n1".into()), Extension(app.clone()));
-            let body = Ok(Json(json!({"spec": {"roles": roles}})));
-            update_node(State(st.clone()), path, by, authorized, body).await
+            let body = serde_json::from_value(json!({"spec": {"roles": roles}})).unwrap();
+            update_node(State(st.clone()), path, by, authorized, Ok(Json(body))).await
         };
         let made = update(json!(["compute", "controller"])).await;
         assert!(

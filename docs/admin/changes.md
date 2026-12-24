@@ -38,7 +38,7 @@ A `PATCH` of any object is now a JSON merge patch: what it names changes, the re
 A program that reads an object and sends its whole `spec` back works as before, with these differences:
 
 - **A field left out is no longer cleared, nor put back to its default.** To clear one, send `null`; to turn one off
-  (`delete_protection`, a pool's `unschedulable`, a provider's `disabled`), send `false`; for a node's placement, send
+  (`delete_protection`, a pool's `unschedulable`), send `false`; for a node's placement, send
   `eligible`; a volume type's limits are [removed one by one](storage.md#disk-limits).
 - **A label left out is no longer removed**: send it as `null`, or `"labels": null` for all of them. `"labels": {}`
   changes nothing.
@@ -60,6 +60,19 @@ Going back to the previous version: go back to its `torngat` too.
 
 An earlier `torngat` with this version does not remove labels with `node set-labels`, nor reopen a node with
 `node eligible`: its command answers as if it had.
+
+## An organization of your own
+
+Every cluster has the organization `system`, for the operators' own machines. A cluster that exists gets it, empty, a few
+seconds after the update. It cannot be deleted. A program that reads the list of organizations sees one more: leave it out of
+what you bill. See [Your own workloads](organizations.md#your-own-workloads).
+
+## Instances with claims are refused
+
+`claims` in the spec of an instance is refused, at a create and at a change: `claims are not available yet`. It was
+accepted before and did nothing. An instance that was stored with claims keeps running, but no change of its spec is
+taken while they are in it: `torngat instance stop` and `start` fail too. Remove the claims first, with a `PATCH` of the
+API that sends `{"spec": {"claims": []}}`. It can be deleted as it is.
 
 ## Projects and organizations can be deleted
 
