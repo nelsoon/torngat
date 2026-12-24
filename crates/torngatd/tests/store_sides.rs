@@ -553,7 +553,7 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
 /// function, why).
 const KEYLESS: &[(&str, &str, &str)] = &[
     (
-        "crates/apiserver/src/placement.rs",
+        "crates/apiserver/src/platform/placement.rs",
         "list",
         "the prefix of the `Kind` it is given (`INSTANCES`, `VOLUMES`, `IMAGES`), or the part of it of one organization or project",
     ),
@@ -593,22 +593,22 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "the prefix of its caller, `list`'s too: a `Kind`'s, the instances', the nodes'",
     ),
     (
-        "crates/apiserver/src/handlers.rs",
+        "crates/apiserver/src/platform/nodes.rs",
         "remove_node",
         "the node's and its identity's keys, from `delete_node`",
     ),
     (
-        "crates/apiserver/src/handlers.rs",
+        "crates/apiserver/src/platform/nodes.rs",
         "role_write",
         "the node record's key, from its callers (a node's update, a member's spec)",
     ),
     (
-        "crates/apiserver/src/handlers.rs",
+        "crates/apiserver/src/platform/nodes.rs",
         "undecommission",
         "the node's key, from `delete_node` and `remove_node`",
     ),
     (
-        "crates/apiserver/src/node_records.rs",
+        "crates/apiserver/src/platform/node_records.rs",
         "read_together",
         "the keys and the prefix of its caller, `read`: the removals', the boot checks', the identities'",
     ),
@@ -623,7 +623,7 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "a volume type's or a pool's key (`TYPES`, `POOLS`), from its callers",
     ),
     (
-        "crates/apiserver/src/tenancy.rs",
+        "crates/apiserver/src/platform/organizations.rs",
         "repeated",
         "the request record's key, from `create_organization`",
     ),
@@ -2054,13 +2054,13 @@ const UNBUILT: &[(&str, &str, &str, &str)] = &[];
 const CONDITION_ONLY: &[(&str, &str, &str)] = &[
     // A token bound to a name, made only while the name has no identity (#181, Q185 a).
     (
-        "crates/apiserver/src/join_tokens.rs",
+        "crates/apiserver/src/platform/join_tokens.rs",
         "create_bound",
         "platform/nodeidentities",
     ),
     // A registration, made only while the name has no identity.
     (
-        "crates/apiserver/src/registrations.rs",
+        "crates/apiserver/src/platform/registrations.rs",
         "create_node_registration",
         "platform/nodeidentities",
     ),

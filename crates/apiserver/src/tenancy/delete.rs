@@ -19,7 +19,6 @@
 
 use std::time::Duration;
 
-use axum::Json;
 use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
 use tokio::time::Instant;
@@ -32,12 +31,12 @@ use torngat_store::{Condition, Key, MAX_OPERATIONS, Operation, Prefix, StoreErro
 use uuid::Uuid;
 
 use super::{
-    CreateRequest, changed, log_write, organization, path, record_of, state_key, state_now,
-    unreadable, write_at,
+    changed, log_write, organization, path, record_of, state_key, state_now, unreadable, write_at,
 };
 use crate::answer::Show;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::handlers::{DEFAULT_PAGE, in_own_task, last_segment, now, project_scope, query};
+use crate::platform::organizations::CreateRequest;
 use crate::revision::check_etag;
 use crate::{ApiError, AppState};
 
@@ -104,19 +103,6 @@ pub async fn delete_project(
     done.map(Show)
 }
 
-/// `DELETE` of an organization. Its name is never another's, so the uid is not required.
-pub async fn delete_organization(
-    State(st): State<AppState>,
-    Extension(by): Extension<Principal>,
-    Path(org): Path<String>,
-    q: Params<DeleteTenancyQuery>,
-) -> Result<Json<Deleted>, ApiError> {
-    let of = organization(&org)?;
-    let q = query(q)?;
-    let done = in_own_task(async move { delete(&st, &by, &of, q).await }).await;
-    done.map(Json)
-}
-
 /// The state key of the object to delete, active or already `deleting`, and its revision. One that
 /// is gone is `NOT_FOUND`, once what it left is cleared ([`ApiError::NotCleared`] until then);
 /// another object of the name is `ABORTED`.
@@ -145,7 +131,8 @@ async fn to_delete(
     })
 }
 
-async fn delete(
+/// The delete of `of`, a project or an organization, as `asked`.
+pub(crate) async fn delete(
     st: &AppState,
     by: &Principal,
     of: &Scope,

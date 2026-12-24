@@ -472,12 +472,12 @@ async fn a_placement_on_a_node_changed_since_it_was_read_is_not_written() {
 /// line as written (trimmed), and why the name alone is right there.
 const BY_NAME: &[(&str, &str, &str)] = &[
     (
-        "crates/apiserver/src/networks.rs",
+        "crates/apiserver/src/platform/host_networks.rs",
         "h.spec.node == spec.node && h.spec.uplink == spec.uplink && h.spec.vlan == spec.vlan",
         "a nuisance only: a stale host network blocks the same uplink until deleted",
     ),
     (
-        "crates/apiserver/src/networks.rs",
+        "crates/apiserver/src/platform/host_networks.rs",
         "h.spec.node == spec.node && spec.physnet.is_some() && h.spec.physnet == spec.physnet",
         "a nuisance only: a stale host network blocks the same physnet until deleted",
     ),
@@ -493,7 +493,7 @@ const BY_NAME: &[(&str, &str, &str)] = &[
         "a join token is bound to the name that joins: no id exists before the join",
     ),
     (
-        "crates/apiserver/src/join_tokens.rs",
+        "crates/apiserver/src/platform/join_tokens.rs",
         "if record.node.as_ref() != Some(n) {",
         "the tokens bound to a removed node's name are deleted with it: a token holds no id, and \
          none is made while the name has a record or an identity (Q185 a)",
@@ -504,7 +504,7 @@ const BY_NAME: &[(&str, &str, &str)] = &[
         "a request's own node field against its authenticated caller, whose id is checked",
     ),
     (
-        "crates/apiserver/src/members.rs",
+        "crates/apiserver/src/platform/members.rs",
         ".filter(|(_, r)| &r.node == node)",
         MEMBER,
     ),

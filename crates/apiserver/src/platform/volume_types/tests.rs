@@ -6,9 +6,12 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::{Value, json};
 use torngat_api::image::{ImageSpec, ImageStatus};
+use torngat_store::Key;
 
 use super::*;
+use crate::creates::RequestId;
 use crate::creates::tests::Env;
+use crate::storage::create_requested;
 use crate::tenancy::race_tests::{Meanwhile, change_state};
 use crate::tenancy::resolve;
 
