@@ -215,10 +215,15 @@ impl Loads {
         }
     }
 
-    /// The one turn there is to search `org` for the role bindings that name a provider or a custom
-    /// role, a read of all of them; `None` while another search there has it, or [`SEARCHES`] others
-    /// run.
-    pub(crate) fn search(&self, org: &Name) -> Option<SearchTurn> {
+    /// The one turn there is to search `root`, an organization or the platform, for the role bindings
+    /// that name a provider or a custom role, a read of all of them; `None` while another search there
+    /// has it, or while [`SEARCHES`] other organizations have theirs. No organization holds up the
+    /// platform.
+    pub(crate) fn search(&self, root: &Scope) -> Option<SearchTurn> {
+        let root = match root {
+            Scope::Platform => None,
+            Scope::Organization { org } | Scope::Project { org, .. } => Some(org.clone()),
+        };
         let mut searched = self.search.lock().unwrap_or_else(PoisonError::into_inner);
         let free = searched.len() < SEARCHES && searched.insert(org.clone());
         free.then(|| SearchTurn(self.search.clone(), org.clone()))
