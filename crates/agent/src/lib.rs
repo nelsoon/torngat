@@ -3476,6 +3476,8 @@ pub async fn reconcile<'s, R: Runtime>(
                 },
             },
             PowerState::Stopped => {
+                // Also of a freeze lifted while it was being stopped.
+                runs.remove(&uid);
                 let result = match stopped.remove(&uid) {
                     Some(result) => result,
                     None => stop(runtime, uid).await,
