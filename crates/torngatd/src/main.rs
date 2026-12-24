@@ -4476,7 +4476,8 @@ mod tests {
                 _: &[torngat_api::compute::Instance],
                 _: &torngat_api::network::NodeNetworks,
                 _: &torngat_agent::metadata::Guests,
-            ) {
+            ) -> bool {
+                true
             }
 
             async fn clear(&mut self) -> Result<(), String> {

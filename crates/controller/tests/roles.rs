@@ -471,6 +471,16 @@ async fn power(api: &axum::Router, id: &str, state: &str) {
 /// Puts instance `id` of `acme/web` on `node`, `scheduled`, in the store itself, as the
 /// scheduler's race would.
 async fn put_on(e: &Env, id: &str, node: &str) {
+    put_as(e, id, node, |_| {}).await;
+}
+
+/// [`put_on`], the record changed by `change` before.
+async fn put_as(
+    e: &Env,
+    id: &str,
+    node: &str,
+    change: impl Fn(&mut torngat_api::compute::Instance),
+) {
     let scope = torngat_api::Scope::Project {
         org: n("acme"),
         project: n("web"),
@@ -478,6 +488,7 @@ async fn put_on(e: &Env, id: &str, node: &str) {
     let key = torngat_controller::keys::instance(&scope, &n(id)).unwrap();
     let mut vm: torngat_api::compute::Instance =
         serde_json::from_slice(&e.store.get(&key).await.unwrap().unwrap().value).unwrap();
+    change(&mut vm);
     vm.status.node = Some(n(node));
     // On the node by its id, as the scheduler places it (#181).
     vm.status.node_uid = Some(stored(e, node).await.metadata.uid);
@@ -659,6 +670,8 @@ async fn compute_given_back_starts_what_was_held() {
 struct Seen {
     /// The names of the instances of its last pass.
     last: Option<Vec<String>>,
+    /// While set, its passes are not done.
+    refuses: bool,
     /// Its tables emptied since that pass.
     cleared: bool,
     /// Emptyings asked for.
@@ -689,7 +702,7 @@ impl torngat_agent::net::Network for Recording {
         instances: &[torngat_api::compute::Instance],
         _: &torngat_api::network::NodeNetworks,
         _: &torngat_agent::metadata::Guests,
-    ) {
+    ) -> bool {
         let mut seen = self.0.lock().unwrap();
         seen.last = Some(
             instances
@@ -698,6 +711,7 @@ impl torngat_agent::net::Network for Recording {
                 .collect(),
         );
         seen.cleared = false;
+        !seen.refuses
     }
 
     async fn clear(&mut self) -> Result<(), String> {
@@ -739,6 +753,316 @@ async fn tables_that_cannot_be_emptied_delay_the_restart() {
 async fn compute_given_back_while_the_tables_cannot_be_emptied_starts_instances() {
     let datapath = last_instance_gone_then(Recording::failing(u32::MAX), true).await;
     assert!(!datapath.0.lock().unwrap().cleared);
+}
+
+/// A node, `n2`, with `compute`, an agent that can be started again, and what it asks for.
+struct Guests {
+    e: Env,
+    /// The API's, and the node's.
+    dirs: (tempfile::TempDir, tempfile::TempDir),
+    api: axum::Router,
+    cfg: AgentConfig,
+    runtime: FakeRuntime,
+    datapath: Recording,
+}
+
+impl Guests {
+    async fn new() -> Self {
+        let e = env(Vec::new(), false).await;
+        let dir = tempfile::tempdir().unwrap();
+        let data = tempfile::tempdir().unwrap();
+        let api = torngat_apiserver::router(state(&e.store, dir.path()));
+        let cfg = keeping(&joined(&e, "n2").await, "n2", data.path());
+        let first = start(&cfg, None::<FakeRuntime>);
+        e.wait_active("n2").await;
+        let (s, v) = set_roles(&api, "n2", json!(["compute"])).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!(ends(first).await, Stopped::Roles);
+        Self {
+            e,
+            dirs: (dir, data),
+            api,
+            cfg,
+            runtime: FakeRuntime::default(),
+            datapath: Recording::default(),
+        }
+    }
+
+    fn agent(&self) -> tokio::task::JoinHandle<Stopped> {
+        tokio::spawn(torngat_agent::run_kept(
+            torngat_agent::Kept::with_host_root(common::host_root(&self.cfg)),
+            self.cfg.clone(),
+            Some(self.runtime.clone()),
+            torngat_agent::storage::NoDriver,
+            torngat_agent::storage::FakeCrypt::default(),
+            torngat_agent::import::QemuImg::default(),
+            self.datapath.clone(),
+        ))
+    }
+
+    /// Creates instance `id`, which runs here; returns its uid.
+    async fn runs(&self, id: &str) -> uuid::Uuid {
+        create_instance(&self.api, id).await;
+        let vm = in_phase(&self.api, id, "running").await;
+        self.shows(&[id]).await;
+        vm["metadata"]["uid"].as_str().unwrap().parse().unwrap()
+    }
+
+    /// Puts instance `id` here, to run, with a uid that ends as `uid`; returns its uid.
+    async fn twin(&self, id: &str, uid: uuid::Uuid) -> uuid::Uuid {
+        let mut other = *uid.as_bytes();
+        other[0] ^= 1;
+        let other = uuid::Uuid::from_bytes(other);
+        // Stopped until its record is changed, so on no node.
+        let body = json!({"spec": {"vcpus": 1, "memory_mib": 256, "power_state": "stopped"}});
+        let path = format!("{BASE}?instance_id={id}");
+        let (s, v) = call(&self.api, "POST", &path, Some(body)).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        put_as(&self.e, id, "n2", |vm| {
+            vm.metadata.uid = other;
+            vm.spec.power_state = torngat_api::compute::PowerState::Running;
+        })
+        .await;
+        other
+    }
+
+    /// Waits until the last pass of the datapath had `want`.
+    async fn shows(&self, want: &[&str]) {
+        let deadline = Instant::now() + Duration::from_secs(15) + torngat_agent::STORAGE_RETRY;
+        while self.datapath.last().is_none_or(|last| last != want) {
+            assert!(Instant::now() < deadline, "{:?}", self.datapath.last());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Waits until `uid` was started `times`.
+    async fn started(&self, uid: uuid::Uuid, times: u32) {
+        let deadline = Instant::now() + Duration::from_secs(20) + torngat_agent::STORAGE_RETRY;
+        while self.runtime.starts(uid) < times {
+            assert!(Instant::now() < deadline, "not started {times} times");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+}
+
+/// Two instances whose uids end alike have one name for their interfaces on a node (#571). The one
+/// that runs keeps it: the other is not started, says why and stays out of the datapath, also
+/// after both were off (the node restarted): the one that ran here goes first, whatever their
+/// order. Once it is gone, the other starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_never_takes_the_interfaces_of_another() {
+    let g = Guests::new().await;
+    let running = g.agent();
+    let uid = g.runs("vm-2").await;
+    let other = g.twin("vm-1", uid).await;
+    let refused = in_phase(&g.api, "vm-1", "failed").await;
+    let why = refused["status"]["message"].as_str().unwrap();
+    assert_eq!(why, torngat_agent::runtime::INTERFACES_TAKEN);
+    assert_eq!(g.runtime.running().await, [uid]);
+    several_passes().await;
+    g.shows(&["vm-2"]).await;
+
+    running.abort();
+    let _ = running.await;
+    g.runtime.node_restarted();
+    let running = g.agent();
+    g.started(uid, 2).await;
+    g.shows(&["vm-2"]).await;
+    assert_eq!(g.runtime.starts(other), 0);
+
+    let (s, v) = call(&g.api, "DELETE", &format!("{BASE}/vm-2"), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    g.started(other, 1).await;
+    in_phase(&g.api, "vm-1", "running").await;
+    g.shows(&["vm-1"]).await;
+    running.abort();
+    g.e.store.shutdown().await.unwrap();
+}
+
+/// An agent started again while the instance runs, which cannot learn at first what runs, leaves
+/// the datapath as it is: it does not know whose the interfaces are. Once it can, it goes on, and
+/// the one that runs still has them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_datapath_waits_while_it_is_not_known_whose_an_interface_is() {
+    let g = Guests::new().await;
+    let running = g.agent();
+    let uid = g.runs("vm-2").await;
+    let other = g.twin("vm-1", uid).await;
+    in_phase(&g.api, "vm-1", "failed").await;
+    running.abort();
+    let _ = running.await;
+
+    g.runtime.unlisted(true);
+    g.datapath.0.lock().unwrap().last = None;
+    let looks = g.runtime.looks();
+    let running = g.agent();
+    let deadline = Instant::now() + Duration::from_secs(20) + torngat_agent::STORAGE_RETRY;
+    // The first pass ended once the second began.
+    while g.runtime.looks() < looks + 2 {
+        assert!(Instant::now() < deadline, "no second pass");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(g.datapath.last(), None);
+
+    g.runtime.unlisted(false);
+    g.shows(&["vm-2"]).await;
+    assert_eq!((g.runtime.starts(uid), g.runtime.starts(other)), (1, 0));
+    running.abort();
+    g.e.store.shutdown().await.unwrap();
+}
+
+/// An instance no longer assigned to the node that does not stop keeps its interfaces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unassigned_instance_that_does_not_stop_keeps_its_interfaces() {
+    let g = Guests::new().await;
+    let running = g.agent();
+    let uid = g.runs("nostop-1").await;
+    let scope = torngat_api::Scope::Project {
+        org: n("acme"),
+        project: n("web"),
+    };
+    let key = torngat_controller::keys::instance(&scope, &n("nostop-1")).unwrap();
+    let any = torngat_store::Precondition::None;
+    g.e.store.delete(key, any).await.unwrap();
+    g.shows(&[]).await;
+    let other = g.twin("vm-1", uid).await;
+    in_phase(&g.api, "vm-1", "failed").await;
+    several_passes().await;
+    assert_eq!(g.runtime.running().await, [uid]);
+    assert_eq!(g.runtime.starts(other), 0);
+    g.shows(&[]).await;
+    running.abort();
+    g.e.store.shutdown().await.unwrap();
+}
+
+/// An instance whose process ended is started again on a node where nothing else happens (#701),
+/// and says so until it has run for a while. One that was stopped is not. A list of what runs that
+/// fails is not taken for their end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_whose_process_ended_is_started_again() {
+    let g = Guests::new().await;
+    let running = g.agent();
+    let uid = g.runs("vm-1").await;
+    create_instance(&g.api, "vm-2").await;
+    let vm = in_phase(&g.api, "vm-2", "running").await;
+    let stopped = vm["metadata"]["uid"].as_str().unwrap().parse().unwrap();
+    power(&g.api, "vm-2", "stopped").await;
+    in_phase(&g.api, "vm-2", "stopped").await;
+    // The passes of that change are over.
+    several_passes().await;
+
+    g.runtime.unlisted(true);
+    let looks = g.runtime.looks();
+    let deadline = Instant::now() + 4 * torngat_agent::STORAGE_RETRY;
+    while g.runtime.looks() < looks + 2 {
+        assert!(Instant::now() < deadline, "nothing looks at what runs");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (_, vm) = call(&g.api, "GET", &format!("{BASE}/vm-1"), None).await;
+    assert_eq!(vm["status"]["phase"], "running", "{vm}");
+    g.runtime.unlisted(false);
+
+    g.runtime.ends(uid);
+    let vm = in_phase(&g.api, "vm-1", "starting").await;
+    let why = vm["status"]["message"].as_str();
+    assert_eq!(why, Some(torngat_agent::runtime::PROCESS_ENDED));
+    g.started(uid, 2).await;
+    // For the hold of its next start, doubled.
+    tokio::time::sleep(2 * torngat_agent::STORAGE_RETRY).await;
+    let vm = in_phase(&g.api, "vm-1", "running").await;
+    assert!(vm["status"]["message"].as_str().is_none_or(str::is_empty));
+    assert_eq!((g.runtime.starts(uid), g.runtime.starts(stopped)), (2, 1));
+    running.abort();
+    g.e.store.shutdown().await.unwrap();
+}
+
+/// An instance that ends as soon as it started is started less and less often, however many
+/// passes come between, and goes on saying why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_that_ends_again_and_again_is_started_less_often() {
+    let g = Guests::new().await;
+    let running = g.agent();
+    create_instance(&g.api, "ends-1").await;
+    let vm = in_phase(&g.api, "ends-1", "starting").await;
+    let uid = vm["metadata"]["uid"].as_str().unwrap().parse().unwrap();
+    g.started(uid, 2).await;
+    let second = Instant::now();
+    for i in 0..5 {
+        let id = format!("vm-{i}");
+        create_instance(&g.api, &id).await;
+        in_phase(&g.api, &id, "running").await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    g.started(uid, 3).await;
+    // Held for 20 seconds from its second start, which was seen a moment after it was made.
+    let held = second.elapsed();
+    assert!(held > Duration::from_secs(18), "{held:?}");
+    let (_, vm) = call(&g.api, "GET", &format!("{BASE}/ends-1"), None).await;
+    assert_eq!(vm["status"]["phase"], "starting", "{vm}");
+    let why = vm["status"]["message"].as_str();
+    assert_eq!(why, Some(torngat_agent::runtime::PROCESS_ENDED));
+    running.abort();
+    g.e.store.shutdown().await.unwrap();
+}
+
+/// An instance whose process ends while its node's `compute` is being removed is not started,
+/// and says why. Given back, it is, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_that_ends_while_compute_is_removed_waits_for_it() {
+    let g = Guests::new().await;
+    let running = g.agent();
+    let uid = g.runs("vm-1").await;
+    let (s, v) = set_roles(&g.api, "n2", json!([])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let removal =
+        r#"{"version":1,"roles":[],"removals":[{"role":"compute","number":1,"forced":false}]}"#;
+    keeps(g.dirs.1.path(), removal).await;
+    several_passes().await;
+
+    g.runtime.ends(uid);
+    let vm = in_phase(&g.api, "vm-1", "failed").await;
+    let why = vm["status"]["message"].as_str();
+    assert_eq!(why, Some(torngat_agent::runtime::COMPUTE_BEING_REMOVED));
+    tokio::time::sleep(2 * torngat_agent::STORAGE_RETRY + Duration::from_secs(1)).await;
+    assert_eq!(g.runtime.starts(uid), 1);
+
+    let (s, v) = set_roles(&g.api, "n2", json!(["compute"])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    in_phase(&g.api, "vm-1", "running").await;
+    several_passes().await;
+    assert_eq!(g.runtime.starts(uid), 2);
+    assert!(!running.is_finished());
+    running.abort();
+    g.e.store.shutdown().await.unwrap();
+}
+
+/// The names of an instance that was stopped stay taken until the datapath has removed its ports:
+/// another whose uid ends alike is not started before, in the same pass or while that fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_names_of_a_stopped_instance_stay_taken_until_the_datapath_is_done() {
+    let g = Guests::new().await;
+    // The one that runs comes before the other in a pass, by name and by uid.
+    let later = uuid::Uuid::now_v7();
+    let first = g.twin("vm-1", later).await;
+    let running = g.agent();
+    in_phase(&g.api, "vm-1", "running").await;
+    assert_eq!(g.twin("vm-2", first).await, later);
+    in_phase(&g.api, "vm-2", "failed").await;
+
+    g.datapath.0.lock().unwrap().refuses = true;
+    power(&g.api, "vm-1", "stopped").await;
+    in_phase(&g.api, "vm-1", "stopped").await;
+    tokio::time::sleep(torngat_agent::STORAGE_RETRY + Duration::from_secs(2)).await;
+    assert_eq!(g.runtime.starts(later), 0, "started with the other's ports");
+    let vm = in_phase(&g.api, "vm-2", "failed").await;
+    let why = vm["status"]["message"].as_str();
+    assert_eq!(why, Some(torngat_agent::runtime::INTERFACES_TAKEN));
+
+    g.datapath.0.lock().unwrap().refuses = false;
+    g.started(later, 1).await;
+    in_phase(&g.api, "vm-2", "running").await;
+    running.abort();
+    g.e.store.shutdown().await.unwrap();
 }
 
 /// What node `node` reported of its compute side, as stored.

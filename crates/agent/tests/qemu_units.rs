@@ -304,6 +304,46 @@ async fn instances_are_units_of_their_own() {
     assert!(!r.running().await.iter().any(|u| *u == ua || *u == ub));
 }
 
+/// The number of the host interface `name`: another one made with its name has another.
+fn ifindex(name: &str) -> Option<String> {
+    std::fs::read_to_string(format!("/sys/class/net/{name}/ifindex")).ok()
+}
+
+/// Two instances whose uids end alike have the same names for their taps (#571): the running
+/// one's stay as they are when the other is started, which is refused, or stopped, also by an
+/// agent started again; once it stopped, the other starts.
+#[tokio::test]
+#[ignore = "needs root, systemd, QEMU and /dev/kvm"]
+async fn a_running_instance_keeps_its_interfaces() {
+    let (mut a, mut b) = (inst("a"), inst("b"));
+    let mut uid = *a.metadata.uid.as_bytes();
+    uid[0] ^= 1;
+    b.metadata.uid = Uuid::from_bytes(uid);
+    for i in [&mut a, &mut b] {
+        i.spec.interfaces =
+            serde_json::from_value(serde_json::json!([{"network": "lan"}])).unwrap();
+    }
+    let (ua, ub) = (a.metadata.uid, b.metadata.uid);
+    let port = torngat_agent::net::port_name(ua, 0);
+    assert_eq!(port, torngat_agent::net::port_name(ub, 0));
+    rt().start(&a, &[]).await.unwrap();
+    let there = ifindex(&port);
+    assert!(there.is_some(), "no tap {port}");
+    // Each a runtime that knows nothing of the starts before it.
+    let refused = rt().start(&b, &[]).await.unwrap_err();
+    rt().stop(ub).await.unwrap();
+    let (kept, runs) = (ifindex(&port), show(ua, "ActiveState"));
+    rt().stop(ua).await.unwrap();
+    let gone = ifindex(&port);
+    let then = rt().start(&b, &[]).await;
+    rt().stop(ub).await.unwrap();
+    rt().forget(&BTreeSet::new()).await;
+    assert_eq!(refused, torngat_agent::runtime::INTERFACES_TAKEN);
+    assert_eq!((kept, runs.as_str()), (there, "active"));
+    assert_eq!(gone, None);
+    then.unwrap();
+}
+
 /// The loader a UEFI guest boots: systemd-boot (package systemd-boot-efi).
 const LOADER: &str = "/usr/lib/systemd/boot/efi/systemd-bootx64.efi";
 

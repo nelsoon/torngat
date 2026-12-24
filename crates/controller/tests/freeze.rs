@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use common::{Env, env_with, n, node_cfg};
 use serde_json::{Value, json};
-use torngat_agent::holds::FROZEN;
+use torngat_agent::holds::{FROZEN, NOT_TOLD, Standing};
+use torngat_agent::runtime::{INTERFACES_TAKEN, PROCESS_ENDED};
 use torngat_agent::{AgentConfig, FakeRuntime, Runtime};
 use torngat_api::Scope;
 use torngat_store::{Key, Operation, Precondition, Transaction};
@@ -197,4 +198,205 @@ async fn a_freeze_holds_the_next_start_of_a_pass_in_flight() {
     assert!(!s.is_finished());
     s.abort();
     e.store.shutdown().await.unwrap();
+}
+
+/// A frozen instance does not keep the names of its interfaces from another whose uid ends alike
+/// (#571), though it has run on the node and the other has not. Lifted, it is the one refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_frozen_instance_does_not_keep_its_interfaces_from_another() {
+    let e = env_with(Vec::new(), false, false).await;
+    let cfg = node_cfg(&e, "n1", "active").await;
+    let runtime = FakeRuntime::default();
+    let (key, uid, value) = placed(&project("web"), "vm");
+    put(&e, &key, value).await;
+    let s = session(cfg, &runtime);
+    until("running", || async { runtime.starts(uid) == 1 }).await;
+    let (twin_key, _, value) = placed(&project("db"), "vm");
+    let mut twin = *uid.as_bytes();
+    twin[0] ^= 1;
+    let twin = Uuid::from_bytes(twin);
+    let mut value: Value = serde_json::from_slice(&value).unwrap();
+    value["metadata"]["uid"] = json!(twin);
+    put(&e, &twin_key, serde_json::to_vec(&value).unwrap()).await;
+    let shows = async |key: &Key, phase: &str, why: Option<&str>| {
+        until(phase, || async {
+            let status = stored(&e, key).await["status"].clone();
+            status["phase"] == phase && status["message"].as_str() == why
+        })
+        .await;
+    };
+    shows(&twin_key, "failed", Some(INTERFACES_TAKEN)).await;
+
+    let web = freeze_key(&project("web"));
+    put(&e, &web, b"any".to_vec()).await;
+    shows(&key, "stopped", Some(FROZEN)).await;
+    shows(&twin_key, "running", None).await;
+    assert_eq!(runtime.running().await, [twin]);
+    e.store.delete(web, Precondition::None).await.unwrap();
+    shows(&key, "failed", Some(INTERFACES_TAKEN)).await;
+    assert_eq!((runtime.starts(uid), runtime.starts(twin)), (1, 1));
+    assert!(!s.is_finished());
+    s.abort();
+    e.store.shutdown().await.unwrap();
+}
+
+/// A frozen instance is not taken for one whose process ended (#701), also when its guest had
+/// ended by itself just before the freeze: it stays stopped over the ticks at which the agent looks
+/// for those. The lift starts it once, and it says nothing of its process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_frozen_instance_is_not_started_again() {
+    let e = env_with(Vec::new(), false, false).await;
+    let cfg = node_cfg(&e, "n1", "active").await;
+    let runtime = FakeRuntime::default();
+    let vms = [
+        placed(&project("web"), "vm"),
+        placed(&project("web"), "ended"),
+    ];
+    for (key, _, value) in &vms {
+        put(&e, key, value.clone()).await;
+    }
+    let s = session(cfg, &runtime);
+    let all = async |phase: &str, why: Option<&str>| {
+        for (key, ..) in &vms {
+            until(phase, || async {
+                let status = stored(&e, key).await["status"].clone();
+                assert_ne!(status["message"], PROCESS_ENDED);
+                status["phase"] == phase && status["message"].as_str() == why
+            })
+            .await;
+        }
+    };
+    all("running", None).await;
+    let web = freeze_key(&project("web"));
+    runtime.ends(vms[1].1);
+    put(&e, &web, b"any".to_vec()).await;
+    all("stopped", Some(FROZEN)).await;
+    tokio::time::sleep(2 * torngat_agent::STORAGE_RETRY + Duration::from_secs(1)).await;
+    all("stopped", Some(FROZEN)).await;
+    assert_eq!(
+        vms.each_ref().map(|(_, uid, _)| runtime.starts(*uid)),
+        [1, 1]
+    );
+
+    e.store.delete(web, Precondition::None).await.unwrap();
+    all("running", None).await;
+    assert_eq!(
+        vms.each_ref().map(|(_, uid, _)| runtime.starts(*uid)),
+        [2, 2]
+    );
+    assert!(!s.is_finished());
+    s.abort();
+    e.store.shutdown().await.unwrap();
+}
+
+/// The agent's passes over one instance, made by the test itself: none starts it.
+struct Passes {
+    e: Env,
+    client: torngat_proto::v1::control_client::ControlClient<tonic::transport::Channel>,
+    runtime: FakeRuntime,
+    key: Key,
+    inst: torngat_api::compute::Instance,
+    reported: std::collections::BTreeMap<Uuid, (String, u64, String)>,
+    ports: std::sync::Mutex<std::collections::BTreeMap<Uuid, bool>>,
+    taken: Option<std::collections::BTreeSet<Uuid>>,
+    runs: std::collections::BTreeMap<Uuid, torngat_agent::Run>,
+    holdback: torngat_agent::budget::HeldBack,
+}
+
+impl Passes {
+    /// With the instance running.
+    async fn new() -> Self {
+        let e = env_with(Vec::new(), false, false).await;
+        let cfg = node_cfg(&e, "n1", "active").await;
+        let (key, _, value) = placed(&project("web"), "vm");
+        put(&e, &key, value.clone()).await;
+        let inst = serde_json::from_slice(&value).unwrap();
+        let runtime = FakeRuntime::default();
+        runtime.start(&inst, &[]).await.unwrap();
+        Self {
+            client: torngat_agent::connect(&cfg).await.unwrap(),
+            e,
+            runtime,
+            key,
+            inst,
+            reported: Default::default(),
+            ports: Default::default(),
+            taken: Some(Default::default()),
+            runs: Default::default(),
+            holdback: Default::default(),
+        }
+    }
+
+    /// One pass: the phase and message stored after it.
+    async fn pass(&mut self, standing: impl Fn() -> Standing) -> (String, Option<String>) {
+        torngat_agent::reconcile(
+            &mut self.client,
+            &self.runtime,
+            std::slice::from_ref(&self.inst),
+            |_| torngat_agent::Disks::default(),
+            &mut self.reported,
+            |_| standing(),
+            || false,
+            || None,
+            &self.ports,
+            &mut self.taken,
+            &mut self.runs,
+            &mut self.holdback,
+        )
+        .await
+        .unwrap();
+        let status = stored(&self.e, &self.key).await["status"].clone();
+        let text = |v: &Value| v.as_str().map(str::to_owned);
+        (text(&status["phase"]).unwrap(), text(&status["message"]))
+    }
+}
+
+/// A node that does not know the freezes starts no instance whose process ended (#701): it waits
+/// for the controllers, and says so. One told more since the instance's view leaves its hold as it
+/// is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_that_ended_waits_for_the_freezes() {
+    let mut p = Passes::new().await;
+    // It runs; then its process ended, soon after its start.
+    for (standing, phase, why) in [
+        (Standing::Free, "running", None),
+        (Standing::Superseded, "running", None),
+        (Standing::Free, "starting", Some(PROCESS_ENDED)),
+        (Standing::Unknown, "starting", Some(NOT_TOLD)),
+        (Standing::Unknown, "starting", Some(NOT_TOLD)),
+    ] {
+        let now = p.pass(|| standing).await;
+        assert_eq!((now.0.as_str(), now.1.as_deref()), (phase, why));
+        p.runtime.ends(p.inst.metadata.uid);
+    }
+    assert_eq!(p.runtime.starts(p.inst.metadata.uid), 1);
+    p.e.store.shutdown().await.unwrap();
+}
+
+/// An instance stopped for a freeze that is lifted at that moment is not taken for one whose
+/// process ended (#701).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_stopped_as_its_freeze_is_lifted_did_not_end() {
+    let mut p = Passes::new().await;
+    assert_eq!(p.pass(|| Standing::Free).await.0, "running");
+    // Asked at the pass's start, at the instance's turn (frozen), and just before the stop.
+    let asked = std::cell::Cell::new(0);
+    let lifted = || {
+        asked.set(asked.get() + 1);
+        match asked.get() {
+            2 => Standing::Frozen,
+            _ => Standing::Free,
+        }
+    };
+    let now = p.pass(lifted).await;
+    assert_eq!(
+        (now.0.as_str(), now.1.as_deref()),
+        ("stopped", Some(FROZEN))
+    );
+    assert_eq!(asked.get(), 3);
+    // To be started, at once: only the test's own refusal of a start holds it.
+    let now = p.pass(|| Standing::Free).await;
+    let why = torngat_agent::runtime::COMPUTE_BEING_REMOVED;
+    assert_eq!((now.0.as_str(), now.1.as_deref()), ("failed", Some(why)));
+    p.e.store.shutdown().await.unwrap();
 }

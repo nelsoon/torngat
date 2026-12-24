@@ -13,6 +13,16 @@
 
 use std::time::Duration;
 
+/// The first wait after something of an instance failed (its QEMU, asked; its process, ended).
+pub const FAILED_FIRST: Duration = Duration::from_secs(10);
+/// The longest such wait. After as long without a failure, the waits begin again at the first.
+pub const FAILED_MAX: Duration = Duration::from_secs(300);
+
+/// The wait after a failure: doubled from `last`, the wait of the one before if it was recent.
+pub fn after_failure(last: Option<Duration>) -> Duration {
+    last.map_or(FAILED_FIRST, |w| (w * 2).min(FAILED_MAX))
+}
+
 /// How the agent waits between connection attempts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Policy {
