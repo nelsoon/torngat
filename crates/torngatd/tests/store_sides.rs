@@ -4019,6 +4019,12 @@ const RESERVED_WORDS: &[(&str, &str, usize, &str)] = &[
     ),
     ("crates/store/src/lib.rs", "torngat", 1, "the Raft group"),
     (
+        "crates/torngatd/src/backup.rs",
+        "platform",
+        2,
+        "the same two paths, of which a restore takes nothing",
+    ),
+    (
         "crates/torngatd/src/recover.rs",
         "platform",
         1,
