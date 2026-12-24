@@ -421,10 +421,14 @@ async fn update_in(
             authorized.giving(Gives::Permissions(added)).await?;
             let names: BTreeSet<_> = names.iter().cloned().collect();
             let added = listed(names.difference(&role.permissions));
-            // One that was set aside can be any text.
+            // One that was set aside can be any text: how many is said, not what they are.
             let gone = role.permissions.difference(&names);
-            let gone = listed(gone.filter(|n| Permission::from_name(n).is_some()));
-            change = format!("changed: added [{added}], removed [{gone}]");
+            let (gone, unknown): (Vec<_>, Vec<_>) =
+                gone.partition(|n| Permission::from_name(n).is_some());
+            change = format!("changed: added [{added}], removed [{}]", listed(gone));
+            if !unknown.is_empty() {
+                change += &format!(" and {} not known", unknown.len());
+            }
             role.permissions = names;
         }
         role.title = asked.title.clone().unwrap_or(role.title);
