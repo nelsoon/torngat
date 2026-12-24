@@ -546,8 +546,7 @@ async fn a_stop_during_an_exchange_wins() {
 }
 
 /// V10: so does the end of what vouched: the provider deleted, by its record alone too, and the
-/// organization gone, by its state alone. Another one under its name, which has the provider of the one
-/// before (no code makes that), is `503`, as a record that cannot be read is. No session is made.
+/// organization gone, by its state alone. No session is made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_exchange_ends_with_its_provider_and_its_organization() {
     let mut s = SignedIn::new().await;
@@ -557,19 +556,21 @@ async fn an_exchange_ends_with_its_provider_and_its_organization() {
     let state = state_key(&org()).unwrap();
     let get = async |key: &Key| s.e.store.get(key).await.unwrap().unwrap().value;
     let (was, provider) = (get(&state).await, get(&at(IDP_KEY)).await);
-    let state_as = |uid, state| StateKey { uid, state }.encode().unwrap();
+    let gone = StateKey {
+        uid: s.e.acme,
+        state: Life::Gone(now()),
+    };
     let put = |value| Operation::Put {
         key: state.clone(),
         value,
     };
     let no_provider = || Operation::Delete { key: at(IDP_KEY) };
     let ends = [
-        (vec![no_provider()], 401),
-        (vec![no_provider(), put(was.clone())], 401),
-        (vec![put(state_as(s.e.acme, Life::Gone(now())))], 401),
-        (vec![put(state_as(Uuid::now_v7(), Life::Active))], 503),
+        vec![no_provider()],
+        vec![no_provider(), put(was.clone())],
+        vec![put(gone.encode().unwrap())],
     ];
-    for (n, (end, told)) in ends.into_iter().enumerate() {
+    for (n, end) in ends.into_iter().enumerate() {
         let what = format!("{end:?}");
         let end = async {
             held.until_entered(2 * n + 1).await;
@@ -578,12 +579,52 @@ async fn an_exchange_ends_with_its_provider_and_its_organization() {
             held.go.add_permits(2);
         };
         let ((status, _, v), ()) = tokio::join!(s.exchange(&ann), end);
-        assert_eq!(status, told, "{what}: {v}");
+        assert_eq!(status, 401, "{what}: {v}");
         assert_eq!(s.exact().await, 1, "{what}");
         s.e.put_raw(state.as_str(), was.clone()).await;
         s.e.put_raw(IDP_KEY, provider.clone()).await;
         tokio::time::sleep(crate::tokens::KEPT).await;
     }
+    s.end().await;
+}
+
+/// Another organization under the name meanwhile, with the provider's record of the one before still
+/// there: the token is checked again, that record vouches, and the session is of the organization that is
+/// there, never of the one before, whose sessions go. A provider's record names its organization and not
+/// its uid; no code leaves one to a later organization (the delete of one clears all it has in `iam`,
+/// and a create clears what is left), so this is made here by hand.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_is_of_the_organization_at_its_commit() {
+    let mut s = SignedIn::new().await;
+    let before = s.session("ann").await;
+    let held = s.held_after_reading();
+    let ann = s.token("ann");
+    let another = Uuid::now_v7();
+    let meanwhile = async {
+        held.until_entered(1).await;
+        let state = StateKey {
+            uid: another,
+            state: Life::Active,
+        };
+        let key = state_key(&org()).unwrap();
+        s.e.put_raw(key.as_str(), state.encode().unwrap()).await;
+        held.go.add_permits(20);
+    };
+    let ((status, _, v), ()) = tokio::join!(s.exchange(&ann), meanwhile);
+    assert_eq!(status, 201, "{v}");
+    let token = SessionToken::parse(v["token"].as_str().unwrap()).unwrap();
+    assert_eq!(s.exact().await, 1);
+    let (key, stored) = &s.rows().await[0];
+    assert_eq!(key.as_str(), key_of(token.id()));
+    assert_ne!(key.as_str(), key_of(before.id()));
+    let of = |uid| {
+        StoredSession::decode(
+            torngat_iam::Owner::Organization(uid),
+            token.id(),
+            &stored.value,
+        )
+    };
+    assert!(of(another).is_ok() && of(s.e.acme).is_err());
     s.end().await;
 }
 

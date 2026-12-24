@@ -21,7 +21,7 @@
 //! At most [`AT_ONCE_IN_ORGANIZATION`] exchanges are made at once in one organization and
 //! [`AT_ONCE`] in the program, apart from the places of the decisions' reads, each for [`MADE_WITHIN`]
 //! at most. Both are taken after the token's signature held and the body was read: a stranger, or a
-//! slow body, takes none. Before that, while its body arrives, a request holds one of the places of the
+//! slow body, takes none. From before its body is read until it is answered, a request holds one of the places of the
 //! whole API: of those, exchanges have [`ARRIVING_IN_ORGANIZATION`] and [`ARRIVING`] at most, as they are
 //! the only requests with a body that somebody without any role may send.
 
@@ -68,7 +68,7 @@ pub const KEPT_FOR_ROLES: u32 = 256;
 /// person's own, one transaction holds them ([`torngat_store::MAX_OPERATIONS`]).
 const LOOKED_AT: usize = 32;
 const REMOVED: usize = 5;
-/// Exchanges let in at once whose body has not come, in one organization and in one program: a part of
+/// Exchanges let in at once and not answered yet, in one organization and in one program: a part of
 /// the places of the whole API ([`crate::places`]), which slow bodies would fill. Chosen, not measured.
 pub const ARRIVING_IN_ORGANIZATION: usize = 16;
 pub const ARRIVING: usize = 64;
