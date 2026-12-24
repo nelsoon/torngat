@@ -208,7 +208,11 @@ pub(crate) async fn uid_now(st: &AppState, of: &Scope) -> Result<Option<Uuid>, A
 
 /// Another object has the name `of` now.
 pub(crate) fn changed(of: &Scope) -> ApiError {
-    ApiError::Aborted(format!("{} changed: read it again", path(of)))
+    ApiError::Aborted(changed_text(of))
+}
+
+fn changed_text(of: &Scope) -> String {
+    format!("{} changed: read it again", path(of))
 }
 
 /// Writes `operations` on `conditions` and on what let the request write in `within`
@@ -431,24 +435,24 @@ pub(crate) fn write_of_new<S: Serialize, So: Serialize>(
 /// Logs a write of `of`, whose object has `uid`, once the store answered: made, or not known to be
 /// (it may still be made). One that the store refused changed nothing and logs nothing. `change`:
 /// "created", "changed", "deleted", or a step of a delete.
-pub(crate) fn log_write(
+pub(crate) fn log_write<T>(
     by: &Principal,
     of: &Scope,
     uid: Uuid,
     change: &'static str,
-    done: &Result<u64, StoreError>,
+    done: &Result<T, StoreError>,
 ) {
     log_change(by, "tenancy object", &path(of), uid, change, done);
 }
 
 /// [`log_write`] of any `kind` of object, `object` its path.
-pub(crate) fn log_change(
+pub(crate) fn log_change<T>(
     by: &Principal,
     kind: &str,
     object: &str,
     uid: Uuid,
     change: &str,
-    done: &Result<u64, StoreError>,
+    done: &Result<T, StoreError>,
 ) {
     let by_name = by.name();
     match done {

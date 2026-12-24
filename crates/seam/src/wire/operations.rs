@@ -100,6 +100,25 @@ impl Wire for (Scope, Name, Uuid) {
     }
 }
 
+/// `Project.End`: the project's scope (which must be set), its uid, its mark's revision.
+impl Wire for (Scope, Uuid, u64) {
+    type Message = v1::ProjectEndRequest;
+    fn to_wire(self) -> v1::ProjectEndRequest {
+        v1::ProjectEndRequest {
+            scope: Some(self.0.to_wire()),
+            uid: self.1.to_wire(),
+            marked: self.2,
+        }
+    }
+    fn from_wire(m: v1::ProjectEndRequest) -> Result<Self, WireError> {
+        Ok((
+            required(m.scope, "a project's scope")?,
+            Uuid::from_wire(m.uid)?,
+            m.marked,
+        ))
+    }
+}
+
 /// `Node.Remove`'s node.
 pub fn node_from_wire(m: v1::NodeRequest) -> Result<Name, WireError> {
     Name::from_wire(m.node)

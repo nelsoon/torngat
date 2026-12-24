@@ -548,6 +548,70 @@ fn init_and_a_start_without_it_make_the_platform_organization() {
     }
 }
 
+/// A restore gives a project's key the state that the backup has: from one made after the project's
+/// delete, its tombstone, so its key is not given out again; from one made before, the project with
+/// its key, live, so the project's delete is sent again after such a restore.
+#[test]
+fn a_backup_from_before_a_project_s_end_brings_its_key_back() {
+    const WEB: &str = "/v1/orgs/acme/projects/web";
+    const PROJECTS: &str = "/v1/orgs/acme/projects?project_id=web";
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("a");
+    let first = code(&ok(torngatd(&INIT_N1, &a, "")));
+    let r = run(&a);
+    let new = "/v1/platform/organizations?organization_id=acme";
+    r.post(new, r#"{"spec": {}}"#);
+    r.post(PROJECTS, r#"{"spec": {}}"#);
+    let web: serde_json::Value = serde_json::from_str(&r.get(WEB)).unwrap();
+    let uid = web["metadata"]["uid"].as_str().unwrap().to_owned();
+    drop(r);
+    // The key of a project without a disk, as `Volume.Key` left it; nothing reads its bytes here.
+    let at = torngat_store::Key::new("keys", ["projects", &uid]).unwrap();
+    let live = serde_json::json!({
+        "v": 1, "project": uid, "scope": {"kind": "project", "org": "acme", "project": "web"},
+        "id": "0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b", "platform_key": "aa", "wrapped": "c0ffee",
+    });
+    in_store(
+        &a,
+        vec![(at.clone(), live.to_string().into())],
+        async |_| (),
+    );
+
+    let r = run(&a);
+    let delete = |r: &Running| {
+        r.send(Some(&r.key), "DELETE", &format!("{WEB}?uid={uid}"), "")
+            .0
+    };
+    let backup = |r: &Running, name: &str| {
+        let file = dir.path().join(name);
+        std::fs::write(&file, r.backup()).unwrap();
+        file
+    };
+    let before = backup(&r, "before");
+    assert_eq!(delete(&r), 200);
+    let after = backup(&r, "after");
+    drop(r);
+
+    let confirmed = format!("{first}\nyes\n");
+    let key_in = |data: &Path| {
+        let read = async |s: &torngat_store::Store| s.get(&at).await.unwrap().unwrap();
+        let v = in_store(data, vec![], read);
+        serde_json::from_slice::<serde_json::Value>(&v.value).unwrap()
+    };
+    let is_gone = |key: &serde_json::Value| key["destroyed"].is_string();
+    let c = dir.path().join("c");
+    ok(torngatd_with(&restore_args(&after), &c, &confirmed));
+    assert!(is_gone(&key_in(&c)));
+
+    let b = dir.path().join("b");
+    ok(torngatd_with(&restore_args(&before), &b, &confirmed));
+    assert_eq!(key_in(&b), live);
+    let r = run(&b);
+    assert_eq!(delete(&r), 200);
+    drop(r);
+    assert!(is_gone(&key_in(&b)));
+}
+
 /// `restore --peer-address` writes the restored node's own `spec.peer_address` with its member
 /// record's: settings and record agree, so a later change of that node (its roles, with the spec
 /// read back as it is) is taken, not refused for an address it did not mean to change.

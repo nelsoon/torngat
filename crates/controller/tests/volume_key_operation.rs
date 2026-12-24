@@ -1075,8 +1075,9 @@ async fn a_project_key_is_not_used_under_another_path() {
 /// Limit: a taken-over serving program that names a project's uid under another path, and has a
 /// key made there before the project's first one, takes the uid's one key record: the project gets
 /// no key from then on, as the record is another path's. No data is lost, as no disk of the project
-/// had a key, and no key of it is given out. No remedy yet: the project cannot be ended until the
-/// end of a project is built (#555), which lets it be deleted and made again; preventing it is #643.
+/// had a key, and no key of it is given out. The remedy: the project is ended and made again (owner's
+/// decision Q665 b), and the new one has a key of its own; the other path's key stays as it is.
+/// Preventing it is #643.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_serving_program_that_uses_a_project_s_uid_first_denies_it_its_keys() {
     let (e, p, uid) = ready().await;
@@ -1087,10 +1088,83 @@ async fn a_serving_program_that_uses_a_project_s_uid_first_denies_it_its_keys() 
     let another = refused("the project's key is another project's");
     assert_eq!(refusal(ask(&e, "n1", &v).await), another);
     assert_eq!(key_records(&e).await, before);
-    // Only the uid is taken, not the name: with the state key set to a new uid by hand, which is no
-    // operator's remedy, keys are made.
+    let of_v = keys::volume(&web(), &v.metadata.name).unwrap();
+    e.store.delete(of_v, Precondition::None).await.unwrap();
+    end(&e, &web(), uid).await.unwrap();
+    assert_eq!(get(&e.store, &state_at(&web())).await, None);
+    assert_eq!(key_records(&e).await, before);
     name_project(&e, &web(), Uuid::now_v7()).await;
+    let v = volume(&e, &web(), "a", &p, true).await;
     assert_eq!(given(ask(&e, "n1", &v).await).0, 2);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Marks the project `scope`, of `uid`, and asks for its end, as the API does.
+async fn end(e: &Env, scope: &Scope, uid: Uuid) -> Result<(), OpError> {
+    mark_project(e, scope, uid).await;
+    let marked = get(&e.store, &state_at(scope)).await.unwrap().revision;
+    e.ctl.seam.end_project(scope, uid, marked).await
+}
+
+/// What a taken-over serving program can do with `Project.End`: nothing to a project with a disk
+/// that has its key, though it hides the disk's object, nor through another path that names the
+/// project's uid; a project without such a disk is ended for good: no key is made under its uid
+/// again, though the program writes its state key back, and no other project is touched. One that
+/// has no key yet can be denied one so through a made-up path, and stays listed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_serving_program_that_ends_a_project_without_live_keys_denies_it_for_good() {
+    let (e, p, uid) = ready().await;
+    let v = volume(&e, &web(), "a", &p, true).await;
+    let (_, key) = given(ask(&e, "n1", &v).await);
+    let before = key_records(&e).await;
+    let of_v = keys::volume(&web(), &v.metadata.name).unwrap();
+    let object = get(&e.store, &of_v).await.unwrap();
+    e.store
+        .delete(of_v.clone(), Precondition::None)
+        .await
+        .unwrap();
+    let r = end(&e, &web(), uid).await;
+    assert!(matches!(r, Err(OpError::Refused(_))), "{r:?}");
+    // Under another path: that path ends, the project's key stays.
+    end(&e, &api(), uid).await.unwrap();
+    assert_eq!(key_records(&e).await, before);
+    name_project(&e, &web(), uid).await;
+    let put = e.store.put(of_v.clone(), object.value, Precondition::None);
+    put.await.unwrap();
+    assert_eq!(given(ask(&e, "n1", &v).await), (0, key));
+
+    // Its one disk's key destroyed, it can be ended, at any time.
+    let mut deleting = v.clone();
+    deleting.status.phase = VolumePhase::Deleting;
+    save(&e, &deleting).await;
+    let (scope, name) = (web(), &v.metadata.name);
+    let destroyed = e.ctl.seam.destroy_volume_key(&scope, name, v.metadata.uid);
+    destroyed.await.unwrap();
+    e.store.delete(of_v, Precondition::None).await.unwrap();
+    end(&e, &web(), uid).await.unwrap();
+    let after = key_records(&e).await;
+    name_project(&e, &web(), uid).await;
+    let v = volume(&e, &web(), "b", &p, true).await;
+    let destroyed = refused("the project's key is destroyed");
+    assert_eq!(refusal(ask(&e, "n1", &v).await), destroyed);
+    assert_eq!(key_records(&e).await, after);
+
+    // One without a key yet, through a path that nobody made.
+    let uid = Uuid::now_v7();
+    name_project(&e, &api(), uid).await;
+    let made_up = Scope::Project {
+        org: n("acme"),
+        project: n("made-up"),
+    };
+    end(&e, &made_up, uid).await.unwrap();
+    let record = project_record(&e, uid).await;
+    assert!(matches!(
+        record,
+        Some(ProjectKeyRecord::Destroyed { id: None, .. })
+    ));
+    assert!(get(&e.store, &state_at(&api())).await.is_some());
+    let v = volume(&e, &api(), "c", &p, true).await;
+    assert_eq!(refusal(ask(&e, "n1", &v).await), destroyed);
     e.store.shutdown().await.unwrap();
 }
 

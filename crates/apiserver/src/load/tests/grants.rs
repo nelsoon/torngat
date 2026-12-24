@@ -566,6 +566,55 @@ async fn a_revoke_works_in_a_deleting_project() {
     }
 }
 
+/// The same while `Project.End` runs (#555): a role taken away once it looked for a freeze makes its
+/// write fail, and the delete asks for the end again. Where the freeze refuses the end, the way back
+/// is not at the old revision either, and is made at the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_is_taken_away_while_a_project_ends() {
+    const FREEZE: &str = "holds/orgs/acme/projects/web";
+    for frozen in [false, true] {
+        let e = Env::new().await;
+        let web_uid = uid(&e.store, &web()).await;
+        let viewer = e.given(&web(), "viewer", "vera").await;
+        let (marks, mark) = e.store.pause_after_next_put(at(WEB_STATE));
+        let meanwhile = async {
+            marks.await.unwrap();
+            if frozen {
+                e.put(FREEZE, json!({})).await;
+            }
+            let (reached, go) = e.store.pause_after_next_get(at(FREEZE));
+            drop(mark);
+            reached.await.unwrap();
+            let marked = e.state(&web()).await;
+            let (status, v) = e.takes(Roles::default(), &web(), &viewer).await;
+            assert_eq!(status, StatusCode::OK, "{v}");
+            let now = e.state(&web()).await;
+            assert_eq!(now.value, marked.value);
+            assert!(now.revision > marked.revision);
+            drop(go);
+        };
+        let uri = format!("/v1/orgs/acme/projects/web?uid={web_uid}");
+        let asked = ("DELETE", uri.as_str(), json!({}));
+        let (status, body) = e.call_beside(Roles::default(), asked, meanwhile).await;
+        let state = e.store.get(&at(WEB_STATE)).await.unwrap();
+        let key = at(&format!("keys/projects/{web_uid}"));
+        let key = e.store.get(&key).await.unwrap();
+        if frozen {
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+            assert!(body.contains("is frozen"), "{body}");
+            let state = read_state(&web(), &state.unwrap()).unwrap().state;
+            assert_eq!(state, torngat_api::tenancy::State::Active);
+            assert_eq!(key, None);
+        } else {
+            assert_eq!((status, state), (StatusCode::OK, None), "{body}");
+            let key: Value = serde_json::from_slice(&key.unwrap().value).unwrap();
+            assert!(key["destroyed"].is_string());
+        }
+        assert!(e.ids(&web()).await.is_empty());
+        e.store.shutdown().await.unwrap();
+    }
+}
+
 /// A project that is gone, or made again, has none of the old one's role bindings to show or to
 /// take away, also when that happens once the request was let in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

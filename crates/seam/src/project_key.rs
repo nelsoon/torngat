@@ -24,6 +24,10 @@ pub fn key(uid: Uuid) -> Result<Key, KeyError> {
 /// `{"v":1,"project":"<uid>","id":"<key id>","destroyed":"<RFC 3339>"}`, without `id` when the
 /// project never had a key. A value of another version or shape, or of another uid than its place
 /// says, is an error ([`ProjectKeyRecord::decode`]): neither absent nor destroyed.
+///
+/// The end of a project looks for what its key still wraps under `keys/volumes/` alone. A version
+/// that keeps anything wrapped by a project's key elsewhere must first write that project's record
+/// as version 2: an older controller's end cannot read it, so it stops and destroys nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectKeyRecord {
     Live(LiveProjectKey),

@@ -194,7 +194,9 @@ The cluster is then as it was at the backup:
   [registered in advance](nodes.md#register-a-node-in-advance) and joined since then comes back as a registration, so
   its next join needs a token made for its name (or delete the registration first); the node you restore on is the
   exception: its registration is not restored.
-- The keys of volumes deleted since then come back. Delete old backups that you no longer need.
+- The keys of volumes and projects deleted since then come back, and so do the projects: delete them again. A backup
+  holds every key of its moment, so a key that was destroyed later is still in it: delete old backups that you no longer
+  need.
 - From a backup made by a version whose project keys went by name, the [disks of
   projects](changes.md#the-disks-of-projects-are-lost-at-this-update-breaking) cannot be opened.
 - Join tokens do not come back: make new ones. Nodes' renewal tokens do not come back either: a node whose

@@ -18,6 +18,19 @@ use crate::relay::RelayOverSeam;
 use crate::server::{DIRECTORY_MODE, Program, Server, Socket};
 use crate::{Mode, Seam};
 
+/// `Project.End` as the handle asks it, with `between` awaited after its reads and before its write:
+/// for a test of another crate that changes what it read.
+pub async fn end_project_between(
+    store: &Store,
+    scope: &torngat_api::Scope,
+    uid: uuid::Uuid,
+    marked: u64,
+    between: impl AsyncFnMut(),
+) -> Result<(), crate::OpError> {
+    let now = time::OffsetDateTime::now_utc();
+    crate::operations::end_between(store, scope, uid, marked, now, between).await
+}
+
 /// The read index source of a store of one replica that leads: its confirmations and its reads.
 #[derive(Debug, Clone)]
 pub struct LeaderReads(pub Store);
