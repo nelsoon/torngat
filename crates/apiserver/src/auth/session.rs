@@ -16,7 +16,7 @@ use torngat_api::session::SessionInfo;
 use torngat_api::view::Empty;
 use torngat_iam::{Owner, StoredSession, session_path};
 use torngat_pki::SessionToken;
-use torngat_store::{ReadSet, StoreError};
+use torngat_store::ReadSet;
 
 use super::exchange::{Stored, TRIES, organization, session_info};
 use super::*;
@@ -173,7 +173,8 @@ impl Current {
                 Some(left) => {
                     let gone = vec![self.record.key.clone()];
                     if stored.commit(&found, left, None, gone).await? {
-                        tracing::info!(session = self.open.id, org = %self.org, "a session was ended by its holder");
+                        let (session, org) = (&self.open.id, &self.org);
+                        tracing::info!(session, %org, "a session was ended by its holder");
                         return Ok(());
                     }
                 }

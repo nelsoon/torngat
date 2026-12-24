@@ -436,7 +436,8 @@ async fn a_ninth_session_takes_no_place_and_a_sign_in_is_no_refusal() {
     s.set_count(3840).await;
     assert_eq!(s.exchange(&s.token("bob")).await.0, 429);
     assert_eq!(s.e.st.places.denials(), 0);
-    assert_eq!(s.get(NETWORKS, &s.token("bob")).await.0, 403);
+    let ann = s.session("ann").await.encode();
+    assert_eq!(s.get(NETWORKS, &ann).await.0, 403);
     assert_eq!(s.e.st.places.denials(), 1, "a refused request is counted");
     s.end().await;
 }
@@ -809,6 +810,7 @@ async fn slow_bodies_do_not_fill_the_api() {
     assert_eq!((ARRIVING_IN_ORGANIZATION, ARRIVING), (16, 64));
     let s = SignedIn::new().await;
     let read = Arc::new(Semaphore::new(0));
+    let session = s.session("bob").await.encode();
     let ann = s.token("ann");
     let began = std::time::Instant::now();
     let bodies: Vec<_> = (0..ARRIVING_IN_ORGANIZATION)
@@ -823,7 +825,7 @@ async fn slow_bodies_do_not_fill_the_api() {
         (503, &"1".parse().unwrap()),
         "{v}"
     );
-    assert_eq!(s.get(WHOAMI, &bob).await.0, 200);
+    assert_eq!(s.get(WHOAMI, &session).await.0, 200);
     for body in bodies {
         let answer = body.await.unwrap().unwrap();
         assert_eq!(answer.status(), StatusCode::REQUEST_TIMEOUT);

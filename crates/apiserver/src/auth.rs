@@ -508,7 +508,8 @@ struct Caller {
     principal: Principal,
     /// What the check rested on, as it was read then: the write that the request makes must find
     /// it so ([`proof`]). For an administrator's key the list of the keys; for a person their
-    /// session's record, and at the exchange their provider's. `None`: this member's own copy, with which nothing is served that writes.
+    /// session's record, and at the exchange their provider's. `None`: this member's own copy, with
+    /// which nothing is served that writes.
     checked: Option<Stamp>,
     /// Of a person: what their provider vouched for them with.
     vouched: Option<Vouched>,

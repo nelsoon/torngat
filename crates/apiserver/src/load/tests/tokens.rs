@@ -693,7 +693,7 @@ async fn a_certificate_beside_a_token_is_judged_alone() {
     let (ann, session) = (s.token("ann"), s.signed("ann").await);
     let other = testing::proved(Some(torngat_pki::admin::AdminFingerprint([9; 32])));
     for (key, token, want) in [
-        (other.clone(), &*ann, 401),
+        (other, &*ann, 401),
         (other, &*session, 401),
         (testing::admin(), &*session, 200),
         (testing::admin(), &*ann, 200),
