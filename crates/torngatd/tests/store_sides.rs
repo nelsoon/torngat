@@ -696,6 +696,8 @@ const KEYLESS: &[(&str, &str, &str)] = &[
 /// pins, never the whole prefix (no recovery record).
 const SERVING_READS: &[&str] = &[
     "compute",
+    // The freezes in force (#552): what each node is told of them.
+    "holds/orgs",
     "iam/gone/orgs",
     "iam/orgs",
     // The API's gate, for its decisions (#556).
@@ -765,6 +767,7 @@ const SERVING_WRITES: &[&str] = &[
 /// What the scheduling program reads today.
 const SCHEDULING_READS: &[&str] = &[
     "compute",
+    "holds/orgs",
     "images",
     "network",
     "ops",
@@ -789,7 +792,7 @@ const SCHEDULING_WRITES: &[&str] = &[
 ];
 
 const KEYSPACES: &[&str] = &[
-    "compute", "iam", "images", "keys", "network", "ops", "platform", "storage", "tenancy",
+    "compute", "holds", "iam", "images", "keys", "network", "ops", "platform", "storage", "tenancy",
 ];
 
 /// What a store call does: whether it writes (takes a `Precondition` or a `Transaction`: a
@@ -1182,7 +1185,7 @@ fn functions(t: &[Tok]) -> Vec<Func> {
     out
 }
 
-/// The family of a key: its keyspace, and in `platform` and `keys` its first segment (and its
+/// The family of a key: its keyspace, and in `platform`, `keys` and `holds` its first segment (and its
 /// second in `platform/settings` and `platform/raft`); a prefix of fewer segments ends in `/`.
 /// `iam` is split by whose it is (an organization's or the platform's, and what is left of one
 /// deleted, under `gone`): a key of it whose first segments are not read, or are others, is the
@@ -1195,7 +1198,7 @@ fn family(ks: &str, segs: &[&str]) -> String {
             _ => ks.into(),
         };
     }
-    if ks != "platform" && ks != "keys" {
+    if !["platform", "keys", "holds"].contains(&ks) {
         return ks.into();
     }
     match segs {

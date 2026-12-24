@@ -90,6 +90,8 @@ torngat org delete acme
 - **Only what is empty is deleted.** The delete of a project in which there is an instance, a volume, an image or a
   network is refused, and says which of them are there; so is the delete of an organization with a project. Delete them
   first, from the inside out. A project's delete never deletes a volume.
+- What the platform's operator froze is not deleted while a freeze is on it. A freeze of an organization does not yet stop
+  the delete of its projects.
 - A refused delete changes nothing, and does not disturb what runs in the project.
 - With a project go the records of the creates made in it (the request ids, with the names, `spec`s, SSH keys and labels
   that were sent) and its operations. With an organization go the record of its own request id and its identity providers,

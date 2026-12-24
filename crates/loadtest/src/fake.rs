@@ -211,6 +211,17 @@ pub struct Fake {
     compared: Arc<AtomicU64>,
 }
 
+/// The operator's freezes as a controller always sends them, naming nothing (#552): a node without
+/// them starts nothing.
+fn nothing_frozen() -> Put {
+    Put {
+        kind: Kind::Holds as i32,
+        id: String::new(),
+        revision: 1,
+        json: serde_json::to_vec(&torngat_api::node::NodeHolds::default()).unwrap(),
+    }
+}
+
 impl Fake {
     /// Serves on a new loopback address.
     pub async fn start(pki: &Pki) -> Self {
@@ -219,7 +230,7 @@ impl Fake {
             addr: listener.local_addr().unwrap(),
             mode: Arc::new(watch::channel(Mode::Leads).0),
             hold: Arc::new(watch::channel(false).0),
-            objects: Arc::default(),
+            objects: Arc::new(Mutex::new(vec![nothing_frozen()])),
             changes: broadcast::channel(64).0,
             reports: Arc::default(),
             answered: Arc::default(),
@@ -264,6 +275,23 @@ impl Fake {
         };
         self.objects.lock().unwrap().push(put.clone());
         let _ = self.changes.send(Msg::Put(put));
+    }
+
+    /// Object `id` leaves the node: sent to every stream open now, and in no comparison again.
+    pub fn remove(&self, kind: Kind, id: &str, revision: u64) {
+        let is = |p: &Put| p.kind == kind as i32 && p.id == id;
+        self.objects.lock().unwrap().retain(|p| !is(p));
+        let _ = self.changes.send(Msg::Remove(Remove {
+            kind: kind as i32,
+            id: id.into(),
+            revision,
+        }));
+    }
+
+    /// Its comparisons send no object of `kind` from now on.
+    pub fn forget(&self, kind: Kind) {
+        let of = |p: &Put| p.kind == kind as i32;
+        self.objects.lock().unwrap().retain(|p| !of(p));
     }
 
     pub fn set_mode(&self, mode: Mode) {

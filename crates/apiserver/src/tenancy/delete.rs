@@ -3,12 +3,15 @@
 //! What is not empty is refused before anything is written, so a refused delete does not disturb a
 //! project in use. Then it ends the object first and cleans up after, each step one write
 //! conditioned on the state key:
+//! 0. **refused while a freeze is on it** (#552): a freeze goes by the name, and must not be left for
+//!    a later project of the name;
 //! 1. **mark**: the state key says `deleting`, so nothing is made in the object any more;
 //! 2. **empty**: what is in it is read. While the state key stays at the mark's revision, there can
 //!    only be less of it, so this look is the proof, not the one before the mark;
 //! 3. **put back** when something came between: the object is active again, and the answer names
-//!    what remains; or **end**, on the mark's revision: the object is gone, and a project's name free. An
-//!    organization's state key says `gone` for ever, so its name never is;
+//!    what remains, or the freeze; or **end**, on the mark's revision and while no freeze is on it:
+//!    the object is gone, and a project's name free. An organization's state key says `gone` for
+//!    ever, so its name never is;
 //! 4. **clear**: what no longer belongs to anyone (request records, operations, an organization's
 //!    identity providers and role bindings) is removed, in pages. Nothing is removed before the
 //!    end, so an object put back has everything it had.
@@ -159,6 +162,11 @@ pub(crate) async fn delete(
             None => None,
         };
         let marked = if state.state == Life::Active {
+            if is_frozen(st, of).await? {
+                // Unless the freeze is of another object, which got the name since.
+                to_delete(st, of, Some(uid)).await?;
+                return Err(frozen(of));
+            }
             let left = what_is_in(st, of).await?;
             if !left.is_empty() {
                 // Unless it is in another object, which got the name since.
@@ -177,7 +185,7 @@ pub(crate) async fn delete(
         };
         let left = what_is_in(st, of).await?;
         if !left.is_empty() {
-            put_back(st, by, of, uid, marked).await?;
+            put_back(st, by, of, uid, marked, NOT_EMPTY).await?;
             return Err(not_empty(of, &left));
         }
         let done = end(st, of, uid, marked).await?;
@@ -189,15 +197,41 @@ pub(crate) async fn delete(
                 let cleanup = (!cleared).then(|| UNFINISHED.to_owned());
                 Ok(Deleted { cleanup })
             }
-            // Another delete ended it, or found something in it and put it back.
             Err(StoreError::ConditionFailed { .. }) => {
-                to_delete(st, of, Some(uid)).await?;
-                Err(changed(of))
+                let (_, now) = to_delete(st, of, Some(uid)).await?;
+                if now != marked {
+                    // Another delete ended it, or found something in it and put it back.
+                    return Err(changed(of));
+                }
+                if is_frozen(st, of).await? {
+                    put_back(st, by, of, uid, marked, FROZEN).await?;
+                    return Err(frozen(of));
+                }
+                // The freeze that refused the write is lifted since.
+                continue;
             }
             Err(e) => Err(e.into()),
         };
     }
     Err(changed(of))
+}
+
+/// The key of the freeze on `of` itself.
+fn freeze_key(of: &Scope) -> Result<Key, ApiError> {
+    let key = torngat_seam::holds::key_of(of)
+        .ok_or_else(|| ApiError::Internal("the platform has no freeze".into()))?;
+    key.map_err(|e| ApiError::Internal(e.to_string()))
+}
+
+/// Whether a freeze is on `of` itself, whatever its record holds. Its organization's does not hold
+/// a project's delete back: it is of the organization, and no later project gets it from this one.
+async fn is_frozen(st: &AppState, of: &Scope) -> Result<bool, ApiError> {
+    Ok(st.seam.get(&freeze_key(of)?).await?.is_some())
+}
+
+fn frozen(of: &Scope) -> ApiError {
+    let why = format!("{} is frozen by the platform's operator", path(of));
+    ApiError::FailedPrecondition(why)
 }
 
 fn not_empty(of: &Scope, left: &[String]) -> ApiError {
@@ -213,19 +247,24 @@ pub(super) fn state_as(of: &Scope, uid: Uuid, state: Life) -> Result<Operation, 
     Ok(Operation::Put { key, value })
 }
 
+/// What [`put_back`] is logged with, by its reason.
+const NOT_EMPTY: &str = "active again, as it is not empty";
+const FROZEN: &str = "active again, as it is frozen";
+
 /// Makes `of` active again, on the condition that its state key is still at `marked`: it was not
-/// empty after its mark. `Ok` also when another delete put it back or marked it again since; one
-/// that ended it, or that the name has another object, is [`to_delete`]'s error.
+/// empty after its mark, or a freeze is on it. `Ok` also when another delete put it back or marked
+/// it again since; one that ended it, or that the name has another object, is [`to_delete`]'s error.
 async fn put_back(
     st: &AppState,
     by: &Principal,
     of: &Scope,
     uid: Uuid,
     marked: u64,
+    why: &'static str,
 ) -> Result<(), ApiError> {
     let active = vec![state_as(of, uid, Life::Active)?];
     let done = write_at(st, of, Some(marked), None, active).await?;
-    log_write(by, of, uid, "active again, as it is not empty", &done);
+    log_write(by, of, uid, why, &done);
     match done {
         Err(StoreError::ConditionFailed { .. }) => {
             to_delete(st, of, Some(uid)).await?;
@@ -280,7 +319,7 @@ fn under(keyspace: &str, segs: Vec<&str>) -> Result<Prefix, ApiError> {
 }
 
 /// The last write of a delete: `of`, whose object has `uid`, is gone, on the condition that its
-/// state key is still at `marked`.
+/// state key is still at `marked` and that no freeze is on it.
 ///
 /// R3-3c replaces the project's by the controller program's `Project.End`, which destroys the
 /// project's key in the same write, on its own checks.
@@ -299,7 +338,15 @@ pub(super) async fn end(
         },
     };
     let writes = vec![Operation::Delete { key: record }, state];
-    write_at(st, of, Some(marked), None, writes).await
+    let key = freeze_key(of)?;
+    write_at(
+        st,
+        of,
+        Some(marked),
+        Some(Condition::Absent { key }),
+        writes,
+    )
+    .await
 }
 
 // ---------- what a deleted object left ----------

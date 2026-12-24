@@ -21,8 +21,10 @@ use super::super::{
     read_nodes, schedule_once, store_outcome, tally,
 };
 use super::*;
-use crate::node_index::tests::{caller, ikey, instance, n, node_uid, okey, store};
+use crate::node_index::tests::{caller, ikey, instance, logged, n, node_uid, okey, store};
 use crate::{Controller, keys};
+
+mod freeze;
 
 /// `ctl`'s store with the store's own bounds, for the test's own writes and reads: a test gives
 /// the controller's handle short ones (300 ms, 1 s) only for the passes it stalls (#139: through
@@ -186,6 +188,13 @@ impl hooks::Placement for Answers {
             None => real,
         }
     }
+}
+
+/// The instances the view `number` holds as due.
+fn held_due(ctl: &Controller, number: u64) -> Vec<torngat_store::Key> {
+    let lead = ctl.store.lead_token().unwrap();
+    let due = ctl.sched.views.due(number, &lead, usize::MAX).unwrap();
+    due.into_iter().map(|(k, ..)| k).collect()
 }
 
 /// #157 PR B1 (spec case 1, 4.2): after a pass whose write answered `Unavailable` (the apply held
@@ -809,7 +818,7 @@ async fn the_view_equals_a_full_read() {
                         .map(|(k, r, _)| (k.as_str().to_owned(), *r))
                         .collect()
                 };
-            let scanned = due_keys(crate::ops::scan_due(rows.clone()));
+            let scanned = due_keys(crate::ops::scan_due(rows.clone(), &Frozen::default()));
             let lead = ctl.store.lead_token().unwrap();
             let held = due_keys(ctl.sched.views.due(number, &lead, usize::MAX).unwrap());
             assert_eq!(held, scanned, "seed {seed} step {step}: due");
@@ -2480,33 +2489,6 @@ async fn an_unknown_answer_to_a_completion_does_not_unsettle_the_view() {
     assert_eq!(settles(&ctl, Why::First).await, 1, "no view built again");
     assert_eq!(settles(&ctl, Why::Unknown).await, 0);
     ctl.store.shutdown().await.unwrap();
-}
-
-/// Captures what `f` logs at info and above, as text.
-fn logged(f: impl FnOnce()) -> String {
-    #[derive(Clone, Default)]
-    struct Buf(Arc<std::sync::Mutex<Vec<u8>>>);
-    impl std::io::Write for Buf {
-        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(b);
-            Ok(b.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    let buf = Buf::default();
-    let writer = buf.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::INFO)
-        .with_writer(move || writer.clone())
-        .finish();
-    // With one subscriber in the process, `tracing` asks only the thread that first reaches a log line
-    // whether the line is wanted, and keeps the answer for all. With two it asks both (#139).
-    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    tracing::subscriber::with_default(subscriber, f);
-    String::from_utf8(buf.0.lock().unwrap().clone()).unwrap()
 }
 
 /// [`logged`] has its own thread's line, and that one alone, when another thread, without a

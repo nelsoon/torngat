@@ -14,6 +14,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
+mod agent_holds;
 mod api;
 mod check;
 #[cfg(test)]

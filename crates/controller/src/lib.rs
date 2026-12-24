@@ -1368,6 +1368,8 @@ pub async fn serve_pointing(
 #[cfg(test)]
 mod control_limits_tests;
 #[cfg(test)]
+mod freeze_tests;
+#[cfg(test)]
 mod write_budget_calls;
 
 #[cfg(test)]

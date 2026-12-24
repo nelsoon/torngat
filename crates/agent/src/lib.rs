@@ -16,6 +16,7 @@ pub mod controllers;
 pub mod dhcp;
 pub mod disks;
 pub mod fetch;
+pub mod holds;
 pub mod host;
 pub mod hub;
 pub mod import;
@@ -1348,6 +1349,8 @@ struct KeptState {
     controllers: std::sync::Mutex<Followed>,
     /// What the node keeps of its roles ([`roles`]).
     roles: std::sync::Mutex<KeptRoles>,
+    /// The operator's freezes, as the node was last told them ([`holds`]).
+    holds: std::sync::Mutex<holds::Holds>,
     /// The forced sweeps of its guests, for a removal of `compute` ([`sweep`]): a task of this
     /// run of the agent, whatever its sessions do.
     sweeps: sweep::Sweeps,
@@ -1494,6 +1497,7 @@ impl Kept {
             streams: Default::default(),
             controllers: Default::default(),
             roles: Default::default(),
+            holds: Default::default(),
             sweeps: sweep::Sweeps::new(sweeper),
         }))
     }
@@ -1504,6 +1508,14 @@ impl Kept {
             .streams
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             + 1
+    }
+
+    /// The operator's freezes, as the node was last told them.
+    fn holds(&self) -> std::sync::MutexGuard<'_, holds::Holds> {
+        self.0
+            .holds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     fn roles(&self) -> std::sync::MutexGuard<'_, KeptRoles> {
@@ -2269,6 +2281,8 @@ struct View {
     /// new one has its reports sent again.
     stream: u64,
     instances: Vec<Instance>,
+    /// The operator's freezes as the node was told them when it was published ([`holds`]).
+    holds: holds::Holds,
     /// `None`: storage is left alone. Shared with the storage steps that take this view
     /// ([`storage_view`]).
     assigned: Option<std::sync::Arc<storage::Assigned>>,
@@ -2586,7 +2600,19 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                                 return Err(s.into());
                             }
                         };
-                        if let Err(e) = synced.apply(down) {
+                        let applied = synced.apply(down).map(|actions| {
+                            // The freezes at once, also during a comparison: a pass in flight
+                            // asks for them before each start ([`holds`]).
+                            use sync::Action::{Apply, Removed};
+                            use torngat_proto::v1::Kind::Holds;
+                            if actions
+                                .iter()
+                                .any(|a| matches!(a, Apply(Holds, _) | Removed(Holds, _)))
+                            {
+                                kept.holds().take(synced.holds());
+                            }
+                        });
+                        if let Err(e) = applied {
                             // A refused message changes nothing; a new stream compares again.
                             // A message out of order is the node asking for that at once.
                             let again = matches!(e, sync::SyncError::CompareAgain { .. });
@@ -2617,6 +2643,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                         let first = first_set.is_none();
                         if first {
                             first_set = Some(std::time::Instant::now());
+                            kept.holds().compared();
                         }
                         // What it keeps of its controllers: the one that served it, the list,
                         // and what it acted on (at once for a comparison, else once a second).
@@ -2664,6 +2691,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                         views.send_replace(Some(std::sync::Arc::new(View {
                             stream: opened,
                             instances,
+                            holds: kept.holds().clone(),
                             assigned,
                             networks: networks.clone(),
                             member,
@@ -2817,7 +2845,8 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     let restarting = leaving;
                     let held = || restarting || kept.holds_starts();
                     let begin = || if restarting { None } else { kept.begin_start() };
-                    waiting = reconcile(&mut client, runtime, &v.instances, disks, &mut reported, held, begin, &mut holdback).await?;
+                    let standing = |scope: &Scope| v.holds.standing(&kept.holds(), scope);
+                    waiting = reconcile(&mut client, runtime, &v.instances, disks, &mut reported, standing, held, begin, &mut holdback).await?;
                     // Its last instance gone (forgotten) on a node without `compute`: the agent
                     // starts again without its guest paths, after the network pass below.
                     restart = cfg.follow.is_some() && kept.must_restart(runtime);
@@ -3146,7 +3175,10 @@ async fn console_output<R: Runtime>(runtime: &R, c: &ConsoleOutputRequest) -> no
 /// (`metadata.delete_time`) is stopped as a stopped one is, never started. While `held` (the
 /// node's `compute` is being removed: [`Kept::holds_starts`]), asked right before each start, none
 /// is started, each reported failed with [`crate::runtime::COMPUTE_BEING_REMOVED`], while running
-/// ones are still managed, stopped and reported. Each start begins only through `begin`, which
+/// ones are still managed, stopped and reported. `standing` says whether an instance's project may
+/// run by the operator's freezes ([`holds`]), asked at each instance's turn, never once for the
+/// pass: a frozen one is stopped as one wanted stopped is, reported with [`holds::FROZEN`], and
+/// none is started unless it is [`holds::Standing::Free`]. Each start begins only through `begin`, which
 /// holds it in the same way or counts it in flight ([`Kept::begin_start`]) until it ends. A
 /// report is sent only as `holdback` allows ([`budget`]); one the
 /// controller refuses for its write budget is sent again, at its latest state, by a later pass.
@@ -3159,6 +3191,7 @@ pub async fn reconcile<'s, R: Runtime>(
     assigned: &[Instance],
     disks: impl Fn(&Instance) -> Disks,
     reported: &mut Reported,
+    standing: impl Fn(&Scope) -> holds::Standing,
     held: impl Fn() -> bool,
     begin: impl Fn() -> Option<sweep::Begun<'s>>,
     holdback: &mut budget::HeldBack,
@@ -3189,7 +3222,11 @@ pub async fn reconcile<'s, R: Runtime>(
         let gen_ = inst.metadata.generation;
         // Being deleted: it must not run. Stopped (never started), and reported stopped at the
         // generation that carries the delete, which is what lets the controller remove it.
-        let power = if inst.metadata.delete_time.is_some() {
+        let deleting = inst.metadata.delete_time.is_some();
+        // Nothing is awaited between this and the start below: no freeze can come in between.
+        let standing = standing(&inst.metadata.scope);
+        let frozen = standing == holds::Standing::Frozen;
+        let power = if deleting || frozen {
             PowerState::Stopped
         } else {
             inst.spec.power_state
@@ -3214,6 +3251,11 @@ pub async fn reconcile<'s, R: Runtime>(
             // change makes a new pass.
             PowerState::Running if held() => {
                 ("failed", crate::runtime::COMPUTE_BEING_REMOVED.to_owned())
+            }
+            // The view that follows has it.
+            PowerState::Running if standing == holds::Standing::Superseded => continue,
+            PowerState::Running if standing == holds::Standing::Unknown => {
+                ("starting", holds::NOT_TOLD.to_owned())
             }
             PowerState::Running => match disks(inst) {
                 Disks {
@@ -3240,6 +3282,7 @@ pub async fn reconcile<'s, R: Runtime>(
                 },
             },
             PowerState::Stopped => match runtime.stop(uid).await {
+                Ok(()) if frozen && !deleting => ("stopped", holds::FROZEN.to_owned()),
                 Ok(()) => ("stopped", String::new()),
                 Err(e) => {
                     tracing::warn!(%uid, error = %e, "instance failed to stop");
@@ -5027,6 +5070,7 @@ mod tests {
             Some(Arc::new(View {
                 stream,
                 instances: Vec::new(),
+                holds: Default::default(),
                 assigned,
                 networks: None,
                 member: None,

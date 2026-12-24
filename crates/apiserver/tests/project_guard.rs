@@ -10,6 +10,7 @@ use axum::http::Request;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use torngat_api::Name;
 use torngat_api::tenancy::{State, StateKey, TenancyKind};
 use torngat_apiserver::{router, testing};
 use torngat_store::{Key, Precondition, Prefix, Store};
@@ -804,6 +805,132 @@ async fn a_project_made_again_finds_nothing_of_the_old_one() {
     let records = e.stored().await;
     let mut records = records.iter().filter(|(k, ..)| k.contains("requests/"));
     assert!(records.all(|(.., r)| r["project_uid"] == json!(new)));
+    e.store.shutdown().await.unwrap();
+}
+
+/// The freeze of the organization `acme`, or of its project `web`.
+fn freeze_of(uri: &str) -> Key {
+    let (org, web) = (Name::new("acme").unwrap(), Name::new("web").unwrap());
+    if uri == ORG {
+        torngat_seam::holds::org_key(&org).unwrap()
+    } else {
+        torngat_seam::holds::project_key(&org, &web).unwrap()
+    }
+}
+
+/// A freeze goes by its key, so by the name of what it freezes (#552). It is never left for a later
+/// project of the name: a frozen one is not deleted, nor is a frozen organization, and the refusal
+/// writes nothing, whatever the record holds. Once the freeze is lifted the delete goes, and the
+/// project made again has none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_freeze_of_an_earlier_project_holds_nothing() {
+    let e = Env::new().await;
+    e.ok("POST", NEW_ORG).await;
+    e.ok("POST", NEW_WEB).await;
+    let uid = e.web_uid().await;
+    for uri in [&delete_of(uid), ORG] {
+        let freeze = freeze_of(uri);
+        let put = e
+            .store
+            .put(freeze.clone(), b"no record".to_vec(), Precondition::None);
+        put.await.unwrap();
+        let before = e.store.export().await.unwrap();
+        let (s, why) = e.answer("DELETE", uri).await;
+        assert_eq!(s, 400, "{why}");
+        assert!(
+            why.ends_with("is frozen by the platform's operator"),
+            "{why}"
+        );
+        assert_eq!(e.store.export().await.unwrap(), before, "{uri}");
+        e.remove(freeze.as_str()).await;
+        e.ok("DELETE", uri).await;
+        if uri != ORG {
+            e.ok("POST", NEW_WEB).await;
+            assert_ne!(e.web_uid().await, uid);
+            assert_eq!(e.store.get(&freeze).await.unwrap(), None);
+            e.ok("DELETE", &delete_of(e.web_uid().await)).await;
+        }
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// A freeze that comes while a delete holds its mark stops it: the project, or the organization, is
+/// active again, with its uid, and frozen. So does one found by a delete that goes on with one cut
+/// after its mark.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_freeze_after_the_mark_puts_the_project_back() {
+    for (of_org, cut) in [(false, false), (false, true), (true, false), (true, true)] {
+        let e = Env::new().await;
+        e.ok("POST", NEW_ORG).await;
+        let at = if of_org {
+            ORG
+        } else {
+            e.ok("POST", NEW_WEB).await;
+            WEB
+        };
+        let (_, made) = e.call("GET", at, None).await;
+        let uid: Uuid = made["metadata"]["uid"].as_str().unwrap().parse().unwrap();
+        let (uri, state) = if of_org {
+            let segs = ["state", "organizations", "acme"];
+            (ORG.to_owned(), Key::new("tenancy", segs).unwrap())
+        } else {
+            (delete_of(uid), web_state())
+        };
+        let any = Precondition::None;
+        let freeze = e.store.put(freeze_of(&uri), b"no record".to_vec(), any);
+        let (s, why) = if cut {
+            let deleting = State::Deleting(time::OffsetDateTime::now_utc());
+            let mark = StateKey {
+                uid,
+                state: deleting,
+            };
+            let mark = e.store.put(state, mark.encode().unwrap(), any);
+            mark.await.unwrap();
+            freeze.await.unwrap();
+            e.answer("DELETE", &uri).await
+        } else {
+            let (reached, release) = e.store.pause_after_next_put(state);
+            let meanwhile = async {
+                reached.await.unwrap();
+                freeze.await.unwrap();
+                release.send(()).unwrap();
+            };
+            tokio::join!(e.answer("DELETE", &uri), meanwhile).0
+        };
+        assert_eq!(s, 400, "{why}");
+        assert!(
+            why.ends_with("is frozen by the platform's operator"),
+            "{why}"
+        );
+        let (_, now) = e.call("GET", at, None).await;
+        assert_eq!(now["status"]["phase"], "active", "{at}, cut: {cut}");
+        assert_eq!(now["metadata"]["uid"], json!(uid));
+        e.store.shutdown().await.unwrap();
+    }
+}
+
+/// A freeze that refused a delete's last write and is lifted before the delete asks why: the delete
+/// goes on, and leaves no project `deleting`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_freeze_lifted_during_a_delete_does_not_leave_it_half_done() {
+    let e = Env::with_project().await;
+    let uid = e.web_uid().await;
+    let uri = delete_of(uid);
+    let freeze = freeze_of(&uri);
+    e.set_state(Some(uid), true).await;
+    let any = Precondition::None;
+    let put = e.store.put(freeze.clone(), b"no record".to_vec(), any);
+    put.await.unwrap();
+    // A delete that goes on after its mark asks only once its last write was refused.
+    let (reached, release) = e.store.pause_next_get(freeze.clone());
+    let lift = async {
+        reached.await.unwrap();
+        e.remove(freeze.as_str()).await;
+        release.send(()).unwrap();
+    };
+    let ((s, why), ()) = tokio::join!(e.answer("DELETE", &uri), lift);
+    assert_eq!(s, 200, "{why}");
+    assert_eq!(e.answer("GET", WEB).await.0, 404);
     e.store.shutdown().await.unwrap();
 }
 
