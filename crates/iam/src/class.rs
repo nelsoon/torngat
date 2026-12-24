@@ -34,6 +34,9 @@ impl Permission {
             | Self::IamProvidersDelete
             | Self::IamTagKeysCreate
             | Self::IamTagKeysDelete
+            | Self::PlatformIdentityProvidersCreate
+            | Self::PlatformIdentityProvidersUpdate
+            | Self::PlatformIdentityProvidersDelete
             | Self::PlatformJoinTokensCreate
             | Self::PlatformNodeRegistrationsCreate
             | Self::PlatformTpmSettingsUpdate

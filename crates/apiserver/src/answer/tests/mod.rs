@@ -15,8 +15,8 @@ use torngat_api::compute::Instance;
 use torngat_api::iam::{Node, RoleBinding, RoleName};
 use torngat_api::identity::IdentityProvider;
 use torngat_api::image::{Checksum, Image, ImagePhase};
-use torngat_api::network::Network;
-use torngat_api::storage::Volume;
+use torngat_api::network::{Network, ProviderNetwork};
+use torngat_api::storage::{Volume, VolumeType};
 use torngat_api::tag::TagValue;
 use torngat_api::tenancy::{Organization, Project, State, StateKey};
 use torngat_api::view::samples::{self, MARKERS, paths};
@@ -42,7 +42,7 @@ const GUEST: &[u8] = b"login: ";
 /// The part that is uploaded.
 const PART: &str = "hello";
 /// In each parameter of a path: the names of the samples.
-const NAMES: [(&str, &str); 13] = [
+const NAMES: [(&str, &str); 14] = [
     ("{org}", "acme"),
     ("{project}", "web"),
     ("{provider}", "corp"),

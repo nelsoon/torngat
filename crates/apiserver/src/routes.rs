@@ -577,8 +577,8 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         removals, settings, volume_types,
     };
     use crate::{
-        console, custom_roles, identity_providers, images, networks, role_bindings, roles, storage,
-        tags, tenancy,
+        catalog, console, custom_roles, identity_providers, images, networks, role_bindings, roles,
+        storage, tags, tenancy,
     };
     use Group::*;
     use Verb::*;
@@ -1874,9 +1874,11 @@ mod tests {
                 || r.path == "/v1/orgs/{org}/roles"
                 || r.path == "/v1/orgs/{org}/roles/{role}"
                 || r.path.starts_with("/v1/orgs/{org}/tagKeys")
+                || r.path.starts_with("/v1/orgs/{org}/catalog/")
             {
                 // The organization itself, the collection of its projects, its identity providers,
-                // its own roles and tag keys, the role bindings on it.
+                // its own roles and tag keys, the role bindings on it, the catalog as it is read in
+                // it.
                 Scope::Organization { org: "a-org" }
             } else if r.path == "/v1/orgs/{org}/projects/{project}"
                 || r.path.starts_with("/v1/orgs/{org}/projects/{project}/")
