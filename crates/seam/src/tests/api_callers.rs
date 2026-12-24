@@ -5,9 +5,10 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use serde_json::{Value, json};
 use tempfile::TempDir;
 use torngat_pki::ServerRole;
-use torngat_store::{Condition, Operation, Precondition, Store, Transaction};
+use torngat_store::{Condition, Operation, Precondition, ReadSet, Store, Transaction, Versioned};
 
 use super::scheduling::{Counted, every_operation, put_txn, under};
 use super::{key, n, open, prefix, refused};
@@ -37,7 +38,8 @@ const NODE_FACING: [&str; 10] = [
 ];
 
 /// The customers' caller writes nothing of the platform, and in a keyspace of resources nothing
-/// outside an organization; it reads no node, pool, member, join token nor other setting.
+/// outside an organization; it reads no platform image (but cut, by the test below), node, pool, member,
+/// join token nor other setting.
 #[test]
 fn the_tenant_lists_hold_no_platform_write() {
     let (reads, writes) = (Caller::Tenant.reads(), Caller::Tenant.writes());
@@ -63,6 +65,7 @@ fn the_tenant_lists_hold_no_platform_write() {
         "compute",
         "iam/platform",
         "images",
+        "images/images",
         "network",
         "network/allocations",
         "ops",
@@ -255,6 +258,85 @@ async fn each_caller_gets_only_its_own_server_name() {
     store.shutdown().await.unwrap();
 }
 
+/// The customers' caller gets an image of the platform cut to what its catalog shows, in both forms:
+/// not its source URL nor its node. Every other read of one is refused, and so is a condition on one,
+/// which would tell when it changes. The operators' caller reads it whole.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_customers_caller_reads_a_platform_image_cut() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let given = Arc::new(Counted::default());
+    let (uid, time) = (
+        "0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b",
+        "2026-12-24T10:00:00Z",
+    );
+    let checksum = json!({"sha256": "a".repeat(64)});
+    let whole = json!({
+        "metadata": {
+            "name": "debian", "scope": {"kind": "platform"}, "uid": uid, "generation": 3,
+            "labels": {"hidden": "1"}, "create_time": time, "update_time": time, "delete_time": time,
+        },
+        "spec": {
+            "source": {"url": "https://hidden.example/debian?signature=hidden", "checksum": checksum},
+            "volume_type": "fast", "description": "Debian 13",
+        },
+        "status": {
+            "phase": "ready", "node": "hidden", "node_uid": uid, "download_bytes": 7, "format": "qcow2",
+            "size_bytes": 9, "message": "hidden", "uploaded": true, "progress_time": time,
+        },
+    });
+    let cut = json!({
+        "metadata": {
+            "name": "debian", "scope": {"kind": "platform"}, "uid": uid, "generation": 0,
+            "create_time": time, "delete_time": time,
+        },
+        "spec": {
+            "source": {"checksum": checksum}, "volume_type": "fast", "description": "Debian 13",
+        },
+        "status": {"phase": "ready", "size_bytes": 9},
+    });
+    let (at, images) = (key("images/images/debian"), prefix("images/images"));
+    let put = async |value: Vec<u8>| {
+        let put = store.put(at.clone(), value, Precondition::None);
+        put.await.unwrap()
+    };
+    let revision = put(serde_json::to_vec(&whole).unwrap()).await;
+    let read = |v: &Versioned| {
+        assert_eq!(v.revision, revision);
+        serde_json::from_slice::<Value>(&v.value).unwrap()
+    };
+    let (here, over) = forms(&store, Caller::Tenant, &given).await;
+    for seam in [&here, &over.seam] {
+        assert_eq!(read(&seam.get(&at).await.unwrap().unwrap()), cut);
+        let rows = seam.list(&images, None, 10).await.unwrap();
+        assert_eq!((rows.len(), &rows[0].0), (1, &at));
+        assert_eq!(read(&rows[0].1), cut);
+        assert_eq!(seam.get(&key("images/images/none")).await.unwrap(), None);
+        assert!(refused(seam.list(&prefix("images"), None, 10).await));
+        assert!(refused(seam.watch_any(vec![images.clone()]).await));
+        assert!(refused(
+            seam.read_prefixes(std::slice::from_ref(&images)).await
+        ));
+        for set in [
+            ReadSet::new(vec![at.clone()], vec![]),
+            ReadSet::new(vec![], vec![images.clone()]),
+        ] {
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+            assert!(refused(seam.read_set(set.unwrap(), deadline).await));
+        }
+        let key = at.clone();
+        let on_it = Transaction::new(vec![Condition::Revision { key, revision }], vec![]);
+        assert!(refused(seam.transact(on_it).await));
+    }
+    let operators = here.of_caller(Caller::Platform);
+    assert_eq!(read(&operators.get(&at).await.unwrap().unwrap()), whole);
+    // Nothing of a record that does not decode is told.
+    put(b"{\"spec\": \"hidden\"}".to_vec()).await;
+    assert!(here.get(&at).await.unwrap().unwrap().value.is_empty());
+    drop((over, operators, here));
+    store.shutdown().await.unwrap();
+}
+
 /// Each prefix of a caller's lists passes in both forms, and what is off them is refused for every
 /// kind of read and write. A key of the list of deletes is deleted, alone and in a transaction, and
 /// never put.
@@ -276,7 +358,7 @@ async fn a_side_of_the_api_reads_and_writes_only_its_lists() {
                 "ops/operations/platform/o1",
                 "tenancy/requests/organizations/r1",
             ][..],
-            &["images/images/debian", "platform/volumetypes/fast"][..],
+            &["platform/volumetypes/fast"][..],
         ),
         (
             Caller::Platform,

@@ -58,6 +58,7 @@ pub mod heard;
 pub mod holds;
 mod on_node;
 pub mod operations;
+mod platform_images;
 pub mod project_key;
 pub mod relay;
 mod remove_instance;
@@ -366,19 +367,19 @@ pub const SCHEDULING_WRITES: List = List {
     but: &[],
 };
 
-/// What the customers' API may read (#571): what is under an organization, and of the platform what
-/// its catalog shows (`/v1/orgs/{org}/catalog`, Q571 a: the platform's images, volume types and
-/// provider networks), the limits of an image, and the administrator keys while its listener takes
-/// one. No node, no pool, no member, no join token, no other setting, and not what the creates of organizations asked (`tenancy/requests`). The
-/// operator's freezes (`holds/orgs`, #552) too: no project is deleted while one is on it. A read
-/// off it is refused, so a customers' route that needs more is seen in its test, and the list is not
-/// widened for it without the owner.
+/// What the customers' API may read (#571): what is under an organization, and of the platform the
+/// volume types and provider networks customers use, the limits of an image, and the administrator
+/// keys while its listener takes one. No node, no pool, no member, no join token, no other setting,
+/// and not what the creates of organizations asked (`tenancy/requests`). A platform image it reads cut
+/// to what the catalog shows, by a get and a list alone ([`platform_images`]). The operator's freezes
+/// (`holds/orgs`, #552) too: no project is deleted while one is on it. A read off it is refused, so a
+/// customers' route that needs more is seen in its test, and the list is not widened for it without
+/// the owner.
 pub const TENANT_READS: List = List {
     allowed: &[
         "compute/orgs",
         "iam/gone/orgs",
         "iam/orgs",
-        "images/images",
         "images/orgs",
         "network/orgs",
         "ops/operations/orgs",
@@ -955,10 +956,14 @@ impl Seam {
             .map_err(OpError::Store)
     }
 
-    /// `Get`: as [`Store::get`].
+    /// `Get`: as [`Store::get`]; an image of the platform is cut for the customers' caller
+    /// ([`platform_images`]), here and in [`Seam::list`].
     pub async fn get(&self, key: &Key) -> Result<Option<Versioned>, StoreError> {
         match &self.form {
             Form::Here(h) => {
+                if platform_images::cut(self.caller, key.as_str()) {
+                    return Ok(h.store.get(key).await?.map(platform_images::shown));
+                }
                 self.may_read_key(key)?;
                 h.store.get(key).await
             }
@@ -975,6 +980,13 @@ impl Seam {
     ) -> Result<Rows, StoreError> {
         match &self.form {
             Form::Here(h) => {
+                if platform_images::cut(self.caller, prefix.as_str()) {
+                    let rows = h.store.list(prefix, start_after, limit).await?;
+                    let cut = rows
+                        .into_iter()
+                        .map(|(k, v)| (k, platform_images::shown(v)));
+                    return Ok(cut.collect());
+                }
                 self.may_read_prefix(prefix)?;
                 h.store.list(prefix, start_after, limit).await
             }
