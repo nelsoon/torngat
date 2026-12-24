@@ -2477,8 +2477,10 @@ async fn nothing_is_completed_from_a_view_that_is_not_settled_or_of_another_lead
 async fn an_unknown_answer_to_a_completion_does_not_unsettle_the_view() {
     let (_dir, s) = store().await;
     let ctl = controller_of(s.with_timeouts(Duration::from_secs(60), Duration::from_millis(300)));
+    // Only the pass whose write is held has to meet the short limit.
+    let steady = unhurried(&ctl);
     assert_eq!(
-        loop_pass(&ctl, Instant::now()).await.unwrap(),
+        loop_pass_on(&steady, Instant::now()).await.unwrap(),
         0,
         "the view"
     );
@@ -2496,7 +2498,7 @@ async fn an_unknown_answer_to_a_completion_does_not_unsettle_the_view() {
         assert!(tokio::time::Instant::now() < by, "the late write landed");
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(loop_pass(&ctl, Instant::now()).await.unwrap(), 0);
+    assert_eq!(loop_pass_on(&steady, Instant::now()).await.unwrap(), 0);
     assert_eq!(settles(&ctl, Why::First).await, 1, "no view built again");
     assert_eq!(settles(&ctl, Why::Unknown).await, 0);
     ctl.store.shutdown().await.unwrap();
