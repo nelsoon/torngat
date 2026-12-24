@@ -670,6 +670,8 @@ async fn compute_given_back_starts_what_was_held() {
 struct Seen {
     /// The names of the instances of its last pass.
     last: Option<Vec<String>>,
+    /// While set, its passes are not done.
+    refuses: bool,
     /// Its tables emptied since that pass.
     cleared: bool,
     /// Emptyings asked for.
@@ -700,7 +702,7 @@ impl torngat_agent::net::Network for Recording {
         instances: &[torngat_api::compute::Instance],
         _: &torngat_api::network::NodeNetworks,
         _: &torngat_agent::metadata::Guests,
-    ) {
+    ) -> bool {
         let mut seen = self.0.lock().unwrap();
         seen.last = Some(
             instances
@@ -709,6 +711,7 @@ impl torngat_agent::net::Network for Recording {
                 .collect(),
         );
         seen.cleared = false;
+        !seen.refuses
     }
 
     async fn clear(&mut self) -> Result<(), String> {
@@ -927,6 +930,35 @@ async fn an_unassigned_instance_that_does_not_stop_keeps_its_interfaces() {
     assert_eq!(g.runtime.running().await, [uid]);
     assert_eq!(g.runtime.starts(other), 0);
     g.shows(&[]).await;
+    running.abort();
+    g.e.store.shutdown().await.unwrap();
+}
+
+/// The names of an instance that was stopped stay taken until the datapath has removed its ports:
+/// another whose uid ends alike is not started before, in the same pass or while that fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_names_of_a_stopped_instance_stay_taken_until_the_datapath_is_done() {
+    let g = Guests::new().await;
+    // The one that runs comes before the other in a pass, by name and by uid.
+    let later = uuid::Uuid::now_v7();
+    let first = g.twin("vm-1", later).await;
+    let running = g.agent();
+    in_phase(&g.api, "vm-1", "running").await;
+    assert_eq!(g.twin("vm-2", first).await, later);
+    in_phase(&g.api, "vm-2", "failed").await;
+
+    g.datapath.0.lock().unwrap().refuses = true;
+    power(&g.api, "vm-1", "stopped").await;
+    in_phase(&g.api, "vm-1", "stopped").await;
+    tokio::time::sleep(torngat_agent::STORAGE_RETRY + Duration::from_secs(2)).await;
+    assert_eq!(g.runtime.starts(later), 0, "started with the other's ports");
+    let vm = in_phase(&g.api, "vm-2", "failed").await;
+    let why = vm["status"]["message"].as_str();
+    assert_eq!(why, Some(torngat_agent::runtime::INTERFACES_TAKEN));
+
+    g.datapath.0.lock().unwrap().refuses = false;
+    g.started(later, 1).await;
+    in_phase(&g.api, "vm-2", "running").await;
     running.abort();
     g.e.store.shutdown().await.unwrap();
 }

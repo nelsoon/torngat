@@ -492,12 +492,13 @@ impl Host for System {
 
 /// The networks side of the agent: what it does with the node's networks each pass.
 pub trait Network: Send {
+    /// Whether all of it was done: then nothing is left of the ports of instances that do not run.
     fn apply(
         &mut self,
         instances: &[Instance],
         nets: &NodeNetworks,
         guests: &Guests,
-    ) -> impl Future<Output = ()> + Send;
+    ) -> impl Future<Output = bool> + Send;
 
     /// Empties what the datapath keeps of instances for the processes that serve them (the DHCP
     /// leases, the metadata table with its user data), whatever was written before and by whom:
@@ -512,15 +513,23 @@ pub trait Network: Send {
 pub struct Off;
 
 impl Network for Off {
-    async fn apply(&mut self, _: &[Instance], _: &NodeNetworks, _: &Guests) {}
+    async fn apply(&mut self, _: &[Instance], _: &NodeNetworks, _: &Guests) -> bool {
+        true
+    }
 }
 
 /// The datapath of a node by its roles ([`crate::roles`]): `None` on a node without `compute`,
 /// which constructs none and touches nothing.
 impl<N: Network> Network for Option<N> {
-    async fn apply(&mut self, instances: &[Instance], nets: &NodeNetworks, guests: &Guests) {
-        if let Some(n) = self {
-            n.apply(instances, nets, guests).await;
+    async fn apply(
+        &mut self,
+        instances: &[Instance],
+        nets: &NodeNetworks,
+        guests: &Guests,
+    ) -> bool {
+        match self {
+            Some(n) => n.apply(instances, nets, guests).await,
+            None => true,
         }
     }
 
@@ -540,6 +549,8 @@ pub struct Ovs<H> {
     exe: Option<PathBuf>,
     /// The bridge and DHCP port were set up (again after any error).
     based: bool,
+    /// The last pass failed.
+    failed: bool,
     /// The last leases written: only changes are. Flows are replaced every pass (a diff for
     /// OVS): a restarted switch gets them back.
     leases: Option<Vec<u8>>,
@@ -559,6 +570,7 @@ impl<H: Host> Ovs<H> {
             host,
             exe,
             based: false,
+            failed: false,
             leases: None,
             dhcp_started: false,
             meta: None,
@@ -730,8 +742,9 @@ impl<H: Host> Ovs<H> {
         guests: &Guests,
     ) -> Result<(), String> {
         let any = instances.iter().any(|i| !i.status.interfaces.is_empty());
-        // A node that never had an instance network sets nothing up.
-        if !any && !self.based {
+        // A node that never had an instance network sets nothing up. One whose last pass failed
+        // may have ports left.
+        if !any && !self.based && !self.failed {
             return Ok(());
         }
         self.base().await?;
@@ -1307,8 +1320,15 @@ pub fn dhcp_confinement() -> Vec<String> {
 }
 
 impl<H: Host> Network for Ovs<H> {
-    async fn apply(&mut self, instances: &[Instance], nets: &NodeNetworks, guests: &Guests) {
-        if let Err(e) = self.reconcile(instances, nets, guests).await {
+    async fn apply(
+        &mut self,
+        instances: &[Instance],
+        nets: &NodeNetworks,
+        guests: &Guests,
+    ) -> bool {
+        let done = self.reconcile(instances, nets, guests).await;
+        self.failed = done.is_err();
+        if let Err(e) = done {
             tracing::warn!(error = %e, "networks not set up");
             // Set again on the next pass.
             self.based = false;
@@ -1316,6 +1336,7 @@ impl<H: Host> Network for Ovs<H> {
             self.leases = None;
             self.meta = None;
         }
+        !self.failed
     }
 
     /// Writes empty leases and an empty table over those that exist, whatever this agent wrote
@@ -1601,6 +1622,19 @@ mod tests {
         let bridge =
             format!("{VSCTL} --may-exist add-br {BRIDGE} -- set Bridge {BRIDGE} fail-mode=secure");
         assert_eq!(*ovs.host.asked.lock().unwrap(), [bridge]);
+    }
+
+    /// A pass that failed is not done until a later one went through, also once no instance has a
+    /// network: ports may be left. A node that never had one has nothing to do.
+    #[tokio::test]
+    async fn a_failed_pass_is_tried_again_without_instances() {
+        let nets = NodeNetworks::default();
+        let mut ovs = Ovs::new(Files::default(), None);
+        assert!(ovs.apply(&[], &nets, &Guests::default()).await);
+        ovs.based = true;
+        for _ in 0..2 {
+            assert!(!ovs.apply(&[], &nets, &Guests::default()).await);
+        }
     }
 
     /// Emptying the tables, as the node stops running its instance side: those left by an earlier

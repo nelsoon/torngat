@@ -1351,10 +1351,17 @@ struct KeptState {
     roles: std::sync::Mutex<KeptRoles>,
     /// The operator's freezes, as the node was last told them ([`holds`]).
     holds: std::sync::Mutex<holds::Holds>,
+    /// Whose ports the switch may hold ([`Ports`]).
+    ports: std::sync::Mutex<Ports>,
     /// The forced sweeps of its guests, for a removal of `compute` ([`sweep`]): a task of this
     /// run of the agent, whatever its sessions do.
     sweeps: sweep::Sweeps,
 }
+
+/// The instances whose ports the switch may hold, across sessions: each that ran since the last
+/// pass of the datapath that was done, and whether it still runs. One that ends leaves its ports'
+/// records to that pass: until then no other starts with their names ([`reconcile`]).
+type Ports = BTreeMap<Uuid, bool>;
 
 /// What the node keeps of its roles across sessions.
 #[derive(Debug, Default)]
@@ -1498,6 +1505,7 @@ impl Kept {
             controllers: Default::default(),
             roles: Default::default(),
             holds: Default::default(),
+            ports: Default::default(),
             sweeps: sweep::Sweeps::new(sweeper),
         }))
     }
@@ -2848,7 +2856,8 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     let restarting = leaving;
                     let held = || restarting || kept.holds_starts();
                     let begin = || if restarting { None } else { kept.begin_start() };
-                    waiting = reconcile(&mut client, runtime, &v.instances, disks, &mut reported, held, begin, &mut taken, &mut holdback).await?;
+                    let standing = |scope: &Scope| v.holds.standing(&kept.holds(), scope);
+                    waiting = reconcile(&mut client, runtime, &v.instances, disks, &mut reported, standing, held, begin, &kept.0.ports, &mut taken, &mut holdback).await?;
                     // Its last instance gone (forgotten) on a node without `compute`: the agent
                     // starts again without its guest paths, after the network pass below.
                     restart = cfg.follow.is_some() && kept.must_restart(runtime);
@@ -2868,7 +2877,9 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     } else {
                         std::borrow::Cow::Owned(v.instances.iter().filter(own).cloned().collect())
                     };
-                    network.apply(&instances, n, &guests).await;
+                    if network.apply(&instances, n, &guests).await {
+                        locked(&kept.0.ports).retain(|_, up| *up);
+                    }
                 }
                 if restart {
                     if left(network, kept).await {
@@ -3188,6 +3199,12 @@ async fn stop<R: Runtime>(runtime: &R, uid: Uuid) -> Result<(), String> {
     result
 }
 
+fn locked(ports: &std::sync::Mutex<Ports>) -> std::sync::MutexGuard<'_, Ports> {
+    ports
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// Stops the frozen ones of `instances` together, at most [`holds::STOPS_AT_ONCE`] at a time: how
 /// each stop ended. `standing` is asked again just before each stop.
 async fn stop_frozen<R: Runtime>(
@@ -3224,9 +3241,11 @@ async fn stop_frozen<R: Runtime>(
 /// Two instances whose uids end alike have the same names for their interfaces
 /// ([`net::same_ports`]): one that runs keeps them, assigned or not, and the other is not started
 /// ([`crate::runtime::INTERFACES_TAKEN`]). While neither runs, the one that has run here goes
-/// first. `taken` is left with the assigned instances whose interfaces are another's that runs:
-/// they stay out of the datapath, which would put that one's port on their network. It is left
-/// `None` when the runtime could not say what runs and two assigned ones have the same names.
+/// first, unless it is frozen. The names of one that ended or was stopped stay taken until the
+/// datapath's next pass has removed its ports (`ports`, [`Ports`]). `taken` is left with the
+/// assigned instances whose interfaces are another's that runs: they stay out of the datapath,
+/// which would put that one's port on their network. It is left `None` when the runtime could not
+/// say what runs and two assigned ones have the same names.
 ///
 /// A report is sent only as `holdback` allows ([`budget`]); one the controller refuses for its
 /// write budget is sent again, at its latest state, by a later pass. Starts and stops never wait
@@ -3242,6 +3261,7 @@ pub async fn reconcile<'s, R: Runtime>(
     standing: impl Fn(&Scope) -> holds::Standing,
     held: impl Fn() -> bool,
     begin: impl Fn() -> Option<sweep::Begun<'s>>,
+    ports: &std::sync::Mutex<Ports>,
     taken: &mut Option<BTreeSet<Uuid>>,
     holdback: &mut budget::HeldBack,
 ) -> Result<bool, AgentError> {
@@ -3255,6 +3275,7 @@ pub async fn reconcile<'s, R: Runtime>(
     let mut keep = wanted.clone();
     // What runs, as this pass starts and stops instances.
     let mut up = running.clone();
+    locked(ports).extend(running.iter().map(|u| (*u, true)));
     for uid in running.difference(&wanted) {
         if let Err(e) = runtime.stop(*uid).await {
             tracing::warn!(%uid, error = %e, "failed to stop unassigned instance");
@@ -3276,21 +3297,21 @@ pub async fn reconcile<'s, R: Runtime>(
         Some(_) => PowerState::Stopped,
         None => i.spec.power_state,
     };
-    // The instance that has the names of `uid`'s interfaces: one that runs, or one to be started
-    // that has run here, when `uid` has not.
-    let holder = |uid: Uuid, up: &BTreeSet<Uuid>| {
+    let is_frozen = |i: &Instance| standing(&i.metadata.scope) == holds::Standing::Frozen;
+    // The instance that has the names of `uid`'s interfaces: one that runs or whose ports may be
+    // there, or one to be started that has run here, when `uid` has not.
+    let holder = |uid: Uuid| {
         let mut to_start = assigned
             .iter()
             .filter(|i| power(i) == PowerState::Running)
             .map(|i| i.metadata.uid);
-        up.iter()
-            .copied()
-            .find(|o| net::same_ports(*o, uid))
-            .or_else(|| {
-                to_start.find(|o| {
-                    net::same_ports(*o, uid) && runtime.keeps_state(*o) && !runtime.keeps_state(uid)
-                })
+        let ports = locked(ports);
+        let there = ports.keys().copied().find(|o| net::same_ports(*o, uid));
+        there.or_else(|| {
+            to_start.find(|o| {
+                net::same_ports(*o, uid) && runtime.keeps_state(*o) && !runtime.keeps_state(uid)
             })
+        })
     };
     for inst in assigned {
         let uid = inst.metadata.uid;
@@ -3316,7 +3337,12 @@ pub async fn reconcile<'s, R: Runtime>(
             PowerState::Running if held() => {
                 ("failed", crate::runtime::COMPUTE_BEING_REMOVED.to_owned())
             }
-            PowerState::Running if let Some(other) = holder(uid, &up) => {
+            // The view that follows has it.
+            PowerState::Running if stands == holds::Standing::Superseded => continue,
+            PowerState::Running if stands == holds::Standing::Unknown => {
+                ("starting", holds::NOT_TOLD.to_owned())
+            }
+            PowerState::Running if let Some(other) = holder(uid) => {
                 tracing::warn!(%uid, %other,
                     "instance not started: another has the names of its interfaces");
                 waiting = true;
@@ -3338,6 +3364,7 @@ pub async fn reconcile<'s, R: Runtime>(
                         match started {
                             Ok(()) => {
                                 up.insert(uid);
+                                locked(ports).insert(uid, true);
                                 ("running", String::new())
                             }
                             Err(e) => {
@@ -3418,6 +3445,9 @@ pub async fn reconcile<'s, R: Runtime>(
             }
             Err(s) => return Err(s.into()),
         }
+    }
+    for (uid, runs) in locked(ports).iter_mut() {
+        *runs = up.contains(uid) || unsettled;
     }
     let alike = |of: &BTreeSet<Uuid>, u: Uuid| of.iter().any(|o| net::same_ports(*o, u));
     // One unit that does not answer is still listed: only a list that failed says nothing.
