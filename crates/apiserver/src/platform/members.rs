@@ -543,7 +543,7 @@ async fn write_spec(
             .await
     } else {
         let change = super::nodes::compute_change(st, &name, had).await?;
-        super::nodes::role_write(st, key, value, rev, change).await?
+        super::nodes::role_write(st, &st.seam, key, value, rev, change).await?
     };
     match written {
         Ok(_) => Ok(true),

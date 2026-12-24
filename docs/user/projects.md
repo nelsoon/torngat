@@ -26,9 +26,9 @@ tests.
 |---|---|
 | Create | `POST /v1/orgs/{org}/projects?project_id={name}` |
 | List, read | `GET /v1/orgs/{org}/projects`, `GET /v1/orgs/{org}/projects/{name}` |
-| Change | `PATCH /v1/orgs/{org}/projects/{name}` with `etag` and `spec` |
+| Change | `PATCH /v1/orgs/{org}/projects/{name}` with what changes |
 | Delete | `DELETE /v1/orgs/{org}/projects/{name}?uid={uid}` |
-| Read, change your organization | `GET /v1/orgs/{org}`, `PATCH /v1/orgs/{org}` with `etag` and `spec` |
+| Read, change your organization | `GET /v1/orgs/{org}`, `PATCH /v1/orgs/{org}` with what changes |
 
 To create one:
 
@@ -50,8 +50,8 @@ torngat project delete acme/web
   does not exist, it answers `404 NOT_FOUND`.
 - Make the project before what is in it: creating an instance, a volume, an image or a network in a project that does not
   exist answers `404 NOT_FOUND`, naming the project. So does listing them there.
-- A `PATCH` replaces the whole `spec`: read the project, change its `spec`, and send it back with the `metadata.etag` you
-  read. A text you leave out becomes empty. `409 ABORTED` means that it changed since: read it again.
+- A `PATCH` holds only what changes: a text you leave out stays, and `""` empties one. See
+  [Changing an object](README.md#changing-an-object).
 - `status.phase` is `active`, or `deleting` while the project is being deleted. `status.ancestors`, in the answer when you read one project, lists the folders above it: always
   empty for now.
 - A list has 100 projects a page, or `page_size` (at most 1000). While the answer has a `next_page_token`, ask again with
@@ -69,7 +69,7 @@ the project stays as it was. An instance or a volume that is still being deleted
   it is removed yet), send the same delete again, with the `uid`. `404 NOT_FOUND` then means that it was done. `403 PERMISSION_DENIED`
   after a delete you sent can mean the same, when your role was on the project alone and went with it: an `admin` of the
   organization can send it again. Until then the project
-  may stay `deleting`: nothing can be created in it, and what is in it can still be deleted.
+  may stay `deleting`: nothing can be created or changed in it, and what is in it can still be deleted.
 - There is no undo. The project's operations can no longer be read, and what the platform kept of the creates sent with a
   `request_id` is removed.
 - The name is free again. A project made with it is a new, empty one, with another `uid`, in which no `request_id` was used

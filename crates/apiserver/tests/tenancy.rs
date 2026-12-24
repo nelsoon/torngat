@@ -157,10 +157,17 @@ async fn an_organization_and_a_project_are_made_read_listed_and_changed() {
 
         let change = json!({
             "etag": meta["etag"],
-            "metadata": {"uid": sent},
             "spec": {"display_name": "Acme", "description": ""},
-            "status": {"phase": "deleting"},
         });
+        for (field, value) in [
+            ("metadata", json!({"uid": sent})),
+            ("status", json!({"phase": "deleting"})),
+        ] {
+            let mut forged = change.clone();
+            forged[field] = value;
+            let (s, status, _) = e.refused("PATCH", &paths[0], forged).await;
+            assert_eq!((s, status.as_str()), (400, "INVALID_ARGUMENT"));
+        }
         let changed = e.ok("PATCH", &paths[0], Some(change.clone())).await;
         assert_eq!(changed["metadata"]["uid"], meta["uid"]);
         assert_eq!(changed["metadata"]["generation"], 2);
@@ -177,8 +184,9 @@ async fn an_organization_and_a_project_are_made_read_listed_and_changed() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A create writes the record, without a status, and the state key, in one write; a change leaves
-/// the state key at its revision.
+/// A create writes the record, without a status, and the state key, in one write; a change of an
+/// organization leaves the state key at its revision, and one of a project, whose record is read for
+/// each decision about it, writes it again as it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_create_writes_the_record_and_the_state_key_in_one_write() {
     let e = Env::new().await;
@@ -220,7 +228,10 @@ async fn a_create_writes_the_record_and_the_state_key_in_one_write() {
         e.ok("PATCH", path, Some(change)).await;
     }
     let after = e.stored().await;
-    assert!(after.contains(&org_state) && after.contains(&web_state));
+    assert!(after.contains(&org_state), "{after:?}");
+    let web_after = after.iter().find(|(k, ..)| *k == web_state.0).unwrap();
+    assert_eq!((&web_after.0, &web_after.2), (&web_state.0, &web_state.2));
+    assert!(web_after.1 > web_state.1, "{after:?}");
     e.store.shutdown().await.unwrap();
 }
 

@@ -5,7 +5,7 @@
 
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use serde::Deserialize;
 use time::OffsetDateTime;
 use torngat_api::Name;
@@ -15,6 +15,7 @@ use torngat_api::registration::{
 use torngat_store::{Condition, Key, Operation, Precondition, Prefix, StoreError, Transaction};
 
 use super::nodes::identity_key;
+use crate::auth::Authorized;
 use crate::handlers::{ListQuery, ListResponse, body, name, node_key, query};
 use crate::{ApiError, AppState};
 
@@ -44,7 +45,7 @@ const NODE_CONDITION: usize = 1;
 /// a member of the store), none included; labels as every object's; the identity fields refused,
 /// not in this release.
 pub async fn create_node_registration(
-    State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     q: Result<Query<CreateQuery>, QueryRejection>,
     b: Result<Json<CreateNodeRegistrationRequest>, JsonRejection>,
 ) -> Result<Json<NodeRegistrationInfo>, ApiError> {
@@ -66,7 +67,7 @@ pub async fn create_node_registration(
             value: serde_json::to_vec(&r)?,
         }],
     );
-    match st.seam.transact(txn).await {
+    match by.transact(txn).await {
         Ok(_) => {}
         Err(StoreError::ConditionFailed { failed })
             if failed
@@ -143,13 +144,13 @@ pub async fn get_node_registration(
 /// Deletes a registration, whether it can be read or not, as it was read.
 pub async fn delete_node_registration(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     Path(node): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let n = name("node", &node)?;
     let k = key(&n)?;
     let v = st.seam.get(&k).await?.ok_or_else(|| not_found(&n))?;
-    st.seam
-        .delete(k, Precondition::Revision(v.revision))
+    by.delete(k, Precondition::Revision(v.revision))
         .await
         .map_err(|e| match e {
             StoreError::PreconditionFailed { current: None } => not_found(&n),

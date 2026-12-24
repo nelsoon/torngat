@@ -11,7 +11,7 @@ use torngat_api::Name;
 
 use crate::Cli;
 use crate::common::{
-    answer, org_and_project, parse, parse_name, patch_spec, print_json, show_list,
+    answer, org_and_project, parse, parse_name, patch_read, print_json, show_list,
 };
 use crate::http::{ApiError, Client};
 use crate::input::{holds_private_key, path_arg};
@@ -280,18 +280,20 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), 
             if fields.is_empty() && !new_keys {
                 return Err("nothing to change: give at least one option".into());
             }
+            let given: serde_json::Map<_, _> =
+                fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
             // Of the last try: the one made.
             let taken_back = Cell::new(false);
-            patch_spec(c, &one.path(), |spec| {
-                let stored = spec["tokens_not_before"].as_str();
-                taken_back.set(is_earlier(tokens_not_before.as_deref(), stored));
-                for (field, value) in &fields {
-                    spec[*field] = value.clone();
-                }
+            patch_read(c, &one.path(), |read| {
+                let stored = &read["spec"];
+                let time = stored["tokens_not_before"].as_str();
+                taken_back.set(is_earlier(tokens_not_before.as_deref(), time));
+                let mut spec = given.clone();
                 if *new_keys {
-                    let now = spec["keys_generation"].as_u64().unwrap_or(0);
-                    spec["keys_generation"] = json!(now.wrapping_add(1));
+                    let now = stored["keys_generation"].as_u64().unwrap_or(0);
+                    spec.insert("keys_generation".into(), json!(now.wrapping_add(1)));
                 }
+                json!({"spec": spec})
             })
             .await?;
             if taken_back.get() {

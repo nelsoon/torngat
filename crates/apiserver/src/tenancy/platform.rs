@@ -261,7 +261,9 @@ mod tests {
         assert_eq!(ensure_platform_organization(&store).await.unwrap(), PutBack);
         assert_eq!(stored().await, whole);
         let st = crate::testing::state(&store, dir.path());
-        let ended = crate::tenancy::delete::end(&st, &of(), uid, marked).await;
+        let by = crate::auth::proof::let_in(&st, &Scope::Platform).await;
+        let by = by.unwrap().finishing();
+        let ended = crate::tenancy::delete::end(&by, &of(), uid, marked).await;
         let failed = matches!(ended, Ok(Err(StoreError::ConditionFailed { .. })));
         assert!(failed, "the old delete ended it");
         assert_eq!(stored().await, whole);

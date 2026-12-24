@@ -55,6 +55,7 @@ use torngat_seam::{EndWait, OpError};
 use super::admin_keys::author;
 use super::members::{logged, member_err, nodes};
 use super::node_records::NodeRecords;
+use crate::auth::Authorized;
 use crate::handlers::{body, name, node_key, query};
 use crate::{ApiError, AppState};
 
@@ -70,7 +71,7 @@ pub(crate) const WITHDRAW: &str = ":withdrawForce";
 pub(crate) async fn post_node(
     State(st): State<AppState>,
     Path(path): Path<String>,
-    Extension(by): Extension<Principal>,
+    Extension(by): Extension<Authorized>,
     req: Request,
 ) -> Response {
     if let Some(node) = path.strip_suffix(WITHDRAW) {
@@ -117,10 +118,10 @@ pub(crate) async fn post_member(
 async fn force_remove_role(
     st: &AppState,
     node: &str,
-    by: Principal,
+    authorized: Authorized,
     b: Result<Json<ForceRemoveRole>, JsonRejection>,
 ) -> Result<Json<RoleRemoval>, ApiError> {
-    let by = author(&by)?;
+    let by = author(authorized.principal())?;
     let n = name("node", node)?;
     let req = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
@@ -142,7 +143,8 @@ async fn force_remove_role(
         }
         _ => {
             let wait = req.wait_seconds.unwrap_or(FORCE_WAIT_DEFAULT_SECONDS);
-            force_compute(st, &n, req.number.unwrap_or_default(), wait, by).await
+            let number = req.number.unwrap_or_default();
+            force_compute(st, &n, number, wait, &authorized, by).await
         }
     }
 }
@@ -152,12 +154,12 @@ async fn force_remove_role(
 /// not apply to it. The record the change left, and whether `step` gave one at the last read (the
 /// request applied to the record as it was then). A record that cannot be read decides nothing.
 async fn compute_step(
-    st: &AppState,
+    by: &Authorized,
     n: &Name,
     step: impl Fn(&Removal) -> Option<Removal>,
 ) -> Result<(Option<Removal>, bool), ApiError> {
     let applied = AtomicBool::new(false);
-    let r = removal::change(&st.seam, n, Role::Compute, |last| {
+    let r = removal::change(by, n, Role::Compute, |last| {
         let next = last.and_then(&step);
         applied.store(next.is_some(), Ordering::Relaxed);
         next
@@ -200,6 +202,7 @@ async fn force_compute(
     n: &Name,
     number: u64,
     wait_seconds: u64,
+    authorized: &Authorized,
     (by_name, by): (&Name, AdminFingerprint),
 ) -> Result<Json<RoleRemoval>, ApiError> {
     // A node that holds `compute` again has nothing to force: its removal is ended `cancelled`
@@ -226,7 +229,7 @@ async fn force_compute(
     let wait = i64::try_from(wait_seconds)
         .map(Duration::seconds)
         .map_err(|_| ApiError::InvalidArgument("`wait_seconds` is out of range".into()))?;
-    let (r, applied) = compute_step(st, n, |l| {
+    let (r, applied) = compute_step(authorized, n, |l| {
         (l.number == number && !l.is_over() && l.force_started.is_none())
             .then(|| l.with_force(now, Some(by), wait))
             .flatten()
@@ -253,7 +256,7 @@ async fn force_compute(
 async fn withdraw_force(
     st: &AppState,
     node: &str,
-    by: Principal,
+    authorized: Authorized,
     b: Result<Json<WithdrawForce>, JsonRejection>,
 ) -> Result<Json<RoleRemoval>, ApiError> {
     let n = name("node", node)?;
@@ -262,8 +265,8 @@ async fn withdraw_force(
     if st.seam.get(&node_key(&n)?).await?.is_none() {
         return Err(ApiError::NotFound(format!("platform/nodes/{n}")));
     }
-    let number = req.number;
-    let (r, applied) = compute_step(st, &n, |l| {
+    let (number, by) = (req.number, authorized.principal());
+    let (r, applied) = compute_step(&authorized, &n, |l| {
         (l.number == number && l.force_waits()).then(|| l.without_force())
     })
     .await?;
@@ -611,11 +614,12 @@ mod tests {
         let store = crate::testing::open_store(dir.path()).await;
         let st = crate::testing::state(&store, dir.path());
         let app = || crate::testing::service_account(1);
+        let let_in = || Authorized::of(&st, app());
         let member = sent(json!({"role": "controller", "member": 2}));
         let compute = sent(json!({"role": "compute", "number": 1}));
         for refused in [
-            force_remove_role(&st, "n1", app(), member).await,
-            force_remove_role(&st, "n1", app(), compute).await,
+            force_remove_role(&st, "n1", let_in(), member).await,
+            force_remove_role(&st, "n1", let_in(), compute).await,
             forget(&st, "n1", app(), sent(json!({"member": 2}))).await,
         ] {
             let e = refused.unwrap_err();
@@ -625,7 +629,7 @@ mod tests {
         let withdrawn = withdraw_force(
             &st,
             "n1",
-            app(),
+            let_in(),
             sent(json!({"role": "compute", "number": 1})),
         )
         .await;

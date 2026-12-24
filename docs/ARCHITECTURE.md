@@ -35,9 +35,13 @@ revision, base64url in quotes. It is opaque by contract, not hidden: anyone can 
 it carries no authority (the server only compares it with what it stores). No raw store
 revision is part of the API contract, so the token's format can change behind a new version. A
 token of another cluster (one from before a restore) or of an older write is refused (`409`), one
-that does not decode is a bad request. An update without an etag is read-modify-write: when its
-compare-and-swap loses to a status the platform wrote, it reads the object again and retries, a
-bounded number of times (`CAS_RETRIES`); a spec or labels changed in between are refused (`409`).
+that does not decode is a bad request. An update is a JSON merge patch of `labels` and `spec` (RFC 7396,
+`crates/apiserver/src/merge.rs`), applied in one place for every kind (`crud::update_object`) to the object as
+stored; the result is what `validate()` and the kind's own rules check. The type of the spec says which fields there
+are, at every depth, and which can be cleared: there is no list beside it. Without an etag, when the
+compare-and-swap loses to another write, the platform's or a client's, the object is read again and the patch applied
+and checked again on it, a bounded number of times (`CAS_RETRIES`); an object made again under the name is refused
+(`409`). A create still checks for unknown fields at the top of its `spec` only.
 
 What a tenant may read of an instance, a volume, an image or a network, and of its organization,
 folders, projects and identity providers, is a type of its own, a view (`api/src/view.rs`): it lists the fields shown,
@@ -50,6 +54,13 @@ declared with one does not compile into the route table, and one that answers a 
 fails a test. A handler makes the view from the stored object at its end (`Show`). A test sends a
 request to every one of these routes, on stored objects with every field set, and holds the answers,
 the pages and the errors against the pinned lists (`answer/tests/mod.rs`): a new route needs its request there.
+
+What the platform has for every tenant is read in the catalog of an organization,
+`GET /v1/orgs/{org}/catalog/{images,volumeTypes,networks}` (`crates/apiserver/src/catalog.rs`), by whoever may read the
+organization (`tenancy.organizations.get`, in every predefined role of a tenant), and is the same in each.
+Its items are types of their own (`api/src/view/catalog.rs`) with less than a view: what a tenant chooses by. What a tenant
+could not use now (an image that is not ready, a provider network not open to projects, anything being deleted) is
+answered as if it did not exist, and a list reads on over it, so no page or token tells of it.
 
 The operator reads where every project's objects are with
 `GET /v1/platform/placement/{instances,volumes,images}` (`crates/apiserver/src/platform/placement.rs`; permission
@@ -73,10 +84,11 @@ organization, this one included. In the keyspace `tenancy`:
 | `state/organizations/<org>`, `state/orgs/<org>/projects/<project>` | its *state key*: the uid of the object that has the name, and whether it is being deleted or, an organization, gone |
 | `requests/organizations/<request id>` | what an organization's create with this id asked (name, spec, labels) and the uid it got; it goes with the organization |
 
-A create writes them in one transaction, on the condition that none is there; a change writes the object only.
-So a state key's revision names one object in one state, and a write in an organization or project, or on one, is
-conditioned on the revision that the API's gate read for the request (`Authorized::within`, `transact_within`; `tenancy::resolve`
-reads it again only when the write has to be tried again): it lands in that object while it is not being deleted, or nowhere. The status is computed at each read from the state key. A state key that cannot be read, or
+A create writes them in one transaction, on the condition that none is there; a change of an organization writes the object only, a change of a project also its state key, as it is,
+since its record is read for each decision about it.
+So a state key's revision names one object in one state, as one decision read it, and every write for a request is
+conditioned on the revisions that its decision was made from (below, "What a decision reads"; `Authorized::within`,
+`transact_within`): it lands in that object while it is not being deleted, or nowhere. The status is computed at each read from the state key. A state key that cannot be read, or
 that does not agree with its object, answers `503`, never "free".
 
 **A delete** (`crates/apiserver/src/tenancy/delete.rs`) is refused at once, with nothing written, when something is in the
@@ -760,6 +772,24 @@ Only the API writes a type's record; the controller's passes read it, whether it
   and a permission that only the body shows to be needed is asked with `also`: today
   `platform.nodes.makeController`, when a change of a node gives it `controller` or
   `standby-controller`, which is the administrator key's alone.
+
+  **What a write proves** (`crates/apiserver/src/auth/proof.rs`). A handler writes with its `Authorized`
+  (`put`, `delete`, `transact`, and as the `Kv` that `crates/seam` and `crates/members` write with), not with
+  the store's handle. It adds to the first commit one condition for each state key the decision read, at its
+  revision or absent, and one for what the caller's check rested on: seven at most, of the store's 16
+  (`the_largest_create_leaves_room_for_a_quota` counts the largest create with them). When one of these
+  fails nothing is written, and the request is decided again from the check of its caller on: refused, or
+  written on what was read then; `ABORTED` when the name has another object by then, and after 10 decisions in
+  all. A create needs its project active, a change only not being deleted, a delete of what is in a project
+  neither. A node of which only the identity is left has no record to mark: the first commit of its removal
+  is the delete of the absent record, which writes nothing but takes the proof. What the request writes
+  after its first commit (`finishing`) is not proved, so that a role taken away in between leaves nothing
+  half done. So whoever changes what a decision reads (a role binding, a provider, a project's record) puts
+  the state key of that place again in the same transaction. The controller program's named operations
+  (members, the level's hold, a node's removal, renewal tokens) take no such condition yet (#556); a change
+  of the list of administrator keys is made on the revision at which the caller's key was still on it. A
+  delete of a project or an organization that goes on from the mark of an earlier one is decided at the gate
+  only: it does what that mark decided, and the mark was proved.
 - Every route is on one side of the API, the customers' or the operators' (`Side` and `sides_of`,
   `crates/apiserver/src/routes.rs`; #571), which its path says: `/v1/platform/...` is the operators',
   `/v1/orgs/{org}` with what is below it and `/v1/operations/{id}` the customers', and `/v1/version` is on
@@ -996,7 +1026,7 @@ instance's link cleared (one transaction).
   A create or a delete writes the last one on the condition that it is as read, in one transaction with the
   record: they come one after the other, at most one a minute. A create takes no request id, as a project's
   does not: sent again, it answers `409`. Every write here puts the organization's state key again, as it is,
-  which moves its revision; a write that meets that resolves the organization again but is not decided again yet (#556).
+  which moves its revision, so that a write let in before it is decided again.
   `status.keys_generation` goes up with a change of `ca`, `disabled` or `keys_generation`, at most once a minute
   (`status.keys_time`) unless the provider is left disabled; `ProviderKeys` holds keys for one generation only.
   `disabled` is changed by `POST .../{provider}:disable`, on whatever the provider is by then, and `:enable`, with the

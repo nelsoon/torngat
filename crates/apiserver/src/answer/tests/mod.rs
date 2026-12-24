@@ -14,8 +14,8 @@ use sha2::{Digest, Sha256};
 use torngat_api::compute::Instance;
 use torngat_api::identity::IdentityProvider;
 use torngat_api::image::{Checksum, Image, ImagePhase};
-use torngat_api::network::Network;
-use torngat_api::storage::Volume;
+use torngat_api::network::{Network, ProviderNetwork};
+use torngat_api::storage::{Volume, VolumeType};
 use torngat_api::tenancy::{Organization, Project, State, StateKey};
 use torngat_api::view::samples::{self, MARKERS, paths};
 use torngat_api::{Name, Object, Operation};
@@ -36,7 +36,7 @@ const GUEST: &[u8] = b"login: ";
 /// The part that is uploaded.
 const PART: &str = "hello";
 /// In each parameter of a path: the names of the samples.
-const NAMES: [(&str, &str); 9] = [
+const NAMES: [(&str, &str); 10] = [
     ("{org}", "acme"),
     ("{project}", "web"),
     ("{provider}", "corp"),
@@ -44,6 +44,7 @@ const NAMES: [(&str, &str); 9] = [
     ("{volume}", "vm-boot"),
     ("{image}", "debian"),
     ("{network}", "net"),
+    ("{type}", "fast"),
     ("{part}", "1"),
     // `Operation::sample`'s.
     ("{id}", "00000000-0000-0000-0000-000000000005"),
@@ -74,6 +75,11 @@ struct Stored {
     volumes: Vec<Volume>,
     images: Vec<Image>,
     networks: Vec<Network>,
+    /// The platform's, two of each: the first an item of the catalog, the other none, with a name
+    /// that no answer may say.
+    platform_images: Vec<Image>,
+    volume_types: Vec<VolumeType>,
+    provider_networks: Vec<ProviderNetwork>,
 }
 
 fn json_of(v: &impl Serialize) -> Vec<u8> {
@@ -94,6 +100,20 @@ fn named<S, St>(mut all: Vec<Object<S, St>>) -> Vec<Object<S, St>> {
     all
 }
 
+/// `object` as an item named `name`, and as one that `hide` makes none.
+fn catalog<S: Clone, St: Clone>(
+    mut object: Object<S, St>,
+    name: &str,
+    hide: fn(&mut Object<S, St>),
+) -> Vec<Object<S, St>> {
+    object.metadata.delete_time = None;
+    object.metadata.name = Name::new(name).unwrap();
+    let mut hidden = object.clone();
+    hidden.metadata.name = Name::new("marker-node").unwrap();
+    hide(&mut hidden);
+    vec![object, hidden]
+}
+
 impl Stored {
     /// Each sample with each variant, every field set: each is being deleted too.
     fn whole() -> Self {
@@ -105,6 +125,15 @@ impl Stored {
             volumes: named(samples::volumes()),
             images: named(samples::images()),
             networks: named(samples::networks()),
+            platform_images: catalog(samples::platform_image(), "debian", |i| {
+                i.status.phase = ImagePhase::Failed;
+            }),
+            volume_types: catalog(samples::volume_type(), "fast", |t| {
+                t.metadata.delete_time = t.metadata.create_time;
+            }),
+            provider_networks: catalog(samples::provider_network(), "net", |n| {
+                n.spec.tenants = false;
+            }),
         }
     }
 
@@ -182,6 +211,19 @@ impl Stored {
         ] {
             for (name, value) in objects {
                 put(keyspace, &[&WEB[..], &[kind, &name]].concat(), value);
+            }
+        }
+        for (keyspace, kind, objects) in [
+            ("images", "images", each(&self.platform_images)),
+            ("platform", "volumetypes", each(&self.volume_types)),
+            (
+                "platform",
+                "providernetworks",
+                each(&self.provider_networks),
+            ),
+        ] {
+            for (name, value) in objects {
+                put(keyspace, &[kind, &name], value);
             }
         }
         for (name, value) in each(&self.providers) {
@@ -307,9 +349,7 @@ fn row(route: &Route) -> Option<Row> {
 
     if below("/instances") {
         let new = ("instance_id", json!({"vcpus": 1, "memory_mib": 512}));
-        let mut no_disks = live().instances[0].spec.clone();
-        no_disks.disks.clear();
-        let no_disks = json!({"spec": no_disks});
+        let no_disks = json!({"spec": {"disks": []}});
         return Some(match route.verb {
             Verb::Post => {
                 let sent = json!({"spec": new.1});
@@ -405,6 +445,27 @@ fn row(route: &Route) -> Option<Row> {
         }
         let new = ("identity_provider_id", spec);
         return alike(route.verb, single, shown, &whole.providers, new);
+    }
+
+    // An item, alone or in a list that says nothing of the other.
+    let item = |shown| {
+        let query = if single { "" } else { "page_size=1" };
+        Row::new(
+            &[samples::CATALOG_META_SHOWN, shown],
+            ask(live(), query, ""),
+        )
+    };
+    match route.path {
+        "/v1/orgs/{org}/catalog/images" | "/v1/orgs/{org}/catalog/images/{image}" => {
+            return Some(item(samples::CATALOG_IMAGE_SHOWN).of(&whole.platform_images));
+        }
+        "/v1/orgs/{org}/catalog/volumeTypes" | "/v1/orgs/{org}/catalog/volumeTypes/{type}" => {
+            return Some(item(samples::CATALOG_VOLUME_TYPE_SHOWN).of(&whole.volume_types));
+        }
+        "/v1/orgs/{org}/catalog/networks" | "/v1/orgs/{org}/catalog/networks/{network}" => {
+            return Some(item(samples::CATALOG_NETWORK_SHOWN).of(&whole.provider_networks));
+        }
+        _ => {}
     }
 
     let new = ("project_id", json!({}));
@@ -507,8 +568,6 @@ impl Env {
         let node = platform(&name, &uid, json!({"roles": ["compute"]}));
         e.put("platform", &["nodes", name.as_str().unwrap()], &node)
             .await;
-        let fast = platform(&json!("fast"), &uid, json!({"pools": ["marker-pool"]}));
-        e.put("platform", &["volumetypes", "fast"], &fast).await;
         e
     }
 

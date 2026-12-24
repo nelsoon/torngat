@@ -1,14 +1,16 @@
 //! Host networks (operator API).
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
 use torngat_api::Scope;
 use torngat_api::network::{HostNetwork, HostNetworkSpec, HostNetworkStatus};
 use uuid::Uuid;
 
-use crate::crud::{Input, Kind, Params, Update, any, invalid};
+use crate::auth::Authorized;
+use crate::crud::{Input, Kind, Params, any, invalid};
 use crate::handlers::{DeleteQuery, ListQuery, ListResponse, body, name, query};
+use crate::merge::Update;
 use crate::tenancy::Body;
 use crate::{ApiError, AppState};
 
@@ -25,6 +27,7 @@ pub struct CreateHostNetworkQuery {
 
 pub async fn create_host_network(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     q: Params<CreateHostNetworkQuery>,
     b: Body<Input<HostNetworkSpec>>,
 ) -> Result<Json<HostNetwork>, ApiError> {
@@ -57,7 +60,7 @@ pub async fn create_host_network(
     };
     let object = (Scope::Platform, n, Uuid::now_v7());
     HOST_NETWORKS
-        .create_on_node(&st, object, input, &node, status)
+        .create_on_node(&st, &by, object, input, &node, status)
         .await
 }
 
@@ -79,6 +82,7 @@ pub async fn list_host_networks(
 
 pub async fn update_host_network(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     Path(h): Path<String>,
     b: Body<Update<HostNetworkSpec>>,
 ) -> Result<Json<HostNetwork>, ApiError> {
@@ -98,12 +102,13 @@ pub async fn update_host_network(
         Ok(())
     };
     HOST_NETWORKS
-        .update(&st, &Scope::Platform, &n, body(b)?, check)
+        .update(&st, &by, &Scope::Platform, &n, body(b)?, check)
         .await
 }
 
 pub async fn delete_host_network(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     Path(h): Path<String>,
     q: Params<DeleteQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -112,7 +117,7 @@ pub async fn delete_host_network(
         .find_for_delete(&st, &Scope::Platform, &n, query(q)?)
         .await?;
     HOST_NETWORKS
-        .delete(&st, &Scope::Platform, &n, cur.revision)
+        .delete(&by, &Scope::Platform, &n, cur.revision)
         .await?;
     Ok(Json(serde_json::json!({})))
 }

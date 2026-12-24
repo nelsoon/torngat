@@ -1,8 +1,8 @@
 //! Platform settings (`/v1/platform/settings/...`). Platform admin only.
 
-use axum::Json;
 use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
+use axum::{Extension, Json};
 use torngat_api::Etag;
 use torngat_api::settings::{
     BootSettings, ImageSettings, LevelHold, LevelSettings, NewNodes, NewNodesSettings, NodeStreams,
@@ -13,6 +13,7 @@ use torngat_members::level::{self, LevelError, Stored};
 use torngat_pki::{BOOT_POLICY_KEY, BOOT_POLICY_VERSION, BootPolicy, TPM_POLICY_KEY, TpmPolicy};
 use torngat_store::{Key, Precondition, StoreError};
 
+use crate::auth::Authorized;
 use crate::handlers::body;
 use crate::images::{image_settings, images_key};
 use crate::revision::{etag, etag_position};
@@ -37,15 +38,14 @@ pub async fn get_tpm(State(st): State<AppState>) -> Result<Json<TpmSettings>, Ap
 }
 
 pub async fn put_tpm(
-    State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     b: Result<Json<TpmSettings>, JsonRejection>,
 ) -> Result<Json<TpmSettings>, ApiError> {
     let req = body(b)?;
     let policy = TpmPolicy {
         required: req.required,
     };
-    st.seam
-        .put(tpm_key()?, serde_json::to_vec(&policy)?, Precondition::None)
+    by.put(tpm_key()?, serde_json::to_vec(&policy)?, Precondition::None)
         .await?;
     if req.required {
         tracing::info!("TPM policy changed: TPM required");
@@ -108,6 +108,7 @@ fn precondition(st: &AppState, etag: Option<&Etag>) -> Result<Precondition, ApiE
 /// unconditionally.
 pub async fn put_boot(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     b: Result<Json<BootSettings>, JsonRejection>,
 ) -> Result<Json<BootSettings>, ApiError> {
     let req = body(b)?;
@@ -121,8 +122,7 @@ pub async fn put_boot(
         db: req.db.into_iter().collect(),
         boot: req.boot.into_iter().collect(),
     };
-    let rev = st
-        .seam
+    let rev = by
         .put(boot_key()?, serde_json::to_vec(&policy)?, precondition)
         .await
         .map_err(|e| match e {
@@ -183,12 +183,12 @@ pub async fn get_node_streams(
 /// also replaces a stored value that does not decode).
 pub async fn put_node_streams(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     b: Result<Json<NodeStreamsSettings>, JsonRejection>,
 ) -> Result<Json<NodeStreamsSettings>, ApiError> {
     let req = body(b)?;
     let precondition = precondition(&st, req.etag.as_ref())?;
-    let rev = st
-        .seam
+    let rev = by
         .put(
             node_streams_key()?,
             serde_json::to_vec(&NodeStreams::new(req.streams))?,
@@ -245,13 +245,13 @@ pub async fn get_new_nodes(State(st): State<AppState>) -> Result<Json<NewNodesSe
 /// without one, unconditionally (it also replaces a stored value that does not decode).
 pub async fn put_new_nodes(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     b: Result<Json<NewNodesSettings>, JsonRejection>,
 ) -> Result<Json<NewNodesSettings>, ApiError> {
     let req = body(b)?;
     let setting = NewNodes::new(req.roles).map_err(ApiError::InvalidArgument)?;
     let precondition = precondition(&st, req.etag.as_ref())?;
-    let rev = st
-        .seam
+    let rev = by
         .put(
             new_nodes_key()?,
             serde_json::to_vec(&setting)?,
@@ -303,14 +303,14 @@ pub async fn get_node_writes(
 /// `409`; without one, unconditionally (it also replaces a stored value that does not decode).
 pub async fn put_node_writes(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     b: Result<Json<NodeWritesChange>, JsonRejection>,
 ) -> Result<Json<NodeWritesSettings>, ApiError> {
     let req = body(b)?;
     let setting = NodeWrites::new(req.writes_per_second, req.burst, req.mode)
         .map_err(ApiError::InvalidArgument)?;
     let precondition = precondition(&st, req.etag.as_ref())?;
-    let rev = st
-        .seam
+    let rev = by
         .put(
             node_writes_key()?,
             serde_json::to_vec(&setting)?,
@@ -339,13 +339,12 @@ pub async fn get_images(State(st): State<AppState>) -> Result<Json<ImageSettings
 }
 
 pub async fn put_images(
-    State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     b: Result<Json<ImageSettings>, JsonRejection>,
 ) -> Result<Json<ImageSettings>, ApiError> {
     let req = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
-    st.seam
-        .put(images_key()?, serde_json::to_vec(&req)?, Precondition::None)
+    by.put(images_key()?, serde_json::to_vec(&req)?, Precondition::None)
         .await?;
     tracing::info!(
         max_image_gib = req.max_image_gib,

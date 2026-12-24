@@ -133,7 +133,9 @@ pub async fn write_project(store: &Store, org: &str, project: &str) {
     // These creates keep no upload: the directory is not used.
     let (st, by) = (state(store, Path::new("")), principal());
     let (org, project) = (Name::new(org).unwrap(), Name::new(project).unwrap());
-    let made = create_organization_as(&st, &by, org.clone(), input(), None).await;
+    let on_platform = crate::auth::proof::let_in(&st, &Scope::Platform);
+    let on_platform = on_platform.await.unwrap();
+    let made = create_organization_as(&st, &on_platform, org.clone(), input(), None).await;
     assert!(
         matches!(made, Ok(_) | Err(ApiError::AlreadyExists(_))),
         "{made:?}"

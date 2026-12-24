@@ -1,5 +1,5 @@
 //! The API boundary (`docs/SECURITY-NOTES.md`, **apiserver**): what a client may not set is
-//! ignored, and every `validate()` runs, for every kind of object with a spec that a client creates
+//! ignored at the create and refused at the update, and every `validate()` runs, for every kind of object with a spec that a client creates
 //! or changes; and for the requests that carry no such object.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -298,7 +298,8 @@ async fn stored(e: &Env, one: &str) -> Option<Value> {
 }
 
 /// Every object as read back after its create and after an update, each body passed through
-/// `send` first; a tenant's also as it is stored.
+/// `send` first; a tenant's also as it is stored. An update whose body `send` changed is refused,
+/// and changes nothing; then it is made as it was.
 async fn made(send: fn(Value) -> Value) -> Vec<Value> {
     let e = env().await;
     let mut out = Vec::new();
@@ -309,7 +310,21 @@ async fn made(send: fn(Value) -> Value) -> Vec<Value> {
             let uri = format!("{collection}?{id}={}", k.name);
             writes.insert(0, (Method::POST, uri, body("test")));
         }
-        for (method, uri, body) in writes {
+        for (method, uri, mut body) in writes {
+            let honest = json!({"spec": body["spec"], "labels": body["labels"]});
+            if method == Method::PATCH && body != honest {
+                let before = call(&e.app, Method::GET, &k.one, None).await;
+                for part in body.as_object().unwrap().keys() {
+                    if honest.get(part).is_none() {
+                        let mut one = honest.clone();
+                        one[part] = body[part].clone();
+                        refused(&uri, &call(&e.app, Method::PATCH, &uri, Some(&one)).await);
+                    }
+                }
+                refused(&uri, &call(&e.app, Method::PATCH, &uri, Some(&body)).await);
+                assert_eq!(call(&e.app, Method::GET, &k.one, None).await, before);
+                body = honest;
+            }
             let (s, v) = call(&e.app, method, &uri, Some(&body)).await;
             assert_eq!(s, StatusCode::OK, "{uri}: {v}");
             let (s, v) = call(&e.app, Method::GET, &k.one, None).await;
@@ -323,8 +338,8 @@ async fn made(send: fn(Value) -> Value) -> Vec<Value> {
 }
 
 /// A client sets an object's labels and spec, nothing else: with the metadata and the status of
-/// its own making in the body (and their fields beside them), at the create and at the update, an
-/// object is the one the same request without them makes, for every kind.
+/// its own making in the body (and their fields beside them), a create makes the object that the same
+/// request without them makes, and an update is refused, for every kind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_the_server_sets_is_never_taken_from_a_client() {
     let (honest, forged) = (made(|b| b).await, made(forge).await);

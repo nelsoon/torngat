@@ -51,7 +51,7 @@
 //! `Option<Arc<Mutex<Store>>>` alike, a `let` that clones one), or `torngat_store::applied_rows`,
 //! `torngat_store::lock`, `Store::open`; or a call of a method of `torngat_seam::Seam` on a name
 //! bound to a handle (`seam`, or one whose type holds `Seam` or `Kv`: `&impl Kv`, the trait the
-//! store and the handle share). A store call made through a handle is not a call of the store
+//! store and the handle share, or `Authorized`, what a request of the API writes with). A store call made through a handle is not a call of the store
 //! itself (`direct`). A **key name** is a string literal of a keyspace that
 //! opens a call or a tuple, followed by its segments (`Key::new("platform", ["nodes", ..])`,
 //! `("platform", ["bootchecks", ..])`,
@@ -559,6 +559,31 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
 /// so the lists below cannot show what it touches. Each says where its keys come from: (file,
 /// function, why).
 const KEYLESS: &[(&str, &str, &str)] = &[
+    (
+        "crates/apiserver/src/auth/proof.rs",
+        "get",
+        "the key of its caller: the handle that a request writes with, on the proof of its decision",
+    ),
+    (
+        "crates/apiserver/src/auth/proof.rs",
+        "list",
+        "the key of its caller: the handle that a request writes with, on the proof of its decision",
+    ),
+    (
+        "crates/apiserver/src/auth/proof.rs",
+        "read_prefixes",
+        "the key of its caller: the handle that a request writes with, on the proof of its decision",
+    ),
+    (
+        "crates/apiserver/src/auth/proof.rs",
+        "transact",
+        "the key of its caller: the handle that a request writes with, on the proof of its decision",
+    ),
+    (
+        "crates/apiserver/src/catalog.rs",
+        "list",
+        "the prefix of the platform's objects of the `Kind` it is given (`IMAGES`, `TYPES`, `PROVIDER_NETWORKS`)",
+    ),
     (
         "crates/apiserver/src/platform/placement.rs",
         "list",
@@ -1390,9 +1415,10 @@ fn store_names(t: &[Tok]) -> BTreeSet<String> {
 }
 
 /// The names a file binds to the serving program's handle, or to either the store or the handle
-/// (`&impl Kv`).
+/// (`&impl Kv`), or to what an API request writes with, the handle on the proof of its decision
+/// (`Authorized`, `crates/apiserver/src/auth/proof.rs`).
 fn seam_names(t: &[Tok]) -> BTreeSet<String> {
-    bound_names(t, "seam", &["Seam", "Kv"])
+    bound_names(t, "seam", &["Seam", "Kv", "Authorized"])
 }
 
 /// The names a file binds to a value of one of `types`, and `default`.
@@ -1402,6 +1428,9 @@ fn bound_names(t: &[Tok], default: &str, types: &[&str]) -> BTreeSet<String> {
         let Some(Tok::Ident(name)) = t.get(i) else {
             continue;
         };
+        // `Extension(name): Extension<..>`, an argument of a handler.
+        let i =
+            i + usize::from(is_punct(t.get(i + 1), ')') && i > 0 && is_punct(t.get(i - 1), '('));
         if !is_punct(t.get(i + 1), ':')
             || is_punct(t.get(i + 2), ':')
             || (i > 0 && is_punct(t.get(i - 1), ':'))
@@ -2116,7 +2145,8 @@ fn the_serving_side_calls_no_store_but_through_the_seam() {
         "crate",
         "fn a(st: &S) { st.store.get(&k); } fn b(seam: &Seam) { seam.get(&k); }
          fn c(s: &Ctl) { f(&s.ctl.store); } fn d(x: &A) { x.store(true, o); }
-         fn e(kv: &impl Kv) { kv.put(k, v, p); }",
+         fn e(kv: &impl Kv) { kv.put(k, v, p); }
+         fn f(Extension(by): Extension<Authorized>) { by.put(k, v, p); }",
     )];
     let m: BTreeMap<String, Method> = [
         ("get".into(), Method::default()),
@@ -2137,6 +2167,7 @@ fn the_serving_side_calls_no_store_but_through_the_seam() {
     assert_eq!(at("a"), Some((true, true, false)));
     assert_eq!(at("b"), Some((false, false, false)));
     assert_eq!(at("e"), Some((false, false, true)));
+    assert_eq!(at("f"), Some((false, false, true)));
     // Not sites (no call of a method of either, no key): seen by the source's other tests.
     assert_eq!((at("c"), at("d")), (None, None));
     let t = lex(

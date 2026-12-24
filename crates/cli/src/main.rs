@@ -2,6 +2,7 @@
 
 mod admin;
 mod backup;
+mod catalog;
 mod common;
 mod compute;
 mod http;
@@ -35,10 +36,11 @@ use admin::{
     replace_admin_key, trust,
 };
 use backup::BackupCmd;
+use catalog::CatalogCmd;
 use common::{
     Crud, HOST_NETWORK, IMAGE, INSTANCE, NETWORK, NODE, NODE_REGISTRATION, PLATFORM_IMAGE, POOL,
     PROVIDER_NETWORK, VOLUME, VOLUME_TYPE, answer, ca_file, config_file, create, crud, key_file,
-    parse, patch_spec, patch_spec_answer, print, print_json,
+    parse, patch_read, patch_spec, print, print_json,
 };
 use compute::{
     ImageArgs, ImageCmd, InstanceCmd, image_body, instance_body, instance_delete_text,
@@ -53,8 +55,8 @@ use login::LoginArgs;
 use members::{MemberCmd, end_waits, force_compute, show_removals, withdraw_force};
 use network::{NetKind, NetworkArgs, NetworkCmd};
 use nodes::{
-    NodeCmd, label_map, labels_arg, member_address_note, removal_notes, renewal_token, role_notes,
-    set_labels, set_placement,
+    NodeCmd, label_map, labels_arg, member_address_note, placement_change, relabelled,
+    removal_notes, renewal_token, role_notes,
 };
 use output::FileArg;
 use placement::PlacementCmd;
@@ -172,6 +174,9 @@ enum Command {
     Image(ImageArgs),
     /// Networks (the project's, or host or provider networks with --kind)
     Network(NetworkArgs),
+    /// What the platform has for every project: images, volume types, provider networks
+    #[command(subcommand)]
+    Catalog(CatalogCmd),
     /// Which node or storage pool the instances, volumes and images of every project (or of
     /// --project) are on
     #[command(subcommand)]
@@ -412,13 +417,11 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
         }) => {
             let path = NODE.item_path(project, name)?;
             let roles: std::collections::BTreeSet<_> = roles.0.iter().collect();
-            let out = patch_spec_answer(c, &path, |spec| {
-                spec["roles"] = json!(roles);
-                if let Some(a) = peer_address {
-                    spec["peer_address"] = json!(a);
-                }
-            })
-            .await?;
+            let mut spec = json!({ "roles": roles });
+            if let Some(a) = peer_address {
+                spec["peer_address"] = json!(a);
+            }
+            let out = patch_spec(c, &path, spec).await?;
             if peer_address.is_none()
                 && let Some(note) = member_address_note(&out)
             {
@@ -449,30 +452,30 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
         }
         Command::Node(NodeCmd::SetLabels { name, labels }) => {
             let labels = labels_arg(labels)?;
-            set_labels(c, &NODE.item_path(None, name)?, &labels).await
+            let path = NODE.item_path(None, name)?;
+            patch_read(c, &path, |node| relabelled(node, &labels))
+                .await
+                .map(drop)
         }
         Command::Node(NodeCmd::SetHostVersion { name, version }) => {
             let path = NODE.item_path(project, name)?;
-            // The API clears the target on an explicit empty string, never on a missing key; an
-            // empty argument is not that request.
+            // An empty argument is not the request to clear it, which the API takes from an empty
+            // string too.
             if version.is_empty() {
                 return Err("the version is empty: give a release version, or `none`".into());
             }
-            let version = if version == "none" { "" } else { version };
-            patch_spec(c, &path, |spec| spec["host_version"] = json!(version)).await
+            let version = (version != "none").then_some(version);
+            let change = json!({"spec": {"host_version": version}});
+            patch_read(c, &path, |_| change.clone()).await.map(drop)
         }
         Command::Node(NodeCmd::Ineligible { name, role }) => {
             let path = NODE.item_path(None, name)?;
-            role_notes(
-                &patch_spec_answer(c, &path, |spec| set_placement(spec, *role, false)).await?,
-            );
+            role_notes(&patch_read(c, &path, |_| placement_change(*role, false)).await?);
             Ok(())
         }
         Command::Node(NodeCmd::Eligible { name, role }) => {
             let path = NODE.item_path(None, name)?;
-            role_notes(
-                &patch_spec_answer(c, &path, |spec| set_placement(spec, *role, true)).await?,
-            );
+            role_notes(&patch_read(c, &path, |_| placement_change(*role, true)).await?);
             Ok(())
         }
         Command::Level(cmd) => level(c, cmd).await,
@@ -520,7 +523,9 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
         }) => create(c, &VOLUME, cli, name, volume_body(volume_type, *size_gib)).await,
         Command::Volume(VolumeCmd::Resize { name, size_gib }) => {
             let path = VOLUME.item_path(project, name)?;
-            patch_spec(c, &path, |spec| spec["size_gib"] = json!(size_gib)).await
+            patch_spec(c, &path, json!({"size_gib": size_gib}))
+                .await
+                .map(drop)
         }
         Command::Instance(InstanceCmd::Crud(Crud::Delete(a))) => {
             let path = INSTANCE.item_path(project, &a.name)?;
@@ -570,6 +575,7 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
                 NetworkCmd::Create(a) => create(c, k, cli, &a.name, a.body(*kind)?).await,
             }
         }
+        Command::Catalog(cmd) => catalog::catalog(c, cli, cmd).await,
         Command::Placement(cmd) => placement::placement(c, cli, cmd).await,
         Command::AdminKey(AdminKeyCmd::List) => {
             let keys = admin_keys(c).await?;

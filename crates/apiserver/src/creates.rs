@@ -70,7 +70,7 @@ names_no_type!(NetworkSpec, ProviderNetworkSpec, VolumeTypeSpec);
 /// last the condition on the volume type it names, if it names one.
 ///
 /// What this makes stays at least two conditions and two writes under the store's limits, the
-/// project's condition counted: room for a bound on what a project holds, checked and counted in
+/// request's proof counted ([`crate::auth::proof`]): room for a bound on what a project holds, checked and counted in
 /// the create.
 fn parts(
     (key, value): (Key, Vec<u8>),
@@ -100,7 +100,7 @@ pub(crate) async fn create_in(
     claim: Option<Claim<'_>>,
     volume_type: Option<&Name>,
 ) -> Result<Result<u64, NotMade>, ApiError> {
-    let write = |conditions, writes| transact_within(st, within.clone(), conditions, writes);
+    let write = |conditions, writes| transact_within(within, conditions, writes);
     make(st, object, operation, claim, volume_type, write).await
 }
 
@@ -305,8 +305,8 @@ pub(crate) mod tests {
 
     /// What `parts` makes of the largest create, with an operation, a request id and a volume type (an
     /// instance's; its condition is the third since #623), leaves two
-    /// conditions and two writes of a transaction free, one condition more counted for its project
-    /// (`transact_within` adds it): room for a quota.
+    /// conditions and two writes of a transaction free, the seven at most of the proof of its
+    /// request counted (`crate::auth::proof` adds them): room for a quota.
     #[test]
     fn the_largest_create_leaves_room_for_a_quota() {
         let key = |n: &str| Key::new("ops", [n]).unwrap();
@@ -323,7 +323,7 @@ pub(crate) mod tests {
             Some(as_read),
         );
         assert_eq!((conditions.len(), writes.len()), (3, 3));
-        assert!(conditions.len() + 1 + 2 <= MAX_CONDITIONS);
+        assert!(conditions.len() + 7 + 2 <= MAX_CONDITIONS);
         assert!(writes.len() + 2 <= MAX_OPERATIONS);
     }
 
@@ -524,7 +524,7 @@ pub(crate) mod tests {
                 r#"FailedPrecondition("orgs/acme/projects/web is being deleted")"#,
             ),
             (Meanwhile::Deleted, r#"NotFound("orgs/acme/projects/web")"#),
-            (Meanwhile::Unreadable, "Unavailable"),
+            (Meanwhile::Unreadable, "PermissionUnchecked"),
         ] {
             let want = KINDS.map(|kind| (kind, want.to_owned(), vec![]));
             assert_eq!(Env::after(change).await, want, "{change:?}");

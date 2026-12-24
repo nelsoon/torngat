@@ -31,7 +31,7 @@ fn with_allocations(pn: &mut ProviderNetwork, record: Option<&Versioned>) {
 }
 
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
 use torngat_api::network::{Network, NetworkSpec, ProviderNetwork, ProviderNetworkSpec};
 use torngat_api::{Name, Scope};
@@ -39,8 +39,10 @@ use torngat_seam::allocations::{self, Allocations};
 use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Transaction, Versioned};
 use uuid::Uuid;
 
-use crate::crud::{Input, Params, Update, any, invalid};
+use crate::auth::Authorized;
+use crate::crud::{Input, Params, any, invalid};
 use crate::handlers::{DeleteQuery, ListQuery, ListResponse, body, decode, name, query};
+use crate::merge::Update;
 use crate::networks::PROVIDER_NETWORKS;
 use crate::tenancy::Body;
 use crate::{ApiError, AppState};
@@ -52,6 +54,7 @@ pub struct CreateProviderNetworkQuery {
 
 pub async fn create_provider_network(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     q: Params<CreateProviderNetworkQuery>,
     b: Body<Input<ProviderNetworkSpec>>,
 ) -> Result<Json<ProviderNetwork>, ApiError> {
@@ -71,7 +74,7 @@ pub async fn create_provider_network(
         ));
     }
     PROVIDER_NETWORKS
-        .create(&st, None, n, Uuid::now_v7(), input)
+        .create(&st, &by, n, Uuid::now_v7(), input)
         .await
 }
 
@@ -131,6 +134,7 @@ pub async fn list_provider_networks(
 
 pub async fn update_provider_network(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     Path(p): Path<String>,
     b: Body<Update<ProviderNetworkSpec>>,
 ) -> Result<Json<ProviderNetwork>, ApiError> {
@@ -145,7 +149,7 @@ pub async fn update_provider_network(
         Ok(())
     };
     let Json(mut pn) = PROVIDER_NETWORKS
-        .update(&st, &Scope::Platform, &n, body(b)?, check)
+        .update(&st, &by, &Scope::Platform, &n, body(b)?, check)
         .await?;
     let record = st.seam.get(&allocations_key(&n)?).await?;
     with_allocations(&mut pn, record.as_ref());
@@ -154,6 +158,7 @@ pub async fn update_provider_network(
 
 pub async fn delete_provider_network(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     Path(p): Path<String>,
     q: Params<DeleteQuery>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -162,7 +167,7 @@ pub async fn delete_provider_network(
         .find_for_delete(&st, &Scope::Platform, &n, query(q)?)
         .await?;
     let record = st.seam.get(&allocations_key(&n)?).await?;
-    delete_provider_network_read(&st, &n, cur, record).await
+    delete_provider_network_read(&st, &by, &n, cur, record).await
 }
 
 /// Deletes the provider network `n` as read (`cur`), with its allocation record as read
@@ -173,6 +178,7 @@ pub async fn delete_provider_network(
 /// exclude each other in both orders. A test gives it readings older than a write made since.
 async fn delete_provider_network_read(
     st: &AppState,
+    by: &Authorized,
     n: &Name,
     cur: Versioned,
     record: Option<Versioned>,
@@ -215,7 +221,7 @@ async fn delete_provider_network_read(
         ],
         vec![Operation::Delete { key }, Operation::Delete { key: rkey }],
     );
-    match st.seam.transact(txn).await {
+    match by.transact(txn).await {
         Ok(_) => Ok(Json(serde_json::json!({}))),
         Err(StoreError::ConditionFailed { failed })
             if failed
@@ -285,7 +291,9 @@ mod tests {
             )
             .await
             .unwrap();
-        let refused = delete_provider_network_read(&st, &n, cur, None).await;
+        let by = crate::auth::proof::let_in(&st, &Scope::Platform);
+        let by = by.await.unwrap();
+        let refused = delete_provider_network_read(&st, &by, &n, cur, None).await;
         assert!(matches!(refused, Err(ApiError::Aborted(_))), "{refused:?}");
         assert!(st.seam.get(&pkey).await.unwrap().is_some());
         assert!(st.seam.get(&rkey).await.unwrap().is_some());
@@ -299,7 +307,7 @@ mod tests {
         let cur = st.seam.get(&pkey).await.unwrap().unwrap();
         let read = cur.revision;
         let empty = st.seam.get(&rkey).await.unwrap();
-        let Json(done) = delete_provider_network_read(&st, &n, cur, empty)
+        let Json(done) = delete_provider_network_read(&st, &by, &n, cur, empty)
             .await
             .unwrap();
         assert_eq!(done, json!({}));

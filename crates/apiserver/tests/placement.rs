@@ -190,9 +190,12 @@ async fn placement_is_set_and_cleared_through_the_node_update() {
         [(Role::Compute, Placement::Ineligible)].into()
     );
 
-    // Cleared: the fields left out; an entry `eligible` is the same as none.
+    // Left out, each stays. Cleared: `eligible`, which is not written, for the node or as an entry.
+    ok(update(&e, true, |s| *s = json!({"roles": ["compute"]})).await);
+    let (kept, _) = stored(&e).await;
+    assert_eq!(kept.spec, n.spec);
     let v = ok(update(&e, true, |s| {
-        s.as_object_mut().unwrap().remove("placement");
+        s["placement"] = json!("eligible");
         s["role_placement"] = json!({"compute": "eligible"});
     })
     .await);
@@ -201,15 +204,15 @@ async fn placement_is_set_and_cleared_through_the_node_update() {
     let (n, _) = stored(&e).await;
     assert_eq!(n.spec.placement, Placement::Eligible);
     assert!(n.spec.role_placement.is_empty());
-    // `eligible` itself is taken as the field left out (owner's decision Q277 c).
+    // `eligible` on an open node changes nothing.
     let v = ok(update(&e, true, |s| s["placement"] = json!("eligible")).await);
     assert!(v["spec"].get("placement").is_none(), "{v}");
     assert_eq!(stored(&e).await.0.spec.placement, Placement::Eligible);
     e.store.shutdown().await.unwrap();
 }
 
-/// Q277 c: `"placement": "eligible"` given with the etag reopens a closed node, as the field left
-/// out does; without the etag it is refused, as the field left out is.
+/// Q277 c: `"placement": "eligible"` given with the etag reopens a closed node; without the etag it
+/// is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn eligible_given_with_the_etag_reopens_a_node() {
     let e = env().await;
@@ -218,7 +221,7 @@ async fn eligible_given_with_the_etag_reopens_a_node() {
     refused(
         update(&e, false, open).await,
         "FAILED_PRECONDITION",
-        "send the spec back as read, or send the etag",
+        "leave it out, or send the etag",
     );
     assert_eq!(stored(&e).await.0.spec.placement, Placement::Ineligible);
     let v = ok(update(&e, true, open).await);
@@ -227,14 +230,20 @@ async fn eligible_given_with_the_etag_reopens_a_node() {
     e.store.shutdown().await.unwrap();
 }
 
-/// Q277 c: an empty `"role_placement"` given with the etag clears the entry of `compute`, as the
-/// field left out does.
+/// `eligible` given with the etag clears the entry of `compute`; an empty `"role_placement"` names no
+/// entry and changes none (Q508 c, in place of Q277 c).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn an_empty_role_placement_clears_computes_entry() {
+async fn an_entry_is_cleared_by_its_name_only() {
     let e = env().await;
     let closed = json!({"roles": ["compute"], "role_placement": {"compute": "ineligible"}});
     node(&e, closed).await;
     let v = ok(update(&e, true, |s| s["role_placement"] = json!({})).await);
+    assert_eq!(
+        v["spec"]["role_placement"],
+        json!({"compute": "ineligible"})
+    );
+    let clear = json!({"compute": "eligible"});
+    let v = ok(update(&e, true, |s| s["role_placement"] = clear).await);
     assert!(v["spec"].get("role_placement").is_none(), "{v}");
     let (n, _) = stored(&e).await;
     assert!(n.spec.role_placement.is_empty(), "{:?}", n.spec);
@@ -266,8 +275,8 @@ async fn eligible_on_an_open_node_changes_nothing() {
 }
 
 /// A change of a placement needs the etag (owner's decision Q257 a). A body without one that
-/// leaves the field out would reopen the node: refused while it is closed (case 20), accepted
-/// while it is open (case 21). A stale etag is refused.
+/// leaves the field out keeps it, on a closed node (case 20) and on an open one (case 21). A stale
+/// etag is refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_placement_changes_only_with_the_etag() {
     let e = env().await;
@@ -282,7 +291,7 @@ async fn a_placement_changes_only_with_the_etag() {
         refused(
             call(&e.app, "PATCH", N1, Some(json!({"spec": set.clone()}))).await,
             "FAILED_PRECONDITION",
-            "send the spec back as read, or send the etag",
+            "leave it out, or send the etag",
         );
         // The etag read before the change of roles is stale.
         let stale = json!({"etag": first["metadata"]["etag"], "spec": set});
@@ -293,20 +302,21 @@ async fn a_placement_changes_only_with_the_etag() {
     assert_eq!(n.spec.placement, Placement::Eligible);
     assert!(n.spec.role_placement.is_empty());
 
-    // Case 20: closed, a roles-only body without the etag would reopen it.
+    // Case 20: closed, a roles-only body without the etag keeps it closed.
     ok(update(&e, true, |s| {
         s["placement"] = json!("ineligible");
         s["role_placement"] = json!({"compute": "ineligible"});
     })
     .await);
     let (before, rev) = stored(&e).await;
-    let roles_only = json!({"spec": {"roles": ["compute"]}});
-    refused(
-        call(&e.app, "PATCH", N1, Some(roles_only)).await,
-        "FAILED_PRECONDITION",
-        "send the spec back as read, or send the etag",
+    let roles_only = json!({"spec": {"roles": ["compute", "gateway"]}});
+    ok(call(&e.app, "PATCH", N1, Some(roles_only)).await);
+    let (after, _) = stored(&e).await;
+    assert_eq!(
+        (after.spec.placement, &after.spec.role_placement),
+        (before.spec.placement, &before.spec.role_placement)
     );
-    // The spec sent back whole without the etag keeps it closed, and is taken.
+    // The spec sent back whole without the etag keeps it closed too.
     ok(update(&e, false, |s| s["roles"] = json!(["compute"])).await);
     let (after, _) = stored(&e).await;
     assert_eq!(
@@ -634,14 +644,9 @@ async fn a_placement_neither_starts_nor_ends_a_role_removal() {
 
     ok(update(&e, true, |s| s["roles"] = json!([])).await);
     let open = e.store.get(&removal_key("n1")).await.unwrap().unwrap();
-    for change in [None, Some("ineligible")] {
-        ok(update(&e, true, |s| match change {
-            None => {
-                s.as_object_mut().unwrap().remove("placement");
-            }
-            Some(p) => s["placement"] = json!(p),
-        })
-        .await);
+    for change in ["eligible", "ineligible"] {
+        let v = ok(update(&e, true, |s| s["placement"] = json!(change)).await);
+        assert_eq!(v["spec"].get("placement").is_none(), change == "eligible");
         let now = e.store.get(&removal_key("n1")).await.unwrap().unwrap();
         assert_eq!(now, open, "{change:?}");
     }

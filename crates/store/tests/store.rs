@@ -2421,13 +2421,20 @@ fn wait_applied_is_called_only_where_allowed() {
 /// the condition that its state key is as read), the platform's own
 /// (`crates/apiserver/src/tenancy/platform.rs`, #553, made in the same way), and `Volume.Key`
 /// (`crates/controller/src/volume_keys.rs`, #555: a project's key record and a volume's, on the
-/// condition that the project's state key is as read), and the freeze's tests
-/// (`crates/controller/tests/freeze.rs`, #552: an instance placed in the change that freezes it). A
-/// change that adds a caller adds its file here by name.
+/// condition that the project's state key is as read), and the writes of the API's requests
+/// (`crates/apiserver/src/auth/proof.rs`, #556: each on what its request was decided from), with
+/// the tests of these, and the freeze's tests (`crates/controller/tests/freeze.rs`, #552: an
+/// instance placed in the change that freezes it). A change that adds a caller adds its file here by
+/// name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 28] = [
+    const ALLOWED: [&str; 32] = [
         "crates/store/src/lib.rs",
+        // It names the function of `auth/proof.rs`, as a string, and calls nothing.
+        "crates/torngatd/tests/store_sides.rs",
+        "crates/apiserver/src/auth/proof.rs",
+        "crates/apiserver/src/auth/proof/tests.rs",
+        "crates/apiserver/src/load/tests/proof.rs",
         "crates/controller/src/join.rs",
         "crates/apiserver/src/handlers.rs",
         "crates/apiserver/src/platform/nodes.rs",
@@ -2506,8 +2513,9 @@ fn transact_is_called_only_where_allowed() {
 /// (`crates/apiserver/src/tenancy.rs` and
 /// `crates/apiserver/src/platform/organizations.rs`, #555, likewise), the platform's own
 /// (`crates/apiserver/src/tenancy/platform.rs`, #553, likewise), `Volume.Key`
-/// (`crates/controller/src/volume_keys.rs`, #555, likewise) and the freeze's tests
-/// (`crates/controller/tests/freeze.rs`, #552). (A struct literal or a decoded
+/// (`crates/controller/src/volume_keys.rs`, #555, likewise), the API's plain writes made on the
+/// proof of their request (`crates/apiserver/src/auth/proof.rs`, #556, likewise), with its tests,
+/// and the freeze's tests (`crates/controller/tests/freeze.rs`, #552). (A struct literal or a decoded
 /// entry is not caught by a name: those are for tests and the decoders.)
 #[test]
 fn a_transaction_entry_is_made_only_where_allowed() {
@@ -2539,6 +2547,8 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/apiserver/src/tenancy/platform.rs"
             || f == "crates/apiserver/src/platform/organizations.rs"
             || f == "crates/controller/src/volume_keys.rs"
+            || f == "crates/apiserver/src/auth/proof.rs"
+            || f == "crates/apiserver/src/load/tests/proof.rs"
             || f == "crates/controller/tests/freeze.rs"
     };
     for ident in ["Command::Transaction", "Transaction::new"] {

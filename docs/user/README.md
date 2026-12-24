@@ -64,6 +64,55 @@ read that. The text of a `status.message` or of an operation's error can still n
 Your own account at your organization's identity provider will be a way in beside the key; it is not yet. See
 [Signing in](sign-in.md) for the sessions the command-line client keeps.
 
+## What the platform offers
+
+The images, volume types and provider networks that your operator made for every project are in the catalog. Read it in your
+organization: you need the permission `tenancy.organizations.get` on the organization itself, which the roles viewer, editor,
+admin and auditor have (a role on a project only is not enough). It is the same in every one:
+
+```
+GET /v1/orgs/{org}/catalog/images          GET /v1/orgs/{org}/catalog/images/{image}
+GET /v1/orgs/{org}/catalog/volumeTypes     GET /v1/orgs/{org}/catalog/volumeTypes/{type}
+GET /v1/orgs/{org}/catalog/networks        GET /v1/orgs/{org}/catalog/networks/{network}
+```
+
+- **Images** to make a boot disk from (`"image": {"name": "debian-13", "platform": true}`): `spec.description`, and
+  `status.size_bytes`, which the boot disk's `size_gib` must hold.
+- **Volume types**, for `volume_type`: `spec.description`, and `spec.limits`, what each disk of the type may do. A limit is
+  a `value` for every disk, or `per_gib` of the volume's size, from `min` to `max`; `burst` lets a disk go `factor` times
+  faster for some `seconds`. Without `limits` there is no limit.
+- **Networks**, for a network of yours on a provider network: `spec.pool.scope` is `external` when its addresses reach
+  outside the operator's networks, else `internal`.
+- Each has its `metadata.name`, `uid` and `create_time`. An image that is not ready, a network that is not open to
+  projects, and anything being deleted is not in the catalog: it answers `404 NOT_FOUND`.
+- Lists take `page_size` (100, at most 1000) and `page_token`: while an answer has a `next_page_token`, ask again with it.
+- With the [command-line client](../admin/cli.md#what-the-platform-offers): `torngat catalog images --org acme`,
+  `catalog volume-types`, `catalog networks`, and with a name, such as `catalog images debian-13 --org acme`, that one whole.
+
+## Changing an object
+
+A change is a `PATCH` that holds only what you change (a JSON merge patch, RFC 7396; the content type is
+`application/merge-patch+json` or `application/json`):
+
+```json
+{"spec": {"vcpus": 4}, "labels": {"env": "prod", "old": null}}
+```
+
+- What you leave out stays as it is: the other fields of the `spec`, and the labels you do not name.
+- An object in the `spec` is merged field by field. A list is replaced whole: send every item it is to hold.
+- `null` clears a field that can be without a value (an instance's `user_data`, a provider's `ca`), and removes a
+  label; `"labels": null` removes them all. On any other field it is refused: to turn `delete_protection` off, send
+  `false`.
+- A field that the object does not have is refused, wherever it is in the `spec`, and so is a name sent twice in one
+  object. So are `metadata`, `status` and `uid`:
+  the platform sets them, and labels go at the top level, not in `metadata`.
+- With an `etag` (the object's `metadata.etag`), the change is made only if the object is still the one you read, else
+  it is refused with `409 ABORTED`: read it again. Send it when your change depends on what you read. Without one, the
+  change is made to the object as it is when the request is handled, also when someone else changed it at the same
+  moment: changes of different fields both hold, and of the same field the last one does. `409 ABORTED` then means that
+  the object kept changing, or was deleted and made again: read it, and send the change again.
+- A change that changes nothing is answered with the object, and nothing is written.
+
 ## Projects
 
 Instances, volumes, images and networks are in a project of your organization: `/v1/orgs/{org}/projects/{project}/...`.
@@ -76,7 +125,7 @@ Make the project first: a create in a project that does not exist answers `404 N
 |---|---|
 | Create | `POST /v1/orgs/{org}/projects/{project}/instances?instance_id={name}` |
 | List, read | `GET .../instances`, `GET .../instances/{name}` |
-| Change | `PATCH .../instances/{name}` with `etag` and `spec` |
+| Change | `PATCH .../instances/{name}` with what changes ([Changing an object](#changing-an-object)) |
 | Delete | `DELETE .../instances/{name}` |
 | Console output | `GET .../instances/{name}/consoleOutput?bytes={n}` |
 | Console session | `GET .../instances/{name}/console?mode=interactive\|watch` (WebSocket) |
@@ -87,10 +136,10 @@ To create one:
 {"spec": {"vcpus": 2, "memory_mib": 2048}}
 ```
 
-To stop it, read its `metadata.etag`, then send a `PATCH`:
+To stop it, send a `PATCH`:
 
 ```json
-{"etag": "<etag>", "spec": {"vcpus": 2, "memory_mib": 2048, "power_state": "stopped"}}
+{"spec": {"power_state": "stopped"}}
 ```
 
 - A create and a delete answer with an operation; `GET /v1/operations/{id}` follows it. Changing answers at
@@ -104,13 +153,8 @@ To stop it, read its `metadata.etag`, then send a `PATCH`:
   once, set `power_state` to `stopped`, wait until `status.phase` is `stopped`, then set it to `running`.
 - Organization, project and instance names: lowercase letters, digits and `-`, starting with a letter, at
   most 63 characters.
-- `spec` is replaced as a whole by a `PATCH`. Read the object again if the `etag` is refused (`409`): someone
-  else changed it, or the platform did (its `status`).
-  A `PATCH` without an `etag` applies to the object as it is when the request is handled,
-  whatever changed since you last read it. While the request is handled, the platform updating `status`
-  does not refuse it (it tries again, a few times); it is refused with `409 ABORTED` if someone else
-  changes `spec` or `labels` during the request, or if `status` keeps changing through every try. Send
-  it again after a `409`.
+- The platform changes an object's `etag` too, when it writes its `status`: a change with an `etag` can be refused
+  (`409`) though nobody else changed the object. Read it again.
 - An `etag` is text to send back as it was read, quotes included: do not build or change one. One that no longer
   names the object as it is now (it changed, or the platform was restored from a backup since) is refused with
   `409 ABORTED`. One the API cannot read is refused with `400 INVALID_ARGUMENT`: a changed or made-up text, and for
@@ -203,10 +247,10 @@ A session already open runs on until it closes, even if the key it was opened wi
   the delete, which follows the last change that was answered. The instance's name must then be at most
   58 characters, and no other volume may have that name.
 - Creating an instance, a volume or an image is refused with `400 FAILED_PRECONDITION` and `volume type ... is being
-  deleted` while your operator removes its volume type: use another type, or ask your operator if it stays so. `409
+  deleted` while your operator removes its volume type: use another type ([what there is](#what-the-platform-offers)), or ask your operator if it stays so. `409
   ABORTED` with `the volume type kept changing: retry` means that nothing was made: send the create again.
-- A disk's speed (IOPS, bytes per second) may be limited by its volume type, by the volume's size for some types: ask
-  your operator what each type gives.
+- A disk's speed (IOPS, bytes per second) may be limited by its volume type, by the volume's size for some types:
+  [the catalog](#what-the-platform-offers) shows the limits of each type.
 - `disks` are volumes of the same project, made before. They are never deleted with the instance. At most 16, each used by
   one instance at a time.
 - An instance goes to the node where its volumes are, or where they fit. While it cannot run, `status.message` says why
@@ -270,7 +314,7 @@ POST /v1/orgs/acme/projects/web/volumes?volume_id=data
 
 - A volume can grow. It cannot get smaller than the space it was given, and its type cannot change. For a smaller one, copy the data.
 - `"delete_protection": true` refuses deletion until you turn it off.
-- A `PATCH` replaces the whole `spec`: send `delete_protection` again, or it is turned off. Send the `etag` too.
+- A `PATCH` that does not name `delete_protection` leaves it as it is.
 - It is placed on a node at its first use by an instance, and stays on that node.
 - A volume in an instance's `disks` cannot be deleted. Remove it from the instance (stopped) first.
 - To make a deleted volume again, empty, use a new `request_id`: with the old one the create answers `404 NOT_FOUND`.
@@ -297,11 +341,10 @@ POST /v1/orgs/acme/projects/web/images?image_id=debian-13
   the size of the disk it holds (for a raw image, its length rounded up to 512 bytes), and `status.format` what was found.
 - The image's volumes are listed with the project's volumes, with `status.owner.image`. They cannot be changed, deleted or
   used in `disks`: deleting the image deletes them.
-- The operator publishes platform images (`/v1/platform/images`) for every project.
+- The operator publishes platform images for every project: see [what the platform offers](#what-the-platform-offers).
 - With the [command-line client](../admin/cli.md#images):
   `torngat --project acme/web image import debian-13 --url https://cloud.example/debian-13-genericcloud-amd64.qcow2 --sha512 <128 hex digits> --type fast`,
-  then `image list`, `image show debian-13` and `image delete debian-13`. `--platform` instead of `--project` is for the
-  platform's images. Images that are uploaded, not downloaded, are not in the client yet.
+  then `image list`, `image show debian-13` and `image delete debian-13`. Images that are uploaded, not downloaded, are not in the client yet.
 - Without `source.url`, the image is uploaded instead, in parts (resumable):
 
   ```
@@ -332,7 +375,7 @@ POST /v1/orgs/acme/projects/web/networks?network_id=wan
   comes in. Its first address is its router's. From /29 to /20, IPv4. It cannot overlap the addresses of a provider
   network the NAT may go out by (they would be out of reach).
 - A **provider** network gives the instance an address of a network outside the platform, chosen by the operator
-  (`GET /v1/platform/providerNetworks` lists them). **Nothing filters what comes in**: the guest's own firewall must.
+  ([the catalog](#what-the-platform-offers) lists them). **Nothing filters what comes in**: the guest's own firewall must.
 - With the [command-line client](../admin/cli.md#networks):
   `torngat --project acme/web network create lan --cidr 10.0.0.0/24`, or
   `network create wan --provider-network public`, then `network list`, `network show lan` and `network delete lan`.

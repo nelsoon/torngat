@@ -865,6 +865,34 @@ pub const IMAGES: Columns = Columns {
     },
 };
 
+/// The platform's images, as `torngat catalog` lists them: each is ready.
+pub const CATALOG_IMAGES: Columns = Columns {
+    headers: &["NAME", "SIZE GIB", "DESCRIPTION"],
+    row: |v| {
+        vec![
+            field(v, "/metadata/name"),
+            gib(v, "/status/size_bytes"),
+            field(v, "/spec/description"),
+        ]
+    },
+};
+
+pub const CATALOG_VOLUME_TYPES: Columns = Columns {
+    headers: &["NAME", "LIMITS", "DESCRIPTION"],
+    row: |v| {
+        vec![
+            field(v, "/metadata/name"),
+            yes_no(v.pointer("/spec/limits").is_some()),
+            field(v, "/spec/description"),
+        ]
+    },
+};
+
+pub const CATALOG_NETWORKS: Columns = Columns {
+    headers: &["NAME", "ADDRESSES"],
+    row: |v| vec![field(v, "/metadata/name"), field(v, "/spec/pool/scope")],
+};
+
 pub const HOST_NETWORKS: Columns = Columns {
     headers: &["NAME", "NODE", "UPLINK", "VLAN", "ROLES", "READY"],
     row: |v| {
@@ -1433,6 +1461,28 @@ mod tests {
             "NAME  PHASE     POOLS  DESCRIPTION\n\
              fast  active    a,b    -\n\
              old   deleting  a      -\n"
+        );
+    }
+
+    #[test]
+    fn catalog() {
+        let image = json!({"metadata": {"name": "debian"}, "spec": {"description": "Debian 13"},
+            "status": {"size_bytes": 2u64 << 30}});
+        assert_eq!(
+            render(&CATALOG_IMAGES, &[image]),
+            "NAME    SIZE GIB  DESCRIPTION\ndebian  2.0       Debian 13\n"
+        );
+        let fast = json!({"metadata": {"name": "fast"},
+            "spec": {"description": "local", "limits": {"iops": {"value": 9}}}});
+        assert_eq!(
+            render(&CATALOG_VOLUME_TYPES, &[fast]),
+            "NAME  LIMITS  DESCRIPTION\nfast  yes     local\n"
+        );
+        let public =
+            json!({"metadata": {"name": "public"}, "spec": {"pool": {"scope": "external"}}});
+        assert_eq!(
+            render(&CATALOG_NETWORKS, &[public]),
+            "NAME    ADDRESSES\npublic  external\n"
         );
     }
 

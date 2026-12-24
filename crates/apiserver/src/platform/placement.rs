@@ -18,18 +18,13 @@ use uuid::Uuid;
 
 use crate::crud::{Kind, Params, any, invalid};
 use crate::handlers::{
-    DEFAULT_PAGE, ListResponse, MAX_PAGE, decode, name, node_uid, project_scope, query, shown,
+    DEFAULT_PAGE, INSTANCES, ListResponse, MAX_PAGE, decode, name, node_uid, project_scope, query,
+    shown,
 };
 use crate::images::IMAGES;
 use crate::platform::pools::POOLS;
 use crate::storage::VOLUMES;
 use crate::{ApiError, AppState};
-
-const INSTANCES: Kind = Kind {
-    keyspace: "compute",
-    segment: "instances",
-    path: "instances",
-};
 
 /// How many stored objects a request with a filter reads: at a time, and before it answers what it
 /// has, with a token to go on from there.

@@ -23,8 +23,14 @@ use crate::identity::{
 };
 use crate::image::{Checksum, Image, ImageFormat, ImagePhase, ImageSource, ImageSpec, ImageStatus};
 use crate::meta::Cell;
-use crate::network::{Cidr, InterfaceRef, InterfaceStatus, Network, NetworkSpec, NetworkStatus};
-use crate::storage::{Fill, PoolRef, Volume, VolumeOwner, VolumePhase, VolumeSpec, VolumeStatus};
+use crate::network::{
+    Cidr, InterfaceRef, InterfaceStatus, IpPool, Network, NetworkSpec, NetworkStatus, PoolScope,
+    ProviderNetwork, ProviderNetworkSpec,
+};
+use crate::storage::{
+    Burst, DiskLimits, Fill, Limit, PoolRef, Volume, VolumeOwner, VolumePhase, VolumeSpec,
+    VolumeStatus, VolumeType, VolumeTypeSpec,
+};
 use crate::tenancy::{
     Folder, FolderSpec, FolderStatus, Organization, OrganizationSpec, OrganizationStatus, Project,
     ProjectSpec, ProjectStatus, TenancyPhase,
@@ -213,6 +219,85 @@ pub const UPLOAD_PART_SHOWN: &[&str] = &["bytes", "part"];
 
 /// The fields of a [`Deleted`].
 pub const DELETED_SHOWN: &[&str] = &["cleanup"];
+
+// The catalog's items. All of these objects are the operator's, so the hidden lists are the long ones.
+
+pub const CATALOG_META_SHOWN: &[&str] = &["metadata.create_time", "metadata.name", "metadata.uid"];
+
+pub const CATALOG_META_HIDDEN: &[&str] = &[
+    "metadata.cell",
+    "metadata.delete_time",
+    "metadata.etag",
+    "metadata.generation",
+    "metadata.labels.*",
+    "metadata.scope.kind",
+    "metadata.update_time",
+];
+
+pub const CATALOG_IMAGE_SHOWN: &[&str] = &["spec.description", "status.size_bytes"];
+
+pub const CATALOG_IMAGE_HIDDEN: &[&str] = &[
+    "spec.source.checksum.sha256",
+    "spec.source.url",
+    "spec.volume_type",
+    "status.download_bytes",
+    "status.format",
+    "status.message",
+    "status.node",
+    "status.node_uid",
+    "status.phase",
+    "status.progress_time",
+    "status.uploaded",
+];
+
+pub const CATALOG_VOLUME_TYPE_SHOWN: &[&str] = &[
+    "spec.description",
+    "spec.limits.burst.factor",
+    "spec.limits.burst.seconds",
+    "spec.limits.bytes_per_sec.max",
+    "spec.limits.bytes_per_sec.min",
+    "spec.limits.bytes_per_sec.per_gib",
+    "spec.limits.bytes_per_sec.value",
+    "spec.limits.iops.max",
+    "spec.limits.iops.min",
+    "spec.limits.iops.per_gib",
+    "spec.limits.iops.value",
+    "spec.limits.read_bytes_per_sec.max",
+    "spec.limits.read_bytes_per_sec.min",
+    "spec.limits.read_bytes_per_sec.per_gib",
+    "spec.limits.read_bytes_per_sec.value",
+    "spec.limits.read_iops.max",
+    "spec.limits.read_iops.min",
+    "spec.limits.read_iops.per_gib",
+    "spec.limits.read_iops.value",
+    "spec.limits.write_bytes_per_sec.max",
+    "spec.limits.write_bytes_per_sec.min",
+    "spec.limits.write_bytes_per_sec.per_gib",
+    "spec.limits.write_bytes_per_sec.value",
+    "spec.limits.write_iops.max",
+    "spec.limits.write_iops.min",
+    "spec.limits.write_iops.per_gib",
+    "spec.limits.write_iops.value",
+];
+
+// The object has no status: it is stored as `null`.
+pub const CATALOG_VOLUME_TYPE_HIDDEN: &[&str] = &["spec.pools[]", "status"];
+
+pub const CATALOG_NETWORK_SHOWN: &[&str] = &["spec.pool.scope"];
+
+pub const CATALOG_NETWORK_HIDDEN: &[&str] = &[
+    "spec.dns[]",
+    "spec.egress",
+    "spec.physnet",
+    "spec.pool.cidr",
+    "spec.pool.first",
+    "spec.pool.gateway",
+    "spec.pool.last",
+    "spec.tenants",
+    "spec.vlan",
+    "status.allocations.*",
+    "status.message",
+];
 
 /// The path of every value in `v`: names joined by dots, `[]` for the entries of an array, `*`
 /// for a key that is data (a label's, an address), not a field.
@@ -511,6 +596,80 @@ pub fn networks() -> Vec<Network> {
         NetworkSpec::Provider { network: _ } => NetworkSpec::Provider { network: name("public") }
     );
     vary(&mut all, specs, |n, s| n.spec = s);
+    all
+}
+
+/// The platform's image `debian`, ready.
+pub fn platform_image() -> Image {
+    let mut i = image();
+    i.metadata.scope = Scope::Platform;
+    i.status.phase = ImagePhase::Ready;
+    i.status.message = Some("marker-message".to_owned());
+    i
+}
+
+/// A volume type, `fast`, with every limit.
+pub fn volume_type() -> VolumeType {
+    let limit = Some(Limit {
+        value: Some(1),
+        per_gib: Some(2),
+        min: Some(3),
+        max: Some(4),
+    });
+    VolumeType {
+        metadata: meta(Scope::Platform, "fast", 10),
+        spec: VolumeTypeSpec {
+            pools: BTreeSet::from([name("marker-pool")]),
+            description: "local disks".to_owned(),
+            limits: DiskLimits {
+                iops: limit,
+                read_iops: limit,
+                write_iops: limit,
+                bytes_per_sec: limit,
+                read_bytes_per_sec: limit,
+                write_bytes_per_sec: limit,
+                burst: Some(Burst {
+                    factor: 3,
+                    seconds: 60,
+                }),
+            },
+        },
+        status: (),
+    }
+}
+
+/// A provider network open to projects, `public`.
+pub fn provider_network() -> ProviderNetwork {
+    let address = |last| Ipv4Addr::new(198, 51, 100, last);
+    ProviderNetwork {
+        metadata: meta(Scope::Platform, "public", 11),
+        spec: ProviderNetworkSpec {
+            physnet: name("marker-node"),
+            vlan: Some(200),
+            pool: IpPool {
+                scope: PoolScope::External,
+                cidr: Cidr {
+                    addr: address(0),
+                    prefix: 24,
+                },
+                gateway: address(1),
+                first: address(10),
+                last: address(200),
+            },
+            tenants: true,
+            egress: true,
+            dns: vec![address(53)],
+        },
+        status: network().status,
+    }
+}
+
+/// [`provider_network`], and one with each variant.
+pub fn provider_networks() -> Vec<ProviderNetwork> {
+    let mut all = vec![provider_network()];
+    vary(&mut all, every!(PoolScope: External, Internal), |n, s| {
+        n.spec.pool.scope = s;
+    });
     all
 }
 

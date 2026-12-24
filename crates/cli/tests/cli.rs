@@ -758,19 +758,13 @@ async fn only_the_emergency_stop_of_a_provider_sends_no_etag() {
     let etag = "\"Ab-_9\"";
     let none = String::new;
     let named = || "etag=%22Ab-_9%22".to_owned();
-    // The spec as read but for one field.
-    let but = |field: &str, value: Value| {
-        let mut spec = json!({"disabled": false, "later": 1, "keys_generation": 7});
-        spec[field] = value;
-        spec
-    };
     let with_etag = |spec: Value| (none(), json!({"etag": etag, "spec": spec}));
     let want = [
         ("disable".into(), json!({"acknowledge_lock_out": false})),
         ("disable".into(), json!({"acknowledge_lock_out": true})),
         ("enable".into(), json!({"etag": etag})),
-        with_etag(but("max_token_age_seconds", json!(600))),
-        with_etag(but("keys_generation", json!(8))),
+        with_etag(json!({"max_token_age_seconds": 600})),
+        with_etag(json!({"keys_generation": 8})),
         (named(), Value::Null),
         (named(), Value::Null),
     ];
@@ -1310,6 +1304,30 @@ async fn images_and_networks_against_the_api() {
         "{}",
         o.stdout
     );
+    // What every project may use: not an image that is not imported yet.
+    let o = e
+        .ok(&["catalog", "images", "--org", "acme", "-o", "json"])
+        .await;
+    assert_eq!(o.json(), json!([]));
+    let o = e
+        .run(&["catalog", "images", "debian", "--org", "acme"])
+        .await;
+    assert!(
+        o.code == 1 && o.stderr.contains("NOT_FOUND"),
+        "{}",
+        o.stderr
+    );
+    let o = e.run(&["catalog", "images"]).await;
+    assert!(o.code == 2 && o.stderr.contains("--org"), "{}", o.stderr);
+    let o = e.ok(&["catalog", "volume-types", "--org", "acme"]).await;
+    let row: Vec<_> = o
+        .stdout
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    assert_eq!(row, ["fast", "no"]);
     // The platform's image is not the project's.
     let o = e.ok(&in_project(&["image", "list", "-o", "json"])).await;
     assert_eq!(o.json().as_array().unwrap().len(), 0);
@@ -1435,6 +1453,10 @@ async fn images_and_networks_against_the_api() {
         .await;
     assert_eq!(o.json()["spec"]["pool"]["gateway"], "203.0.113.1");
     assert_eq!(o.json()["spec"]["tenants"], true);
+    let o = e
+        .ok(&["catalog", "networks", "public", "--org", "acme"])
+        .await;
+    assert_eq!(o.json()["spec"], json!({"pool": {"scope": "external"}}));
 
     // Networks of a project: private, and on a provider network.
     e.ok(&in_project(&[

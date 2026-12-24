@@ -187,6 +187,11 @@ impl From<StoreError> for ApiError {
             StoreError::PreconditionFailed { .. } => {
                 ApiError::Aborted("the object changed; re-read it and retry".into())
             }
+            // A write that was decided again, and refused.
+            StoreError::Io(e) => match crate::auth::proof::refused(e) {
+                Ok(refused) => refused,
+                Err(e) => ApiError::Internal(StoreError::Io(e).to_string()),
+            },
             other => ApiError::Internal(other.to_string()),
         }
     }

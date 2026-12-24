@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
 
+use super::catalog::{CatalogImage, CatalogNetwork, CatalogVolumeType};
 use super::samples::{self, MARKERS, paths};
 use super::*;
 
@@ -72,7 +73,6 @@ where
         let answer = to_json(&View::<S, V>::from(bare));
         assert_eq!(answer, without(whole, &hidden));
     }
-    let set = |l: &[&str]| -> BTreeSet<String> { l.iter().map(|p| (*p).to_owned()).collect() };
     assert_eq!(seen, set(&shown), "shown, against the pinned list");
     let both = [shown, hidden].concat();
     assert_eq!(set(&both).len(), both.len(), "a field is pinned twice");
@@ -133,6 +133,100 @@ fn identity_provider_view_shown_fields() {
         IDENTITY_PROVIDER_SHOWN,
         IDENTITY_PROVIDER_HIDDEN,
     );
+}
+
+fn set(paths: &[&str]) -> BTreeSet<String> {
+    paths.iter().map(|p| (*p).to_owned()).collect()
+}
+
+/// The catalog's item, by `of`, of each of the stored `objects`, which between them have every field
+/// set, against the pinned lists of their kind, as [`check`] does for a view. One being deleted
+/// is no item.
+fn check_catalog<S, St, V>(
+    objects: Vec<Object<S, St>>,
+    of: fn(Object<S, St>) -> Option<V>,
+    shown: &[&str],
+    hidden: &[&str],
+) where
+    S: Clone + Serialize,
+    St: Clone + Serialize,
+    V: Debug + PartialEq + DeserializeOwned + Shown,
+{
+    let shown = [samples::CATALOG_META_SHOWN, shown].concat();
+    let hidden = [samples::CATALOG_META_HIDDEN, hidden].concat();
+    let (mut seen, mut stored) = (BTreeSet::new(), BTreeSet::new());
+    for mut object in objects {
+        let whole = to_json(&object);
+        stored.extend(paths(&whole));
+        assert!(object.metadata.delete_time.is_some());
+        assert_eq!(of(object.clone()), None, "being deleted");
+        object.metadata.delete_time = None;
+        let item = of(object).unwrap();
+        let answer = to_json(&item);
+        for path in paths(&answer) {
+            let at = format!("/{}", path.replace('.', "/"));
+            assert_eq!(answer.pointer(&at), whole.pointer(&at), "{path}");
+            seen.insert(path);
+        }
+        let text = answer.to_string();
+        assert!(!MARKERS.iter().any(|m| text.contains(m)), "{text}");
+        assert_eq!(serde_json::from_value::<V>(answer).unwrap(), item);
+    }
+    assert_eq!(seen, set(&shown), "shown, against the pinned list");
+    let both = [shown, hidden].concat();
+    assert_eq!(set(&both).len(), both.len(), "a field is pinned twice");
+    assert_eq!(stored, set(&both), "stored, against both pinned lists");
+}
+
+#[test]
+fn catalog_image_shown_fields() {
+    use samples::{CATALOG_IMAGE_HIDDEN, CATALOG_IMAGE_SHOWN};
+    let images = vec![samples::platform_image()];
+    check_catalog(
+        images,
+        CatalogImage::of,
+        CATALOG_IMAGE_SHOWN,
+        CATALOG_IMAGE_HIDDEN,
+    );
+}
+
+#[test]
+fn catalog_volume_type_shown_fields() {
+    use samples::{CATALOG_VOLUME_TYPE_HIDDEN, CATALOG_VOLUME_TYPE_SHOWN};
+    let types = vec![samples::volume_type()];
+    check_catalog(
+        types,
+        CatalogVolumeType::of,
+        CATALOG_VOLUME_TYPE_SHOWN,
+        CATALOG_VOLUME_TYPE_HIDDEN,
+    );
+}
+
+#[test]
+fn catalog_network_shown_fields() {
+    use samples::{CATALOG_NETWORK_HIDDEN, CATALOG_NETWORK_SHOWN};
+    check_catalog(
+        samples::provider_networks(),
+        CatalogNetwork::of,
+        CATALOG_NETWORK_SHOWN,
+        CATALOG_NETWORK_HIDDEN,
+    );
+}
+
+/// The catalog has only what a tenant can use now: an image in the phase `ready` alone, and a
+/// provider network that is open to projects.
+#[test]
+fn what_cannot_be_used_is_no_item() {
+    for mut image in samples::images() {
+        image.metadata.delete_time = None;
+        let ready = image.status.phase == ImagePhase::Ready;
+        assert_eq!(CatalogImage::of(image).is_some(), ready);
+    }
+    let mut network = samples::provider_network();
+    network.metadata.delete_time = None;
+    assert!(CatalogNetwork::of(network.clone()).is_some());
+    network.spec.tenants = false;
+    assert_eq!(CatalogNetwork::of(network), None);
 }
 
 /// Directly under the organization is said, not left out: absent means not computed.
@@ -266,6 +360,9 @@ fn a_new_field_must_be_named() {
     let view = code(include_str!("../view.rs"));
     assert!(view.contains("let InstanceStatus {"));
     assert!(!view.contains(".."), "a rest pattern in view.rs");
+    let catalog = code(include_str!("catalog.rs"));
+    assert!(catalog.contains("let ImageStatus {"));
+    assert!(!catalog.contains(".."), "a rest pattern in catalog.rs");
 
     let operation = code(include_str!("../operation.rs"));
     let (_, sample) = operation.split_once("pub fn sample() -> Self {").unwrap();

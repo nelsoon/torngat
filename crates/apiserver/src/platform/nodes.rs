@@ -15,11 +15,12 @@ use uuid::Uuid;
 
 use super::node_records::NodeRecords;
 use crate::auth::Authorized;
-use crate::crud::{CAS_RETRIES, Kind, Update, retry_wait};
+use crate::crud::{CAS_RETRIES, Kind, retry_wait};
 use crate::handlers::{
-    DeleteQuery, ListQuery, ListResponse, UNREADABLE_BODY, body, decode, in_own_task, list, name,
-    node_key, query, store_key,
+    DeleteQuery, ListQuery, ListResponse, body, decode, in_own_task, list, name, node_key, query,
+    store_key,
 };
+use crate::merge::Update;
 use crate::revision::check_etag;
 use crate::{ApiError, AppState};
 
@@ -38,23 +39,19 @@ pub async fn update_node(
     Path(node): Path<String>,
     Extension(by): Extension<Principal>,
     Extension(authorized): Extension<Authorized>,
-    b: Result<Json<serde_json::Value>, JsonRejection>,
+    b: Result<Json<Update<NodeSpec>>, JsonRejection>,
 ) -> Result<Json<Node>, ApiError> {
     let n = name("node", &node)?;
     let by_name = by.name();
-    let mut upd = node_update(body(b)?)?;
-    // The explicit clear is `"host_version": ""` (`null` stays refused as an unknown field by the
-    // strict reader): it is read here, once, and the spec checked and stored has no target.
-    let mut clears = false;
-    if let Some(spec) = upd.spec_mut() {
-        if spec.host_version.as_deref() == Some("") {
-            spec.host_version = None;
-            clears = true;
-        }
+    let upd = body(b)?.tidied(|spec: &mut NodeSpec| {
+        // The target is cleared with the empty string too.
+        spec.host_version.take_if(|v| v.is_empty());
         // A role's entry `eligible` is no entry.
         spec.role_placement.retain(|_, p| !p.is_eligible());
-    }
-    let has_etag = upd.has_etag();
+    });
+    let has_etag = upd.etag().is_some();
+    // What follows is of the last attempt: each starts at its read, which empties them (its check
+    // is not run when the record read has the spec asked for).
     // The target before and after, when a check let a change of it through; logged once the
     // write has succeeded.
     let changed = std::sync::Mutex::new(None::<(Option<String>, Option<String>)>);
@@ -65,25 +62,25 @@ pub async fn update_node(
     // attempt (#240 RR-6): the removal record, in the same write.
     let compute = std::sync::Mutex::new(None::<ComputeChange>);
     // The placement of the node and of `compute` (absent: the node does not hold it) after a
-    // change of either, for the log. `check` resets it: `update_writing` calls `check` on every
-    // attempt or on none (an attempt whose stored spec differs from the first's is aborted), so
-    // what is left is the last attempt's.
+    // change of either, for the log.
     let placed = std::sync::Mutex::new(None::<(Placement, Option<Placement>)>);
+    // The roles at the first read. A list of roles replaces the one there, so without an etag it is
+    // not made on roles that another change wrote meanwhile: it would undo that change.
+    let seen = std::sync::OnceLock::new();
     let check = async |old: Node, new: NodeSpec| {
         if let Ok(mut b) = before.lock() {
             *b = Some(old.spec.clone());
-        }
-        if let Ok(mut c) = compute.lock() {
-            *c = None;
-        }
-        if let Ok(mut p) = placed.lock() {
-            *p = None;
         }
         if old.status.phase == NodePhase::Decommissioned {
             return Err(ApiError::FailedPrecondition(format!(
                 "node {} is being removed",
                 old.metadata.name
             )));
+        }
+        if new.roles != old.spec.roles && seen.get() != Some(&old.spec.roles) {
+            return Err(ApiError::Aborted(
+                "the roles of the node changed meanwhile: read it again and retry".into(),
+            ));
         }
         if old.spec.profile != new.profile {
             return Err(ApiError::InvalidArgument(
@@ -95,16 +92,7 @@ pub async fn update_node(
         let makes = |r| new.roles.contains(&r) && !old.spec.roles.contains(&r);
         if makes(Role::Controller) || makes(Role::StandbyController) {
             let may = Permission::PlatformNodesMakeController;
-            authorized.also(&st, may, &Scope::Platform).await?;
-        }
-        // Leaving the target out never clears it: a request that sets only the roles must not
-        // drop a setting it did not mean to touch.
-        if old.spec.host_version.is_some() && new.host_version.is_none() && !clears {
-            return Err(ApiError::InvalidArgument(
-                "host_version is set on this node: send it back to keep it, or send \
-                 \"host_version\": \"\" (with the etag) to clear it"
-                    .into(),
-            ));
+            authorized.also(may, &Scope::Platform).await?;
         }
         // The syntax `api/` can check, then the release grammar its callers share.
         new.validate()
@@ -176,11 +164,24 @@ pub async fn update_node(
         };
         let change = compute.lock().ok().and_then(|mut c| c.take());
         match change {
-            None => Ok(st.seam.put(key, value, Precondition::Revision(rev)).await),
-            Some(change) => role_write(&st, key, value, rev, change).await,
+            None => Ok(authorized
+                .put(key, value, Precondition::Revision(rev))
+                .await),
+            Some(change) => role_write(&st, &authorized, key, value, rev, change).await,
         }
     };
-    let read = |v| decode(&st, v);
+    let read = |v| {
+        fn empty<T>(m: &std::sync::Mutex<Option<T>>) {
+            *m.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        }
+        empty(&changed);
+        empty(&before);
+        empty(&compute);
+        empty(&placed);
+        let node: Node = decode(&st, v)?;
+        seen.get_or_init(|| node.spec.roles.clone());
+        Ok(node)
+    };
     let Json(mut node) = NODES
         .update_writing(&st, (&Scope::Platform, &n), upd, read, check, write)
         .await?;
@@ -221,25 +222,6 @@ pub async fn update_node(
     Ok(Json(node))
 }
 
-/// The body of a node update, read as every update's (strict reader) once the forms of
-/// `eligible` the stored spec never holds are taken out (owner's decision Q277 c):
-/// `"placement": "eligible"` and an empty `"role_placement"` read as the field left out.
-fn node_update(mut v: serde_json::Value) -> Result<Update<NodeSpec>, ApiError> {
-    if let Some(spec) = v.get_mut("spec").and_then(serde_json::Value::as_object_mut) {
-        if spec.get("placement").and_then(serde_json::Value::as_str) == Some("eligible") {
-            spec.remove("placement");
-        }
-        if spec
-            .get("role_placement")
-            .and_then(serde_json::Value::as_object)
-            .is_some_and(serde_json::Map::is_empty)
-        {
-            spec.remove("role_placement");
-        }
-    }
-    serde_json::from_value(v).map_err(|_| ApiError::InvalidArgument(UNREADABLE_BODY.into()))
-}
-
 /// The placement rules of a node update (#167 PR 5; owner's decisions Q257 a, Q264, the
 /// owner's variant): an entry only for a role the stored record holds (so a role given in the
 /// same update takes none); one for a role this update takes away only as it is stored (the
@@ -271,8 +253,8 @@ fn placement_change(
         || old.placements_within(&new.roles) != new.placements_within(&new.roles);
     if changed && !has_etag {
         return Err(ApiError::FailedPrecondition(
-            "this body leaves out or changes the node's placement (or its compute's), which \
-             would reopen or close it: send the spec back as read, or send the etag"
+            "this body changes the node's placement (or its compute's), which would reopen or \
+             close it: leave it out, or send the etag"
                 .into(),
         ));
     }
@@ -419,13 +401,14 @@ fn role_transaction(
 /// read again: the value there is this write's, or the error stands.
 pub(crate) async fn role_write(
     st: &AppState,
+    by: &impl torngat_store::Kv,
     key: Key,
     value: Vec<u8>,
     rev: u64,
     change: ComputeChange,
 ) -> Result<Result<u64, StoreError>, ApiError> {
     let txn = role_transaction(key.clone(), value.clone(), rev, &change);
-    match st.seam.transact(txn).await {
+    match by.transact(txn).await {
         Ok(r) => {
             log_compute_change(&change);
             Ok(Ok(r))
@@ -701,33 +684,39 @@ async fn finish_removal(
 /// (put back if something came), then revoked and removed in one write ([`finish_removal`]).
 async fn remove_node(
     st: AppState,
+    by: Authorized,
     n: Name,
     key: Key,
     cur: Option<Versioned>,
     enrolled: bool,
 ) -> Result<(), ApiError> {
-    // Nothing is placed on a decommissioned node; the check is done again after.
     let mut decommissioned = None;
-    if let Some(c) = &cur {
+    let first = if let Some(c) = &cur {
         let mut node: Node = decode(&st, c.clone())?;
-        let was = (node.status.phase, node.spec.placement);
+        decommissioned = Some((node.status.phase, node.spec.placement));
         node.status.phase = NodePhase::Decommissioned;
         node.spec.placement = Placement::Ineligible;
         node.metadata.etag = None;
-        st.seam
-            .put(
-                key.clone(),
-                serde_json::to_vec(&node).map_err(|e| ApiError::Internal(e.to_string()))?,
-                Precondition::Revision(c.revision),
-            )
-            .await
-            .map(|_| decommissioned = Some(was))
-            .map_err(|e| match e {
-                StoreError::PreconditionFailed { .. } => {
-                    ApiError::Aborted("the node changed; re-read it and retry".into())
-                }
-                e => e.into(),
-            })?;
+        by.put(
+            key.clone(),
+            serde_json::to_vec(&node).map_err(|e| ApiError::Internal(e.to_string()))?,
+            Precondition::Revision(c.revision),
+        )
+        .await
+    } else {
+        // Only its identity is left. The delete of the absent record changes nothing: it is the
+        // commit that takes the proof, before the tokens and the identity go without one.
+        by.delete(key.clone(), Precondition::Absent).await
+    };
+    first.map_err(|e| match e {
+        StoreError::PreconditionFailed { .. } => {
+            ApiError::Aborted("the node changed; re-read it and retry".into())
+        }
+        e => e.into(),
+    })?;
+    let by = by.finishing();
+    // Nothing is placed on a decommissioned node: what is on it is looked at again.
+    if let Some(was) = decommissioned {
         match on_node(&st, &n).await {
             Ok(l) if l.is_empty() => {}
             other => {
@@ -743,7 +732,7 @@ async fn remove_node(
     // The join tokens bound to its name go first (#181, owner's decision Q185 a): none is made
     // while its record or identity is there, so none comes after. A removal that fails from here
     // on leaves them deleted.
-    match super::join_tokens::delete_bound_to(&st, &n).await {
+    match super::join_tokens::delete_bound_to(&st, &by, &n).await {
         Ok(0) => {}
         Ok(count) => tracing::info!(node = %n, count, "join tokens bound to the node deleted"),
         Err(e) => {
@@ -768,6 +757,7 @@ async fn remove_node(
 /// goes.
 pub async fn delete_node(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     Path(node): Path<String>,
     q: Result<Query<DeleteQuery>, QueryRejection>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
@@ -796,7 +786,7 @@ pub async fn delete_node(
         return Err(still_has(&n, &left));
     }
     // From here on in a task of its own: the caller going away does not leave it half done.
-    in_own_task(remove_node(st, n, key, cur, enrolled)).await?;
+    in_own_task(remove_node(st, by, n, key, cur, enrolled)).await?;
     Ok(Json(serde_json::json!({})))
 }
 
@@ -869,10 +859,10 @@ mod tests {
         let (held, st, key, _, _) = node(json!(["compute"])).await;
         let app = crate::testing::service_account(1);
         let update = async |roles: serde_json::Value| {
-            let authorized = Extension(Authorized::of(app.clone()));
+            let authorized = Extension(Authorized::of(&st, app.clone()));
             let (path, by) = (Path("n1".into()), Extension(app.clone()));
-            let body = Ok(Json(json!({"spec": {"roles": roles}})));
-            update_node(State(st.clone()), path, by, authorized, body).await
+            let body = serde_json::from_value(json!({"spec": {"roles": roles}})).unwrap();
+            update_node(State(st.clone()), path, by, authorized, Ok(Json(body))).await
         };
         let made = update(json!(["compute", "controller"])).await;
         assert!(
@@ -910,7 +900,7 @@ mod tests {
         .await
         .unwrap();
         let given = with_roles(&value, json!(["compute"]));
-        match role_write(&st, key.clone(), given, rev, change).await {
+        match role_write(&st, &st.seam, key.clone(), given, rev, change).await {
             Err(ApiError::FailedPrecondition(m)) => {
                 assert!(m.contains("withdraw the force first"), "{m}")
             }
@@ -1066,7 +1056,7 @@ mod tests {
         let mut at = 0;
         for step in [
             "match on_node(&st, &n).await {",
-            "match super::join_tokens::delete_bound_to(&st, &n).await {",
+            "match super::join_tokens::delete_bound_to(&st, &by, &n).await {",
             "undecommission(st.seam.clone(), key, was).await;",
             "return Err(e);",
             "finish_removal(&st, &n, key, decommissioned).await?;",
