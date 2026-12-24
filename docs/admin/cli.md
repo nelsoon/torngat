@@ -578,6 +578,27 @@ torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme
 
 See [who may do what](../user/access.md) for the roles and the rules.
 
+## Tags
+
+```sh
+torngat tag key create acme/env --value prod,dev
+torngat tag key show acme/env
+torngat tag value create acme/env test --description "for a day"
+torngat tag attach env=prod --project acme/web
+torngat tag list --project acme/web
+torngat tag detach env --project acme/web
+torngat tag detach --all --project acme/web
+```
+
+- A key is written `ORG/KEY`, a tag `KEY=VALUE`. `--org` and `--project` are as for roles, above.
+- `list` shows what counts there, the organization's tags on a project too, and where each is attached. In place of a key
+  that is gone or cannot be read it shows its UID: take that tag off with `detach --key-uid UID`.
+- `detach --all` takes all the tags of the organization or the project off, also when they cannot be read. It needs an
+  administrator's key, and asks for the name of the organization or the project; `--confirm` gives it without a terminal.
+  Attach them again after.
+
+See [tags](../user/tags.md).
+
 ## Volumes
 
 ```sh

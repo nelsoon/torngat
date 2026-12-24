@@ -53,7 +53,7 @@ impl Texts {
 }
 
 /// A UUID as `uuidgen` writes it. Anything else is refused here: it would go in an address.
-fn parse_uuid(s: &str) -> Result<String, &'static str> {
+pub(crate) fn parse_uuid(s: &str) -> Result<String, &'static str> {
     let shape = s.bytes().enumerate().all(|(i, b)| match i {
         8 | 13 | 18 | 23 => b == b'-',
         _ => b.is_ascii_hexdigit(),

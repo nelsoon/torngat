@@ -26,7 +26,7 @@ pub(crate) struct On {
 impl On {
     /// The path of the organization or the project. Both on the command line are refused; a project
     /// of the environment gives way.
-    fn path(&self, cli: &Cli) -> Result<String, String> {
+    pub(crate) fn path(&self, cli: &Cli) -> Result<String, String> {
         let Some(org) = &self.org else {
             return project_path(cli.project.as_deref())
                 .map_err(|e| format!("{e}, or --org ORG for the organization itself"));
