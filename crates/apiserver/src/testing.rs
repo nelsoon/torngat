@@ -121,7 +121,8 @@ pub async fn write_project(store: &Store, org: &str, project: &str) {
 
     use crate::ApiError;
     use crate::crud::Input;
-    use crate::tenancy::{create_organization_as, create_project_in, resolve};
+    use crate::platform::organizations::create_organization_as;
+    use crate::tenancy::{create_project_in, resolve};
 
     fn input<S: Default>() -> Input<S> {
         Input {
@@ -230,6 +231,12 @@ pub fn state(store: &Store, dir: &Path) -> AppState {
         places: crate::places::Places::default(),
         loads: crate::load::Loads::default(),
     }
+}
+
+/// [`crate::router`] with the routes of `side` alone, as the program or the listener of one side
+/// will serve them (#571).
+pub fn router_of(side: crate::routes::Side, state: AppState) -> axum::Router {
+    crate::router_for(Some(side), state, Arc::new(torngat_iam::Roles::default()))
 }
 
 /// Every place of `places` that the holder of the administrator key `key` can take now, by requests

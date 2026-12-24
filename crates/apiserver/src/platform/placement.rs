@@ -21,7 +21,8 @@ use crate::handlers::{
     DEFAULT_PAGE, ListResponse, MAX_PAGE, decode, name, node_uid, project_scope, query, shown,
 };
 use crate::images::IMAGES;
-use crate::storage::{POOLS, VOLUMES};
+use crate::platform::pools::POOLS;
+use crate::storage::VOLUMES;
 use crate::{ApiError, AppState};
 
 const INSTANCES: Kind = Kind {

@@ -207,8 +207,21 @@ pub struct Fake {
     changes: broadcast::Sender<Msg>,
     reports: Arc<AtomicU64>,
     answered: Arc<AtomicU64>,
+    /// The instance reports that arrived, in their order.
+    told: Arc<Mutex<Vec<InstanceReport>>>,
     beats_refused: Arc<AtomicU64>,
     compared: Arc<AtomicU64>,
+}
+
+/// The operator's freezes as a controller always sends them, naming nothing (#552): a node without
+/// them starts nothing.
+fn nothing_frozen() -> Put {
+    Put {
+        kind: Kind::Holds as i32,
+        id: String::new(),
+        revision: 1,
+        json: serde_json::to_vec(&torngat_api::node::NodeHolds::default()).unwrap(),
+    }
 }
 
 impl Fake {
@@ -219,10 +232,11 @@ impl Fake {
             addr: listener.local_addr().unwrap(),
             mode: Arc::new(watch::channel(Mode::Leads).0),
             hold: Arc::new(watch::channel(false).0),
-            objects: Arc::default(),
+            objects: Arc::new(Mutex::new(vec![nothing_frozen()])),
             changes: broadcast::channel(64).0,
             reports: Arc::default(),
             answered: Arc::default(),
+            told: Arc::default(),
             beats_refused: Arc::default(),
             compared: Arc::default(),
         };
@@ -266,6 +280,23 @@ impl Fake {
         let _ = self.changes.send(Msg::Put(put));
     }
 
+    /// Object `id` leaves the node: sent to every stream open now, and in no comparison again.
+    pub fn remove(&self, kind: Kind, id: &str, revision: u64) {
+        let is = |p: &Put| p.kind == kind as i32 && p.id == id;
+        self.objects.lock().unwrap().retain(|p| !is(p));
+        let _ = self.changes.send(Msg::Remove(Remove {
+            kind: kind as i32,
+            id: id.into(),
+            revision,
+        }));
+    }
+
+    /// Its comparisons send no object of `kind` from now on.
+    pub fn forget(&self, kind: Kind) {
+        let of = |p: &Put| p.kind == kind as i32;
+        self.objects.lock().unwrap().retain(|p| !of(p));
+    }
+
     pub fn set_mode(&self, mode: Mode) {
         self.mode.send_replace(mode);
     }
@@ -280,6 +311,13 @@ impl Fake {
             self.reports.load(Ordering::SeqCst),
             self.answered.load(Ordering::SeqCst),
         )
+    }
+
+    /// What arrived of instance `uid`, in its order.
+    pub fn told(&self, uid: uuid::Uuid) -> Vec<InstanceReport> {
+        let told = self.told.lock().unwrap();
+        let of = told.iter().filter(|r| r.uid == uid.to_string());
+        of.cloned().collect()
     }
 
     /// Comparisons it completed (one per stream).
@@ -437,8 +475,9 @@ impl Control for Fake {
     /// Counts the report as it arrives, then refuses it unless the controller leads. A report
     /// it took in while held ([`Fake::hold_reports`]) is answered once released, whatever the
     /// controller became meanwhile (a report the old leader accepted before it lost the lead).
-    async fn report_instance(&self, _: tonic::Request<InstanceReport>) -> Answer<ReportResponse> {
+    async fn report_instance(&self, r: tonic::Request<InstanceReport>) -> Answer<ReportResponse> {
         self.reports.fetch_add(1, Ordering::SeqCst);
+        self.told.lock().unwrap().push(r.into_inner());
         self.serves()?;
         let _ = self.hold.subscribe().wait_for(|h| !h).await;
         self.answered.fetch_add(1, Ordering::SeqCst);

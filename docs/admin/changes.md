@@ -30,6 +30,12 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## An organization of your own
+
+Every cluster has the organization `system`, for the operators' own machines. A cluster that exists gets it, empty, a few
+seconds after the update. It cannot be deleted. A program that reads the list of organizations sees one more: leave it out of
+what you bill. See [Your own workloads](organizations.md#your-own-workloads).
+
 ## Instances with claims are refused
 
 `claims` in the spec of an instance is refused, at a create and at a change: `claims are not available yet`. It was
@@ -73,6 +79,24 @@ volume's project is not found`. Delete the instance and the volume.
 
 Why: the key that protects a project's disks now belongs to the project itself (its `uid`) and no longer to its name, so
 a project made later under the same name never gets the key of an earlier one. Keys made under a name are not converted.
+
+## Nodes wait to be told what is frozen before they start instances
+
+- The platform's operator will be able to freeze an organization or a project: its instances stop on every node, and
+  start again when the freeze is lifted. This version brings what the controllers and the nodes need for it; the
+  command comes in a later one, so nothing is frozen yet.
+- **Update the controllers first, then the nodes.** The controller now tells each node what is frozen, also when
+  nothing is. A node of this version starts no instance until it was told once since its agent started. Under a
+  controller of the previous version it is told nothing: what runs keeps running, but an instance that stops, or is new
+  there, waits with `waiting for the platform's controllers`, and the node's log says `this controller does not say what
+  is frozen: update the controllers`. It starts within seconds once an updated controller leads.
+- **A node that is a controller and also has `compute`** gets both at once, so it waits in the same way until an updated
+  controller leads. Update one such node; when it is back, restart `torngat-controller` on the one that leads
+  (`torngat member list` shows it), and again as long as one that is not updated leads. Then update the others.
+- Leave `torngat streams` at `leader` until every controller is updated.
+- **Going back to the previous version: the nodes first, then the controllers.** Where a node is both, the controller
+  that leads goes back last. A node left at this version under controllers of the previous one keeps the last freezes it
+  was told, and hears no lift, until its agent starts again; then it starts nothing.
 
 ## Projects no longer show the node (breaking)
 
@@ -134,14 +158,15 @@ of its reads, lists, creates and changes:
 - Listing the instances, volumes, images or networks of a project that does not exist answers `404 NOT_FOUND`, naming
   the project; before, the list was empty. One object of it can still be read and deleted by its name. **Before the
   update, list what is in every `ORG/PROJECT` you use, and note the names**: above all under an `ORG` named `default`,
-  `platform`, `system` or `torngat`, whose projects can never be made, so that what is in them is not listed again.
+  `platform` or `torngat`, whose projects can never be made, so that what is in them is not listed again.
 - Creating an instance, a volume, an image or a network in a project that nobody made is refused with `404 NOT_FOUND`,
   naming the project. **Make the organization and the project of every `ORG/PROJECT` you use**, with the same names, right
   after the update: see [After an update](organizations.md#after-an-update). What is already in them can be read by its name, changed,
   stopped and deleted before that too, but [its disks cannot be opened
   again](#the-disks-of-projects-are-lost-at-this-update-breaking).
-- Under an `ORG` named `default`, `platform`, `system` or `torngat` nothing can be created any more: these names are
-  reserved, so the organization cannot be made.
+- Under an `ORG` named `default`, `platform` or `torngat` nothing can be created any more: these names are
+  reserved, so the organization cannot be made. `system` is [your own organization](#an-organization-of-your-own): it is
+  made for you, and you make only its projects.
 - Scripts that create something in a new project make the organization and the project first (`torngat org create`,
   `torngat project create`); both answer `409 ALREADY_EXISTS` when they are there already.
 - A create that is refused no longer uses its `request_id`: it can be sent again with the same id, also corrected. A
@@ -205,8 +230,8 @@ of its reads, lists, creates and changes:
 - **Make the organization and the project of every `ORG/PROJECT` you already use**, with the same names: what is in them
   stays as it is (but for [its disks](#the-disks-of-projects-are-lost-at-this-update-breaking)), and nothing more is
   created in them before.
-- **An `ORG` named `default`, `platform`, `system` or `torngat` cannot be made**: these names are reserved. If you use one,
-  move to another name: see [After an update](organizations.md#after-an-update).
+- **An `ORG` named `default`, `platform` or `torngat` cannot be made**: these names are reserved. If you use one, move to
+  another name. `system` is made for you, as [your own organization](#an-organization-of-your-own). See [After an update](organizations.md#after-an-update).
 - Nothing can be deleted yet, and there are no folders yet.
 
 ## An organization's identity providers can be recorded
@@ -798,7 +823,8 @@ its own and the one before it. When a node connects, it and the controller each 
 they talk in the highest number both speak. This release is number 1, and it also speaks with the release before it,
 which has no number: a node of this release works with a controller of the previous one, and a node of the previous
 release with a controller of this one. So from this release on, controllers and nodes do not need to be updated
-together, and there is no order between them: update the controllers first or the nodes first. Update one release at
+together, and there is no order between them, unless the notes of a release say so ([these
+do](#nodes-wait-to-be-told-what-is-frozen-before-they-start-instances)). Update one release at
 a time, as for [the cluster level](#the-cluster-level): a node and a controller two releases apart share no number.
 
 `torngat node get NAME` shows the number the node's agent spoke at its last accepted registration

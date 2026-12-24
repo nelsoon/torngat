@@ -55,6 +55,7 @@ pub mod bounds;
 pub mod client;
 mod fence;
 pub mod heard;
+pub mod holds;
 mod on_node;
 pub mod operations;
 pub mod project_key;
@@ -219,6 +220,7 @@ impl List {
 pub const SERVING_READS: List = List {
     allowed: &[
         "compute",
+        "holds/orgs",
         "iam/gone/orgs",
         "iam/orgs",
         "iam/platform",
@@ -288,6 +290,7 @@ pub const SERVING_WRITES: List = List {
 pub const SCHEDULING_READS: List = List {
     allowed: &[
         "compute",
+        "holds/orgs",
         "images",
         "network",
         "ops",

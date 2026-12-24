@@ -3301,6 +3301,7 @@ version = "2026.1.0"
 dependencies = [
  "bytes",
  "dhcproto",
+ "futures-util",
  "getrandom 0.4.4",
  "http-body-util",
  "hyper",

@@ -225,6 +225,8 @@ impl Synced {
                 Kind::Member => lists.member = Some(json),
                 Kind::Controllers => lists.controllers = Some(json),
                 Kind::Roles => lists.roles = Some(json),
+                // Taken as it comes, not with the lists ([`Synced::holds`]).
+                Kind::Holds => {}
                 Kind::Unspecified => {}
             }
         }
@@ -233,6 +235,12 @@ impl Synced {
             ..sent
         });
         Some(lists)
+    }
+
+    /// The operator's freezes as the node holds them (JSON of `torngat_api::node::NodeHolds`),
+    /// also during a comparison; `None`: none sent ([`crate::holds`]).
+    pub fn holds(&self) -> Option<&[u8]> {
+        self.state.get(Kind::Holds, "").map(|o| o.json.as_slice())
     }
 
     /// The handlers may run: the current stream's comparison is complete.

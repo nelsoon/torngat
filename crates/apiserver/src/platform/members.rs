@@ -542,8 +542,8 @@ async fn write_spec(
             .put(key, value, torngat_store::Precondition::Revision(rev))
             .await
     } else {
-        let change = crate::handlers::compute_change(st, &name, had).await?;
-        crate::handlers::role_write(st, key, value, rev, change).await?
+        let change = super::nodes::compute_change(st, &name, had).await?;
+        super::nodes::role_write(st, key, value, rev, change).await?
     };
     match written {
         Ok(_) => Ok(true),

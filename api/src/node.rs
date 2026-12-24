@@ -882,6 +882,89 @@ fn known_roles<'de, D: serde::Deserializer<'de>>(d: D) -> Result<BTreeSet<Role>,
     Ok(names.iter().filter_map(|n| role_named(n)).collect())
 }
 
+/// What a node is told of the operator's freezes, which the controller sends it in its `Sync`
+/// stream (kind `HOLDS`, one object per node, also when it names nothing): the frozen
+/// organizations and projects that have an instance on the node, in name order. The node runs no
+/// instance under one of them, whatever its instance object says. Control protocol only; never a
+/// freeze's reason, nor who made it.
+///
+/// A small JSON value with a format version. Fields this release does not know are ignored, and
+/// a level it does not know is `stopped`, the strictest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeHolds {
+    /// [`NodeHolds::VERSION`].
+    pub v: u32,
+    pub orgs: Vec<HeldOrg>,
+    pub projects: Vec<HeldProject>,
+}
+
+/// A frozen organization, as a node is told it ([`NodeHolds::orgs`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldOrg {
+    pub org: crate::Name,
+    pub level: HoldLevel,
+}
+
+/// A frozen project, as a node is told it ([`NodeHolds::projects`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldProject {
+    pub org: crate::Name,
+    pub project: crate::Name,
+    pub level: HoldLevel,
+}
+
+/// How far a freeze goes, as a node is told it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HoldLevel {
+    /// The instances are stopped, and none starts. Any level this release does not know is read
+    /// as this one.
+    #[serde(other)]
+    Stopped,
+}
+
+impl Default for NodeHolds {
+    /// Nothing frozen.
+    fn default() -> Self {
+        Self {
+            v: Self::VERSION,
+            orgs: Vec::new(),
+            projects: Vec::new(),
+        }
+    }
+}
+
+impl NodeHolds {
+    /// The only format version.
+    pub const VERSION: u32 = 1;
+
+    /// Checks what a node acts on: this version only.
+    pub fn validate(&self) -> Result<(), InventoryError> {
+        if self.v == Self::VERSION {
+            Ok(())
+        } else {
+            Err(InventoryError::BadNodeHolds)
+        }
+    }
+
+    /// Whether what is in `scope` is frozen: by its project's freeze or its organization's.
+    pub fn covers(&self, scope: &crate::Scope) -> bool {
+        use crate::Scope;
+        let org_held = |org: &crate::Name| self.orgs.iter().any(|h| h.org == *org);
+        match scope {
+            Scope::Platform => false,
+            Scope::Organization { org } => org_held(org),
+            Scope::Project { org, project } => {
+                org_held(org)
+                    || self
+                        .projects
+                        .iter()
+                        .any(|h| h.org == *org && h.project == *project)
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NodeSpec {
     pub roles: BTreeSet<Role>,
@@ -2029,6 +2112,8 @@ pub enum InventoryError {
     BadControllerList,
     #[error("a node's roles not of their form")]
     BadNodeRoles,
+    #[error("a node's freezes not of their form")]
+    BadNodeHolds,
     #[error("maintenance is not in this release: a placement is eligible or ineligible")]
     MaintenanceNotInRelease,
     #[error("only compute takes a placement in this release")]
@@ -3673,8 +3758,8 @@ mod tests {
             "api/src/node.rs",
             "api/src/node/health.rs",
             "crates/agent/src/inventory.rs",
-            "crates/apiserver/src/handlers.rs",
             "crates/apiserver/src/lib.rs",
+            "crates/apiserver/src/platform/nodes.rs",
             "crates/apiserver/src/testing.rs",
             "crates/controller/src/lib.rs",
             "crates/controller/src/sched.rs",
@@ -4354,6 +4439,54 @@ mod tests {
         assert!(serde_json::from_str::<NodeRoles>(&many).is_err());
         assert!(serde_json::from_str::<NodeRoles>(r#"{"version":1}"#).is_err());
         assert!(serde_json::from_str::<NodeRoles>(r#"{"version":1,"roles":"compute"}"#).is_err());
+        Ok(())
+    }
+
+    /// What a node is told of the freezes, on the wire (the control protocol's `HOLDS` object):
+    /// pinned (known answer, only ever added to); fields this release does not know are ignored,
+    /// another version is refused.
+    #[test]
+    fn the_node_holds_known_answer() -> Result<(), Box<dyn std::error::Error>> {
+        let wire = r#"{"v":1,"orgs":[{"org":"acme","level":"stopped"}],"projects":[{"org":"globex","project":"web","level":"stopped"}]}"#;
+        let holds: NodeHolds = serde_json::from_str(wire)?;
+        assert_eq!(serde_json::to_string(&holds)?, wire);
+        assert_eq!(holds.validate(), Ok(()));
+        assert_eq!(
+            serde_json::to_string(&NodeHolds::default())?,
+            r#"{"v":1,"orgs":[],"projects":[]}"#
+        );
+        let project = |org: &str, project: &str| -> Result<crate::Scope, crate::NameError> {
+            Ok(crate::Scope::Project {
+                org: crate::Name::new(org)?,
+                project: crate::Name::new(project)?,
+            })
+        };
+        assert!(holds.covers(&project("acme", "any")?));
+        assert!(holds.covers(&project("globex", "web")?));
+        assert!(!holds.covers(&project("globex", "db")?));
+        assert!(!holds.covers(&project("initech", "web")?));
+        assert!(!holds.covers(&crate::Scope::Platform));
+        assert!(!NodeHolds::default().covers(&project("acme", "any")?));
+        let later: NodeHolds = serde_json::from_str(
+            r#"{"v":1,"orgs":[{"org":"acme","level":"stopped","until":"x"}],"projects":[],"instances":[]}"#,
+        )?;
+        assert!(later.covers(&project("acme", "any")?));
+        let v2: NodeHolds = serde_json::from_str(r#"{"v":2,"orgs":[],"projects":[]}"#)?;
+        assert_eq!(v2.validate(), Err(InventoryError::BadNodeHolds));
+        // Never "nothing is frozen" from a value that lacks a list.
+        assert!(serde_json::from_str::<NodeHolds>(r#"{"v":1,"orgs":[]}"#).is_err());
+        assert!(serde_json::from_str::<NodeHolds>("{}").is_err());
+        Ok(())
+    }
+
+    /// A level of a later release is the strictest one, never ignored nor refused.
+    #[test]
+    fn an_unknown_level_is_stopped() -> Result<(), Box<dyn std::error::Error>> {
+        let holds: NodeHolds = serde_json::from_str(
+            r#"{"v":1,"orgs":[{"org":"acme","level":"paused"}],"projects":[{"org":"globex","project":"web","level":"dimmed"}]}"#,
+        )?;
+        assert_eq!(holds.orgs[0].level, HoldLevel::Stopped);
+        assert_eq!(holds.projects[0].level, HoldLevel::Stopped);
         Ok(())
     }
 

@@ -3,3 +3,4 @@
 # The reason starts with "number raised:" or "same number:" and says why a peer of the current
 # number reads the change safely. Checked by crates/proto/tests/protocol_number.rs.
 1 c601f527b412bf7ce08ab3fc009611000c2b3544d9ff44313ba50a5d6bdbd6a0 number raised: the number introduced (7c, #358)
+1 c5a943ac1a2348b74d8904a9ec40c3f1f0c55dbc0d5144afcd8a1eb7029c5afc same number: a new Sync kind (HOLDS, #552): a node that does not declare it is sent none, and a controller that does not know it counts it and sends none

@@ -77,6 +77,7 @@ use torngat_api::settings::{NodeStreams, NodeWrites, StreamsFrom};
 use torngat_members::leader::{Current, Follow, Lead, Wants};
 use torngat_seam::Seam;
 use torngat_seam::allocations::Allocations;
+use torngat_seam::holds::{self, Frozen};
 #[cfg(test)]
 use torngat_store::Store;
 use torngat_store::{
@@ -112,6 +113,8 @@ pub(crate) struct NodeSet {
     pub storage: Option<NodeStorage>,
     /// `None` likewise, for the networks.
     pub networks: Option<Vec<u8>>,
+    /// What it is told of the freezes; `None` while its own record does not decode.
+    pub holds: Option<Vec<u8>>,
 }
 
 /// How many of each it holds, never what.
@@ -231,6 +234,8 @@ enum Kind {
     /// A removal record of `compute` (`torngat_members::removal`, #240 RR-6): what a node is
     /// told of the removal of its role.
     Removal,
+    /// The operator's freeze of an organization or a project (`torngat_seam::holds`, #552).
+    Freeze,
 }
 
 /// Where each kind is stored.
@@ -271,6 +276,7 @@ impl Layout {
                 (Kind::Streams, Prefix::from(&streams)),
                 (Kind::Writes, Prefix::from(&writes)),
                 (Kind::Removal, torngat_members::removal::removals_prefix()?),
+                (Kind::Freeze, holds::prefix()?),
             ],
             settings,
             history: keys::sync_history()?,
@@ -535,6 +541,9 @@ pub(crate) struct World {
     /// The removal records of `compute`, by key (`Err`: one that cannot be read, which tells its
     /// node nothing).
     removals: Table<RemovalRow>,
+    /// The organizations and projects frozen by the operator, by their records' keys: also by a
+    /// record that does not decode.
+    frozen: Frozen,
     /// The keys whose value does not decode, logged at that revision (see [`World::noted`]).
     logged: HashMap<Key, u64>,
     /// The highest store revision applied: the read's, then each change's.
@@ -952,6 +961,11 @@ impl World {
                 self.removals.replace(key, row);
                 t.node(Some(&node));
             }
+            Kind::Freeze => {
+                if let Some(scope) = self.frozen.apply(key, value) {
+                    self.touch_placed_under(&scope, &mut t);
+                }
+            }
             Kind::Streams => {
                 let row = value.map(|v| {
                     NodeStreams::decode(v)
@@ -984,6 +998,28 @@ impl World {
             }
         }
         t
+    }
+
+    /// The nodes an instance under `scope` is placed on: what they are told of its freeze changed.
+    /// One pass over the instances: a freeze is rare.
+    fn touch_placed_under(&self, scope: &Scope, t: &mut Touched) {
+        let Ok(under) = Prefix::new("compute", scope.segments()) else {
+            t.all = true;
+            return;
+        };
+        for (_, row) in self
+            .instances
+            .rows
+            .iter()
+            .filter(|(k, _)| k.has_prefix(&under))
+        {
+            match row {
+                Ok(i) => t.node(i.node.as_ref()),
+                Err(Hold::Node(n)) => t.node(Some(n)),
+                Err(Hold::Everyone) => t.all = true,
+                Err(Hold::NoOne) => {}
+            }
+        }
     }
 
     /// The node write budget's setting in effect (#158): the stored one, or the defaults when
@@ -1345,6 +1381,51 @@ impl World {
         Ok(serde_json::to_vec(&roles).ok())
     }
 
+    /// What `node` is told of the operator's freezes (JSON of
+    /// [`torngat_api::node::NodeHolds`]): those of the organizations and projects that have an
+    /// instance on it, or one that does not decode and may be on it. An object always, also when
+    /// it names nothing: that is how a lift arrives, and a node without one starts nothing. Its
+    /// revision is its own, kept by the sync side. `Err` while the node's record does not decode:
+    /// what is on it is unknown then, and naming nothing would lift every freeze there.
+    pub(crate) fn holds_of(&self, node: &Name) -> Result<Vec<u8>, ()> {
+        use torngat_api::node::{HeldOrg, HeldProject, HoldLevel, NodeHolds};
+        if self.own_record_unreadable(node) {
+            return Err(());
+        }
+        let level = HoldLevel::Stopped;
+        let mut told = NodeHolds::default();
+        if !self.frozen.is_empty() {
+            let scopes: BTreeSet<Scope> = self
+                .instances_on
+                .on(node, self.node_uid(node))
+                .chain(self.instances_held.get(&Some(node.clone())))
+                .chain(self.instances_held.get(&None))
+                .filter_map(holds::scope_of)
+                .collect();
+            for scope in scopes {
+                let Scope::Project { org, project } = &scope else {
+                    continue;
+                };
+                // In name order: each organization once, before its next.
+                if told.orgs.last().is_none_or(|h| h.org != *org)
+                    && self.frozen.holds(&Scope::Organization { org: org.clone() })
+                {
+                    let org = org.clone();
+                    told.orgs.push(HeldOrg { org, level });
+                }
+                if self.frozen.holds(&scope) {
+                    let (org, project) = (org.clone(), project.clone());
+                    told.projects.push(HeldProject {
+                        org,
+                        project,
+                        level,
+                    });
+                }
+            }
+        }
+        serde_json::to_vec(&told).map_err(drop)
+    }
+
     /// What `node` is wanted to hold now, as whole lists (the oracle's form).
     #[cfg(test)]
     pub(crate) fn set_for(&self, node: &Name) -> NodeSet {
@@ -1352,6 +1433,7 @@ impl World {
             instances: self.instances_of(node),
             storage: self.storage_of(node),
             networks: self.networks_of(node),
+            holds: self.holds_of(node).ok(),
         }
     }
 
@@ -2789,7 +2871,7 @@ async fn run(
                 let mut st = shared.write();
                 let history_replaced =
                     st.world.history.is_some() && st.world.history != world.history;
-                st.world = world;
+                st.rebuilt(world);
                 shared.publish_writes(&st.world);
                 if history_replaced {
                     st.end_all();
@@ -3279,6 +3361,7 @@ pub(crate) mod oracle {
                 instances: Err(Held),
                 storage: None,
                 networks: None,
+                holds: None,
             });
         }
         let instances = crate::service::assigned_to(store, node).await?;
@@ -3290,11 +3373,56 @@ pub(crate) mod oracle {
             Err(_) => None,
         };
         let networks = interfaces::assigned_networks(store, node).await.ok();
+        let holds = Some(holds_of(store, node).await?);
         Ok(NodeSet {
             instances,
             storage,
             networks,
+            holds,
         })
+    }
+
+    /// What `node` is told of the freezes, from every instance record and every freeze.
+    async fn holds_of(store: &Store, node: &Name) -> Result<Vec<u8>, StoreError> {
+        let bad = |e: &dyn std::fmt::Display| StoreError::Raft(e.to_string());
+        let uid = crate::node_refs::node_uid(store, node).await;
+        let uid = uid.map_err(|e| bad(&e))?;
+        let every = keys::all_instances().map_err(|e| bad(&e))?;
+        let freezes = Prefix::new("holds", ["orgs"]).map_err(|e| bad(&e))?;
+        let (rows, _) = store.read_prefixes(&[every, freezes]).await?;
+        let frozen = |under: &str| rows.iter().any(|(k, _)| k.as_str() == under);
+        let (mut orgs, mut projects) = (BTreeMap::new(), BTreeMap::new());
+        for (key, v) in &rows {
+            let segs: Vec<&str> = key.as_str().split('/').collect();
+            let ["compute", "orgs", org, "projects", project, ..] = segs[..] else {
+                continue;
+            };
+            let here = match serde_json::from_slice::<torngat_api::compute::Instance>(&v.value) {
+                Ok(i) => uid.is_some_and(|u| {
+                    let s = &i.status;
+                    crate::node_refs::is_on(s.node.as_ref(), s.node_uid, (node, u))
+                }),
+                Err(_) => match super::instance_row(&v.value, v.revision) {
+                    Err((Hold::Node(n), _)) => n == *node,
+                    Err((Hold::Everyone, _)) => true,
+                    _ => false,
+                },
+            };
+            if here && frozen(&format!("holds/orgs/{org}")) {
+                let told = serde_json::json!({"org": org, "level": "stopped"});
+                orgs.insert(org, told);
+            }
+            if here && frozen(&format!("holds/orgs/{org}/projects/{project}")) {
+                let told = serde_json::json!({"org": org, "project": project, "level": "stopped"});
+                projects.insert((org, project), told);
+            }
+        }
+        let orgs: Vec<_> = orgs.into_values().collect();
+        let projects: Vec<_> = projects.into_values().collect();
+        let told = serde_json::json!({"v": 1, "orgs": orgs, "projects": projects});
+        let told: torngat_api::node::NodeHolds =
+            serde_json::from_value(told).map_err(|e| bad(&e))?;
+        serde_json::to_vec(&told).map_err(|e| bad(&e))
     }
 }
 

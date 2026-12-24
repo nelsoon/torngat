@@ -20,7 +20,7 @@ use torngat_store::{Key, Versioned};
 use uuid::Uuid;
 
 use super::decide::Candidates;
-use super::{Tally, decode_node, node_memory_mib, tally};
+use super::{Frozen, Tally, decode_node, node_memory_mib, tally, tally_frozen};
 use crate::keys;
 use crate::node_index::tests::{ikey, instance, n};
 
@@ -38,17 +38,20 @@ fn oracle(
     is_live: impl Fn(usize, Uuid) -> bool,
     max_per_node: usize,
 ) -> Vec<Placement> {
-    oracle_refusing(nodes, instances, is_live, max_per_node, |_| false)
+    let refused = |_| false;
+    oracle_refusing(nodes, instances, is_live, max_per_node, refused, &[])
 }
 
 /// [`oracle`], the write of the `i`th pending instance refused when `refused(i)` (its instance
-/// changed since read): the old pass counted nothing for it and went on.
+/// changed since read): the old pass counted nothing for it and went on. `frozen`: the prefixes of
+/// the instances' keys under a freeze (#552), none of them to place.
 fn oracle_refusing(
     nodes: &[(Node, u64)],
     instances: Rows,
     is_live: impl Fn(usize, Uuid) -> bool,
     max_per_node: usize,
     refused: impl Fn(usize) -> bool,
+    frozen: &[&str],
 ) -> Vec<Placement> {
     let uids: HashMap<_, Uuid> = nodes
         .iter()
@@ -69,7 +72,8 @@ fn oracle_refusing(
                 }
             }
             None if i.spec.power_state == PowerState::Running
-                && i.metadata.delete_time.is_none() =>
+                && i.metadata.delete_time.is_none()
+                && !frozen.iter().any(|f| k.as_str().starts_with(f)) =>
             {
                 pending.push((k, i));
             }
@@ -111,11 +115,21 @@ fn decide(
     is_live: impl Fn(usize, Uuid) -> bool,
     max_per_node: usize,
 ) -> Vec<Placement> {
+    decide_from(nodes, tally(nodes, instances), is_live, max_per_node)
+}
+
+/// [`decide`], from what the instances say.
+fn decide_from(
+    nodes: &[(Node, u64)],
+    tally: Tally,
+    is_live: impl Fn(usize, Uuid) -> bool,
+    max_per_node: usize,
+) -> Vec<Placement> {
     let Tally {
         used,
         count,
         pending,
-    } = tally(nodes, instances);
+    } = tally;
     let mut cands = Candidates::new(nodes, used, count, max_per_node);
     let mut out = Vec::new();
     for (decision, (key, _, inst)) in pending.into_iter().enumerate() {
@@ -557,6 +571,57 @@ fn the_core_places_what_the_old_pass_places_after_every_step() {
     assert!(mid_pass >= 5, "{mid_pass} steps with a node going silent");
 }
 
+/// The same under the operator's freezes (#552), of an organization or of one of its two
+/// projects: what is frozen is not placed, takes no room, and the rest is placed as the old
+/// algorithm places it.
+#[test]
+fn the_core_places_nothing_frozen_and_the_rest_as_the_old_pass() {
+    let web = "compute/orgs/acme/projects/web/";
+    let db = "compute/orgs/acme/projects/db/";
+    let (mut placed, mut fewer) = (0, 0);
+    for seed in 0..SEEDS {
+        let mut rng = Rng(seed);
+        let mut model = Model::new(&mut rng, NODES);
+        for step in 0..STEPS {
+            for _ in 0..=rng.below(3) {
+                model.event(&mut rng);
+            }
+            let max = MAX_PER_NODE[rng.below(MAX_PER_NODE.len())];
+            let nodes = model.read_nodes();
+            let live = model.live();
+            let is_live = |_: usize, u: Uuid| live.contains(&u);
+            // Every other instance in the other project.
+            let rows: Rows = model
+                .instance_rows()
+                .into_iter()
+                .enumerate()
+                .map(|(i, (k, v))| match i % 2 {
+                    0 => (k, v),
+                    _ => (Key::try_from(k.as_str().replace(web, db)).unwrap(), v),
+                })
+                .collect();
+            let (record, below) = [
+                ("holds/orgs/acme", "compute/orgs/acme/"),
+                ("holds/orgs/acme/projects/web", web),
+                ("holds/orgs/acme/projects/db", db),
+                ("holds/orgs/other", "compute/orgs/other/"),
+            ][rng.below(4)];
+            let mut frozen = Frozen::default();
+            frozen.apply(&Key::try_from(record.to_owned()).unwrap(), Some(b"any"));
+            let none = |_| false;
+            let old = oracle_refusing(&nodes, rows.clone(), is_live, max, none, &[below]);
+            let tally = tally_frozen(&nodes, rows.clone(), &frozen);
+            let new = decide_from(&nodes, tally, is_live, max);
+            assert_eq!(new, old, "seed {seed} step {step} ({record})");
+            assert!(new.iter().all(|(k, ..)| !k.as_str().starts_with(below)));
+            placed += new.len();
+            fewer += usize::from(new.len() < decide(&nodes, rows, is_live, max).len());
+        }
+    }
+    assert!(placed >= 100, "{placed} placed");
+    assert!(fewer >= 100, "{fewer} steps where the freeze left some out");
+}
+
 /// Nodes with the same free memory are filled from the last in key order, then the one before:
 /// the order of `max_by_key`, which keeps the last of equal maxima.
 #[test]
@@ -729,7 +794,7 @@ fn writes_in_flight_and_refused_change_nothing_but_what_was_refused() {
             let refuses = |i: usize| refused.contains(&i);
             let old = oracle(&nodes, model.instance_rows(), is_live, max);
             let old_refusing =
-                oracle_refusing(&nodes, model.instance_rows(), is_live, max, refuses);
+                oracle_refusing(&nodes, model.instance_rows(), is_live, max, refuses, &[]);
             for window in WINDOWS {
                 let at = format!("seed {seed} step {step} window {window}");
                 let (all, _) = decide_in_flight(

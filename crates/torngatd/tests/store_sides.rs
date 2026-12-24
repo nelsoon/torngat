@@ -107,6 +107,7 @@ enum Side {
 }
 
 use Side::{Controller, Op, Scheduling, Serving};
+use torngat_api::tenancy::RESERVED_ORGANIZATION_NAMES;
 
 /// The named operations of the controller program, by the spec of step 2 (5.3, part 3), and the
 /// three of S2-2 (owner's decisions Q320 a, Q322 a, Q323 a, Q332 a on #144). A side [`Op`] names
@@ -131,6 +132,12 @@ const OPERATIONS: &[&str] = &[
 /// A file under no path lists each of its functions in [`FUNCTIONS`].
 const SIDES: &[(&str, &[Side])] = &[
     ("crates/apiserver/src/", &[Serving]),
+    // The platform's own organization (#553): made by `init` and `restore`, and by the serving
+    // program of a leader that finds none.
+    (
+        "crates/apiserver/src/tenancy/platform.rs",
+        &[Controller, Serving],
+    ),
     // The peer transport is the controller program's, by its directory: a new file or function
     // there takes that side without failing; only a key it adds to the serving or the
     // scheduling side is seen.
@@ -553,7 +560,7 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
 /// function, why).
 const KEYLESS: &[(&str, &str, &str)] = &[
     (
-        "crates/apiserver/src/placement.rs",
+        "crates/apiserver/src/platform/placement.rs",
         "list",
         "the prefix of the `Kind` it is given (`INSTANCES`, `VOLUMES`, `IMAGES`), or the part of it of one organization or project",
     ),
@@ -593,22 +600,22 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "the prefix of its caller, `list`'s too: a `Kind`'s, the instances', the nodes'",
     ),
     (
-        "crates/apiserver/src/handlers.rs",
+        "crates/apiserver/src/platform/nodes.rs",
         "remove_node",
         "the node's and its identity's keys, from `delete_node`",
     ),
     (
-        "crates/apiserver/src/handlers.rs",
+        "crates/apiserver/src/platform/nodes.rs",
         "role_write",
         "the node record's key, from its callers (a node's update, a member's spec)",
     ),
     (
-        "crates/apiserver/src/handlers.rs",
+        "crates/apiserver/src/platform/nodes.rs",
         "undecommission",
         "the node's key, from `delete_node` and `remove_node`",
     ),
     (
-        "crates/apiserver/src/node_records.rs",
+        "crates/apiserver/src/platform/node_records.rs",
         "read_together",
         "the keys and the prefix of its caller, `read`: the removals', the boot checks', the identities'",
     ),
@@ -623,7 +630,7 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "a volume type's or a pool's key (`TYPES`, `POOLS`), from its callers",
     ),
     (
-        "crates/apiserver/src/tenancy.rs",
+        "crates/apiserver/src/platform/organizations.rs",
         "repeated",
         "the request record's key, from `create_organization`",
     ),
@@ -631,6 +638,11 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "crates/apiserver/src/tenancy/delete.rs",
         "record_at",
         "the record's key of the organization or project deleted, of its `Kind` (`record_of`)",
+    ),
+    (
+        "crates/apiserver/src/tenancy/platform.rs",
+        "ensure_platform_organization",
+        "the record's key and the state key of the platform's own organization (`record_key`, `state_key`)",
     ),
     (
         "crates/apiserver/src/tenancy/delete.rs",
@@ -684,6 +696,8 @@ const KEYLESS: &[(&str, &str, &str)] = &[
 /// pins, never the whole prefix (no recovery record).
 const SERVING_READS: &[&str] = &[
     "compute",
+    // The freezes in force (#552): what each node is told of them.
+    "holds/orgs",
     "iam/gone/orgs",
     "iam/orgs",
     // The API's gate, for its decisions (#556).
@@ -753,6 +767,7 @@ const SERVING_WRITES: &[&str] = &[
 /// What the scheduling program reads today.
 const SCHEDULING_READS: &[&str] = &[
     "compute",
+    "holds/orgs",
     "images",
     "network",
     "ops",
@@ -777,7 +792,7 @@ const SCHEDULING_WRITES: &[&str] = &[
 ];
 
 const KEYSPACES: &[&str] = &[
-    "compute", "iam", "images", "keys", "network", "ops", "platform", "storage", "tenancy",
+    "compute", "holds", "iam", "images", "keys", "network", "ops", "platform", "storage", "tenancy",
 ];
 
 /// What a store call does: whether it writes (takes a `Precondition` or a `Transaction`: a
@@ -1170,7 +1185,7 @@ fn functions(t: &[Tok]) -> Vec<Func> {
     out
 }
 
-/// The family of a key: its keyspace, and in `platform` and `keys` its first segment (and its
+/// The family of a key: its keyspace, and in `platform`, `keys` and `holds` its first segment (and its
 /// second in `platform/settings` and `platform/raft`); a prefix of fewer segments ends in `/`.
 /// `iam` is split by whose it is (an organization's or the platform's, and what is left of one
 /// deleted, under `gone`): a key of it whose first segments are not read, or are others, is the
@@ -1183,7 +1198,7 @@ fn family(ks: &str, segs: &[&str]) -> String {
             _ => ks.into(),
         };
     }
-    if ks != "platform" && ks != "keys" {
+    if !["platform", "keys", "holds"].contains(&ks) {
         return ks.into();
     }
     match segs {
@@ -2054,13 +2069,13 @@ const UNBUILT: &[(&str, &str, &str, &str)] = &[];
 const CONDITION_ONLY: &[(&str, &str, &str)] = &[
     // A token bound to a name, made only while the name has no identity (#181, Q185 a).
     (
-        "crates/apiserver/src/join_tokens.rs",
+        "crates/apiserver/src/platform/join_tokens.rs",
         "create_bound",
         "platform/nodeidentities",
     ),
     // A registration, made only while the name has no identity.
     (
-        "crates/apiserver/src/registrations.rs",
+        "crates/apiserver/src/platform/registrations.rs",
         "create_node_registration",
         "platform/nodeidentities",
     ),
@@ -3348,4 +3363,231 @@ fn the_list_of_operations_is_pinned() {
         })
         .collect();
     assert_eq!(off, NOT_YET.iter().map(|(op, _)| *op).collect::<Vec<_>>());
+}
+
+/// Where a production file holds one of the names no organization can have, but as the keyspace of
+/// a key: the file, the name, how often, and what it is there. None is an organization's name.
+const RESERVED_WORDS: &[(&str, &str, usize, &str)] = &[
+    (
+        "api/src/iam.rs",
+        "platform",
+        2,
+        "the node a role is on, in its text; the kind of a custom role's owner",
+    ),
+    ("api/src/name.rs", "platform", 1, "the platform's path"),
+    ("api/src/tenancy.rs", "platform", 1, "the list itself"),
+    ("api/src/tenancy.rs", "torngat", 1, "the list itself"),
+    ("api/src/tenancy.rs", "default", 1, "the list itself"),
+    (
+        "api/src/view/samples.rs",
+        "torngat",
+        1,
+        "an audience, for tests",
+    ),
+    (
+        "crates/agent/src/router.rs",
+        "default",
+        2,
+        "the default route",
+    ),
+    ("crates/apiserver/src/crud.rs", "platform", 1, "a keyspace"),
+    (
+        "crates/apiserver/src/load.rs",
+        "platform",
+        2,
+        "a part of `iam`",
+    ),
+    ("crates/cli/src/main.rs", "torngat", 1, "the command"),
+    (
+        "crates/cli/src/output.rs",
+        "platform",
+        1,
+        "what is in no project, in a table",
+    ),
+    (
+        "crates/controller/src/keys.rs",
+        "platform",
+        2,
+        "the platform's own key",
+    ),
+    (
+        "crates/controller/src/volume_keys.rs",
+        "platform",
+        1,
+        "the platform's own key",
+    ),
+    ("crates/fetch/src/lib.rs", "torngat", 1, "the user agent"),
+    (
+        "crates/iam/src/lib.rs",
+        "platform",
+        1,
+        "the platform's scope, in its text",
+    ),
+    ("crates/pki/src/lib.rs", "platform", 3, "a keyspace"),
+    (
+        "crates/pki/src/lib.rs",
+        "torngat",
+        1,
+        "the root of the DNS names",
+    ),
+    ("crates/store/src/lib.rs", "torngat", 1, "the Raft group"),
+    (
+        "crates/torngatd/src/recover.rs",
+        "platform",
+        1,
+        "the platform's own key",
+    ),
+];
+
+/// The names no organization can have ([`RESERVED_ORGANIZATION_NAMES`]) among the tokens `t`, but where one is the keyspace of a key
+/// (`Key::new("platform", ..)`, `Prefix::new(..)`, `store_key(..)`, `keyspace: "platform"`).
+fn reserved_words(t: &[Tok]) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for (i, tok) in t.iter().enumerate() {
+        let Tok::Str(s) = tok else { continue };
+        let Some(word) = RESERVED_ORGANIZATION_NAMES.into_iter().find(|w| w == s) else {
+            continue;
+        };
+        let before = |n: usize| i.checked_sub(n).and_then(|k| t.get(k));
+        let new = is_ident(before(2), "new")
+            && (is_ident(before(5), "Key") || is_ident(before(5), "Prefix"));
+        let call = is_punct(before(1), '(') && (new || is_ident(before(2), "store_key"));
+        let field = is_punct(before(1), ':') && is_ident(before(2), "keyspace");
+        if !call && !field {
+            out.push(word);
+        }
+    }
+    out
+}
+
+/// The code that may name an organization by a reserved name, in the form of [`RESERVED_WORDS`]: the
+/// name of the platform's own organization (#553), which the list of reserved names reads too. Who
+/// reads that name: [`READS_THE_SYSTEM_ORGANIZATION_S_NAME`].
+const NAMES_AN_ORGANIZATION: &[(&str, &str, usize, &str)] = &[(
+    "api/src/tenancy.rs",
+    "system",
+    1,
+    "the platform's own organization, `SYSTEM_ORGANIZATION`",
+)];
+
+/// Each function that reads the name of the platform's own organization (`SYSTEM_ORGANIZATION`), or
+/// calls the one that refuses something for it. A new one is one more thing in which that
+/// organization is not like any other: it is said in docs/SECURITY-NOTES.md (tenancy).
+const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
+    ("crates/apiserver/src/identity_providers.rs", "create_in"),
+    ("crates/apiserver/src/tenancy/delete.rs", "delete"),
+    (
+        "crates/apiserver/src/tenancy/platform.rs",
+        "ensure_platform_organization",
+    ),
+    (
+        "crates/apiserver/src/tenancy/platform.rs",
+        "refuse_for_the_platform_s",
+    ),
+];
+
+/// No organization has a right of its own, nor is one treated by its name (#553): the reserved
+/// names are asked for in one place, by the function that writes an organization, and no other
+/// production code holds one of them as a name. A new row in [`RESERVED_WORDS`] says what the word
+/// is; an organization's name goes in [`NAMES_AN_ORGANIZATION`]. A name that is put together, or read
+/// from a file, is not seen.
+#[test]
+fn no_code_treats_an_organization_by_its_name() {
+    let see = |src: &str| reserved_words(&strip_tests(&lex(src)).0);
+    assert_eq!(see(r#"if org.as_str() == "platform" {}"#), ["platform"]);
+    assert_eq!(see(r#"match o { "default" | "system" => 1 }"#).len(), 2);
+    assert_eq!(see(r#"Name::new("torngat")"#), ["torngat"]);
+    let keys = r#"torngat_store::Key::new("platform", ["a"]); Kind { keyspace: "platform" }"#;
+    assert!(see(keys).is_empty());
+
+    let files = production_files();
+    let mut words = BTreeMap::new();
+    let (mut asking, mut reading) = (Vec::new(), Vec::new());
+    for (path, toks) in &files {
+        for word in reserved_words(toks) {
+            *words.entry((path.as_str(), word)).or_insert(0) += 1;
+        }
+        let list = |t: &&Tok| is_ident(Some(t), "RESERVED_ORGANIZATION_NAMES");
+        reading.extend(toks.iter().filter(list).map(|_| path.as_str()));
+        let check = |t: &Tok| is_ident(Some(t), "validate_organization_name");
+        let asks = |f: &Func| toks[f.body.0..f.body.1].iter().any(check);
+        asking.extend(functions(toks).into_iter().filter(asks).map(|f| f.name));
+    }
+    assert_eq!(asking, ["create_organization_as"]);
+    // The list itself, and the check that reads it.
+    assert_eq!(reading, ["api/src/tenancy.rs"; 2]);
+    let listed = RESERVED_WORDS
+        .iter()
+        .chain(NAMES_AN_ORGANIZATION)
+        .map(|(f, w, n, _)| ((*f, *w), *n));
+    assert_eq!(words, listed.collect());
+}
+
+/// The platform's own organization differs from any other only where the list says (#553).
+#[test]
+fn only_these_places_read_the_platform_organization_s_name() {
+    const NAMES: [&str; 2] = ["SYSTEM_ORGANIZATION", "refuse_for_the_platform_s"];
+    let mut found = Vec::new();
+    // Beside the functions, only a `use`, the constant and the list of reserved names hold it.
+    let mut outside = BTreeMap::new();
+    for (path, toks) in &production_files() {
+        let named = |t: &[Tok]| {
+            let one = |t: &Tok| NAMES.iter().any(|n| is_ident(Some(t), n));
+            t.iter().filter(|t| one(t)).count()
+        };
+        let mut inside = 0;
+        for f in functions(toks) {
+            let n = named(&toks[f.body.0..f.body.1]);
+            // Its own name is before its body.
+            inside += n + usize::from(NAMES.contains(&f.name.as_str()));
+            if n > 0 || NAMES.contains(&f.name.as_str()) {
+                found.push((path.clone(), f.name));
+            }
+        }
+        let rest = named(toks) - inside;
+        if rest > 0 {
+            outside.insert(path.clone(), rest);
+        }
+    }
+    found.sort();
+    let listed = READS_THE_SYSTEM_ORGANIZATION_S_NAME
+        .iter()
+        .map(|(p, f)| ((*p).to_owned(), (*f).to_owned()));
+    assert_eq!(found, listed.collect::<Vec<_>>());
+    let outside: Vec<_> = outside.iter().map(|(p, n)| (p.as_str(), *n)).collect();
+    assert_eq!(
+        outside,
+        [
+            ("api/src/tenancy.rs", 2),
+            ("crates/apiserver/src/identity_providers.rs", 1),
+            ("crates/apiserver/src/tenancy.rs", 1),
+            ("crates/apiserver/src/tenancy/delete.rs", 1),
+            ("crates/apiserver/src/tenancy/platform.rs", 1),
+        ]
+    );
+}
+
+/// The production code of every crate and of `api/`, by file: the scan's files, and the two crates
+/// it leaves out.
+fn production_files() -> Vec<(String, Vec<Tok>)> {
+    let mut files: Vec<(String, Vec<Tok>)> = read_files(&root())
+        .into_iter()
+        .map(|f| (f.path, f.toks))
+        .collect();
+    for dir in ["api/src", "crates/store/src"] {
+        let mut todo = vec![root().join(dir)];
+        while let Some(p) = todo.pop() {
+            if p.ends_with("tests") || p.ends_with("tests.rs") {
+                continue;
+            }
+            if p.is_dir() {
+                todo.extend(std::fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                let path = p.strip_prefix(root()).unwrap().to_string_lossy();
+                let src = std::fs::read_to_string(&p).unwrap();
+                files.push((path.into_owned(), strip_tests(&lex(&src)).0));
+            }
+        }
+    }
+    files
 }
