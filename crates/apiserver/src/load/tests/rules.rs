@@ -176,6 +176,55 @@ async fn what_a_stored_rule_refuses_is_not_given() {
     assert_eq!(v["error"]["details"], details);
     let (status, v) = make("readers", "network.networks.get").await;
     assert_eq!(status, StatusCode::OK, "{v}");
+    // Nor is it added to a role that is there.
+    let of = format!("{ORG}/roles/readers");
+    let change = |body| e.asked(e.user("ada"), "PATCH", &of, body);
+    let wider = json!({"permissions": ["network.networks.get", LACKS]});
+    let (status, v) = change(wider).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
+    assert_eq!(v["error"]["details"], details);
+    let (status, v) = change(json!({"title": "Readers"})).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    assert_eq!(v["permissions"], json!(["network.networks.get"]));
+    e.store.shutdown().await.unwrap();
+}
+
+/// What a handler asks beside the gate minds the rules too: who may not list the role bindings of the
+/// organization by one, reads a project's policy without them, and is not told the id of one that is
+/// there already.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stored_rule_hides_what_it_refuses_to_list() {
+    let e = Env::new().await;
+    e.grant(&org(), "admin", "ada").await;
+    let own = e.given(&web(), "viewer", "vera").await;
+    let policy = async || {
+        let uri = format!("{ORG}/projects/web/policy");
+        let (status, v) = e.asked(e.user("ada"), "GET", &uri, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{v}");
+        let of = |b: &Value| b["metadata"]["uid"].clone();
+        let ids: Vec<_> = v["bindings"].as_array().unwrap().iter().map(of).collect();
+        (ids, v["inherited_hidden"].clone())
+    };
+    let give = async || {
+        let asked = give("viewer", "user", "vic");
+        let (status, v) = e.asked(e.user("ada"), "POST", ACME, asked).await;
+        (status, v["error"]["details"][0]["metadata"].clone())
+    };
+    assert_eq!(give().await.0, StatusCode::OK);
+    let (status, told) = give().await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(told["role_binding"].is_string(), "{told}");
+    let (ids, hidden) = policy().await;
+    assert_eq!((ids.len(), hidden), (3, json!(false)));
+
+    let mut rule = e.rule_on(&org(), "no-lists").await;
+    rule["spec"]["sets"] = json!([]);
+    rule["spec"]["permissions"] = json!(["iam.roleBindings.list"]);
+    e.put_rule("no-lists", rule.to_string().into_bytes()).await;
+    assert_eq!(policy().await, (vec![json!(own)], json!(true)));
+    let (status, told) = give().await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(told.get("role_binding").is_none(), "{told}");
     e.store.shutdown().await.unwrap();
 }
 

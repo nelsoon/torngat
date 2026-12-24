@@ -159,8 +159,8 @@ pub enum ApiError {
     /// cannot be read, or there are too many. Told to who belongs to the organization, so that who
     /// may repair them knows; it lasts until they are.
     #[error(
-        "the deny rules of the organization cannot be used: nothing is allowed in it until the one at \
-         fault is deleted"
+        "the deny rules of the organization cannot be used: nothing is allowed in it until they are \
+         repaired"
     )]
     DenyRulesUnreadable,
     /// A project cannot be made yet: what an earlier one of its name left is still being removed,
