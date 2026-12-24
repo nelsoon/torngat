@@ -218,9 +218,13 @@ of its reads, lists, creates and changes:
   one: an organization records or deletes one provider a minute, and a provider's keys are thrown away at most once a minute, except by a change that leaves the provider disabled.
 - `tokens_not_before`, which signs everybody out, can be set to at most 120 seconds after the controller's time: a later
   one is refused with `400`, as nobody could sign in until then. A minute ahead covers a provider whose clock is fast.
-  To stop a provider in an emergency, set `disabled: true` on its own first, with the rest of the spec as you read it,
-  and `tokens_not_before` in a second request. If the controller's clock is more than two minutes behind yours, your
-  "now" is refused, and a `disabled: true` in the same request with it.
+  If the controller's clock is more than two minutes behind yours, your "now" is refused too: in an emergency, disable
+  the provider first, which is never refused for this.
+- A provider is stopped with `POST .../identityProviders/{name}:disable` and started again with `:enable`, which must
+  carry the `metadata.etag` you read; `torngat provider disable` and `enable` use them. **A `PATCH` that changes `disabled`
+  is refused** (`400`): change scripts that sent one. So is any change of the `spec` without the etag, also while the
+  provider is disabled. Update all controllers before you use the new `torngat`: it cannot stop a provider on an older
+  controller.
 
 ## The command-line client can keep a person's sign-in
 

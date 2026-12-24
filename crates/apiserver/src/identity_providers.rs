@@ -14,27 +14,32 @@
 
 use std::sync::OnceLock;
 
-use axum::extract::{Extension, Path, State};
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::{Extension, FromRequest, Path, Request, State};
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 use torngat_api::identity::{
-    IdentityProvider, IdentityProviderError, IdentityProviderSpec, IdentityProviderStatus,
-    MAX_PROVIDERS_PER_ORGANIZATION,
+    DisableIdentityProvider, EnableIdentityProvider, IdentityProvider, IdentityProviderError,
+    IdentityProviderSpec, IdentityProviderStatus, MAX_PROVIDERS_PER_ORGANIZATION,
 };
 use torngat_api::view::{Empty, IdentityProviderView};
-use torngat_api::{Name, Scope};
+use torngat_api::{Etag, Name, Scope};
 use torngat_iam::Principal;
 use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Versioned};
 use uuid::Uuid;
 
 use crate::answer::Show;
 use crate::auth::Authorized;
-use crate::crud::{At, Input, NewStatus, Params, Update, invalid, new_object, update_object};
+use crate::crud::{
+    At, CAS_RETRIES, Input, NewStatus, Params, Update, invalid, new_object, retry_wait,
+    update_object,
+};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, body, in_own_task, last_segment, name, now, page, query,
     resource_path, store_key,
 };
-use crate::revision::etag;
+use crate::revision::{check_etag, etag};
 use crate::tenancy::{Body, Resolved, log_change, put_within, transact_within, unreadable};
 use crate::{ApiError, AppState};
 
@@ -219,24 +224,6 @@ fn status_after(
         keys_generation: next,
         keys_time: Some(now),
     })
-}
-
-/// Refuses a change of the spec from `old` to `new` that names no version (`metadata.etag`) and
-/// would undo what stops sign-ins: an older copy, sent late, enables a provider disabled since, or
-/// takes back a sign-out. The emergency stop itself needs no etag.
-fn needs_no_etag(
-    what: &str,
-    old: &IdentityProviderSpec,
-    new: &IdentityProviderSpec,
-) -> Result<(), ApiError> {
-    // `None` is before any time.
-    if new.disabled && new.tokens_not_before >= old.tokens_not_before {
-        return Ok(());
-    }
-    Err(ApiError::FailedPrecondition(format!(
-        "{what}: a change of the spec needs the metadata.etag that it was read with, unless it \
-         leaves the provider disabled and does not move tokens_not_before back"
-    )))
 }
 
 /// How far ahead of this server's clock a request may set `tokens_not_before`: twice
@@ -490,7 +477,7 @@ async fn update_in(
     let what = at.path.clone();
     let has_etag = upd.has_etag();
     // Every attempt is on the same object with the same spec ([`update_object`]).
-    let (uid, change) = (OnceLock::new(), OnceLock::new());
+    let uid = OnceLock::new();
     let read = |v| {
         let old = record(st, &p, v)?;
         uid.get_or_init(|| old.metadata.uid);
@@ -499,31 +486,138 @@ async fn update_in(
     let check = async |old: IdentityProvider, new: IdentityProviderSpec| {
         old.spec.validate_change(&new)?;
         usable(&new)?;
-        // One that is stored holds back no other change, the emergency stop above all.
+        // One that is stored holds back no other change.
         if new.tokens_not_before != old.spec.tokens_not_before {
             not_ahead(new.tokens_not_before, now())?;
         }
+        // An older copy, sent late, would take back a sign-out or bring back an older `ca`.
         if !has_etag {
-            needs_no_etag(&what, &old.spec, &new)?;
+            return Err(ApiError::FailedPrecondition(format!(
+                "{what}: a change of the spec needs the metadata.etag that it was read with"
+            )));
         }
-        change.get_or_init(|| match (old.spec.disabled, new.disabled) {
-            (false, true) => "changed, disabled",
-            (true, false) => "changed, enabled",
-            _ => "changed",
-        });
+        if new.disabled != old.spec.disabled {
+            return Err(invalid(format!(
+                "a change of the spec does not change disabled: use {what}{DISABLE} or \
+                 {what}{ENABLE}"
+            )));
+        }
         status_after(&what, &old, &new, now()).map(NewStatus)
     };
     let write = async |key: Key, value: Vec<u8>, revision: u64| {
         let within = within.clone().put_again();
         let done = put_within(st, within, key, value, revision).await?;
         let uid = uid.get().copied().unwrap_or_default();
-        // No check: the labels alone.
-        let change = change.get().copied().unwrap_or("changed");
-        log_change(by, KIND, &what, uid, change, &done);
+        log_change(by, KIND, &what, uid, "changed", &done);
         Ok(done)
     };
     let changed = update_object(st, at, upd, read, check, write).await;
     changed.map(Into::into)
+}
+
+/// The custom method that stops a provider: `{provider}:disable`.
+pub(crate) const DISABLE: &str = ":disable";
+/// The custom method that starts it again: `{provider}:enable`.
+pub(crate) const ENABLE: &str = ":enable";
+
+/// `POST /v1/orgs/{org}/identityProviders/{provider}`: `{provider}:disable`
+/// ([`DisableIdentityProvider`]) or `{provider}:enable` ([`EnableIdentityProvider`]).
+pub(crate) async fn post_identity_provider(
+    State(st): State<AppState>,
+    Extension(by): Extension<Principal>,
+    Extension(authorized): Extension<Authorized>,
+    Path((org, path)): Path<(String, String)>,
+    req: Request,
+) -> Result<Show<IdentityProviderView>, ApiError> {
+    let (provider, start) = if let Some(provider) = path.strip_suffix(DISABLE) {
+        // Not asked for until somebody can sign in through a provider (#557 R3-8d2).
+        let DisableIdentityProvider {
+            acknowledge_lock_out: _,
+        } = stop_body(&st, req).await?;
+        (provider, None)
+    } else if let Some(provider) = path.strip_suffix(ENABLE) {
+        let sent: EnableIdentityProvider = body(Json::from_request(req, &st).await)?;
+        let etag = sent.etag.ok_or_else(|| {
+            ApiError::FailedPrecondition(format!(
+                "orgs/{org}/identityProviders/{path} needs the metadata.etag that the provider was \
+                 read with"
+            ))
+        })?;
+        (provider, Some(etag))
+    } else {
+        return Err(ApiError::NotFound("resource".into()));
+    };
+    let p = ProviderName::parse(&org, provider)?;
+    let within = authorized.within()?;
+    in_own_task(async move { set_disabled(&st, &by, within, p, start).await }).await
+}
+
+/// The body of a stop. An empty one, whatever its content type, is `{}`: a stop needs to say nothing.
+async fn stop_body(st: &AppState, req: Request) -> Result<DisableIdentityProvider, ApiError> {
+    let (head, sent) = req.into_parts();
+    // With the request's extensions: the bound on a body's size is one of them.
+    let mut whole = Request::new(sent);
+    *whole.extensions_mut() = head.extensions.clone();
+    let sent = Bytes::from_request(whole, st).await;
+    let sent = body(sent.map(Json).map_err(Into::into))?;
+    if sent.is_empty() {
+        return Ok(DisableIdentityProvider::default());
+    }
+    body(Json::from_request(Request::from_parts(head, sent.into()), st).await)
+}
+
+/// Changes `disabled` of the provider `p` and nothing else: enabled if it is still as `start` names
+/// it, else disabled, whatever it is by now. Beside the organization's state key, nothing but its own
+/// record is read, and no other field of it is checked for a stop, beyond what makes the record
+/// readable ([`whole_record`]). A stop always writes, also on a provider that is disabled already: the
+/// new version refuses an enable whose etag was read before it.
+async fn set_disabled(
+    st: &AppState,
+    by: &Principal,
+    within: Resolved,
+    p: ProviderName,
+    start: Option<Etag>,
+) -> Result<Show<IdentityProviderView>, ApiError> {
+    let at = at(&p)?;
+    let mut within = within.put_again();
+    let (disabled, change) = match start {
+        None => (true, "changed, disabled"),
+        Some(_) => (false, "changed, enabled"),
+    };
+    for failed in 0..CAS_RETRIES {
+        if failed > 0 {
+            retry_wait(failed).await;
+            // Each change of a provider moves the organization's state key too: with both as they are
+            // now, only a change made between here and the write fails this try.
+            within = within.afresh(st).await?;
+        }
+        let cur = at.find(st).await?;
+        check_etag(st.cluster, start.as_ref(), &cur)?;
+        let revision = cur.revision;
+        let mut new = record(st, &p, cur)?;
+        if new.spec.disabled != disabled {
+            let old = new.clone();
+            new.spec.disabled = disabled;
+            new.status = status_after(&at.path, &old, &new.spec, now())?;
+            new.metadata.generation += 1;
+        } else if !disabled {
+            return Ok(Show(new.into()));
+        }
+        new.metadata.update_time = Some(now());
+        new.metadata.etag = None;
+        let (key, value) = (at.key.clone(), serde_json::to_vec(&new)?);
+        let done = put_within(st, within.clone(), key, value, revision).await?;
+        log_change(by, KIND, &at.path, new.metadata.uid, change, &done);
+        match done {
+            Ok(revision) => {
+                new.metadata.etag = Some(etag(st.cluster, revision));
+                return Ok(Show(new.into()));
+            }
+            Err(StoreError::PreconditionFailed { .. }) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(ApiError::Aborted(format!("{} changed: try again", at.path)))
 }
 
 pub async fn delete_identity_provider(
@@ -753,8 +847,10 @@ mod race_tests {
                     let input = serde_json::from_value(spec(true)).unwrap();
                     create_in(&st, &by, within, idp(&org), input).await
                 };
+                let mut read = None;
                 if call != "create" {
-                    let _made = create(within.clone()).await.unwrap();
+                    let made = create(within.clone()).await.unwrap();
+                    read = made.0.metadata.etag;
                     // The minute after it is over.
                     let last = last_change_key(&idp(&org).org).unwrap();
                     store.delete(last, Precondition::None).await.unwrap();
@@ -771,6 +867,7 @@ mod race_tests {
                     "update" => {
                         let mut upd = spec(true);
                         upd["spec"]["max_token_age_seconds"] = json!(600);
+                        upd["etag"] = json!(read);
                         let upd = serde_json::from_value(upd).unwrap();
                         update_in(&st, &by, within, idp(&org), upd).await.map(drop)
                     }
