@@ -1,6 +1,7 @@
 //! The routes of the tag keys of an organization and their values ([`crate::tags`]).
 
 use torngat_api::tag::{MAX_TAG_KEYS_PER_ORGANIZATION, MAX_TAG_VALUES_PER_KEY};
+use torngat_iam::{Tags, encode_tags};
 use torngat_store::Operation;
 
 use super::custom_routes::refused;
@@ -317,6 +318,128 @@ async fn every_tag_write_rewrites_the_state_key() {
     for other in ["write_at(", ".put(", ".delete("] {
         assert_eq!(count(other), 0, "{other}");
     }
+}
+
+impl Env {
+    /// Stores the tags of `of`, each a value of `key` by their names, as attached to the object that
+    /// is there or to `earlier`.
+    async fn tagged(&self, of: &Scope, key: &Value, value: &str, earlier: Option<Uuid>) {
+        let node = match earlier {
+            Some(uid) => uid,
+            None => uid(&self.store, of).await,
+        };
+        let id = |v: &Value| v["uid"].as_str().unwrap().parse::<Uuid>().unwrap();
+        let mut values = key["values"].as_array().unwrap().iter();
+        let value = values.find(|v| v["name"] == value).unwrap();
+        let tags = Tags::from([(id(key), id(value))]);
+        let time = time::OffsetDateTime::UNIX_EPOCH;
+        let record = encode_tags(node, &tags, "test", time).unwrap();
+        self.put_raw(&tags_of(of), record).await;
+    }
+}
+
+fn tags_of(of: &Scope) -> String {
+    format!("iam/{}/tags", of.segments().join("/"))
+}
+
+/// What a node has of a key keeps that key and that value from being deleted, whoever asks, and
+/// nothing else. The refusal says which nodes, ten at most.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_or_value_that_a_node_has_is_not_deleted() {
+    let e = Env::new().await;
+    let env = e.does("POST", KEYS, env_key()).await;
+    let team = e.does("POST", KEYS, named("team")).await;
+    e.grant(&org(), "admin", "ada").await;
+    e.tagged(&org(), &env, "prod", None).await;
+    e.tagged(&web(), &env, "dev", None).await;
+    let dev = format!("{VALUES}/dev");
+    for (uri, nodes) in [
+        (PROD, "take it off first: orgs/acme\""),
+        (&dev, "take it off first: orgs/acme/projects/web\""),
+        (
+            ENV,
+            "take it off first: orgs/acme, orgs/acme/projects/web\"",
+        ),
+    ] {
+        for by_key in [true, false] {
+            let delete = ("DELETE", uri, json!({}));
+            let (status, v) = match by_key {
+                true => e.says(Roles::default(), delete).await,
+                false => e.says(e.user("ada"), delete).await,
+            };
+            assert_eq!(status, 400, "{v}");
+            assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
+            assert!(v.to_string().contains(nodes), "{uri}: {v}");
+        }
+    }
+    assert_eq!(e.does("GET", ENV, json!({})).await, env);
+    // What nobody has goes, and what is no longer attached.
+    e.does("DELETE", &format!("{KEYS}/team"), json!({})).await;
+    e.does("POST", VALUES, named("test")).await;
+    e.does("DELETE", &format!("{VALUES}/test"), json!({})).await;
+    e.delete(&tags_of(&org())).await;
+    e.does("DELETE", PROD, json!({})).await;
+
+    for i in 0..11 {
+        testing::write_project(&e.store, "acme", &format!("p{i}")).await;
+        let project = Name::new(format!("p{i}")).unwrap();
+        let org = Name::new("acme").unwrap();
+        e.tagged(&Scope::Project { org, project }, &env, "dev", None)
+            .await;
+    }
+    let (_, v) = e.key("DELETE", ENV, json!({})).await;
+    let said = v["error"]["message"].as_str().unwrap();
+    assert_eq!(said.matches("/projects/").count(), 10, "{said}");
+    assert!(said.ends_with(", and more"), "{said}");
+    assert!(!said.contains(team["uid"].as_str().unwrap()));
+    e.store.shutdown().await.unwrap();
+}
+
+/// Tags that cannot be read may be any: they keep every key and value from being deleted. Those that
+/// an earlier object of the name had, or one that is gone left, read or not, keep none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tags_that_cannot_be_read_hold_back_a_delete() {
+    let e = Env::new().await;
+    let env = e.does("POST", KEYS, env_key()).await;
+    for of in [org(), web()] {
+        let at = tags_of(&of);
+        e.put(&at, json!({"v": 9, "text": "secret-text"})).await;
+        for uri in [PROD, ENV] {
+            let (status, v) = e.key("DELETE", uri, json!({})).await;
+            assert!(!v.to_string().contains("secret-text"), "{v}");
+            refused((status, v), 400, "(its tags cannot be read)");
+        }
+        e.delete(&at).await;
+    }
+    let gone = Scope::Project {
+        org: Name::new("acme").unwrap(),
+        project: Name::new("gone").unwrap(),
+    };
+    e.put(&tags_of(&gone), json!({"v": 9})).await;
+    e.tagged(&web(), &env, "prod", Some(Uuid::from_u128(80)))
+        .await;
+    e.does("DELETE", PROD, json!({})).await;
+    e.does("DELETE", ENV, json!({})).await;
+    e.store.shutdown().await.unwrap();
+}
+
+/// Nobody can say which tags are of a key that cannot be read: it is not deleted while a node has
+/// one of a key that is none of the others'.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tag_key_that_cannot_be_read_is_not_deleted_while_a_node_may_have_it() {
+    let e = Env::new().await;
+    let env = e.does("POST", KEYS, env_key()).await;
+    let mut tier = named("tier");
+    tier["values"] = json!([named("gold")]);
+    let tier = e.does("POST", KEYS, tier).await;
+    e.tagged(&org(), &tier, "gold", None).await;
+    e.tagged(&web(), &env, "prod", None).await;
+    e.put(ENV_KEY, json!({"v": 9})).await;
+    let got = e.key("DELETE", ENV, json!({})).await;
+    refused(got, 400, "take it off first: orgs/acme/projects/web");
+    e.delete(&tags_of(&web())).await;
+    e.does("DELETE", ENV, json!({})).await;
+    e.store.shutdown().await.unwrap();
 }
 
 /// A key or a value that is attached somewhere is not deleted, as a rule that reads it would change

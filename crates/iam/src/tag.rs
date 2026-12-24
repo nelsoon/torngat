@@ -139,14 +139,20 @@ struct StoredTag {
     value: Uuid,
 }
 
-/// The tags of the node `node_uid` from the record under its name. One of an earlier object of the
-/// name says nothing of this one: it has no tag.
-pub fn decode_tags(node_uid: Uuid, value: &[u8]) -> Result<Tags, TagDamage> {
+/// The tags in a record, and the uid of the node that they were attached to: that of an earlier
+/// object of the name when it is not the uid of the one there now.
+pub fn decode_node_tags(value: &[u8]) -> Result<(Uuid, Tags), TagDamage> {
     let stored: StoredTags = exactly(value, MAX_NODE_TAGS_RECORD_LEN)?;
     let tags = stored.tags.iter().map(|t| (t.key, t.value));
     check_tags(stored.node_uid, tags.clone())?;
-    let is_its_own = stored.node_uid == node_uid;
-    Ok(tags.filter(|_| is_its_own).collect())
+    Ok((stored.node_uid, tags.collect()))
+}
+
+/// The tags of the node `node_uid` from the record under its name. One of an earlier object of the
+/// name says nothing of this one: it has no tag.
+pub fn decode_tags(node_uid: Uuid, value: &[u8]) -> Result<Tags, TagDamage> {
+    let (of, tags) = decode_node_tags(value)?;
+    Ok(if of == node_uid { tags } else { Tags::new() })
 }
 
 /// The record of the tags of the node `node_uid`, as `by` leaves them at `at`; an error when it would
