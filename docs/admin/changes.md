@@ -32,8 +32,9 @@ node; without them no update can be made.
 
 ## A change sends only what changes (breaking)
 
-A `PATCH` of any object is now a JSON merge patch: what it names changes, the rest stays. Before, it replaced the whole
-`spec` and all the labels. See [Changing an object](../user/README.md#changing-an-object).
+A `PATCH` of any object with a `spec` is now a JSON merge patch: what it names changes, the rest stays. Before, it
+replaced the whole `spec` and all the labels. (An organization's own role has no `spec`: its `PATCH` names `title`,
+`description` and `permissions` directly.) See [Changing an object](../user/README.md#changing-an-object).
 
 A program that reads an object and sends its whole `spec` back works as before, with these differences:
 
@@ -321,6 +322,18 @@ of its reads, lists, creates and changes:
 - `GET /v1/orgs/{org}/projects/{project}/policy` lists the role bindings of a project and those of its organization, and
   `GET /v1/orgs/{org}/policy` those of an organization. `status` says which count. `inherited_hidden: true` means that
   some are not shown, as you may not list them on the organization.
+- An organization can make roles of its own, up to 64: `POST /v1/orgs/{org}/roles?role_id=<name>` with a `title`, a
+  `description` and a list of `permissions`; `GET` lists them, and `GET`, `PATCH` and `DELETE` on
+  `/v1/orgs/{org}/roles/{role}` read, change and delete one. Whoever makes one, or adds to one, holds each of its
+  permissions on the organization. Some permissions are only in the roles above: the answer names the one that is.
+  Everyone of the organization can read them; the list has the four roles above too, with no `owner`. `admin` holds the
+  permissions for this: `iam.roles.create`, `iam.roles.update` and `iam.roles.delete`. To give one, send
+  `"role_owner": "organization"` beside `role` in the `spec` of the role binding.
+- A role of your own that is given to someone cannot be deleted: remove its role bindings first. One that is shown as
+  `unreadable` gives nothing: remove the role bindings that name it, delete it, make it again and give it again.
+- A permission of your own role that this version does not let such a role hold is in `inactive_permissions` and gives
+  nothing. It stays there while you change only the title or the description, and counts again if a later version
+  allows it. Send the list of permissions to take it out.
 - The last `admin` of an organization cannot be taken away (`409 WOULD_LOCK_OUT`): give `admin` to someone else first.
   Those of a disabled or deleted provider do not count, and are taken away without a refusal.
 - An organization or a project can have 256 of them. Give roles to groups when there are many users.

@@ -36,6 +36,7 @@ mod catalog;
 mod console;
 mod creates;
 mod crud;
+mod custom_roles;
 mod error;
 mod handlers;
 mod identity_providers;

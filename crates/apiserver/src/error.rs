@@ -110,6 +110,16 @@ pub enum ApiError {
         resource: String,
         roles: WouldDo,
     },
+    /// The caller makes a role with this permission, or adds it to one, and lacks it there
+    /// themselves. The same.
+    #[error(
+        "a role is made only of what its maker holds: {permission} is not granted on {resource}"
+    )]
+    PermissionNotHeld {
+        permission: torngat_iam::Permission,
+        resource: String,
+        roles: WouldDo,
+    },
     /// The same role is given to the same user, group or account there already: by the role binding
     /// `id`, which only a caller who may list them there is told.
     #[error("{what} already exists{}", same_as(.id.as_deref()))]
@@ -147,6 +157,7 @@ impl ApiError {
             ApiError::PermissionDenied { .. }
             | ApiError::NotOf(_)
             | ApiError::RoleNotHeld { .. }
+            | ApiError::PermissionNotHeld { .. }
             | ApiError::AdminKeyOnly => (StatusCode::FORBIDDEN, "PERMISSION_DENIED"),
             ApiError::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
             ApiError::AlreadyExists(_) | ApiError::NameTaken(_) | ApiError::AlreadyGiven { .. } => {
@@ -179,6 +190,11 @@ impl ApiError {
             }
             ApiError::AlreadyGiven { id: None, .. } => ("ROLE_ALREADY_GIVEN", json!({})),
             ApiError::PermissionDenied {
+                permission,
+                resource,
+                roles,
+            }
+            | ApiError::PermissionNotHeld {
                 permission,
                 resource,
                 roles,

@@ -11,7 +11,8 @@ use crate::answer::Show;
 use crate::crud::{Params, invalid};
 use crate::handlers::{DEFAULT_PAGE, ListQuery, ListResponse, MAX_PAGE, query};
 
-fn shown(role: &torngat_iam::Role) -> Role {
+/// Whichever it is. When a custom one was made and what it is now the caller adds, from its record.
+pub(crate) fn shown(role: &torngat_iam::Role) -> Role {
     let kinds = [
         NodeKind::Platform,
         NodeKind::Organization,
@@ -22,14 +23,16 @@ fn shown(role: &torngat_iam::Role) -> Role {
     permissions.sort_unstable();
     Role {
         name: role.name.clone(),
-        owner: None,
-        uid: None,
+        owner: role.owner(),
+        uid: role.custom.as_ref().map(|c| c.uid),
         etag: None,
         title: role.title.clone(),
         description: role.description.clone(),
         granted_on: kinds.into_iter().filter(|k| role.is_for(*k)).collect(),
         permissions,
-        inactive_permissions: Vec::new(),
+        inactive_permissions: (role.custom.iter())
+            .flat_map(|c| c.inactive.iter().cloned())
+            .collect(),
         create_time: None,
         created_by: None,
         update_time: None,

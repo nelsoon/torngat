@@ -90,6 +90,16 @@ impl Evaluator for As {
         self.1.may_give(facts, who, role, owner, scope)
     }
 
+    fn first_lacking(
+        &self,
+        facts: &Facts,
+        who: &Who,
+        permissions: &BTreeSet<Permission>,
+        scope: torngat_iam::Scope<'_>,
+    ) -> Result<Option<Permission>, Undecided> {
+        self.1.first_lacking(facts, who, permissions, scope)
+    }
+
     fn with_stored(
         &self,
         stored: StoredRoles,
@@ -1349,7 +1359,8 @@ async fn write_node(e: &Env, roles: &[&str]) {
 }
 
 /// No decision, and nothing one was made from, is kept for a later request: what the program holds
-/// between requests is the bound and the ids of the log.
+/// between requests is the bounds, the names of the organizations being searched and the ids of the
+/// log.
 #[test]
 fn no_decision_is_kept_between_requests() {
     let source = include_str!("../../load.rs");
@@ -1365,8 +1376,7 @@ fn no_decision_is_kept_between_requests() {
             "sets: Arc<Semaphore>,",
             "key_sets: Arc<Semaphore>,",
             "given: Arc<Semaphore>,",
-            "search: Arc<Semaphore>,",
-            "platform_search: Arc<Semaphore>,",
+            "search: Arc<Mutex<BTreeSet<Option<Name>>>>,",
             "within: Duration,",
             "damaged: Arc<Mutex<(Instant, BTreeSet<String>)>>,",
         ]
@@ -1381,5 +1391,6 @@ fn no_decision_is_kept_between_requests() {
 }
 
 mod custom;
+mod custom_routes;
 mod grants;
 mod proof;

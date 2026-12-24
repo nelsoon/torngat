@@ -168,7 +168,7 @@ impl<'de> Deserialize<'de> for RoleOwner {
 }
 
 /// The value of a field that is there: `null` is refused. Read as a field left out, it would turn
-/// a custom role into the predefined one of its name.
+/// a custom role into the predefined one of its name, or keep what a change was to clear.
 #[doc(hidden)]
 pub fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
     d: D,
@@ -585,19 +585,36 @@ impl CreateRoleRequest {
     }
 }
 
-/// Body of a `PATCH` of a custom role. What is left out stays as it is.
+/// Body of a `PATCH` of a custom role. What is left out stays as it is; `null` is refused, so that it
+/// is taken neither for that nor for an empty value.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateRoleRequest {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub title: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub description: Option<String>,
     /// The whole new list: a permission that is not in it is taken out.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub permissions: Option<Vec<String>>,
     /// Refuses the change when the role is no longer the one this etag was read with.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub etag: Option<Etag>,
 }
 

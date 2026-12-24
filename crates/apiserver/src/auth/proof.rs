@@ -98,7 +98,7 @@ struct Now {
     decided: Decided,
     /// What [`Authorized::also`] was asked, with what was read for it.
     also: Vec<(Permission, On, Vec<NodeRead>)>,
-    /// The role that the request gives ([`Authorized::giving`]).
+    /// What the request gives ([`Authorized::giving`]).
     gives: Option<Gives>,
     /// How often the request was decided.
     times: usize,
@@ -234,9 +234,10 @@ impl Authorized {
         Ok(())
     }
 
-    /// Asks whether the caller holds all of the role that the request gives on what it is about, as
-    /// nobody gives more than they hold. The request is decided again for it, as only its body says
-    /// which role that is, and from then on every decision of the request asks it.
+    /// Asks whether the caller holds all of what the request gives, on what it is about, as nobody
+    /// gives more than they hold. The request is decided again for it, as only its body says what
+    /// that is, and from then on every decision of the request asks it, in the place of what this
+    /// was asked before.
     pub(crate) async fn giving(&self, gives: Gives) -> Result<(), ApiError> {
         self.proof.now().gives = Some(gives);
         self.decide_again().await
@@ -273,7 +274,7 @@ impl Authorized {
 
     /// Decides the request again, from the check of its caller on. Any answer but "it may" is the
     /// request's, and leaves the proof as it was: it fails again.
-    async fn decide_again(&self) -> Result<(), ApiError> {
+    pub(crate) async fn decide_again(&self) -> Result<(), ApiError> {
         let Proof { again, asked, .. } = &self.proof;
         let (asked_too, gives) = {
             let mut now = self.proof.now();

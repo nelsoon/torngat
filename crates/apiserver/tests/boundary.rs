@@ -10,7 +10,7 @@ use axum::http::{Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use torngat_api::iam::{CreateRoleBindingRequest, Node};
+use torngat_api::iam::{CreateRoleBindingRequest, CreateRoleRequest, Node, UpdateRoleRequest};
 use torngat_api::join::{CreateJoinTokenRequest, CreateRenewalTokenRequest};
 use torngat_api::settings::{BootSettings, ImageSettings};
 use torngat_api::{Name, compute, identity, image, network, node, storage, tenancy};
@@ -443,7 +443,19 @@ async fn every_validate_runs_on_the_other_requests() {
         let refused = asked.validate_on(&Node::Organization { org });
         refused.err().map(|e| e.to_string())
     };
-    let cases: [(Method, &str, Value, Refusal); 8] = [
+    let cases: [(Method, &str, Value, Refusal); 10] = [
+        (
+            Method::POST,
+            "/v1/orgs/acme/roles?role_id=ops",
+            json!({"permissions": []}),
+            refusal!(CreateRoleRequest),
+        ),
+        (
+            Method::PATCH,
+            "/v1/orgs/acme/roles/ops",
+            json!({"permissions": []}),
+            refusal!(UpdateRoleRequest),
+        ),
         (
             Method::POST,
             "/v1/orgs/acme/roleBindings",
@@ -504,8 +516,8 @@ async fn every_validate_runs_on_the_other_requests() {
 
 /// The kinds above are all of them: every route that changes an object (`PATCH`), and every
 /// collection a client creates one in. Not among them, as they take no object with metadata, a spec
-/// and a status: node registrations, administrator keys, join tokens, role bindings and the
-/// settings (`PUT`); those with a `validate()` are in [`every_validate_runs_on_the_other_requests`].
+/// and a status: node registrations, administrator keys, join tokens, role bindings, custom roles and
+/// the settings (`PUT`); those with a `validate()` are in [`every_validate_runs_on_the_other_requests`].
 #[test]
 fn the_kinds_checked_are_every_kind_a_client_writes() {
     let kinds = kinds();
@@ -533,7 +545,10 @@ fn the_kinds_checked_are_every_kind_a_client_writes() {
     for path in written {
         if matches!(
             path,
-            "/v1/orgs/{org}/roleBindings" | "/v1/orgs/{org}/projects/{project}/roleBindings"
+            "/v1/orgs/{org}/roleBindings"
+                | "/v1/orgs/{org}/projects/{project}/roleBindings"
+                | "/v1/orgs/{org}/roles"
+                | "/v1/orgs/{org}/roles/{role}"
         ) {
             continue;
         }

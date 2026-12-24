@@ -80,6 +80,9 @@ impl Permission {
             | Self::IamRoleBindingsGet
             | Self::IamRoleBindingsDelete
             | Self::IamPolicyGet
+            | Self::IamRolesCreate
+            | Self::IamRolesUpdate
+            | Self::IamRolesDelete
             | Self::PlatformOrganizationsList
             | Self::PlatformOrganizationsCreate
             | Self::PlatformOrganizationsGet
@@ -192,6 +195,9 @@ iam.roleBindings.create: Open
 iam.roleBindings.get: Open
 iam.roleBindings.delete: Open
 iam.policy.get: Open
+iam.roles.create: Open
+iam.roles.update: Open
+iam.roles.delete: Open
 platform.organizations.list: Open
 platform.organizations.create: Open
 platform.organizations.get: Open

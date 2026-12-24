@@ -242,6 +242,9 @@ fn predefined_roles() -> [Role; 6] {
         P::IamProvidersDelete,
         P::IamRoleBindingsCreate,
         P::IamRoleBindingsDelete,
+        P::IamRolesCreate,
+        P::IamRolesUpdate,
+        P::IamRolesDelete,
     ];
     let platform_viewer = [
         P::PlatformOrganizationsList,

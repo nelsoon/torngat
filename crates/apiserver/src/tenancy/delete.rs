@@ -15,7 +15,7 @@
 //!    ([`end`]); its refusal puts the project back too, and an answer that was lost does not: the
 //!    project may be gone;
 //! 4. **clear**: what no longer belongs to anyone (role bindings, request records, operations, an
-//!    organization's identity providers) is removed, in pages. Nothing is removed before the
+//!    organization's identity providers and custom roles) is removed, in pages. Nothing is removed before the
 //!    end, so an object put back has everything it had.
 //!
 //! The mark is proved ([`crate::auth::proof`]). What follows it is not, also when an earlier delete
