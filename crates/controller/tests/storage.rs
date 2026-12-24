@@ -506,7 +506,7 @@ async fn a_placed_volume_s_record_cannot_vanish_under_the_customers_caller() {
     v.status.pool = None;
     let value = serde_json::to_vec(&v).unwrap();
     for refused in [
-        customers.delete(at.clone(), as_read.clone()).await,
+        customers.delete(at.clone(), as_read).await,
         customers.put(at.clone(), value, as_read).await,
     ] {
         let forged = matches!(refused, Err(torngat_store::StoreError::Refused(_)));
