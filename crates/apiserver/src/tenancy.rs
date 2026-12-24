@@ -519,7 +519,7 @@ async fn update<V, S, So, F>(
     by: &Principal,
     within: Resolved,
     upd: Update<S>,
-    view: impl Fn(Object<S, So>) -> V,
+    view: fn(Object<S, So>) -> V,
     check: impl Fn(Object<S, So>, S) -> F,
 ) -> Result<Json<Object<S, So>>, ApiError>
 where
@@ -548,9 +548,9 @@ where
             Err(changed(of))
         }
     };
-    let show = async |mut o: Object<S, So>| {
+    let show = |mut o: Object<S, So>| {
         o.status.set_phase(TenancyPhase::Active);
-        Ok(view(o))
+        std::future::ready(Ok(view(o)))
     };
     let (at, reads) = (kind.at(&scope, n)?, (&within.by, show));
     let done = update_object(st, at, upd, reads, read, check, write).await;

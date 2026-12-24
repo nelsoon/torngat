@@ -454,7 +454,7 @@ async fn an_object_sent_back_as_read_is_taken() {
             json!({"metadata": read["metadata"]}),
             json!({"status": read["status"]}),
             json!({"metadata": {"name": read["metadata"]["name"], "delete_time": null}}),
-            json!({"metadata": {}, "status": {}}),
+            json!({"metadata": {}}),
         ] {
             let (s, v) = call(&e.app, Method::PATCH, &k.one, Some(&part)).await;
             assert_eq!(s, StatusCode::OK, "{}: {v}", k.one);
@@ -546,7 +546,10 @@ async fn a_read_only_field_that_differs_is_refused() {
                 json!({"s3cret": 1}),
                 json!([]),
             ] {
-                assert_eq!(ask(json!({part: sent})).await, differs(part));
+                // A volume type has no status, and shows `null`.
+                if sent != read[part] {
+                    assert_eq!(ask(json!({part: sent})).await, differs(part));
+                }
             }
         }
         // A label taken away or added there is no change of the labels, and is not taken for one.
@@ -580,7 +583,7 @@ async fn a_read_only_field_that_differs_is_refused() {
 fn each_changed_object_has_a_permission_to_read_it() {
     let table = routes::table();
     let asked = |verb, path: &str| {
-        let mut routes = table.routes();
+        let mut routes = table.routes().iter();
         let r = routes.find(|r| r.verb == verb && r.path == path).unwrap();
         match r.access {
             routes::Access::Needs(needs) => needs.permission.name(),
@@ -588,7 +591,7 @@ fn each_changed_object_has_a_permission_to_read_it() {
         }
     };
     for k in kinds() {
-        let mut routes = table.routes();
+        let mut routes = table.routes().iter();
         let change = routes.find(|r| r.verb == routes::Verb::Patch && is_at(&k.one, r.path));
         let path = change.unwrap().path;
         let kind = asked(routes::Verb::Patch, path).strip_suffix(".update");

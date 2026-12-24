@@ -185,8 +185,8 @@ pub async fn update_node(
     };
     let show = async |node: Node| shown(&st, node).await;
     let at = NODES.at(&Scope::Platform, &n)?;
-    let by = (&authorized, show);
-    let Json(mut node) = update_object(&st, at, upd, by, read, check, write).await?;
+    let reads = (&authorized, show);
+    let Json(mut node) = update_object(&st, at, upd, reads, read, check, write).await?;
     // As written (`write` dropped the same entries).
     node.spec.drop_unheld_placements();
     // Logged once written, before `follow_roles`: an update it keeps with an error is logged

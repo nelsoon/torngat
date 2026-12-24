@@ -492,17 +492,18 @@ impl Kind {
 /// (a compare-and-swap, or a store transaction with that condition among others), and answers
 /// what the store answered, `PreconditionFailed` for "changed: read again" (tried again as the
 /// plain write is), or an error that is the request's answer.
-pub(crate) async fn update_object<V, S, So, A, F, W>(
+pub(crate) async fn update_object<V, R, S, So, A, F, W>(
     st: &AppState,
     at: At,
     upd: Update<S>,
-    (by, show): Reads<'_, impl AsyncFn(Object<S, So>) -> Result<V, ApiError>>,
+    (by, show): Reads<'_, impl Fn(Object<S, So>) -> R>,
     read: impl Fn(Versioned) -> Result<Object<S, So>, ApiError>,
     check: impl Fn(Object<S, So>, S) -> F,
     write: impl Fn(Key, Vec<u8>, u64) -> W,
 ) -> Result<Json<Object<S, So>>, ApiError>
 where
     V: Serialize,
+    R: Future<Output = Result<V, ApiError>>,
     S: Serialize + DeserializeOwned + PartialEq + Clone,
     So: Serialize + DeserializeOwned + Default + PartialEq + Clone,
     A: StatusAfter<So>,
