@@ -2728,6 +2728,8 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
             // A restart for its roles waits for its datapath's tables to be emptied ([`left`]):
             // the node starts nothing meanwhile.
             let mut leaving = false;
+            // Its instances whose interfaces are another's on this node (see [`reconcile`]).
+            let mut taken = BTreeSet::new();
             // What their guests get from the metadata service.
             let mut guests = metadata::Guests::default();
             loop {
@@ -2845,8 +2847,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     let restarting = leaving;
                     let held = || restarting || kept.holds_starts();
                     let begin = || if restarting { None } else { kept.begin_start() };
-                    let standing = |scope: &Scope| v.holds.standing(&kept.holds(), scope);
-                    waiting = reconcile(&mut client, runtime, &v.instances, disks, &mut reported, standing, held, begin, &mut holdback).await?;
+                    waiting = reconcile(&mut client, runtime, &v.instances, disks, &mut reported, held, begin, &mut taken, &mut holdback).await?;
                     // Its last instance gone (forgotten) on a node without `compute`: the agent
                     // starts again without its guest paths, after the network pass below.
                     restart = cfg.follow.is_some() && kept.must_restart(runtime);
@@ -2859,7 +2860,13 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                 // included) leaves the datapath.
                 if let Some(n) = &v.networks {
                     guests.refresh(&mut client, &v.instances).await;
-                    network.apply(&v.instances, n, &guests).await;
+                    let own = |i: &&Instance| !taken.contains(&i.metadata.uid);
+                    let instances = if taken.is_empty() {
+                        std::borrow::Cow::Borrowed(&v.instances)
+                    } else {
+                        std::borrow::Cow::Owned(v.instances.iter().filter(own).cloned().collect())
+                    };
+                    network.apply(&instances, n, &guests).await;
                 }
                 if restart {
                     if left(network, kept).await {
@@ -3209,14 +3216,18 @@ async fn stop_frozen<R: Runtime>(
 /// (`metadata.delete_time`) is stopped as a stopped one is, never started. While `held` (the
 /// node's `compute` is being removed: [`Kept::holds_starts`]), asked right before each start, none
 /// is started, each reported failed with [`crate::runtime::COMPUTE_BEING_REMOVED`], while running
-/// ones are still managed, stopped and reported. `standing` says whether an instance's project may
-/// run by the operator's freezes ([`holds`]), asked at each instance's turn, never once for the
-/// pass: a frozen one is stopped as one wanted stopped is, reported with [`holds::FROZEN`]
-/// (at the first one's turn all are stopped together, [`stop_frozen`]), and none is started unless it is [`holds::Standing::Free`]. Each start begins only through `begin`, which
-/// holds it in the same way or counts it in flight ([`Kept::begin_start`]) until it ends. A
-/// report is sent only as `holdback` allows ([`budget`]); one the
-/// controller refuses for its write budget is sent again, at its latest state, by a later pass.
-/// Starts and stops never wait for it. Returns whether one should be looked at again soon (it
+/// ones are still managed, stopped and reported. Each start begins only through `begin`, which
+/// holds it in the same way or counts it in flight ([`Kept::begin_start`]) until it ends.
+///
+/// Two instances whose uids end alike have the same names for their interfaces
+/// ([`net::same_ports`]): one that runs keeps them, assigned or not, and the other is not started
+/// ([`crate::runtime::INTERFACES_TAKEN`]). While neither runs, the one that has run here goes
+/// first. `taken` is left with the assigned instances whose interfaces are another's that runs:
+/// they stay out of the datapath, which would put that one's port on their network.
+///
+/// A report is sent only as `holdback` allows ([`budget`]); one the controller refuses for its
+/// write budget is sent again, at its latest state, by a later pass. Starts and stops never wait
+/// for it. Returns whether one should be looked at again soon (it
 /// waits for its disks, failed to start, or the runtime could not tell whether it runs).
 #[allow(clippy::too_many_arguments)]
 pub async fn reconcile<'s, R: Runtime>(
@@ -3228,6 +3239,7 @@ pub async fn reconcile<'s, R: Runtime>(
     standing: impl Fn(&Scope) -> holds::Standing,
     held: impl Fn() -> bool,
     begin: impl Fn() -> Option<sweep::Begun<'s>>,
+    taken: &mut BTreeSet<Uuid>,
     holdback: &mut budget::HeldBack,
 ) -> Result<bool, AgentError> {
     let mut waiting = false;
@@ -3238,11 +3250,15 @@ pub async fn reconcile<'s, R: Runtime>(
 
     // Anything running that is no longer assigned here is stopped.
     let mut keep = wanted.clone();
+    // What runs, as this pass starts and stops instances.
+    let mut up = running.clone();
     for uid in running.difference(&wanted) {
         if let Err(e) = runtime.stop(*uid).await {
             tracing::warn!(%uid, error = %e, "failed to stop unassigned instance");
             waiting = true;
             keep.insert(*uid);
+        } else {
+            up.remove(uid);
         }
         reported.remove(uid);
     }
@@ -3251,38 +3267,32 @@ pub async fn reconcile<'s, R: Runtime>(
         runtime.forget(&keep).await;
     }
 
-    // The frozen instances stopped ahead of their turn ([`stop_frozen`]).
-    let mut stopped = BTreeMap::new();
-    for (at, inst) in assigned.iter().enumerate() {
+    // Being deleted: it must not run. Stopped (never started), and reported stopped at the
+    // generation that carries the delete, which is what lets the controller remove it.
+    let power = |i: &Instance| match i.metadata.delete_time {
+        Some(_) => PowerState::Stopped,
+        None => i.spec.power_state,
+    };
+    // The instance that has the names of `uid`'s interfaces: one that runs, or one to be started
+    // that has run here, when `uid` has not.
+    let holder = |uid: Uuid, up: &BTreeSet<Uuid>| {
+        let mut to_start = assigned
+            .iter()
+            .filter(|i| power(i) == PowerState::Running)
+            .map(|i| i.metadata.uid);
+        up.iter()
+            .copied()
+            .find(|o| net::same_ports(*o, uid))
+            .or_else(|| {
+                to_start.find(|o| {
+                    net::same_ports(*o, uid) && runtime.keeps_state(*o) && !runtime.keeps_state(uid)
+                })
+            })
+    };
+    for inst in assigned {
         let uid = inst.metadata.uid;
         let gen_ = inst.metadata.generation;
-        // Being deleted: it must not run. Stopped (never started), and reported stopped at the
-        // generation that carries the delete, which is what lets the controller remove it.
-        let deleting = inst.metadata.delete_time.is_some();
-        // Nothing is awaited between this and the start below: no freeze can come in between.
-        let stands = standing(&inst.metadata.scope);
-        let frozen = stands == holds::Standing::Frozen;
-        if frozen && !stopped.contains_key(&uid) {
-            // With it, those after it.
-            let more = assigned[at..].iter();
-            let more: Vec<_> = more
-                .filter(|i| !stopped.contains_key(&i.metadata.uid))
-                .collect();
-            for (uid, result) in stop_frozen(runtime, &more, &standing).await {
-                if result.is_ok() {
-                    // Lifted before its turn, it is not reported as running: the next pass
-                    // starts it.
-                    running.remove(&uid);
-                }
-                stopped.insert(uid, result);
-            }
-        }
-        let power = if deleting || frozen {
-            PowerState::Stopped
-        } else {
-            inst.spec.power_state
-        };
-        let (phase, message) = match power {
+        let (phase, message) = match power(inst) {
             // Disks added or grown while it runs.
             PowerState::Running if running.contains(&uid) => {
                 let d = disks(inst);
@@ -3303,10 +3313,11 @@ pub async fn reconcile<'s, R: Runtime>(
             PowerState::Running if held() => {
                 ("failed", crate::runtime::COMPUTE_BEING_REMOVED.to_owned())
             }
-            // The view that follows has it.
-            PowerState::Running if stands == holds::Standing::Superseded => continue,
-            PowerState::Running if stands == holds::Standing::Unknown => {
-                ("starting", holds::NOT_TOLD.to_owned())
+            PowerState::Running if let Some(other) = holder(uid, &up) => {
+                tracing::warn!(%uid, %other,
+                    "instance not started: another has the names of its interfaces");
+                waiting = true;
+                ("failed", crate::runtime::INTERFACES_TAKEN.to_owned())
             }
             PowerState::Running => match disks(inst) {
                 Disks {
@@ -3322,7 +3333,10 @@ pub async fn reconcile<'s, R: Runtime>(
                         let started = runtime.start(inst, &d).await;
                         begun.end();
                         match started {
-                            Ok(()) => ("running", String::new()),
+                            Ok(()) => {
+                                up.insert(uid);
+                                ("running", String::new())
+                            }
                             Err(e) => {
                                 tracing::warn!(%uid, error = %e, "instance failed to start");
                                 waiting = true;
@@ -3332,12 +3346,11 @@ pub async fn reconcile<'s, R: Runtime>(
                     }
                 },
             },
-            PowerState::Stopped => match match stopped.remove(&uid) {
-                Some(result) => result,
-                None => stop(runtime, uid).await,
-            } {
-                Ok(()) if frozen && !deleting => ("stopped", holds::FROZEN.to_owned()),
-                Ok(()) => ("stopped", String::new()),
+            PowerState::Stopped => match runtime.stop(uid).await {
+                Ok(()) => {
+                    up.remove(&uid);
+                    ("stopped", String::new())
+                }
                 Err(e) => {
                     waiting = true;
                     ("failed", e)
@@ -3403,6 +3416,10 @@ pub async fn reconcile<'s, R: Runtime>(
             Err(s) => return Err(s.into()),
         }
     }
+    // What the runtime could not tell about may run still: none is let in for that.
+    taken.retain(|u| unsettled && !up.contains(u));
+    let uids = assigned.iter().map(|i| i.metadata.uid);
+    taken.extend(uids.filter(|u| up.iter().any(|o| net::same_ports(*o, *u))));
     Ok(waiting)
 }
 

@@ -471,6 +471,16 @@ async fn power(api: &axum::Router, id: &str, state: &str) {
 /// Puts instance `id` of `acme/web` on `node`, `scheduled`, in the store itself, as the
 /// scheduler's race would.
 async fn put_on(e: &Env, id: &str, node: &str) {
+    put_as(e, id, node, |_| {}).await;
+}
+
+/// [`put_on`], the record changed by `change` before.
+async fn put_as(
+    e: &Env,
+    id: &str,
+    node: &str,
+    change: impl Fn(&mut torngat_api::compute::Instance),
+) {
     let scope = torngat_api::Scope::Project {
         org: n("acme"),
         project: n("web"),
@@ -478,6 +488,7 @@ async fn put_on(e: &Env, id: &str, node: &str) {
     let key = torngat_controller::keys::instance(&scope, &n(id)).unwrap();
     let mut vm: torngat_api::compute::Instance =
         serde_json::from_slice(&e.store.get(&key).await.unwrap().unwrap().value).unwrap();
+    change(&mut vm);
     vm.status.node = Some(n(node));
     // On the node by its id, as the scheduler places it (#181).
     vm.status.node_uid = Some(stored(e, node).await.metadata.uid);
@@ -739,6 +750,93 @@ async fn tables_that_cannot_be_emptied_delay_the_restart() {
 async fn compute_given_back_while_the_tables_cannot_be_emptied_starts_instances() {
     let datapath = last_instance_gone_then(Recording::failing(u32::MAX), true).await;
     assert!(!datapath.0.lock().unwrap().cleared);
+}
+
+/// Two instances whose uids end alike have one name for their interfaces on a node (#571). The one
+/// that runs keeps it: the other is not started, says why and stays out of the datapath, also
+/// after both were off (the node restarted): the one that ran here goes first, whatever their
+/// order. Once it is gone, the other starts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_never_takes_the_interfaces_of_another() {
+    let e = env(Vec::new(), false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let api = torngat_apiserver::router(state(&e.store, dir.path()));
+    let cfg = keeping(&joined(&e, "n2").await, "n2", data.path());
+    let first = start(&cfg, None::<FakeRuntime>);
+    e.wait_active("n2").await;
+    let (s, v) = set_roles(&api, "n2", json!(["compute"])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(ends(first).await, Stopped::Roles);
+    let runtime = FakeRuntime::default();
+    let datapath = Recording::default();
+    let agent = || {
+        tokio::spawn(torngat_agent::run_kept(
+            torngat_agent::Kept::with_host_root(common::host_root(&cfg)),
+            cfg.clone(),
+            Some(runtime.clone()),
+            torngat_agent::storage::NoDriver,
+            torngat_agent::storage::FakeCrypt::default(),
+            torngat_agent::import::QemuImg::default(),
+            datapath.clone(),
+        ))
+    };
+    let shows = async |want: &str| {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while datapath.last() != Some(vec![want.to_owned()]) {
+            assert!(Instant::now() < deadline, "{:?}", datapath.last());
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    let running = agent();
+    create_instance(&api, "vm-2").await;
+    let vm = in_phase(&api, "vm-2", "running").await;
+    let uid: uuid::Uuid = vm["metadata"]["uid"].as_str().unwrap().parse().unwrap();
+    shows("vm-2").await;
+
+    // Another, before it by name, whose uid has the same end; stopped until then, so on no node.
+    let mut other = *uid.as_bytes();
+    other[0] ^= 1;
+    let other = uuid::Uuid::from_bytes(other);
+    let body = json!({"spec": {"vcpus": 1, "memory_mib": 256, "power_state": "stopped"}});
+    let path = format!("{BASE}?instance_id=vm-1");
+    let (s, v) = call(&api, "POST", &path, Some(body)).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    put_as(&e, "vm-1", "n2", |vm| {
+        vm.metadata.uid = other;
+        vm.spec.power_state = torngat_api::compute::PowerState::Running;
+    })
+    .await;
+    let refused = in_phase(&api, "vm-1", "failed").await;
+    let why = refused["status"]["message"].as_str().unwrap();
+    assert_eq!(why, torngat_agent::runtime::INTERFACES_TAKEN);
+    assert_eq!(runtime.running().await, [uid]);
+    several_passes().await;
+    shows("vm-2").await;
+
+    running.abort();
+    let _ = running.await;
+    runtime.node_restarted();
+    let running = agent();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while runtime.starts(uid) < 2 {
+        assert!(Instant::now() < deadline, "vm-2 was not started again");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    shows("vm-2").await;
+    assert_eq!(runtime.starts(other), 0);
+
+    let (s, v) = call(&api, "DELETE", &format!("{BASE}/vm-2"), None).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let deadline = Instant::now() + Duration::from_secs(15) + torngat_agent::STORAGE_RETRY;
+    while runtime.starts(other) == 0 {
+        assert!(Instant::now() < deadline, "vm-1 was never started");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    in_phase(&api, "vm-1", "running").await;
+    shows("vm-1").await;
+    running.abort();
+    e.store.shutdown().await.unwrap();
 }
 
 /// What node `node` reported of its compute side, as stored.

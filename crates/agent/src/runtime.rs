@@ -39,6 +39,9 @@ pub trait Runtime: Send + Sync + 'static {
     fn instances_kept(&self) -> std::io::Result<usize> {
         Ok(0)
     }
+    /// Whether it keeps state of the instance `uid`: it was started on this node and not forgotten
+    /// since. `true` when it cannot tell.
+    fn keeps_state(&self, uid: Uuid) -> bool;
     /// Starts the instance with `disks` (its volumes, in order) if it is not running. Idempotent.
     fn start(
         &self,
@@ -210,6 +213,10 @@ impl Runtime for FakeRuntime {
         Ok(self.1.lock().unwrap_or_else(PoisonError::into_inner).len())
     }
 
+    fn keeps_state(&self, uid: Uuid) -> bool {
+        Self::keeps_state(self, uid)
+    }
+
     async fn start(&self, inst: &Instance, disks: &[Disk]) -> Result<(), String> {
         self.5.wait(&self.5.starts).await;
         if inst.metadata.name.as_str().starts_with("fail-") {
@@ -352,6 +359,12 @@ pub const NO_COMPUTE: &str = "this node does not have the compute role";
 /// starts no instance.
 pub const COMPUTE_BEING_REMOVED: &str = "not started: this node's compute role is being removed";
 
+/// Why an instance is not started whose interfaces would have the name of another's on this node
+/// (their uids end alike, [`crate::net::same_ports`]). Its owner reads it: it names no other.
+pub const INTERFACES_TAKEN: &str = "not started: another instance on this node has the same \
+    network interface name, made from the end of an instance's uid, and keeps it; delete this \
+    instance and create it again to give it another uid";
+
 /// The runtime of a node by its roles ([`crate::roles`]): `None` on a node that constructs no guest
 /// path (no `compute` and no instance of its own). It runs nothing, lists nothing, stops nothing,
 /// keeps no instance and refuses every console; the agent does not reconcile instances with it
@@ -367,6 +380,10 @@ impl<R: Runtime> Runtime for Option<R> {
 
     fn instances_kept(&self) -> std::io::Result<usize> {
         self.as_ref().map_or(Ok(0), R::instances_kept)
+    }
+
+    fn keeps_state(&self, uid: Uuid) -> bool {
+        self.as_ref().is_some_and(|r| r.keeps_state(uid))
     }
 
     async fn start(&self, inst: &Instance, disks: &[Disk]) -> Result<(), String> {

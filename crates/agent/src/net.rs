@@ -65,6 +65,12 @@ pub fn port_name(instance: Uuid, i: usize) -> String {
     )
 }
 
+/// Whether the interfaces of `a` and `b`, two instances, have the same names on a node
+/// ([`port_name`]): their uids end alike.
+pub fn same_ports(a: Uuid, b: Uuid) -> bool {
+    a != b && a.as_bytes()[11..] == b.as_bytes()[11..]
+}
+
 /// What a port of ours is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Role {
@@ -1359,6 +1365,13 @@ mod tests {
         let u: Uuid = "0190a1b2-c3d4-7e5f-8a6b-1c2d3e4f5a6b".parse().unwrap();
         assert_eq!(port_name(u, 3), "tgi2d3e4f5a6b3");
         assert!(port_name(u, 7).len() <= 15);
+        let mut b = *u.as_bytes();
+        b[10] ^= 1;
+        let twin = Uuid::from_bytes(b);
+        assert_eq!(port_name(twin, 3), port_name(u, 3));
+        assert!(same_ports(twin, u) && !same_ports(u, u));
+        b[15] ^= 1;
+        assert!(!same_ports(Uuid::from_bytes(b), u));
     }
 
     #[test]
