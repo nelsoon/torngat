@@ -457,7 +457,8 @@ fn bytes(body: &Value) -> Vec<u8> {
 }
 
 /// Sends `body` with the permissions that `change` leaves. What it adds or takes out is of the role
-/// as it was read, whose etag is sent; read again if someone else changed it meanwhile (`409`).
+/// as it was read, whose etag is sent; read again if someone else changed it meanwhile (`409`), but
+/// not if it is another role of the name by then: the change was meant for the one read first.
 async fn update_role(
     c: &Client,
     path: &str,
@@ -476,6 +477,7 @@ async fn update_role(
         );
     }
     let mut aside = Vec::new();
+    let mut first: Option<Value> = None;
     let mut left = if of_it { RMW_TRIES } else { 1 };
     loop {
         left -= 1;
@@ -483,6 +485,11 @@ async fn update_role(
             let found = parse(&c.request("GET", path, None).await?)?;
             if found["owner"].is_null() {
                 return Err("this is a predefined role, which nobody changes".into());
+            }
+            if *first.get_or_insert_with(|| found["uid"].clone()) != found["uid"] {
+                return Err(
+                    "this role was deleted and made again meanwhile: nothing was changed".into(),
+                );
             }
             (sent, aside) = change.of(&found)?;
             body["permissions"] = json!(sent);

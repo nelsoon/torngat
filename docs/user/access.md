@@ -71,7 +71,8 @@ torngat role delete acme/night-shift
 - **`--role-owner organization` says that the role is one of yours.** Without it, `grant` gives the role above of that name,
   or is refused when there is none.
 - A change counts at once for everyone who has the role, wherever it was given to them. Nobody is told.
-- **`--permission` in an `update` is the whole new list.** `--add` and `--remove` change the list there is.
+- **`--permission` in an `update` is the whole new list.** It also undoes what somebody else changed in the list since you
+  looked. `--add` and `--remove` change the list there is.
 - An organization can have 64 of its own. A name is taken when one of them, or a role above, has it.
 - Everyone in the organization can read a role with its title and description: put nothing secret there.
 - A role that somebody has cannot be deleted: take it back from them first. The answer names the first ten grants, if you

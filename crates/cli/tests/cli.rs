@@ -1115,6 +1115,41 @@ async fn a_role_changed_meanwhile_is_read_again() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A role that was deleted and made again while `--add` was tried is another one: what was meant for
+/// the first is not sent to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_made_again_meanwhile_is_not_changed() {
+    let e = Env::new().await;
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = sent.clone();
+    let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+        use axum::response::IntoResponse as _;
+        let mut seen = seen.lock().unwrap();
+        seen.push(req.method().to_string());
+        let writes = seen.iter().filter(|m| *m == "PATCH").count();
+        let answer = if req.method() == "GET" {
+            let uid = ["one", "two"][writes];
+            axum::Json(json!({"owner": "organization", "uid": uid, "etag": uid,
+                              "permissions": ["a"]}))
+            .into_response()
+        } else {
+            let status = [409, 200][writes - 1];
+            let status = axum::http::StatusCode::from_u16(status).unwrap();
+            (status, axum::Json(json!({}))).into_response()
+        };
+        async move { answer }
+    });
+    let (chain, key) = (e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes());
+    let api = serve_app(app, Listener::Loopback, chain, key).await;
+    let o = e
+        .exec(&["role", "update", "acme/ops", "--add=x.c"], "key", &api)
+        .await;
+    assert_eq!(*sent.lock().unwrap(), ["GET", "PATCH", "GET"]);
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(o.stderr.contains("made again"), "{}", o.stderr);
+    e.store.shutdown().await.unwrap();
+}
+
 /// `disable` sends no etag, so that a change made meanwhile never holds the stop back; `enable` and
 /// `update` send the one they read. `delete --etag` names the record, with or without its quotes.
 #[tokio::test(flavor = "multi_thread")]
