@@ -1055,7 +1055,7 @@ mod race_tests {
                 let mut read = None;
                 if call != "create" {
                     // By a request of its own.
-                    let made = create(resolve(&st, &of).await.unwrap()).await.unwrap();
+                    let made = create(self::within(&st, &of).await).await.unwrap();
                     read = made.0.metadata.etag;
                     // The minute after it is over.
                     let last = idp(&org).owner.last_change;
