@@ -1,15 +1,16 @@
 //! What the gate reads for a decision ([`crate::auth`]): the state keys of the nodes in the
-//! request's path and, for a user, the role bindings on them, the tags of those nodes, the identity
-//! providers and custom roles of their organization (or of the platform), all in one view of the
-//! store ([`torngat_store::ReadSet`]). For the administrator's key, whose rule needs no fact, the
-//! state keys alone, and nothing on the platform. With them, what the check of the caller rested on
-//! (for the administrator's key the list of the keys), so that the caller and the facts are of one
-//! moment.
+//! request's path and, for a user, the role bindings on them, and the identity providers and custom
+//! roles of their organization (or of the platform), and the organization's deny rules, all in one
+//! view of the store ([`torngat_store::ReadSet`]).
+//! For the administrator's key, whose rule needs no fact, the state keys alone, and nothing on the
+//! platform. With them, what the check of the caller rested on (for the administrator's key the
+//! list of the keys), so that the caller and the facts are of one moment.
 //!
 //! What cannot be read whole refuses: a state key, a project's record or a provider's that this
 //! version does not read, a node's tags, a read over a bound or past [`LOAD_WITHIN`]. A role binding or a custom
 //! role that does not decode is the one exception: it is given to the evaluator as such, which
-//! passes it over.
+//! passes it over. A deny rule that does not is given to it too, and refuses. The rules are left out
+//! for a permission that none can deny: what repairs them must not need them.
 //!
 //! At most [`SETS`] of these reads run at once in one program for users, and [`KEY_SETS`] for the
 //! administrator's keys, whose reads users therefore cannot hold up. The places of
@@ -22,13 +23,14 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
+use torngat_api::deny::MAX_DENY_RULES_PER_ORGANIZATION;
 use torngat_api::iam::{MAX_CUSTOM_ROLES_PER_OWNER, Node, NotApplied};
 use torngat_api::identity::IdentityProvider;
 use torngat_api::tenancy::{Project, StateKey};
 use torngat_api::{Name, Scope};
 use torngat_iam::{
-    CustomOwner, Facts, NodeFacts, Owner, Provider, StoredBinding, StoredRoles, Tags, Who,
-    decode_node_tags, decode_roles,
+    CustomOwner, Facts, NodeFacts, Owner, Permission, Provider, StoredBinding, StoredDenyRule,
+    StoredRoles, Undecided, Who, decode_roles, unusable_rules,
 };
 use torngat_seam::Seam;
 use torngat_store::{Key, Prefix, ReadSet, Rows, SetRead, StoreError, Versioned};
@@ -52,12 +54,14 @@ const GIVEN: usize = 16;
 const SEARCHES: usize = 4;
 /// How long a decision waits for its read, the wait for its turn included.
 pub const LOAD_WITHIN: Duration = Duration::from_secs(3);
-/// How often one damaged role binding or custom role is logged, at most, and how many of each kind
-/// in that time.
+/// How often one damaged role binding or custom role is logged, at most, or one organization's deny
+/// rules that cannot be used, and how many of each kind in that time.
 const DAMAGED_EVERY: Duration = Duration::from_secs(60);
 const DAMAGED_LOGGED: usize = 32;
-/// What the name of a role begins with there, and no node does.
+/// What the name of a role begins with there, and that of an organization with such rules; no node
+/// does.
 const OF_A_ROLE: &str = "role ";
+const OF_RULES: &str = "rules ";
 
 /// The bound on the reads for decisions, shared by its clones.
 #[derive(Debug, Clone)]
@@ -158,7 +162,8 @@ impl Loads {
 
     /// What a decision about `who` on `on` needs, and the key that their check rested on
     /// (`checked`); or `503` with the reason in the log. Where the decision needs nothing, that key
-    /// is read only when this is `later` than right after the check.
+    /// is read only when this is `later` than right after the check. `asked`: the permission it is
+    /// about, `None` when it is only whether they belong there.
     pub(crate) async fn read(
         &self,
         seam: &Seam,
@@ -166,8 +171,9 @@ impl Loads {
         on: &Scope,
         checked: Option<&Stamp>,
         later: bool,
+        asked: Option<Permission>,
     ) -> Result<Loaded, ApiError> {
-        let plan = Plan::new(who, on, checked)?;
+        let plan = Plan::new(who, on, checked, asked)?;
         if plan.nodes.is_empty() && !(later && checked.is_some()) {
             return Ok(Loaded::default());
         }
@@ -274,15 +280,30 @@ impl Loads {
         }
     }
 
-    /// Whether this is to be logged now. Roles and role bindings are counted apart: neither hides
-    /// the other.
+    /// Logs that the deny rules of an organization let nothing be decided there, at most once every
+    /// [`DAMAGED_EVERY`] for each organization, with the names that delete them.
+    pub(crate) fn log_unusable_rules(&self, facts: &Facts, why: &Undecided) {
+        let Some(root) = facts.chain.first() else {
+            return;
+        };
+        let of = &root.node;
+        if self.first_seen(format!("{OF_RULES}{of}")) {
+            let rules = unusable_rules(facts);
+            tracing::error!(%of, ?rules, error = %why,
+                "the deny rules of an organization cannot be used: everybody there is refused, but \
+                 for the administrator's key");
+        }
+    }
+
+    /// Whether this is to be logged now. Role bindings, roles and deny rules are counted apart: none
+    /// hides another.
     fn first_seen(&self, what: String) -> bool {
         let mut logged = self.damaged.lock().unwrap_or_else(PoisonError::into_inner);
         if logged.0.elapsed() >= DAMAGED_EVERY {
             *logged = (Instant::now(), BTreeSet::new());
         }
-        let is_role = |l: &str| l.starts_with(OF_A_ROLE);
-        let same = logged.1.iter().filter(|l| is_role(l) == is_role(&what));
+        let kind = |l: &str| [OF_A_ROLE, OF_RULES].map(|of| l.starts_with(of));
+        let same = logged.1.iter().filter(|l| kind(l) == kind(&what));
         same.count() < DAMAGED_LOGGED && logged.1.insert(what)
     }
 }
@@ -322,12 +343,19 @@ struct Plan {
     /// What the caller was checked against.
     checked: Option<Key>,
     /// For a user: the role bindings of each node, in their order, then the providers and the custom
-    /// roles of the first.
+    /// roles of the first, then its deny rules, if they are read ([`Plan::rules`]).
     prefixes: Vec<Prefix>,
+    /// Whether the deny rules of the organization are read.
+    rules: bool,
 }
 
 impl Plan {
-    fn new(who: &Who, on: &Scope, checked: Option<&Stamp>) -> Result<Self, ApiError> {
+    fn new(
+        who: &Who,
+        on: &Scope,
+        checked: Option<&Stamp>,
+        asked: Option<Permission>,
+    ) -> Result<Self, ApiError> {
         let user_of = match who {
             // Without a grant in the facts, an account has nothing: the gate refuses it before this.
             Who::Key | Who::Account(_) => None,
@@ -341,6 +369,7 @@ impl Plan {
             tags: Vec::new(),
             checked: checked.map(|s| s.key.clone()),
             prefixes: Vec::new(),
+            rules: user && *on != Scope::Platform && asked.is_some_and(Permission::deniable),
         };
         match on {
             Scope::Platform if user => {
@@ -364,6 +393,9 @@ impl Plan {
             let root = plan.nodes.iter().take(1);
             let of_root = root.flat_map(|(r, _)| [given_on(r, "providers"), given_on(r, "roles")]);
             plan.prefixes = bindings.chain(of_root).collect::<Result<_, _>>()?;
+        }
+        if let Some((root, _)) = plan.nodes.first().filter(|_| plan.rules) {
+            plan.prefixes.push(given_on(root, "denyrules")?);
         }
         Ok(plan)
     }
@@ -458,15 +490,22 @@ impl Plan {
             found.facts.providers.push(Provider { uid, disabled });
         }
         found.roles = rows.next().unwrap_or_default();
-        // There is none: no route makes a deny rule. The change that adds one reads them here (#560).
-        found.facts.rules = Some(Vec::new());
+        // One over the bound is enough to say so. Whoever does not belong there has nothing that a
+        // rule could take, and "not read" says more than "none" of what was left out.
+        if self.rules && !stranger {
+            let rules = rows.next().unwrap_or_default().into_iter();
+            let rules = rules.take(MAX_DENY_RULES_PER_ORGANIZATION + 1);
+            let decode =
+                |(key, v): (Key, Versioned)| StoredDenyRule::decode(last_segment(&key), &v.value);
+            found.facts.rules = Some(rules.map(decode).collect());
+        }
         Ok(found)
     }
 }
 
-/// The prefix of what is given on a node: its role bindings, its providers or its custom roles
-/// (`what`), for a decision to read and for a delete to clear. Each is written out for the scan of
-/// what the serving program touches (`crates/torngatd/tests/store_sides.rs`).
+/// The prefix of what is given on a node: its role bindings, its providers, its custom roles or its
+/// deny rules (`what`), for a decision to read and for a delete to clear. Each is written out for
+/// the scan of what the serving program touches (`crates/torngatd/tests/store_sides.rs`).
 pub(crate) fn given_on(of: &Scope, what: &str) -> Result<Prefix, ApiError> {
     let prefix = match of {
         Scope::Platform => Prefix::new("iam", ["platform", what]),

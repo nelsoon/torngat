@@ -515,21 +515,33 @@ fn rules_about<'a>(facts: &'a Facts, who: &Who, scope: Scope<'_>) -> About<'a> {
     if stored.len() > MAX_DENY_RULES_PER_ORGANIZATION {
         return Err(Undecided::TooManyDenyRules);
     }
-    let read = |s: &'a StoredDenyRule| {
-        let of_here = |r: &&DenyRule| {
-            let on = r.record();
-            on.node.org() == root.node.org()
-                && (on.node != root.node || root.uid() == Some(on.node_uid))
-        };
-        s.rule.as_ref().ok().filter(of_here)
-    };
-    let rules: Option<Vec<&DenyRule>> = stored.iter().map(read).collect();
+    let rules: Option<Vec<&DenyRule>> = stored.iter().map(|s| usable(root, s)).collect();
     let mut rules = rules.ok_or(Undecided::UnreadableDenyRule)?;
     rules.retain(|r| {
         let on = Some(r.record().node_uid);
         chain.iter().any(|n| n.uid() == on) && r.binds(who)
     });
     Ok(rules)
+}
+
+/// The rule `stored` of the organization `root`; `None` when nothing can be decided beside it.
+fn usable<'a>(root: &NodeFacts, stored: &'a StoredDenyRule) -> Option<&'a DenyRule> {
+    let of_here = |r: &&DenyRule| {
+        let on = r.record();
+        on.node.org() == root.node.org()
+            && (on.node != root.node || root.uid() == Some(on.node_uid))
+    };
+    stored.rule.as_ref().ok().filter(of_here)
+}
+
+/// The deny rules that let nothing be decided ([`Undecided::UnreadableDenyRule`]), by the name in
+/// their key, which deletes them. For the log.
+pub fn unusable_rules(facts: &Facts) -> Vec<&str> {
+    let (Some(root), Some(stored)) = (facts.chain.first(), &facts.rules) else {
+        return Vec::new();
+    };
+    let unusable = stored.iter().filter(|s| usable(root, s).is_none());
+    unusable.map(|s| s.name.as_str()).collect()
 }
 
 /// The rules about a caller, or why that is not known: an error only for a permission that a rule

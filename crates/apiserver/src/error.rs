@@ -6,7 +6,9 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
-use torngat_api::iam::{MAX_CUSTOM_ROLES_NAMED, PermissionDenied, RoleName};
+use torngat_api::iam::{
+    DENIED_BY_RULE, MAX_CUSTOM_ROLES_NAMED, MAX_DENY_RULES_NAMED, PermissionDenied, RoleName,
+};
 use torngat_seam::OpError;
 use torngat_store::StoreError;
 
@@ -15,12 +17,29 @@ use torngat_store::StoreError;
 const RETRY_AFTER: &str = "1";
 
 /// The roles that hold a permission where it was asked, from the catalogue: never what the caller,
-/// or anyone, holds.
+/// or anyone, holds. Or, for a caller whose roles would have allowed it, the rules that refuse it.
 #[derive(Debug, Default)]
 pub struct WouldDo {
     pub predefined: Vec<RoleName>,
     /// Those of the organization (or the platform), for a caller who belongs to it.
     pub custom: Vec<RoleName>,
+    /// The deny rules, by full name; then no role is named, as none would do.
+    pub rules: Vec<String>,
+}
+
+impl WouldDo {
+    /// That `permission` was refused on `resource`, and by which rules, if by any.
+    fn says(&self, permission: torngat_iam::Permission, resource: &str) -> String {
+        if self.rules.is_empty() {
+            return format!("{permission} is not granted on {resource}");
+        }
+        let by = self.named_rules().join(", ");
+        format!("{permission} is denied on {resource} by {by}")
+    }
+
+    fn named_rules(&self) -> &[String] {
+        &self.rules[..self.rules.len().min(MAX_DENY_RULES_NAMED)]
+    }
 }
 
 fn same_as(id: Option<&str>) -> String {
@@ -89,7 +108,7 @@ pub enum ApiError {
     KeyUnchecked,
     /// The caller, authenticated, does not have the permission its request needs. Names the
     /// permission and what it was asked on, both from the request itself.
-    #[error("{permission} is not granted on {resource}")]
+    #[error("{}", .roles.says(*.permission, .resource))]
     PermissionDenied {
         permission: torngat_iam::Permission,
         resource: String,
@@ -101,7 +120,8 @@ pub enum ApiError {
     /// The caller gives a role of which they lack this permission there themselves. What it says is
     /// what [`ApiError::PermissionDenied`] says.
     #[error(
-        "the role {role} is given only by who holds all of it: {permission} is not granted on {resource}"
+        "the role {role} is given only by who holds all of it: {}",
+        .roles.says(*.permission, .resource)
     )]
     RoleNotHeld {
         /// With its owner ([`crate::role_bindings::role_as`]).
@@ -113,7 +133,8 @@ pub enum ApiError {
     /// The caller makes a role with this permission, or adds it to one, and lacks it there
     /// themselves. The same.
     #[error(
-        "a role is made only of what its maker holds: {permission} is not granted on {resource}"
+        "a role is made only of what its maker holds: {}",
+        .roles.says(*.permission, .resource)
     )]
     PermissionNotHeld {
         permission: torngat_iam::Permission,
@@ -134,6 +155,14 @@ pub enum ApiError {
     /// `503` with `Retry-After`. Never an allow.
     #[error("the permission this request needs cannot be checked now: retry")]
     PermissionUnchecked,
+    /// As [`ApiError::PermissionUnchecked`], because of the organization's deny rules: one of them
+    /// cannot be read, or there are too many. Told to who belongs to the organization, so that who
+    /// may repair them knows; it lasts until they are.
+    #[error(
+        "the deny rules of the organization cannot be used: nothing is allowed in it until the one at \
+         fault is deleted"
+    )]
+    DenyRulesUnreadable,
     /// A project cannot be made yet: what an earlier one of its name left is still being removed,
     /// and each request removes a part. It was not made, `503` with `Retry-After`.
     #[error("what the deleted {0} left is still being removed: retry")]
@@ -171,6 +200,7 @@ impl ApiError {
             | ApiError::NotCaughtUp
             | ApiError::KeyUnchecked
             | ApiError::PermissionUnchecked
+            | ApiError::DenyRulesUnreadable
             | ApiError::NotCleared(_) => (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE"),
             ApiError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL"),
         }
@@ -189,6 +219,7 @@ impl ApiError {
                 ("ROLE_ALREADY_GIVEN", json!({"role_binding": id}))
             }
             ApiError::AlreadyGiven { id: None, .. } => ("ROLE_ALREADY_GIVEN", json!({})),
+            ApiError::DenyRulesUnreadable => ("DENY_RULES_UNREADABLE", json!({})),
             ApiError::PermissionDenied {
                 permission,
                 resource,
@@ -213,7 +244,8 @@ impl ApiError {
                         .cloned()
                         .collect(),
                     more_roles: roles.custom.len() > MAX_CUSTOM_ROLES_NAMED,
-                    decided_by: Vec::new(),
+                    reason: (!roles.rules.is_empty()).then(|| DENIED_BY_RULE.to_owned()),
+                    decided_by: roles.named_rules().to_vec(),
                 });
                 detail["@type"] = json!(format!("{}/PermissionDenied", torngat_pki::API_NAME));
                 return Some(detail);
@@ -341,6 +373,7 @@ impl IntoResponse for ApiError {
                 | ApiError::NotCaughtUp
                 | ApiError::KeyUnchecked
                 | ApiError::PermissionUnchecked
+                | ApiError::DenyRulesUnreadable
                 | ApiError::NotCleared(_)
                 | ApiError::TooManyInFlight
                 | ApiError::PrincipalInFlight

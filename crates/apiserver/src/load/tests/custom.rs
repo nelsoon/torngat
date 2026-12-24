@@ -554,7 +554,7 @@ fn a_grant_s_role_is_printed_with_its_owner() {
     }
     let mut known = vec![
         // From a text that `role_as` made.
-        r#"error.rs: "the role {role} is given only by who holds all of it: {permission} is not granted on {resource}""#,
+        r#"error.rs: "the role {role} is given only by who holds all of it: {}","#,
         r#"auth.rs: "there is no {custom}role {role} to give on {on}{hint}""#,
         // Given to `role_as`.
         "role_bindings.rs: role_as(&new.role, new.role_owner),",
