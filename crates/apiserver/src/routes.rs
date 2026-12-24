@@ -2130,7 +2130,15 @@ mod tests {
             assert!(!lacks_methods(r), "{r:?} lists no custom method");
         }
         assert_eq!(any_caller, [(Verb::Get, "/v1/version")]);
-        assert_eq!(signed_in, [(Verb::Get, "/v1/orgs/{org}/whoami")]);
+        assert_eq!(
+            signed_in,
+            [
+                // What every platform has, the same for everyone.
+                ("/v1/roles", None),
+                ("/v1/roles/{role}", None),
+                ("/v1/orgs/{org}/whoami", Some(ScopeFrom::Organization)),
+            ]
+        );
         // Asked by a handler once it has read the body (`Authorized::also`), each with a test of
         // its own.
         let after_the_body = [

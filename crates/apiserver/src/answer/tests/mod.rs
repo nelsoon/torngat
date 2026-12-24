@@ -1045,7 +1045,7 @@ async fn no_tenant_route_shows_an_operator_field() {
     let mut walked = 0;
     for route in table.routes().iter().filter(|r| !platform(r)) {
         let what = format!("{:?} {}", route.verb, route.path);
-        if matches!(route.access, Access::SignedIn { .. }) {
+        if matches!(route.access, Access::SignedIn { scope: Some(_) }) {
             // It asks for no permission and reads no object.
             let of_acme = ask(Stored::live(), "", "");
             let at = uri(route.path, &names);
