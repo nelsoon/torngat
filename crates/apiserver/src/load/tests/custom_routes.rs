@@ -186,6 +186,31 @@ async fn a_permission_taken_out_meanwhile_is_not_put_back() {
     }
 }
 
+/// A role deleted and made again under its name while a change of it is under way is another one:
+/// the change is refused, and the new role stays as it was made.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_of_a_role_does_not_reach_one_made_again() {
+    let e = Env::new().await;
+    let first = e.makes(NEW_OPS, READS).await;
+    let (reached, go) = e.store.pause_after_next_get(at(OPS_KEY));
+    let mut made = None;
+    let again = async {
+        reached.await.unwrap();
+        let gone = e.says(Roles::default(), ("DELETE", OPS, json!({}))).await;
+        assert_eq!(gone.0, 200, "{}", gone.1);
+        assert_ne!(e.makes(NEW_OPS, READS).await, first);
+        made = Some(e.raw(OPS_KEY).await);
+        drop(go);
+    };
+    let asked = ("PATCH", OPS, json!({"title": "Operations"}));
+    let (status, body) = e.call_beside(Roles::default(), asked, again).await;
+    let told = parsed(&body);
+    assert_eq!(told["error"]["status"], "ABORTED", "{body}");
+    refused((status, told), 409, "the object changed; retry");
+    assert_eq!(Some(e.raw(OPS_KEY).await), made);
+    e.store.shutdown().await.unwrap();
+}
+
 /// A role given once its delete has looked for who has it. On the organization the delete looks
 /// again, as the state key moved, and is refused. On a project it goes through: the role binding
 /// left there gives nothing, then and once a role of the name is made again.

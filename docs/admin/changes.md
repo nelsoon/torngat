@@ -32,8 +32,9 @@ node; without them no update can be made.
 
 ## A change sends only what changes (breaking)
 
-A `PATCH` of any object is now a JSON merge patch: what it names changes, the rest stays. Before, it replaced the whole
-`spec` and all the labels. See [Changing an object](../user/README.md#changing-an-object).
+A `PATCH` of any object with a `spec` is now a JSON merge patch: what it names changes, the rest stays. Before, it
+replaced the whole `spec` and all the labels. (An organization's own role has no `spec`: its `PATCH` names `title`,
+`description` and `permissions` directly.) See [Changing an object](../user/README.md#changing-an-object).
 
 A program that reads an object and sends its whole `spec` back works as before, with these differences:
 

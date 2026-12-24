@@ -112,6 +112,8 @@ A change is a `PATCH` that holds only what you change (a JSON merge patch, RFC 7
   moment: changes of different fields both hold, and of the same field the last one does. `409 ABORTED` then means that
   the object kept changing, or was deleted and made again: read it, and send the change again.
 - A change that changes nothing is answered with the object, and nothing is written.
+- A role that your organization made has no `spec` and no labels: its `PATCH` names `title`, `description`, `permissions`
+  and `etag` directly. What you leave out stays, the list of permissions is replaced whole, and `null` is refused.
 
 ## Projects
 

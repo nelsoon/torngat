@@ -395,6 +395,8 @@ async fn update_in(
     named: &Named,
     (asked, holds): (UpdateRoleRequest, Option<BTreeSet<Permission>>),
 ) -> Result<Show<Role>, ApiError> {
+    // A role made again under the name is not the one asked for.
+    let mut first: Option<Uuid> = None;
     for failed in 0..CAS_RETRIES {
         if failed > 0 {
             retry_wait(failed).await;
@@ -409,6 +411,9 @@ async fn update_in(
                 named.path()
             )));
         };
+        if *first.get_or_insert(before.uid) != before.uid {
+            return Err(ApiError::Aborted("the object changed; retry".into()));
+        }
         let mut role = before.clone();
         let mut change = "changed".to_owned();
         if let (Some(holds), Some(names)) = (&holds, &asked.permissions) {
