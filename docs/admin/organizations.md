@@ -204,8 +204,9 @@ an organization is frozen, its projects. Everything else stays refused.
 - **A deleted instance gives its addresses back, and another customer can get them.** Note them first if the case needs them.
 - A freeze keeps its changes, with who, when and why, in `changes` (`torngat freeze show`). The customer reads whether
   deletes are allowed, not the reason of the change. A freeze takes 16 changes, fewer with long reasons. After that you can
-  still refuse deletes, which is then in the API server's log and not in `changes`, but not allow them again: for that, lift
-  the freeze and freeze again, and the instances start in between.
+  still refuse deletes, but not allow them again: for that, lift the freeze and freeze again, and the instances start in
+  between. That last change is in the API server's log, with who and when, and not in `changes`; its reason is not kept. So
+  if the last of `changes` does not match what the freeze says, a later change is only in the log.
 - **Allow deletes only once every controller is updated.** One of an earlier version cannot read such a freeze: it still
   freezes, and refuses deletes and changes of the freeze.
 

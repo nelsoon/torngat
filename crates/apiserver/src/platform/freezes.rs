@@ -397,8 +397,9 @@ pub async fn change_freeze(
 
 /// Makes the freeze `uid` on `of` say what is `asked`, with an entry in its history. One that says so
 /// already is answered as it is. One without room for the entry is not loosened; it is made stricter
-/// all the same, without the entry, which is then in the log alone. It writes the state key again, as
-/// the freeze did: a delete that was let in before deletes are refused does not land after.
+/// all the same, without the entry: who, when and what are then in the log alone, and the reason is
+/// not kept. It writes the state key again, as the freeze did: a delete that was let in before
+/// deletes are refused does not land after.
 async fn change(
     st: &AppState,
     by: &Authorized,
