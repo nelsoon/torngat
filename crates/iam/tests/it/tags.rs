@@ -229,6 +229,9 @@ fn tags_that_were_not_read_are_an_error() {
     }
     facts.chain[1].tags = Some(Tags::new());
     assert_eq!(facts.tags(), Ok(Tags::new()));
+    // No node at all is no node without tags.
+    facts.chain.clear();
+    assert_eq!(facts.tags(), Err(Undecided::BrokenChain));
 }
 
 /// Q728 a: whoever may change an object writes its labels, so a decision that read one would let them
@@ -244,6 +247,7 @@ fn no_decision_reads_a_label() {
         "auth.rs",
         "auth/proof.rs",
         "role_bindings.rs",
+        "custom_roles.rs",
         "identity_providers.rs",
     ];
     files.extend(gate.map(|f| crates.join("apiserver/src").join(f)));

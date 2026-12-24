@@ -29,8 +29,11 @@ pub type Tags = BTreeMap<Uuid, Uuid>;
 impl Facts {
     /// The tags of the node asked about: its own, and for a key it has none of, that of the nearest
     /// node above it. Only for a chain that is known to be the whole one of the node, as
-    /// [`crate::decide`] checks it. An error when those of a node were not read.
+    /// [`crate::decide`] checks it. An error when those of a node were not read, or no node was.
     pub fn tags(&self) -> Result<Tags, Undecided> {
+        if self.chain.is_empty() {
+            return Err(Undecided::BrokenChain);
+        }
         let mut tags = Tags::new();
         for on in &self.chain {
             let own = on.tags.as_ref();
