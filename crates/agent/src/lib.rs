@@ -3235,8 +3235,12 @@ async fn stop_frozen<R: Runtime>(
 /// (`metadata.delete_time`) is stopped as a stopped one is, never started. While `held` (the
 /// node's `compute` is being removed: [`Kept::holds_starts`]), asked right before each start, none
 /// is started, each reported failed with [`crate::runtime::COMPUTE_BEING_REMOVED`], while running
-/// ones are still managed, stopped and reported. Each start begins only through `begin`, which
-/// holds it in the same way or counts it in flight ([`Kept::begin_start`]) until it ends.
+/// ones are still managed, stopped and reported. `standing` says whether an instance's project may
+/// run by the operator's freezes ([`holds`]), asked at each instance's turn, never once for the
+/// pass: a frozen one is stopped as one wanted stopped is, reported with [`holds::FROZEN`]
+/// (at the first one's turn all are stopped together, [`stop_frozen`]), and none is started unless
+/// it is [`holds::Standing::Free`]. Each start begins only through `begin`, which holds it in the
+/// same way or counts it in flight ([`Kept::begin_start`]) until it ends.
 ///
 /// Two instances whose uids end alike have the same names for their interfaces
 /// ([`net::same_ports`]): one that runs keeps them, assigned or not, and the other is not started
@@ -3268,6 +3272,8 @@ pub async fn reconcile<'s, R: Runtime>(
     let mut waiting = false;
     let mut running: BTreeSet<Uuid> = runtime.running().await.into_iter().collect();
     let unsettled = runtime.unsettled();
+    // One unit that does not answer is still listed: only a list that failed says nothing.
+    let unlisted = unsettled && running.is_empty();
     waiting |= unsettled;
     let wanted: BTreeSet<Uuid> = assigned.iter().map(|i| i.metadata.uid).collect();
 
@@ -3291,11 +3297,12 @@ pub async fn reconcile<'s, R: Runtime>(
         runtime.forget(&keep).await;
     }
 
-    // Being deleted: it must not run. Stopped (never started), and reported stopped at the
-    // generation that carries the delete, which is what lets the controller remove it.
-    let power = |i: &Instance| match i.metadata.delete_time {
-        Some(_) => PowerState::Stopped,
-        None => i.spec.power_state,
+    // What an instance is to do. Being deleted, it must not run: stopped (never started), and
+    // reported stopped at the generation that carries the delete, which is what lets the
+    // controller remove it. Frozen, likewise.
+    let power = |i: &Instance, frozen: bool| match i.metadata.delete_time.is_some() || frozen {
+        true => PowerState::Stopped,
+        false => i.spec.power_state,
     };
     let is_frozen = |i: &Instance| standing(&i.metadata.scope) == holds::Standing::Frozen;
     // The instance that has the names of `uid`'s interfaces: one that runs or whose ports may be
@@ -3303,7 +3310,7 @@ pub async fn reconcile<'s, R: Runtime>(
     let holder = |uid: Uuid| {
         let mut to_start = assigned
             .iter()
-            .filter(|i| power(i) == PowerState::Running)
+            .filter(|i| power(i, is_frozen(i)) == PowerState::Running)
             .map(|i| i.metadata.uid);
         let ports = locked(ports);
         let there = ports.keys().copied().find(|o| net::same_ports(*o, uid));
@@ -3313,10 +3320,32 @@ pub async fn reconcile<'s, R: Runtime>(
             })
         })
     };
-    for inst in assigned {
+    // The frozen instances stopped ahead of their turn ([`stop_frozen`]).
+    let mut stopped = BTreeMap::new();
+    for (at, inst) in assigned.iter().enumerate() {
         let uid = inst.metadata.uid;
         let gen_ = inst.metadata.generation;
-        let (phase, message) = match power(inst) {
+        let deleting = inst.metadata.delete_time.is_some();
+        // Nothing is awaited between this and the start below: no freeze can come in between.
+        let stands = standing(&inst.metadata.scope);
+        let frozen = stands == holds::Standing::Frozen;
+        if frozen && !stopped.contains_key(&uid) {
+            // With it, those after it.
+            let more = assigned[at..].iter();
+            let more: Vec<_> = more
+                .filter(|i| !stopped.contains_key(&i.metadata.uid))
+                .collect();
+            for (uid, result) in stop_frozen(runtime, &more, &standing).await {
+                if result.is_ok() {
+                    // Lifted before its turn, it is not reported as running: the next pass
+                    // starts it.
+                    running.remove(&uid);
+                    up.remove(&uid);
+                }
+                stopped.insert(uid, result);
+            }
+        }
+        let (phase, message) = match power(inst, frozen) {
             // Disks added or grown while it runs.
             PowerState::Running if running.contains(&uid) => {
                 let d = disks(inst);
@@ -3376,16 +3405,27 @@ pub async fn reconcile<'s, R: Runtime>(
                     }
                 },
             },
-            PowerState::Stopped => match runtime.stop(uid).await {
-                Ok(()) => {
-                    up.remove(&uid);
-                    ("stopped", String::new())
+            PowerState::Stopped => {
+                let result = match stopped.remove(&uid) {
+                    Some(result) => result,
+                    None => stop(runtime, uid).await,
+                };
+                match result {
+                    Ok(()) => {
+                        up.remove(&uid);
+                        let why = if frozen && !deleting {
+                            holds::FROZEN
+                        } else {
+                            ""
+                        };
+                        ("stopped", why.to_owned())
+                    }
+                    Err(e) => {
+                        waiting = true;
+                        ("failed", e)
+                    }
                 }
-                Err(e) => {
-                    waiting = true;
-                    ("failed", e)
-                }
-            },
+            }
         };
         let message = sanitize(&message);
         let now = (phase.to_owned(), gen_, message);
@@ -3450,8 +3490,6 @@ pub async fn reconcile<'s, R: Runtime>(
         *runs = up.contains(uid) || unsettled;
     }
     let alike = |of: &BTreeSet<Uuid>, u: Uuid| of.iter().any(|o| net::same_ports(*o, u));
-    // One unit that does not answer is still listed: only a list that failed says nothing.
-    let unlisted = unsettled && running.is_empty();
     *taken = if unlisted && wanted.iter().any(|u| alike(&wanted, *u)) {
         None
     } else {
