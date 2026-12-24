@@ -425,8 +425,13 @@ fn creates() -> Vec<(String, Value)> {
         let uri = format!("{collection}?{id}={}", k.name);
         Some((uri, json!({"spec": k.spec, "labels": {"a": "1"}})))
     });
+    let ann = json!({"kind": "user", "provider": "corp", "id": "ann"});
+    let binding = json!({"spec": {"role": "viewer", "principal": ann}});
+    let on = ["/v1/orgs/acme", PROJECT];
+    let bindings = on.map(|on| (format!("{on}/roleBindings"), binding.clone()));
     let without_a_spec = without_a_spec.map(|(uri, body)| (uri.to_owned(), body));
-    without_a_spec.into_iter().chain(with_a_spec).collect()
+    let others = without_a_spec.into_iter().chain(with_a_spec);
+    others.chain(bindings).collect()
 }
 
 /// A route that makes an object asks for a permission to create: each is in [`creates`].
@@ -452,8 +457,8 @@ fn the_creates_checked_are_every_create() {
     assert_eq!(found, creates.len());
 }
 
-/// A create with a field that the kind does not have, in any object of its body, or with a name
-/// twice, is refused with the fixed message, for every kind, and makes nothing: its collection
+/// A create with a field that the kind does not have, or with a name twice, in any object of its
+/// body, is refused with the fixed message, for every kind, and makes nothing: its collection
 /// reads the same after. The same request without it makes the object, which the collection shows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_create_with_an_unknown_field_or_a_name_twice_makes_nothing() {
@@ -469,8 +474,14 @@ async fn a_create_with_an_unknown_field_or_a_name_twice_makes_nothing() {
         };
         let before = list().await;
         let text = good.to_string();
-        let mut bad = vec![text.replace(r#""a":"1""#, r#""a":"1","a":"2""#)];
+        let mut bad = Vec::new();
         for at in objects(&good, "") {
+            let object = good.pointer(&at).unwrap();
+            let part = object.to_string();
+            for (field, v) in object.as_object().unwrap() {
+                let twice = format!(r#"{{"{field}":{v},{}"#, &part[1..]);
+                bad.push(text.replacen(&part, &twice, 1));
+            }
             // Any name is a label's.
             if at != "/labels" {
                 let mut body = good.clone();
@@ -478,10 +489,7 @@ async fn a_create_with_an_unknown_field_or_a_name_twice_makes_nothing() {
                 bad.push(body.to_string());
             }
         }
-        for (field, v) in good.as_object().unwrap() {
-            bad.push(text.replacen('{', &format!(r#"{{"{field}":{v},"#), 1));
-        }
-        for body in bad.into_iter().filter(|b| *b != text) {
+        for body in bad {
             let answer = send(&e.app, Method::POST, &uri, Body::from(body.clone())).await;
             assert_eq!(refused(&body, &answer), SAID, "{uri}: {body}");
         }

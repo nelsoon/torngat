@@ -67,8 +67,8 @@ An earlier `torngat` with this version does not remove labels with `node set-lab
 A create with a field that does not exist, anywhere in its body, or with a name twice in one object is now refused
 (`400`), as a change is. Before, a misspelt field below the top of the `spec`, any misspelt field of an instance, and a
 misspelt `labels` were ignored, so that a misspelt `keep` of a boot disk was lost without a word. The create of an
-object with a `spec` still ignores `metadata`, `status` and `etag`: labels go in `labels`, and an `etag` has no effect
-there. After a `400` on a create sent again with its `request_id` across this update, read the object: the first attempt
+object with a `spec`, but for a role binding, still ignores `metadata`, `status` and `etag`: labels go in `labels`, and
+an `etag` has no effect there. After a `400` on a create sent again with its `request_id` across this update, read the object: the first attempt
 may have made it.
 
 ## An organization of your own

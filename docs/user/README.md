@@ -46,7 +46,8 @@ refused with `400 INVALID_ARGUMENT`.
 A request body that is not JSON, or not of the form the request takes (a value of the wrong type, an unknown field or
 value), is refused with `400 INVALID_ARGUMENT` and one fixed message, `invalid request body: it is not the JSON this
 request takes (what was sent is not repeated)`: the answer repeats nothing you sent. Check the body against the
-request's form. `metadata` and `status` in the body of a create are ignored: the platform sets them.
+request's form. `metadata` and `status` in the body of a create are ignored, as the platform sets them; the
+create of a role binding refuses them.
 
 To read something at least as new as a change you made, give `min_revision` with the `etag` the change answered,
 without its quotes: the answer then holds that change and everything before it. The `etag` is opaque: copy it as you

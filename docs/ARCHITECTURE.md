@@ -43,7 +43,8 @@ compare-and-swap loses to another write, the platform's or a client's, the objec
 and checked again on it, a bounded number of times (`CAS_RETRIES`); an object made again under the name is refused
 (`409`). A create is read by the same means: a field that its type does not have, at any depth of the body, and a name
 sent twice are refused. A create of an object with a `spec` ignores what the server sets (`metadata`, `status`, an
-`etag`) at its top; one without a `spec` (a join token, a node registration, an administrator key) refuses that too.
+`etag`) at its top; one without a `spec` (a join token, a node registration, an administrator key) and one of a role
+binding refuse that too. A role binding's is read by its own type, as a part of it is tagged.
 
 What a tenant may read of an instance, a volume, an image or a network, and of its organization,
 folders, projects and identity providers, is a type of its own, a view (`api/src/view.rs`): it lists the fields shown,
