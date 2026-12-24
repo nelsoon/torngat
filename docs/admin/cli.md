@@ -527,10 +527,34 @@ torngat provider delete acme/corp
 - When `disable` fails, its message says whether the provider **is NOT stopped** or is not known to be. See
   [when something is wrong](identity-providers.md#when-something-is-wrong).
 - `enable` is refused when someone else changed the provider at the same moment: look at it, then run it again.
-- `delete` needs a provider that is disabled, and its name is never free again. `--etag` deletes it only as that etag
+- `delete` needs a provider that is disabled and whose users and groups have no role any more, and its name is never free again. `--etag` deletes it only as that etag
   names it.
 
 For the options and what each provider needs, see [identity providers](identity-providers.md).
+
+## Roles and access
+
+```sh
+torngat role list
+torngat role show editor
+torngat access grant admin user:corp/00u1ab2cd --org acme
+torngat access list --org acme
+torngat access list --project acme/web --inherited
+torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme
+```
+
+- **Nobody can sign in yet**: a role given now is recorded, and counts later.
+- `--org` is the organization itself, `--project` (or `TORNGAT_PROJECT`) one project. Give one of them: both on the
+  command line are refused. With `--org`, `TORNGAT_PROJECT` is not used.
+- Whom a role is for is written `user:PROVIDER/ID` or `group:PROVIDER/ID`, with the identifier as the provider gives it.
+- `grant` to a group of a provider marked with `--groups-are-names true` asks for the provider's name; `--confirm` gives it
+  without a terminal.
+- After a `grant` or a `revoke` with `--org`, a warning says when fewer than two users or groups have `admin` there. A group
+  counts as one, also when nobody is in it. Nothing is said when it is not known which count.
+- `list --inherited` with `-o json` prints the API's whole answer, not only the list.
+- An answer `PERMISSION_DENIED` also names the roles that would do.
+
+See [who may do what](../user/access.md) for the roles and the rules.
 
 ## Volumes
 

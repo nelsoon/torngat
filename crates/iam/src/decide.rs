@@ -161,6 +161,18 @@ pub fn decide(
     })
 }
 
+/// Whether `who` belongs where `scope` is, for what asks them no permission: a user of the
+/// organization (or the platform) that it is or is in, through a provider that is there and is not
+/// disabled, or an administrator's key. Not a service account yet (#558). It says nothing of whether
+/// they have a role there.
+pub fn belongs(facts: &Facts, who: &Who, scope: Scope<'_>) -> Result<bool, Undecided> {
+    let Who::User(user) = who else {
+        return Ok(*who == Who::Key);
+    };
+    let at_home = is_at_home(user, root(facts, scope)?);
+    Ok(at_home && is_disabled(&facts.providers, user.provider_uid) == Some(false))
+}
+
 /// Whether someone may give a role to someone.
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -256,14 +268,7 @@ pub fn custom_roles_for(
     let Who::User(user) = who else {
         return Vec::new();
     };
-    let question = Question {
-        catalogue,
-        facts,
-        who,
-        permission,
-        scope,
-    };
-    match question.root() {
+    match root(facts, scope) {
         Ok(root) if is_at_home(user, root) => catalogue.holding_custom(permission, scope),
         _ => Vec::new(),
     }
@@ -321,9 +326,7 @@ pub fn standing(
         let refused = account.owner.check_on(&on.node).is_err();
         return refused.then_some(NotApplied::MisplacedAccount);
     }
-    // Read twice and disabled once is disabled.
-    let read = providers.iter().filter(|p| p.uid == principal_uid);
-    match read.map(|p| p.disabled).max() {
+    match is_disabled(providers, principal_uid) {
         None => Some(NotApplied::ProviderGone),
         Some(true) => Some(NotApplied::ProviderDisabled),
         Some(false) => None,
@@ -375,6 +378,13 @@ pub fn is_last_administrator(
     on.node.kind() == NodeKind::Organization
         && administrators.next().is_some_and(|only| only == id)
         && administrators.next().is_none()
+}
+
+/// Whether the provider of this uid is disabled; `None`: it is not among `providers`. Read twice and
+/// disabled once is disabled.
+fn is_disabled(providers: &[Provider], uid: Uuid) -> Option<bool> {
+    let read = providers.iter().filter(|p| p.uid == uid);
+    read.map(|p| p.disabled).max()
 }
 
 impl NodeFacts {
@@ -485,7 +495,7 @@ impl Question<'_> {
         if let Scope::Operation { .. } = self.scope {
             return Ok(self.deny());
         }
-        let (root, chain) = (self.root()?, &self.facts.chain);
+        let (root, chain) = (root(self.facts, self.scope)?, &self.facts.chain);
         let at_home = match self.who {
             Who::Key => false,
             Who::User(user) => is_at_home(user, root),
@@ -537,42 +547,42 @@ impl Question<'_> {
             };
         gives.then_some(b)
     }
+}
 
-    /// The first node of the chain, once the chain is known to be the scope's: from the
-    /// organization down, each node in the one before it, to the node asked about. That last one
-    /// can be missing, and the organization.
-    fn root(&self) -> Result<&NodeFacts, Undecided> {
-        let chain = &self.facts.chain;
-        let (Some(root), Some(last)) = (chain.first(), chain.last()) else {
-            return Err(Undecided::BrokenChain);
+/// The first node of the chain, once the chain is known to be the scope's: from the
+/// organization down, each node in the one before it, to the node asked about. That last one
+/// can be missing, and the organization.
+fn root<'a>(facts: &'a Facts, scope: Scope<'_>) -> Result<&'a NodeFacts, Undecided> {
+    let chain = &facts.chain;
+    let (Some(root), Some(last)) = (chain.first(), chain.last()) else {
+        return Err(Undecided::BrokenChain);
+    };
+    let mut folders: Vec<&Name> = Vec::new();
+    let mut whole = scope_of(&last.node) == scope;
+    for (i, n) in chain.iter().enumerate() {
+        let (first, last) = (i == 0, i + 1 == chain.len());
+        // A node that is not there is in no folder, as far as anyone knows.
+        let missing = last && n.state.is_none() && n.parent.is_none();
+        let below = |org: &Name| {
+            matches!(&root.node, Node::Organization { org: o } if o == org)
+                && (missing || n.uid().is_some())
+                && n.parent.as_ref() == folders.last().copied()
         };
-        let mut folders: Vec<&Name> = Vec::new();
-        let mut whole = scope_of(&last.node) == self.scope;
-        for (i, n) in chain.iter().enumerate() {
-            let (first, last) = (i == 0, i + 1 == chain.len());
-            // A node that is not there is in no folder, as far as anyone knows.
-            let missing = last && n.state.is_none() && n.parent.is_none();
-            let below = |org: &Name| {
-                matches!(&root.node, Node::Organization { org: o } if o == org)
-                    && (missing || n.uid().is_some())
-                    && n.parent.as_ref() == folders.last().copied()
+        whole &= n.state.is_none_or(|s| !s.uid.is_nil())
+            && match &n.node {
+                Node::Platform {} => first && missing,
+                Node::Organization { .. } => first && n.parent.is_none(),
+                Node::Folder { org, folder } => below(org) && !folders.contains(&folder),
+                Node::Project { org, .. } => last && below(org),
             };
-            whole &= n.state.is_none_or(|s| !s.uid.is_nil())
-                && match &n.node {
-                    Node::Platform {} => first && missing,
-                    Node::Organization { .. } => first && n.parent.is_none(),
-                    Node::Folder { org, folder } => below(org) && !folders.contains(&folder),
-                    Node::Project { org, .. } => last && below(org),
-                };
-            if let Node::Folder { folder, .. } = &n.node {
-                folders.push(folder);
-            }
+        if let Node::Folder { folder, .. } = &n.node {
+            folders.push(folder);
         }
-        if whole && folders.len() <= MAX_FOLDER_DEPTH {
-            Ok(root)
-        } else {
-            Err(Undecided::BrokenChain)
-        }
+    }
+    if whole && folders.len() <= MAX_FOLDER_DEPTH {
+        Ok(root)
+    } else {
+        Err(Undecided::BrokenChain)
     }
 }
 

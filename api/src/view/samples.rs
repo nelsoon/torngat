@@ -19,8 +19,8 @@ use crate::compute::{
     PowerState, Runtime,
 };
 use crate::iam::{
-    Identity, Node, NotApplied, Origin, Policy, Principal, RoleBinding, RoleBindingMeta,
-    RoleBindingSpec, RoleBindingStatus, RoleName, RoleOwner,
+    Identity, Node, NodeKind, NotApplied, Origin, Policy, Principal, Role, RoleBinding,
+    RoleBindingMeta, RoleBindingSpec, RoleBindingStatus, RoleName, RoleOwner,
 };
 use crate::identity::{
     IdentityProvider, IdentityProviderSpec, IdentityProviderStatus, SubjectClaim, TokenAlgorithm,
@@ -247,6 +247,25 @@ pub const POLICY_SHOWN: &[&str] = &[
     "node.kind",
     "node.org",
     "node.project",
+];
+
+/// The fields of a role ([`role`]), all shown.
+pub const ROLE_SHOWN: &[&str] = &[
+    "create_time",
+    "created_by",
+    "description",
+    "etag",
+    "granted_on[]",
+    "inactive_permissions[]",
+    "name",
+    "owner",
+    "permissions[]",
+    "same_name_as_predefined",
+    "title",
+    "uid",
+    "unreadable",
+    "update_time",
+    "updated_by",
 ];
 
 /// The fields of an operation ([`crate::Operation::sample`]), all shown: it is its own view.
@@ -839,6 +858,27 @@ pub fn policy() -> Policy {
         etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),
         bindings: vec![binding],
         inherited_hidden: true,
+    }
+}
+
+/// A role with every field, those of a custom one too.
+pub fn role() -> Role {
+    Role {
+        name: RoleName::new("viewer").unwrap_or_else(|e| unreachable!("{e}")),
+        owner: Some(RoleOwner::Organization),
+        uid: Some(Uuid::from_u128(13)),
+        etag: serde_json::from_str(r#""opaque""#).ok(),
+        title: "Viewer".to_owned(),
+        description: "reads".to_owned(),
+        granted_on: vec![NodeKind::Project],
+        permissions: vec!["compute.instances.get".to_owned()],
+        inactive_permissions: vec!["later.things.get".to_owned()],
+        create_time: Some(time(1)),
+        created_by: Some("test".to_owned()),
+        update_time: Some(time(2)),
+        updated_by: Some("test".to_owned()),
+        unreadable: true,
+        same_name_as_predefined: true,
     }
 }
 

@@ -109,7 +109,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::compute::{InstancePhase, InstanceSpec, InstanceStatus};
-use crate::iam::{Policy, RoleBinding};
+use crate::iam::{Policy, Role, RoleBinding};
 use crate::identity::{IdentityProviderSpec, IdentityProviderStatus};
 use crate::image::{ImageFormat, ImagePhase, ImageSpec, ImageStatus};
 use crate::network::{InterfaceStatus, NetworkSpec, NetworkStatus};
@@ -154,6 +154,7 @@ shown!(
     IdentityProviderView,
     RoleBinding,
     Policy,
+    Role,
     Operation,
     Upload,
     UploadPart,

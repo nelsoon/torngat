@@ -88,7 +88,7 @@ enum Needs {
 #[derive(Debug, Clone)]
 pub(super) struct Proof {
     again: Again,
-    asked: (Permission, On),
+    asked: (Option<Permission>, On),
     needs: Needs,
     now: Arc<Mutex<Now>>,
 }
@@ -137,7 +137,12 @@ impl Proof {
 }
 
 impl Authorized {
-    pub(super) fn new(gate: Gate, again: Again, asked: (Permission, On), decided: Decided) -> Self {
+    pub(super) fn new(
+        gate: Gate,
+        again: Again,
+        asked: (Option<Permission>, On),
+        decided: Decided,
+    ) -> Self {
         let Decided { caller, nodes } = decided.clone();
         let now = Now {
             decided,
@@ -478,7 +483,7 @@ impl Authorized {
         let same = caller.clone();
         let again = Again::answering(move || Ok(same.clone()));
         let asked = (
-            Permission::TenancyOrganizationsGet,
+            Some(Permission::TenancyOrganizationsGet),
             On::Node(Scope::Platform),
         );
         let decided = Decided {
@@ -496,7 +501,10 @@ pub(crate) async fn let_in(st: &AppState, on: &Scope) -> Result<Authorized, ApiE
     let gate = test_gate(st);
     let key = Some(crate::testing::admin_key().1);
     let again = Again::by(st.clone(), key, KeyCheck::Current);
-    let asked = (Permission::TenancyOrganizationsGet, On::Node(on.clone()));
+    let asked = (
+        Some(Permission::TenancyOrganizationsGet),
+        On::Node(on.clone()),
+    );
     // The stores of some tests of other crates hold no administrator key.
     let keys = crate::admin_keys::admin_keys_key();
     let keys = keys.map_err(|e| ApiError::Internal(e.to_string()))?;

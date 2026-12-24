@@ -82,6 +82,9 @@ pub enum ApiError {
         /// holds.
         roles: Vec<torngat_api::iam::RoleName>,
     },
+    /// The caller does not belong to the organization of the path, whether it is there or not.
+    #[error("only who is signed in to {0} can ask this")]
+    NotOf(String),
     /// The caller gives a role of which they lack this permission there themselves. What it says is
     /// what [`ApiError::PermissionDenied`] says.
     #[error(
@@ -128,6 +131,7 @@ impl ApiError {
             | ApiError::TooSoon { .. } => (StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED"),
             ApiError::BodyTooSlow => (StatusCode::REQUEST_TIMEOUT, "DEADLINE_EXCEEDED"),
             ApiError::PermissionDenied { .. }
+            | ApiError::NotOf(_)
             | ApiError::RoleNotHeld { .. }
             | ApiError::AdminKeyOnly => (StatusCode::FORBIDDEN, "PERMISSION_DENIED"),
             ApiError::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),

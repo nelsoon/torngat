@@ -719,6 +719,152 @@ async fn an_identity_provider_is_recorded_changed_and_deleted() {
     e.store.shutdown().await.unwrap();
 }
 
+/// Roles are given, listed and taken back on an organization and on a project; what is wrong on the
+/// command line is not sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn roles_are_given_and_taken_back() {
+    let e = Env::new().await;
+    e.ok(&["org", "create", "acme"]).await;
+    e.ok(&["project", "create", "acme/web"]).await;
+    let corp = "acme/corp";
+    let idp = "https://idp.example";
+    e.ok(&["provider", "create", corp, "--issuer", idp, "--client-id=t"])
+        .await;
+    let access = |rest: &[&'static str], on: &'static str| {
+        let mut args = vec!["access"];
+        args.extend_from_slice(rest);
+        args.extend(on.split(' '));
+        args
+    };
+    const ORG: &str = "--org acme";
+    const WEB: &str = "--project acme/web";
+    let refused = async |args: &[&str], code: i32, why: &str| {
+        let o = e.run(args).await;
+        assert_eq!(o.code, code, "{args:?}: {}", o.stderr);
+        assert!(o.stderr.contains(why), "{args:?}: {}", o.stderr);
+    };
+
+    let o = e
+        .ok(&access(&["grant", "admin", "user:corp/ann"], ORG))
+        .await;
+    assert!(o.stderr.contains("one administrator"), "{}", o.stderr);
+    let ann = o.json();
+    assert_eq!(
+        ann["metadata"]["node"],
+        json!({"kind": "organization", "org": "acme"})
+    );
+    let o = e
+        .ok(&access(&["grant", "admin", "user:corp/b/ob"], ORG))
+        .await;
+    assert_eq!(o.stderr, "");
+    let bob = o.json()["metadata"]["uid"].as_str().unwrap().to_owned();
+    let o = e
+        .ok(&access(&["grant", "viewer", "group:corp/ops"], WEB))
+        .await;
+    assert_eq!(o.stderr, "");
+    let ops = o.json()["metadata"]["uid"].as_str().unwrap().to_owned();
+    refused(
+        &access(&["grant", "viewer", "group:corp/ops"], WEB),
+        1,
+        "ALREADY_EXISTS",
+    )
+    .await;
+    refused(
+        &access(&["grant", "viewer", "user:none/ann"], WEB),
+        1,
+        "INVALID_ARGUMENT",
+    )
+    .await;
+
+    let own = e.ok(&access(&["list"], WEB)).await.stdout;
+    let pad = " ".repeat(34);
+    let row = format!("{ops}  viewer  group:corp/ops  orgs/acme/projects/web  yes\n");
+    let head = "ROLE    GIVEN TO        ON                      COUNTS\n";
+    assert_eq!(own, format!("ID  {pad}{head}{row}"));
+    let all = e.ok(&access(&["list", "--inherited"], WEB)).await.stdout;
+    assert!(all.contains("user:corp/ann") && all.contains(&ops), "{all}");
+    let json = access(&["list", "--inherited", "-o", "json"], WEB);
+    let policy = e.ok(&json).await.json();
+    assert_eq!(policy["inherited_hidden"], false);
+    assert_eq!(policy["bindings"].as_array().unwrap().len(), 3);
+
+    // A group known by its name alone.
+    e.ok(&["provider", "update", corp, "--groups-are-names=true"])
+        .await;
+    let dev = ["grant", "viewer", "group:corp/dev"];
+    refused(&access(&dev, WEB), 1, "names groups by name").await;
+    let listed = e.ok(&access(&["list"], WEB)).await.stdout;
+    assert!(!listed.contains("dev"), "{listed}");
+    e.ok(&access(&[&dev[..], &["--confirm", "corp"]].concat(), WEB))
+        .await;
+
+    let revoke = |id: &str, on: &[&str]| {
+        let args = [&["access", "revoke", id], on].concat();
+        args.into_iter().map(str::to_owned).collect::<Vec<_>>()
+    };
+    let run = async |args: Vec<String>| {
+        let args: Vec<_> = args.iter().map(String::as_str).collect();
+        e.run(&args).await
+    };
+    let o = run(revoke(&ops, &["--project", "acme/web"])).await;
+    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+    // An id is one part of the path, whatever is in it.
+    for id in [&ops[..], "a/../b?c"] {
+        let o = run(revoke(id, &["--project", "acme/web"])).await;
+        assert_eq!(o.code, 1, "{id}");
+        assert!(o.stderr.contains("NOT_FOUND"), "{id}: {}", o.stderr);
+    }
+    let o = run(revoke(&bob, &["--org", "acme"])).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stderr.contains("one administrator"), "{}", o.stderr);
+
+    for bad in ["corp/ann", "user:ann", "mail:corp/ann", "user:corp/"] {
+        refused(
+            &["access", "grant", "viewer", bad, "--org", "acme"],
+            2,
+            "PROVIDER/ID",
+        )
+        .await;
+    }
+    refused(&["access", "list"], 1, "--org").await;
+    let both = ["access", "list", "--org", "acme", "--project", "acme/web"];
+    refused(&both, 1, "not both").await;
+
+    // The project of the environment gives way to --org; one given on the command line does not,
+    // though it is the same: nothing is given then.
+    let in_web = async |args: &[&str]| {
+        let args: Vec<_> = args.iter().map(|a| (*a).to_owned()).collect();
+        let var = Some(("TORNGAT_PROJECT", "acme/web"));
+        exec_with(&e, &e.api, &args, var, b"").await
+    };
+    let of_org = ["access", "grant", "auditor", "user:corp/eve", "--org=acme"];
+    let same = "--project=acme/web";
+    for args in [
+        [&of_org[..], &[same]].concat(),
+        [&[same], &of_org[..]].concat(),
+    ] {
+        let o = in_web(&args).await;
+        assert_eq!(o.code, 1, "{args:?}: {}", o.stdout);
+        assert!(o.stderr.contains("not both"), "{args:?}: {}", o.stderr);
+    }
+    let o = in_web(&of_org).await;
+    assert_eq!(o.json()["metadata"]["node"]["kind"], "organization");
+    let o = in_web(&["access", "list"]).await;
+    assert!(o.stdout.contains("orgs/acme/projects/web"), "{}", o.stdout);
+    assert!(!o.stdout.contains("eve"), "{}", o.stdout);
+
+    let roles = e.ok(&["role", "list"]).await.stdout;
+    assert!(
+        roles.starts_with("NAME") && roles.contains("\nviewer "),
+        "{roles}"
+    );
+    let viewer = e.ok(&["role", "show", "viewer"]).await.json();
+    let holds = viewer["permissions"].as_array().unwrap();
+    assert!(holds.contains(&json!("compute.instances.get")), "{viewer}");
+    refused(&["role", "show", "none"], 1, "NOT_FOUND").await;
+    e.store.shutdown().await.unwrap();
+}
+
 /// `disable` sends no etag, so that a change made meanwhile never holds the stop back; `enable` and
 /// `update` send the one they read. `delete --etag` names the record, with or without its quotes.
 #[tokio::test(flavor = "multi_thread")]
@@ -3530,6 +3676,11 @@ async fn key_armour_is_refused_in_every_free_text_input() {
             "--client-id=t",
             "--issuer=@",
         ],
+        vec!["access", "list", "--org=@"],
+        vec!["access", "grant", "@", "user:corp/ann", "--org=acme"],
+        vec!["access", "grant", "viewer", "@", "--org=acme"],
+        vec!["access", "revoke", "@", "--org=acme"],
+        vec!["role", "show", "@"],
         vec!["admin-key", "add", "x", "@"],
         vec!["admin-key", "remove", "x", "--fingerprint=@"],
         vec!["admin-key", "new", "--label=@"],

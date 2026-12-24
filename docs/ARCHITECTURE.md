@@ -721,8 +721,10 @@ Only the API writes a type's record; the controller's passes read it, whether it
      request.
   3. *Authorization* (`authorize`): what the route asks of its caller, declared with it in the
      table (`routes::Access`, an argument of `Routes::add`): a permission and where its scope is
-     in the path, or any authenticated caller (`GET /v1/version`), or whoever is signed in there
-     (`SignedIn`; no route yet, and refused to all). The gate reads what the
+     in the path, or any authenticated caller (`GET /v1/version`), or whoever is signed in
+     (`SignedIn`; for reads alone): at all (`GET /v1/roles`), or to the organization in the path
+     (`torngat_iam::belongs`: its own users through a provider that is not disabled, and the
+     administrator's key; no route yet). The gate reads what the
      decision needs (`load.rs`, below) and the evaluator (`torngat_iam::Evaluator`) decides; only
      an allow goes on, a denial is `403`, a read or an evaluation that fails `503`. Then the request is served here or sent to the leader. (A path that does
      not decode gives no scope and no decision: `400` where it is served, else sent on.)
@@ -765,6 +767,9 @@ Only the API writes a type's record; the controller's passes read it, whether it
   and, for who may list those of the organization, the organization's, each with the node it is on.
   Otherwise `inherited_hidden` is `true`. Its etag is of the node's state key, so it changes with the node's
   own role bindings and not with those above.
+
+  `GET /v1/roles` and `GET /v1/roles/{role}` (`crates/apiserver/src/roles.rs`) answer the predefined roles from
+  the catalogue, the same for every caller; nothing is read.
 
   A **custom role** (`crates/iam/src/custom.rs`) is made by an organization, or by the platform's
   operators, for itself; no route makes one yet. It is told from a predefined role by its owner, a
@@ -810,8 +815,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   only: it does what that mark decided, and the mark was proved.
 - Every route is on one side of the API, the customers' or the operators' (`Side` and `sides_of`,
   `crates/apiserver/src/routes.rs`; #571), which its path says: `/v1/platform/...` is the operators',
-  `/v1/orgs/{org}` with what is below it and `/v1/operations/{id}` the customers', and `/v1/version` is on
-  both. The handlers of the operators' routes are in `crates/apiserver/src/platform/`, a file for each kind of
+  `/v1/orgs/{org}` with what is below it and `/v1/operations/{id}` the customers', and `/v1/version` and
+  `/v1/roles` are on both. The handlers of the operators' routes are in `crates/apiserver/src/platform/`, a file for each kind of
   object, and no customers' route has one from there (`an_operators_handler_is_in_platform`). `routes::all` makes the
   router of both sides or of one. In this version the router of both is served, on both listeners; each side
   gets a listener, then a program, of its own (#571).
