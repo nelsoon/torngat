@@ -758,7 +758,8 @@ async fn compute_given_back_while_the_tables_cannot_be_emptied_starts_instances(
 /// A node, `n2`, with `compute`, an agent that can be started again, and what it asks for.
 struct Guests {
     e: Env,
-    _dirs: (tempfile::TempDir, tempfile::TempDir),
+    /// The API's, and the node's.
+    dirs: (tempfile::TempDir, tempfile::TempDir),
     api: axum::Router,
     cfg: AgentConfig,
     runtime: FakeRuntime,
@@ -779,7 +780,7 @@ impl Guests {
         assert_eq!(ends(first).await, Stopped::Roles);
         Self {
             e,
-            _dirs: (dir, data),
+            dirs: (dir, data),
             api,
             cfg,
             runtime: FakeRuntime::default(),
@@ -930,6 +931,107 @@ async fn an_unassigned_instance_that_does_not_stop_keeps_its_interfaces() {
     assert_eq!(g.runtime.running().await, [uid]);
     assert_eq!(g.runtime.starts(other), 0);
     g.shows(&[]).await;
+    running.abort();
+    g.e.store.shutdown().await.unwrap();
+}
+
+/// An instance whose process ended is started again on a node where nothing else happens (#701),
+/// and says so until it has run for a while. One that was stopped is not. A list of what runs that
+/// fails is not taken for their end.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_whose_process_ended_is_started_again() {
+    let g = Guests::new().await;
+    let running = g.agent();
+    let uid = g.runs("vm-1").await;
+    create_instance(&g.api, "vm-2").await;
+    let vm = in_phase(&g.api, "vm-2", "running").await;
+    let stopped = vm["metadata"]["uid"].as_str().unwrap().parse().unwrap();
+    power(&g.api, "vm-2", "stopped").await;
+    in_phase(&g.api, "vm-2", "stopped").await;
+    // The passes of that change are over.
+    several_passes().await;
+
+    g.runtime.unlisted(true);
+    let looks = g.runtime.looks();
+    let deadline = Instant::now() + 4 * torngat_agent::STORAGE_RETRY;
+    while g.runtime.looks() < looks + 2 {
+        assert!(Instant::now() < deadline, "nothing looks at what runs");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (_, vm) = call(&g.api, "GET", &format!("{BASE}/vm-1"), None).await;
+    assert_eq!(vm["status"]["phase"], "running", "{vm}");
+    g.runtime.unlisted(false);
+
+    g.runtime.ends(uid);
+    let vm = in_phase(&g.api, "vm-1", "starting").await;
+    let why = vm["status"]["message"].as_str();
+    assert_eq!(why, Some(torngat_agent::runtime::PROCESS_ENDED));
+    g.started(uid, 2).await;
+    // For the hold of its next start, doubled.
+    tokio::time::sleep(2 * torngat_agent::STORAGE_RETRY).await;
+    let vm = in_phase(&g.api, "vm-1", "running").await;
+    assert!(vm["status"]["message"].as_str().is_none_or(str::is_empty));
+    assert_eq!((g.runtime.starts(uid), g.runtime.starts(stopped)), (2, 1));
+    running.abort();
+    g.e.store.shutdown().await.unwrap();
+}
+
+/// An instance that ends as soon as it started is started less and less often, however many
+/// passes come between, and goes on saying why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_that_ends_again_and_again_is_started_less_often() {
+    let g = Guests::new().await;
+    let running = g.agent();
+    create_instance(&g.api, "ends-1").await;
+    let vm = in_phase(&g.api, "ends-1", "starting").await;
+    let uid = vm["metadata"]["uid"].as_str().unwrap().parse().unwrap();
+    g.started(uid, 2).await;
+    let second = Instant::now();
+    for i in 0..5 {
+        let id = format!("vm-{i}");
+        create_instance(&g.api, &id).await;
+        in_phase(&g.api, &id, "running").await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    g.started(uid, 3).await;
+    // Held for 20 seconds from its second start, which was seen a moment after it was made.
+    let held = second.elapsed();
+    assert!(held > Duration::from_secs(18), "{held:?}");
+    let (_, vm) = call(&g.api, "GET", &format!("{BASE}/ends-1"), None).await;
+    assert_eq!(vm["status"]["phase"], "starting", "{vm}");
+    let why = vm["status"]["message"].as_str();
+    assert_eq!(why, Some(torngat_agent::runtime::PROCESS_ENDED));
+    running.abort();
+    g.e.store.shutdown().await.unwrap();
+}
+
+/// An instance whose process ends while its node's `compute` is being removed is not started,
+/// and says why. Given back, it is, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_that_ends_while_compute_is_removed_waits_for_it() {
+    let g = Guests::new().await;
+    let running = g.agent();
+    let uid = g.runs("vm-1").await;
+    let (s, v) = set_roles(&g.api, "n2", json!([])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let removal =
+        r#"{"version":1,"roles":[],"removals":[{"role":"compute","number":1,"forced":false}]}"#;
+    keeps(g.dirs.1.path(), removal).await;
+    several_passes().await;
+
+    g.runtime.ends(uid);
+    let vm = in_phase(&g.api, "vm-1", "failed").await;
+    let why = vm["status"]["message"].as_str();
+    assert_eq!(why, Some(torngat_agent::runtime::COMPUTE_BEING_REMOVED));
+    tokio::time::sleep(2 * torngat_agent::STORAGE_RETRY + Duration::from_secs(1)).await;
+    assert_eq!(g.runtime.starts(uid), 1);
+
+    let (s, v) = set_roles(&g.api, "n2", json!(["compute"])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    in_phase(&g.api, "vm-1", "running").await;
+    several_passes().await;
+    assert_eq!(g.runtime.starts(uid), 2);
+    assert!(!running.is_finished());
     running.abort();
     g.e.store.shutdown().await.unwrap();
 }

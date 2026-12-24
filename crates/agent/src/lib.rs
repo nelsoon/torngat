@@ -1296,6 +1296,57 @@ async fn keep_certificate_renewed(mut client: ControlClient<Channel>, cfg: Agent
 /// avoid repeating itself.
 type Reported = BTreeMap<Uuid, (String, u64, String)>;
 
+/// The instances the last pass left running and that are to run ([`reconcile`]).
+type Runs = BTreeMap<Uuid, Run>;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Run {
+    /// When this session started it, or found it running.
+    since: tokio::time::Instant,
+    /// How long after `since` it is not started again if it ends. Doubled at each end that is
+    /// soon after a start ([`backoff::after_failure`]).
+    hold: Duration,
+    /// It was started because its process had ended.
+    again: bool,
+}
+
+impl Run {
+    fn new() -> Self {
+        Self {
+            since: tokio::time::Instant::now(),
+            hold: backoff::after_failure(None),
+            again: false,
+        }
+    }
+
+    fn held(&self) -> bool {
+        self.since.elapsed() < self.hold
+    }
+
+    /// Its next run, which starts now because this one ended.
+    fn next(&self) -> Self {
+        let soon = self.since.elapsed() < self.hold + backoff::FAILED_MAX;
+        Self {
+            hold: backoff::after_failure(soon.then_some(self.hold)),
+            again: true,
+            ..Self::new()
+        }
+    }
+}
+
+/// Whether the process of one of `runs` ended since the last pass (#701): one look at what runs. A
+/// list that failed tells nothing.
+async fn one_ended(runtime: &impl Runtime, runs: &Runs) -> bool {
+    if runs.is_empty() {
+        return false;
+    }
+    let up = runtime.running().await;
+    if up.is_empty() && runtime.unsettled() {
+        return false;
+    }
+    runs.keys().any(|u| !up.contains(u))
+}
+
 /// A task that ends with what holds it (the session, or the agent's run), however that ends.
 #[derive(Debug)]
 struct Aborting(tokio::task::JoinHandle<()>);
@@ -2739,10 +2790,14 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
             // Its instances whose interfaces are another's on this node; `None`: not known (see
             // [`reconcile`]).
             let mut taken = Some(BTreeSet::new());
+            // Its instances that run: one whose process ended is started again.
+            let mut runs = Runs::new();
             // What their guests get from the metadata service.
             let mut guests = metadata::Guests::default();
             loop {
-                let retrying = current.as_ref().is_some_and(|v| v.assigned.is_some()) || waiting;
+                let retrying = current.as_ref().is_some_and(|v| v.assigned.is_some())
+                    || waiting
+                    || !runs.is_empty();
                 let wake = Wake::next(
                     &mut view,
                     &mut retry,
@@ -2850,14 +2905,14 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     continue;
                 }
                 let mut restart = false;
-                if changed || waiting || disks_changed {
+                if changed || waiting || disks_changed || one_ended(runtime, &runs).await {
                     let disks = |i: &Instance| storage.disks(v.assigned.as_deref(), i);
                     // Read at each start, so that roles kept during the pass hold the next one.
                     let restarting = leaving;
                     let held = || restarting || kept.holds_starts();
                     let begin = || if restarting { None } else { kept.begin_start() };
                     let standing = |scope: &Scope| v.holds.standing(&kept.holds(), scope);
-                    waiting = reconcile(&mut client, runtime, &v.instances, disks, &mut reported, standing, held, begin, &kept.0.ports, &mut taken, &mut holdback).await?;
+                    waiting = reconcile(&mut client, runtime, &v.instances, disks, &mut reported, standing, held, begin, &kept.0.ports, &mut taken, &mut runs, &mut holdback).await?;
                     // Its last instance gone (forgotten) on a node without `compute`: the agent
                     // starts again without its guest paths, after the network pass below.
                     restart = cfg.follow.is_some() && kept.must_restart(runtime);
@@ -3251,10 +3306,16 @@ async fn stop_frozen<R: Runtime>(
 /// which would put that one's port on their network. It is left `None` when the runtime could not
 /// say what runs and two assigned ones have the same names.
 ///
+/// `runs` is left with those that run and are to run. One of them that no longer runs at the next
+/// pass is started again, after a hold from its last start that doubles while it keeps ending
+/// ([`Run`]), and reported `starting` with [`crate::runtime::PROCESS_ENDED`] until it has run for
+/// the next hold: one that ends again and again costs no report each time.
+///
 /// A report is sent only as `holdback` allows ([`budget`]); one the controller refuses for its
 /// write budget is sent again, at its latest state, by a later pass. Starts and stops never wait
 /// for it. Returns whether one should be looked at again soon (it
-/// waits for its disks, failed to start, or the runtime could not tell whether it runs).
+/// waits for its disks, failed to start, was started again, or the runtime could not tell whether
+/// it runs).
 #[allow(clippy::too_many_arguments)]
 pub async fn reconcile<'s, R: Runtime>(
     client: &mut ControlClient<Channel>,
@@ -3267,6 +3328,7 @@ pub async fn reconcile<'s, R: Runtime>(
     begin: impl Fn() -> Option<sweep::Begun<'s>>,
     ports: &std::sync::Mutex<Ports>,
     taken: &mut Option<BTreeSet<Uuid>>,
+    runs: &mut Runs,
     holdback: &mut budget::HeldBack,
 ) -> Result<bool, AgentError> {
     let mut waiting = false;
@@ -3304,22 +3366,29 @@ pub async fn reconcile<'s, R: Runtime>(
         true => PowerState::Stopped,
         false => i.spec.power_state,
     };
-    let is_frozen = |i: &Instance| standing(&i.metadata.scope) == holds::Standing::Frozen;
+    let to_start = |i: &Instance| {
+        let frozen = standing(&i.metadata.scope) == holds::Standing::Frozen;
+        power(i, frozen) == PowerState::Running
+    };
     // The instance that has the names of `uid`'s interfaces: one that runs or whose ports may be
     // there, or one to be started that has run here, when `uid` has not.
     let holder = |uid: Uuid| {
-        let mut to_start = assigned
+        let mut others = assigned
             .iter()
-            .filter(|i| power(i, is_frozen(i)) == PowerState::Running)
+            .filter(|i| to_start(i))
             .map(|i| i.metadata.uid);
         let ports = locked(ports);
         let there = ports.keys().copied().find(|o| net::same_ports(*o, uid));
         there.or_else(|| {
-            to_start.find(|o| {
+            others.find(|o| {
                 net::same_ports(*o, uid) && runtime.keeps_state(*o) && !runtime.keeps_state(uid)
             })
         })
     };
+    let to_run = assigned.iter().filter(|i| to_start(i));
+    let to_run: BTreeSet<Uuid> = to_run.map(|i| i.metadata.uid).collect();
+    runs.retain(|u, _| to_run.contains(u));
+    let ended = || ("starting", crate::runtime::PROCESS_ENDED.to_owned());
     // The frozen instances stopped ahead of their turn ([`stop_frozen`]).
     let mut stopped = BTreeMap::new();
     for (at, inst) in assigned.iter().enumerate() {
@@ -3342,9 +3411,16 @@ pub async fn reconcile<'s, R: Runtime>(
                     running.remove(&uid);
                     up.remove(&uid);
                 }
+                runs.remove(&uid);
                 stopped.insert(uid, result);
             }
         }
+        // It ran at the last pass, and its process ended since. Kept only if it is started again,
+        // or will be: anything else that holds it is its state.
+        let before = match running.contains(&uid) || unlisted {
+            true => None,
+            false => runs.remove(&uid),
+        };
         let (phase, message) = match power(inst, frozen) {
             // Disks added or grown while it runs.
             PowerState::Running if running.contains(&uid) => {
@@ -3356,8 +3432,13 @@ pub async fn reconcile<'s, R: Runtime>(
                         ("running", format!("cannot update its disks: {e}"))
                     }
                     Ok(()) => {
-                        waiting |= d.waiting.is_some();
-                        ("running", d.waiting.unwrap_or_default())
+                        let run = runs.entry(uid).or_insert_with(Run::new);
+                        run.again &= run.held();
+                        waiting |= d.waiting.is_some() || run.again;
+                        match d.waiting {
+                            None if run.again => ended(),
+                            why => ("running", why.unwrap_or_default()),
+                        }
                     }
                 }
             }
@@ -3367,7 +3448,10 @@ pub async fn reconcile<'s, R: Runtime>(
                 ("failed", crate::runtime::COMPUTE_BEING_REMOVED.to_owned())
             }
             // The view that follows has it.
-            PowerState::Running if stands == holds::Standing::Superseded => continue,
+            PowerState::Running if stands == holds::Standing::Superseded => {
+                runs.extend(before.map(|run| (uid, run)));
+                continue;
+            }
             PowerState::Running if stands == holds::Standing::Unknown => {
                 ("starting", holds::NOT_TOLD.to_owned())
             }
@@ -3376,6 +3460,11 @@ pub async fn reconcile<'s, R: Runtime>(
                     "instance not started: another has the names of its interfaces");
                 waiting = true;
                 ("failed", crate::runtime::INTERFACES_TAKEN.to_owned())
+            }
+            PowerState::Running if let Some(run) = before.filter(Run::held) => {
+                runs.insert(uid, run);
+                waiting = true;
+                ended()
             }
             PowerState::Running => match disks(inst) {
                 Disks {
@@ -3394,7 +3483,15 @@ pub async fn reconcile<'s, R: Runtime>(
                             Ok(()) => {
                                 up.insert(uid);
                                 locked(ports).insert(uid, true);
-                                ("running", String::new())
+                                let again = before.is_some();
+                                // Known already when the list failed: it may have run all along.
+                                runs.entry(uid)
+                                    .or_insert_with(|| before.map_or_else(Run::new, |r| r.next()));
+                                waiting |= again;
+                                match again {
+                                    true => ended(),
+                                    false => ("running", String::new()),
+                                }
                             }
                             Err(e) => {
                                 tracing::warn!(%uid, error = %e, "instance failed to start");
@@ -3406,6 +3503,8 @@ pub async fn reconcile<'s, R: Runtime>(
                 },
             },
             PowerState::Stopped => {
+                // Also of a freeze lifted while it was being stopped.
+                runs.remove(&uid);
                 let result = match stopped.remove(&uid) {
                     Some(result) => result,
                     None => stop(runtime, uid).await,
@@ -3486,8 +3585,8 @@ pub async fn reconcile<'s, R: Runtime>(
             Err(s) => return Err(s.into()),
         }
     }
-    for (uid, runs) in locked(ports).iter_mut() {
-        *runs = up.contains(uid) || unsettled;
+    for (uid, still) in locked(ports).iter_mut() {
+        *still = up.contains(uid) || unsettled;
     }
     let alike = |of: &BTreeSet<Uuid>, u: Uuid| of.iter().any(|o| net::same_ports(*o, u));
     *taken = if unlisted && wanted.iter().any(|u| alike(&wanted, *u)) {
@@ -3551,6 +3650,26 @@ pub(crate) fn read_trimmed(path: &std::path::Path) -> String {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+
+    /// The hold of an instance that keeps ending soon after its start doubles from 10 seconds to 5
+    /// minutes, and begins again at 10 seconds after a long run.
+    #[tokio::test(start_paused = true)]
+    async fn an_instance_that_keeps_ending_is_held_longer_each_time() {
+        let mut run = Run::new();
+        let mut holds = Vec::new();
+        for _ in 0..7 {
+            holds.push(run.hold.as_secs());
+            tokio::time::advance(run.hold - Duration::from_millis(1)).await;
+            assert!(run.held());
+            tokio::time::advance(Duration::from_millis(1)).await;
+            assert!(!run.held());
+            run = run.next();
+            assert!(run.again);
+        }
+        assert_eq!(holds, [10, 20, 40, 80, 160, 300, 300]);
+        tokio::time::advance(run.hold + backoff::FAILED_MAX).await;
+        assert_eq!(run.next().hold.as_secs(), 10);
+    }
 
     /// The connections to the controller (the control endpoint, and the join endpoint when its CA
     /// is looked up) do not wait for acknowledgements before sending small messages.
