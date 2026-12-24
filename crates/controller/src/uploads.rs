@@ -112,12 +112,12 @@ impl Images {
                     }
                 }
             };
-            // Of two records with one uid either may be the upload's (#571): it goes when neither
-            // takes it any more.
-            let of_uid = images.by_uid.entry(uid).or_insert(verdict);
-            if *of_uid == Verdict::Done {
-                *of_uid = verdict;
-            }
+            // Of two records with one uid either may be the upload's (#571): it stays.
+            images
+                .by_uid
+                .entry(uid)
+                .and_modify(|v| *v = Verdict::Unknown)
+                .or_insert(verdict);
         }
         images
     }
@@ -407,15 +407,15 @@ mod tests {
         assert!(held(&uploads).await.contains(&absent));
     }
 
-    /// #571: of two image records with one uid, whichever comes first, the one that takes the upload
-    /// keeps it.
+    /// #571: an upload stays while two image records say its uid, whichever comes first and whatever they
+    /// say.
     #[tokio::test]
-    async fn an_upload_stays_while_one_record_of_its_uid_takes_it() {
+    async fn an_upload_stays_while_two_records_say_its_uid() {
         let pending = image("pending", None, false);
         let mut other = image("ready", None, false);
         other.metadata.uid = pending.metadata.uid;
         let (_dir, uploads) = with_parts(&[pending.metadata.uid]).await;
-        for read in [[&pending, &other], [&other, &pending]] {
+        for read in [[&pending, &other], [&other, &pending], [&other, &other]] {
             let r = sweep_once(&uploads, || async { Ok(rows(&read)) }).await;
             assert_eq!(r.unwrap(), 0);
         }

@@ -36,8 +36,8 @@ use crate::{Sched, keys};
 #[derive(Debug)]
 pub struct World {
     pub instances: Vec<Instance>,
-    /// The revision each instance was read at, by uid: its boot disk is made on the condition
-    /// that it is still there ([`create_volume`]).
+    /// The revision each instance that is used was read at, by uid: its boot disk is made on the
+    /// condition that it is still there ([`create_volume`]).
     revisions: BTreeMap<Uuid, u64>,
     /// The unique id of each node record, by name (#181): an object is on a node by this id.
     nodes: crate::node_refs::NodeUids,
@@ -98,6 +98,7 @@ impl World {
         Ok(Some(Self {
             revisions: instances
                 .iter()
+                .filter(|(i, _)| !unused.instances.has(&i.metadata))
                 .map(|(i, v)| (i.metadata.uid, v.revision))
                 .collect(),
             instances: instances.into_iter().map(|(i, _)| i).collect(),
@@ -1571,6 +1572,50 @@ mod tests {
         fx.put(other, serde_json::to_vec(&i).unwrap()).await;
         fx.pass().await;
         assert_eq!(fx.user_of("data").await, None);
+        fx.store.shutdown().await.unwrap();
+    }
+
+    /// A customer's instance with the uid of one of the platform's own organization, read after it (#571):
+    /// that one keeps its closed disk, and its boot disk is made.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_platform_instance_keeps_its_disks_when_its_uid_is_said_elsewhere() {
+        let fx = Fx::new().await;
+        let of = |org: &str| Scope::Project {
+            org: n(org),
+            project: n("tools"),
+        };
+        let (system, customer) = (of("system"), of("zeta"));
+        let boot = json!({"volume_type": "fast", "size_gib": 1});
+        let mut real = fx.instance("db", &["data"], Some("node-1")).await;
+        fx.volume(
+            "data",
+            &fx.pools[0],
+            json!({"attached_to": real.metadata.uid}),
+        )
+        .await;
+        let mut data: Volume = fx.read(vkey("data")).await.unwrap();
+        for at in [ikey("db"), vkey("data")] {
+            fx.store.delete(at, Precondition::None).await.unwrap();
+        }
+        real.metadata.scope = system.clone();
+        real.spec.boot_disk = Some(serde_json::from_value(boot).unwrap());
+        data.metadata.scope = system.clone();
+        let mut forged = real.clone();
+        forged.metadata.scope = customer.clone();
+        forged.spec.disks.clear();
+        forged.spec.boot_disk = None;
+        let data_at = keys::volume(&system, &n("data")).unwrap();
+        fx.put(data_at.clone(), serde_json::to_vec(&data).unwrap())
+            .await;
+        for i in [&real, &forged] {
+            let at = keys::instance(&i.metadata.scope, &i.metadata.name).unwrap();
+            fx.put(at, serde_json::to_vec(i).unwrap()).await;
+        }
+        fx.pass().await;
+        let kept: Volume = fx.read(data_at).await.unwrap();
+        assert_eq!(kept.status.attached_to, Some(real.metadata.uid));
+        let boot_at = keys::volume(&system, &n("db-boot")).unwrap();
+        assert!(fx.read::<Volume>(boot_at).await.is_some());
         fx.store.shutdown().await.unwrap();
     }
 
