@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -181,6 +182,7 @@ func TestFourCostlyRequestsAtOnceStayUnderTheMemoryLimit(t *testing.T) {
 	}
 	small := p.peak(t)
 	var all sync.WaitGroup
+	times := make(chan time.Duration, 4*20)
 	for caller := range 4 {
 		all.Go(func() {
 			for round := range 20 {
@@ -195,6 +197,7 @@ func TestFourCostlyRequestsAtOnceStayUnderTheMemoryLimit(t *testing.T) {
 					t.Error(err)
 					return
 				}
+				times <- time.Since(start)
 				if round == 0 && caller == 0 {
 					t.Logf("%s in %s", answer, time.Since(start))
 				}
@@ -202,6 +205,17 @@ func TestFourCostlyRequestsAtOnceStayUnderTheMemoryLimit(t *testing.T) {
 		})
 	}
 	all.Wait()
+	close(times)
+	took := []time.Duration{}
+	for one := range times {
+		took = append(took, one)
+	}
+	slices.Sort(took)
+	// The API waits 250 ms. Here the machine may have much else to do: half of them within that, and
+	// each within ten times as long.
+	if len(took) == 0 || took[len(took)/2] > 250*time.Millisecond || took[len(took)-1] > 2500*time.Millisecond {
+		t.Errorf("the requests took %s", took)
+	}
 	peak := p.peak(t)
 	t.Logf("%d MiB before, %d MiB at most", small>>20, peak>>20)
 	if peak > memoryMax*3/4 {

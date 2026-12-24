@@ -14,7 +14,8 @@
 #   - A name with a space is a label reported by scripts/test-release-workflow.sh, which checks
 #     the release workflow entry's labels itself; it is not checked here.
 #   - `TestName` and `FuzzName` are Go tests: a `func` of that name in a *_test.go under formulas/
-#     (not vendor/).
+#     that Go runs: not in vendor/, testdata/ or a path with a part that starts with "_" or ".". A
+#     go.mod below formulas/go.mod fails: Go leaves out the tests under it.
 #   - Any other name is a Rust test: a `fn` under crates/ or api/ whose attributes (doc lines and
 #     comments may sit between) include `#[test]`, `#[tokio::test]`, another `#[path::test]`, or
 #     `#[ignore ...]`; a commented-out `fn` is not one. "a::b" passes if b is such a test and every
@@ -61,7 +62,9 @@ trap 'rm -rf "$tmp"' EXIT
     }
   }
 ' {} + 2>/dev/null || true) >"$tmp/tests"
-(cd "$root" && find formulas -name vendor -prune -o -name '*_test.go' -exec \
+nested=$(cd "$root" && find formulas -mindepth 2 -name go.mod 2>/dev/null || true)
+[ -z "$nested" ] || { echo "FAIL  a module inside formulas/, whose tests Go leaves out: $nested" >&2; exit 1; }
+(cd "$root" && find formulas \( -name vendor -o -name testdata -o -name '_*' -o -name '.*' \) -prune -o -name '*_test.go' -exec \
   sed -nE 's|^func ((Test\|Fuzz)[A-Z][A-Za-z0-9_]*)\(.*|\1\tformulas|p' {} + 2>/dev/null || true) >>"$tmp/tests"
 (cd "$root" && find . -path ./target -prune -o -path ./.git -prune -o -print | sed 's|^\./||') >"$tmp/paths"
 

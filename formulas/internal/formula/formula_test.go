@@ -3,8 +3,11 @@ package formula
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -209,6 +212,20 @@ func TestALateAnswerIsNone(t *testing.T) {
 	if _, f := e.Evaluate(ctx, v, "true", input); f == nil || f.Reason != TooSlow {
 		t.Errorf("%+v", f)
 	}
+
+	// The time ends while the formula runs, where cel-go does not look: when the object is read.
+	ctx, cancel = context.WithCancel(context.Background())
+	late := maps.Clone(input)
+	late["resource"] = func() any {
+		cancel()
+		return input["resource"]
+	}
+	if _, f := e.Evaluate(ctx, v, "resource.spec.vcpus == 4", late); f == nil || f.Reason != TooSlow {
+		t.Errorf("an answer after the time: %+v", f)
+	}
+	if ctx.Err() == nil {
+		t.Error("the object was not read")
+	}
 }
 
 func wide(t testing.TB, n int) (*View, Input) {
@@ -285,6 +302,48 @@ func TestTheEngineKeepsSoManyFormulas(t *testing.T) {
 	}
 	if e.kept[key{other, "true"}] != nil {
 		t.Error("the one not used for the longest time is still there")
+	}
+}
+
+// As many as are kept, each of the form that takes the most of those that the bounds let through.
+func TestTheLargestFormulasThatAreKeptFitInMemory(t *testing.T) {
+	e := NewEngine(views(t))
+	v := e.Views["limit/instance/1"]
+	heap := func() int {
+		runtime.GC()
+		var m runtime.MemStats
+		runtime.ReadMemStats(&m)
+		return int(m.HeapAlloc)
+	}
+	before := heap()
+	for i := range maxKept {
+		text := strings.Repeat("resource.spec.disks.exists(d,d.volume=='a')||", 13) + fmt.Sprintf("%04d==1", i)
+		text += strings.Repeat(" ", MaxBytes-len(text))
+		if _, f := e.get(v, text); f != nil {
+			t.Fatalf("%+v", f)
+		}
+	}
+	took := heap() - before
+	t.Logf("%d formulas: %d MiB", len(e.kept), took>>20)
+	if took > 100<<20 {
+		t.Errorf("%d MiB", took>>20)
+	}
+	runtime.KeepAlive(e)
+}
+
+// Formulas sent to be checked take the place of none that runs.
+func TestACheckKeepsNothing(t *testing.T) {
+	e := NewEngine(views(t))
+	v := e.Views["limit/instance/1"]
+	if _, f := e.Check(v, "true"); f != nil {
+		t.Fatal(f)
+	}
+	if len(e.kept) != 0 || e.order.Len() != 0 {
+		t.Errorf("keeps %d", len(e.kept))
+	}
+	first, _ := e.get(v, "true")
+	if m, f := e.Check(v, "true"); f != nil || m.Nodes != first.measured.Nodes || len(e.kept) != 1 {
+		t.Errorf("%+v, %v, keeps %d", m, f, len(e.kept))
 	}
 }
 

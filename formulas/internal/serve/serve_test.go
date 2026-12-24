@@ -8,7 +8,9 @@ import (
 	"io"
 	"log"
 	"net"
+	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -133,6 +135,35 @@ func TestTheProtocolKnownAnswers(t *testing.T) {
 	}
 }
 
+// Each answer stands at the place of its formula: every order of four formulas whose answers differ,
+// the first time each is asked and when it is kept.
+func TestTheAnswersStandInTheOrderOfTheFormulas(t *testing.T) {
+	c := start(t).connect(t)
+	c.ask(hello)
+	said := [][3]string{
+		{"resource.spec.size_gib == 7", `{"value":true}`, `{"names":["resource.spec.size_gib"],"depth":4,"nodes":5}`},
+		{"project.name == 'other'", `{"value":false}`, `{"names":["project.name"],"depth":3,"nodes":4}`},
+		{"1 / 0 == 1", `{"failed":"arithmetic","at":2}`, `{"names":[],"depth":3,"nodes":5}`},
+		{"(", `{"failed":"syntax","at":1}`, `{"failed":"syntax","at":1}`},
+	}
+	for n := range 4 * 4 * 4 * 4 {
+		order := []int{n % 4, n / 4 % 4, n / 16 % 4, n / 64}
+		var texts, values, measures []string
+		for _, i := range order {
+			texts = append(texts, `"`+said[i][0]+`"`)
+			values = append(values, said[i][1])
+			measures = append(measures, said[i][2])
+		}
+		formulas := `"env":"limit/volume/1","formulas":[` + strings.Join(texts, ",") + `]`
+		if got, want := c.ask(`{"id":1,"op":"evaluate",`+formulas+`,"input":`+aVolume("data", 7)+`}`), `{"id":1,"results":[`+strings.Join(values, ",")+`]}`; got != want {
+			t.Fatalf("%v: %s, not %s", order, got, want)
+		}
+		if got, want := c.ask(`{"id":2,"op":"check",`+formulas+`}`), `{"id":2,"results":[`+strings.Join(measures, ",")+`]}`; got != want {
+			t.Fatalf("%v: %s, not %s", order, got, want)
+		}
+	}
+}
+
 // What is not in the protocol has no answer: the connection is closed, and the program goes on.
 func TestWhatIsNotInTheProtocolClosesItsConnection(t *testing.T) {
 	s := start(t)
@@ -245,6 +276,21 @@ func TestFourRequestsRunAtOnce(t *testing.T) {
 }
 
 // The formulas that a request has no time left for have no answer.
+func TestTheAPIWaitsLongerThanARequestMayTake(t *testing.T) {
+	client, err := os.ReadFile("../../../crates/formula-client/src/client.rs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := regexp.MustCompile(`const ANSWER_WITHIN: Duration = Duration::from_millis\((\d+)\);`).FindSubmatch(client)
+	if found == nil {
+		t.Fatal("the client does not say how long it waits")
+	}
+	waits, err := time.ParseDuration(string(found[1]) + "ms")
+	if err != nil || within >= waits {
+		t.Errorf("%s here, and the API waits %s (%v)", within, waits, err)
+	}
+}
+
 func TestARequestHasSoMuchTime(t *testing.T) {
 	s := start(t)
 	s.within = time.Nanosecond
