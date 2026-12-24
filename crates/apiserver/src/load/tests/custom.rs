@@ -522,8 +522,10 @@ fn a_grant_s_role_is_printed_with_its_owner() {
         // No text.
         "role_bindings.rs: role: b.role,",
         "role_bindings.rs: let (role_uid, role) = given.role(&spec.role, spec.role_owner)?;",
-        // The path of a predefined role.
+        // Paths: of a predefined role, of a role binding.
         r#"access.rs: let path = format!("/v1/roles/{role}");"#,
+        r#"access.rs: let path = format!("{roles}/{}", encode(id));"#,
+        r#"routes.rs: .add(Get, "/v1/roles/{role}", Reads, signed_in, roles::get_role)"#,
         // The table of role bindings, where one has an owner.
         r#"output.rs: role = format!("{role} ({owner}'s)");"#,
         // `role_as` itself.
