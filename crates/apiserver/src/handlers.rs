@@ -21,8 +21,8 @@ use uuid::Uuid;
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::creates::{NotMade, RequestId, create_in};
-use crate::crud::{CAS_RETRIES, Input, Kind, invalid, new_object, retry_wait};
-use crate::merge::Update;
+use crate::crud::{CAS_RETRIES, Input, Kind, new_object, retry_wait};
+use crate::merge::{SERVER_SET_SENT, Update};
 use crate::revision::{check_etag, etag};
 use crate::tenancy::delete::is_under_a_freeze;
 use crate::tenancy::{Resolved, uid_now};
@@ -42,12 +42,23 @@ pub(crate) const UNREADABLE_BODY: &str =
 
 /// The body of a request, or [`UNREADABLE_BODY`]. A refusal that is not about what the body holds
 /// (no JSON content type, a body over the size limit) keeps axum's own text, which names none of it.
+///
+/// A create with what the server sets is told so ([`SERVER_SET_SENT`]). Its reader can say it only
+/// in the parser's error, whose text is looked at here and never shown.
 pub(crate) fn body<T>(b: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
     b.map(|Json(t)| t).map_err(|e| match e {
         JsonRejection::MissingJsonContentType(_) | JsonRejection::BytesRejection(_) => {
             ApiError::InvalidArgument(format!("invalid request body: {}", e.body_text()))
         }
-        _ => ApiError::InvalidArgument(UNREADABLE_BODY.into()),
+        e => {
+            let server_set = e.body_text().contains(SERVER_SET_SENT);
+            let said = if server_set {
+                SERVER_SET_SENT
+            } else {
+                UNREADABLE_BODY
+            };
+            ApiError::InvalidArgument(said.into())
+        }
     })
 }
 

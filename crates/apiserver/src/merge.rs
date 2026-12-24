@@ -1,10 +1,11 @@
-//! The bodies that clients write: of a `PATCH` ([`Update`]) and of a create ([`Input`], [`Only`]).
+//! The bodies that clients write: of a `PATCH` ([`Update`]) and of a create ([`Input`], [`Only`],
+//! [`Tagged`]).
 //!
 //! In both, a field that the type does not have is refused at every depth, by the decoding itself
 //! ([`Known`]): there is no list of fields to keep in step. A type that looks for its fields itself
 //! (tagged, untagged, with a flattened part) would hide an unknown one: a body with such a part is
 //! refused, but for a flattened part of texts alone, which only the test of every kind finds. A
-//! name sent twice in one object is refused.
+//! name sent twice in one object is refused, and so is what only the server sets.
 //!
 //! A `PATCH` is a JSON merge patch (RFC 7396) of an object's `labels` and `spec`, with the `etag` it
 //! is conditioned on.
@@ -28,54 +29,74 @@ use torngat_api::Etag;
 use crate::ApiError;
 use crate::handlers::UNREADABLE_BODY;
 
-/// What only the server sets: ignored at the top of a create's body, so that an object as read can
-/// be sent to make another. A change refuses them ([`Update::check`]).
+/// What only the server sets, by the names it has in an object or in its metadata.
 const SERVER_SET: [&str; 9] = [
     "metadata",
     "status",
+    "etag",
     "uid",
     "cell",
     "generation",
-    "etag",
     "create_time",
     "update_time",
     "delete_time",
 ];
 
-/// Client-writable part of a new object whose spec is `S`.
-#[derive(Debug)]
-pub struct Input<S> {
-    pub(crate) labels: BTreeMap<String, String>,
-    pub(crate) spec: S,
-}
+/// Said of a create with one of [`SERVER_SET`] in its body, `null` too. Not ignored: whoever sends an
+/// object as read to make another would lose its labels, which are in `metadata`, and not know.
+pub(crate) const SERVER_SET_SENT: &str = "metadata, status, etag and what else the platform sets \
+    are refused in a create: labels, where an object has them, go in labels at the top level";
 
-impl<'de, S: DeserializeOwned> Deserialize<'de> for Input<S> {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct New<S> {
-            #[serde(default)]
-            labels: BTreeMap<String, String>,
-            spec: S,
-        }
-        let Distinct(mut value) = Distinct::deserialize(d)?;
-        if let Value::Object(fields) = &mut value {
-            fields.retain(|name, _| !SERVER_SET.contains(&name.as_str()));
-        }
-        let New { labels, spec } =
-            known(value).ok_or_else(|| D::Error::custom("not a new object"))?;
-        Ok(Self { labels, spec })
+/// The body of a create as sent: no name twice in an object, and nothing that only the server sets.
+fn sent<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
+    let Distinct(value) = Distinct::deserialize(d)?;
+    if SERVER_SET.iter().any(|name| value.get(name).is_some()) {
+        return Err(D::Error::custom(SERVER_SET_SENT));
     }
+    Ok(value)
 }
 
-/// The whole body of a create, for what has no `spec`.
+/// The body of a create, read as a `T`.
 #[derive(Debug)]
 pub struct Only<T>(pub(crate) T);
 
 impl<'de, T: DeserializeOwned> Deserialize<'de> for Only<T> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        let Distinct(value) = Distinct::deserialize(d)?;
-        let read = known(value).map(Self);
+        let read = known(sent(d)?).map(Self);
         read.ok_or_else(|| D::Error::custom("not the body of this create"))
+    }
+}
+
+/// [`Only`] for a `T` with a tagged part, which [`Known`] refuses: each part of `T` must refuse an
+/// unknown field itself (`deny_unknown_fields`). It takes a list for a structure, as serde does.
+#[derive(Debug)]
+pub struct Tagged<T>(pub(crate) T);
+
+impl<'de, T: DeserializeOwned> Deserialize<'de> for Tagged<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        T::deserialize(sent(d)?).map(Self).map_err(D::Error::custom)
+    }
+}
+
+/// What a client sends to make an object whose spec is `S`: this and nothing else.
+#[derive(Debug, Deserialize)]
+#[serde(from = "Only<New<S>>", bound = "S: DeserializeOwned")]
+pub struct Input<S> {
+    pub(crate) labels: BTreeMap<String, String>,
+    pub(crate) spec: S,
+}
+
+/// [`Input`] as [`Only`] reads it.
+#[derive(Deserialize)]
+struct New<S> {
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+    spec: S,
+}
+
+impl<S> From<Only<New<S>>> for Input<S> {
+    fn from(Only(New { labels, spec }): Only<New<S>>) -> Self {
+        Self { labels, spec }
     }
 }
 

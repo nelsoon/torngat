@@ -253,15 +253,16 @@ fn a_create_takes_no_list_for_an_object() {
     assert!(serde_json::from_str::<Only<CreateJoinTokenRequest>>(token).is_err());
 
     // Stated limit: a role binding's create is not read so, as a part of it is tagged and `Only`
-    // would refuse every body. Its own type refuses an unknown field, and takes a list.
+    // would refuse every body. `Tagged` takes a list.
     let binding = r#"{"spec": {"role": "viewer",
         "principal": {"kind": "user", "provider": "corp", "id": "ann"}}}"#;
     assert!(serde_json::from_str::<Only<CreateRoleBindingRequest>>(binding).is_err());
-    let asked: CreateRoleBindingRequest = serde_json::from_str(binding).unwrap();
+    let read = |body: &str| serde_json::from_str::<Tagged<CreateRoleBindingRequest>>(body);
+    let Tagged(asked) = read(binding).unwrap();
     let list =
         r#"[{"role": "viewer", "principal": {"kind": "user", "provider": "corp", "id": "ann"}}]"#;
-    let listed = serde_json::from_str::<CreateRoleBindingRequest>(list);
-    assert_eq!(listed.ok(), Some(asked));
+    let Tagged(listed) = read(list).unwrap();
+    assert_eq!(listed, asked);
 }
 
 /// Objects are merged field by field, lists replaced whole, and nothing else changes.
