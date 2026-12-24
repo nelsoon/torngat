@@ -127,6 +127,7 @@ const OPERATIONS: &[&str] = &[
     "Node.Remove",
     "Project.End",
     "Server.Certificate",
+    "Uid.New",
     "Volume.DestroyKey",
     "Volume.Key",
 ];
@@ -154,8 +155,10 @@ const SIDES: &[(&str, &[Side])] = &[
     ("crates/seam/src/fence.rs", &[Controller]),
     // The rule on an organization's state key for the customers' API, checked there too (#571).
     ("crates/seam/src/organization_state.rs", &[Controller]),
-    // What the customers' API reads of a platform image, cut there too (#571).
-    ("crates/seam/src/platform_images.rs", &[Controller]),
+    // The rule on what the customers' API writes of customers' resources, likewise, and the uids it
+    // is given for them (#571).
+    ("crates/seam/src/customers_write.rs", &[Controller]),
+    ("crates/seam/src/issued.rs", &[Controller, Op("Uid.New")]),
     // The seam's server (S2-5b): the controller program's side of the socket; every store call
     // it makes is a call of the handle it is given (`the_server_holds_no_list_and_no_rule`).
     ("crates/seam/src/server/", &[Controller]),
@@ -3369,7 +3372,7 @@ const API_OFF_LIST: &[(&str, &str, &str, &str, &str)] = &[
     ),
     (
         "crates/apiserver/src/storage.rs",
-        "create_requested",
+        "create_or_find",
         "Platform",
         "storage",
         ONLY_IN_SYSTEM,
@@ -3891,6 +3894,7 @@ fn the_list_of_operations_is_pinned() {
         "AdminKeys.Replace",
         "Level.Hold",
         "Project.End",
+        "Uid.New",
     ];
     /// On the wire in a service of its own, asked the other way (the controller program asks, the
     /// serving program answers), and that service's call (#144 S2-6b).
