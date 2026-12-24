@@ -9,10 +9,14 @@ where it stands, docs/SECURITY-NOTES.md what it must hold.
 - `internal/wire`: the program's side of the protocol of `crates/formula-client`.
 - `internal/serve`: connections, turns and time.
 - `cmd/torngat-formulas`: the program.
+- `internal/scancheck`: compares the API's scan of a formula with CEL's own reader. A check only.
+- `licences.toml`: the licence of each module (`scripts/formulas-licences.py`).
 
 ## Work on it
 
 Go is the version in `go.mod`. Nothing is fetched: every module is in `vendor/`.
+
+    scripts/formulas-check.sh      # every check; CI runs it, with govulncheck
 
     cd formulas
     export GOTOOLCHAIN=local GOPROXY=off GOFLAGS=-mod=vendor CGO_ENABLED=0
@@ -31,8 +35,8 @@ Go is the version in `go.mod`. Nothing is fetched: every module is in `vendor/`.
   ever added, it is standard CEL, and it comes with vectors. cel-go's own extensions stay out.
 - **Vectors** (`internal/formula/testdata/vectors/`) are only added, in a new file, and name no
   implementation. A case that the fuzzer finds becomes one.
-- **Another version of cel-go** has a pull request of its own: `go.mod`, `vendor/` and the name in
-  `internal/formula/formula.go`. It changes no vector and no number in `conformance-answered.json`. If
+- **Another version of cel-go** has a pull request of its own: `go.mod`, `vendor/`, `licences.toml`
+  and the name in `internal/formula/formula.go`. It changes no vector and no number in `conformance-answered.json`. If
   one would change, the owner decides: stored formulas would mean something else.
 - **What cel-go does and the language does not say:** the smallest whole number `% -1` is an
   overflow; `[1, 2,]` is a list; an index past the end of a list fails as `other`, not `missing_key`.

@@ -179,6 +179,33 @@ printf "export default { testDir: 'e2e', forbidOnly: true }\n" >web/playwright.c
 printf '{\n  "scripts": {\n    "lint": "eslint .",\n    "test": "vitest run",\n    "test:browser": "playwright test"\n  }\n}\n' >web/package.json
 printf '#!/bin/sh\n# checks\nset -e\npnpm run lint\npnpm run test\n' >scripts/web-check.sh
 printf "export const a = { only: 1 }\n" >web/src/a.ts
+# formulas/: Go tests, and what only looks like one, a skip or a comment.
+mkdir -p formulas/in formulas/vendor/v
+cat >formulas/in/a_test.go <<'GO'
+package in
+
+/* a comment " over
+func TestInComment(t *testing.T) { t.Skip() }
+lines */
+const raw = `func TestInRaw(t *testing.T) {
+// not a comment "
+t.Skip("x")`
+
+func TestOne(t *testing.T) {
+	if url := "http://x\"y"; url == "" { // t.Skip() is named here
+		t.Fatalf("no: %q t.SkipNow()", url)
+	}
+	if '"' == '\'' {
+		t.Error("one")
+	}
+}
+
+func FuzzTwo(f *testing.F) { f.Fatal("t.Skip()") }
+
+func helperTest(t *testing.T) { t.Helper() }
+GO
+printf 'package v\n\nfunc TestVendored(t *testing.T) { t.Skip() }\n' >formulas/vendor/v/v_test.go
+printf '#!/bin/sh\n# checks\nset -e\ngo vet ./...\nif true; then\n  go test ./...\nfi\n' >scripts/formulas-check.sh
 git add -A && git commit -qm base
 
 pass=0 fail=0 n=0
@@ -473,6 +500,58 @@ echo '// touched' >>web/test/a.test.ts
 PATH="$bin:$PATH" FAKE_AWK_FAIL=titles check 1 "web: an awk that fails" 'could not list the tests of web/'
 echo '// touched' >>web/test/a.test.ts
 PATH="$bin:$PATH" FAKE_GIT_FAIL='ls-tree -r -z --name-only HEAD -- web' check 1 "web: a git that fails" 'could not list the tests of web/'
+
+# formulas/
+go() { sed -i "$1" formulas/in/a_test.go; }
+skipped='skips or leaves out tests in formulas/: '
+gone='removes or renames tests in formulas/: '
+go 's/TestOne/TestOther/'
+check 1 "go: a renamed test" "${gone}TestOne"
+go '/^func FuzzTwo/d'
+check 1 "go: a removed fuzz test" "${gone}FuzzTwo"
+go 's/^func TestOne/func testOne/'
+check 1 "go: a test that Go no longer runs" "${gone}TestOne"
+go 's|^func TestOne|/* &|;$ a */'
+check 1 "go: tests put in a comment" "${gone}FuzzTwo TestOne"
+rm formulas/in/a_test.go
+check 1 "go: a deleted test file" "${gone}FuzzTwo TestOne"
+git mv formulas/in/a_test.go formulas/in/a.go
+check 1 "go: a test file that is no test file any more" "${gone}FuzzTwo TestOne"
+for form in 'Skip("later")' 'Skipf("%d", 1)' 'SkipNow()'; do
+  go "s/^func TestOne.*/&\\n\\tt.$form/"
+  check 1 "go: a new t.$form" "${skipped}${form%%(*}"
+done
+go 's/^func TestOne.*/&\n\tif testing.Short() { return }/'
+check 1 "go: a new testing.Short" "${skipped}Short"
+go '$ a func TestMain(m *testing.M) {}'
+check 1 "go: a TestMain" "${skipped}TestMain"
+go '1i //go:build slow\n'
+check 1 "go: a build constraint" "${skipped}build-constraint"
+git mv formulas/in/a_test.go formulas/in/a_windows_test.go
+check 1 "go: a file for another system" "${skipped}build-constraint"
+go '/t.Error/d'
+check 1 "go: a failure that is no longer reported" 'net 1 fewer failures that tests report in formulas/'
+go 's/^func helperTest.*/&\n\nfunc TestMore(t *testing.T) { t.Error("more") } \/\/ t.Skip()/'
+check 0 "go: a test added" 'test-integrity: ok'
+git mv formulas/in/a_test.go formulas/in/b_test.go
+check 0 "go: a test file renamed" 'test-integrity: ok'
+rm -r formulas/vendor
+check 0 "go: the tests of what is vendored" 'test-integrity: ok'
+go '$ a const open = `'
+check 1 "go: a file that ends inside a string" 'could not list the tests of formulas/'
+lines='changes or removes a line of scripts/formulas-check.sh: '
+sed -i '/go vet/d' scripts/formulas-check.sh
+check 1 "go: a check removed from formulas-check.sh" "${lines}go vet"
+sed -i 's/go test/& -skip One/' scripts/formulas-check.sh
+check 1 "go: a check of formulas-check.sh that leaves a test out" "${lines}go test"
+rm scripts/formulas-check.sh
+check 1 "go: formulas-check.sh removed" "${lines}fi;go test"
+sed -i 's/# checks/# all checks/;$ a go version' scripts/formulas-check.sh
+check 0 "go: a check added to formulas-check.sh" 'test-integrity: ok'
+echo '// touched' >>formulas/in/a_test.go
+PATH="$bin:$PATH" FAKE_AWK_FAIL=build-constraint check 1 "go: an awk that fails" 'could not list the tests of formulas/'
+echo '// touched' >>formulas/in/a_test.go
+PATH="$bin:$PATH" FAKE_GIT_FAIL='--name-only HEAD -- formulas' check 1 "go: a git that fails" 'could not list the tests of formulas/'
 
 echo "test-integrity-test: $pass passed, $fail failed"
 [ "$fail" = 0 ]

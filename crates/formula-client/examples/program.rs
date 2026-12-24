@@ -1,0 +1,137 @@
+//! Asks the real formula program what its own vectors say, as the API will ask it: each result is the
+//! one of the vector, a program that is gone is `Down`, and one that is started again answers.
+//! `scripts/formulas-check.sh` runs it.
+//!
+//! `program PROGRAM TESTDATA`: the program, and `formulas/internal/formula/testdata`.
+
+use std::io;
+use std::path::Path;
+use std::process::{Child, Command};
+use std::time::Duration;
+
+use serde::Deserialize;
+use serde_json::Value;
+use torngat_api::custom_limit::{LimitedKind, scan};
+use torngat_formula_client::client::Down;
+use torngat_formula_client::{CallError, Checked, Evaluated, Formulas, MAX_FORMULAS, Reason};
+
+type Failure = Box<dyn std::error::Error>;
+
+const VM: LimitedKind = LimitedKind::Instance;
+/// For a loaded machine.
+const WITHIN: Duration = Duration::from_secs(5);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Vector {
+    formula: String,
+    refused: Option<Reason>,
+    #[serde(default)]
+    reads: Vec<String>,
+    answer: Option<bool>,
+    fails: Option<Reason>,
+}
+
+/// The program, stopped when this goes.
+struct Running(Child);
+
+impl Running {
+    async fn start(program: &str, socket: &Path) -> Result<Self, Failure> {
+        let mut running = Self(Command::new(program).arg(socket).spawn()?);
+        for _ in 0..500 {
+            if tokio::net::UnixStream::connect(socket).await.is_ok() {
+                return Ok(running);
+            }
+            if let Some(status) = running.0.try_wait()? {
+                return Err(format!("the program ended: {status}").into());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        Err("the program does not serve its socket".into())
+    }
+
+    fn kill(&mut self) -> io::Result<()> {
+        self.0.kill()?;
+        self.0.wait().map(drop)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // Nothing to do about one that is gone.
+        let _ = self.kill();
+    }
+}
+
+/// Whether the program says of `v` what `v` says. A formula that the scan refuses is never sent.
+async fn holds(formulas: &Formulas, v: &Vector, input: &Value) -> Result<bool, CallError> {
+    let one = [v.formula.as_str()];
+    if scan(one[0]).is_err() {
+        return Ok(v.refused.is_some() && formulas.check(VM, &one).await == Err(CallError::Unasked));
+    }
+    let checked = formulas.check(VM, &one).await?.results;
+    let ran = formulas.evaluate(VM, &one, input).await?.results;
+    let as_checked = match (&checked[..], v.refused) {
+        ([Checked::Measured(m)], None) => m.names == v.reads,
+        ([Checked::Failed(f)], Some(why)) => f.reason == why,
+        _ => false,
+    };
+    let as_ran = match &ran[..] {
+        [Evaluated::Truth(t)] => Some(t.value) == v.answer,
+        [Evaluated::Failed(f)] => Some(f.reason) == v.refused.or(v.fails),
+        _ => false,
+    };
+    Ok(as_checked && as_ran)
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Failure> {
+    let args: Vec<String> = std::env::args().collect();
+    let [_, program, testdata] = &args[..] else {
+        return Err("usage: program PROGRAM TESTDATA".into());
+    };
+    let testdata = Path::new(testdata);
+    let input: Value = serde_json::from_slice(&std::fs::read(testdata.join("instance.json"))?)?;
+    let mut vectors: Vec<Vector> = Vec::new();
+    for file in std::fs::read_dir(testdata.join("vectors"))? {
+        vectors.extend(serde_json::from_slice::<Vec<Vector>>(&std::fs::read(
+            file?.path(),
+        )?)?);
+    }
+
+    let dir = tempfile::tempdir()?;
+    let socket = dir.path().join("s");
+    let mut running = Running::start(program, &socket).await?;
+    let mut formulas = Formulas::new(socket.clone());
+    formulas.set_within(WITHIN);
+    let mut wrong = 0;
+    for v in &vectors {
+        match holds(&formulas, v, &input).await {
+            Ok(true) => {}
+            said => {
+                wrong += 1;
+                eprintln!("not as its vector says: {:?} ({said:?})", v.formula);
+            }
+        }
+    }
+    if vectors.is_empty() || wrong > 0 {
+        return Err(format!("{wrong} of {} vectors are wrong", vectors.len()).into());
+    }
+
+    let many = ["resource.spec.vcpus <= 8"; MAX_FORMULAS];
+    let all_pass =
+        |said: Vec<Evaluated>| said.len() == many.len() && said.iter().all(Evaluated::passes);
+    if !all_pass(formulas.evaluate(VM, &many, &input).await?.results) {
+        return Err("a full request does not pass".into());
+    }
+    running.kill()?;
+    if formulas.evaluate(VM, &many, &input).await != Err(CallError::Down(Down::NoSocket)) {
+        return Err("a program that is gone is not down".into());
+    }
+    let _again = Running::start(program, &socket).await?;
+    if !all_pass(formulas.evaluate(VM, &many, &input).await?.results) {
+        return Err("a program that was started again does not answer".into());
+    }
+    println!("program: {} vectors hold, and it comes back", vectors.len());
+    Ok(())
+}

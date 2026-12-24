@@ -11,6 +11,8 @@
 # In web/ (*.test.*, *.spec.*): the name of a test or of a case that is gone, fewer expect(), a new
 # skip, only, todo, fixme or fails, a deleted test file, a change of the runners' test settings, or
 # a test script of web/package.json or a line of scripts/web-check.sh changed or removed.
+# In formulas/ (*_test.go, not vendor/): a test that is gone, a new skip, testing.Short, TestMain or
+# build constraint, fewer reported failures, or a line of scripts/formulas-check.sh changed or removed.
 # Usage: scripts/test-integrity.sh [base-ref]  (default origin/main)
 # CI runs the base branch's copy of this script (.github/workflows/test-integrity.yml), so a PR
 # cannot weaken the checker that checks it; a change here takes effect for the PRs after it.
@@ -525,6 +527,80 @@ elif js_runs "$base" "$tmp/b.runs" && js_runs HEAD "$tmp/h.runs"; then
   [[ -n "$runs" ]] && fail+=("changes or removes what runs the checks of web/: $runs")
 else
   fail+=("could not list what runs the tests of web/ (git, awk or jq failed)")
+fi
+# The tests of formulas/ (Go; not vendor/), by name as above. go_scan reads a whole *_test.go at a ref,
+# cuts comments, strings and characters out, and prints a line per
+#  - `=NAME`: a func TestX, FuzzX, BenchmarkX or ExampleX;
+#  - `+FORM`: a Skip, Skipf or SkipNow, a testing.Short, a TestMain (it can leave tests out), a build
+#    constraint, or a file name that ends in the name of a system or a machine;
+#  - `expect`: an Error, Errorf, Fatal, Fatalf, Fail or FailNow.
+# Limits: a case of a table that is gone is not seen (the vectors and the official files are under
+# testdata/, which may not change), nor a `return` at the start of a test, nor a new bound or count in
+# one. A file that ends inside a comment or a raw string fails the check.
+go_scan() { # REF FILE
+  git show "$1:$2" | awk -v file="${2##*/}" '
+    /^\/\/(go:build| *\+build)/ { print "+build-constraint" }
+    { src = src $0 "\n" }
+    END {
+      if (file ~ /_(aix|android|darwin|dragonfly|freebsd|illumos|ios|js|linux|netbsd|openbsd|plan9|solaris|wasip1|windows|386|amd64|arm|arm64|loong64|mips|mips64|mips64le|mipsle|ppc64|ppc64le|riscv64|s390x|wasm)_test\.go$/)
+        print "+build-constraint"
+      n = length(src); code = ""
+      for (i = 1; i <= n; i++) {
+        c = substr(src, i, 1); two = substr(src, i, 2)
+        if (two == "//") { while (substr(src, i, 1) != "\n") i++; code = code "\n" }
+        else if (two == "/*") {
+          if (!(j = index(substr(src, i + 2), "*/"))) exit 1
+          i += j + 2; code = code " "
+        } else if (c == "`") {
+          if (!(j = index(substr(src, i + 1), "`"))) exit 1
+          i += j; code = code "\"\""
+        } else if (c == "\"" || c == "\047") {
+          for (i++; i <= n && (d = substr(src, i, 1)) != c; i++) {
+            if (d == "\n") exit 1
+            if (d == "\\") i++
+          }
+          code = code "\"\""
+        } else code = code c
+      }
+      m = split(code, line, "\n")
+      for (k = 1; k <= m; k++) {
+        s = line[k]
+        if (match(s, /^func (Test|Fuzz|Benchmark|Example)[A-Za-z0-9_]*\(/)) {
+          name = substr(s, 6, RLENGTH - 6)
+          print (name == "TestMain" ? "+" : "=") name
+        }
+        for (t = s; match(t, /\.(Skip|Skipf|SkipNow|Short)\(/); t = substr(t, RSTART + RLENGTH))
+          print "+" substr(t, RSTART + 1, RLENGTH - 2)
+        for (t = s; match(t, /\.(Error|Errorf|Fatal|Fatalf|Fail|FailNow)\(/); t = substr(t, RSTART + RLENGTH))
+          print "expect"
+      }
+    }'
+}
+go_tests() { # REF OUT: the scans of the Go test files at REF, sorted, and what runs them: `check LINE`
+  # for each code line of scripts/formulas-check.sh, which may only be added to
+  local f
+  git ls-tree -r -z --name-only "$1" -- formulas scripts/formulas-check.sh >"$tmp/ls" || return 1
+  : >"$tmp/go"
+  while IFS= read -r -d '' f; do
+    case $f in
+    formulas/vendor/*) ;;
+    *_test.go) go_scan "$1" "$f" ;;
+    scripts/formulas-check.sh) git show "$1:$f" | sed -nE 's/^[[:space:]]+//; /^(#|$)/!s/^/check /p' ;;
+    esac >>"$tmp/go" || return 1
+  done <"$tmp/ls"
+  sort "$tmp/go" >"$2"
+}
+if go_tests "$base" "$tmp/b.go" && go_tests HEAD "$tmp/h.go"; then
+  gone_go=$(comm -23 "$tmp/b.go" "$tmp/h.go" | sed -n 's/^=//p' | tr '\n' ' ')
+  [[ -n "$gone_go" ]] && fail+=("removes or renames tests in formulas/: $gone_go")
+  marked=$(comm -13 "$tmp/b.go" "$tmp/h.go" | sed -n 's/^+//p' | tr '\n' ' ')
+  [[ -n "$marked" ]] && fail+=("skips or leaves out tests in formulas/: $marked")
+  r=$(grep -cx expect "$tmp/b.go" || true); a=$(grep -cx expect "$tmp/h.go" || true)
+  (( r > a )) && fail+=("net $((r - a)) fewer failures that tests report in formulas/")
+  runs=$(comm -23 "$tmp/b.go" "$tmp/h.go" | sed -n 's/^check //p' | tr '\n' ';')
+  [[ -n "$runs" ]] && fail+=("changes or removes a line of scripts/formulas-check.sh: $runs")
+else
+  fail+=("could not list the tests of formulas/ (git or awk failed, or a file ends inside a comment or a string)")
 fi
 if git cat-file -e "$base:crates/store/tests/sim.rs" 2>/dev/null && ! grep -q '(None, None) => (0\.\.8)' crates/store/tests/sim.rs; then
   fail+=("changes the default store-simulation seeds")

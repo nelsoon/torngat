@@ -1,0 +1,61 @@
+name: formulas
+# The checks of formulas/ (scripts/formulas-check.sh), for a change to it or to the API's side of it,
+# and once a week. Not a required check, for the reason that web.yml gives.
+on:
+  # Weekly, on main: an advisory published since the last change to formulas/ fails the run.
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - formulas/**
+      - crates/formula-client/**
+      - api/src/custom_limit.rs
+      - api/src/custom_limit/**
+      - api/examples/scan.rs
+      - deny.toml
+      - scripts/formulas-*
+      - scripts/test-formulas-licences.sh
+      - .github/workflows/formulas.yml
+  push:
+    branches: [main]
+    paths:
+      - formulas/**
+      - crates/formula-client/**
+      - api/src/custom_limit.rs
+      - api/src/custom_limit/**
+      - api/examples/scan.rs
+      - deny.toml
+      - scripts/formulas-*
+      - scripts/test-formulas-licences.sh
+      - .github/workflows/formulas.yml
+permissions:
+  contents: read
+concurrency:
+  group: formulas-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  formulas:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The exact version that go.mod names. No cache: nothing is fetched but by the steps below.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: formulas/go.mod
+          cache: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.98"
+      - run: bash scripts/test-formulas-licences.sh
+      - run: scripts/formulas-check.sh
+      # vendor/ against the modules themselves, by the hashes of go.sum.
+      - run: scripts/formulas-check.sh --vendored
+      # Last: an advisory does not hide the other results. It reads Go's own library too, so a Go
+      # version with a known vulnerability that the program reaches fails here.
+      - run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 -C formulas ./...
+        env:
+          GOTOOLCHAIN: local
