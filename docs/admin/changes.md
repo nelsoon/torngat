@@ -308,6 +308,9 @@ of its reads, lists, creates and changes:
   `POST` to `/v1/orgs/{org}/roleBindings` or `/v1/orgs/{org}/projects/{project}/roleBindings`. `GET` lists what was given,
   `DELETE` with the id takes it away, from the next request on. The roles are `viewer`, `editor`, `auditor` and `admin`.
   **Nobody can sign in yet**, so in this version a role is only recorded.
+- `GET /v1/orgs/{org}/projects/{project}/policy` lists the role bindings of a project and those of its organization, and
+  `GET /v1/orgs/{org}/policy` those of an organization. `status` says which count. `inherited_hidden: true` means that
+  some are not shown, as you may not list them on the organization.
 - The last `admin` of an organization cannot be taken away (`409 WOULD_LOCK_OUT`): give `admin` to someone else first.
 - An organization or a project can have 256 of them. Give roles to groups when there are many users.
 - An identity provider cannot be deleted while a role is given to one of its users or groups. The answer names the first

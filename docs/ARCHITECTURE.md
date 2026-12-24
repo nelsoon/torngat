@@ -761,6 +761,11 @@ Only the API writes a type's record; the controller's passes read it, whether it
   last `admin` of an organization hold when requests come at once. One is removed while its project is `deleting`
   too, and the delete goes on after it.
 
+  `GET .../policy` answers all that counts on an organization or a project in one list: its own role bindings
+  and, for who may list those of the organization, the organization's, each with the node it is on.
+  Otherwise `inherited_hidden` is `true`. Its etag is of the node's state key, so it changes with the node's
+  own role bindings and not with those above.
+
   A **custom role** (`crates/iam/src/custom.rs`) is made by an organization, or by the platform's
   operators, for itself; no route makes one yet. It is told from a predefined role by its owner, a
   field beside the name in a grant (`role_owner`, with the role's uid), as the two can have the

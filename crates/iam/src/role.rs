@@ -231,6 +231,7 @@ fn predefined_roles() -> [Role; 6] {
         P::IamProvidersGet,
         P::IamRoleBindingsList,
         P::IamRoleBindingsGet,
+        P::IamPolicyGet,
     ];
     let admin_adds = [
         P::TenancyOrganizationsUpdate,

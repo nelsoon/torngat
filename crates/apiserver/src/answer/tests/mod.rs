@@ -522,6 +522,17 @@ fn row(route: &Route) -> Option<Row> {
         _ => {}
     }
 
+    if route.path.ends_with("/policy") {
+        let mut row = Row::new(&[samples::POLICY_SHOWN], ask(live(), "", ""));
+        let mut all = row.shown.clone();
+        if !route.path.starts_with(PROJECT) {
+            all.remove("node.project");
+            all.remove("bindings[].metadata.node.project");
+        }
+        row.all = Some(all);
+        return (route.verb == Verb::Get).then_some(row);
+    }
+
     if route.path.contains("/roleBindings") {
         let row = |ok| Row::new(&[samples::ROLE_BINDING_SHOWN], ok);
         let give = |id: &str| {
