@@ -5,6 +5,8 @@ use torngat_oidc::ProviderKeys;
 use torngat_oidc::testing::Double;
 use torngat_store::Operation;
 
+use super::custom::give_own;
+use super::grants::ACME;
 use super::*;
 use crate::Listener;
 use crate::auth::{Limited, RefusalLimit, Source};
@@ -191,6 +193,29 @@ async fn a_person_signs_in_and_has_what_is_granted_to_them() {
     let new = request("POST", NEW_NETWORK, &ann, network());
     let (status, _, v) = s.send(new).await;
     assert_eq!(status, 200, "{v}");
+    s.end().await;
+}
+
+/// Somebody who signed in gives a role of their organization's own to another, who has from then on
+/// what it holds and gives it to nobody, and takes it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_who_signed_in_gives_an_own_role_and_takes_it_back() {
+    let s = SignedIn::new().await;
+    s.e.role("reader", 1, &["network.networks.list"]).await;
+    s.e.grant(&org(), "admin", "ann").await;
+    let (ann, bob) = (s.token("ann"), s.token("bob"));
+    assert_eq!(s.get(NETWORKS, &bob).await.0, 403);
+    let give = |by: &str, to: &str| request("POST", ACME, by, give_own("reader", to));
+    let (status, _, made) = s.send(give(&ann, "bob")).await;
+    assert_eq!(status, 200, "{made}");
+    assert_eq!(s.get(NETWORKS, &bob).await.0, 200);
+    let new = request("POST", NEW_NETWORK, &bob, network());
+    assert_eq!(s.send(new).await.0, 403);
+    assert_eq!(s.send(give(&bob, "eve")).await.0, 403);
+    let one = format!("{ACME}/{}", made["metadata"]["uid"].as_str().unwrap());
+    let (status, _, v) = s.send(request("DELETE", &one, &ann, json!({}))).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(s.get(NETWORKS, &bob).await.0, 403);
     s.end().await;
 }
 
