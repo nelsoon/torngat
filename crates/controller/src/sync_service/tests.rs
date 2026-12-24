@@ -1814,6 +1814,8 @@ async fn eight_inventories_are_held_a_ninth_waits_and_ends_give_them_back() {
     );
     assert_eq!(cx.limit.admit(node_uid(&node)), Ok(()), "not held back");
     until(|| cx.inventories.available_permits() == 2).await;
+    // The refused stream is answered before the node counts as not reading any more.
+    until(|| !cx.reading.lock().unwrap().contains(&node_uid("n9"))).await;
     let mut p = Peer::open(&cx, "n9", &cert, Synced::new());
     p.compared().await;
     fx.store.shutdown().await.unwrap();

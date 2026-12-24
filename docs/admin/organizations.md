@@ -24,7 +24,8 @@ Each organization and each project has three things that say which one it is:
   given to another. Choose it with care.
 - A project's name is unique in its organization. Two organizations can each have a project `web`. The name of a deleted
   project can be used again, by a new project with another `uid`.
-- No organization can be named `platform`, `system`, `torngat` or `default`.
+- You cannot make an organization named `platform`, `system`, `torngat` or `default`. `system` is there already: it is
+  [your own](#your-own-workloads).
 
 There is also a description, at most 256 bytes, which can change, and labels (`metadata.labels`), which a program can set.
 
@@ -53,21 +54,31 @@ torngat project update acme/web --description "public site"
 
 ## Your own workloads
 
-For machines of your own (a wiki, a build server), you can make an organization as you would for a customer, under any name
-that is free:
+The organization `system` is yours, the operators'. It is for machines of your own (a wiki, a build server), and the
+platform makes it by itself: when a cluster is set up, when a backup without it is restored, and, on a cluster from before
+it existed, a few seconds after the update. It is empty until you make a project in it:
 
 ```sh
-torngat org create ops --display-name "Our own machines"
-torngat project create ops/tools
+torngat project create system/tools
 ```
 
-- It is an ordinary organization, under the same rules as a customer's: it has no right that a customer's does not have,
-  and nothing on the platform treats it differently.
+- It works as any other organization does: projects, instances, volumes, images, networks, a display name.
+- **It cannot be deleted**, and **no identity provider can be recorded in it**: the people in it are the platform's own.
+  Today that is an administrator's key, the only way in.
+- `torngat org list` shows it, and `GET /v1/platform/organizations` too: leave it out of what you bill.
 - Customers' machines and yours share the same nodes. Nothing keeps room for yours: when the nodes are full, yours do not
   start either.
-- An administrator's key is the only way in, here as in every organization: nobody can sign in with an account yet.
 - Do not run there what you need to repair the platform, such as the only copy of its [backups](backup.md): it is not
-  there when the platform is down.
+  there when the platform is down. The platform itself needs nothing in it.
+
+If the log of a controller or of a restore says "the platform's own organization cannot be used", what is stored of it is
+damaged, or an earlier release deleted it while the cluster was being updated. The platform and every other organization
+go on working, but **listing organizations can fail for everyone**: a page that holds a damaged one is not shown. A
+[backup](backup.md) from before has it whole, but a restore puts back the whole cluster, not this alone. One that is
+deleted cannot be made again: make an organization under another name for your own machines.
+
+If `system` stays `deleting` once every controller is updated, restart the controller that leads: a leader puts it back
+when it starts.
 
 ## Delete
 
@@ -136,7 +147,7 @@ organization: it answers the one the first request made, as it is now.
 | `503`, "what the deleted ... left is still being removed" | deleted by an earlier try, and what was kept of it is still being removed: send the same delete again |
 | `404 NOT_FOUND` | there is none of this name: it was deleted, perhaps by an earlier try of yours |
 | `403 PERMISSION_DENIED` | the caller has no right to delete it, or, for a project, had it by a role on the project that an earlier try already deleted |
-| `400 FAILED_PRECONDITION` | it is not empty; the message lists what is in it (`instances, volumes`). Nothing was changed |
+| `400 FAILED_PRECONDITION` | it is not empty; the message lists what is in it (`instances, volumes`). Or it is `system`, which cannot be deleted. Nothing was changed |
 | `409 ABORTED`, "has another uid" | the name is another object's now. Yours is gone |
 | `409 ABORTED`, "changed: read it again" | other deletes of it ran at the same time. Read it, and send the delete again if it is still there |
 | `409 ABORTED`, "etag mismatch" | it was changed since you read the `etag` you sent. Nothing was deleted: read it again |
@@ -168,7 +179,9 @@ nobody made is refused with `404 NOT_FOUND` too. **List what is in them before t
 `ORG/PROJECT` you use, make the organization, then the project, with the same names. This changes nothing in what is
 already there, and `torngat --project ORG/PROJECT instance list` lists it as before.
 
-If the `ORG` you use is `default`, `platform`, `system` or `torngat`, it cannot be made: these names are reserved. What is
+If the `ORG` you use is `system`, it is there already, and is [your own](#your-own-workloads): make the project only.
+
+If it is `default`, `platform` or `torngat`, it cannot be made: these names are reserved. What is
 under it can still be read, stopped and deleted by its name, but it is no longer listed, and nothing new is created there.
 Nothing can be moved to another organization, so:
 

@@ -31,7 +31,8 @@ use torngat_store::{Condition, Key, MAX_OPERATIONS, Operation, Prefix, StoreErro
 use uuid::Uuid;
 
 use super::{
-    changed, log_write, organization, path, record_of, state_key, state_now, unreadable, write_at,
+    changed, log_write, organization, path, record_of, refuse_for_the_platform_s, state_key,
+    state_now, unreadable, write_at,
 };
 use crate::answer::Show;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
@@ -138,6 +139,9 @@ pub(crate) async fn delete(
     of: &Scope,
     asked: DeleteTenancyQuery,
 ) -> Result<Deleted, ApiError> {
+    if let Scope::Organization { org } = of {
+        refuse_for_the_platform_s(org, "it cannot be deleted")?;
+    }
     let etag = asked.etag.map(Etag);
     for failed in 0..CAS_RETRIES {
         if failed > 0 {
@@ -203,7 +207,7 @@ fn not_empty(of: &Scope, left: &[String]) -> ApiError {
 }
 
 /// The write that makes `state` the state of `of`, whose object has `uid`.
-fn state_as(of: &Scope, uid: Uuid, state: Life) -> Result<Operation, ApiError> {
+pub(super) fn state_as(of: &Scope, uid: Uuid, state: Life) -> Result<Operation, ApiError> {
     let value = StateKey { uid, state }.encode()?;
     let key = state_key(of)?;
     Ok(Operation::Put { key, value })
@@ -280,7 +284,7 @@ fn under(keyspace: &str, segs: Vec<&str>) -> Result<Prefix, ApiError> {
 ///
 /// R3-3c replaces the project's by the controller program's `Project.End`, which destroys the
 /// project's key in the same write, on its own checks.
-async fn end(
+pub(super) async fn end(
     st: &AppState,
     of: &Scope,
     uid: Uuid,

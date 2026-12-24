@@ -1487,3 +1487,58 @@ async fn a_project_whose_state_cannot_be_read_is_not_deleted() {
     assert_eq!(after, before);
     e.store.shutdown().await.unwrap();
 }
+
+/// #553: the platform's own organization is read, listed and changed, and holds projects, like any
+/// other; it is not deleted, also when it is empty, and takes no identity provider. A refusal
+/// writes nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_platform_organization_is_not_deleted_and_takes_no_provider() {
+    const SYSTEM: &str = "/v1/platform/organizations/system";
+    let e = Env::new().await;
+    let found = torngat_apiserver::ensure_platform_organization(&e.store).await;
+    assert_eq!(
+        found.unwrap(),
+        torngat_apiserver::PlatformOrganization::Made
+    );
+    let (s, system) = e.call("GET", SYSTEM, None).await;
+    assert_eq!((s, &system["status"]["phase"]), (200, &json!("active")));
+    let before = e.store.export().await.unwrap();
+    let refused = |why: &str| {
+        let own = "orgs/system is the platform's own organization";
+        (400, format!("{own}: {why}"))
+    };
+    let uid = system["metadata"]["uid"].as_str().unwrap();
+    for uri in [SYSTEM.to_owned(), format!("{SYSTEM}?uid={uid}")] {
+        assert_eq!(
+            e.answer("DELETE", &uri).await,
+            refused("it cannot be deleted")
+        );
+    }
+    let provider = json!({"spec": {
+        "issuer": "https://login.example.com",
+        "audiences": ["torngat"],
+    }});
+    let uri = "/v1/orgs/system/identityProviders?identity_provider_id=corp";
+    let (s, v) = e.call("POST", uri, Some(provider)).await;
+    let why = "it has no identity provider of its own, the people in it are the platform's";
+    let text = v["error"]["message"].as_str().unwrap().to_owned();
+    assert_eq!((s, text), refused(why));
+    assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
+    assert_eq!(e.store.export().await.unwrap(), before);
+    // The name is taken as before.
+    let again = "/v1/platform/organizations?organization_id=system";
+    assert_eq!(e.answer("POST", again).await.0, 400);
+    let project = "/v1/orgs/system/projects";
+    e.ok("POST", &format!("{project}?project_id=tools")).await;
+    let (_, tools) = e.call("GET", &format!("{project}/tools"), None).await;
+    let uid = tools["metadata"]["uid"].as_str().unwrap();
+    e.ok("DELETE", &format!("{project}/tools?uid={uid}")).await;
+    let (s, _) = e
+        .call(
+            "PATCH",
+            "/v1/orgs/system",
+            Some(json!({"spec": {"display_name": "Us"}})),
+        )
+        .await;
+    assert_eq!(s, 200);
+}
