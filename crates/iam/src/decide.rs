@@ -25,7 +25,10 @@ use torngat_api::tenancy::{MAX_FOLDER_DEPTH, State, StateKey};
 use uuid::Uuid;
 
 use crate::custom::{IMPLIES, Implies, imply};
-use crate::{Account, BindingRecord, Catalogue, Permission, Principal, Scope, StoredBinding, Tags};
+use crate::{
+    Account, BindingRecord, Catalogue, Permission, PersonOwner, Principal, Scope, StoredBinding,
+    Tags,
+};
 
 /// Who asks, as a decision sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -7,13 +7,14 @@ use torngat_api::iam::Node;
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
-    By, Catalogue, Facts, Outcome, Owner, Permission, Provider, User, Who, decide,
+    By, Catalogue, Facts, Outcome, Permission, PersonOwner, Provider, Who, decide,
     is_last_administrator, may_give, standing,
 };
 
 use crate::roles::net_ops;
 use crate::world::{
-    DAMAGES, World, folder, name, org, principal, project, role, scope, stored, uid,
+    DAMAGES, World, folder, name, of_org, org, person_of, principal, project, role, scope, stored,
+    uid,
 };
 
 /// splitmix64: a failure is found again by its seed.

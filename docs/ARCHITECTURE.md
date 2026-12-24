@@ -785,6 +785,16 @@ Only the API writes a type's record; the controller's passes read it, whether it
   grant of one is written on the revision of the role's record too, and has its uid. Whoever writes a role
   puts its owner's state key again. `Permission::class` says which permissions a custom role may hold.
 
+  An organization's are made, listed, read, changed and deleted at `/v1/orgs/{org}/roles`
+  (`crates/apiserver/src/custom_roles.rs`): written with `iam.roles.create`, `update` and `delete`, read by
+  everyone who belongs to the organization. The two reads also answer the predefined roles that can be
+  given there, which have no `owner`. A release can add a predefined role under a name in use: read by that
+  name it is the organization's own role, and the predefined one is in the list. A create, and a change that
+  adds permissions, also ask in the same decision that the caller holds each of those on the organization
+  (`Gives::Permissions`). Each write is made on the revision of the organization's state key, read before
+  its roles, so the bound of 64 is exact. A
+  delete looks first for role bindings in the organization that give the role, and is refused while there is one.
+
   A **tag** (`api/src/tag.rs`, `crates/iam/src/tag.rs`) is a key and one of its values (`env`, `prod`), for
   rules to read: defined on an organization, attached to it or to a project, which has the
   organization's tags too and its own value first (`Facts::tags`). It is not a label, which no decision

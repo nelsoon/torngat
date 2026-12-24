@@ -6,7 +6,7 @@ use torngat_api::iam::{Identity, Node, NotApplied, Origin, Principal, RoleName};
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
-    BindingRecord, Catalogue, Facts, Format, NodeFacts, Outcome, Permission, Person,
+    BindingRecord, Catalogue, Facts, Format, NodeFacts, Outcome, Permission, Person, PersonOwner,
     Principal as Caller, Provider, Scope, StoredBinding, Subject, Undecided, Who, decide,
 };
 use uuid::Uuid;
