@@ -7,7 +7,8 @@
 //! [`crate::routes`] keeps them in the table ([`crate::routes::Route::query`]), and the gate checks
 //! them ([`check`]), so a handler that reads no query refuses every other parameter too.
 
-use axum::extract::rejection::{JsonRejection, QueryRejection, WebSocketUpgradeRejection};
+use axum::extract::rejection::{JsonRejection, QueryRejection};
+use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::{Extension, Path, Query, Request, State, WebSocketUpgrade};
 use axum::http::Uri;
 use axum::{Json, body::Body, http::HeaderMap};
