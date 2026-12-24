@@ -87,6 +87,26 @@ impl v1::operations_server::Operations for Ops {
         .await
     }
 
+    async fn project_end(
+        &self,
+        r: Request<v1::ProjectEndRequest>,
+    ) -> Result<Response<v1::OpAnswer>, Status> {
+        let place = self.0.project_ends.clone().try_acquire_owned();
+        self.op(
+            r,
+            Wire::from_wire,
+            |seam, (scope, uid, marked): (Scope, Uuid, u64)| async move {
+                // Held until it ends, also when its caller went away.
+                let Ok(_place) = place else {
+                    let busy = OpError::Conflict(crate::operations::PROJECT_END_BUSY.into());
+                    return Err::<(), _>(busy).to_wire();
+                };
+                seam.end_project(&scope, uid, marked).await.to_wire()
+            },
+        )
+        .await
+    }
+
     async fn node_renewal_token(
         &self,
         r: Request<v1::RenewalTokenRequest>,

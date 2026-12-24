@@ -3391,10 +3391,11 @@ async fn a_lost_node_s_volume_and_pool_are_not_removed() {
 }
 
 /// All that the controller's passes, a node and the controller's keys write in a project keeps it
-/// from being deleted, or goes with it; one exception, the project's key record, which stays under
-/// its uid (until R3-3c), and which a project made again under the name does not get. An instance with a boot disk runs on a node: the project's delete is
-/// refused while the instance or its volume is there, also while they are being deleted, and once
-/// it is deleted no pass writes anything under its name. The volume goes by its instance's delete,
+/// from being deleted, or goes with it; one exception, the project's key record, which is live until
+/// the end and then the tombstone of its key, and which a project made again under the name does not
+/// get. An instance with a boot disk runs on a node: the project's delete is refused while the
+/// instance or its volume is there, also while they are being deleted, and once it is deleted no
+/// pass writes anything under its name. The volume goes by its instance's delete,
 /// not by the project's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn what_the_passes_write_in_a_project_keeps_it_or_goes_with_it() {
@@ -3457,6 +3458,12 @@ async fn what_the_passes_write_in_a_project_keeps_it_or_goes_with_it() {
     })
     .await;
     let delete = format!("/web?uid={uid}");
+    let destroyed = async || {
+        let v = e.store.get(&key_record).await.unwrap().unwrap();
+        let record: serde_json::Value = serde_json::from_slice(&v.value).unwrap();
+        record["destroyed"].is_string()
+    };
+    assert!(!destroyed().await);
     let known = ["compute", "storage", "ops/requests", "ops/operations"]
         .map(|k| format!("{k}/orgs/acme/projects/web/"));
     let all = of_web().await;
@@ -3481,6 +3488,7 @@ async fn what_the_passes_write_in_a_project_keeps_it_or_goes_with_it() {
     until("deleted", || async {
         let (s, v) = call("DELETE", &delete, json!({})).await;
         assert!([200, 400].contains(&s), "{v}");
+        assert_eq!(destroyed().await, s == 200);
         s == 200
     })
     .await;

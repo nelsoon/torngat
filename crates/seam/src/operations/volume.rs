@@ -1,10 +1,10 @@
 //! `Volume.DestroyKey` (owner's decision Q320 a).
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use torngat_api::storage::{Volume, VolumePhase};
 use torngat_api::{Name, Scope};
 use torngat_keys::Wrapped;
-use torngat_store::{Key, KeyError, Precondition, Store, StoreError};
+use torngat_store::{Key, KeyError, Precondition, Prefix, Store, StoreError};
 use uuid::Uuid;
 
 use super::OpError;
@@ -18,8 +18,15 @@ pub struct VolumeKeyRecord {
     pub name: Name,
     /// Project key that wraps it.
     pub project_key: Uuid,
-    /// `None` once the volume is gone: no key is made for its uid again.
+    /// `None` once the volume is gone: no key is made for its uid again. Stored as `null`: a record
+    /// without the field does not decode, as it would read as a key destroyed.
+    #[serde(deserialize_with = "stated")]
     pub wrapped: Option<Wrapped>,
+}
+
+/// A field that must be there, `null` or not.
+fn stated<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Wrapped>, D::Error> {
+    Option::deserialize(d)
 }
 
 /// The key of a volume's record: `storage/[<scope>/]volumes/<name>` (the controller's
@@ -38,9 +45,14 @@ fn volume_key(uid: Uuid) -> Result<Key, KeyError> {
     Key::new("keys", ["volumes", &uid.hyphenated().to_string()])
 }
 
+/// Where the key records of all volumes are (the controller's `keys::volume_keys`).
+pub(super) fn volume_keys() -> Result<Prefix, KeyError> {
+    Prefix::new("keys", ["volumes"])
+}
+
 /// How many times the records are read and the key record written again when the key record
 /// changed between the two.
-const TRIES: usize = 8;
+pub(super) const TRIES: usize = 8;
 
 /// `Volume.DestroyKey`: destroys the key of the volume `name` of `scope` whose uid is `uid`, or
 /// makes sure none is ever made for that uid, before its object is removed (the key first, then
