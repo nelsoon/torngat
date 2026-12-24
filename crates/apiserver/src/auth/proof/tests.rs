@@ -185,7 +185,8 @@ fn a_proof_for_an_operation_is_made_from_the_decision_only() {
     );
     in_turn.sort();
     in_turn.dedup();
-    let members = ["follow_roles", "mark_removing"].map(|f| format!("platform/members.rs {f}"));
+    let members =
+        ["follow_roles", "make", "mark_removing"].map(|f| format!("platform/members.rs {f}"));
     assert_eq!(in_turn, members);
     assert_eq!(asked, 8);
 }

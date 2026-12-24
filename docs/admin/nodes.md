@@ -1300,6 +1300,14 @@ keeps its membership and its number, once it is a `learner` or `ready`; its memb
 `learner`, and it then gets the keys as above. A controller does not become a standby again: take the role away, then
 give `standby-controller` (a new membership, a new number).
 
+**A node with the role and no controller's membership.** A node can hold the role `controller` while `torngat member
+list` does not list it, or still shows it as `non_voting`: the answer was lost while the role was given, or its
+standby membership was being removed at that moment. No controller's membership is made for it by itself. Send its
+roles again with an administrator's key (`torngat node set-roles n3 compute,controller`), once a membership that is
+being removed is no longer listed. Nobody else can do this, as the node gets the cluster's keys with it: an update of
+such a node by someone who has a role, not a key, is answered `403` and names `platform.nodes.makeController`, unless
+it takes the role `controller` away. What else that update changed (the labels, for example) is saved all the same.
+
 ### Removing a controller
 
 Any controller can be removed, the first one (where you ran `torngatd init`) included.

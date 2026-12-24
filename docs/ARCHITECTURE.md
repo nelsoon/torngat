@@ -952,7 +952,9 @@ Only the API writes a type's record; the controller's passes read it, whether it
   (`within`) and so reads it once, a list its scope (`there`: `404` when the project is not there),
   and a permission that only the body shows to be needed is asked with `also`: today
   `platform.nodes.makeController`, when a change of a node gives it `controller` or
-  `standby-controller`, which is the administrator key's alone.
+  `standby-controller`, which is the administrator key's alone. The same is asked (`asking`, which decides the
+  request again with it) before the update of a node that has the role `controller` already makes the
+  controller's record that is missing: no conditions of an earlier commit stand for it, so that write has its own.
 
   **What a write proves** (`crates/apiserver/src/auth/proof.rs`). A handler writes with its `Authorized`
   (`put`, `delete`, `transact`, and as the `Kv` that `crates/seam` and `crates/members` write with), not with
@@ -976,8 +978,9 @@ Only the API writes a type's record; the controller's passes read it, whether it
   the serving program's read list. An answer that writes nothing does not look at the proof: a hold already
   as asked, a refusal. The four operations that make a member record follow its node's
   roles and address (protocol 15) are given these conditions only when the update of the node changed nothing,
-  and then the first one done alone (`Authorized::operate_in_turn`): else they follow the update's proved
-  commit. The end of a project (`Project.End`) and of a node's removal
+  and then the first write alone, which is one of them (`Authorized::operate_in_turn`) or the node's own address
+  set back: else they follow the update's proved commit. A controller's record that the update did not give the
+  role for always has them. The end of a project (`Project.End`) and of a node's removal
   (`Node.Remove`) take none for good: each ends what a proved commit began, the project's mark, and the
   node's, decommissioned, or the delete of its absent record where only the identity is left. A change
   of the list of administrator keys is made on the revision at which the caller's key was still on it. A

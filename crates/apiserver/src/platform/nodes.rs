@@ -216,6 +216,8 @@ pub async fn update_node(
             compute = compute.map(Placement::name), by,
             %by_name, "placement changed");
     }
+    let has = |s: &NodeSpec| s.roles.contains(&Role::Controller);
+    let gave_controller = before.as_ref().is_some_and(|b| !has(b) && has(&node.spec));
     // The member record follows the roles written (and any written since).
     let undo = before.map(|before| super::members::Undo {
         before,
@@ -227,7 +229,7 @@ pub async fn update_node(
         true => authorized.finishing(),
         false => authorized,
     };
-    let members = super::members::follow_roles(&st, by, &n, undo.as_ref()).await?;
+    let members = super::members::follow_roles(&st, by, &n, undo.as_ref(), gave_controller).await?;
     let records = NodeRecords::read(&st, &[&node.metadata.name]).await?;
     with_server_status(&st, &mut node, &members, &records, &mut None).await?;
     Ok(Json(node))

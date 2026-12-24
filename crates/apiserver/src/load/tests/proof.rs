@@ -916,6 +916,11 @@ impl Env {
         self.put(IDENTITY_KEY, identity).await;
     }
 
+    /// Puts `keys` in the place of the administrators' keys.
+    async fn keys(&self, keys: Vec<AdminKey>) {
+        testing::write_keys(&self.store, &AdminKeys::new(keys).unwrap()).await;
+    }
+
     /// The nodes, and the members with their counter, as stored.
     async fn members(&self) -> Vec<(Key, Vec<u8>)> {
         let prefixes = [["raft"], ["nodes"]].map(|p| Prefix::new("platform", p).unwrap());
@@ -966,13 +971,6 @@ async fn an_update_that_changes_nothing_follows_the_roles_only_while_it_may() {
             Some(MemberState::Ready),
             refused,
         ),
-        (
-            "a controller made",
-            &json!(["controller"]),
-            ADDRESS,
-            Some(MemberState::Ready),
-            StatusCode::OK,
-        ),
     ] {
         let e = Env::new().await;
         let spec = json!({"roles": roles, "peer_address": address});
@@ -994,6 +992,130 @@ async fn an_update_that_changes_nothing_follows_the_roles_only_while_it_may() {
         assert_ne!(e.members().await, before, "{what}");
         e.store.shutdown().await.unwrap();
     }
+}
+
+/// A node with the role `controller` and no controller's record (an ask lost twice, a standby's record
+/// that was being removed) gets one, and with it the cluster's keys, from an update that does not give
+/// the role: only for who may make a controller, which no role allows, asked with that write and part
+/// of its proof. A change of labels in the same update stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_controller_s_record_is_made_only_for_who_may_make_one() {
+    let ours = || admin_key("test", testing::admin_key().1);
+    let other = || admin_key("other", OTHER_KEY);
+    for record in [Some(MemberState::Ready), None] {
+        for body in [json!({"labels": {}}), labels()] {
+            let what = format!("record {record:?}, {body}");
+            let e = Env::new().await;
+            let spec = json!({"roles": ["controller"], "peer_address": ADDRESS});
+            e.node(spec, OffsetDateTime::now_utc()).await;
+            if let Some(state) = record {
+                e.record(state).await;
+            }
+            let records = async || {
+                let members = torngat_members::read(&e.store).await.unwrap();
+                let of_n1 = members.records().filter(|(_, r)| r.node.as_str() == "n1");
+                of_n1.map(|(_, r)| r.kind).collect::<Vec<_>>()
+            };
+            let before = records().await;
+            e.grant(&Scope::Platform, "platform.admin", "olga").await;
+            let asked = || ("PATCH", NODE, body.clone());
+            let olga = As::operator("olga");
+            let (status, said) = e.call_beside(olga, asked(), async {}).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {said}");
+            assert!(said.contains("platform.nodes.makeController"), "{said}");
+            assert_eq!(records().await, before, "{what}");
+            let node: Value = serde_json::from_slice(&e.value(NODE_KEY).await.unwrap()).unwrap();
+            assert_eq!(node["spec"]["roles"], json!(["controller"]), "{what}");
+            let kept = node["metadata"].get("labels").cloned();
+            assert_eq!(kept.unwrap_or(json!({})), body["labels"], "{what}");
+            // Asked with the write: a key taken away once the request was let in makes none.
+            let (_, uri, body) = asked();
+            let asked: Asked = ("PATCH", uri, body, NODE_KEY);
+            let removed = async || e.keys(vec![other()]).await;
+            let (status, said) = e.call_then(Roles::default(), asked.clone(), removed).await;
+            assert_eq!(status, StatusCode::UNAUTHORIZED, "{what}: {said}");
+            assert_eq!(records().await, before, "{what}");
+            e.keys(vec![ours()]).await;
+            // A refusal is from a list kept for a second.
+            e.st.admin_keys.forget().await;
+            let added = async || e.keys(vec![ours(), other()]).await;
+            let (status, said) = e.call_then(Roles::default(), asked, added).await;
+            assert_eq!(status, StatusCode::OK, "{what}: {said}");
+            assert_eq!(records().await, [MemberKind::Controller], "{what}");
+            e.store.shutdown().await.unwrap();
+        }
+    }
+}
+
+/// After the commit of a change of labels, the write of a controller's record has a proof of its own:
+/// a key taken away between the two, before that is asked or once the operation has begun, makes no
+/// controller. After an update that gave the role, which asked the same with its commit, the record
+/// follows without one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_controller_s_record_follows_only_the_update_that_gave_the_role() {
+    let given = json!({"spec": {"roles": ["controller"], "peer_address": ADDRESS}});
+    let refused = StatusCode::UNAUTHORIZED;
+    for (role, body, begun, want) in [
+        ("controller", labels(), false, refused),
+        ("controller", labels(), true, refused),
+        ("standby-controller", given.clone(), false, StatusCode::OK),
+        ("standby-controller", given, true, StatusCode::OK),
+    ] {
+        let what = format!("{role}, the operation begun: {begun}");
+        let e = Env::new().await;
+        let spec = json!({"roles": [role], "peer_address": ADDRESS});
+        e.node(spec, OffsetDateTime::now_utc()).await;
+        let id = e.record(MemberState::Ready).await;
+        let (written, go) = if begun {
+            let record = torngat_members::record_key(id).unwrap();
+            e.store.pause_next_get(record)
+        } else {
+            e.store.pause_after_next_put(at(NODE_KEY))
+        };
+        let meanwhile = async {
+            written.await.unwrap();
+            e.keys(vec![admin_key("other", OTHER_KEY)]).await;
+            drop(go);
+        };
+        let answer = e.call_beside(Roles::default(), ("PATCH", NODE, body), meanwhile);
+        let (status, said) = answer.await;
+        assert_eq!(status, want, "{what}: {said}");
+        let members = torngat_members::read(&e.store).await.unwrap();
+        let kind = members.records().find(|(i, _)| *i == id).unwrap().1.kind;
+        let made = kind == MemberKind::Controller;
+        assert_eq!(made, want == StatusCode::OK, "{what}");
+        e.store.shutdown().await.unwrap();
+    }
+}
+
+/// What follows a controller's record made by an update that changed nothing ends what that began: with
+/// the role and the caller's key both taken away right after, the record is still marked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_controller_s_record_made_is_ended_without_the_key() {
+    let e = Env::new().await;
+    let spec = json!({"roles": ["controller"], "peer_address": ADDRESS});
+    e.node(spec, OffsetDateTime::now_utc()).await;
+    let id = e.record(MemberState::Ready).await;
+    let record = torngat_members::record_key(id).unwrap();
+    let (made, go) = e.store.pause_after_next_put(record);
+    let meanwhile = async {
+        made.await.unwrap();
+        e.keys(vec![admin_key("other", OTHER_KEY)]).await;
+        let node = e.value(NODE_KEY).await.unwrap();
+        let mut node: Value = serde_json::from_slice(&node).unwrap();
+        node["spec"]["roles"] = json!([]);
+        e.put(NODE_KEY, node).await;
+        drop(go);
+    };
+    let asked = ("PATCH", NODE, json!({"labels": {}}));
+    let answer = e.call_beside(Roles::default(), asked, meanwhile);
+    let (status, said) = answer.await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    let members = torngat_members::read(&e.store).await.unwrap();
+    let record = members.records().find(|(i, _)| *i == id).unwrap().1;
+    assert_eq!(record.kind, MemberKind::Controller);
+    assert_eq!(record.state, MemberState::Removing);
+    e.store.shutdown().await.unwrap();
 }
 
 /// After an update that was committed, with the proof, the member record follows the roles written: a
@@ -1022,7 +1144,7 @@ async fn a_member_record_follows_an_update_whose_grant_went_after_its_commit() {
 }
 
 /// An ask to make a node a controller whose answer is lost is asked again with the proof, as nothing
-/// is known to be committed: refused when the role went meanwhile. What the first ask rested on has
+/// is known to be committed: refused when the key went meanwhile. What the first ask rested on has
 /// changed too, so it does not land later either.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lost_ask_is_asked_again_only_while_the_request_may() {
@@ -1033,19 +1155,18 @@ async fn a_lost_ask_is_asked_again_only_while_the_request_may() {
     e.node(spec, OffsetDateTime::now_utc()).await;
     let id = e.record(MemberState::Ready).await;
     let before = e.members().await;
-    let admin = e.grant(&Scope::Platform, "platform.admin", "olga").await;
     let record = torngat_members::record_key(id).unwrap();
     // The second ask's first read: the first is held before it.
     let (asked_again, go) = e.store.pause_next_get(record.clone());
     let meanwhile = async {
         asked_again.await.unwrap();
-        e.revoke(&Scope::Platform, &admin).await;
+        e.keys(vec![admin_key("other", OTHER_KEY)]).await;
         drop(go);
     };
     let asked = ("PATCH", NODE, json!({"labels": {}}));
-    let answer = e.call_beside(As::operator("olga"), asked, meanwhile);
+    let answer = e.call_beside(Roles::default(), asked, meanwhile);
     let (status, said) = answer.await;
-    assert_eq!(status, StatusCode::FORBIDDEN, "{said}");
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "{said}");
     assert_eq!(e.members().await, before);
     let (landing, go) = e.store.pause_next_get(record);
     held.add_permits(1);
