@@ -4204,8 +4204,8 @@ async fn key_armour_is_refused_in_every_free_text_input() {
     e.store.shutdown().await.unwrap();
 }
 
-/// With the project of the variable alone, a delete says the whole of what it deletes, and that of a
-/// volume is refused unsent. A script that types the project sees nothing new.
+/// With the project of the variable alone, a delete says the whole of what it deletes, and one that
+/// loses data (a volume, an instance, a project's image) is refused unsent. A script that types the project sees nothing new.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_delete_in_the_project_of_the_variable_is_careful() {
     let e = Env::new().await;
@@ -4220,8 +4220,7 @@ async fn a_delete_in_the_project_of_the_variable_is_careful() {
     };
     let uid = "00000000-0000-0000-0000-000000000009";
     for (delete, what) in [
-        ("image delete mine", "images/mine".to_owned()),
-        ("network delete lan", "networks/lan".into()),
+        ("network delete lan", "networks/lan".to_owned()),
         (
             &format!("access revoke {uid}"),
             format!("roleBindings/{uid}"),
@@ -4250,7 +4249,9 @@ async fn a_delete_in_the_project_of_the_variable_is_careful() {
         &format!("access revoke {uid} --org projects"),
     ] {
         let o = of_variable(delete).await;
+        // Sent, and answered that there is none.
         assert_eq!(o.code, 1, "{delete}: {}", o.stdout);
+        assert!(o.stderr.contains("NOT_FOUND"), "{delete}: {}", o.stderr);
         assert!(!o.stderr.contains("deleting"), "{delete}: {}", o.stderr);
     }
 
@@ -4269,7 +4270,11 @@ async fn a_delete_in_the_project_of_the_variable_is_careful() {
     e.ok(&[&volume[..], &[project]].concat()).await;
     let instance = ["instance", "create", "vm", "--vcpus=1", "--memory-mib=512"];
     e.ok(&[&instance[..], &[project]].concat()).await;
-    for (kind, name) in [("volume", "data"), ("instance", "vm")] {
+    let sha256 = format!("--sha256={}", "0".repeat(64));
+    let url = "--url=https://cloud.example/mine.raw";
+    let image = ["image", "import", "mine", url, &sha256, "--type=fast"];
+    e.ok(&[&image[..], &[project]].concat()).await;
+    for (kind, name) in [("volume", "data"), ("instance", "vm"), ("image", "mine")] {
         let before = e.ok(&[kind, "get", name, project]).await.stdout;
         let untyped = [kind, "delete", name];
         for o in [of_variable(&untyped.join(" ")).await, e.run(&untyped).await] {

@@ -293,14 +293,16 @@ async fn version(cli: &Cli) {
     print(&output::table(&["", "VERSION", "NAME"], &rows));
 }
 
-/// The data of a volume is gone with it, as is an instance with its boot disk, and the project of
-/// the variable may be another than the one that is meant.
-const DELETE_UNTYPED: &str = "the delete of a volume or an instance needs --project ORG/PROJECT on \
-     the command line (TORNGAT_PROJECT is not enough for it: neither can be brought back). Nothing \
-     was sent";
+/// A delete that loses data wants the project typed: that of a volume, of an instance (its boot disk
+/// goes with it) and of a project's image (an uploaded one is gone unless the user still has the
+/// file). The project of the variable may be another than the one that is meant.
+const DELETE_UNTYPED: &str = "the delete of a volume, an instance or a project's image needs \
+     --project ORG/PROJECT on the command line (TORNGAT_PROJECT is not enough for it: none of them \
+     can be brought back). Nothing was sent";
 
-/// `args` as a command, and how some of its options were given. The delete of a volume or an instance
-/// whose project was not typed is refused here, before anything else is done.
+/// `args` as a command, and how some of its options were given. A delete that loses data
+/// ([`DELETE_UNTYPED`]) whose project was not typed is refused here, before anything else is done. A
+/// platform image (`--platform`) is in no project.
 fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Cli, clap::Error> {
     let mut command = Cli::command();
     let matches = command.try_get_matches_from_mut(args)?;
@@ -314,6 +316,10 @@ fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Cli, cla
         cli.command,
         Command::Volume(VolumeCmd::Crud(Crud::Delete(_)))
             | Command::Instance(InstanceCmd::Crud(Crud::Delete(_)))
+            | Command::Image(ImageArgs {
+                platform: false,
+                cmd: ImageCmd::Crud(Crud::Delete(_)),
+            })
     );
     if needs_typed && !cli.project_typed {
         let kind = clap::error::ErrorKind::MissingRequiredArgument;

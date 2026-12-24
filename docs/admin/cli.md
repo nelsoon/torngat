@@ -91,8 +91,8 @@ no option to skip the check.
   `--organization`; this version's API does not answer it yet), and `torngat logout` removes a session.
 - `--project ORG/PROJECT` (`TORNGAT_PROJECT`): for volumes, instances, and the images and networks of a project. A delete
   (`access revoke` and `tag detach` too) in the project of the variable first prints on standard error what goes, whole:
-  `deleting orgs/acme/projects/web/networks/lan (project of TORNGAT_PROJECT)`. `volume delete` and
-  `instance delete` do not take the variable: give `--project`.
+  `deleting orgs/acme/projects/web/networks/lan (project of TORNGAT_PROJECT)`. A delete that loses data wants the
+  project typed: `volume delete`, `instance delete` and `image delete` do not take the variable, give `--project`.
 - `-o table|json`: lists are tables by default. `get` (also `show`) always prints JSON. With `-o json`, a list is a JSON array.
 
 Errors go to standard error as `error: <status>: <message>`, with exit code 1. Failures with no HTTP status (the API is
@@ -705,9 +705,12 @@ torngat image --platform delete debian-13
 
 torngat --project acme/web image import mine --url https://cloud.example/mine.raw --sha256 <64 hex digits> --type fast
 torngat --project acme/web image list
+torngat --project acme/web image delete mine
 ```
 
 - `image` works on the images of the project (`--project`), or on the platform's with `--platform`. With `--platform` the project (the flag or `TORNGAT_PROJECT`) is not used.
+- `image delete` of a project's image needs `--project` on the command line: an uploaded image is gone unless you still have the
+  file. With `TORNGAT_PROJECT` alone it is refused before anything is sent (exit code 2). With `--platform` it needs none.
 - `import` (also `create`) takes the `https://` URL, the checksum (`--sha256` or `--sha512`, lowercase hex) and the
   volume type that keeps the image. The command checks them as the API does before it sends anything.
 - `list` shows the phase (`pending`, `importing`, `ready`, `failed`, `deleting`), the format and the size of the disk.

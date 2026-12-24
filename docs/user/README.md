@@ -347,10 +347,12 @@ POST /v1/orgs/acme/projects/web/images?image_id=debian-13
   the size of the disk it holds (for a raw image, its length rounded up to 512 bytes), and `status.format` what was found.
 - The image's volumes are listed with the project's volumes, with `status.owner.image`. They cannot be changed, deleted or
   used in `disks`: deleting the image deletes them.
+- A deleted image cannot be brought back: an uploaded one is gone unless you still have the file. `torngat image delete NAME`
+  therefore wants `--project ORG/PROJECT` typed; the project of `TORNGAT_PROJECT` is not taken for it.
 - The operator publishes platform images for every project: see [what the platform offers](#what-the-platform-offers).
 - With the [command-line client](../admin/cli.md#images):
   `torngat --project acme/web image import debian-13 --url https://cloud.example/debian-13-genericcloud-amd64.qcow2 --sha512 <128 hex digits> --type fast`,
-  then `image list`, `image show debian-13` and `image delete debian-13`. Images that are uploaded, not downloaded, are not in the client yet.
+  then `image list`, `image show debian-13` and `image delete debian-13 --project acme/web`. Images that are uploaded, not downloaded, are not in the client yet.
 - Without `source.url`, the image is uploaded instead, in parts (resumable):
 
   ```
