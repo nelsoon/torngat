@@ -569,7 +569,7 @@ impl Env {
     async fn of_web(&self) -> Vec<String> {
         let mut found = Vec::new();
         for keyspace in [
-            "compute", "storage", "images", "network", "ops", "tenancy", "platform", "keys",
+            "compute", "storage", "images", "network", "iam", "ops", "tenancy", "platform", "keys",
         ] {
             let whole = Prefix::new(keyspace, []).unwrap();
             for (k, _) in self.store.list(&whole, None, 10_000).await.unwrap() {
@@ -626,6 +626,21 @@ impl Env {
             put.unwrap();
         }
     }
+
+    /// `n` role bindings on `acme/web`, which do not decode: they go like the others.
+    async fn leave_bindings(&self, n: usize) {
+        let puts = (0..n).map(|i| {
+            let key = web_binding(&format!("{i:05}"));
+            self.store.put(key, b"[".to_vec(), Precondition::None)
+        });
+        for put in futures_util::future::join_all(puts).await {
+            put.unwrap();
+        }
+    }
+}
+
+fn web_binding(id: &str) -> Key {
+    Key::new("iam", ["orgs", "acme", "projects", "web", "bindings", id]).unwrap()
 }
 
 fn web_op(id: &str) -> Key {
@@ -658,7 +673,8 @@ fn delete_of(uid: Uuid) -> String {
 
 /// Every collection of a project, from the route table, keeps it from being deleted while it holds
 /// one object, and the refusal names it; the object and the request records stay, and the project
-/// is active again. A collection added without a body in [`creates`] fails here.
+/// is active again. A collection added without a body in [`creates`] fails here. Only the role
+/// bindings on it do not hold it back: they go with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_project_collection_blocks_its_project_s_delete() {
     let e = Env::with_project().await;
@@ -672,6 +688,9 @@ async fn every_project_collection_blocks_its_project_s_delete() {
         }) else {
             continue;
         };
+        if collection == "roleBindings" {
+            continue;
+        }
         collections += 1;
         let start = format!("{WEB}/{collection}?");
         let (uri, body) = creates()
@@ -693,6 +712,7 @@ async fn every_project_collection_blocks_its_project_s_delete() {
         e.ok("DELETE", &one(&uri)).await;
     }
     assert_eq!(collections, creates().len());
+    e.leave_bindings(1).await;
     e.ok("DELETE", &delete_of(uid)).await;
     assert_eq!(e.answer("GET", WEB).await.0, 404);
     assert_eq!(e.of_web().await, Vec::<String>::new());
@@ -737,9 +757,16 @@ async fn a_refused_delete_writes_nothing() {
 async fn every_key_of_a_project_is_counted_or_removed() {
     let e = Env::with_project().await;
     e.fill(Uuid::now_v7()).await;
+    e.leave_bindings(1).await;
     let web = "orgs/acme/projects/web/";
     let counted = ["compute", "images", "storage", "network"].map(|k| format!("{k}/{web}"));
-    let removed = ["requests", "volumerequests", "operations"].map(|f| format!("ops/{f}/{web}"));
+    let removed = [
+        "ops/requests/",
+        "ops/volumerequests/",
+        "ops/operations/",
+        "iam/",
+    ];
+    let removed = removed.map(|f| format!("{f}{web}"));
     let all = e.of_web().await;
     for known in counted.iter().chain(&removed) {
         assert!(all.iter().any(|k| k.starts_with(known)), "{known}: {all:?}");
@@ -1381,6 +1408,68 @@ async fn a_create_clears_what_a_delete_left() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The role bindings on a project go with it, more than one read of a decision takes and whether
+/// they decode or not: at its delete, at the one sent again after a cut clean-up, and at a create of
+/// the name, before the project is made. None goes before the project has ended, and none of its
+/// organization or of another project.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_s_role_bindings_go_with_it() {
+    let e = Env::with_project().await;
+    let others = [
+        &["orgs", "acme", "bindings", "x"][..],
+        &["orgs", "acme", "projects", "web-2", "bindings", "x"],
+        &["orgs", "acme-2", "projects", "web", "bindings", "x"],
+    ];
+    for other in others {
+        e.put("iam", other, &json!([])).await;
+    }
+    let bindings = async || {
+        let all = Prefix::new("iam", []).unwrap();
+        let rows = e.store.list(&all, None, 1000).await.unwrap().len();
+        rows - others.len()
+    };
+    let delete = delete_of(e.web_uid().await);
+    e.leave_bindings(257).await;
+    e.create_instance().await;
+    assert_eq!(e.answer("DELETE", &delete).await.0, 400);
+    assert_eq!(bindings().await, 257, "the project is still there");
+    e.ok("DELETE", VM).await;
+    e.ok("DELETE", &delete).await;
+    assert_eq!(bindings().await, 0);
+
+    e.leave_bindings(20).await;
+    assert_eq!(e.answer("DELETE", &delete).await.0, 404);
+    assert_eq!(bindings().await, 0);
+
+    e.leave_bindings(257).await;
+    e.ok("POST", NEW_WEB).await;
+    assert_eq!(bindings().await, 0);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A clean-up cut between two pages, or late: what is left goes with the create of the name, and
+/// the old delete then removes no role binding of the new project.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_old_clean_up_removes_no_role_binding_of_the_new_project() {
+    let e = Env::with_project().await;
+    e.leave_bindings(20).await;
+    let (reached, release) = e.store.pause_after_next_put(web_binding("00000"));
+    let uri = delete_of(e.web_uid().await);
+    let made_again = async {
+        reached.await.unwrap();
+        assert_eq!(e.of_web().await.len(), 4, "one page is removed");
+        e.ok("POST", NEW_WEB).await;
+        assert_eq!(e.of_web().await, Vec::<String>::new());
+        // Under an id that the old delete is still to come to.
+        e.leave_bindings(18).await;
+        release.send(()).unwrap();
+    };
+    let ((s, why), ()) = tokio::join!(e.answer("DELETE", &uri), made_again);
+    assert_eq!(s, 200, "{why}");
+    assert_eq!(e.of_web().await.len(), 18);
+    e.store.shutdown().await.unwrap();
+}
+
 /// A create that would clear more than 1,024 keys makes nothing yet: it answers `503` with
 /// `Retry-After`, and sent again goes on from there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1564,7 +1653,13 @@ async fn a_deleted_organization_leaves_nothing_in_iam() {
     assert_eq!(before.len(), 3 + 2 + 2 + 20, "{before:?}");
     assert_eq!(e.answer("DELETE", ORG).await.0, 400);
     e.ok("DELETE", &delete_of(e.web_uid().await)).await;
-    assert_eq!(in_iam().await, before);
+    // The role binding on the project went with it, and nothing else.
+    let mut without = before;
+    without.retain(|(k, _)| k != "iam/orgs/acme/projects/web/bindings/x");
+    assert_eq!(without.len(), 3 + 2 + 1 + 20);
+    assert_eq!(in_iam().await, without);
+    // Left by a clean-up that was cut.
+    put("orgs/acme/projects/web/bindings/x").await;
 
     assert_eq!(e.call("DELETE", ORG, None).await, (200, json!({})));
     assert_eq!(keys().await, others);

@@ -40,7 +40,7 @@ pub(crate) fn org_and_project(s: &str) -> Option<(Name, Name)> {
 }
 
 /// `ORG/PROJECT` as the path of the project.
-fn project_path(project: Option<&str>) -> Result<String, String> {
+pub(crate) fn project_path(project: Option<&str>) -> Result<String, String> {
     let p = project.ok_or("this command needs --project ORG/PROJECT (or TORNGAT_PROJECT)")?;
     let (o, p) = org_and_project(p).ok_or("--project must be ORG/PROJECT, with valid names")?;
     Ok(format!("/v1/orgs/{o}/projects/{p}"))
@@ -150,8 +150,8 @@ pub(crate) fn print_json(v: &Value) {
     print(&format!("{}\n", output::pretty_json(v)));
 }
 
-/// Percent-encodes a query value.
-fn encode(s: &str) -> String {
+/// Percent-encodes a query value, or one part of a path.
+pub(crate) fn encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     encode_to(&mut out, s);
     out

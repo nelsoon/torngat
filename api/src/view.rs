@@ -109,6 +109,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::compute::{InstancePhase, InstanceSpec, InstanceStatus};
+use crate::iam::{Policy, Role, RoleBinding};
 use crate::identity::{IdentityProviderSpec, IdentityProviderStatus};
 use crate::image::{ImageFormat, ImagePhase, ImageSpec, ImageStatus};
 use crate::network::{InterfaceStatus, NetworkSpec, NetworkStatus};
@@ -141,7 +142,7 @@ macro_rules! shown {
 pub mod catalog;
 
 // Each type here has a pinned list in `samples`, except the empty answer, which has no field. An
-// operation is its own view: it has no field that is the operator's.
+// operation and a role binding are their own views: neither has a field that is the operator's.
 shown!(
     InstanceView,
     VolumeView,
@@ -151,6 +152,9 @@ shown!(
     FolderView,
     ProjectView,
     IdentityProviderView,
+    RoleBinding,
+    Policy,
+    Role,
     Operation,
     Upload,
     UploadPart,

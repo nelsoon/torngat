@@ -1,11 +1,11 @@
 //! Decisions, case by case.
 
-use torngat_api::iam::{MAX_ROLE_BINDINGS_PER_NODE, Node, NodeKind, NotApplied, RoleBinding};
+use torngat_api::iam::{MAX_ROLE_BINDINGS_PER_NODE, Node, NodeKind, NotApplied};
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
     By, Catalogue, Evaluator, Facts, Give, Outcome, Owner, Permission, PersonOwner, Principal,
-    Provider, Roles, Scope, Undecided, User, Who, damaged, decide, may_give, standing,
+    Provider, Roles, Scope, Undecided, User, Who, belongs, damaged, decide, may_give, standing,
 };
 use torngat_pki::admin::AdminFingerprint;
 
@@ -419,6 +419,50 @@ fn a_provider_made_again_inherits_no_grant() {
     assert!(!w.allows(&user(Owner::Organization(uid(1)), 11), READ, &web));
 }
 
+/// Who belongs somewhere, with no role: a user of that organization through a provider that is there
+/// and is not disabled, and the administrator's key. Of the nodes above only the first counts.
+#[test]
+fn who_belongs_to_an_organization() {
+    let mut w = world();
+    let web = project("acme", "web");
+    let is = |w: &World, who: &Who, on: &Node| belongs(&w.facts(on), who, scope(on)).unwrap();
+    for on in [org("acme"), web.clone()] {
+        assert!(is(&w, &ann(), &on), "{on}");
+        assert!(is(&w, &Who::Key, &on), "{on}");
+    }
+    for on in [
+        org("umbrella"),
+        project("umbrella", "web"),
+        Node::Platform {},
+    ] {
+        assert!(!is(&w, &ann(), &on), "{on}");
+        assert!(is(&w, &Who::Key, &on), "{on}");
+    }
+    let of_platform = user(Owner::Platform, CORP);
+    assert!(!is(&w, &of_platform, &org("acme")));
+    assert!(!is(
+        &w,
+        &user(Owner::Organization(uid(1)), 11),
+        &org("acme")
+    ));
+    w.providers[0].1.disabled = true;
+    assert!(!is(&w, &ann(), &web));
+    let enabled = Provider {
+        uid: uid(CORP),
+        disabled: false,
+    };
+    w.providers.insert(0, (org("acme"), enabled));
+    assert!(!is(&w, &ann(), &web), "read twice, disabled once");
+    w.providers.drain(..2);
+    assert!(!is(&w, &ann(), &web));
+    // Nothing is said from a chain that was not read whole.
+    let mut facts = w.facts(&web);
+    facts.chain.pop();
+    assert!(belongs(&facts, &ann(), scope(&web)).is_err());
+    facts.chain.clear();
+    assert!(belongs(&facts, &ann(), scope(&web)).is_err());
+}
+
 /// Why a stored grant gives nothing, as a list of them says it.
 #[test]
 fn a_grant_that_gives_nothing_says_why() {
@@ -428,7 +472,7 @@ fn a_grant_that_gives_nothing_says_why() {
     let facts = w.facts(&web);
     let on = facts.chain.last().unwrap();
     let catalogue = Catalogue::predefined();
-    let of = |change: fn(&mut RoleBinding), providers: &[Provider]| {
+    let of = |change: fn(&mut torngat_iam::BindingRecord), providers: &[Provider]| {
         let mut b = on.bindings[0].clone();
         change(b.binding.as_mut().unwrap());
         standing(&catalogue, on, providers, &b)
@@ -442,15 +486,15 @@ fn a_grant_that_gives_nothing_says_why() {
     assert_eq!(of(|_| {}, &[]), Some(NotApplied::ProviderGone));
     assert_eq!(of(|_| {}, &disabled), Some(NotApplied::ProviderDisabled));
     assert_eq!(
-        of(|b| b.metadata.node_uid = Some(uid(9)), known),
+        of(|b| b.node_uid = Some(uid(9)), known),
         Some(NotApplied::AnotherIncarnation)
     );
     assert_eq!(
-        of(|b| b.spec.role = role("robot"), known),
+        of(|b| b.role = role("robot"), known),
         Some(NotApplied::UnknownRole)
     );
     assert_eq!(
-        of(|b| b.spec.role = role("platform.viewer"), known),
+        of(|b| b.role = role("platform.viewer"), known),
         Some(NotApplied::MisplacedRole)
     );
     // One that gives nothing in the ordinary course is not damaged.

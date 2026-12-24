@@ -16,15 +16,17 @@ use std::collections::BTreeSet;
 
 use torngat_api::Name;
 use torngat_api::iam::{
-    MAX_ROLE_BINDINGS_PER_NODE, Node, NodeKind, NotApplied, Principal as Grantee, RoleBinding,
-    RoleName, RoleOwner,
+    MAX_ROLE_BINDINGS_PER_NODE, Node, NodeKind, NotApplied, Principal as Grantee, RoleName,
+    RoleOwner,
 };
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::{MAX_FOLDER_DEPTH, State, StateKey};
 use uuid::Uuid;
 
 use crate::custom::{IMPLIES, Implies, imply};
-use crate::{Account, Catalogue, Permission, PersonOwner, Principal, Scope};
+use crate::{
+    Account, BindingRecord, Catalogue, Permission, PersonOwner, Principal, Scope, StoredBinding,
+};
 
 /// Who asks, as a decision sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -101,15 +103,6 @@ pub struct NodeFacts {
     pub bindings: Vec<StoredBinding>,
 }
 
-/// A role binding as it was read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StoredBinding {
-    /// The id in its key, which revokes it: there also when the rest cannot be read.
-    pub id: String,
-    /// `None`: it does not decode.
-    pub binding: Option<RoleBinding>,
-}
-
 /// An identity provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Provider {
@@ -171,6 +164,18 @@ pub fn decide(
         permission,
         scope,
     })
+}
+
+/// Whether `who` belongs where `scope` is, for what asks them no permission: a user of the
+/// organization (or the platform) that it is or is in, through a provider that is there and is not
+/// disabled, or an administrator's key. Not a service account yet (#558). It says nothing of whether
+/// they have a role there.
+pub fn belongs(facts: &Facts, who: &Who, scope: Scope<'_>) -> Result<bool, Undecided> {
+    let Who::User(user) = who else {
+        return Ok(*who == Who::Key);
+    };
+    let at_home = is_at_home(user, root(facts, scope)?);
+    Ok(at_home && is_disabled(&facts.providers, user.provider_uid) == Some(false))
 }
 
 /// Whether someone may give a role to someone.
@@ -268,14 +273,7 @@ pub fn custom_roles_for(
     let Who::User(user) = who else {
         return Vec::new();
     };
-    let question = Question {
-        catalogue,
-        facts,
-        who,
-        permission,
-        scope,
-    };
-    match question.root() {
+    match root(facts, scope) {
         Ok(root) if is_at_home(user, root) => catalogue.holding_custom(permission, scope),
         _ => Vec::new(),
     }
@@ -289,53 +287,51 @@ pub fn standing(
     providers: &[Provider],
     stored: &StoredBinding,
 ) -> Option<NotApplied> {
-    let Some(RoleBinding { metadata, spec, .. }) = &stored.binding else {
+    let Some(binding) = &stored.binding else {
         return Some(NotApplied::Unreadable);
     };
-    let (principal_uid, is_named) = match &spec.principal {
+    let (principal_uid, is_named) = match &binding.principal {
         Grantee::User(who) | Grantee::Group(who) => (who.provider_uid, !who.id.is_empty()),
         Grantee::ServiceAccount(account) => (account.account_uid, true),
     };
     let principal_uid = principal_uid.unwrap_or_default();
     // Under another id than its own, it would go on giving once the id it states is revoked.
-    if stored.id != metadata.uid.to_string()
-        || metadata.uid.is_nil()
-        || metadata.node != on.node
-        || metadata.node_uid.is_some() == (on.node == Node::Platform {})
-        || metadata.node_uid.is_some_and(|u| u.is_nil())
+    if stored.id != binding.uid.to_string()
+        || binding.uid.is_nil()
+        || binding.node != on.node
+        || binding.node_uid.is_some() == (on.node == Node::Platform {})
+        || binding.node_uid.is_some_and(|u| u.is_nil())
         || principal_uid.is_nil()
         || !is_named
-        || spec.role_owner.is_some() != spec.role_uid.is_some()
-        || spec.role_uid.is_some_and(|u| u.is_nil())
+        || binding.role_owner.is_some() != binding.role_uid.is_some()
+        || binding.role_uid.is_some_and(|u| u.is_nil())
     {
         return Some(NotApplied::Unreadable);
     }
     // No binding is made on a node that is not there: one stored there is an earlier object's.
-    if metadata.node_uid != on.uid() {
+    if binding.node_uid != on.uid() {
         return Some(NotApplied::AnotherIncarnation);
     }
     let (kind, scope) = (on.node.kind(), scope_of(&on.node));
-    let Some(role) = catalogue.find(&spec.role, spec.role_owner) else {
-        return Some(match spec.role_owner {
+    let Some(role) = catalogue.find(&binding.role, binding.role_owner) else {
+        return Some(match binding.role_owner {
             None | Some(RoleOwner::Other) => NotApplied::UnknownRole,
-            Some(o) if o.check_on(&spec.role, kind).is_err() => NotApplied::MisplacedRole,
-            Some(_) if catalogue.is_damaged(&spec.role, scope) => NotApplied::RoleUnreadable,
+            Some(o) if o.check_on(&binding.role, kind).is_err() => NotApplied::MisplacedRole,
+            Some(_) if catalogue.is_damaged(&binding.role, scope) => NotApplied::RoleUnreadable,
             Some(_) => NotApplied::UnknownRole,
         });
     };
     if !role.is_for(kind) || !role.is_of(scope) {
         return Some(NotApplied::MisplacedRole);
     }
-    if role.custom.as_ref().map(|c| c.uid) != spec.role_uid {
+    if role.custom.as_ref().map(|c| c.uid) != binding.role_uid {
         return Some(NotApplied::RoleReplaced);
     }
-    if let Grantee::ServiceAccount(account) = &spec.principal {
+    if let Grantee::ServiceAccount(account) = &binding.principal {
         let refused = account.owner.check_on(&on.node).is_err();
         return refused.then_some(NotApplied::MisplacedAccount);
     }
-    // Read twice and disabled once is disabled.
-    let read = providers.iter().filter(|p| p.uid == principal_uid);
-    match read.map(|p| p.disabled).max() {
+    match is_disabled(providers, principal_uid) {
         None => Some(NotApplied::ProviderGone),
         Some(true) => Some(NotApplied::ProviderDisabled),
         Some(false) => None,
@@ -355,7 +351,7 @@ pub fn damaged<'a>(
         .flat_map(|on| on.bindings.iter().map(move |b| (on, b)));
     read.filter_map(|(on, b)| {
         let why = standing(catalogue, on, &facts.providers, b)?;
-        let owner = b.binding.as_ref().and_then(|b| b.spec.role_owner);
+        let owner = b.binding.as_ref().and_then(|b| b.role_owner);
         let told = match why {
             NotApplied::Unreadable | NotApplied::RoleUnreadable | NotApplied::MisplacedAccount => {
                 true
@@ -377,17 +373,23 @@ pub fn is_last_administrator(
     id: &str,
 ) -> bool {
     let administers = |stored: &&StoredBinding| {
-        let spec = stored.binding.as_ref().map(|b| &b.spec);
-        spec.is_some_and(|s| {
-            s.role.as_str() == "admin"
-                && s.role_owner.is_none()
-                && matches!(s.principal, Grantee::User(_) | Grantee::Group(_))
+        stored.binding.as_ref().is_some_and(|b| {
+            b.role.as_str() == "admin"
+                && b.role_owner.is_none()
+                && matches!(b.principal, Grantee::User(_) | Grantee::Group(_))
         }) && standing(catalogue, on, providers, stored).is_none()
     };
     let mut administrators = on.bindings.iter().filter(administers).map(|b| &b.id);
     on.node.kind() == NodeKind::Organization
         && administrators.next().is_some_and(|only| only == id)
         && administrators.next().is_none()
+}
+
+/// Whether the provider of this uid is disabled; `None`: it is not among `providers`. Read twice and
+/// disabled once is disabled.
+fn is_disabled(providers: &[Provider], uid: Uuid) -> Option<bool> {
+    let read = providers.iter().filter(|p| p.uid == uid);
+    read.map(|p| p.disabled).max()
 }
 
 impl NodeFacts {
@@ -498,7 +500,7 @@ impl Question<'_> {
         if let Scope::Operation { .. } = self.scope {
             return Ok(self.deny());
         }
-        let (root, chain) = (self.root()?, &self.facts.chain);
+        let (root, chain) = (root(self.facts, self.scope)?, &self.facts.chain);
         let at_home = match self.who {
             Who::Key => false,
             Who::User(user) => is_at_home(user, root),
@@ -513,30 +515,30 @@ impl Question<'_> {
         }
         let by = chain.iter().find_map(|on| {
             let here = on.bindings.iter().filter_map(|b| self.gives(on, b));
-            here.min_by_key(|b| b.metadata.uid)
+            here.min_by_key(|b| b.uid)
         });
         Ok(match by {
             None => self.deny(),
             Some(b) => Outcome::Allow {
                 by: By::Binding {
-                    id: b.metadata.uid,
-                    node: b.metadata.node.clone(),
-                    role: b.spec.role.clone(),
+                    id: b.uid,
+                    node: b.node.clone(),
+                    role: b.role.clone(),
                 },
             },
         })
     }
 
     /// The role binding `stored`, read on `on`, if it gives the caller the permission.
-    fn gives<'b>(&self, on: &NodeFacts, stored: &'b StoredBinding) -> Option<&'b RoleBinding> {
+    fn gives<'b>(&self, on: &NodeFacts, stored: &'b StoredBinding) -> Option<&'b BindingRecord> {
         if standing(self.catalogue, on, &self.facts.providers, stored).is_some() {
             return None;
         }
         let b = stored.binding.as_ref()?;
-        let role = self.catalogue.find(&b.spec.role, b.spec.role_owner)?;
+        let role = self.catalogue.find(&b.role, b.role_owner)?;
         // The caller last: a user can be in many groups.
         let gives = role.permissions.contains(&self.permission)
-            && match (&b.spec.principal, self.who) {
+            && match (&b.principal, self.who) {
                 (Grantee::User(to), Who::User(user)) => {
                     to.provider_uid == Some(user.provider_uid) && to.id == user.id
                 }
@@ -550,49 +552,49 @@ impl Question<'_> {
             };
         gives.then_some(b)
     }
+}
 
-    /// The first node of the chain, once the chain is known to be the scope's: from the
-    /// organization down, each node in the one before it, to the node asked about. That last one
-    /// can be missing, and the organization.
-    fn root(&self) -> Result<&NodeFacts, Undecided> {
-        let chain = &self.facts.chain;
-        let (Some(root), Some(last)) = (chain.first(), chain.last()) else {
-            return Err(Undecided::BrokenChain);
+/// The first node of the chain, once the chain is known to be the scope's: from the
+/// organization down, each node in the one before it, to the node asked about. That last one
+/// can be missing, and the organization.
+fn root<'a>(facts: &'a Facts, scope: Scope<'_>) -> Result<&'a NodeFacts, Undecided> {
+    let chain = &facts.chain;
+    let (Some(root), Some(last)) = (chain.first(), chain.last()) else {
+        return Err(Undecided::BrokenChain);
+    };
+    let mut folders: Vec<&Name> = Vec::new();
+    let mut whole = scope_of(&last.node) == scope;
+    for (i, n) in chain.iter().enumerate() {
+        let (first, last) = (i == 0, i + 1 == chain.len());
+        // A node that is not there is in no folder, as far as anyone knows.
+        let missing = last && n.state.is_none() && n.parent.is_none();
+        let below = |org: &Name| {
+            matches!(&root.node, Node::Organization { org: o } if o == org)
+                && (missing || n.uid().is_some())
+                && n.parent.as_ref() == folders.last().copied()
         };
-        let mut folders: Vec<&Name> = Vec::new();
-        let mut whole = scope_of(&last.node) == self.scope;
-        for (i, n) in chain.iter().enumerate() {
-            let (first, last) = (i == 0, i + 1 == chain.len());
-            // A node that is not there is in no folder, as far as anyone knows.
-            let missing = last && n.state.is_none() && n.parent.is_none();
-            let below = |org: &Name| {
-                matches!(&root.node, Node::Organization { org: o } if o == org)
-                    && (missing || n.uid().is_some())
-                    && n.parent.as_ref() == folders.last().copied()
+        whole &= n.state.is_none_or(|s| !s.uid.is_nil())
+            && match &n.node {
+                Node::Platform {} => first && missing,
+                Node::Organization { .. } => first && n.parent.is_none(),
+                Node::Folder { org, folder } => below(org) && !folders.contains(&folder),
+                Node::Project { org, .. } => last && below(org),
             };
-            whole &= n.state.is_none_or(|s| !s.uid.is_nil())
-                && match &n.node {
-                    Node::Platform {} => first && missing,
-                    Node::Organization { .. } => first && n.parent.is_none(),
-                    Node::Folder { org, folder } => below(org) && !folders.contains(&folder),
-                    Node::Project { org, .. } => last && below(org),
-                };
-            if let Node::Folder { folder, .. } = &n.node {
-                folders.push(folder);
-            }
+        if let Node::Folder { folder, .. } = &n.node {
+            folders.push(folder);
         }
-        if whole && folders.len() <= MAX_FOLDER_DEPTH {
-            Ok(root)
-        } else {
-            Err(Undecided::BrokenChain)
-        }
+    }
+    if whole && folders.len() <= MAX_FOLDER_DEPTH {
+        Ok(root)
+    } else {
+        Err(Undecided::BrokenChain)
     }
 }
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use torngat_api::iam::{Origin, RoleBindingMeta, RoleBindingSpec, RoleBindingStatus};
+    use torngat_api::iam::Origin;
 
     use super::*;
 
@@ -618,26 +620,22 @@ mod tests {
             id: "ann".into(),
             groups: Vec::new(),
         });
-        let grant = RoleBinding {
-            metadata: RoleBindingMeta {
-                uid: id,
-                node: Node::Platform {},
-                node_uid: None,
-                create_time: time::OffsetDateTime::UNIX_EPOCH,
-                created_by: "laptop".into(),
-                origin: Origin::Direct,
-            },
-            spec: RoleBindingSpec {
-                role: RoleName::new("platform.admin").unwrap(),
-                role_owner: None,
-                role_uid: None,
-                principal: Grantee::User(torngat_api::iam::Identity {
-                    provider: Name::new("operators").unwrap(),
-                    provider_uid: Some(provider_uid),
-                    id: "ann".into(),
-                }),
-            },
-            status: RoleBindingStatus::default(),
+        let grant = BindingRecord {
+            v: crate::Format,
+            uid: id,
+            node: Node::Platform {},
+            node_uid: None,
+            role: RoleName::new("platform.admin").unwrap(),
+            role_owner: None,
+            role_uid: None,
+            principal: Grantee::User(torngat_api::iam::Identity {
+                provider: Name::new("operators").unwrap(),
+                provider_uid: Some(provider_uid),
+                id: "ann".into(),
+            }),
+            create_time: time::OffsetDateTime::UNIX_EPOCH,
+            created_by: "laptop".into(),
+            origin: Origin::Direct,
         };
         let facts = Facts {
             chain: vec![NodeFacts {

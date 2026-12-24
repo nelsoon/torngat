@@ -1,5 +1,6 @@
 //! `torngat`: a command-line client for the Torngat API.
 
+mod access;
 mod admin;
 mod backup;
 mod catalog;
@@ -27,10 +28,12 @@ use std::process::ExitCode;
 use std::fmt::Write as _;
 
 use ::http::header::CONTENT_TYPE;
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::parser::ValueSource;
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use torngat_api::admin::{AdminKeyEntry, AdminKeyList};
 
+use access::{AccessCmd, RoleCmd};
 use admin::{
     ADMIN_KEYS, AdminKeyCmd, admin_keys, admin_keys_rows, new_admin_key, remove_key_path,
     replace_admin_key, trust,
@@ -115,9 +118,12 @@ struct Cli {
     /// Whether --api was given, as an option or by its variable.
     #[arg(skip)]
     api_given: bool,
-    /// Project for volumes, instances, images and networks of a project, as ORG/PROJECT.
+    /// Project for volumes, instances, images, networks and roles of a project, as ORG/PROJECT.
     #[arg(long, global = true, env = "TORNGAT_PROJECT")]
     project: Option<String>,
+    /// Whether the project was given on the command line, not by its variable.
+    #[arg(skip)]
+    project_typed: bool,
     /// Output format (default: a table for lists, JSON for get).
     #[arg(short, long, global = true, value_enum)]
     output: Option<Format>,
@@ -152,6 +158,12 @@ enum Command {
     /// Identity providers of an organization, for signing in
     #[command(subcommand)]
     Provider(ProviderCmd),
+    /// Who has which role on an organization (--org) or a project (--project)
+    #[command(subcommand)]
+    Access(AccessCmd),
+    /// Roles: what each holds and where it can be given
+    #[command(subcommand)]
+    Role(RoleCmd),
     /// Nodes
     #[command(subcommand)]
     Node(NodeCmd),
@@ -278,13 +290,14 @@ async fn version(cli: &Cli) {
 
 /// `args` as a command, and how some of its options were given.
 fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Cli, clap::Error> {
-    let mut command = <Cli as clap::CommandFactory>::command();
+    let mut command = Cli::command();
     let matches = command.try_get_matches_from_mut(args)?;
-    let cli = <Cli as clap::FromArgMatches>::from_arg_matches(&matches);
+    let cli = Cli::from_arg_matches(&matches);
     let mut cli = cli.map_err(|e| e.format(&mut command))?;
-    let option = |id| matches.value_source(id) == Some(clap::parser::ValueSource::CommandLine);
+    let option = |id| matches.value_source(id) == Some(ValueSource::CommandLine);
     (cli.key_option, cli.session_option) = (option("key_file"), option("session"));
-    cli.api_given = matches.value_source("api") != Some(clap::parser::ValueSource::DefaultValue);
+    cli.project_typed = option("project");
+    cli.api_given = matches.value_source("api") != Some(ValueSource::DefaultValue);
     Ok(cli)
 }
 
@@ -343,6 +356,8 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
         Command::Org(cmd) => tenancy::org(c, cli, cmd).await,
         Command::Project(cmd) => tenancy::project(c, cli, cmd).await,
         Command::Provider(cmd) => provider::run(c, cli, cmd).await,
+        Command::Access(cmd) => access::access(c, cli, cmd).await,
+        Command::Role(cmd) => access::role(c, cli, cmd).await,
         Command::Node(NodeCmd::Crud(k)) => crud(c, &NODE, cli, k).await,
         Command::Member(MemberCmd::List { removed: true }) => {
             show_removals(c, cli, None, true, |r| {

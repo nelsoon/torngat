@@ -217,7 +217,8 @@ pub(crate) enum ProviderCmd {
     /// Accept the tokens of a disabled provider again, with keys fetched again: a minute after the
     /// last change of its keys at the earliest
     Enable(One),
-    /// Delete a provider that is disabled. Its name cannot be used again in the organization
+    /// Delete a provider that is disabled and whose users and groups have no role any more (`torngat
+    /// access list`). Its name cannot be used again in the organization
     Delete {
         #[command(flatten)]
         one: One,

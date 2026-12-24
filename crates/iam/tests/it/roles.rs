@@ -30,8 +30,7 @@ fn holds(r: &str) -> BTreeSet<Permission> {
 /// I1: every permission, and the roles that hold it. Lines are only ever added: a role a line loses
 /// is an access someone loses, and one it gains is an access everyone with that role gains.
 ///
-/// `auditor` reads the structure, the settings and the identity providers: the grants have no
-/// permission yet.
+/// `auditor` reads the structure, the settings, the identity providers and the grants.
 #[test]
 fn the_role_catalogue_known_answer() {
     const KNOWN: &str = "\
@@ -71,6 +70,11 @@ iam.providers.create: admin
 iam.providers.get: admin, auditor
 iam.providers.update: admin
 iam.providers.delete: admin
+iam.roleBindings.list: admin, auditor
+iam.roleBindings.create: admin
+iam.roleBindings.get: admin, auditor
+iam.roleBindings.delete: admin
+iam.policy.get: admin, auditor
 platform.organizations.list: platform.viewer, platform.admin
 platform.organizations.create: platform.admin
 platform.organizations.get: platform.viewer, platform.admin

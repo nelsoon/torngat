@@ -12,8 +12,8 @@
 //!    what remains, or the freeze; or **end**, on the mark's revision and while no freeze is on it:
 //!    the object is gone, and a project's name free. An organization's state key says `gone` for
 //!    ever, so its name never is;
-//! 4. **clear**: what no longer belongs to anyone (request records, operations, an organization's
-//!    identity providers and role bindings) is removed, in pages. Nothing is removed before the
+//! 4. **clear**: what no longer belongs to anyone (role bindings, request records, operations, an
+//!    organization's identity providers) is removed, in pages. Nothing is removed before the
 //!    end, so an object put back has everything it had.
 //!
 //! The mark is proved ([`crate::auth::proof`]). What follows it is not, also when an earlier delete
@@ -21,6 +21,10 @@
 //! follows ends the object if it is empty or puts it back if not, whoever sends the delete again.
 //! That one is decided at the gate alone. A project's end is to be made by another program (R3-3c),
 //! which cannot carry this one's proof, and a new mark to carry it would stop an end still being made.
+//!
+//! The removal of a role binding on a project puts its state key again as it is, also while that
+//! says `deleting` ([`crate::role_bindings`]): the delete then goes on from step 2, at the new
+//! revision.
 //!
 //! A delete cut between two steps is sent again: one left `deleting` goes on from step 2; where the
 //! object is gone, the clear goes on. A create of a project clears first too
@@ -34,7 +38,7 @@ use tokio::time::Instant;
 use torngat_api::operation::Operation as LongRunning;
 use torngat_api::tenancy::{State as Life, StateKey};
 use torngat_api::view::Deleted;
-use torngat_api::{Etag, Name, Scope};
+use torngat_api::{Etag, Scope};
 use torngat_store::{Condition, Key, MAX_OPERATIONS, Operation, Prefix, StoreError, Versioned};
 use uuid::Uuid;
 
@@ -46,6 +50,7 @@ use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::handlers::{DEFAULT_PAGE, in_own_task, last_segment, now, project_scope, query};
+use crate::load::given_on;
 use crate::platform::organizations::CreateRequest;
 use crate::revision::check_etag;
 use crate::{ApiError, AppState};
@@ -65,12 +70,15 @@ const LEFT: [(&str, &str); 3] = [
 ];
 const OPERATIONS: &str = "operations";
 
-/// All that `iam` holds of the organization `org`, each with what is there before the object's
-/// path: its identity providers, the role bindings on it and in it, and the names of its deleted
-/// providers. It keeps no organization from being deleted, and goes after it as the rows of
-/// [`LEFT`] do. Written out for the scan of what the serving program touches
-/// (`crates/torngatd/tests/store_sides.rs`).
-fn access_of(org: &Name) -> Result<Vec<(Prefix, &'static str)>, ApiError> {
+/// What `iam` holds of `of`, each with what is there before the object's path. Of a project the
+/// role bindings on it; of an organization everything: its identity providers, the role bindings on
+/// it and in it, and the names of its deleted providers. It keeps no object from being deleted, and
+/// goes after it, before the rows of [`LEFT`]. Written out for the scan of what the serving program
+/// touches (`crates/torngatd/tests/store_sides.rs`).
+fn access_of(of: &Scope) -> Result<Vec<(Prefix, &'static str)>, ApiError> {
+    let Scope::Organization { org } = of else {
+        return Ok(vec![(given_on(of, "bindings")?, "")]);
+    };
     let org = org.as_str();
     let kept = Prefix::new("iam", ["orgs", org]).map(|p| (p, ""));
     let gone = Prefix::new("iam", ["gone", "orgs", org]).map(|p| (p, "gone"));
@@ -167,7 +175,7 @@ pub(crate) async fn delete(
             },
             None => None,
         };
-        let marked = if state.state == Life::Active {
+        let (mark, marked) = if state.state == Life::Active {
             if is_frozen(st, of).await? {
                 // Unless the freeze is of another object, which got the name since.
                 to_delete(st, of, Some(uid)).await?;
@@ -179,23 +187,26 @@ pub(crate) async fn delete(
                 to_delete(st, of, Some(uid)).await?;
                 return Err(not_empty(of, &left));
             }
-            let mark = state_as(of, uid, Life::Deleting(now()))?;
-            let done = write_at(by, of, Some(at), as_asked, vec![mark]).await?;
+            let mark = Life::Deleting(now());
+            let put = vec![state_as(of, uid, mark)?];
+            let done = write_at(by, of, Some(at), as_asked, put).await?;
             log_write(by.principal(), of, uid, "marked for deletion", &done);
             match done {
                 Err(StoreError::ConditionFailed { .. }) => continue,
-                done => done?,
+                done => (mark, done?),
             }
         } else {
-            at
+            (state.state, at)
         };
         // What follows only ends what the mark began, or takes it off. The right to that was proved
         // when the mark was made, also where an earlier delete made it.
         let by = by.finishing();
         let left = what_is_in(st, of).await?;
         if !left.is_empty() {
-            put_back(st, &by, of, uid, marked, NOT_EMPTY).await?;
-            return Err(not_empty(of, &left));
+            if put_back(st, &by, of, (uid, mark), marked, NOT_EMPTY).await? {
+                return Err(not_empty(of, &left));
+            }
+            continue;
         }
         let done = end(&by, of, uid, marked).await?;
         log_write(by.principal(), of, uid, "deleted", &done);
@@ -207,16 +218,17 @@ pub(crate) async fn delete(
                 Ok(Deleted { cleanup })
             }
             Err(StoreError::ConditionFailed { .. }) => {
-                let (_, now) = to_delete(st, of, Some(uid)).await?;
-                if now != marked {
+                let (now, _) = to_delete(st, of, Some(uid)).await?;
+                if now.state != mark {
                     // Another delete ended it, or found something in it and put it back.
                     return Err(changed(of));
                 }
-                if is_frozen(st, of).await? {
-                    put_back(st, &by, of, uid, marked, FROZEN).await?;
+                if is_frozen(st, of).await?
+                    && put_back(st, &by, of, (uid, mark), marked, FROZEN).await?
+                {
                     return Err(frozen(of));
                 }
-                // The freeze that refused the write is lifted since.
+                // The freeze that refused the write is lifted since, or a role binding was removed.
                 continue;
             }
             Err(e) => Err(e.into()),
@@ -250,7 +262,7 @@ fn not_empty(of: &Scope, left: &[String]) -> ApiError {
 }
 
 /// The write that makes `state` the state of `of`, whose object has `uid`.
-pub(super) fn state_as(of: &Scope, uid: Uuid, state: Life) -> Result<Operation, ApiError> {
+pub(crate) fn state_as(of: &Scope, uid: Uuid, state: Life) -> Result<Operation, ApiError> {
     let value = StateKey { uid, state }.encode()?;
     let key = state_key(of)?;
     Ok(Operation::Put { key, value })
@@ -261,28 +273,28 @@ const NOT_EMPTY: &str = "active again, as it is not empty";
 const FROZEN: &str = "active again, as it is frozen";
 
 /// Makes `of` active again, on the condition that its state key is still at `marked`: it was not
-/// empty after its mark, or a freeze is on it. `Ok` also when another delete put it back or marked
+/// empty after its mark, or a freeze is on it. Done also when another delete put it back or marked
 /// it again since; one that ended it, or that the name has another object, is [`to_delete`]'s error.
+/// Not done (`false`) when it still has this very `mark`, at another revision: a role binding on it
+/// was removed.
 async fn put_back(
     st: &AppState,
     by: &Authorized,
     of: &Scope,
-    uid: Uuid,
+    (uid, mark): (Uuid, Life),
     marked: u64,
     why: &'static str,
-) -> Result<(), ApiError> {
+) -> Result<bool, ApiError> {
     let active = vec![state_as(of, uid, Life::Active)?];
     let done = write_at(by, of, Some(marked), None, active).await?;
     log_write(by.principal(), of, uid, why, &done);
     match done {
         Err(StoreError::ConditionFailed { .. }) => {
-            to_delete(st, of, Some(uid)).await?;
+            let (now, _) = to_delete(st, of, Some(uid)).await?;
+            Ok(now.state != mark)
         }
-        done => {
-            done?;
-        }
+        done => Ok(done.map(|_| true)?),
     }
-    Ok(())
 }
 
 /// The condition that the record of `of` is still the one whose etag the request sent. `None`:
@@ -392,8 +404,8 @@ pub(super) async fn clear_before_create(st: &AppState, of: &Scope) -> Result<(),
 
 /// Removes what `of` left, now that it is gone: `gone` is an organization's uid and the revision of
 /// its `gone` state key, `None` for a project. The record with an organization's texts goes first,
-/// then the rest of an organization ([`access_of`]), then the rows of [`LEFT`]: by key, whether it
-/// decodes or not, in pages of one transaction, before each of which `more` is asked. Each page is
+/// then what `iam` holds ([`access_of`]), then the rows of [`LEFT`]: by key, whether it decodes or
+/// not, in pages of one transaction, before each of which `more` is asked. Each page is
 /// of one object ([`owner_of`]), on the condition that it is gone: a project, that there is none of
 /// the name (once there is one, the page removes nothing), and an organization, that its state key
 /// is at `gone`'s revision. Whether nothing is left to remove.
@@ -406,10 +418,7 @@ async fn clear(
     if let Some((uid, at)) = gone {
         clear_request(st, of, uid, at).await?;
     }
-    let mut left = match of {
-        Scope::Organization { org } => access_of(org)?,
-        _ => Vec::new(),
-    };
+    let mut left = access_of(of)?;
     for (keyspace, family) in LEFT {
         let prefix = under(keyspace, [vec![family], of.segments()].concat())?;
         left.push((prefix, family));
@@ -514,9 +523,8 @@ mod tests {
 
     /// Every keyspace that the serving program writes, but the platform's, says what a project's
     /// delete does with it: what is there keeps the project from being deleted, or goes with it
-    /// (`ops`: [`LEFT`]), or is the project itself (`tenancy`). What is in `iam` goes with the
-    /// organization ([`access_of`]): a role binding on a project names its uid, so it gives nothing
-    /// in a later one of the name. A new one fails here.
+    /// (`ops`: [`LEFT`], and the role bindings in `iam/orgs`: [`access_of`]), or is the project
+    /// itself (`tenancy`), or is of organizations alone (`iam/gone/orgs`). A new one fails here.
     #[test]
     fn every_serving_keyspace_says_whether_it_holds_project_content() {
         let written = torngat_seam::SERVING_WRITES.allowed.iter().copied();

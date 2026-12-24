@@ -928,9 +928,32 @@ pub fn error_text(http_status: u16, body: &[u8]) -> String {
         _ => http_status.to_string(),
     };
     match e["message"].as_str() {
-        Some(m) => format!("{status}: {m}"),
+        Some(m) => format!("{status}: {m}{}", what_would_do(m, &e["details"][0])),
         None => format!("{status}: unexpected answer"),
     }
+}
+
+/// What a refusal for want of a permission adds to its message: the roles that would do. Where the
+/// message says more than the lack itself, a role was given by who does not hold all of it, and one
+/// of those roles would not do.
+fn what_would_do(message: &str, detail: &Value) -> String {
+    let text = |field: &str| detail[field].as_str().unwrap_or_default();
+    let (permission, on) = (text("permission"), text("resource"));
+    if permission.is_empty() {
+        return String::new();
+    }
+    if message != format!("{permission} is not granted on {on}") {
+        return format!(". Ask somebody who holds all of that role on {on} to give it");
+    }
+    let roles = detail["roles"].as_array().into_iter().flatten();
+    let roles: Vec<_> = roles.filter_map(Value::as_str).collect();
+    if roles.is_empty() {
+        return String::new();
+    }
+    format!(
+        ". One of these roles on {on} would do: {}",
+        roles.join(", ")
+    )
 }
 
 #[cfg(test)]
@@ -1196,5 +1219,20 @@ mod tests {
         let body = br#"{"error":{"code":404,"message":"no such node","status":"NOT_FOUND"}}"#;
         assert_eq!(error_text(404, body), "NOT_FOUND: no such node");
         assert_eq!(error_text(502, b"<html>"), "502: unexpected answer");
+        let lacks =
+            br#"{"error":{"message":"x is not granted on orgs/acme","status":"PERMISSION_DENIED",
+            "details":[{"permission":"x","resource":"orgs/acme","roles":["editor","admin"]}]}}"#;
+        let want = "PERMISSION_DENIED: x is not granted on orgs/acme. \
+                    One of these roles on orgs/acme would do: editor, admin";
+        assert_eq!(error_text(403, lacks), want);
+        // Who gives a role lacks something of it: a role with that one permission would not do.
+        let why =
+            "the role admin is given only by who holds all of it: x is not granted on orgs/acme";
+        let mut given: Value = serde_json::from_slice(lacks).unwrap();
+        given["error"]["message"] = why.into();
+        let want = format!(
+            "PERMISSION_DENIED: {why}. Ask somebody who holds all of that role on orgs/acme to give it"
+        );
+        assert_eq!(error_text(403, given.to_string().as_bytes()), want);
     }
 }

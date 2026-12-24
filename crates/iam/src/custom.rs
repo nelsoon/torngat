@@ -80,7 +80,8 @@ pub struct Custom {
     pub inactive: BTreeSet<String>,
 }
 
-/// The version of [`StoredRole`]'s format: `1`, and no other is read.
+/// The version of the format of a [`StoredRole`] and of a [`crate::BindingRecord`]: `1`, and no
+/// other is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "u32", into = "u32")]
 pub struct Format;
@@ -266,14 +267,14 @@ fn decode_with<'a>(
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use torngat_api::iam::{NodeKind, RoleBinding};
+    use torngat_api::iam::NodeKind;
     use torngat_api::tenancy::{State, StateKey};
 
     use super::*;
     use crate::decide::first_lacking_implied;
     use crate::{
-        Catalogue, Class, Facts, Give, NodeFacts, Outcome, Owner, Provider, StoredBinding, User,
-        Who, decide, may_give_role,
+        BindingRecord, Catalogue, Class, Facts, Give, NodeFacts, Outcome, Owner, Provider,
+        StoredBinding, User, Who, decide, may_give_role,
     };
 
     const SPLIT: Permission = Permission::ComputeInstancesUpdate;
@@ -298,13 +299,13 @@ mod tests {
         let (acme, corp) = (Uuid::from_u128(1), Uuid::from_u128(2));
         let id = Uuid::from_u128(3);
         let grant = format!(
-            r#"{{"metadata":{{"uid":"{id}","node":{{"kind":"organization","org":"acme"}},"node_uid":"{acme}","create_time":"2026-12-22T10:00:00Z","created_by":"laptop","origin":"direct"}},"spec":{{"role":"ops","role_owner":"organization","role_uid":"{}","principal":{{"kind":"user","provider":"corp","provider_uid":"{corp}","id":"ann"}}}}}}"#,
+            r#"{{"v":1,"uid":"{id}","node":{{"kind":"organization","org":"acme"}},"node_uid":"{acme}","create_time":"2026-12-22T10:00:00Z","created_by":"laptop","origin":"direct","role":"ops","role_owner":"organization","role_uid":"{}","principal":{{"kind":"user","provider":"corp","provider_uid":"{corp}","id":"ann"}}}}"#,
             Uuid::from_u128(7)
         );
-        let grant: RoleBinding = serde_json::from_str(&grant).unwrap();
+        let grant: BindingRecord = serde_json::from_str(&grant).unwrap();
         let facts = Facts {
             chain: vec![NodeFacts {
-                node: grant.metadata.node.clone(),
+                node: grant.node.clone(),
                 parent: None,
                 state: Some(StateKey {
                     uid: acme,

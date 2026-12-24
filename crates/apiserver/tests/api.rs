@@ -8219,6 +8219,60 @@ async fn a_change_of_an_identity_provider_is_logged() {
     e.store.shutdown().await.unwrap();
 }
 
+/// Each role given or taken away is logged once, with who did it, the role, whom it is for and the
+/// node it is on. What is refused is not, and neither is anything of one that cannot be read.
+#[tokio::test]
+async fn a_role_given_and_taken_away_is_logged() {
+    let e = env().await;
+    let logs = LogCapture::start();
+    let provider = json!({"spec": {"issuer": "https://idp.example", "audiences": ["a"]}});
+    let new = "/v1/orgs/acme/identityProviders?identity_provider_id=corp";
+    let (s, v) = call(&e.app, "POST", new, Some(provider), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let all = "/v1/orgs/acme/roleBindings";
+    // A line break is refused in an identifier; a quote is escaped in the log.
+    let group = json!({"kind": "group", "provider": "corp", "id": "a \"b\""});
+    let give = json!({"spec": {"role": "viewer", "principal": group}});
+    let (s, made) = call(&e.app, "POST", all, Some(give.clone()), true).await;
+    assert_eq!(s, StatusCode::OK, "{made}");
+    let (s, v) = call(&e.app, "POST", all, Some(give), true).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let text = |v: &Value| v.as_str().unwrap().to_owned();
+    let id = text(&made["metadata"]["uid"]);
+    let org = text(&made["metadata"]["node_uid"]);
+    let damaged = torngat_store::Key::new("iam", "orgs/acme/bindings/x".split('/')).unwrap();
+    let any = torngat_store::Precondition::None;
+    let put = e.store.put(damaged, b"Secret".to_vec(), any);
+    put.await.unwrap();
+    for (id, want) in [
+        (&*id, StatusCode::OK),
+        (&*id, StatusCode::NOT_FOUND),
+        ("x", StatusCode::OK),
+    ] {
+        let (s, v) = call(&e.app, "DELETE", &format!("{all}/{id}"), None, true).await;
+        assert_eq!(s, want, "{id}: {v}");
+    }
+    let log = logs.text();
+    let at = |l: &str| l.find("role binding").map(|at| l[at..].to_owned());
+    let lines: Vec<String> = log.lines().filter_map(at).collect();
+    let what = format!(r#"viewer to group "a \"b\"" of corp on {org}, Direct"#);
+    let object = format!("object=orgs/acme/roleBindings/{id} uid={id} by_name=test");
+    let nil = uuid::Uuid::nil();
+    assert_eq!(
+        lines,
+        [
+            format!("role binding created: {what} {object}"),
+            format!("role binding removed: {what} {object}"),
+            format!(
+                "role binding removed: one that cannot be read \
+                 object=orgs/acme/roleBindings/x uid={nil} by_name=test"
+            ),
+        ]
+    );
+    assert!(!log.contains("Secret"), "{log}");
+    e.store.shutdown().await.unwrap();
+}
+
 /// #174, first half: the log lines of a change of a node's target host version, of its role
 /// `compute`, and of the end of a role removal's wait name the administrator key that made it
 /// (`by_name`, its label in the store). The host target's line, which named no key before, gets the

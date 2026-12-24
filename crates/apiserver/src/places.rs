@@ -342,6 +342,12 @@ impl Places {
         self.lock().denied.add(&self.0.bounds, principal);
     }
 
+    /// The refusals counted since the last line of the log.
+    #[cfg(test)]
+    pub(crate) fn denied_so_far(&self) -> u64 {
+        self.lock().denied.in_all
+    }
+
     /// Logs, for as long as it is polled, one line for each [`LOG_EVERY`] in which something was
     /// held back or a peak passed half its bound, and one for each in which a request lacked a
     /// permission: never one per request.

@@ -1,0 +1,122 @@
+//! A role binding as it is stored. A binding only ever gives, so one that cannot be read gives
+//! nothing and is passed over alone ([`crate::standing`]); the id in its key still revokes it.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use time::OffsetDateTime;
+use torngat_api::iam::{
+    MAX_ROLE_BINDING_RECORD_LEN, Node, Origin, Principal, RoleName, RoleOwner, present,
+};
+use uuid::Uuid;
+
+use crate::Format;
+
+/// A role binding as stored, at-rest format version 1: JSON with these fields and no other. What a
+/// later release adds could narrow what it gives, so it is never left out: such a record is not
+/// read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BindingRecord {
+    pub v: Format,
+    /// The id in its key too.
+    pub uid: Uuid,
+    pub node: Node,
+    /// The uid of the object that had the node's name; absent on the platform alone.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub node_uid: Option<Uuid>,
+    pub role: RoleName,
+    /// Absent for a predefined role.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub role_owner: Option<RoleOwner>,
+    /// Absent for a predefined role.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub role_uid: Option<Uuid>,
+    /// With the uid of the provider's record, or of the account.
+    pub principal: Principal,
+    #[serde(with = "time::serde::rfc3339")]
+    pub create_time: OffsetDateTime,
+    pub created_by: String,
+    pub origin: Origin,
+}
+
+impl BindingRecord {
+    /// The record in `value`; `None` when it is not one that [`Self::encode`] writes, but for the
+    /// order of its fields and the word of an unknown owner.
+    fn decode(value: &[u8]) -> Option<Self> {
+        if value.len() > MAX_ROLE_BINDING_RECORD_LEN {
+            return None;
+        }
+        let record: Self = serde_json::from_slice(value).ok()?;
+        // serde takes other forms too, such as an array of the fields in their order.
+        let mut stored: Value = serde_json::from_slice(value).ok()?;
+        if record.origin == Origin::Other {
+            return None;
+        }
+        if record.role_owner == Some(RoleOwner::Other) {
+            *stored.get_mut("role_owner")? = serde_json::to_value(RoleOwner::Other).ok()?;
+        }
+        (serde_json::to_value(&record).ok()? == stored).then_some(record)
+    }
+
+    /// As stored; `None` when it is not to be: it would be longer than a binding is read, or would
+    /// lose a word this version does not know ([`RoleOwner::Other`], [`Origin::Other`]).
+    pub fn encode(&self) -> Result<Option<Vec<u8>>, serde_json::Error> {
+        let value = serde_json::to_vec(self)?;
+        let kept = self.role_owner != Some(RoleOwner::Other) && self.origin != Origin::Other;
+        Ok((kept && value.len() <= MAX_ROLE_BINDING_RECORD_LEN).then_some(value))
+    }
+
+    /// Whether both give the same: all that a request says of a binding is equal, so that a node
+    /// needs only one of the two. Every field is named, for a new one to be decided here.
+    pub fn gives_as(&self, other: &Self) -> bool {
+        let Self {
+            v: _,
+            uid: _,
+            node: _,
+            node_uid: _,
+            role,
+            role_owner,
+            role_uid,
+            principal,
+            create_time: _,
+            created_by: _,
+            origin: _,
+        } = self;
+        *role == other.role
+            && *role_owner == other.role_owner
+            && *role_uid == other.role_uid
+            && *principal == other.principal
+    }
+}
+
+/// A role binding as it was read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredBinding {
+    /// The id in its key, which revokes it: there also when the rest cannot be read.
+    pub id: String,
+    /// `None`: it does not decode.
+    pub binding: Option<BindingRecord>,
+}
+
+impl StoredBinding {
+    /// What is stored under the id `id`. That the record states the same id is for
+    /// [`crate::standing`] to say, with all else that makes a binding give nothing.
+    pub fn decode(id: &str, value: &[u8]) -> Self {
+        Self {
+            id: id.to_owned(),
+            binding: BindingRecord::decode(value),
+        }
+    }
+}
