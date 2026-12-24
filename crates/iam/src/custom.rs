@@ -324,10 +324,7 @@ mod tests {
                 uid: corp,
                 disabled: false,
             }],
-            frozen: false,
-            rules: Some(Vec::new()),
-            now: None,
-            answers: Default::default(),
+            frozen: crate::Frozen::No,
         };
         let who = Who::User(User {
             owner: Owner::Organization(acme),

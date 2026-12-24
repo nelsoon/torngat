@@ -107,6 +107,7 @@ impl Permission {
             | Self::PlatformFreezesList
             | Self::PlatformFreezesCreate
             | Self::PlatformFreezesGet
+            | Self::PlatformFreezesUpdate
             | Self::PlatformFreezesLift
             | Self::PlatformNodesList
             | Self::PlatformNodesGet
@@ -241,6 +242,7 @@ platform.identityProviders.delete: PredefinedOnly
 platform.freezes.list: Open
 platform.freezes.create: Open
 platform.freezes.get: Open
+platform.freezes.update: Open
 platform.freezes.lift: Open
 platform.nodes.list: Open
 platform.nodes.get: Open

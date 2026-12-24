@@ -94,18 +94,20 @@ pub struct Facts {
     pub chain: Vec<NodeFacts>,
     /// The identity providers of the first node of the chain, the organization or the platform.
     pub providers: Vec<Provider>,
-    /// Whether the operator froze a node of the chain, by a record that can be read or not.
-    pub frozen: bool,
-    /// Every deny rule stored for that organization, those on its projects and one that does not
-    /// decode too. `None`: they were not read, which is not that there are none: nobody they could
-    /// be about is allowed anything.
-    pub rules: Option<Vec<StoredDenyRule>>,
-    /// The time the decision is made at. `None`: none was given, and what needs it must be an error,
-    /// never an allow. Nothing here needs it yet (#559): a formula does, and is answered elsewhere.
-    pub now: Option<OffsetDateTime>,
-    /// Whether each of the formulas that [`formulas_asked`] names is true, for the node asked about,
-    /// with its tags and at `now`. One that is not here has no answer, which is not that it is false.
-    pub answers: BTreeMap<Formula, bool>,
+    /// What the operator froze of the chain.
+    pub frozen: Frozen,
+}
+
+/// What the freezes on a chain refuse, by records that can be read or not.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Frozen {
+    /// None is on it.
+    #[default]
+    No,
+    /// Every one of them allows deletes.
+    ExceptDeletes,
+    /// One refuses deletes, or cannot be read.
+    Whole,
 }
 
 /// One node of a chain.
@@ -690,14 +692,16 @@ impl Steps {
             Who::Key => Outcome::Allow { by: By::AdminKey },
             Who::User(_) | Who::Account(_) => q.by_binding()?,
         };
-        if !matches!(outcome, Outcome::Allow { .. }) {
-            return Ok(outcome);
-        }
-        if let Some(refused) = q.refused_by(&rules)? {
-            return Ok(refused);
-        }
-        let stays = !q.facts.frozen || q.permission.under_a_freeze() == UnderFreeze::Stays;
-        Ok(if stays { outcome } else { Outcome::Frozen })
+        let stays = match (q.facts.frozen, q.permission.under_a_freeze()) {
+            (Frozen::No, _)
+            | (_, UnderFreeze::Stays)
+            | (Frozen::ExceptDeletes, UnderFreeze::RefusedUnlessDeletes) => true,
+            (Frozen::ExceptDeletes | Frozen::Whole, _) => false,
+        };
+        Ok(match outcome {
+            Outcome::Allow { .. } if !stays => Outcome::Frozen,
+            outcome => outcome,
+        })
     }
 }
 
@@ -928,10 +932,7 @@ mod tests {
                 uid: provider_uid,
                 disabled: false,
             }],
-            frozen: false,
-            rules: Some(Vec::new()),
-            now: None,
-            answers: BTreeMap::new(),
+            frozen: Frozen::No,
         };
         let ask = |who| {
             let outcome = Steps { deny, ceiling }.decide(&Question {

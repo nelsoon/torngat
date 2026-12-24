@@ -10,6 +10,9 @@ pub enum UnderFreeze {
     Stays,
     /// Refused to every caller, the administrator's key included.
     Refused,
+    /// Refused to every caller too, unless every freeze on it allows deletes: it removes what is in
+    /// an organization or project.
+    RefusedUnlessDeletes,
     /// It is asked on the platform alone, where there is no freeze: what the operator does, the lift
     /// of a freeze too. On an organization or a project it would be refused.
     Platform,
@@ -46,36 +49,25 @@ impl Permission {
             | Self::IamDenyRulesGet => UnderFreeze::Stays,
             Self::ComputeInstancesCreate
             | Self::ComputeInstancesUpdate
-            | Self::ComputeInstancesDelete
             | Self::ComputeImagesCreate
             | Self::ComputeImagesUpdate
-            | Self::ComputeImagesDelete
             | Self::ComputeImagesUpload
             | Self::StorageVolumesCreate
             | Self::StorageVolumesUpdate
-            | Self::StorageVolumesDelete
             | Self::NetworkNetworksCreate
             | Self::NetworkNetworksUpdate
-            | Self::NetworkNetworksDelete
             | Self::TenancyOrganizationsUpdate
             | Self::TenancyConstraintsUpdate
             | Self::TenancyProjectsCreate
             | Self::TenancyProjectsUpdate
-            | Self::TenancyProjectsDelete
             | Self::IamProvidersCreate
             | Self::IamProvidersUpdate
-            | Self::IamProvidersDelete
-            | Self::IamRoleBindingsCreate
-            | Self::IamRoleBindingsDelete
-            | Self::IamRolesCreate
-            | Self::IamRolesUpdate
-            | Self::IamRolesDelete
-            | Self::IamDenyRulesCreate
-            | Self::IamDenyRulesDelete
-            | Self::IamTagKeysCreate
-            | Self::IamTagKeysDelete
-            | Self::IamTagBindingsCreate
-            | Self::IamTagBindingsDelete => UnderFreeze::Refused,
+            | Self::IamProvidersDelete => UnderFreeze::Refused,
+            Self::ComputeInstancesDelete
+            | Self::ComputeImagesDelete
+            | Self::StorageVolumesDelete
+            | Self::NetworkNetworksDelete
+            | Self::TenancyProjectsDelete => UnderFreeze::RefusedUnlessDeletes,
             Self::PlatformOrganizationsList
             | Self::PlatformOrganizationsCreate
             | Self::PlatformOrganizationsGet
@@ -88,6 +80,7 @@ impl Permission {
             | Self::PlatformFreezesList
             | Self::PlatformFreezesCreate
             | Self::PlatformFreezesGet
+            | Self::PlatformFreezesUpdate
             | Self::PlatformFreezesLift
             | Self::PlatformNodesList
             | Self::PlatformNodesGet
@@ -172,25 +165,25 @@ compute.instances.list: Stays
 compute.instances.create: Refused
 compute.instances.get: Stays
 compute.instances.update: Refused
-compute.instances.delete: Refused
+compute.instances.delete: RefusedUnlessDeletes
 compute.instances.openConsole: Stays
 compute.instances.readConsoleOutput: Stays
 compute.images.list: Stays
 compute.images.create: Refused
 compute.images.get: Stays
 compute.images.update: Refused
-compute.images.delete: Refused
+compute.images.delete: RefusedUnlessDeletes
 compute.images.upload: Refused
 storage.volumes.list: Stays
 storage.volumes.create: Refused
 storage.volumes.get: Stays
 storage.volumes.update: Refused
-storage.volumes.delete: Refused
+storage.volumes.delete: RefusedUnlessDeletes
 network.networks.list: Stays
 network.networks.create: Refused
 network.networks.get: Stays
 network.networks.update: Refused
-network.networks.delete: Refused
+network.networks.delete: RefusedUnlessDeletes
 ops.operations.get: Stays
 tenancy.organizations.get: Stays
 tenancy.organizations.update: Refused
@@ -198,9 +191,7 @@ tenancy.projects.list: Stays
 tenancy.projects.create: Refused
 tenancy.projects.get: Stays
 tenancy.projects.update: Refused
-tenancy.projects.delete: Refused
-tenancy.constraints.get: Stays
-tenancy.constraints.update: Refused
+tenancy.projects.delete: RefusedUnlessDeletes
 tenancy.freezes.list: Stays
 iam.providers.list: Stays
 iam.providers.create: Refused

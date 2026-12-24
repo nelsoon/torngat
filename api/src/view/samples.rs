@@ -18,18 +18,9 @@ use crate::compute::{
     BootDisk, Capability, DiskRef, ImageRef, Instance, InstancePhase, InstanceSpec, InstanceStatus,
     PowerState, Runtime,
 };
-use crate::constraints::{
-    ComputeConstraints, Constraints, ConstraintsSpec, MaxInstance, NetworkConstraints,
-    ProjectImages, StorageConstraints,
-};
-use crate::deny::{
-    DenyPrincipal, DenyRule, DenyRuleMeta, DenyRuleState, DenyRuleStatus, NewDenyRuleSpec,
-    PermissionSet,
-};
-use crate::freeze::{ENFORCED, Freeze, FreezeDeletes, FreezeLevel, FrozenInstances, Lifted};
-use crate::iam::{
-    AccountOwner, AccountRef, Identity, Node, NodeKind, NotApplied, Origin, Policy, Principal,
-    Role, RoleBinding, RoleBindingMeta, RoleBindingSpec, RoleBindingStatus, RoleName, RoleOwner,
+use crate::freeze::{
+    ENFORCED, Freeze, FreezeChange, FreezeDeletes, FreezeLevel, FreezeTerms, FrozenInstances,
+    Lifted,
 };
 use crate::identity::{
     IdentityProvider, IdentityProviderSpec, IdentityProviderStatus, SubjectClaim, TokenAlgorithm,
@@ -386,6 +377,14 @@ pub const FREEZE_SHOWN: &[&str] = &[
 
 pub const FREEZE_HIDDEN: &[&str] = &[
     "by",
+    "changes[].by",
+    "changes[].from.deletes",
+    "changes[].from.level",
+    "changes[].reason",
+    "changes[].time",
+    "changes[].to.deletes",
+    "changes[].to.level",
+    "etag",
     "instances.nodes[]",
     "instances.not_placed",
     "instances.not_reported_stopped",
@@ -761,6 +760,20 @@ pub fn freeze() -> Freeze {
         note: Some("marker-message".to_owned()),
         by: Some("marker-node".to_owned()),
         time: Some(time(4)),
+        changes: vec![FreezeChange {
+            by: "marker-node".to_owned(),
+            time: time(5),
+            reason: "marker-message".to_owned(),
+            from: FreezeTerms {
+                level: FreezeLevel::Stopped,
+                deletes: FreezeDeletes::Allowed,
+            },
+            to: FreezeTerms {
+                level: FreezeLevel::Stopped,
+                deletes: FreezeDeletes::Refused,
+            },
+        }],
+        etag: serde_json::from_str(r#""opaque""#).ok(),
         lifted: Some(Lifted {
             by: "marker-node".to_owned(),
             time: time(5),

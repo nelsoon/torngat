@@ -1434,6 +1434,13 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         platform(PlatformFreezesGet),
         platform_freezes::get_freeze,
     )
+    .add(
+        Patch,
+        FREEZE,
+        Security,
+        platform(PlatformFreezesUpdate),
+        platform_freezes::change_freeze,
+    )
     // `{id}:lift`, the one custom method: any other is `404`.
     .add(
         Post,
@@ -2545,6 +2552,7 @@ GET /v1/platform/freezes platform.freezes.list
 POST /v1/platform/freezes platform.freezes.create
 POST /v1/platform/freezes:lift platform.freezes.lift
 GET /v1/platform/freezes/{id} platform.freezes.get
+PATCH /v1/platform/freezes/{id} platform.freezes.update
 POST /v1/platform/freezes/{id} platform.freezes.lift
 GET /v1/orgs/{org}/freezes tenancy.freezes.list
 GET /v1/orgs/{org}/identityProviders iam.providers.list
@@ -2767,10 +2775,7 @@ GET /v1/orgs/{org}/catalog/networks/{network} tenancy.organizations.get
             Facts {
                 chain,
                 providers,
-                frozen: false,
-                rules: Some(Vec::new()),
-                now: None,
-                answers: Default::default(),
+                frozen: torngat_iam::Frozen::No,
             }
         };
         let ann = Who::User(User {
@@ -2822,6 +2827,7 @@ GET /v1/platform/freezes: platform.viewer, platform.admin
 POST /v1/platform/freezes: platform.admin
 POST /v1/platform/freezes:lift: platform.admin
 GET /v1/platform/freezes/{id}: platform.viewer, platform.admin
+PATCH /v1/platform/freezes/{id}: platform.admin
 POST /v1/platform/freezes/{id}: platform.admin
 GET /v1/orgs/{org}/freezes: viewer, editor, admin, auditor
 GET /v1/orgs/{org}/identityProviders: admin, auditor

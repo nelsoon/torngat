@@ -290,6 +290,7 @@ fn predefined_roles() -> [Role; 6] {
         P::PlatformIdentityProvidersUpdate,
         P::PlatformIdentityProvidersDelete,
         P::PlatformFreezesCreate,
+        P::PlatformFreezesUpdate,
         P::PlatformFreezesLift,
         // Not the viewer's (owner's decision Q652 a): it names every project's objects.
         P::PlatformPlacementList,

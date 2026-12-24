@@ -2,13 +2,15 @@
 //! `holds/orgs/<org>` or `holds/orgs/<org>/projects/<project>`, never a change of what the
 //! customer asked for. While the record is there, no instance under its scope is placed or
 //! started, and its node stops those that run; the API refuses the customer's changes, and an
-//! instance being deleted is not removed. Here, because the controller and the API server
+//! instance being deleted is not removed, unless the record allows deletes. Here, because the controller and the API server
 //! both name it; it is no part of the public API (`api/`).
 //!
 //! At-rest format, version 1: JSON
-//! `{"v":1,"uid":"<uuid>","node_uid":"<uuid>","level":"stopped","deletes":"refused",
-//! "reason":"<1..500 bytes>","by":"<1..1024 bytes>","time":"<RFC 3339>","changes":[]}`, no other
-//! field, at most [`MAX_HOLD_BYTES`]. `node_uid` is the id of the organization or project frozen.
+//! `{"v":1,"uid":"<uuid>","node_uid":"<uuid>","level":"stopped",
+//! "deletes":"refused|allowed","reason":"<1..500 bytes>","by":"<1..1024 bytes>","time":"<RFC 3339>","changes":[..]}`, no
+//! other field, at most [`MAX_HOLD_BYTES`]. `node_uid` is the id of the organization or project
+//! frozen. `changes` has one entry for each later change ([`Change`]), the first one first; what the
+//! record itself says is what the last one made of it.
 //!
 //! **What freezes is the record's key, not its content** ([`Frozen`]): a record of another
 //! version, one that does not decode or one over a bound freezes the scope its key names all the
@@ -43,6 +45,9 @@ pub const MAX_HOLD_BYTES: usize = 16 << 10;
 /// Longest reason, in bytes.
 pub const MAX_REASON_BYTES: usize = torngat_api::freeze::MAX_REASON_BYTES;
 
+/// Most changes of one freeze.
+pub const MAX_CHANGES: usize = torngat_api::freeze::MAX_CHANGES;
+
 /// Longest name of who froze it, or lifted it, in bytes.
 pub const MAX_BY_BYTES: usize = 1 << 10;
 
@@ -70,11 +75,33 @@ pub struct Hold {
     pub by: String,
     #[serde(with = "time::serde::rfc3339")]
     pub time: OffsetDateTime,
-    /// Its later changes, kept as read: nothing writes one yet.
+    /// Its later changes ([`Change`]), kept as read: one that does not decode leaves the freeze
+    /// readable, so that it can be lifted by its id.
     pub changes: Vec<serde_json::Value>,
     /// Its end; only in a record under [`ended_prefix`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifted: Option<Lifted>,
+}
+
+/// One entry of [`Hold::changes`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Change {
+    /// Who changed it.
+    pub by: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub time: OffsetDateTime,
+    pub reason: String,
+    pub from: Terms,
+    pub to: Terms,
+}
+
+/// What a freeze says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Terms {
+    pub level: Level,
+    pub deletes: Deletes,
 }
 
 /// The end of a freeze.
@@ -120,6 +147,8 @@ pub enum Level {
 #[serde(rename_all = "snake_case")]
 pub enum Deletes {
     Refused,
+    /// What is in it, not the organization or project frozen itself.
+    Allowed,
 }
 
 /// A record of another version, one that does not decode, or one out of its bounds.
@@ -147,6 +176,32 @@ impl Hold {
             ));
         }
         Ok(bytes)
+    }
+
+    /// What it says now.
+    pub fn terms(&self) -> Terms {
+        Terms {
+            level: self.level,
+            deletes: self.deletes,
+        }
+    }
+
+    /// Whether what is in what it freezes may be deleted.
+    pub fn allows_deletes(&self) -> bool {
+        self.deletes == Deletes::Allowed
+    }
+
+    /// Whether it has no more changes than it may, and room left for the longest end that a lift
+    /// can write.
+    pub fn can_still_end(&self) -> bool {
+        let mut ended = self.clone();
+        // The characters that JSON writes longest: a reason has no control character.
+        ended.lifted = Some(Lifted {
+            by: "\u{1}".repeat(MAX_BY_BYTES),
+            time: self.time,
+            reason: "\"".repeat(MAX_REASON_BYTES),
+        });
+        self.changes.len() <= MAX_CHANGES && ended.encode().is_ok()
     }
 
     fn in_bounds(&self) -> bool {
@@ -469,7 +524,7 @@ mod tests {
         for bad in [
             with(r#""v":1"#, r#""v":2"#),
             with(r#""stopped""#, r#""paused""#),
-            with(r#""refused""#, r#""allowed""#),
+            with(r#""refused""#, r#""all""#),
             with(r#""changes":[]"#, r#""changes":[],"more":1"#),
             with("unpaid since October", ""),
             with("unpaid since October", &"x".repeat(MAX_REASON_BYTES + 1)),
@@ -483,6 +538,61 @@ mod tests {
         let longest = with("unpaid since October", &"x".repeat(MAX_REASON_BYTES))
             .replace("admin:ops", &"y".repeat(MAX_BY_BYTES));
         assert!(Hold::decode(longest.as_bytes()).is_ok());
+    }
+
+    /// A changed freeze, version 1, byte for byte. Added, never edited.
+    #[test]
+    fn the_changed_freeze_known_answer() {
+        let entry = r#"{"by":"admin:ops","time":"2026-12-23T10:00:00Z","reason":"cleaning up","from":{"level":"stopped","deletes":"refused"},"to":{"level":"stopped","deletes":"allowed"}}"#;
+        let v1 = String::from_utf8(V1.to_vec()).unwrap();
+        let bytes = v1
+            .replace(r#""deletes":"refused""#, r#""deletes":"allowed""#)
+            .replace(r#""changes":[]"#, &format!(r#""changes":[{entry}]"#));
+        let before = Hold::decode(V1).unwrap();
+        let mut hold = before.clone();
+        hold.deletes = Deletes::Allowed;
+        let change = Change {
+            by: "admin:ops".into(),
+            time: OffsetDateTime::from_unix_timestamp(1_798_020_000).unwrap(),
+            reason: "cleaning up".into(),
+            from: before.terms(),
+            to: hold.terms(),
+        };
+        assert_eq!(serde_json::to_string(&change).unwrap(), entry);
+        assert_eq!(serde_json::from_str::<Change>(entry).unwrap(), change);
+        hold.changes = vec![serde_json::to_value(&change).unwrap()];
+        assert_eq!(Hold::decode(bytes.as_bytes()), Ok(hold.clone()));
+        assert_eq!(Hold::decode(&hold.encode().unwrap()), Ok(hold.clone()));
+        assert!(hold.allows_deletes() && !before.allows_deletes());
+    }
+
+    /// A freeze has no more changes than the most, and none that leaves its lift no room.
+    #[test]
+    fn a_changed_freeze_keeps_room_for_its_end() {
+        for (by, reason, all) in [(9, 100, true), (700, MAX_REASON_BYTES, false)] {
+            let mut hold = Hold::decode(V1).unwrap();
+            let change = Change {
+                by: "b".repeat(by),
+                time: hold.time,
+                reason: "r".repeat(reason),
+                from: hold.terms(),
+                to: hold.terms(),
+            };
+            let change = serde_json::to_value(change).unwrap();
+            while hold.can_still_end() {
+                hold.changes.push(change.clone());
+            }
+            hold.changes.pop();
+            let taken = hold.changes.len();
+            assert!(taken > 0 && taken <= MAX_CHANGES, "{taken}");
+            assert_eq!(taken == MAX_CHANGES, all, "{taken}");
+            hold.lifted = Some(Lifted {
+                by: "\u{1}".repeat(MAX_BY_BYTES),
+                time: hold.time,
+                reason: "\"".repeat(MAX_REASON_BYTES),
+            });
+            assert!(hold.encode().is_ok());
+        }
     }
 
     /// What cannot be read again is not written: a record that no lift by its id finds would stay.

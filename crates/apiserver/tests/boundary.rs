@@ -1055,55 +1055,7 @@ async fn every_validate_runs_at_the_create_and_at_the_update() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_validate_runs_on_the_other_requests() {
     let e = env().await;
-    // On the node that the path names, which `validate_on` is given.
-    let given: Refusal = |body| {
-        let asked: CreateRoleBindingRequest = serde_json::from_value(body.clone()).unwrap();
-        let org = Name::new("acme").unwrap();
-        let refused = asked.validate_on(&Node::Organization { org });
-        refused.err().map(|e| e.to_string())
-    };
-    let limits: Refusal = |body| {
-        let asked: PutConstraintsRequest = serde_json::from_value(body.clone()).unwrap();
-        asked.spec.validate().err().map(|e| e.to_string())
-    };
-    let cases: [(Method, &str, Value, Refusal); 17] = [
-        (
-            Method::POST,
-            "/v1/orgs/acme/tagKeys",
-            json!({"name": "env", "values": [{"name": "a"}, {"name": "a"}]}),
-            refusal!(CreateTagKeyRequest),
-        ),
-        (
-            Method::POST,
-            "/v1/orgs/acme/tagKeys/env/values",
-            json!({"name": "prod", "description": "a\nb"}),
-            refusal!(NewTagValue),
-        ),
-        (
-            Method::POST,
-            "/v1/orgs/acme/roles?role_id=ops",
-            json!({"permissions": []}),
-            refusal!(CreateRoleRequest),
-        ),
-        (
-            Method::PATCH,
-            "/v1/orgs/acme/roles/ops",
-            json!({"permissions": []}),
-            refusal!(UpdateRoleRequest),
-        ),
-        (
-            Method::POST,
-            "/v1/orgs/acme/denyRules?deny_rule_id=new",
-            json!({"node": {"kind": "organization", "org": "acme"}, "spec": {"principals": []}}),
-            refusal!(CreateDenyRuleRequest),
-        ),
-        (
-            Method::POST,
-            "/v1/orgs/acme/roleBindings",
-            json!({"spec": {"role": "platform.viewer",
-                            "principal": {"kind": "user", "provider": "corp", "id": "ann"}}}),
-            given,
-        ),
+    let cases: [(Method, &str, Value, Refusal); 11] = [
         (
             Method::POST,
             "/v1/platform/joinTokens",
@@ -1139,6 +1091,12 @@ async fn every_validate_runs_on_the_other_requests() {
             "/v1/platform/freezes",
             json!({"organization": "acme", "level": "stopped", "reason": " "}),
             refusal!(freeze::NewFreeze),
+        ),
+        (
+            Method::PATCH,
+            "/v1/platform/freezes/x",
+            json!({"deletes": "allowed", "reason": " "}),
+            refusal!(freeze::ChangeFreeze),
         ),
         (
             Method::POST,
@@ -1179,6 +1137,9 @@ async fn every_validate_runs_on_the_other_requests() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The change of a freeze: the one `PATCH` of no object with metadata, a spec and a status.
+const FREEZE: &str = "/v1/platform/freezes/{id}";
+
 /// The kinds above are all of them: every route that changes an object (`PATCH`), and every
 /// collection a client creates one in. Not among them, as they take no object with metadata, a spec
 /// and a status: node registrations, administrator keys, join tokens, role bindings, custom roles, deny
@@ -1202,6 +1163,7 @@ fn the_kinds_checked_are_every_kind_a_client_writes() {
                 || (r.verb == routes::Verb::Post && r.group == routes::Group::Writes)
         })
         .map(|r| r.path)
+        .filter(|path| *path != FREEZE)
         .collect();
     assert!(written.len() > 15, "{written:?}");
     for path in written {

@@ -35,6 +35,14 @@ impl Env {
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 
+    /// Makes the freeze `freeze` say `deletes`, as the operator does.
+    async fn say(&self, freeze: &str, deletes: &str) {
+        let uri = format!("{FREEZES}/{freeze}");
+        let body = json!({"deletes": deletes, "reason": "cleaning up"});
+        let (status, _, body) = self.call(Roles::default(), "PATCH", &uri, body).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
     async fn everything(&self) -> Vec<(Key, torngat_store::Versioned)> {
         self.store.export().await.unwrap()
     }
@@ -527,106 +535,120 @@ async fn a_frozen_thing_is_not_deleted() {
     }
 }
 
-/// The platform's own organization (#553) is frozen as any other: the administrator's key, the only
-/// way in, is refused its changes there, and still freezes and lifts, on the platform's routes. Its
-/// delete is no freeze's to refuse: it never passes, frozen or not. Asked of the operators' side, which
-/// alone serves it.
+/// A freeze that allows deletes lets those through, of whoever may make them, and nothing else. With
+/// another over the same thing that refuses them, or that cannot be read, they are refused, and the
+/// refusal names that one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn the_platform_organization_is_frozen_as_any_other() {
-    const SYSTEM: &str = "/v1/platform/organizations/system";
-    const NEW: &str = "/v1/orgs/system/projects?project_id=tools";
-    let e = Env::new().await;
-    let made = crate::ensure_platform_organization(&e.store).await;
-    assert_eq!(made.unwrap(), crate::PlatformOrganization::Made);
-    let system = Scope::Organization {
-        org: Name::new("system").unwrap(),
-    };
-    let new = json!({"spec": {}});
-    let call = async |method: &str, uri: &str, body: Value| {
-        let (side, key) = (Some(Side::Platform), Roles::default());
-        e.call_on(side, true, key, method, uri, body).await
-    };
-    let (status, _, body) = call("POST", NEW, new.clone()).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    let undeleted = async || {
-        let (status, _, body) = call("DELETE", SYSTEM, json!({})).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-        let own = "orgs/system is the platform's own organization";
-        assert!(body.contains(own), "{body}");
-    };
-    undeleted().await;
-
-    let freeze = e.freeze(&system).await;
-    let before = e.everything().await;
-    for (method, uri, body) in [
-        ("POST", "/v1/orgs/system/projects?project_id=more", new),
-        ("PATCH", "/v1/orgs/system", labels()),
-        (
-            "POST",
-            "/v1/orgs/system/projects/tools/networks?network_id=n1",
-            network(),
-        ),
-        (
-            "DELETE",
-            "/v1/orgs/system/projects/tools/networks/n1",
-            json!({}),
-        ),
+async fn a_freeze_that_allows_deletes_lets_only_those_through() {
+    for (on, other, other_key) in [
+        (web(), org(), "holds/orgs/acme"),
+        (org(), web(), "holds/orgs/acme/projects/web"),
     ] {
-        let (status, _, told) = call(method, uri, body).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {told}");
-        assert!(told.contains("FROZEN"), "{uri}: {told}");
-    }
-    undeleted().await;
-    assert_eq!(e.everything().await, before);
-    let (status, _, body) = call("GET", "/v1/orgs/system/projects/tools", json!({})).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-
-    e.lift(&freeze).await;
-    let (status, _, body) = call("PATCH", "/v1/orgs/system", labels()).await;
-    assert_eq!(status, StatusCode::OK, "{body}");
-    e.store.shutdown().await.unwrap();
-}
-
-/// #553: which side serves an organization is said before its freeze. On the customers' side a freeze
-/// of the platform's own organization changes no answer, also on the one change that passes a freeze;
-/// on the operators' side a freeze of a customer's changes none. Nobody is told of it there, not the
-/// administrator's key either, which on the customers' side is told where the organization is.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_side_tells_of_no_freeze_of_an_organization_it_does_not_serve() {
-    const STOP: &str = "/v1/orgs/{org}/identityProviders/corp:disable";
-    let e = Env::filled().await;
-    crate::ensure_platform_organization(&e.store).await.unwrap();
-    e.grant(&org(), "admin", "ada").await;
-    let table = routes::table();
-    let on_an_org = table.routes().iter();
-    let on_an_org = on_an_org.filter(|r| r.path.starts_with("/v1/orgs/{org}"));
-    let mut asked: Vec<_> = on_an_org.map(|r| (r.verb.method(), r.path)).collect();
-    asked.push((axum::http::Method::POST, STOP));
-    assert!(asked.len() > 20, "{}", asked.len());
-    let ask = async || {
-        let mut told = Vec::new();
-        for (side, org) in [(Side::Tenant, "system"), (Side::Platform, "acme")] {
-            for (method, path) in &asked {
-                let uri = path.replace("{org}", org).replace("{project}", "web");
-                let uri = uri.replace(['{', '}'], "");
-                let (only, method) = (Some(side), method.as_str());
-                let by_key = Roles::default();
-                let by_key = e.call_on(only, true, by_key, method, &uri, json!({})).await;
-                assert_eq!(by_key.0, StatusCode::NOT_FOUND, "{method} {uri}");
-                let elsewhere = by_key.2.contains("under the name platform.torngat");
-                assert_eq!(elsewhere, side == Side::Tenant, "{uri}: {}", by_key.2);
-                told.push(by_key);
-                for who in [e.user("ada"), As::operator("olga")] {
-                    told.push(e.call_on(only, true, who, method, &uri, json!({})).await);
+        let e = Env::filled().await;
+        e.grant(&org(), "admin", "ann").await;
+        e.grant(&org(), "viewer", "vera").await;
+        let freeze = e.freeze(&on).await;
+        e.say(&freeze, "allowed").await;
+        let before = e.values().await;
+        let refused = async |deletes: Option<(&Scope, Option<&str>)>| {
+            for (method, uri, body, _) in in_project() {
+                if method == "DELETE" && deletes.is_none() {
+                    let status = e.call(e.user("vera"), method, uri, body).await.0;
+                    assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+                    continue;
+                }
+                let (status, _, body) = e.call(e.user("ann"), method, uri, body).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {body}");
+                let told: Value = serde_json::from_str(&body).unwrap();
+                let about = &told["error"]["details"][0];
+                assert_eq!(about["reason"], "FROZEN", "{method} {uri}: {body}");
+                if let Some((by, id)) = deletes {
+                    let about = &about["metadata"];
+                    assert_eq!(about["resource"], crate::tenancy::path(by), "{body}");
+                    assert_eq!(about["freeze"].as_str(), id, "{body}");
                 }
             }
+            assert_eq!(e.values().await, before, "{on:?}");
+        };
+        refused(None).await;
+        let second = e.freeze(&other).await;
+        refused(Some((&other, Some(&second)))).await;
+        e.put(other_key, json!({"v": 2})).await;
+        refused(Some((&other, None))).await;
+        e.store
+            .delete(at(other_key), torngat_store::Precondition::None)
+            .await
+            .unwrap();
+        let second = e.freeze(&other).await;
+        e.say(&second, "allowed").await;
+        for (method, uri, body, _) in in_project().into_iter().filter(|a| a.0 == "DELETE") {
+            let (status, _, body) = e.call(e.user("ann"), method, uri, body).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
         }
-        told
+        e.store.shutdown().await.unwrap();
+    }
+}
+
+/// A delete let in while deletes were allowed, then the operator refuses them, then its write: it is
+/// refused and writes nothing, under the freeze of its project or of its organization.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_racing_the_end_of_deletes_is_refused() {
+    for on in [web(), org()] {
+        for asked in in_project().into_iter().filter(|a| a.0 == "DELETE") {
+            let what = format!("{} on {on:?}", asked.1);
+            let e = Env::filled().await;
+            e.grant(&on, "editor", "eddy").await;
+            let freeze = e.freeze(&on).await;
+            e.say(&freeze, "allowed").await;
+            let before = e.values().await;
+            let refuse = async || e.say(&freeze, "refused").await;
+            let (status, body) = e.call_then(e.user("eddy"), asked, refuse).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {body}");
+            assert!(body.contains("FROZEN"), "{what}: {body}");
+            assert_eq!(e.values().await, before, "{what}");
+            e.store.shutdown().await.unwrap();
+        }
+    }
+}
+
+/// What is frozen itself is never deleted, whatever its freeze allows, so the freeze is never left
+/// for another object of the name. A project that only its organization's freeze is over can be, and
+/// none is made of its name before the lift.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_freeze_that_allows_deletes_keeps_what_it_is_on() {
+    const PROJECTS: &str = "/v1/orgs/acme/projects?project_id=web";
+    let e = Env::new().await;
+    e.grant(&org(), "admin", "ann").await;
+    let of = uid(&e.store, &web()).await;
+    let project = format!("/v1/orgs/acme/projects/web?uid={of}");
+    let on_web = e.freeze(&web()).await;
+    e.say(&on_web, "allowed").await;
+    let on_org = e.freeze(&org()).await;
+    e.say(&on_org, "allowed").await;
+    let before = e.everything().await;
+    let refused = |(status, _, body): (StatusCode, axum::http::HeaderMap, String)| {
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("is frozen by"), "{body}");
     };
-    let before = ask().await;
-    let system = Name::new("system").unwrap();
-    e.freeze(&Scope::Organization { org: system }).await;
-    e.freeze(&org()).await;
-    assert_eq!(ask().await, before);
+    refused(e.call(e.user("ann"), "DELETE", &project, json!({})).await);
+    for uri in [project.as_str(), "/v1/platform/organizations/acme"] {
+        refused(e.call(Roles::default(), "DELETE", uri, json!({})).await);
+    }
+    assert_eq!(e.everything().await, before);
+
+    e.lift(&on_web).await;
+    let (status, _, body) = e.call(e.user("ann"), "DELETE", &project, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let make = async || {
+        let spec = json!({"spec": {"display_name": "Web"}});
+        let (status, _, body) = e.call(e.user("ann"), "POST", PROJECTS, spec).await;
+        (status, body)
+    };
+    let (status, body) = make().await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("FROZEN"), "{body}");
+    e.lift(&on_org).await;
+    let (status, body) = make().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     e.store.shutdown().await.unwrap();
 }

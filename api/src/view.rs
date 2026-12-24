@@ -251,6 +251,8 @@ impl From<Freeze> for FreezeView {
             note: _,
             by: _,
             time,
+            changes: _,
+            etag: _,
             lifted: _,
             enforced,
             not_enforced_yet,

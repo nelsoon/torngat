@@ -208,7 +208,7 @@ async fn a_gone_or_missing_node_is_not_frozen() {
     assert_eq!(e.refused(FREEZES, db).await.0, 404);
     for (field, bad) in [
         ("level", json!("network")),
-        ("deletes", json!("allowed")),
+        ("deletes", json!("all")),
         ("reason", json!("a\u{202e}b")),
         ("reason", json!("")),
         ("note", json!("x".repeat(501))),
@@ -657,5 +657,128 @@ async fn lifted_freezes_go_with_the_organization() {
     let left = e.keys("holds", &[]).await;
     assert!(left.len() == 1 && left[0].starts_with("holds/ended/orgs/other/"));
     assert_eq!(e.keys("platform", &["holdnotes"]).await.len(), 1);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A change of a freeze says who made it, when, why and what it changed, to the operator alone; the
+/// customer reads what the freeze says now, and the reason it was made for. One that changes nothing
+/// writes nothing. Its history goes with it when it is lifted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_freeze_is_changed() {
+    let e = Env::new().await;
+    let mut body = asked(true);
+    body["note"] = json!("ticket 4711");
+    let made = e.ok("POST", FREEZES, Some(body)).await;
+    assert_eq!(made["deletes"], "refused");
+    let one = format!("{FREEZES}/{}", made["uid"].as_str().unwrap());
+    let to = |deletes: &str, etag: Option<&Value>| {
+        let mut body = json!({"deletes": deletes, "reason": "ticket 4712"});
+        if let Some(etag) = etag {
+            body["etag"] = etag.clone();
+        }
+        Some(body)
+    };
+    let changed = e
+        .ok("PATCH", &one, to("allowed", Some(&made["etag"])))
+        .await;
+    let mut want = made.clone();
+    let mut change = json!({"by": "admin:test", "reason": "ticket 4712",
+        "from": {"level": "stopped", "deletes": "refused"},
+        "to": {"level": "stopped", "deletes": "allowed"}});
+    change["time"] = changed["changes"][0]["time"].clone();
+    want["deletes"] = json!("allowed");
+    want["changes"] = json!([change]);
+    want["etag"] = changed["etag"].clone();
+    want["enforced"] = json!(torngat_api::freeze::ENFORCED_BUT_DELETES);
+    assert_eq!(changed, want);
+    assert_ne!(changed["etag"], made["etag"]);
+    assert_eq!(e.ok("GET", &one, None).await, changed);
+    let theirs = e.items(OF_ACME).await;
+    assert_eq!(
+        (&theirs[0]["deletes"], &theirs[0]["reason"]),
+        (&json!("allowed"), &json!("unpaid"))
+    );
+    for hidden in ["4711", "4712", "admin", "etag"] {
+        assert!(!theirs[0].to_string().contains(hidden), "{theirs:?}");
+    }
+
+    // Nothing to change, an old etag, no such freeze, no reason.
+    let before = e.store.export().await.unwrap();
+    assert_eq!(e.ok("PATCH", &one, to("allowed", None)).await, changed);
+    let unknown = format!("{FREEZES}/{}", Uuid::now_v7());
+    for (uri, body, want) in [
+        (&one, to("refused", Some(&made["etag"])), 409),
+        (&one, to("refused", Some(&json!("x"))), 400),
+        (&one, Some(json!({"deletes": "refused"})), 400),
+        (&one, Some(json!({"reason": "x"})), 400),
+        (&unknown, to("refused", None), 404),
+    ] {
+        let (s, v) = e.call("PATCH", uri, body).await;
+        assert_eq!(s, want, "{v}");
+    }
+    assert_eq!(e.store.export().await.unwrap(), before);
+
+    let back = e.ok("PATCH", &one, to("refused", None)).await;
+    assert_eq!(back["changes"].as_array().unwrap().len(), 2);
+    assert_eq!(back["changes"][0], change);
+    let lift = format!("{one}:lift");
+    let lifted = e.ok("POST", &lift, Some(json!({"reason": "x"}))).await;
+    assert_eq!(
+        (&lifted["changes"], &lifted["etag"]),
+        (&back["changes"], &Value::Null)
+    );
+    assert_eq!(e.items(&format!("{FREEZES}?state=lifted")).await, [lifted]);
+    assert_eq!(e.call("PATCH", &one, to("allowed", None)).await.0, 404);
+
+    // One can be made so.
+    let mut body = asked(true);
+    body["deletes"] = json!("allowed");
+    let made = e.ok("POST", FREEZES, Some(body.clone())).await;
+    assert_eq!(made["deletes"], "allowed");
+    assert_eq!(e.ok("POST", FREEZES, Some(body)).await, made);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A freeze is changed only as often as its lift still has room for its history, and only while what
+/// it is on is the object it was made for. It can always be lifted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_freeze_that_cannot_be_changed_is_lifted() {
+    let e = Env::new().await;
+    let made = e.ok("POST", FREEZES, Some(asked(true))).await;
+    let one = format!("{FREEZES}/{}", made["uid"].as_str().unwrap());
+    let to = |i: usize| {
+        let deletes = ["allowed", "refused"][i % 2];
+        Some(json!({"deletes": deletes, "reason": "x"}))
+    };
+    for i in 0..holds::MAX_CHANGES {
+        e.ok("PATCH", &one, to(i)).await;
+    }
+    let before = e.store.export().await.unwrap();
+    let (s, v) = e.call("PATCH", &one, to(0)).await;
+    let why = v["error"]["message"].as_str().unwrap();
+    assert!(
+        s == 400 && why.contains("its instances start in between"),
+        "{s} {why}"
+    );
+    assert_eq!(e.store.export().await.unwrap(), before);
+    let lift = format!("{one}:lift");
+    let lifted = e.ok("POST", &lift, Some(json!({"reason": "x"}))).await;
+    assert_eq!(
+        lifted["changes"].as_array().unwrap().len(),
+        holds::MAX_CHANGES
+    );
+    assert_eq!(e.items(&format!("{FREEZES}?state=lifted")).await, [lifted]);
+
+    let made = e.ok("POST", FREEZES, Some(asked(true))).await;
+    let one = format!("{FREEZES}/{}", made["uid"].as_str().unwrap());
+    let state = State::Active;
+    let uid = Uuid::now_v7();
+    e.put(web_state(), StateKey { uid, state }.encode().unwrap())
+        .await;
+    let (s, v) = e.call("PATCH", &one, to(0)).await;
+    let why = v["error"]["message"].as_str().unwrap();
+    assert!(s == 400 && why.contains("another object"), "{s} {why}");
+    let lift = format!("{one}:lift");
+    e.ok("POST", &lift, Some(json!({"reason": "x"}))).await;
     e.store.shutdown().await.unwrap();
 }

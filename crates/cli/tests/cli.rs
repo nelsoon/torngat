@@ -835,6 +835,80 @@ async fn a_customer_is_frozen_and_the_freeze_lifted() {
     e.store.shutdown().await.unwrap();
 }
 
+/// Deletes are allowed when a freeze is made or later, by its id or by what it is on, and the command
+/// says each time that a deleted disk is erased; one whose record cannot be read is not changed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_freeze_is_changed() {
+    let e = Env::new().await;
+    e.ok(&["org", "create", "acme"]).await;
+    e.ok(&["project", "create", "acme/web"]).await;
+    let web = ["freeze", "project", "acme/web", "--reason", "abuse"];
+    let made = e.ok(&[&web[..], &["--confirm", "web"]].concat()).await;
+    assert_eq!(made.json()["deletes"], "refused");
+    let uid = made.json()["uid"].as_str().unwrap().to_owned();
+    let erased = "a deleted disk is erased for good";
+    assert!(!made.stderr.contains(erased), "{}", made.stderr);
+    for (target, deletes) in [("acme/web", "allowed"), (&uid, "refused")] {
+        let args = [
+            "freeze",
+            "change",
+            target,
+            "--deletes",
+            deletes,
+            "--reason",
+            "t2",
+        ];
+        let o = e.ok(&args).await;
+        let changes = o.json()["changes"].take();
+        let last = changes.as_array().unwrap().last().unwrap();
+        assert_eq!(
+            (&last["to"]["deletes"], &last["reason"]),
+            (&json!(deletes), &json!("t2"))
+        );
+        assert_eq!(
+            o.stderr.contains(erased),
+            deletes == "allowed",
+            "{}",
+            o.stderr
+        );
+        let list = e.ok(&["freeze", "list"]).await.stdout;
+        assert!(list.contains(deletes), "{list}");
+    }
+    let org = [
+        "freeze",
+        "org",
+        "acme",
+        "--reason",
+        "x",
+        "--deletes",
+        "allowed",
+    ];
+    let o = e.ok(&[&org[..], &["--confirm", "acme"]].concat()).await;
+    assert_eq!(o.json()["deletes"], "allowed");
+    assert!(o.stderr.contains(erased), "{}", o.stderr);
+    let key = torngat_store::Key::new("holds", ["orgs", "acme"]).unwrap();
+    let put = e
+        .store
+        .put(key, b"damaged".to_vec(), torngat_store::Precondition::None);
+    put.await.unwrap();
+    let args = [
+        "freeze",
+        "change",
+        "acme",
+        "--deletes",
+        "refused",
+        "--reason",
+        "x",
+    ];
+    let o = e.run(&args).await;
+    assert!(
+        o.code == 1 && o.stderr.contains("cannot be read"),
+        "{}",
+        o.stderr
+    );
+    e.store.shutdown().await.unwrap();
+}
+
 /// A provider is recorded, listed, changed, disabled and deleted; a change keeps what was not given,
 /// and what comes too soon says how long to wait.
 #[tokio::test(flavor = "multi_thread")]
@@ -4642,6 +4716,14 @@ async fn key_armour_is_refused_in_every_free_text_input() {
         vec!["project", "delete", "acme/web", "--uid=@"],
         vec!["freeze", "org", "acme", "--reason=@"],
         vec!["freeze", "project", "acme/web", "--reason", "x", "--note=@"],
+        vec![
+            "freeze",
+            "change",
+            "acme",
+            "--deletes",
+            "allowed",
+            "--reason=@",
+        ],
         vec!["freeze", "lift", "acme", "--reason=@"],
         vec!["provider", "get", "--platform=@"],
         vec!["provider", "update", "acme/corp", "--client-id=@"],
