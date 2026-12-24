@@ -611,8 +611,8 @@ async fn all_tags_are_taken_off_only_when_asked() {
         format!("?all=true&keyUid={uid}"),
         format!("?all=true&key_uid={uid}"),
     ] {
-        let asked = e.key("DELETE", &format!("{WEB_TAGS}{query}"), json!({}));
-        assert_eq!(asked.await.0, 400, "{query}");
+        let uri = format!("{WEB_TAGS}{query}");
+        assert_eq!(e.key("DELETE", &uri, json!({})).await.0, 400, "{query}");
         assert_eq!(e.raw(&tags_of(&web())).await, before, "{query}");
     }
     e.does("DELETE", &format!("{WEB_TAGS}?all=true"), json!({}))
