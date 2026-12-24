@@ -530,7 +530,7 @@ async fn every_validate_runs_on_the_other_requests() {
 /// The kinds above are all of them: every route that changes an object (`PATCH`), and every
 /// collection a client creates one in. Not among them, as they take no object with metadata, a spec
 /// and a status: node registrations, administrator keys, join tokens, role bindings, custom roles, tag
-/// keys and the settings (`PUT`); those with a `validate()` are in [`every_validate_runs_on_the_other_requests`].
+/// keys, tags and the settings (`PUT`); those with a `validate()` are in [`every_validate_runs_on_the_other_requests`].
 #[test]
 fn the_kinds_checked_are_every_kind_a_client_writes() {
     let kinds = kinds();
@@ -564,6 +564,8 @@ fn the_kinds_checked_are_every_kind_a_client_writes() {
                 | "/v1/orgs/{org}/roles/{role}"
                 | "/v1/orgs/{org}/tagKeys"
                 | "/v1/orgs/{org}/tagKeys/{key}/values"
+                | "/v1/orgs/{org}/tagBindings"
+                | "/v1/orgs/{org}/projects/{project}/tagBindings"
         ) {
             continue;
         }

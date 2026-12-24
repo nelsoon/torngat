@@ -9,8 +9,7 @@
 //! Not the labels of an object ([`crate::ObjectMeta::labels`]), which whoever may change the object
 //! may change: no rule reads those.
 //!
-//! This module has the requests, their bounds, and a key as it is answered; no route attaches a
-//! value yet (#559).
+//! This module has the requests, their bounds, and a key and a tag as they are answered.
 
 use std::collections::BTreeSet;
 
@@ -115,6 +114,21 @@ pub struct TagValue {
     pub uid: Uuid,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub description: String,
+}
+
+/// A tag that counts on an organization or a project, as it is answered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TagBinding {
+    /// What it is attached to: of a tag of a project that it has from its organization, that one.
+    pub node: Node,
+    /// Absent when no key of this uid can be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<Name>,
+    pub key_uid: Uuid,
+    /// Absent when the key has no value of this uid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<Name>,
+    pub value_uid: Uuid,
 }
 
 /// Body of a request that attaches a value to a node, in place of the one it has of that key.

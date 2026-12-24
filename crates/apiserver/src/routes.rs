@@ -577,8 +577,8 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         removals, settings, volume_types,
     };
     use crate::{
-        catalog, console, custom_roles, identity_providers, images, networks, role_bindings, roles,
-        storage, tags, tenancy,
+        console, custom_roles, identity_providers, images, networks, role_bindings, roles, storage,
+        tag_bindings, tags, tenancy,
     };
     use Group::*;
     use Verb::*;
@@ -635,6 +635,10 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const TAG_KEY: &str = "/v1/orgs/{org}/tagKeys/{key}";
     const TAG_VALUES: &str = "/v1/orgs/{org}/tagKeys/{key}/values";
     const TAG_VALUE: &str = "/v1/orgs/{org}/tagKeys/{key}/values/{value}";
+    const ORGANIZATION_TAGS: &str = "/v1/orgs/{org}/tagBindings";
+    const ORGANIZATION_TAG: &str = "/v1/orgs/{org}/tagBindings/{key}";
+    const PROJECT_TAGS: &str = "/v1/orgs/{org}/projects/{project}/tagBindings";
+    const PROJECT_TAG: &str = "/v1/orgs/{org}/projects/{project}/tagBindings/{key}";
     const ORGANIZATION_POLICY: &str = "/v1/orgs/{org}/policy";
     const PROJECT_POLICY: &str = "/v1/orgs/{org}/projects/{project}/policy";
     const PROJECTS: &str = "/v1/orgs/{org}/projects";
@@ -1472,6 +1476,62 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
+        ORGANIZATION_TAGS,
+        Reads,
+        organization(IamTagKeysList),
+        tag_bindings::list_tag_bindings,
+    )
+    .add(
+        Post,
+        ORGANIZATION_TAGS,
+        Writes,
+        organization(IamTagBindingsCreate),
+        tag_bindings::create_tag_binding,
+    )
+    .add(
+        Delete,
+        ORGANIZATION_TAGS,
+        Writes,
+        organization(IamTagBindingsDelete),
+        tag_bindings::delete_tag_bindings,
+    )
+    .add(
+        Delete,
+        ORGANIZATION_TAG,
+        Writes,
+        organization(IamTagBindingsDelete),
+        tag_bindings::delete_tag_binding,
+    )
+    .add(
+        Get,
+        PROJECT_TAGS,
+        Reads,
+        project(IamTagKeysList),
+        tag_bindings::list_tag_bindings,
+    )
+    .add(
+        Post,
+        PROJECT_TAGS,
+        Writes,
+        organization(IamTagBindingsCreate),
+        tag_bindings::create_tag_binding,
+    )
+    .add(
+        Delete,
+        PROJECT_TAGS,
+        Writes,
+        organization(IamTagBindingsDelete),
+        tag_bindings::delete_tag_bindings,
+    )
+    .add(
+        Delete,
+        PROJECT_TAG,
+        Writes,
+        organization(IamTagBindingsDelete),
+        tag_bindings::delete_tag_binding,
+    )
+    .add(
+        Get,
         ORGANIZATION_POLICY,
         Reads,
         organization(IamPolicyGet),
@@ -1874,7 +1934,10 @@ mod tests {
                 || r.path == "/v1/orgs/{org}/roles"
                 || r.path == "/v1/orgs/{org}/roles/{role}"
                 || r.path.starts_with("/v1/orgs/{org}/tagKeys")
-                || r.path.starts_with("/v1/orgs/{org}/catalog/")
+                || r.path.starts_with("/v1/orgs/{org}/tagBindings")
+                // Who attaches a tag to a project, or takes one off, is asked on the organization:
+                // a rule on the project could otherwise be lifted by its own administrator.
+                || r.path.contains("/tagBindings") && r.verb != Verb::Get
             {
                 // The organization itself, the collection of its projects, its identity providers,
                 // its own roles and tag keys, the role bindings on it, the catalog as it is read in
@@ -2044,6 +2107,10 @@ mod tests {
 /v1/orgs/{org}/tagKeys/{key}
 /v1/orgs/{org}/tagKeys/{key}/values
 /v1/orgs/{org}/tagKeys/{key}/values/{value}
+/v1/orgs/{org}/tagBindings
+/v1/orgs/{org}/tagBindings/{key}
+/v1/orgs/{org}/projects/{project}/tagBindings
+/v1/orgs/{org}/projects/{project}/tagBindings/{key}
 /v1/roles
 /v1/roles/{role}
 /v1/version
@@ -2261,6 +2328,14 @@ GET /v1/orgs/{org}/tagKeys/{key} iam.tagKeys.list
 DELETE /v1/orgs/{org}/tagKeys/{key} iam.tagKeys.delete
 POST /v1/orgs/{org}/tagKeys/{key}/values iam.tagKeys.create
 DELETE /v1/orgs/{org}/tagKeys/{key}/values/{value} iam.tagKeys.delete
+GET /v1/orgs/{org}/tagBindings iam.tagKeys.list
+POST /v1/orgs/{org}/tagBindings iam.tagBindings.create
+DELETE /v1/orgs/{org}/tagBindings iam.tagBindings.delete
+DELETE /v1/orgs/{org}/tagBindings/{key} iam.tagBindings.delete
+GET /v1/orgs/{org}/projects/{project}/tagBindings iam.tagKeys.list
+POST /v1/orgs/{org}/projects/{project}/tagBindings iam.tagBindings.create
+DELETE /v1/orgs/{org}/projects/{project}/tagBindings iam.tagBindings.delete
+DELETE /v1/orgs/{org}/projects/{project}/tagBindings/{key} iam.tagBindings.delete
 GET /v1/orgs/{org}/roleBindings iam.roleBindings.list
 POST /v1/orgs/{org}/roleBindings iam.roleBindings.create
 GET /v1/orgs/{org}/roleBindings/{binding} iam.roleBindings.get
@@ -2514,6 +2589,14 @@ GET /v1/orgs/{org}/tagKeys/{key}: viewer, editor, admin, auditor
 DELETE /v1/orgs/{org}/tagKeys/{key}: admin
 POST /v1/orgs/{org}/tagKeys/{key}/values: admin
 DELETE /v1/orgs/{org}/tagKeys/{key}/values/{value}: admin
+GET /v1/orgs/{org}/tagBindings: viewer, editor, admin, auditor
+POST /v1/orgs/{org}/tagBindings: admin
+DELETE /v1/orgs/{org}/tagBindings: admin
+DELETE /v1/orgs/{org}/tagBindings/{key}: admin
+GET /v1/orgs/{org}/projects/{project}/tagBindings: viewer, editor, admin, auditor
+POST /v1/orgs/{org}/projects/{project}/tagBindings: admin
+DELETE /v1/orgs/{org}/projects/{project}/tagBindings: admin
+DELETE /v1/orgs/{org}/projects/{project}/tagBindings/{key}: admin
 GET /v1/orgs/{org}/roleBindings: admin, auditor
 POST /v1/orgs/{org}/roleBindings: admin
 GET /v1/orgs/{org}/roleBindings/{binding}: admin, auditor

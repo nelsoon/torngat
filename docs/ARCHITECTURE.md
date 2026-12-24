@@ -801,8 +801,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   A **tag** (`api/src/tag.rs`, `crates/iam/src/tag.rs`) is a key and one of its values (`env`, `prod`), for
   rules to read: defined on an organization, attached to it or to a project, which has the
   organization's tags too and its own value first (`Facts::tags`). It is not a label, which no decision
-  reads. `NodeFacts.tags` and the time (`Facts.now`) are in what a decision is made from, neither filled (`None`): no route
-  attaches a tag yet, and nothing decides on one.
+  reads. `NodeFacts.tags` is filled for a user's decisions, and the time (`Facts.now`) for none (`None`). Nothing decides on
+  either yet.
 
   Tag keys are made, listed, read and deleted at `/v1/orgs/{org}/tagKeys` (`crates/apiserver/src/tags.rs`), with
   `iam.tagKeys.create`, `list` and `delete` asked on the organization; a value is added to a key at
@@ -815,11 +815,19 @@ Only the API writes a type's record; the controller's passes read it, whether it
   It reads all the role bindings of the organization's projects on the way, as they are under the same prefix, and starts
   again when the state key moved meanwhile, ten times at most, then `409 ABORTED`.
 
+  A tag is attached, listed and taken off at `/v1/orgs/{org}/tagBindings` and
+  `/v1/orgs/{org}/projects/{project}/tagBindings` (`crates/apiserver/src/tag_bindings.rs`). `GET` answers the tags that
+  count on the node, inherited ones too, each with the node it is on. `POST {key, value}` takes the place of another
+  value of the key. `iam.tagBindings.create` and `delete` are asked on the organization, for a project's tags too.
+  `DELETE .../tagBindings/{key}` takes off one, `?key_uid=<uid>` one whose key is gone or cannot be read, and `DELETE`
+  without either all of them, for the administrator's key alone. Each write is made on the revisions of the
+  organization's state key, which it puts again, of the project's, of the key's record and of the node's tags.
+
   **What a decision reads** (`crates/apiserver/src/load.rs`) is one `Store.ReadSet` for the request,
   and nothing of it is kept for another: for the administrator's key the state keys of the
   organization and the project in the path; for a user also the role
-  bindings on each, the organization's identity providers and custom roles and the project's record, or the
-  platform's state key, bindings, providers and custom roles. A state, record or provider that cannot be read
+  bindings on each and its tags, the organization's identity providers and custom roles and the project's record, or the
+  platform's state key, bindings, providers and custom roles. A state, record, provider or record of tags that cannot be read
   refuses (`503`), and so do more than 64 custom roles, and a project in a folder, whose bindings
   nothing reads yet. Below the root,
   that is so only for a user who belongs to it: anyone else is refused `403` whatever is there. At

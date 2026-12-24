@@ -21,7 +21,9 @@ use torngat_api::tag::TagValue;
 use torngat_api::tenancy::{Organization, Project, State, StateKey};
 use torngat_api::view::samples::{self, MARKERS, paths};
 use torngat_api::{Name, Object, Operation};
-use torngat_iam::{BindingRecord, Format, StoredRole, StoredTagKey, StoredTagValue};
+use torngat_iam::{
+    BindingRecord, Format, StoredRole, StoredTagKey, StoredTagValue, Tags, encode_tags,
+};
 use torngat_store::{Key, Precondition, Prefix, Store};
 use tower::ServiceExt as _;
 use uuid::Uuid;
@@ -86,12 +88,7 @@ struct Stored {
     volumes: Vec<Volume>,
     images: Vec<Image>,
     networks: Vec<Network>,
-    /// The platform's, two of each: the first an item of the catalog, the other none, with a name
-    /// that no answer may say.
-    platform_images: Vec<Image>,
-    volume_types: Vec<VolumeType>,
-    provider_networks: Vec<ProviderNetwork>,
-    /// Whether there are role bindings, which name the provider.
+    /// Whether there are role bindings, which name the provider, and tags, which name the tag key.
     bindings: bool,
 }
 
@@ -281,6 +278,17 @@ impl Stored {
             &["orgs", "acme", "tag-keys", "env"],
             tag.encode().unwrap(),
         );
+        let tags = Tags::from([(tag.uid, tag.values[0].uid)]);
+        for (of, uid) in [
+            (&WEB[..2], self.organization.metadata.uid),
+            (&WEB[..], self.project.metadata.uid),
+        ] {
+            if !self.bindings {
+                break;
+            }
+            let tags = encode_tags(uid, &tags, MARKERS[0], time).unwrap();
+            put("iam", &[of, &["tags"]].concat(), tags);
+        }
         let acme = Node::Organization {
             org: Name::new("acme").unwrap(),
         };
@@ -592,6 +600,28 @@ fn row(route: &Route) -> Option<Row> {
         });
     }
 
+    if route.path.contains("/tagBindings") {
+        let row = |ok| Row::new(&[samples::TAG_BINDING_SHOWN], ok);
+        let prod = json!({"key": "env", "value": "prod"});
+        return Some(match route.verb {
+            Verb::Get => {
+                let mut all = set(samples::TAG_BINDING_SHOWN);
+                if !route.path.starts_with(PROJECT) {
+                    all.remove("node.project");
+                }
+                Row {
+                    all: Some(all),
+                    ..row(ask(live(), "", ""))
+                }
+            }
+            Verb::Post => row(ask(live(), "", prod))
+                .refuses(400, ask(live(), "", "{"))
+                .refuses(400, ask(live(), "", json!({"key": "env", "value": "none"}))),
+            Verb::Delete => nothing(ask(live(), "", "")),
+            _ => return None,
+        });
+    }
+
     if route.path.starts_with("/v1/orgs/{org}/tagKeys") {
         let row = |ok| Row::new(&[samples::TAG_KEY_SHOWN], ok);
         let (there, new) = if route.path.ends_with("/values") {
@@ -612,7 +642,9 @@ fn row(route: &Route) -> Option<Row> {
             Verb::Post => row(ask(live(), "", json!({ "name": new })))
                 .refuses(400, ask(live(), "", "{"))
                 .refuses(409, ask(live(), "", json!({ "name": there }))),
-            Verb::Delete => nothing(ask(live(), "", "")).refuses(409, ask(live(), &stale, "")),
+            Verb::Delete => nothing(ask(with(|s| s.bindings = false), "", ""))
+                .refuses(400, ask(live(), "", ""))
+                .refuses(409, ask(live(), &stale, "")),
             _ => return None,
         });
     }

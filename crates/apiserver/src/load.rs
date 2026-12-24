@@ -1,13 +1,13 @@
 //! What the gate reads for a decision ([`crate::auth`]): the state keys of the nodes in the
-//! request's path and, for a user, the role bindings on them, and the identity providers and custom
+//! request's path and, for a user, the role bindings on them, the identity providers and custom
 //! roles of their organization (or of the platform), all in one view of the store
 //! ([`torngat_store::ReadSet`]).
-//! For the administrator's key, whose rule needs no fact, the state keys alone, and nothing on the
+//! and the tags of those nodes. For the administrator's key, whose rule needs no fact, the state keys alone, and nothing on the
 //! platform. With them, what the check of the caller rested on (for the administrator's key the
 //! list of the keys), so that the caller and the facts are of one moment.
 //!
 //! What cannot be read whole refuses: a state key, a project's record or a provider's that this
-//! version does not read, a read over a bound or past [`LOAD_WITHIN`]. A role binding or a custom
+//! version does not read, a node's tags, a read over a bound or past [`LOAD_WITHIN`]. A role binding or a custom
 //! role that does not decode is the one exception: it is given to the evaluator as such, which
 //! passes it over.
 //!
@@ -27,7 +27,8 @@ use torngat_api::identity::IdentityProvider;
 use torngat_api::tenancy::{Project, StateKey};
 use torngat_api::{Name, Scope};
 use torngat_iam::{
-    CustomOwner, Facts, NodeFacts, Owner, Provider, StoredBinding, StoredRoles, Who, decode_roles,
+    CustomOwner, Facts, NodeFacts, Owner, Provider, StoredBinding, StoredRoles, Tags, Who,
+    decode_node_tags, decode_roles,
 };
 use torngat_seam::Seam;
 use torngat_store::{Key, Prefix, ReadSet, Rows, SetRead, StoreError, Versioned};
@@ -35,8 +36,8 @@ use torngat_store::{Key, Prefix, ReadSet, Rows, SetRead, StoreError, Versioned};
 use crate::ApiError;
 use crate::handlers::last_segment;
 use crate::identity_providers::whole_record;
-use crate::platform::state;
-use crate::tenancy::{read_state, record_key, state_key};
+use crate::tags::tags_at;
+use crate::tenancy::{path, read_state, record_key, state_key};
 
 /// Reads for a user's decision at once in one program, both listeners together. What each found
 /// counts until its decision is made, so together they hold at most this many times
@@ -113,6 +114,8 @@ pub(crate) struct Loaded {
     roles: Rows,
     /// The nodes of the facts, in their order.
     pub(crate) nodes: Vec<NodeRead>,
+    /// The nodes with a record of tags that were attached to an earlier object of the name.
+    earlier_tags: Vec<Scope>,
     /// What the caller was checked against, as it is now; `None` when it was not looked at.
     pub(crate) checked: Option<Stamp>,
     /// Given back with the facts: the memory they take is bounded too.
@@ -194,6 +197,12 @@ impl Loads {
         if found.roles.len() > MAX_CUSTOM_ROLES_PER_OWNER {
             let why = format!("more than {MAX_CUSTOM_ROLES_PER_OWNER} custom roles");
             return Err(unreadable(on, why));
+        }
+        for of in &found.earlier_tags {
+            let of = path(of);
+            if self.first_seen(format!("tags {of}")) {
+                tracing::warn!(%of, "tags of an earlier object of the name are stored: they do not count");
+            }
         }
         Ok(Loaded {
             _permit: Some(permit),
@@ -307,6 +316,8 @@ struct Plan {
     nodes: Vec<(Scope, Key)>,
     /// For a user in a project: its record, which says the folder it is in.
     record: Option<Key>,
+    /// For a user: the tags of each node, in their order; none of the platform.
+    tags: Vec<Key>,
     /// What the caller was checked against.
     checked: Option<Key>,
     /// For a user: the role bindings of each node, in their order, then the providers and the custom
@@ -326,6 +337,7 @@ impl Plan {
             user_of,
             nodes: Vec::new(),
             record: None,
+            tags: Vec::new(),
             checked: checked.map(|s| s.key.clone()),
             prefixes: Vec::new(),
         };
@@ -342,6 +354,10 @@ impl Plan {
                 plan.record = user.then(|| record_key(on)).transpose()?;
             }
         }
+        if user && *on != Scope::Platform {
+            let tags = plan.nodes.iter().map(|(of, _)| tags_at(of));
+            plan.tags = tags.collect::<Result<_, _>>()?;
+        }
         if user {
             let bindings = plan.nodes.iter().map(|(of, _)| given_on(of, "bindings"));
             let root = plan.nodes.iter().take(1);
@@ -353,7 +369,8 @@ impl Plan {
 
     fn set(&self) -> Result<ReadSet, StoreError> {
         let states = self.nodes.iter().map(|(_, key)| key);
-        let keys = states.chain(&self.record).chain(&self.checked);
+        let keys = states.chain(&self.record).chain(&self.tags);
+        let keys = keys.chain(&self.checked);
         let keys = keys.cloned().collect();
         ReadSet::new(keys, self.prefixes.clone())
     }
@@ -397,6 +414,22 @@ impl Plan {
                 return Err(key);
             }
         }
+        let mut tags = Vec::new();
+        for (key, n) in self.tags.into_iter().zip(&found.nodes) {
+            let stored = values.next().flatten();
+            tags.push(match (stored, n.state.filter(|_| !stranger)) {
+                (Some(v), Some(state)) => match decode_node_tags(&v.value) {
+                    Ok((uid, tags)) if uid == state.uid => tags,
+                    Ok(_) => {
+                        found.earlier_tags.push(n.of.clone());
+                        Tags::new()
+                    }
+                    Err(_) => return Err(key),
+                },
+                _ => Tags::new(),
+            });
+        }
+        let mut tags = tags.into_iter();
         if let Some(key) = self.checked {
             let revision = values.next().flatten().map(|v| v.revision);
             found.checked = Some(Stamp { key, revision });
@@ -410,8 +443,8 @@ impl Plan {
                 parent: None,
                 state: n.state,
                 bindings: decoded(rows.next().unwrap_or_default()),
-                // Not read: no route attaches one yet (#559).
-                tags: None,
+                // The platform has none. For the administrator's key they are not read.
+                tags: owner.map(|_| tags.next().unwrap_or_default()),
             });
         }
         for (key, v) in rows.next().unwrap_or_default() {

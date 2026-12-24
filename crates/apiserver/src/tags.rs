@@ -1,5 +1,5 @@
-//! The tag keys of an organization and their values (#559): their routes and their writes. No route
-//! attaches one yet, and no decision reads one.
+//! The tag keys of an organization and their values (#559): their routes and their writes. Those that
+//! attach one are in [`crate::tag_bindings`]. No rule reads one yet.
 //!
 //! In the keyspace `iam`, `orgs/<org>/tag-keys/<name>` ([`StoredTagKey`]): a key with its values, in
 //! one record. They are the organization's administrator's: each permission is asked on the
@@ -52,7 +52,7 @@ impl From<TagDamage> for ApiError {
 }
 
 /// A tag key, as a path names it.
-struct Named {
+pub(crate) struct Named {
     org: Name,
     key: Name,
 }
@@ -65,24 +65,47 @@ impl Named {
         })
     }
 
-    fn path(&self) -> String {
+    /// The key `key` of the organization `root`.
+    pub(crate) fn of(root: &Scope, key: Name) -> Result<Self, ApiError> {
+        match root {
+            Scope::Organization { org } => {
+                let org = org.clone();
+                Ok(Self { org, key })
+            }
+            _ => Err(ApiError::Internal("not an organization".into())),
+        }
+    }
+
+    /// The key as `stored`; refused when it cannot be read.
+    pub(crate) fn read(&self, stored: &Versioned) -> Result<StoredTagKey, ApiError> {
+        StoredTagKey::decode(self.key.as_str(), &stored.value).map_err(|_| self.unreadable())
+    }
+
+    fn unreadable(&self) -> ApiError {
+        ApiError::FailedPrecondition(format!(
+            "{} has a record that cannot be read: it cannot be changed or attached, only deleted",
+            self.path()
+        ))
+    }
+
+    pub(crate) fn path(&self) -> String {
         format!("orgs/{}/tagKeys/{}", self.org, self.key)
     }
 
-    fn value_path(&self, value: &Name) -> String {
+    pub(crate) fn value_path(&self, value: &Name) -> String {
         format!("{}/values/{value}", self.path())
     }
 
     // This and the next three written out from the keyspace on, for the scan of what a program may touch
     // (`crates/torngatd/tests/store_sides.rs`).
-    fn stored_at(&self) -> Result<Key, ApiError> {
+    pub(crate) fn stored_at(&self) -> Result<Key, ApiError> {
         let (org, key) = (self.org.as_str(), self.key.as_str());
         store_key("iam", &["orgs", org, "tag-keys", key])
     }
 }
 
 /// The record of the tags attached to an organization or a project.
-fn tags_at(of: &Scope) -> Result<Key, ApiError> {
+pub(crate) fn tags_at(of: &Scope) -> Result<Key, ApiError> {
     match of {
         Scope::Platform => Err(ApiError::Internal("the platform has no tags".into())),
         Scope::Organization { org } => store_key("iam", &["orgs", org.as_str(), "tags"]),
@@ -106,7 +129,7 @@ fn node_of(org: &Name, key: &Key) -> Option<Scope> {
     }
 }
 
-fn keys_of(org: &Name) -> Result<Prefix, ApiError> {
+pub(crate) fn keys_of(org: &Name) -> Result<Prefix, ApiError> {
     Prefix::new("iam", ["orgs", org.as_str(), "tag-keys"])
         .map_err(|e| ApiError::Internal(e.to_string()))
 }
@@ -498,12 +521,7 @@ fn edited(
     read: Option<StoredTagKey>,
     edit: &Edit,
 ) -> Result<(StoredTagKey, String), ApiError> {
-    let mut key = read.ok_or_else(|| {
-        ApiError::FailedPrecondition(format!(
-            "{} has a record that cannot be read: it cannot be changed, only deleted",
-            named.path()
-        ))
-    })?;
+    let mut key = read.ok_or_else(|| named.unreadable())?;
     let at = |name: &Name| key.values.iter().position(|v| v.name == *name);
     let change = match edit {
         Edit::Add(new) if at(&new.name).is_some() => {

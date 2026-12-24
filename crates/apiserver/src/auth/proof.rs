@@ -234,6 +234,22 @@ impl Authorized {
         Ok(())
     }
 
+    /// [`Authorized::also`] once the request is under way: when what was read for it is not in one
+    /// view with the decision, both are made again.
+    pub(crate) async fn also_now(
+        &self,
+        permission: Permission,
+        on: &Scope,
+    ) -> Result<(), ApiError> {
+        match self.also(permission, on).await {
+            Err(ApiError::PermissionUnchecked) => {
+                self.decide_again().await?;
+                self.also(permission, on).await
+            }
+            asked => asked,
+        }
+    }
+
     /// Asks whether the caller holds all of what the request gives, on what it is about, as nobody
     /// gives more than they hold. The request is decided again for it, as only its body says what
     /// that is, and from then on every decision of the request asks it, in the place of what this
