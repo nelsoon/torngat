@@ -200,7 +200,7 @@ an organization is frozen, its projects. Everything else stays refused.
 - Where an organization and its project are both frozen, both freezes must allow deletes.
 - `--deletes refused` refuses them again. An instance that was being deleted and is not removed yet then stays until the
   lift, or until you allow deletes again; what was removed is gone. A disk or an image that was being deleted is deleted.
-- A freeze keeps its last changes, with who, when and why, in `changes` (`torngat freeze show`). The customer reads whether
+- A freeze keeps its changes, with who, when and why, in `changes` (`torngat freeze show`). The customer reads whether
   deletes are allowed, not the reason of the change. A freeze takes 16 changes, fewer with long reasons. After that, lift it
   and freeze again: the instances start in between.
 - **Allow deletes only once every controller is updated.** One of an earlier version cannot read such a freeze: it still
