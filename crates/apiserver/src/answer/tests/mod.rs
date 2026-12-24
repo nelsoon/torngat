@@ -41,7 +41,7 @@ const GUEST: &[u8] = b"login: ";
 /// The part that is uploaded.
 const PART: &str = "hello";
 /// In each parameter of a path: the names of the samples.
-const NAMES: [(&str, &str); 10] = [
+const NAMES: [(&str, &str); 11] = [
     ("{org}", "acme"),
     ("{project}", "web"),
     ("{provider}", "corp"),
