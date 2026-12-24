@@ -2,6 +2,7 @@
 
 mod admin;
 mod backup;
+mod catalog;
 mod common;
 mod compute;
 mod http;
@@ -35,6 +36,7 @@ use admin::{
     replace_admin_key, trust,
 };
 use backup::BackupCmd;
+use catalog::CatalogCmd;
 use common::{
     Crud, HOST_NETWORK, IMAGE, INSTANCE, NETWORK, NODE, NODE_REGISTRATION, PLATFORM_IMAGE, POOL,
     PROVIDER_NETWORK, VOLUME, VOLUME_TYPE, answer, ca_file, config_file, create, crud, key_file,
@@ -172,6 +174,9 @@ enum Command {
     Image(ImageArgs),
     /// Networks (the project's, or host or provider networks with --kind)
     Network(NetworkArgs),
+    /// What the platform has for every project: images, volume types, provider networks
+    #[command(subcommand)]
+    Catalog(CatalogCmd),
     /// Which node or storage pool the instances, volumes and images of every project (or of
     /// --project) are on
     #[command(subcommand)]
@@ -570,6 +575,7 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
                 NetworkCmd::Create(a) => create(c, k, cli, &a.name, a.body(*kind)?).await,
             }
         }
+        Command::Catalog(cmd) => catalog::catalog(c, cli, cmd).await,
         Command::Placement(cmd) => placement::placement(c, cli, cmd).await,
         Command::AdminKey(AdminKeyCmd::List) => {
             let keys = admin_keys(c).await?;

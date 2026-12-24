@@ -566,7 +566,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         self, admin_keys, backup, host_networks, join_tokens, members, nodes, organizations,
         placement, pools, provider_networks, registrations, removals, settings, volume_types,
     };
-    use crate::{console, identity_providers, images, networks, storage, tenancy};
+    use crate::{catalog, console, identity_providers, images, networks, storage, tenancy};
     use Group::*;
     use Verb::*;
     use torngat_iam::Permission::*;
@@ -1370,6 +1370,48 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Reads,
         platform(PlatformPlacementList),
         placement::list_images,
+    )
+    .add(
+        Get,
+        "/v1/orgs/{org}/catalog/images",
+        Reads,
+        organization(TenancyOrganizationsGet),
+        catalog::list_images,
+    )
+    .add(
+        Get,
+        "/v1/orgs/{org}/catalog/images/{image}",
+        Reads,
+        organization(TenancyOrganizationsGet),
+        catalog::get_image,
+    )
+    .add(
+        Get,
+        "/v1/orgs/{org}/catalog/volumeTypes",
+        Reads,
+        organization(TenancyOrganizationsGet),
+        catalog::list_volume_types,
+    )
+    .add(
+        Get,
+        "/v1/orgs/{org}/catalog/volumeTypes/{type}",
+        Reads,
+        organization(TenancyOrganizationsGet),
+        catalog::get_volume_type,
+    )
+    .add(
+        Get,
+        "/v1/orgs/{org}/catalog/networks",
+        Reads,
+        organization(TenancyOrganizationsGet),
+        catalog::list_networks,
+    )
+    .add(
+        Get,
+        "/v1/orgs/{org}/catalog/networks/{network}",
+        Reads,
+        organization(TenancyOrganizationsGet),
+        catalog::get_network,
     );
     (r.router, Table(r.table))
 }
@@ -1597,8 +1639,10 @@ mod tests {
                 || r.path == "/v1/orgs/{org}/projects"
                 || r.path == "/v1/orgs/{org}/identityProviders"
                 || r.path == "/v1/orgs/{org}/identityProviders/{provider}"
+                || r.path.starts_with("/v1/orgs/{org}/catalog/")
             {
-                // The organization itself, the collection of its projects, its identity providers.
+                // The organization itself, the collection of its projects, its identity providers,
+                // the catalog as it is read in it.
                 Scope::Organization { org: "a-org" }
             } else if r.path == "/v1/orgs/{org}/projects/{project}"
                 || r.path.starts_with("/v1/orgs/{org}/projects/{project}/")
@@ -1697,6 +1741,7 @@ mod tests {
             "/v1/operations",
             "/v1/operations/{id}/x",
             "/v1/version/x",
+            "/v1/catalog/images",
             "/v2/orgs/{org}",
             "/",
         ] {
@@ -1712,6 +1757,12 @@ mod tests {
         const TENANT: &str = "\
 /v1/operations/{id}
 /v1/orgs/{org}
+/v1/orgs/{org}/catalog/images
+/v1/orgs/{org}/catalog/images/{image}
+/v1/orgs/{org}/catalog/networks
+/v1/orgs/{org}/catalog/networks/{network}
+/v1/orgs/{org}/catalog/volumeTypes
+/v1/orgs/{org}/catalog/volumeTypes/{type}
 /v1/orgs/{org}/identityProviders
 /v1/orgs/{org}/identityProviders/{provider}
 /v1/orgs/{org}/projects
@@ -1994,6 +2045,12 @@ POST /v1/platform/images/{image}/upload:finish platform.images.upload
 GET /v1/platform/placement/instances platform.placement.list
 GET /v1/platform/placement/volumes platform.placement.list
 GET /v1/platform/placement/images platform.placement.list
+GET /v1/orgs/{org}/catalog/images tenancy.organizations.get
+GET /v1/orgs/{org}/catalog/images/{image} tenancy.organizations.get
+GET /v1/orgs/{org}/catalog/volumeTypes tenancy.organizations.get
+GET /v1/orgs/{org}/catalog/volumeTypes/{type} tenancy.organizations.get
+GET /v1/orgs/{org}/catalog/networks tenancy.organizations.get
+GET /v1/orgs/{org}/catalog/networks/{network} tenancy.organizations.get
 ";
         let mut found = Vec::new();
         for r in table().routes() {
@@ -2231,6 +2288,12 @@ POST /v1/platform/images/{image}/upload:finish: platform.admin
 GET /v1/platform/placement/instances: platform.admin
 GET /v1/platform/placement/volumes: platform.admin
 GET /v1/platform/placement/images: platform.admin
+GET /v1/orgs/{org}/catalog/images: viewer, editor, admin, auditor
+GET /v1/orgs/{org}/catalog/images/{image}: viewer, editor, admin, auditor
+GET /v1/orgs/{org}/catalog/volumeTypes: viewer, editor, admin, auditor
+GET /v1/orgs/{org}/catalog/volumeTypes/{type}: viewer, editor, admin, auditor
+GET /v1/orgs/{org}/catalog/networks: viewer, editor, admin, auditor
+GET /v1/orgs/{org}/catalog/networks/{network}: viewer, editor, admin, auditor
 ";
         let mut found = Vec::new();
         for r in table().routes() {

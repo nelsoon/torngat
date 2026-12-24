@@ -1310,6 +1310,30 @@ async fn images_and_networks_against_the_api() {
         "{}",
         o.stdout
     );
+    // What every project may use: not an image that is not imported yet.
+    let o = e
+        .ok(&["catalog", "images", "--org", "acme", "-o", "json"])
+        .await;
+    assert_eq!(o.json(), json!([]));
+    let o = e
+        .run(&["catalog", "images", "debian", "--org", "acme"])
+        .await;
+    assert!(
+        o.code == 1 && o.stderr.contains("NOT_FOUND"),
+        "{}",
+        o.stderr
+    );
+    let o = e.run(&["catalog", "images"]).await;
+    assert!(o.code == 2 && o.stderr.contains("--org"), "{}", o.stderr);
+    let o = e.ok(&["catalog", "volume-types", "--org", "acme"]).await;
+    let row: Vec<_> = o
+        .stdout
+        .lines()
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .collect();
+    assert_eq!(row, ["fast", "no"]);
     // The platform's image is not the project's.
     let o = e.ok(&in_project(&["image", "list", "-o", "json"])).await;
     assert_eq!(o.json().as_array().unwrap().len(), 0);
@@ -1435,6 +1459,10 @@ async fn images_and_networks_against_the_api() {
         .await;
     assert_eq!(o.json()["spec"]["pool"]["gateway"], "203.0.113.1");
     assert_eq!(o.json()["spec"]["tenants"], true);
+    let o = e
+        .ok(&["catalog", "networks", "public", "--org", "acme"])
+        .await;
+    assert_eq!(o.json()["spec"], json!({"pool": {"scope": "external"}}));
 
     // Networks of a project: private, and on a provider network.
     e.ok(&in_project(&[

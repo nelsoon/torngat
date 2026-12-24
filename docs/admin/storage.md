@@ -90,6 +90,9 @@ POST /v1/platform/volumeTypes?volume_type_id=fast
 {"spec": {"pools": ["n1-data"], "description": "local disks"}}
 ```
 
+- Every customer reads a volume type's name, `description` and `limits`, and a platform image's name, `description` and
+  size, in the [catalog](../user/README.md#what-the-platform-offers): write nothing there that they should not read. They
+  do not read the pools, an image's URL or checksum, nor any labels.
 - `source` is the name of the volume group or pool: lowercase letters, digits, `-` and `_`.
 - The node, driver and source of a pool cannot change. `"unschedulable": true` stops new volumes.
 - A pool that holds volumes or is in a type cannot be deleted. A pool holds at most 1024 volumes.
@@ -196,6 +199,7 @@ POST /v1/platform/images?image_id=debian-13
           "volume_type": "fast"}}
 ```
 
+- Customers see it in the catalog once it is ready, and no longer once you delete it.
 - An image is imported on one node: the controller picks the live node with the most room in a pool of the image's volume
   type (shown by [`torngat placement images`](cli.md#where-instances-volumes-and-images-are)). That node downloads it into the volume `<image>-staging`, the size of the download,
   and copies it into the volume `<image>-image`, the size of its disk. Both are volumes of the image's scope (platform

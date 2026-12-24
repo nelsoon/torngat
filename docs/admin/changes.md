@@ -129,6 +129,14 @@ of its reads, lists, creates and changes:
   [`torngat placement`](cli.md#where-instances-volumes-and-images-are): for every project the cell, the node, the runtime,
   the pool, `granted_bytes`, `formatted` and `open`. Only the platform's administrator may.
 
+## Customers read the platform's images, volume types and networks in a catalog
+
+- `GET /v1/orgs/{org}/catalog/images`, `.../volumeTypes` and `.../networks`, and `torngat catalog`, show every customer
+  what they can use: see [the client](cli.md#what-the-platform-offers). Give your customers these paths instead of
+  `/v1/platform/...`, which stay the operator's.
+- The descriptions of your platform images and volume types, and the types' limits, are read there by every customer: look
+  through them before this update.
+
 ## A limit on API requests at once
 
 - A controller serves at most 320 API requests at once, and at most 128 of one administrator key from the network. One

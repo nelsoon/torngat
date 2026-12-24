@@ -32,6 +32,7 @@ pub mod admin_keys;
 mod answer;
 pub mod auth;
 pub mod body_time;
+mod catalog;
 mod console;
 mod creates;
 mod crud;

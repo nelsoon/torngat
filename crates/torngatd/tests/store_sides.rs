@@ -580,6 +580,11 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "the key of its caller: the handle that a request writes with, on the proof of its decision",
     ),
     (
+        "crates/apiserver/src/catalog.rs",
+        "list",
+        "the prefix of the platform's objects of the `Kind` it is given (`IMAGES`, `TYPES`, `PROVIDER_NETWORKS`)",
+    ),
+    (
         "crates/apiserver/src/platform/placement.rs",
         "list",
         "the prefix of the `Kind` it is given (`INSTANCES`, `VOLUMES`, `IMAGES`), or the part of it of one organization or project",
