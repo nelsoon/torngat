@@ -934,31 +934,69 @@ async fn an_unassigned_instance_that_does_not_stop_keeps_its_interfaces() {
     g.e.store.shutdown().await.unwrap();
 }
 
-/// The names of an instance that was stopped stay taken until the datapath has removed its ports:
-/// another whose uid ends alike is not started before, in the same pass or while that fails.
+/// An instance whose process ended is started again on a node where nothing else happens (#701),
+/// and says so until it has run for a while. One that was stopped is not. A list of what runs that
+/// fails is not taken for their end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn the_names_of_a_stopped_instance_stay_taken_until_the_datapath_is_done() {
+async fn an_instance_whose_process_ended_is_started_again() {
     let g = Guests::new().await;
-    // The one that runs comes before the other in a pass, by name and by uid.
-    let later = uuid::Uuid::now_v7();
-    let first = g.twin("vm-1", later).await;
     let running = g.agent();
-    in_phase(&g.api, "vm-1", "running").await;
-    assert_eq!(g.twin("vm-2", first).await, later);
-    in_phase(&g.api, "vm-2", "failed").await;
+    let uid = g.runs("vm-1").await;
+    create_instance(&g.api, "vm-2").await;
+    let vm = in_phase(&g.api, "vm-2", "running").await;
+    let stopped = vm["metadata"]["uid"].as_str().unwrap().parse().unwrap();
+    power(&g.api, "vm-2", "stopped").await;
+    in_phase(&g.api, "vm-2", "stopped").await;
+    // The passes of that change are over.
+    several_passes().await;
 
-    g.datapath.0.lock().unwrap().refuses = true;
-    power(&g.api, "vm-1", "stopped").await;
-    in_phase(&g.api, "vm-1", "stopped").await;
-    tokio::time::sleep(torngat_agent::STORAGE_RETRY + Duration::from_secs(2)).await;
-    assert_eq!(g.runtime.starts(later), 0, "started with the other's ports");
-    let vm = in_phase(&g.api, "vm-2", "failed").await;
+    g.runtime.unlisted(true);
+    let looks = g.runtime.looks();
+    let deadline = Instant::now() + 4 * torngat_agent::STORAGE_RETRY;
+    while g.runtime.looks() < looks + 2 {
+        assert!(Instant::now() < deadline, "nothing looks at what runs");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let (_, vm) = call(&g.api, "GET", &format!("{BASE}/vm-1"), None).await;
+    assert_eq!(vm["status"]["phase"], "running", "{vm}");
+    g.runtime.unlisted(false);
+
+    g.runtime.ends(uid);
+    let vm = in_phase(&g.api, "vm-1", "starting").await;
     let why = vm["status"]["message"].as_str();
-    assert_eq!(why, Some(torngat_agent::runtime::INTERFACES_TAKEN));
+    assert_eq!(why, Some(torngat_agent::runtime::PROCESS_ENDED));
+    g.started(uid, 2).await;
+    let vm = in_phase(&g.api, "vm-1", "running").await;
+    assert!(vm["status"]["message"].as_str().is_none_or(str::is_empty));
+    assert_eq!((g.runtime.starts(uid), g.runtime.starts(stopped)), (2, 1));
+    running.abort();
+    g.e.store.shutdown().await.unwrap();
+}
 
-    g.datapath.0.lock().unwrap().refuses = false;
-    g.started(later, 1).await;
-    in_phase(&g.api, "vm-2", "running").await;
+/// An instance that ends as soon as it started is started at most once per retry tick, however
+/// many passes come between, and goes on saying why.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_instance_that_ends_again_and_again_is_started_once_per_tick() {
+    let g = Guests::new().await;
+    let running = g.agent();
+    create_instance(&g.api, "ends-1").await;
+    let vm = in_phase(&g.api, "ends-1", "starting").await;
+    let uid = vm["metadata"]["uid"].as_str().unwrap().parse().unwrap();
+    let (from, first) = (Instant::now(), g.runtime.starts(uid));
+    for i in 0..5 {
+        let id = format!("vm-{i}");
+        create_instance(&g.api, &id).await;
+        in_phase(&g.api, &id, "running").await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    g.started(uid, first + 2).await;
+    let most = from.elapsed().as_secs() / torngat_agent::STORAGE_RETRY.as_secs() + 1;
+    let times = u64::from(g.runtime.starts(uid) - first);
+    assert!(times <= most, "{times} starts in {:?}", from.elapsed());
+    let (_, vm) = call(&g.api, "GET", &format!("{BASE}/ends-1"), None).await;
+    assert_eq!(vm["status"]["phase"], "starting", "{vm}");
+    let why = vm["status"]["message"].as_str();
+    assert_eq!(why, Some(torngat_agent::runtime::PROCESS_ENDED));
     running.abort();
     g.e.store.shutdown().await.unwrap();
 }

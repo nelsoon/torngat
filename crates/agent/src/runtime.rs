@@ -82,7 +82,7 @@ pub trait Runtime: Send + Sync + 'static {
 /// In-memory runtime for tests: the running instances and the disks each started with, the
 /// instances whose state it keeps (every one started, until [`Runtime::forget`] drops it), and how
 /// many times each was started and a stop of it was tried (failed ones count). Instances named `fail-*` fail to start, and those named
-/// `nostop-*` fail to stop (they run on). A test may hold its starts and stops ([`Self::hold_starts`],
+/// `nostop-*` fail to stop (they run on), and `ends-*` end as soon as they started. A test may hold its starts and stops ([`Self::hold_starts`],
 /// [`Self::hold_stops`]) and count the agent's passes over its instances ([`Self::looks`],
 /// [`Self::look_of_start`]).
 #[derive(Debug, Clone, Default)]
@@ -107,7 +107,7 @@ pub struct FakeHolds {
     /// While set, what runs cannot be listed, as when systemd does not answer: nothing is started
     /// or stopped then.
     unlisted: std::sync::atomic::AtomicBool,
-    /// Calls of [`Runtime::running`]: one per pass over the instances.
+    /// Calls of [`Runtime::running`] ([`FakeRuntime::looks`]).
     looks: std::sync::atomic::AtomicU64,
     /// The count of looks when each instance was last started: the pass that started it.
     started_at: Mutex<BTreeMap<Uuid, u64>>,
@@ -169,8 +169,8 @@ impl FakeRuntime {
             .copied()
     }
 
-    /// How many times what runs was asked (by the agent: once per pass over its instances; a
-    /// test that asks counts too).
+    /// How many times what runs was asked (by the agent: once per pass over its instances, and
+    /// once per retry tick without one; a test that asks counts too).
     pub fn looks(&self) -> u64 {
         self.5.looks.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -209,6 +209,14 @@ impl FakeRuntime {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clear();
+    }
+
+    /// The process of the instance ends by itself (its guest shut down, or it crashed).
+    pub fn ends(&self, uid: Uuid) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&uid);
     }
 
     /// The disks a running instance started with.
@@ -266,6 +274,9 @@ impl Runtime for FakeRuntime {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(inst.metadata.uid);
+        if inst.metadata.name.as_str().starts_with("ends-") {
+            self.ends(inst.metadata.uid);
+        }
         Ok(())
     }
 
@@ -384,6 +395,11 @@ pub const NO_COMPUTE: &str = "this node does not have the compute role";
 /// Why a node whose `compute` is being removed (its roles no longer hold it, instances remain)
 /// starts no instance.
 pub const COMPUTE_BEING_REMOVED: &str = "not started: this node's compute role is being removed";
+
+/// What an instance says from the end of its process (#701) until it has run again for a while. Its
+/// owner reads it.
+pub const PROCESS_ENDED: &str = "its process ended (the guest shut itself down, or it crashed): it \
+    is started again";
 
 /// Why an instance is not started whose interfaces would have the name of another's on this node
 /// (their uids end alike, [`crate::net::same_ports`]). Its owner reads it: it names no other.
