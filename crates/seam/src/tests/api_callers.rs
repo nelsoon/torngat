@@ -37,8 +37,7 @@ const NODE_FACING: [&str; 10] = [
 ];
 
 /// The customers' caller writes nothing of the platform, and in a keyspace of resources nothing
-/// outside an organization; it reads no platform image, node, pool, member, join token nor other
-/// setting.
+/// outside an organization; it reads no node, pool, member, join token nor other setting.
 #[test]
 fn the_tenant_lists_hold_no_platform_write() {
     let (reads, writes) = (Caller::Tenant.reads(), Caller::Tenant.writes());
@@ -64,7 +63,6 @@ fn the_tenant_lists_hold_no_platform_write() {
         "compute",
         "iam/platform",
         "images",
-        "images/images",
         "network",
         "network/allocations",
         "ops",
@@ -275,11 +273,10 @@ async fn a_side_of_the_api_reads_and_writes_only_its_lists() {
                 "platform/nodes/n1",
                 "network/allocations/p1",
                 "iam/platform/state",
-                "images/images/debian",
                 "ops/operations/platform/o1",
                 "tenancy/requests/organizations/r1",
             ][..],
-            &["platform/volumetypes/fast"][..],
+            &["images/images/debian", "platform/volumetypes/fast"][..],
         ),
         (
             Caller::Platform,

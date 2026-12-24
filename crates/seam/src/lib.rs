@@ -366,10 +366,11 @@ pub const SCHEDULING_WRITES: List = List {
     but: &[],
 };
 
-/// What the customers' API may read (#571): what is under an organization, and of the platform the
-/// volume types and provider networks customers use, the limits of an image, and the administrator
-/// keys while its listener takes one. No platform image, no node, no pool, no member, no join token,
-/// no other setting, and not what the creates of organizations asked (`tenancy/requests`): a read
+/// What the customers' API may read (#571): what is under an organization, and of the platform what
+/// its catalog shows (`/v1/orgs/{org}/catalog`, Q571 a: the platform's images, volume types and
+/// provider networks), the limits of an image, and the administrator keys while its listener takes
+/// one. No node, no pool, no member, no join token, no other setting, and not what the creates of organizations asked (`tenancy/requests`). The
+/// operator's freezes (`holds/orgs`, #552) too: no project is deleted while one is on it. A read
 /// off it is refused, so a customers' route that needs more is seen in its test, and the list is not
 /// widened for it without the owner.
 pub const TENANT_READS: List = List {
@@ -377,6 +378,7 @@ pub const TENANT_READS: List = List {
         "compute/orgs",
         "iam/gone/orgs",
         "iam/orgs",
+        "images/images",
         "images/orgs",
         "network/orgs",
         "ops/operations/orgs",

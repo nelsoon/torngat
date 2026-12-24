@@ -92,6 +92,7 @@ fn the_callers_lists_known_answer() {
         "compute/orgs",
         "iam/gone/orgs",
         "iam/orgs",
+        "images/images",
         "images/orgs",
         "network/orgs",
         "ops/operations/orgs",
