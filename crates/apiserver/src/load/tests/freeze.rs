@@ -12,16 +12,12 @@ const CORP: &str = "/v1/orgs/acme/identityProviders/corp";
 impl Env {
     /// Freezes `on` as the operator does: the freeze's id.
     async fn freeze(&self, on: &Scope) -> String {
+        let names = on.segments();
         let mut body = json!({
-            "level": "stopped", "reason": "unpaid", "note": "ticket 4711",
+            "organization": names[1], "level": "stopped", "reason": "unpaid", "note": "ticket 4711",
         });
-        match on {
-            Scope::Organization { org } => body["organization"] = json!(org),
-            Scope::Project { org, project } => {
-                body["organization"] = json!(org);
-                body["project"] = json!(project);
-            }
-            Scope::Platform => panic!("the platform is not frozen"),
+        if let Some(project) = names.get(3) {
+            body["project"] = json!(project);
         }
         let key = Roles::default();
         let (status, _, made) = self.call(key, "POST", FREEZES, body).await;
