@@ -914,6 +914,242 @@ async fn roles_are_given_and_taken_back() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The roles that an organization makes for itself: made, listed with the predefined ones, given by
+/// their owner, changed and deleted; what is refused says what to do.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_organization_s_own_roles() {
+    let e = Env::new().await;
+    let refused = async |args: &[&str], why: &str| {
+        let o = e.run(args).await;
+        assert_eq!(o.code, 1, "{args:?}: {}", o.stdout);
+        assert!(o.stderr.contains(why), "{args:?}: {}", o.stderr);
+    };
+    e.ok(&["org", "create", "acme"]).await;
+    e.ok(&["project", "create", "acme/web"]).await;
+    e.ok(&[
+        "provider",
+        "create",
+        "acme/corp",
+        "--issuer=https://idp.example",
+        "--client-id=t",
+    ])
+    .await;
+    let (get, list) = ("network.networks.get", "network.networks.list");
+    let both = format!("--permission={get},{list}");
+    let made = ["role", "create", "acme/ops", &both, "--title=Ops"];
+    let made = e.ok(&made).await.json();
+    assert_eq!(made["owner"], "organization");
+    assert_eq!(made["permissions"], json!([get, list]));
+    let more = ["role", "create", "acme/ops", "--permission", get];
+    refused(&more, "ALREADY_EXISTS").await;
+    let typo = "--permission=network.networks.get,network.network.list";
+    let typo = ["role", "create", "acme/x", typo];
+    refused(&typo, "no such permission: network.network.list").await;
+
+    let rows = e.ok(&["role", "list", "--org=acme"]).await.stdout;
+    let names: Vec<Vec<_>> = rows
+        .lines()
+        .map(|l| l.split_whitespace().take(2).collect())
+        .collect();
+    assert_eq!(names[0], ["NAME", "OWNER"]);
+    assert!(names.contains(&vec!["viewer", "-"]), "{rows}");
+    assert!(names.contains(&vec!["ops", "organization"]), "{rows}");
+    assert!(!rows.contains("platform."), "{rows}");
+    assert_eq!(e.ok(&["role", "show", "acme/ops"]).await.json(), made);
+    let viewer = e.ok(&["role", "show", "acme/viewer"]).await.json();
+    assert_eq!(viewer, e.ok(&["role", "show", "viewer"]).await.json());
+
+    // By its owner alone, never by its name.
+    let grant = [
+        "access",
+        "grant",
+        "ops",
+        "user:corp/ann",
+        "--project=acme/web",
+    ];
+    refused(&grant, "INVALID_ARGUMENT").await;
+    let given = e
+        .ok(&[&grant[..], &["--role-owner=organization"]].concat())
+        .await;
+    let given = given.json();
+    assert_eq!(given["spec"]["role_uid"], made["uid"]);
+    let rows = e.ok(&["access", "list", "--project=acme/web"]).await.stdout;
+    assert!(rows.contains("ops (organization's)"), "{rows}");
+    let of = async |rest: &[&str]| {
+        let args = [
+            &["access", "list", "--project=acme/web", "--role=ops"],
+            rest,
+        ]
+        .concat();
+        e.ok(&args).await.stdout.contains("user:corp/ann")
+    };
+    assert!(of(&["--role-owner=organization"]).await && !of(&[]).await);
+    // Given on the organization it is had in the project too, which only --inherited shows.
+    let zed = ["access", "grant", "ops", "user:corp/zed", "--org=acme"];
+    let own = "--role-owner=organization";
+    let zed = e.ok(&[&zed[..], &[own]].concat()).await.json();
+    e.ok(&["access", "grant", "viewer", "user:corp/eve", "--org=acme"])
+        .await;
+    let who = async |rest: &[&str]| {
+        let args = [&["access", "list", "--project=acme/web"], rest].concat();
+        let o = e.ok(&args).await;
+        let who = ["ann", "zed", "eve"].map(|id| o.stdout.contains(&format!("user:corp/{id}")));
+        (who, o.stderr)
+    };
+    let none = String::new();
+    let ops = "--role=ops";
+    assert_eq!(who(&[ops, own]).await, ([true, false, false], none.clone()));
+    let all = [ops, own, "--inherited"];
+    assert_eq!(who(&all).await, ([true, true, false], none.clone()));
+    let json = [&all[..], &["-o=json"]].concat();
+    let json = [&["access", "list", "--project=acme/web"], &json[..]].concat();
+    let policy = e.ok(&json).await.json();
+    assert_eq!(policy["bindings"].as_array().unwrap().len(), 2, "{policy}");
+    let viewers = who(&["--role=viewer", "--inherited"]).await;
+    assert_eq!(viewers, ([false, false, true], none));
+    // Without the owner nobody has it, and why is said.
+    for rest in [&[ops][..], &[ops, "--inherited"]] {
+        let (found, said) = who(rest).await;
+        assert_eq!(found, [false; 3], "{rest:?}");
+        assert!(
+            said.contains("only the predefined role"),
+            "{rest:?}: {said}"
+        );
+    }
+    let zed = zed["metadata"]["uid"].as_str().unwrap();
+    e.ok(&["access", "revoke", zed, "--org=acme"]).await;
+    let with = async |permission: &str| {
+        let args = ["role", "list", "--org=acme", "--permission", permission];
+        e.ok(&args).await.stdout.contains("ops ")
+    };
+    assert!(with(get).await && !with("compute.images.list").await);
+    let delete = ["role", "delete", "acme/ops"];
+    refused(&delete, given["metadata"]["uid"].as_str().unwrap()).await;
+
+    let update = async |rest: &[&str]| {
+        let args = [&["role", "update", "acme/ops"], rest].concat();
+        e.ok(&args).await.json()
+    };
+    let images = "compute.images.list";
+    let changed = update(&["--add", images, "--remove", get]).await;
+    assert_eq!(changed["permissions"], json!([images, list]));
+    assert_eq!(
+        (&changed["title"], &changed["uid"]),
+        (&json!("Ops"), &made["uid"])
+    );
+    let changed = update(&["--title=", "--permission", get]).await;
+    assert_eq!(changed["permissions"], json!([get]));
+    assert_eq!(changed["title"], "");
+    let typo = ["role", "update", "acme/ops", "--remove", images];
+    refused(&typo, "does not hold").await;
+    refused(&["role", "update", "acme/ops"], "nothing to change").await;
+    let predefined = ["role", "update", "acme/viewer", "--add", images];
+    refused(&predefined, "predefined role").await;
+    refused(&["role", "delete", "acme/viewer"], "predefined role").await;
+    for bad in ["ops", "acme/a/b", "acme/Ops", "/ops"] {
+        let o = e.run(&["role", "delete", bad]).await;
+        assert_eq!(o.code, 2, "{bad}: {}", o.stderr);
+    }
+
+    let id = given["metadata"]["uid"].as_str().unwrap();
+    e.ok(&["access", "revoke", id, "--project=acme/web"]).await;
+    e.ok(&delete).await;
+    refused(&["role", "show", "acme/ops"], "NOT_FOUND").await;
+    e.store.shutdown().await.unwrap();
+}
+
+/// What is added to a role is added to what it holds when it is written: changed by someone else
+/// since it was read, it is read again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_changed_meanwhile_is_read_again() {
+    let e = Env::new().await;
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = sent.clone();
+    let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+        let seen = seen.clone();
+        async move {
+            use axum::response::IntoResponse as _;
+            let reads = req.method() == "GET";
+            let body = axum::body::to_bytes(req.into_body(), usize::MAX);
+            let body = body.await.unwrap();
+            let mut seen = seen.lock().unwrap();
+            if reads {
+                let (held, etag) = if seen.is_empty() {
+                    ("a", "1")
+                } else {
+                    ("b", "2")
+                };
+                let role = json!({"owner": "organization", "etag": etag, "permissions": [held],
+                                  "inactive_permissions": ["old\u{1b}[2J\nx"]});
+                return axum::Json(role).into_response();
+            }
+            seen.push(serde_json::from_slice::<Value>(&body).unwrap());
+            let status = [409, 200, 403][seen.len() - 1];
+            let status = axum::http::StatusCode::from_u16(status).unwrap();
+            (status, axum::Json(json!({}))).into_response()
+        }
+    });
+    let (chain, key) = (e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes());
+    let api = serve_app(app, Listener::Loopback, chain, key).await;
+    let args = ["role", "update", "acme/ops", "--add=x.c"];
+    let o = e.exec(&args, "key", &api).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    // What is set aside is told once, when it is gone, in one line and as no terminal acts on it.
+    assert_eq!(
+        o.stderr.matches("were taken out").count(),
+        1,
+        "{}",
+        o.stderr
+    );
+    assert_eq!(o.stderr.lines().count(), 1, "{}", o.stderr);
+    assert!(!o.stderr.contains('\u{1b}'), "{}", o.stderr);
+    let o = e.exec(&args, "key", &api).await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(!o.stderr.contains("taken out"), "{}", o.stderr);
+    let want = [
+        json!({"etag": "1", "permissions": ["a", "x.c"]}),
+        json!({"etag": "2", "permissions": ["b", "x.c"]}),
+        json!({"etag": "2", "permissions": ["b", "x.c"]}),
+    ];
+    assert_eq!(*sent.lock().unwrap(), want);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A role that was deleted and made again while `--add` was tried is another one: what was meant for
+/// the first is not sent to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_role_made_again_meanwhile_is_not_changed() {
+    let e = Env::new().await;
+    let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = sent.clone();
+    let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+        use axum::response::IntoResponse as _;
+        let mut seen = seen.lock().unwrap();
+        seen.push(req.method().to_string());
+        let writes = seen.iter().filter(|m| *m == "PATCH").count();
+        let answer = if req.method() == "GET" {
+            let uid = ["one", "two"][writes];
+            axum::Json(json!({"owner": "organization", "uid": uid, "etag": uid,
+                              "permissions": ["a"]}))
+            .into_response()
+        } else {
+            let status = [409, 200][writes - 1];
+            let status = axum::http::StatusCode::from_u16(status).unwrap();
+            (status, axum::Json(json!({}))).into_response()
+        };
+        async move { answer }
+    });
+    let (chain, key) = (e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes());
+    let api = serve_app(app, Listener::Loopback, chain, key).await;
+    let o = e
+        .exec(&["role", "update", "acme/ops", "--add=x.c"], "key", &api)
+        .await;
+    assert_eq!(*sent.lock().unwrap(), ["GET", "PATCH", "GET"]);
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(o.stderr.contains("made again"), "{}", o.stderr);
+    e.store.shutdown().await.unwrap();
+}
+
 /// `disable` sends no etag, so that a change made meanwhile never holds the stop back; `enable` and
 /// `update` send the one they read. `delete --etag` names the record, with or without its quotes.
 #[tokio::test(flavor = "multi_thread")]
@@ -3730,7 +3966,22 @@ async fn key_armour_is_refused_in_every_free_text_input() {
         vec!["access", "grant", "@", "user:corp/ann", "--org=acme"],
         vec!["access", "grant", "viewer", "@", "--org=acme"],
         vec!["access", "revoke", "@", "--org=acme"],
+        vec!["access", "grant", "x", "user:corp/a", "--role-owner=@"],
         vec!["role", "show", "@"],
+        vec!["role", "create", "acme/x", "--permission=@"],
+        vec!["role", "create", "acme/x", "--permission=a.b", "--title=@"],
+        vec![
+            "role",
+            "create",
+            "acme/x",
+            "--permission=a.b",
+            "--description=@",
+        ],
+        vec!["role", "update", "acme/x", "--add=@"],
+        vec!["role", "update", "acme/x", "--remove=@"],
+        vec!["role", "delete", "@"],
+        vec!["role", "list", "--org=acme", "--permission=@"],
+        vec!["access", "list", "--org=acme", "--role=@"],
         vec!["admin-key", "add", "x", "@"],
         vec!["admin-key", "remove", "x", "--fingerprint=@"],
         vec!["admin-key", "new", "--label=@"],

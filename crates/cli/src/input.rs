@@ -598,6 +598,7 @@ mod tests {
         "description",
         "display-name",
         "source",
+        "title",
         "uplink",
         "issuer",
         "client-id",

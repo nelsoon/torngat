@@ -1,5 +1,5 @@
 //! `torngat access` and `torngat role`: who has which role on an organization or a project, and
-//! what the roles hold.
+//! what the roles hold, those that an organization makes for itself too.
 
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
@@ -8,7 +8,8 @@ use torngat_api::iam::{Identity, Principal, RoleBindingError, RoleName};
 
 use crate::Cli;
 use crate::common::{
-    answer, encode, list_all, parse, parse_name, print_json, project_path, show_items, show_list,
+    RMW_TRIES, answer, encode, list_all, org_and_project, parse, parse_name, print_json,
+    project_path, show_items, show_list,
 };
 use crate::http::Client;
 use crate::members::confirm;
@@ -62,6 +63,89 @@ fn parse_role(s: &str) -> Result<RoleName, RoleBindingError> {
     RoleName::new(s)
 }
 
+/// `ORG/ROLE`: the path of a role that the organization `ORG` made.
+fn parse_own_role(s: &str) -> Result<String, &'static str> {
+    let (org, role) = org_and_project(s).ok_or("ORG/ROLE, with valid names")?;
+    Ok(format!("/v1/orgs/{org}/roles/{role}"))
+}
+
+/// The path of a predefined role, `ROLE`, or of `ORG/ROLE`.
+fn parse_any_role(s: &str) -> Result<String, String> {
+    if s.contains('/') {
+        return Ok(parse_own_role(s)?);
+    }
+    let role = parse_role(s).map_err(|e| e.to_string())?;
+    Ok(format!("/v1/roles/{role}"))
+}
+
+/// A text of the shape of a permission's name; the server says whether there is one. So a line of a
+/// key pasted here is refused, and not sent.
+fn parse_permission(s: &str) -> Result<String, &'static str> {
+    let part = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric());
+    if s.len() > 100 || !s.contains('.') || !s.split('.').all(part) {
+        return Err("a permission, such as compute.instances.get");
+    }
+    Ok(s.to_owned())
+}
+
+/// The permissions that a change leaves in a role.
+#[derive(Args, Debug)]
+pub(crate) struct Change {
+    /// All that it holds from now on, in the place of what it holds; repeated or with commas
+    #[arg(
+        long = "permission",
+        value_delimiter = ',',
+        value_parser = parse_permission,
+        conflicts_with_all = ["add", "remove"],
+    )]
+    permissions: Vec<String>,
+    /// A permission to add; repeated or with commas
+    #[arg(long, value_delimiter = ',', value_parser = parse_permission)]
+    add: Vec<String>,
+    /// A permission to take out; repeated or with commas
+    #[arg(long, value_delimiter = ',', value_parser = parse_permission)]
+    remove: Vec<String>,
+}
+
+impl Change {
+    /// The list to send for the role `found`, and what it leaves out as this version sets it aside.
+    fn of(&self, found: &Value) -> Result<(Vec<String>, Vec<String>), String> {
+        let listed = |field: &str| {
+            let names = found[field].as_array().into_iter().flatten();
+            let names = names.filter_map(Value::as_str).map(str::to_owned);
+            names.collect::<Vec<_>>()
+        };
+        if found["unreadable"] == true {
+            return Err("this role cannot be read: delete it and make it again".into());
+        }
+        let (mut holds, aside) = (listed("permissions"), listed("inactive_permissions"));
+        for name in &self.remove {
+            if !holds.contains(name) && !aside.contains(name) {
+                return Err(format!("the role does not hold {name}"));
+            }
+        }
+        holds.retain(|held| !self.remove.contains(held));
+        for name in &self.add {
+            if !holds.contains(name) {
+                holds.push(name.clone());
+            }
+        }
+        Ok((holds, aside))
+    }
+}
+
+/// `refused`, with the name of the permission that it tells by its place in the list `sent`.
+fn with_name(refused: String, sent: &[String]) -> String {
+    let at = refused.split_once("permissions[").and_then(|(_, rest)| {
+        let (at, _) = rest.split_once(']')?;
+        sent.get(at.parse::<usize>().ok()?)
+    });
+    match at {
+        Some(name) => format!("{refused}: {name}"),
+        None => refused,
+    }
+}
+
 #[derive(Subcommand, Debug)]
 pub(crate) enum AccessCmd {
     /// Who has which role
@@ -71,12 +155,23 @@ pub(crate) enum AccessCmd {
         /// For a project: those given on its organization too, which count in it
         #[arg(long)]
         inherited: bool,
+        /// Only those that give this role: the predefined one of the name, without --role-owner. For
+        /// a project, those given on it alone; with --inherited, all who have the role in it
+        #[arg(long, value_parser = parse_role)]
+        role: Option<RoleName>,
+        /// With --role, for one that the organization made itself: `organization`
+        #[arg(long, value_parser = ["organization"], requires = "role")]
+        role_owner: Option<String>,
     },
     /// Give a role to a user or a group. You can only give a role of which you hold everything
     Grant {
         /// A role, as `torngat role list` names it
         #[arg(value_parser = parse_role)]
         role: RoleName,
+        /// For a role that the organization made itself: `organization`. Without it the predefined
+        /// role of that name is given
+        #[arg(long, value_parser = ["organization"])]
+        role_owner: Option<String>,
         /// user:PROVIDER/ID or group:PROVIDER/ID, with the identifier exactly as the identity
         /// provider gives it: never an e-mail address or a display name for a user
         #[arg(value_parser = parse_principal)]
@@ -101,12 +196,60 @@ pub(crate) enum AccessCmd {
 #[derive(Subcommand, Debug)]
 pub(crate) enum RoleCmd {
     /// The roles that can be given
-    List,
+    List {
+        /// Those of an organization: its own, and the predefined ones that can be given there
+        #[arg(long, value_parser = parse_name)]
+        org: Option<Name>,
+        /// With --org: only the roles that hold this permission
+        #[arg(long, value_parser = parse_permission, requires = "org")]
+        permission: Option<String>,
+    },
     /// What a role holds
     #[command(visible_alias = "show")]
     Get {
-        #[arg(value_parser = parse_role)]
-        role: RoleName,
+        /// A predefined role, or ORG/ROLE for one of an organization
+        #[arg(value_name = "ROLE", value_parser = parse_any_role)]
+        path: String,
+    },
+    /// Make a role for your organization, of permissions that you hold on it yourself
+    Create {
+        /// ORG/ROLE
+        #[arg(value_name = "ORG/ROLE", value_parser = parse_own_role)]
+        path: String,
+        /// A permission, as `torngat role show ORG/admin` lists them; repeated or with commas
+        #[arg(
+            long = "permission",
+            value_delimiter = ',',
+            value_parser = parse_permission,
+            required = true,
+        )]
+        permissions: Vec<String>,
+        /// A name for people
+        #[arg(long, default_value = "")]
+        title: String,
+        /// What it is for. Everyone in the organization can read it
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// Change a role of your organization, for everyone who has it, at once
+    Update {
+        /// ORG/ROLE
+        #[arg(value_name = "ORG/ROLE", value_parser = parse_own_role)]
+        path: String,
+        /// Empty clears it
+        #[arg(long)]
+        title: Option<String>,
+        /// Empty clears it
+        #[arg(long)]
+        description: Option<String>,
+        #[command(flatten)]
+        change: Change,
+    },
+    /// Delete a role of your organization. Refused while somebody has it
+    Delete {
+        /// ORG/ROLE
+        #[arg(value_name = "ORG/ROLE", value_parser = parse_own_role)]
+        path: String,
     },
 }
 
@@ -143,6 +286,16 @@ async fn warn_of_few(c: &Client, on: &On, roles: &str) {
     eprintln!("warning: this organization has {has} the platform's operator can restore access");
 }
 
+/// Says why nobody was found, when the role asked for can be one of the organization's own.
+fn note_of_owner(nobody: bool) {
+    if nobody {
+        eprintln!(
+            "note: only the predefined role of that name was looked for; for one that the \
+             organization made itself, add --role-owner organization"
+        );
+    }
+}
+
 /// Asks before a role is given to a group that its provider names by a name.
 async fn ask_of_group(
     c: &Client,
@@ -172,13 +325,34 @@ async fn ask_of_group(
 
 pub(crate) async fn access(c: &Client, cli: &Cli, cmd: &AccessCmd) -> Result<(), String> {
     match cmd {
-        AccessCmd::List { on, inherited } => {
+        AccessCmd::List {
+            on,
+            inherited,
+            role,
+            role_owner,
+        } => {
             let path = on.path(cli)?;
             if !inherited {
-                let path = format!("{path}/roleBindings");
-                return show_list(c, cli, &path, &output::ROLE_BINDINGS).await;
+                let mut path = format!("{path}/roleBindings");
+                if let Some(role) = role {
+                    path += &format!("?role={role}");
+                }
+                if let Some(owner) = role_owner {
+                    path += &format!("&role_owner={owner}");
+                }
+                let bindings = list_all(c, &path).await?;
+                note_of_owner(role.is_some() && role_owner.is_none() && bindings.is_empty());
+                show_items(cli, bindings, &output::ROLE_BINDINGS);
+                return Ok(());
             }
             let mut policy = parse(&c.request("GET", &format!("{path}/policy"), None).await?)?;
+            if let (Some(role), Some(bindings)) = (role, policy["bindings"].as_array_mut()) {
+                bindings.retain(|b| {
+                    let owner = b["spec"]["role_owner"].as_str();
+                    b["spec"]["role"] == role.as_str() && owner == role_owner.as_deref()
+                });
+                note_of_owner(role_owner.is_none() && bindings.is_empty());
+            }
             if cli.output == Some(crate::Format::Json) {
                 print_json(&policy);
                 return Ok(());
@@ -197,6 +371,7 @@ pub(crate) async fn access(c: &Client, cli: &Cli, cmd: &AccessCmd) -> Result<(),
         }
         AccessCmd::Grant {
             role,
+            role_owner,
             principal,
             on,
             confirm,
@@ -206,7 +381,10 @@ pub(crate) async fn access(c: &Client, cli: &Cli, cmd: &AccessCmd) -> Result<(),
                 ask_of_group(c, &path, who, confirm.as_ref()).await?;
             }
             let roles = format!("{path}/roleBindings");
-            let body = json!({"spec": {"role": role, "principal": principal}});
+            let mut body = json!({"spec": {"role": role, "principal": principal}});
+            if let Some(owner) = role_owner {
+                body["spec"]["role_owner"] = json!(owner);
+            }
             let body = body.to_string().into_bytes();
             answer(&c.request("POST", &roles, Some(body)).await?);
             warn_of_few(c, on, &roles).await;
@@ -224,11 +402,112 @@ pub(crate) async fn access(c: &Client, cli: &Cli, cmd: &AccessCmd) -> Result<(),
 
 pub(crate) async fn role(c: &Client, cli: &Cli, cmd: &RoleCmd) -> Result<(), String> {
     match cmd {
-        RoleCmd::List => show_list(c, cli, "/v1/roles", &output::ACCESS_ROLES).await,
-        RoleCmd::Get { role } => {
-            let path = format!("/v1/roles/{role}");
-            print_json(&parse(&c.request("GET", &path, None).await?)?);
+        RoleCmd::List { org, permission } => {
+            let mut path = match org {
+                Some(org) => format!("/v1/orgs/{org}/roles"),
+                None => "/v1/roles".into(),
+            };
+            if let Some(permission) = permission {
+                path += &format!("?permission={permission}");
+            }
+            show_list(c, cli, &path, &output::ACCESS_ROLES).await
+        }
+        RoleCmd::Get { path } => {
+            print_json(&parse(&c.request("GET", path, None).await?)?);
             Ok(())
+        }
+        RoleCmd::Create {
+            path,
+            permissions,
+            title,
+            description,
+        } => {
+            let (all, id) = path.rsplit_once('/').ok_or("no role is named")?;
+            let body = json!({
+                "title": title, "description": description, "permissions": permissions,
+            });
+            let path = format!("{all}?role_id={id}");
+            let made = c.request("POST", &path, Some(bytes(&body))).await;
+            answer(&made.map_err(|e| with_name(e.into(), permissions))?);
+            Ok(())
+        }
+        RoleCmd::Update {
+            path,
+            title,
+            description,
+            change,
+        } => {
+            let mut body = json!({});
+            for (field, text) in [("title", title), ("description", description)] {
+                if let Some(text) = text {
+                    body[field] = json!(text);
+                }
+            }
+            update_role(c, path, body, change).await
+        }
+        RoleCmd::Delete { path } => {
+            answer(&c.request("DELETE", path, None).await?);
+            Ok(())
+        }
+    }
+}
+
+fn bytes(body: &Value) -> Vec<u8> {
+    body.to_string().into_bytes()
+}
+
+/// Sends `body` with the permissions that `change` leaves. What it adds or takes out is of the role
+/// as it was read, whose etag is sent; read again if someone else changed it meanwhile (`409`), but
+/// not if it is another role of the name by then: the change was meant for the one read first.
+async fn update_role(
+    c: &Client,
+    path: &str,
+    mut body: Value,
+    change: &Change,
+) -> Result<(), String> {
+    let of_it = !(change.add.is_empty() && change.remove.is_empty());
+    let mut sent = change.permissions.clone();
+    if !sent.is_empty() {
+        body["permissions"] = json!(sent);
+    } else if !of_it && body == json!({}) {
+        return Err(
+            "nothing to change: give --title, --description, --permission, --add or \
+                    --remove"
+                .into(),
+        );
+    }
+    let mut aside = Vec::new();
+    let mut first: Option<Value> = None;
+    let mut left = if of_it { RMW_TRIES } else { 1 };
+    loop {
+        left -= 1;
+        if of_it {
+            let found = parse(&c.request("GET", path, None).await?)?;
+            if found["owner"].is_null() {
+                return Err("this is a predefined role, which nobody changes".into());
+            }
+            if *first.get_or_insert_with(|| found["uid"].clone()) != found["uid"] {
+                return Err(
+                    "this role was deleted and made again meanwhile: nothing was changed".into(),
+                );
+            }
+            (sent, aside) = change.of(&found)?;
+            body["permissions"] = json!(sent);
+            body["etag"] = found["etag"].clone();
+        }
+        match c.request("PATCH", path, Some(bytes(&body))).await {
+            Ok(changed) => {
+                answer(&changed);
+                if !aside.is_empty() {
+                    eprintln!(
+                        "note: these permissions gave nothing in this version and were taken out: {}",
+                        output::one_line(&aside.join(", "))
+                    );
+                }
+                return Ok(());
+            }
+            Err(e) if e.status == 409 && left > 0 => {}
+            Err(e) => return Err(with_name(e.into(), &sent)),
         }
     }
 }
@@ -259,6 +538,50 @@ mod tests {
             "x:corp/a",
         ] {
             assert!(parse_principal(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// What is added and taken out is of what the role holds; a mistyped name to take out is told, and
+    /// what this version sets aside goes, as it cannot be sent.
+    #[test]
+    fn a_change_of_a_role_s_permissions() {
+        let change = |add: &[&str], remove: &[&str]| Change {
+            permissions: Vec::new(),
+            add: add.iter().map(|s| (*s).into()).collect(),
+            remove: remove.iter().map(|s| (*s).into()).collect(),
+        };
+        let found = json!({"permissions": ["a", "b"], "inactive_permissions": ["old"]});
+        let of = |add: &[&str], remove: &[&str]| change(add, remove).of(&found).unwrap();
+        let old = vec!["old".to_owned()];
+        assert_eq!(
+            of(&["c", "a"], &["b"]),
+            (vec!["a".into(), "c".into()], old.clone())
+        );
+        assert_eq!(of(&[], &["old"]), (vec!["a".into(), "b".into()], old));
+        let why = change(&[], &["B"]).of(&found).unwrap_err();
+        assert!(why.contains("does not hold B"), "{why}");
+        let damaged = json!({"unreadable": true, "permissions": []});
+        assert!(change(&["a"], &[]).of(&damaged).is_err());
+    }
+
+    #[test]
+    fn a_permission_has_the_shape_of_one() {
+        for good in ["compute.instances.get", "iam.roleBindings.create"] {
+            assert_eq!(parse_permission(good).unwrap(), good);
+        }
+        let long = format!("a.{}", "b".repeat(100));
+        for bad in ["", "compute", "a..b", ".a", "a.b ", "a.b/c", "a.b?c", &long] {
+            assert!(parse_permission(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_refused_permission_is_named() {
+        let sent = ["a".to_owned(), "b".to_owned()];
+        let told = with_name("permissions[1]: no such permission".into(), &sent);
+        assert_eq!(told, "permissions[1]: no such permission: b");
+        for other in ["permissions[2]: x", "permissions[x", "another"] {
+            assert_eq!(with_name(other.into(), &sent), other);
         }
     }
 

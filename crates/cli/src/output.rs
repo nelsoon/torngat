@@ -104,6 +104,11 @@ pub fn sanitize(bytes: &[u8]) -> String {
     out
 }
 
+/// [`sanitize`]d text in one line.
+pub fn one_line(text: &str) -> String {
+    sanitize(text.as_bytes()).replace(['\n', '\t'], " ")
+}
+
 /// Pretty JSON, with hidden characters written as JSON escapes (serde leaves bidi overrides and
 /// the like as they are, and a terminal would act on them).
 pub fn pretty_json(v: &Value) -> String {
@@ -124,10 +129,9 @@ pub fn pretty_json(v: &Value) -> String {
 
 /// Aligned columns, two spaces apart; the last column is not padded.
 pub fn table(headers: &[&str], rows: &[Vec<String>]) -> String {
-    let clean = |s: &str| sanitize(s.as_bytes()).replace(['\n', '\t'], " ");
     let rows: Vec<Vec<String>> = rows
         .iter()
-        .map(|r| r.iter().map(|c| clean(c)).collect())
+        .map(|r| r.iter().map(|c| one_line(c)).collect())
         .collect();
     let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
     for r in &rows {
@@ -796,14 +800,21 @@ pub const ROLE_BINDINGS: Columns = Columns {
     },
 };
 
-/// The roles that can be given (`/v1/roles`): flat records, no metadata.
+/// The roles that can be given (`/v1/roles`, `/v1/orgs/{org}/roles`): flat records, no metadata. One
+/// with no owner is predefined.
 pub const ACCESS_ROLES: Columns = Columns {
-    headers: &["NAME", "GIVEN ON", "DESCRIPTION"],
+    headers: &["NAME", "OWNER", "GIVEN ON", "DESCRIPTION"],
     row: |v| {
+        let about = if v["unreadable"] == true {
+            "cannot be read and gives nothing: delete it".into()
+        } else {
+            field(v, "/description")
+        };
         vec![
             field(v, "/name"),
+            field(v, "/owner"),
             list(v, "/granted_on"),
-            field(v, "/description"),
+            about,
         ]
     },
 };

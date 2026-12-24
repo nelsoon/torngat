@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use torngat_api::{Name, NameError};
 
 /// Tries of a read-modify-write: the first, and retries after `409`.
-const RMW_TRIES: u32 = 4;
+pub(crate) const RMW_TRIES: u32 = 4;
 const PAGE_SIZE: u32 = 100;
 
 #[derive(Args, Debug)]
