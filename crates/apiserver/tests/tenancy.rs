@@ -109,11 +109,12 @@ async fn an_organization_and_a_project_are_made_read_listed_and_changed() {
     let e = Env::new().await;
     let sent = "00000000-0000-7000-8000-000000000001";
     let body = json!({
-        "metadata": {"uid": sent, "name": "other", "generation": 9, "create_time": "2020-01-01T00:00:00Z"},
         "labels": {"tier": "gold"},
         "spec": {"display_name": "Acme Inc.", "description": "since 1949"},
-        "status": {"phase": "deleting", "ancestors": ["x"]},
     });
+    let metadata = json!({"uid": sent, "name": "other", "generation": 9,
+                          "create_time": "2020-01-01T00:00:00Z"});
+    let status = json!({"phase": "deleting", "ancestors": ["x"]});
     for (create, paths, list) in [
         (
             format!("{ORGS}?organization_id=acme"),
@@ -126,6 +127,12 @@ async fn an_organization_and_a_project_are_made_read_listed_and_changed() {
             PROJECTS,
         ),
     ] {
+        for (field, value) in [("metadata", &metadata), ("status", &status)] {
+            let mut forged = body.clone();
+            forged[field] = value.clone();
+            let (s, status, _) = e.refused("POST", &create, forged).await;
+            assert_eq!((s, status.as_str()), (400, "INVALID_ARGUMENT"));
+        }
         let made = e.ok("POST", &create, Some(body.clone())).await;
         let meta = &made["metadata"];
         assert_ne!(meta["uid"], sent);
