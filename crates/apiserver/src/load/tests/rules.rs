@@ -2,9 +2,9 @@
 //! route makes one yet: they are written into the store by hand, with the organization's state key.
 
 use torngat_api::deny::MAX_DENY_RULES_PER_ORGANIZATION;
-use torngat_store::Operation;
+use torngat_store::{Operation, Prefix};
 
-use super::grants::{ACME, WEB, give, parsed};
+use super::grants::{ACME, WEB, WEB_STATE, give, parsed};
 use super::*;
 
 const ORG: &str = "/v1/orgs/acme";
@@ -226,6 +226,47 @@ async fn a_stored_rule_hides_what_it_refuses_to_list() {
     assert_eq!(status, StatusCode::CONFLICT);
     assert!(told.get("role_binding").is_none(), "{told}");
     e.store.shutdown().await.unwrap();
+}
+
+/// The same for what decides others' requests: a role given or made, and the stop of an identity
+/// provider. A rule made between the decision and the commit refuses each, and nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_of_who_may_what_is_refused_by_a_rule_made_meanwhile() {
+    const ORG_STATE: &str = "tenancy/state/organizations/acme";
+    let role = json!({"permissions": ["network.networks.get"]});
+    let stop = "/v1/orgs/acme/identityProviders/idp:disable";
+    let new_role = "/v1/orgs/acme/roles?role_id=ops";
+    for asked in [
+        ("POST", ACME, give("viewer", "user", "vic"), ORG_STATE),
+        ("POST", WEB, give("viewer", "user", "vic"), WEB_STATE),
+        ("POST", new_role, role, ORG_STATE),
+        ("POST", stop, json!({}), IDP_KEY),
+    ] {
+        let what = format!("{} {}", asked.0, asked.1);
+        let e = Env::new().await;
+        e.grant(&org(), "admin", "ada").await;
+        let stored = async || {
+            let all = Prefix::new("iam", ["orgs", "acme"]).unwrap();
+            let rows = e.st.seam.list(&all, None, 100).await.unwrap();
+            let rows = rows.into_iter().map(|(k, v)| (k.to_string(), v.value));
+            let but_rules = rows.filter(|(k, _)| !k.contains("/denyrules/"));
+            but_rules.collect::<Vec<_>>()
+        };
+        let before = stored().await;
+        let frozen = async || e.rule(&org(), "freeze").await;
+        let (status, body) = e.call_then(e.user("ada"), asked.clone(), frozen).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {body}");
+        assert!(
+            body.contains("orgs/acme/denyRules/freeze"),
+            "{what}: {body}"
+        );
+        assert_eq!(stored().await, before, "{what}");
+        e.no_rule("freeze").await;
+        let (status, _, body) = e.call(e.user("ada"), asked.0, asked.1, asked.2).await;
+        assert_eq!(status, StatusCode::OK, "{what}: {body}");
+        assert_ne!(stored().await, before, "{what}");
+        e.store.shutdown().await.unwrap();
+    }
 }
 
 /// I12: a rule that cannot be read, that names a permission of a later release or another object, or
