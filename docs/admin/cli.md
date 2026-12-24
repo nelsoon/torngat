@@ -89,7 +89,10 @@ no option to skip the check.
   **not in this version**. A session keeps the API's addresses and the CA certificate it was made with: they are used when neither
   `--api` nor `TORNGAT_API`, or neither `--ca-file` nor `TORNGAT_CA_FILE`, is given. `torngat whoami` says who the API takes you for (with a key, give
   `--organization`; this version's API does not answer it yet), and `torngat logout` removes a session.
-- `--project ORG/PROJECT` (`TORNGAT_PROJECT`): for volumes, instances, and the images and networks of a project.
+- `--project ORG/PROJECT` (`TORNGAT_PROJECT`): for volumes, instances, and the images and networks of a project. A delete
+  (`access revoke` and `tag detach` too) in the project of the variable first prints on standard error what goes, whole:
+  `deleting orgs/acme/projects/web/networks/lan (project of TORNGAT_PROJECT)`. `volume delete` does not take the variable:
+  give `--project`.
 - `-o table|json`: lists are tables by default. `get` (also `show`) always prints JSON. With `-o json`, a list is a JSON array.
 
 Errors go to standard error as `error: <status>: <message>`, with exit code 1. Failures with no HTTP status (the API is
@@ -611,8 +614,11 @@ export TORNGAT_PROJECT=acme/web
 torngat volume create data-1 --type fast --size-gib 50
 torngat volume list
 torngat volume resize data-1 --size-gib 100
-torngat volume delete data-1
+torngat volume delete data-1 --project acme/web
 ```
+
+`volume delete` needs `--project` on the command line, as the data is gone with the volume. With `TORNGAT_PROJECT` alone it
+is refused before anything is sent (exit code 2).
 
 `volume resize` sets the new size. The API refuses a size below what the volume was already given, so it
 cannot shrink a volume that was grown.

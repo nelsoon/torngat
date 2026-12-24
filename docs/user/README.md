@@ -320,6 +320,8 @@ POST /v1/orgs/acme/projects/web/volumes?volume_id=data
 - A `PATCH` that does not name `delete_protection` leaves it as it is.
 - It is placed on a node at its first use by an instance, and stays on that node.
 - A volume in an instance's `disks` cannot be deleted. Remove it from the instance (stopped) first.
+- A deleted volume cannot be brought back. `torngat volume delete NAME` therefore wants `--project ORG/PROJECT` typed; the
+  project of `TORNGAT_PROJECT` is not taken for it.
 - To make a deleted volume again, empty, use a new `request_id`: with the old one the create answers `404 NOT_FOUND`.
 
 ## Images

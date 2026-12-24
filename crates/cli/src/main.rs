@@ -44,7 +44,7 @@ use catalog::CatalogCmd;
 use common::{
     Crud, HOST_NETWORK, IMAGE, INSTANCE, NETWORK, NODE, NODE_REGISTRATION, PLATFORM_IMAGE, POOL,
     PROVIDER_NETWORK, VOLUME, VOLUME_TYPE, answer, ca_file, config_file, create, crud, key_file,
-    parse, patch_read, patch_spec, print, print_json,
+    parse, patch_read, patch_spec, print, print_json, say_what_goes,
 };
 use compute::{
     ImageArgs, ImageCmd, InstanceCmd, image_body, instance_body, instance_delete_text,
@@ -293,7 +293,14 @@ async fn version(cli: &Cli) {
     print(&output::table(&["", "VERSION", "NAME"], &rows));
 }
 
-/// `args` as a command, and how some of its options were given.
+/// The data of a volume is gone with it, and the project of the variable may be another than the
+/// one that is meant.
+const VOLUME_DELETE_UNTYPED: &str = "volume delete needs --project ORG/PROJECT on the command line \
+     (TORNGAT_PROJECT is not enough for it: a deleted volume cannot be brought back). Nothing was \
+     sent";
+
+/// `args` as a command, and how some of its options were given. A `volume delete` whose project was
+/// not typed is refused here, before anything else is done.
 fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Cli, clap::Error> {
     let mut command = Cli::command();
     let matches = command.try_get_matches_from_mut(args)?;
@@ -303,6 +310,14 @@ fn parse_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Cli, cla
     (cli.key_option, cli.session_option) = (option("key_file"), option("session"));
     cli.project_typed = option("project");
     cli.api_given = matches.value_source("api") != Some(ValueSource::DefaultValue);
+    let volume_delete = matches!(
+        cli.command,
+        Command::Volume(VolumeCmd::Crud(Crud::Delete(_)))
+    );
+    if volume_delete && !cli.project_typed {
+        let kind = clap::error::ErrorKind::MissingRequiredArgument;
+        return Err(command.error(kind, VOLUME_DELETE_UNTYPED));
+    }
     Ok(cli)
 }
 
@@ -550,6 +565,7 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
         }
         Command::Instance(InstanceCmd::Crud(Crud::Delete(a))) => {
             let path = INSTANCE.item_path(project, &a.name)?;
+            say_what_goes(cli, &path);
             let op = parse(&c.request("DELETE", &path, None).await?)?;
             if cli.output == Some(Format::Json) {
                 print_json(&op);
