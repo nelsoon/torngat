@@ -72,6 +72,11 @@ impl Permission {
             | Self::TenancyProjectsDelete
             | Self::IamProvidersList
             | Self::IamProvidersGet
+            | Self::IamRoleBindingsList
+            | Self::IamRoleBindingsCreate
+            | Self::IamRoleBindingsGet
+            | Self::IamRoleBindingsDelete
+            | Self::IamPolicyGet
             | Self::PlatformOrganizationsList
             | Self::PlatformOrganizationsCreate
             | Self::PlatformOrganizationsGet
@@ -177,6 +182,11 @@ iam.providers.create: PredefinedOnly
 iam.providers.get: Open
 iam.providers.update: PredefinedOnly
 iam.providers.delete: PredefinedOnly
+iam.roleBindings.list: Open
+iam.roleBindings.create: Open
+iam.roleBindings.get: Open
+iam.roleBindings.delete: Open
+iam.policy.get: Open
 platform.organizations.list: Open
 platform.organizations.create: Open
 platform.organizations.get: Open

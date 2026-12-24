@@ -88,7 +88,7 @@ enum Needs {
 #[derive(Debug, Clone)]
 pub(super) struct Proof {
     again: Again,
-    asked: (Permission, On),
+    asked: (Option<Permission>, On),
     needs: Needs,
     now: Arc<Mutex<Now>>,
 }
@@ -98,6 +98,8 @@ struct Now {
     decided: Decided,
     /// What [`Authorized::also`] was asked, with what was read for it.
     also: Vec<(Permission, On, Vec<NodeRead>)>,
+    /// The role that the request gives ([`Authorized::giving`]).
+    gives: Option<Gives>,
     /// How often the request was decided.
     times: usize,
     /// The last of them refused it.
@@ -135,11 +137,17 @@ impl Proof {
 }
 
 impl Authorized {
-    pub(super) fn new(gate: Gate, again: Again, asked: (Permission, On), decided: Decided) -> Self {
+    pub(super) fn new(
+        gate: Gate,
+        again: Again,
+        asked: (Option<Permission>, On),
+        decided: Decided,
+    ) -> Self {
         let Decided { caller, nodes } = decided.clone();
         let now = Now {
             decided,
             also: Vec::new(),
+            gives: None,
             times: 1,
             refused: false,
         };
@@ -226,6 +234,14 @@ impl Authorized {
         Ok(())
     }
 
+    /// Asks whether the caller holds all of the role that the request gives on what it is about, as
+    /// nobody gives more than they hold. The request is decided again for it, as only its body says
+    /// which role that is, and from then on every decision of the request asks it.
+    pub(crate) async fn giving(&self, gives: Gives) -> Result<(), ApiError> {
+        self.proof.now().gives = Some(gives);
+        self.decide_again().await
+    }
+
     /// What was read to allow `permission` too, in one view with `first`.
     async fn second(
         &self,
@@ -234,7 +250,7 @@ impl Authorized {
         on: &On,
     ) -> Result<Vec<NodeRead>, ApiError> {
         let (state, evaluator) = (&self.gate.state, &self.gate.evaluator);
-        let decided = decide(state, evaluator, &first.caller, permission, on, true).await?;
+        let decided = decide(state, evaluator, &first.caller, permission, on, None, true).await?;
         let moved = |was: &NodeRead, now: &NodeRead| {
             was.stamp.key == now.stamp.key && was.stamp != now.stamp
         };
@@ -259,7 +275,7 @@ impl Authorized {
     /// request's, and leaves the proof as it was: it fails again.
     async fn decide_again(&self) -> Result<(), ApiError> {
         let Proof { again, asked, .. } = &self.proof;
-        let asked_too = {
+        let (asked_too, gives) = {
             let mut now = self.proof.now();
             if now.times >= CAS_RETRIES {
                 return Err(ApiError::Aborted(
@@ -267,10 +283,12 @@ impl Authorized {
                 ));
             }
             now.times += 1;
-            now.also.clone()
+            (now.also.clone(), now.gives.clone())
         };
         let caller = again.check().await?;
-        let decided = authorize(&self.gate, caller, || again.check(), asked.0, &asked.1).await?;
+        let check = || again.check();
+        let decided =
+            authorize(&self.gate, caller, check, asked.0, &asked.1, gives.as_ref()).await?;
         self.meets(&decided.nodes)?;
         let mut also = Vec::new();
         for (permission, on, _) in asked_too {
@@ -465,7 +483,7 @@ impl Authorized {
         let same = caller.clone();
         let again = Again::answering(move || Ok(same.clone()));
         let asked = (
-            Permission::TenancyOrganizationsGet,
+            Some(Permission::TenancyOrganizationsGet),
             On::Node(Scope::Platform),
         );
         let decided = Decided {
@@ -483,7 +501,10 @@ pub(crate) async fn let_in(st: &AppState, on: &Scope) -> Result<Authorized, ApiE
     let gate = test_gate(st);
     let key = Some(crate::testing::admin_key().1);
     let again = Again::by(st.clone(), key, KeyCheck::Current);
-    let asked = (Permission::TenancyOrganizationsGet, On::Node(on.clone()));
+    let asked = (
+        Some(Permission::TenancyOrganizationsGet),
+        On::Node(on.clone()),
+    );
     // The stores of some tests of other crates hold no administrator key.
     let keys = crate::admin_keys::admin_keys_key();
     let keys = keys.map_err(|e| ApiError::Internal(e.to_string()))?;
@@ -494,7 +515,7 @@ pub(crate) async fn let_in(st: &AppState, on: &Scope) -> Result<Authorized, ApiE
             checked: None,
         },
     };
-    let decided = authorize(&gate, caller, || again.check(), asked.0, &asked.1).await?;
+    let decided = authorize(&gate, caller, || again.check(), asked.0, &asked.1, None).await?;
     Ok(Authorized::new(gate, again, asked, decided))
 }
 

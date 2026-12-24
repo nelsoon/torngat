@@ -289,6 +289,34 @@ fn operation_shown_fields() {
     );
 }
 
+/// A role binding is shown whole, as an operation is.
+#[test]
+fn role_binding_shown_fields() {
+    fn is_shown(_: &impl Shown) {}
+    let binding = samples::role_binding();
+    is_shown(&binding);
+    let seen = paths(&to_json(&binding));
+    assert!(seen.iter().eq(samples::ROLE_BINDING_SHOWN), "{seen:?}");
+}
+
+#[test]
+fn policy_shown_fields() {
+    fn is_shown(_: &impl Shown) {}
+    let policy = samples::policy();
+    is_shown(&policy);
+    let seen = paths(&to_json(&policy));
+    assert!(seen.iter().eq(samples::POLICY_SHOWN), "{seen:?}");
+}
+
+#[test]
+fn role_shown_fields() {
+    fn is_shown(_: &impl Shown) {}
+    let role = samples::role();
+    is_shown(&role);
+    let seen = paths(&to_json(&role));
+    assert!(seen.iter().eq(samples::ROLE_SHOWN), "{seen:?}");
+}
+
 /// The answers of an upload and of a delete are made for their readers, with no stored object
 /// behind them.
 #[test]

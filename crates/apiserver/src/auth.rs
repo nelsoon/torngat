@@ -26,14 +26,17 @@ use axum::http::{Extensions, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use torngat_api::Scope;
+use torngat_api::iam::{RoleName, RoleOwner};
 use torngat_api::tenancy::State as Life;
-use torngat_iam::{Evaluator, Outcome, Permission, Principal, Who};
+use torngat_iam::{By, Evaluator, Facts, Give, Outcome, Permission, Principal, StoredRoles, Who};
 use torngat_members::leader::{Follow, Leading};
 use torngat_pki::admin::AdminFingerprint;
 
 use crate::admin_keys::admin_keys_key;
+use crate::error::WouldDo;
 use crate::handlers::{name, project_scope};
 use crate::load::{NodeRead, Stamp};
+use crate::role_bindings::role_as;
 use crate::routes::{self, Access, Place};
 use crate::tenancy::path;
 use crate::{ApiError, AppState, Gate, Listener, body_time, places};
@@ -578,7 +581,8 @@ enum Asked {
     /// Nothing more than to be authenticated; or it matched no route: no handler is there, and it
     /// is answered `404` or `405`.
     Nothing,
-    For(Permission, On),
+    /// A permission, or with none only to belong there ([`Access::SignedIn`]).
+    For(Option<Permission>, On),
     /// A path parameter does not decode, so on what cannot be told: nothing is decided, and this
     /// answer (the one every handler's own reading of it gives) stands in for the handler's.
     Undecoded(Response),
@@ -586,19 +590,26 @@ enum Asked {
 
 /// The permission that `route` asks for `req`, and on what ([`Access`]).
 async fn needs_of(route: Option<&routes::Route>, req: &mut Request) -> Result<Asked, ApiError> {
-    let needs = match route.map(|r| r.access) {
-        None | Some(Access::AnyCaller) => return Ok(Asked::Nothing),
-        // Whether a caller belongs there is not read yet (#557).
-        Some(Access::SignedIn { .. }) => return Err(ApiError::Unauthenticated),
-        Some(Access::Needs(needs)) => needs,
+    let access = match route.map(|r| r.access) {
+        None | Some(Access::AnyCaller | Access::SignedIn { scope: None }) => {
+            return Ok(Asked::Nothing);
+        }
+        Some(access) => access,
     };
     let params = match req.extract_parts::<Path<Vec<(String, String)>>>().await {
         Ok(Path(params)) => params,
         Err(e) => return Ok(Asked::Undecoded(e.into_response())),
     };
-    let (permission, scope) = needs
-        .of(&params)
-        .ok_or_else(|| ApiError::Internal(format!("{}: no scope in its path", needs.permission)))?;
+    let asked = match access {
+        Access::Needs(needs) => needs.of(&params).map(|(p, scope)| (Some(p), scope)),
+        Access::SignedIn { scope } => scope.and_then(|from| {
+            let param = |name: &str| Some(params.iter().find(|(n, _)| n == name)?.1.as_str());
+            Some((None, from.of(param)?))
+        }),
+        Access::AnyCaller => None,
+    };
+    let (permission, scope) =
+        asked.ok_or_else(|| ApiError::Internal(format!("{access:?}: no scope in its path")))?;
     Ok(Asked::For(permission, On::new(scope)?))
 }
 
@@ -613,10 +624,9 @@ async fn permit(
     req: &mut Request,
 ) -> Result<(Caller, Option<Response>), ApiError> {
     // No token is a credential yet (#557), so a person is refused whatever the route asks, before
-    // anything is read, and not told to try again. Who reads tokens has two places to change: this
-    // one, and `Access::SignedIn` in [`needs_of`]. Taking this one out alone also lets a person
-    // through where nothing more is asked: `Access::AnyCaller` (the version), and no route (`404`,
-    // `405`).
+    // anything is read, and not told to try again. Who reads tokens changes this. Taken out, it lets
+    // a person through where nothing more is asked too: `Access::AnyCaller` (the version),
+    // `Access::SignedIn` without a scope (the roles), and no route (`404`, `405`).
     if matches!(caller.principal, Principal::User(_)) {
         return Err(ApiError::Unauthenticated);
     }
@@ -625,7 +635,7 @@ async fn permit(
         Asked::Undecoded(answer) => Ok((caller, Some(answer))),
         Asked::For(permission, on) => {
             let check = || again.check();
-            let decided = authorize(gate, caller, check, permission, &on).await?;
+            let decided = authorize(gate, caller, check, permission, &on, None).await?;
             let caller = decided.caller.clone();
             let authorized = Authorized::new(gate.clone(), again, (permission, on), decided);
             req.extensions_mut().insert(authorized);
@@ -638,22 +648,36 @@ async fn permit(
 /// before the decision's own read.
 const CALLER_CHECKS: usize = 3;
 
-/// Whether `caller` has `permission` on `on` ([`decide`]). When what their credential was checked
-/// against has changed since, they are checked `again`, by the same credential, before anything is
-/// decided: a decision never joins the caller of one moment and the grants of another.
+/// A role that a request gives, and its owner.
+pub(crate) type Gives = (RoleName, Option<RoleOwner>);
+
+/// Whether `caller` has `permission` on `on`, and all of what they give ([`decide`]); with no
+/// permission, whether they belong there ([`belongs`]). When what
+/// their credential was checked against has changed since, they are checked `again`, by the same
+/// credential, before anything is decided: a decision never joins the caller of one moment and the
+/// grants of another.
 async fn authorize<F>(
     gate: &Gate,
     mut caller: Caller,
     again: impl Fn() -> F,
-    permission: Permission,
+    permission: Option<Permission>,
     on: &On,
+    gives: Option<&Gives>,
 ) -> Result<Decided, ApiError>
 where
     F: Future<Output = Result<Caller, ApiError>>,
 {
     let (state, evaluator) = (&gate.state, &gate.evaluator);
     for checks in 1..=CALLER_CHECKS {
-        let decided = decide(state, evaluator, &caller, permission, on, false).await?;
+        let decided = match permission {
+            Some(p) => decide(state, evaluator, &caller, p, on, gives, false).await?,
+            None if gives.is_none() => belongs(state, evaluator, &caller, on).await?,
+            None => {
+                return Err(ApiError::Internal(
+                    "a role is given with a permission".into(),
+                ));
+            }
+        };
         if let Some(decided) = decided {
             return Ok(decided);
         }
@@ -664,7 +688,47 @@ where
     Err(ApiError::PermissionUnchecked)
 }
 
-/// Whether `caller` has `permission` on `on`, from what the store says now. Only an allow goes on:
+/// Whether `caller` belongs where `on` is ([`torngat_iam::belongs`]), from what the store says now.
+/// The refusal is one and the same whatever is there. `None`, as of [`decide`].
+async fn belongs(
+    state: &AppState,
+    evaluator: &Arc<dyn Evaluator>,
+    caller: &Caller,
+    on: &On,
+) -> Result<Option<Decided>, ApiError> {
+    let who = evaluator.who(&caller.principal);
+    let On::Node(node) = on else {
+        return Err(ApiError::Internal("nobody belongs to an operation".into()));
+    };
+    let refused = || {
+        state.places.denied(&caller.principal);
+        ApiError::NotOf(on.scope().to_string())
+    };
+    // As in [`decide`] (#558).
+    if matches!(who, Who::Account(_)) {
+        return Err(refused());
+    }
+    let checked = caller.checked.as_ref();
+    let read = state.loads.read(&state.seam, &who, node, checked, false);
+    let read = read.await?;
+    if read.checked.is_some() && read.checked.as_ref() != checked {
+        return Ok(None);
+    }
+    match torngat_iam::belongs(&read.facts, &who, on.scope()) {
+        Ok(true) => Ok(Some(Decided {
+            caller: caller.clone(),
+            nodes: read.nodes,
+        })),
+        Ok(false) => Err(refused()),
+        Err(e) => {
+            tracing::error!(error = %e, "whether a caller belongs there could not be decided");
+            Err(ApiError::PermissionUnchecked)
+        }
+    }
+}
+
+/// Whether `caller` has `permission` on `on`, from what the store says now, and from the same read
+/// whether they hold all of the role that they give there (`gives`). Only an allow goes on:
 /// a denial is `403`, what cannot be read or decided `503`. `None`: what the caller was checked
 /// against is another now. `later`: some time after that check, which is then looked at also where
 /// nothing else is read.
@@ -674,6 +738,7 @@ async fn decide(
     caller: &Caller,
     permission: Permission,
     on: &On,
+    gives: Option<&Gives>,
     later: bool,
 ) -> Result<Option<Decided>, ApiError> {
     let who = evaluator.who(&caller.principal);
@@ -688,7 +753,7 @@ async fn decide(
     // What a decision about a service account needs is not read yet (#558): it is refused, not told
     // to try again.
     if matches!(who, Who::Account(_)) {
-        return Err(denied(Vec::new()));
+        return Err(denied(WouldDo::default()));
     }
     let checked = caller.checked.as_ref();
     let read = match on {
@@ -705,22 +770,133 @@ async fn decide(
     {
         return Ok(None);
     }
-    state.loads.log_damaged(&evaluator.damaged(&read.facts));
     let scope = on.scope();
+    let unchecked = |e: &dyn std::fmt::Display| {
+        tracing::error!(%permission, error = %e, "a permission could not be checked: refused");
+        ApiError::PermissionUnchecked
+    };
+    let with = |stored: StoredRoles| {
+        state.loads.log_damaged_roles(&stored);
+        let with = evaluator.with_stored(stored).map_err(|e| unchecked(&e))?;
+        Ok::<_, ApiError>(with.unwrap_or_else(|| evaluator.clone()))
+    };
+    let would_do = |lacks, predefined| {
+        let all = with(read.roles(|_| true))?;
+        let custom = all.custom_roles(&read.facts, &who, lacks, scope);
+        Ok::<_, ApiError>(WouldDo { predefined, custom })
+    };
+    let given = gives.map(|(role, _)| role.as_str());
+    let stored = read.roles(|name| given == Some(name) || read.binds(name));
+    let unread = stored
+        .damaged
+        .iter()
+        .any(|d| given == Some(d.name.as_str()));
+    let evaluator = with(stored)?;
+    state.loads.log_damaged(&evaluator.damaged(&read.facts));
     match evaluator.decide(&read.facts, &who, permission, scope) {
         Ok(Outcome::Allow { by }) => {
-            tracing::debug!(caller = %caller.principal.name(), %permission, ?scope, ?by, "allowed");
+            // The administrator's key gives any role there is, and no custom role is read for it
+            // here: whether this one is there is what the write is made on.
+            if let Some((role, owner)) = gives.filter(|_| who != Who::Key) {
+                let may = |owner| {
+                    let may = evaluator.may_give(&read.facts, &who, role, owner, scope);
+                    may.map_err(|e| unchecked(&e))
+                };
+                match may(*owner)? {
+                    Give::Yes => {}
+                    Give::NoSuchRole => {
+                        let own = match may(Some(RoleOwner::Organization))? {
+                            _ if unread => Own::Unreadable,
+                            Give::NoSuchRole => Own::None,
+                            _ => Own::There,
+                        };
+                        return Err(no_such_role(role, *owner, own, scope));
+                    }
+                    Give::NotHeld(Some(lacks)) => {
+                        state.places.denied(&caller.principal);
+                        let holding = evaluator.decide(&read.facts, &who, lacks, scope);
+                        let Ok(Outcome::Deny { held_by: roles }) = holding else {
+                            return Err(ApiError::PermissionUnchecked);
+                        };
+                        return Err(ApiError::RoleNotHeld {
+                            role: role_as(role, *owner),
+                            permission: lacks,
+                            resource: scope.to_string(),
+                            roles: would_do(lacks, roles)?,
+                        });
+                    }
+                    Give::InactivePermission => {
+                        return Err(crate::crud::invalid(format!(
+                            "the role {} has a permission that gives nothing on this server: only an \
+                             administrator key can give it",
+                            role_as(role, *owner)
+                        )));
+                    }
+                    // Nobody can show that they hold all of it.
+                    Give::NotHeld(None) => {
+                        state.places.denied(&caller.principal);
+                        return Err(ApiError::AdminKeyOnly);
+                    }
+                }
+            }
+            tracing::debug!(caller = %caller.principal.name(), %permission, ?scope,
+                by = allowed_by(&by, &read.facts), "allowed");
             Ok(Some(Decided {
                 caller: caller.clone(),
                 nodes: read.nodes,
             }))
         }
-        Ok(Outcome::Deny { held_by }) => Err(denied(held_by)),
-        Err(e) => {
-            tracing::error!(%permission, error = %e, "a permission could not be checked: refused");
-            Err(ApiError::PermissionUnchecked)
-        }
+        Ok(Outcome::Deny { held_by }) => Err(denied(would_do(permission, held_by)?)),
+        Err(e) => Err(unchecked(&e)),
     }
+}
+
+/// What allowed a request, for the log.
+fn allowed_by(by: &By, facts: &Facts) -> String {
+    let By::Binding { id, node, role } = by else {
+        return "the administrator's key".into();
+    };
+    let mut stored = facts.chain.iter().flat_map(|on| &on.bindings);
+    let stored = stored.find(|b| b.id == id.to_string());
+    let owner = stored.and_then(|b| b.binding.as_ref()?.role_owner);
+    format!("the role {}, by {id} on {node}", role_as(role, owner))
+}
+
+/// What the organization has under the name of a role that is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Own {
+    None,
+    There,
+    /// A custom role whose record cannot be read: its name is taken all the same.
+    Unreadable,
+}
+
+/// The refusal to give a role that is not found. Of a name alone, that the organization has a custom
+/// role of it is said, and never taken for what was meant.
+pub(crate) fn no_such_role(
+    role: &RoleName,
+    owner: Option<RoleOwner>,
+    own: Own,
+    on: impl std::fmt::Display,
+) -> ApiError {
+    if own == Own::Unreadable && owner == Some(RoleOwner::Organization) {
+        return ApiError::FailedPrecondition(format!(
+            "the custom role {} has a record that cannot be read: remove the role bindings that name \
+             it, delete it, make it again and give it again",
+            role_as(role, owner)
+        ));
+    }
+    let hint = if own != Own::None && owner.is_none() {
+        ": the organization has a custom role of that name, which is given with its role_owner, \
+         organization"
+    } else {
+        ""
+    };
+    let custom = if owner.is_some() { "custom " } else { "" };
+    let role = role_as(role, owner);
+    crate::crud::invalid(format!(
+        "there is no {custom}role {role} to give on {on}{hint}"
+    ))
 }
 
 /// What an allow rests on.
@@ -748,7 +924,13 @@ impl Authorized {
         &self.caller.principal
     }
 
-    fn node(&self) -> Result<&NodeRead, ApiError> {
+    /// The nodes above [`Authorized::node`], from the top, as they were decided on.
+    pub(crate) fn above(&self) -> &[NodeRead] {
+        self.nodes.split_last().map_or(&[], |(_, above)| above)
+    }
+
+    /// The organization or project in the request's path as it was decided on.
+    pub(crate) fn node(&self) -> Result<&NodeRead, ApiError> {
         let node = self.nodes.last();
         node.ok_or_else(|| ApiError::Internal("no organization or project was read".into()))
     }
@@ -2071,7 +2253,7 @@ mod tests {
         }
 
         /// Every route that names a permission is refused when the evaluator denies it, and when
-        /// it cannot decide: never served. The version, which names none, is answered.
+        /// it cannot decide: never served. The version and the roles, which name none, are answered.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn an_evaluator_error_refuses() {
             let e = env().await;
@@ -2082,6 +2264,10 @@ mod tests {
                     let answer = send(&app, request(r.verb.method(), &uri, Body::empty())).await;
                     if r.access == Access::AnyCaller {
                         assert_eq!(answer.0.status(), StatusCode::OK, "{r:?}");
+                    } else if matches!(r.access, Access::SignedIn { scope: None }) {
+                        let one = r.path.ends_with("/{role}");
+                        let want = if one { 404 } else { 200 };
+                        assert_eq!(answer.0.status(), want, "{r:?}");
                     } else {
                         assert_refused(evaluator, &answer, &format!("{r:?}"));
                     }
@@ -2184,32 +2370,159 @@ mod tests {
             e.store.shutdown().await.unwrap();
         }
 
-        /// A route that asks only who is signed in refuses every caller until tokens are read
-        /// (#557): what it asks is not taken for "any authenticated caller".
+        /// A route that asks only who is signed in refuses every person until tokens are read
+        /// (#557), and every service account until their grants are (#558): what it asks is not
+        /// taken for "any authenticated caller". The administrator's key it lets in.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn signed_in_refuses_until_tokens_are_read() {
+        async fn signed_in_lets_the_key_in_and_no_one_else_yet() {
             let e = env().await;
             let whoami = Route {
                 verb: Verb::Get,
                 path: "/v1/orgs/{org}/whoami",
                 group: Group::Reads,
                 access: Access::SignedIn {
-                    scope: routes::ScopeFrom::Organization,
+                    scope: Some(routes::ScopeFrom::Organization),
                 },
                 answer: routes::Answer::Shown,
                 handler: "",
             };
             let credential = whoami.credential();
             assert_eq!(credential, routes::Credential::TenantOrAdministrator);
-            for who in [
-                crate::testing::principal(),
-                crate::testing::service_account(1),
+            let gate = Gate {
+                state: e.state.clone(),
+                table: Arc::default(),
+                evaluator: Arc::new(Roles::default()),
+            };
+            // The parameters of a path are the router's.
+            let told = async |principal| {
+                let caller = Caller {
+                    principal,
+                    checked: None,
+                };
+                let gate = gate.clone();
+                let again = proof::Again::answering(|| Err(ApiError::KeyUnchecked));
+                let answer = std::sync::Arc::new(Mutex::new(None));
+                let said = answer.clone();
+                let ask = move |mut req: Request| async move {
+                    let told = permit(&gate, Some(&whoami), caller, again, &mut req).await;
+                    let on = req.extensions().get::<Authorized>().cloned();
+                    *said.lock().unwrap() = Some(told.map(|_| on));
+                };
+                let app = axum::Router::new().route(whoami.path, axum::routing::get(ask));
+                let req = request(Method::GET, "/v1/orgs/acme/whoami", Body::empty());
+                app.oneshot(req).await.unwrap();
+                answer.lock().unwrap().take().unwrap()
+            };
+            for ann in [
                 crate::testing::person(7, "ann"),
                 crate::testing::operator(7, "ann"),
             ] {
-                let told = permitted(&e, who, Some(&whoami), "/v1/orgs/acme/whoami").await;
-                assert!(matches!(told, Err(ApiError::Unauthenticated)), "{told:?}");
+                let ann = told(ann).await;
+                assert!(matches!(ann, Err(ApiError::Unauthenticated)), "{ann:?}");
             }
+            let program = told(crate::testing::service_account(1)).await;
+            assert!(matches!(program, Err(ApiError::NotOf(_))), "{program:?}");
+            // The handler gets the organization as it was read: there is none.
+            let key = told(crate::testing::principal()).await.unwrap().unwrap();
+            assert_eq!(key.node().unwrap().of, acme());
+            assert!(matches!(key.there(), Err(ApiError::NotFound(_))));
+            e.store.shutdown().await.unwrap();
+        }
+
+        /// Who belongs to an organization: its own people, by its uid and through a provider of it
+        /// that is there and not disabled. Anyone else gets one refusal, the same for an
+        /// organization that is not there and where something stored cannot be read; its own people
+        /// are told to try again then. The administrator's key belongs everywhere, and a person of
+        /// the platform to no organization, also when a provider there has the uid of theirs.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn only_who_belongs_to_an_organization_is_signed_in_there() {
+            let e = env().await;
+            for org in ["acme", "other"] {
+                crate::testing::write_project(&e.store, org, "web").await;
+            }
+            let key = crate::tenancy::state_key(&acme()).unwrap();
+            let state = e.store.get(&key).await.unwrap().unwrap();
+            let state = crate::tenancy::read_state(&acme(), &state).unwrap();
+            let idp = crate::handlers::store_key("iam", &["orgs", "acme", "providers", "idp"]);
+            let idp = idp.unwrap();
+            let put = async |value: Vec<u8>| {
+                let any = torngat_store::Precondition::None;
+                e.store.put(idp.clone(), value, any).await.unwrap();
+            };
+            let provider = |disabled: bool| {
+                let uid = uuid::Uuid::from_u128(7);
+                let record = serde_json::json!({
+                    "metadata": {"name": "idp", "scope": acme(), "uid": uid},
+                    "spec": {"issuer": "https://idp.example", "audiences": ["torngat"],
+                             "disabled": disabled},
+                });
+                record.to_string().into_bytes()
+            };
+            let person = |org_uid, provider| {
+                let Principal::User(mut p) = crate::testing::person(provider, "ann") else {
+                    unreachable!()
+                };
+                p.owner = torngat_iam::PersonOwner::Organization {
+                    name: torngat_api::Name::new("acme").unwrap(),
+                    uid: org_uid,
+                };
+                Principal::User(p)
+            };
+            let ask = async |principal: Principal, org: &str| {
+                let gate = Gate {
+                    state: e.state.clone(),
+                    table: Arc::default(),
+                    evaluator: Arc::new(Roles::default()),
+                };
+                let caller = Caller {
+                    principal,
+                    checked: None,
+                };
+                let on = On::Node(Scope::Organization {
+                    org: torngat_api::Name::new(org).unwrap(),
+                });
+                let again = || std::future::ready(Err(ApiError::KeyUnchecked));
+                let decided = authorize(&gate, caller, again, None, &on, None).await;
+                decided.map(|d| d.nodes.last().unwrap().state.map(|s| s.uid))
+            };
+            let (own, key) = (|| person(state.uid, 7), crate::testing::principal);
+            let stranger = || person(uuid::Uuid::from_u128(1), 7);
+            let operator = || crate::testing::operator(7, "ann");
+            assert_eq!(e.state.places.denied_so_far(), 0);
+            let not_there = ask(own(), "none").await.unwrap_err().to_string();
+            // Counted for the line of a minute in the log.
+            assert_eq!(e.state.places.denied_so_far(), 1);
+            let is_refused = async |who: Principal, org: &str| {
+                let told = ask(who, org).await.unwrap_err();
+                assert!(matches!(told, ApiError::NotOf(_)), "{told:?}");
+                assert_eq!(told.to_string().replace(org, "none"), not_there);
+            };
+            // No provider of the organization yet.
+            is_refused(own(), "acme").await;
+            put(provider(false)).await;
+            assert_eq!(ask(own(), "acme").await.unwrap(), Some(state.uid));
+            assert_eq!(ask(key(), "acme").await.unwrap(), Some(state.uid));
+            assert_eq!(ask(key(), "none").await.unwrap(), None);
+            assert_eq!(
+                e.state.places.denied_so_far(),
+                2,
+                "who is let in is not counted"
+            );
+            is_refused(own(), "other").await;
+            is_refused(operator(), "acme").await;
+            is_refused(operator(), "none").await;
+            is_refused(person(state.uid, 8), "acme").await;
+            is_refused(stranger(), "acme").await;
+            put(provider(true)).await;
+            is_refused(own(), "acme").await;
+            put(b"no json".to_vec()).await;
+            let told = ask(own(), "acme").await;
+            assert!(
+                matches!(told, Err(ApiError::PermissionUnchecked)),
+                "{told:?}"
+            );
+            is_refused(stranger(), "acme").await;
+            is_refused(operator(), "acme").await;
             e.store.shutdown().await.unwrap();
         }
 
@@ -2237,10 +2550,10 @@ mod tests {
                 checked,
             };
             let (read, on) = (Permission::TenancyOrganizationsGet, On::Node(acme()));
-            let decided = authorize(&gate, caller, again, read, &on).await?;
+            let decided = authorize(&gate, caller, again, Some(read), &on, None).await?;
             let key = Some(crate::testing::admin_key().1);
             let again = Again::by(e.state.clone(), key, KeyCheck::Current);
-            Ok(Authorized::new(gate, again, (read, on), decided))
+            Ok(Authorized::new(gate, again, (Some(read), on), decided))
         }
 
         /// What the check rests on changes each time: the caller is checked three times in all,

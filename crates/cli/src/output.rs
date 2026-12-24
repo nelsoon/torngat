@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use torngat_api::iam::{Node, Principal};
 
 /// A file as a message names it. One the user gave is named by the option it was given to, never
 /// by its path: what was given there could be key text pasted by mistake, which is never printed.
@@ -757,6 +758,52 @@ pub const IDENTITY_PROVIDERS: Columns = Columns {
             field(v, "/spec/issuer"),
             list(v, "/spec/audiences"),
             field(v, "/spec/disabled"),
+        ]
+    },
+};
+
+/// Who a role is given to, as `torngat access grant` takes it.
+fn given_to(who: Principal) -> String {
+    match who {
+        Principal::User(who) => format!("user:{}/{}", who.provider, who.id),
+        Principal::Group(who) => format!("group:{}/{}", who.provider, who.id),
+        Principal::ServiceAccount(a) => a.owner.full_name(&a.account),
+    }
+}
+
+pub const ROLE_BINDINGS: Columns = Columns {
+    headers: &["ID", "ROLE", "GIVEN TO", "ON", "COUNTS"],
+    row: |v| {
+        let mut role = field(v, "/spec/role");
+        if let Some(owner) = v.pointer("/spec/role_owner").and_then(Value::as_str) {
+            role = format!("{role} ({owner}'s)");
+        }
+        let counts = match v["status"]["applies"].as_bool() {
+            Some(true) => "yes".into(),
+            Some(false) => format!("no: {}", field(v, "/status/reason")),
+            // A provider's record cannot be read.
+            None => "unknown".into(),
+        };
+        let who = serde_json::from_value(v["spec"]["principal"].clone());
+        let node = serde_json::from_value(v["metadata"]["node"].clone());
+        vec![
+            field(v, "/metadata/uid"),
+            role,
+            who.map_or_else(|_| "-".into(), given_to),
+            node.map_or_else(|_| "-".into(), |n: Node| n.to_string()),
+            counts,
+        ]
+    },
+};
+
+/// The roles that can be given (`/v1/roles`): flat records, no metadata.
+pub const ACCESS_ROLES: Columns = Columns {
+    headers: &["NAME", "GIVEN ON", "DESCRIPTION"],
+    row: |v| {
+        vec![
+            field(v, "/name"),
+            list(v, "/granted_on"),
+            field(v, "/description"),
         ]
     },
 };
