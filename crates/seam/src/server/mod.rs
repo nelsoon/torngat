@@ -128,8 +128,9 @@ const API_CALLS: &[&str] =
     store_calls!["LocalGet", "ApplyReadIndex", "ReadBehindLeader", "ReadSet"];
 
 /// The calls the customers' API may make (#571): of the operations its own server certificate, the
-/// end of a project and the uids of what it makes. An operation may be here only if it takes no evidence that the controller program
-/// does not read again itself, uses no key, signs nothing and answers no secret.
+/// end of a project and the uids of what it makes. An operation may be here only if it takes no
+/// evidence that the controller program does not read again itself, uses no key, signs nothing and
+/// answers no secret.
 pub const TENANT_CALLS: &[&[&str]] = &[
     SHARED_CALLS,
     API_CALLS,
