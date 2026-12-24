@@ -552,7 +552,7 @@ impl Leadership for Authorized {
 }
 
 #[cfg(feature = "test-util")]
-fn test_gate(st: &AppState) -> Gate {
+pub(super) fn test_gate(st: &AppState) -> Gate {
     Gate {
         state: st.clone(),
         table: Arc::default(),
