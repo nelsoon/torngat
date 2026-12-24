@@ -46,7 +46,8 @@ A program that reads an object and sends its whole `spec` back works as before, 
 - **A body whose `metadata` or `status` is not what the object has now is refused** (`400`), and the answer names the
   field; before, they were ignored, so a label changed in `metadata` was lost without a word. The same values as read are
   still ignored. Send `spec`, `labels` and `etag` only: the platform changes the rest at any time, so that an object sent
-  back whole can be refused while it starts or is busy.
+  back whole can be refused while it starts or is busy. For the node of the controller that leads, leave `status` out:
+  what it says of the scheduler is known to that controller only, so the node read there can be refused by another one.
 - An unknown field is refused at every depth of the `spec`, not only at its top. For an instance it was never refused.
   A name sent twice in one object is refused too.
 - Without an `etag`, a change made by someone else at the same moment no longer refuses yours with `409`: changes of

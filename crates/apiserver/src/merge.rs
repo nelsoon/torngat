@@ -229,7 +229,7 @@ impl<S> Update<S> {
 
     /// Whether what only the server sets is to be compared ([`Update::compare`]). Refused for a
     /// caller who may not read the object, as the answer would tell of it; and a `uid`, which no
-    /// object has at its top.
+    /// object with a `spec` has at its top.
     pub(crate) async fn compares(&self, by: &Authorized) -> Result<bool, ApiError> {
         let sent = &self.sent;
         let compares = sent.metadata.is_some() || sent.status.is_some();
