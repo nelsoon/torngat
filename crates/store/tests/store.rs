@@ -2426,18 +2426,13 @@ fn wait_applied_is_called_only_where_allowed() {
 /// (`crates/apiserver/src/platform/state.rs`, #557: a write of what decides who may do what on the
 /// platform, with that key put again on the condition that it is as read), `Volume.Key`
 /// (`crates/controller/src/volume_keys.rs`, #555: a project's key record and a volume's, on the
-/// condition that the project's state key is as read), and `Project.End`
-/// (`crates/seam/src/operations/project.rs`, #555: a project's record and state key deleted and its
-/// key's tombstone put, on the condition that the state key and the key record are as read and that
-/// no freeze is on it), and the writes of the API's requests
-/// (`crates/apiserver/src/auth/proof.rs`, #556: each on what its request was decided from), with
-/// the tests of these, the freeze's tests (`crates/controller/tests/freeze.rs`, #552: an instance
-/// placed in the change that freezes it), and the writes of the controller program's operations that
-/// rest on a request's decision (`crates/members/src/proved.rs`, #556: one key, as read, and what the
-/// request was decided from). A change that adds a caller adds its file here by name.
+/// condition that the project's state key is as read), and the writes of the API's requests
+/// (`crates/apiserver/src/auth/proof.rs`, #556: each on what its request was decided from), and the
+/// sessions of people who sign in (`crates/apiserver/src/auth/exchange.rs`, #558: with the count of
+/// their organization, on the condition that it is as read), with the tests of these. A change that adds a caller adds its file here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 38] = [
+    const ALLOWED: [&str; 32] = [
         "crates/store/src/lib.rs",
         "crates/members/src/proved.rs",
         // It names the function of `auth/proof.rs`, as a string, and calls nothing.
@@ -2445,6 +2440,8 @@ fn transact_is_called_only_where_allowed() {
         "crates/apiserver/src/auth/proof.rs",
         "crates/apiserver/src/auth/proof/tests.rs",
         "crates/apiserver/src/load/tests/proof.rs",
+        "crates/apiserver/src/auth/exchange.rs",
+        "crates/apiserver/src/load/tests/tokens/exchange.rs",
         "crates/controller/src/join.rs",
         "crates/apiserver/src/handlers.rs",
         "crates/apiserver/src/platform/nodes.rs",
@@ -2528,14 +2525,10 @@ fn transact_is_called_only_where_allowed() {
 /// instances and images (`crates/controller/src/disks.rs`, #145, likewise, for
 /// `crates/controller/src/images.rs` too), the API's organizations and projects
 /// (`crates/apiserver/src/tenancy.rs` and
-/// `crates/apiserver/src/platform/organizations.rs`, #555, likewise), the platform's own
-/// (`crates/apiserver/src/tenancy/platform.rs`, #553, likewise), the platform's state key
-/// (`crates/apiserver/src/platform/state.rs`, #557, likewise), `Volume.Key`
-/// (`crates/controller/src/volume_keys.rs`, #555, likewise), `Project.End`
-/// (`crates/seam/src/operations/project.rs`, #555, likewise), the API's plain writes made on the
-/// proof of their request (`crates/apiserver/src/auth/proof.rs`, #556, likewise), with its tests,
-/// the freeze's tests (`crates/controller/tests/freeze.rs`, #552) and the operations' writes on a
-/// request's decision (`crates/members/src/proved.rs`, #556, likewise). (A struct literal or a decoded
+/// `crates/apiserver/src/platform/organizations.rs`, #555, likewise), `Volume.Key`
+/// (`crates/controller/src/volume_keys.rs`, #555, likewise) and the API's plain writes made on the
+/// proof of their request (`crates/apiserver/src/auth/proof.rs`, #556, likewise), and the sessions of
+/// people who sign in (`crates/apiserver/src/auth/exchange.rs`, #558, likewise), with their tests. (A struct literal or a decoded
 /// entry is not caught by a name: those are for tests and the decoders.)
 #[test]
 fn a_transaction_entry_is_made_only_where_allowed() {
@@ -2574,8 +2567,8 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/controller/src/volume_keys.rs"
             || f == "crates/apiserver/src/auth/proof.rs"
             || f == "crates/apiserver/src/load/tests/proof.rs"
-            || f == "crates/controller/tests/freeze.rs"
-            || f == "crates/members/src/proved.rs"
+            || f == "crates/apiserver/src/auth/exchange.rs"
+            || f == "crates/apiserver/src/load/tests/tokens/exchange.rs"
     };
     for ident in ["Command::Transaction", "Transaction::new"] {
         let found = files_using(ident);
