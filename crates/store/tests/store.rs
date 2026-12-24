@@ -2430,7 +2430,7 @@ fn wait_applied_is_called_only_where_allowed() {
 /// name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 32] = [
+    const ALLOWED: [&str; 33] = [
         "crates/store/src/lib.rs",
         // It names the function of `auth/proof.rs`, as a string, and calls nothing.
         "crates/torngatd/tests/store_sides.rs",
@@ -2517,8 +2517,9 @@ fn transact_is_called_only_where_allowed() {
 /// `crates/apiserver/src/platform/organizations.rs`, #555, likewise), the platform's own
 /// (`crates/apiserver/src/tenancy/platform.rs`, #553, likewise), the platform's state key
 /// (`crates/apiserver/src/platform/state.rs`, #557, likewise), `Volume.Key`
-/// (`crates/controller/src/volume_keys.rs`, #555, likewise) and the API's plain writes made on the
-/// proof of their request (`crates/apiserver/src/auth/proof.rs`, #556, likewise), with its tests. (A struct literal or a decoded
+/// (`crates/controller/src/volume_keys.rs`, #555, likewise), the API's plain writes made on the
+/// proof of their request (`crates/apiserver/src/auth/proof.rs`, #556, likewise), with its tests,
+/// and the freeze's tests (`crates/controller/tests/freeze.rs`, #552). (A struct literal or a decoded
 /// entry is not caught by a name: those are for tests and the decoders.)
 #[test]
 fn a_transaction_entry_is_made_only_where_allowed() {

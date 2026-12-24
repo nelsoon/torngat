@@ -317,12 +317,11 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), 
                 fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
             // Of the last try: the one made.
             let taken_back = Cell::new(false);
-            patch_spec(c, &one.path()?, |spec| {
-                let stored = spec["tokens_not_before"].as_str();
-                taken_back.set(is_earlier(tokens_not_before.as_deref(), stored));
-                for (field, value) in &fields {
-                    spec[*field] = value.clone();
-                }
+            patch_read(c, &one.path()?, |read| {
+                let stored = &read["spec"];
+                let time = stored["tokens_not_before"].as_str();
+                taken_back.set(is_earlier(tokens_not_before.as_deref(), time));
+                let mut spec = given.clone();
                 if *new_keys {
                     let now = stored["keys_generation"].as_u64().unwrap_or(0);
                     spec.insert("keys_generation".into(), json!(now.wrapping_add(1)));

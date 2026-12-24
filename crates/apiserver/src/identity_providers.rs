@@ -42,6 +42,7 @@ use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, body, in_own_task, last_segment, name, now, page, query,
     resource_path, store_key,
 };
+use crate::merge::Update;
 use crate::platform::state;
 use crate::revision::{check_etag, etag};
 use crate::tenancy::{

@@ -14,12 +14,13 @@ use torngat_store::{Key, Prefix};
 
 use crate::answer::Show;
 use crate::auth::Authorized;
-use crate::crud::{Input, Params, Update};
+use crate::crud::{Input, Params};
 use crate::handlers::{DeleteQuery, ListQuery, ListResponse, body, in_own_task, query, store_key};
 use crate::identity_providers::{
     self as providers, CreateIdentityProviderQuery, Owner, Within, action, create_in, set_disabled,
     to_create, update_in,
 };
+use crate::merge::Update;
 use crate::tenancy::Body;
 use crate::{ApiError, AppState};
 
