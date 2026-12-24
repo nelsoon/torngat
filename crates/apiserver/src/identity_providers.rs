@@ -38,9 +38,12 @@ use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, body, in_own_task, last_segment, name, now, page, query,
     resource_path, store_key,
 };
-use crate::revision::etag;
+use crate::merge::Update;
+use crate::revision::{check_etag, etag};
 use crate::role_bindings::none_names;
-use crate::tenancy::{Body, Resolved, log_change, put_within, transact_within, unreadable};
+use crate::tenancy::{
+    Body, Resolved, log_change, put_within, refuse_for_the_platform_s, transact_within, unreadable,
+};
 use crate::{ApiError, AppState};
 
 /// A provider by its organization's name and its own.

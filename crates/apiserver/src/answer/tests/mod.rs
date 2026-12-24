@@ -82,6 +82,11 @@ struct Stored {
     volumes: Vec<Volume>,
     images: Vec<Image>,
     networks: Vec<Network>,
+    /// The platform's, two of each: the first an item of the catalog, the other none, with a name
+    /// that no answer may say.
+    platform_images: Vec<Image>,
+    volume_types: Vec<VolumeType>,
+    provider_networks: Vec<ProviderNetwork>,
     /// Whether there are role bindings, which name the provider.
     bindings: bool,
 }
@@ -129,6 +134,15 @@ impl Stored {
             volumes: named(samples::volumes()),
             images: named(samples::images()),
             networks: named(samples::networks()),
+            platform_images: catalog(samples::platform_image(), "debian", |i| {
+                i.status.phase = ImagePhase::Failed;
+            }),
+            volume_types: catalog(samples::volume_type(), "fast", |t| {
+                t.metadata.delete_time = t.metadata.create_time;
+            }),
+            provider_networks: catalog(samples::provider_network(), "net", |n| {
+                n.spec.tenants = false;
+            }),
             bindings: true,
         }
     }
