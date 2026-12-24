@@ -62,6 +62,13 @@ Going back to the previous version: go back to its `torngat` too.
 An earlier `torngat` with this version does not remove labels with `node set-labels`, nor reopen a node with
 `node eligible`: its command answers as if it had.
 
+## A create refuses a field it does not know (breaking)
+
+A create with a field that does not exist, anywhere in its body, or with a name twice in one object is now refused
+(`400`), as a change is. Before, a misspelt field below the top of the `spec`, any misspelt field of an instance, and a
+misspelt `labels` were ignored, so that a misspelt `keep` of a boot disk was lost without a word. `metadata` and
+`status` in a create are still ignored: labels go in `labels`.
+
 ## An organization of your own
 
 Every cluster has the organization `system`, for the operators' own machines. A cluster that exists gets it, empty, a few

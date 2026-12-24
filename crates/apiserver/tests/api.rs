@@ -2228,7 +2228,7 @@ async fn a_body_that_does_not_read_is_refused_without_repeating_it() {
             &create,
             format!(r#"{{"{secret}": 1, "spec": {{}}}}"#),
         ),
-        // The strict reader of the stored kinds (`crud::known_only`): a valid spec and one key
+        // What notes the fields that a type ignores (`merge::Known`): a valid spec and one key
         // more.
         (
             "POST",

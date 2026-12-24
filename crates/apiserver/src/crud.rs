@@ -1,13 +1,12 @@
 //! Creating, reading, changing and deleting objects of any kind.
 
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::time::Duration;
 
 use axum::Json;
 use axum::extract::Query;
 use axum::extract::rejection::QueryRejection;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize};
 use torngat_api::meta::Cell;
 use torngat_api::{Etag, Name, Object, ObjectMeta, Scope};
@@ -21,6 +20,7 @@ use crate::creates::{Claim, NamesType, NotMade, create_in, make};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, decode, list, now, query, resource_path, store_key,
 };
+pub(crate) use crate::merge::Input;
 use crate::merge::Update;
 use crate::revision::{check_etag, etag};
 use crate::tenancy::Resolved;
@@ -69,33 +69,21 @@ pub(crate) fn invalid(e: impl std::fmt::Display) -> ApiError {
     ApiError::InvalidArgument(e.to_string())
 }
 
-/// Refuses fields that this version does not know, in requests and in a record of one that has a
-/// version of its own: stored objects may have been written by a newer one. Top level only;
-/// types must serialize every field they know, and have no aliases.
-fn known_only<S: DeserializeOwned + Serialize>(v: serde_json::Value) -> Result<S, String> {
-    let s = S::deserialize(&v).map_err(|e| e.to_string())?;
-    let known = serde_json::to_value(&s).map_err(|e| e.to_string())?;
-    let fields = v.as_object().ok_or("expected an object")?;
-    match fields.keys().find(|k| known.get(k.as_str()).is_none()) {
-        Some(k) => Err(format!("unknown field {k:?}")),
-        None => Ok(s),
-    }
-}
-
+/// The spec in a stored record that has a version of its own: refuses fields that this version does
+/// not know (stored objects may have been written by a newer one). Top level only; types must
+/// serialize every field they know, and have no aliases. A request's is read by [`crate::merge`].
 pub(crate) fn strict<'de, D: Deserializer<'de>, S: DeserializeOwned + Serialize>(
     d: D,
 ) -> Result<S, D::Error> {
-    known_only(serde_json::Value::deserialize(d)?).map_err(serde::de::Error::custom)
-}
-
-/// Client-writable part of a new object: everything else is server-set and ignored if sent.
-#[derive(Debug, Deserialize)]
-#[serde(bound(deserialize = "S: DeserializeOwned + Serialize"))]
-pub struct Input<S> {
-    #[serde(default)]
-    pub(crate) labels: BTreeMap<String, String>,
-    #[serde(deserialize_with = "strict")]
-    pub(crate) spec: S,
+    let v = serde_json::Value::deserialize(d)?;
+    let s = S::deserialize(&v).map_err(D::Error::custom)?;
+    let known = serde_json::to_value(&s).map_err(D::Error::custom)?;
+    let fields = v.as_object();
+    let fields = fields.ok_or_else(|| D::Error::custom("expected an object"))?;
+    match fields.keys().find(|k| known.get(k.as_str()).is_none()) {
+        Some(k) => Err(D::Error::custom(format!("unknown field {k:?}"))),
+        None => Ok(s),
+    }
 }
 
 /// What the check of a new spec answers of the object's status ([`update_object`]).
@@ -692,6 +680,8 @@ mod retry_tests {
 #[cfg(all(test, feature = "test-util"))]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use std::collections::BTreeMap;
+
     use serde_json::json;
     use torngat_api::network::{HostNetworkSpec, HostNetworkStatus};
     use torngat_api::storage::{StoragePoolSpec, StoragePoolStatus};

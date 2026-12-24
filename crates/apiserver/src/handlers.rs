@@ -121,14 +121,6 @@ pub(crate) async fn in_own_task<T: Send + 'static>(
 
 // ---------- instances ----------
 
-/// Client-writable part of an instance: everything else is server-set and ignored if sent.
-#[derive(Debug, Deserialize)]
-pub struct InstanceInput {
-    #[serde(default)]
-    labels: BTreeMap<String, String>,
-    spec: InstanceSpec,
-}
-
 #[derive(Debug, Deserialize)]
 pub struct CreateQuery {
     instance_id: String,
@@ -152,7 +144,7 @@ pub(crate) struct RequestRecord {
 }
 
 impl RequestRecord {
-    pub(crate) fn new(target: String, operation: Uuid, input: &InstanceInput) -> Self {
+    pub(crate) fn new(target: String, operation: Uuid, input: &Input<InstanceSpec>) -> Self {
         let mut spec = input.spec.clone();
         let user_data = spec.user_data.take();
         Self {
@@ -186,7 +178,7 @@ pub async fn create_instance(
     State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
     q: Result<Query<CreateQuery>, QueryRejection>,
-    b: Result<Json<InstanceInput>, JsonRejection>,
+    b: Result<Json<Input<InstanceSpec>>, JsonRejection>,
 ) -> Result<Show<Operation>, ApiError> {
     let q = query(q)?;
     let input = body(b)?;
@@ -206,7 +198,7 @@ pub(crate) async fn create(
     st: AppState,
     within: Resolved,
     n: Name,
-    input: InstanceInput,
+    input: Input<InstanceSpec>,
     request_id: Option<Uuid>,
 ) -> Result<Operation, ApiError> {
     let scope = &within.of;
@@ -223,10 +215,6 @@ pub(crate) async fn create(
         let asked = RequestRecord::new(target.clone(), id, &input);
         (RequestId::new("requests", &within, request), asked)
     });
-    let input = Input {
-        labels: input.labels,
-        spec: input.spec,
-    };
     let obj: Instance = new_object((scope.clone(), n, Uuid::now_v7()), input, status)?;
     let volume_type = obj.spec.boot_disk.as_ref().map(|b| &b.volume_type);
     // The instance, its operation and the record of the request id in one write (#157, owner's

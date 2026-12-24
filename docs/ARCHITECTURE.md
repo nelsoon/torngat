@@ -41,10 +41,8 @@ stored; the result is what `validate()` and the kind's own rules check. The type
 are, at every depth, and which can be cleared: there is no list beside it. Without an etag, when the
 compare-and-swap loses to another write, the platform's or a client's, the object is read again and the patch applied
 and checked again on it, a bounded number of times (`CAS_RETRIES`); an object made again under the name is refused
-(`409`). An update that changes nothing writes nothing, for every kind: the answer is the stored object, with its etag
-and times as they are. A create still checks for unknown fields at the top of its `spec` only. A custom role has no
-`spec`: its `PATCH` names its fields themselves (`UpdateRoleRequest`), by the same rules, and none of them can be
-cleared.
+(`409`). A create is read by the same means: a field that its type does not have, at any depth of the body, and a name
+sent twice are refused; only what the server sets (`metadata`, `status`) is ignored at its top.
 
 What a tenant may read of an instance, a volume, an image or a network, and of its organization,
 folders, projects and identity providers, is a type of its own, a view (`api/src/view.rs`): it lists the fields shown,

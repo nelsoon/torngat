@@ -1,13 +1,16 @@
-//! The body of a `PATCH`: a JSON merge patch (RFC 7396) of an object's `labels` and `spec`, with the
-//! `etag` it is conditioned on.
+//! The bodies that clients write: of a `PATCH` ([`Update`]) and of a create ([`Input`], [`Only`]).
+//!
+//! In both, a field that the type does not have is refused at every depth, by the decoding itself
+//! ([`Known`]): there is no list of fields to keep in step. A type that looks for its fields itself
+//! (tagged, untagged, with a flattened part) would hide an unknown one: a body with such a part is
+//! refused, but for a flattened part of texts alone, which only the test of every kind finds. A
+//! name sent twice in one object is refused.
+//!
+//! A `PATCH` is a JSON merge patch (RFC 7396) of an object's `labels` and `spec`, with the `etag` it
+//! is conditioned on.
 //!
 //! What is sent changes, the rest stays. An object is merged field by field, a list replaced whole.
-//! `null` clears a field that can be without a value, and is refused on any other. A field that the
-//! stored type does not have is refused at every depth, by the decoding itself ([`Known`]): there is
-//! no list of fields to keep in step. A type that looks for its fields itself (tagged, untagged, with
-//! a flattened part) would hide an unknown one: a spec with such a part is refused, but for a
-//! flattened part of texts alone, which only the test of every kind finds. A name sent twice in one
-//! object is refused.
+//! `null` clears a field that can be without a value, and is refused on any other.
 //!
 //! [`crate::crud::update_object`] applies it, for every kind, to the object as read for that write.
 
@@ -24,6 +27,57 @@ use torngat_api::Etag;
 
 use crate::ApiError;
 use crate::handlers::UNREADABLE_BODY;
+
+/// What only the server sets: ignored at the top of a create's body, so that an object as read can
+/// be sent to make another. A change refuses them ([`Update::check`]).
+const SERVER_SET: [&str; 9] = [
+    "metadata",
+    "status",
+    "uid",
+    "cell",
+    "generation",
+    "etag",
+    "create_time",
+    "update_time",
+    "delete_time",
+];
+
+/// Client-writable part of a new object whose spec is `S`.
+#[derive(Debug)]
+pub struct Input<S> {
+    pub(crate) labels: BTreeMap<String, String>,
+    pub(crate) spec: S,
+}
+
+impl<'de, S: DeserializeOwned> Deserialize<'de> for Input<S> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct New<S> {
+            #[serde(default)]
+            labels: BTreeMap<String, String>,
+            spec: S,
+        }
+        let Distinct(mut value) = Distinct::deserialize(d)?;
+        if let Value::Object(fields) = &mut value {
+            fields.retain(|name, _| !SERVER_SET.contains(&name.as_str()));
+        }
+        let New { labels, spec } =
+            known(value).ok_or_else(|| D::Error::custom("not a new object"))?;
+        Ok(Self { labels, spec })
+    }
+}
+
+/// The whole body of a create, for what has no `spec`.
+#[derive(Debug)]
+pub struct Only<T>(pub(crate) T);
+
+impl<'de, T: DeserializeOwned> Deserialize<'de> for Only<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let Distinct(value) = Distinct::deserialize(d)?;
+        let read = known(value).map(Self);
+        read.ok_or_else(|| D::Error::custom("not the body of this create"))
+    }
+}
 
 /// A change of an object whose spec is `S`. `etag`, if given, must match (AIP-154).
 #[derive(Debug, Deserialize)]

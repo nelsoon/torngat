@@ -46,7 +46,7 @@ async fn env() -> Env {
         _dir: dir,
     };
     let web = "/v1/orgs/acme/projects/web";
-    let disk = json!({"volume_type": "fast", "size_gib": 10});
+    let disk = json!({"volume_type": "fast", "size_gib": 10, "delete_protection": true});
     for (uri, spec) in [
         ("/v1/platform/organizations?organization_id=acme", json!({})),
         ("/v1/orgs/acme/projects?project_id=web", json!({})),
@@ -61,7 +61,7 @@ async fn env() -> Env {
         (&format!("{web}/volumes?volume_id=data"), disk),
         (
             &format!("{web}/instances?instance_id=vm"),
-            json!({"vcpus": 1, "memory_mib": 64, "user_data": "hello", "delete_protection": true}),
+            json!({"vcpus": 1, "memory_mib": 64, "user_data": "hello"}),
         ),
         (
             "/v1/orgs/acme/identityProviders?identity_provider_id=corp",
@@ -229,7 +229,7 @@ async fn a_null_never_stands_for_a_default() {
     let e = env().await;
     for (uri, field) in [
         (VM, "vcpus"),
-        (VM, "delete_protection"),
+        (DATA, "delete_protection"),
         (CORP, "disabled"),
         (CORP, "audiences"),
         (OPS, "disabled"),
