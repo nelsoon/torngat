@@ -149,6 +149,7 @@ fn the_seam_s_calls_are_the_pinned_list() {
         "AdminKeys.Replace",
         "Level.Hold",
         "Project.End",
+        "Uid.New",
     ];
     /// The calls let through the word `member`, by name: none changes Raft's voters.
     const MEMBER_RECORDS: &[&str] = &[
@@ -532,6 +533,25 @@ fn seam_api_callers_and_role_encode_as_known_answers() {
         ..Default::default()
     };
     assert_eq!(certificate.encode_to_vec(), [0x08, 3]);
+}
+
+/// Protocol 12 (#571): the encoding of a uid for what the customers' API makes, and of the failure of a
+/// create that says another. Added beside the vectors above, which are never edited.
+#[test]
+fn seam_uids_encode_as_known_answers() {
+    use v1::uid_new_answer::Answer;
+    let given = v1::UidNewAnswer {
+        answer: Some(Answer::Uid(vec![1, 2, 3])),
+    };
+    assert_eq!(given.encode_to_vec(), [0x0a, 3, 1, 2, 3]); // uid
+    let not_issued = v1::StoreFailure {
+        kind: Some(v1::store_failure::Kind::UidNotIssued(v1::Unit {})),
+    };
+    assert_eq!(not_issued.encode_to_vec(), [0x72, 0]); // uid_not_issued: Unit
+    let failed = v1::UidNewAnswer {
+        answer: Some(Answer::Failed(not_issued)),
+    };
+    assert_eq!(failed.encode_to_vec(), [0x12, 2, 0x72, 0]); // failed { uid_not_issued }
 }
 
 /// Protocol 6 (#144 S2-6b): the encoding of what `Describe` adds (the mode, the run, the release),

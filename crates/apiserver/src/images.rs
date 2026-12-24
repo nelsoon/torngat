@@ -11,7 +11,6 @@ use torngat_api::settings::ImageSettings;
 use torngat_api::storage::Volume;
 use torngat_api::view::{Empty, ImageView, Upload, UploadPart};
 use torngat_store::Key;
-use uuid::Uuid;
 
 use crate::answer::Show;
 use crate::auth::Authorized;
@@ -52,7 +51,8 @@ pub(crate) async fn create(
     input.spec.validate()?;
     image_volume(&n)?;
     staging_volume(&n)?;
-    IMAGES.create(st, by, n, Uuid::now_v7(), input).await
+    let within = project.map(Authorized::within).transpose()?;
+    IMAGES.create(st, within, n, input).await
 }
 
 pub(crate) async fn get(st: &AppState, scope: Scope, image: &str) -> Result<Json<Image>, ApiError> {

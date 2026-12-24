@@ -136,7 +136,8 @@ platform and of its own organization before they write a first key record under 
 **What is made in a project** (`crates/apiserver/src/creates.rs`). Every create of an instance, a volume, an image or a
 network in a project goes through one function, `creates::create_in`, and is one transaction: the object, on the
 condition that none has its name; its operation, if it has one; the record of its request id, if it has one; and the
-condition of `transact_within` on the project. So nothing is made in a project that does not exist, is being deleted, or
+condition of `transact_within` on the project. Its uid comes from the controller program (`creates::with_new_uid`).
+So nothing is made in a project that does not exist, is being deleted, or
 is another one with the same name than the request saw. The record of a request id (`ops/requests/<project's path>/<id>`
 for instances, `ops/volumerequests/...` for volumes; format version 1) says what was asked, and a create that asks for
 something else with the id is refused. It holds the project's uid and counts for that project only: one of an earlier
@@ -1797,7 +1798,7 @@ of S2-3a-1, the join's five of S2-3a-2, a voter's `Server.Certificate` (Q364 c),
 `Volume.Key` (S2-3b), and the six on member records, `AdminKeys.Replace` and `Level.Hold`
 (S2-3c) through it. Since S2-3c the handle gives the store to nothing: no method of `Seam`
 answers the store or Raft. The seam's contract exists since S2-5a
-(`crates/proto/proto/seam.proto`, protocol 14 since #556 R3-5e, and since #571 with this member's peer address in `Describe`; its conversions are in
+(`crates/proto/proto/seam.proto`, protocol 12 since #571, with its conversions in
 `torngat_seam::wire`), and since S2-5b a server and a client of its store calls, since S2-5c of
 its operations and `Backup.Make`, since S2-5d of the eight of S2-3c (`torngat_seam::server`,
 `torngat_seam::client`); since S2-6d the controller program runs the server, and since S2-6e
@@ -1817,10 +1818,12 @@ connects to it. Since protocol 10 (#571) the handle knows two more callers, for 
 the customers' (`Caller::Tenant`) and the operators' (`Caller::Platform`), each with its own lists
 of keys to read, to write and to delete only, its own calls (`TENANT_CALLS`, `PLATFORM_CALLS`), its
 own bounds and the one server certificate it may ask for. The customers' puts an organization's
-state key again as it is and changes it in no other way, and the operators' a project's, beside a
-freeze of it (`organization_state.rs`). The customers' program connects as the first and asks
-nothing yet ([below](#the-customers-program)); both sides run in the serving program, on its
-handle. The API's tests give each side's routes that
+state key again as it is and changes it in no other way (`organization_state.rs`). What it writes of an
+instance, a volume, an image or a network is checked too (`customers_write.rs`): each write says the
+exact state of its key, a record written again keeps its uid, and a new one has a uid that the
+controller program gave (`Seam::new_uid`, the call `Uid.New`; `issued.rs`: in memory, 4,096 at most,
+10 minutes each, 50 a second, forgotten with the lead). Nothing connects
+as either yet: both sides run in the serving program, on its handle. The API's tests give each side's routes that
 side's handle, so a route that needs a key off its side's list fails there; two do and are refused,
 an instance's console and its console output, which read the node's record (the node-facing side
 will). Since S2-4b

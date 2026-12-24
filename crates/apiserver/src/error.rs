@@ -122,6 +122,11 @@ pub enum ApiError {
     LimitsUnreadable(torngat_api::Name),
     #[error("service unavailable, retry")]
     Unavailable,
+    /// The uid of the object to make is not one the controller program issued
+    /// ([`torngat_seam::Seam::new_uid`]): nothing was done, and the create is tried again with another
+    /// ([`crate::creates::with_new_uid`]) before a client is told.
+    #[error("service unavailable, retry")]
+    UidNotIssued,
     /// No controller is known to lead now (an election, or a controller cut off from the others):
     /// `503` with `Retry-After`. Names no controller.
     #[error("no controller leads the cluster now: retry")]
@@ -332,7 +337,7 @@ impl ApiError {
             ApiError::FailedPrecondition(_) => (StatusCode::BAD_REQUEST, "FAILED_PRECONDITION"),
             ApiError::ConstraintViolated(_) => (StatusCode::BAD_REQUEST, "CONSTRAINT_VIOLATED"),
             ApiError::Unavailable
-            | ApiError::LimitsUnreadable(_)
+            | ApiError::UidNotIssued
             | ApiError::NoLeader
             | ApiError::NotCaughtUp
             | ApiError::KeyUnchecked
@@ -499,6 +504,7 @@ impl From<StoreError> for ApiError {
             StoreError::NotLeader { .. } | StoreError::Closed | StoreError::Unavailable => {
                 ApiError::Unavailable
             }
+            StoreError::UidNotIssued => ApiError::UidNotIssued,
             StoreError::ValueTooLarge | StoreError::TransactionTooLarge => {
                 ApiError::InvalidArgument("object too large".into())
             }

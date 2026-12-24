@@ -15,7 +15,7 @@ use torngat_store::{
 };
 
 use super::scheduling::{Counted, every_operation, put_txn, under};
-use super::{key, n, open, prefix, refused};
+use super::{customers_write, key, n, open, prefix, refused};
 use crate::server::{PLATFORM_CALLS, SCHEDULING_CALLS, SERVING_CALLS, TENANT_CALLS};
 use crate::{Caller, List, OpError, Seam};
 
@@ -154,13 +154,18 @@ fn the_customers_caller_writes_nothing_in_the_platform_organization() {
     );
 }
 
-/// The customers' caller asks one operation beside its own server certificate. An operation is
+/// The customers' caller asks one operation that changes something, beside its own server certificate
+/// and the uids of what it makes (`Uid.New`, whose place it is alone). An operation is
 /// added here only if it takes no evidence that the controller program does not read again itself,
 /// uses no key, signs nothing and answers no secret.
 #[test]
 fn the_tenant_caller_s_operations_are_a_pinned_list_of_one() {
     let held = operations(TENANT_CALLS);
-    assert_eq!(held, BTreeSet::from(["ProjectEnd", "ServerCertificate"]));
+    assert_eq!(
+        held,
+        BTreeSet::from(["ProjectEnd", "ServerCertificate", "UidNew"])
+    );
+    assert!(!operations(PLATFORM_CALLS).contains("UidNew"));
 }
 
 /// What a node's request asks and what an administrator's does are two lists, with the server
@@ -502,11 +507,15 @@ async fn a_side_of_the_api_reads_and_writes_only_its_lists() {
         let (here, over) = forms(&store, caller, &given).await;
         for seam in [&here, &over.seam] {
             for k in under(caller.writes().allowed) {
-                if k.as_str().starts_with(again) {
-                    let put = seam.put(k.clone(), b"1".to_vec(), Precondition::None).await;
-                    assert!(refused(put), "{caller:?} put {k}");
-                    assert!(refused(seam.transact(put_txn(&k, b"1")).await), "{k}");
-                    assert!(refused(seam.delete(k, Precondition::None).await));
+                // A customer's resource is written as what it is, on its key's state (#571).
+                let keyspace =
+                    |k: &torngat_store::Key| k.as_str().split('/').next().map(str::to_owned);
+                let kinds = customers_write::kinds().into_iter();
+                let mut kinds = kinds.filter(|_| caller == Caller::Tenant);
+                if let Some(kind) = kinds.find(|r| keyspace(&r.key("a")) == keyspace(&k)) {
+                    let uid = customers_write::issued(seam).await;
+                    let made = Precondition::Revision(kind.make(seam, "a", uid).await.unwrap());
+                    seam.delete(kind.key("a"), made).await.unwrap();
                     continue;
                 }
                 seam.transact(put_txn(&k, b"1")).await.unwrap();

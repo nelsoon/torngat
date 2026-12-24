@@ -30,7 +30,7 @@ use torngat_proto::seam::v1;
 use torngat_store::NodeId;
 use uuid::Uuid;
 
-use super::{Client, OpsRpc, StoreError, over_bound, place};
+use super::{Client, OpsRpc, StoreError, failure, over_bound, place};
 use crate::wire::{BackupFirst, Wire, backup_first};
 use crate::{AdminKeys, EndWait};
 use crate::{
@@ -50,6 +50,19 @@ fn lost() -> OpError {
 impl Client {
     fn ops(&self) -> OpsRpc {
         self.0.ops.clone()
+    }
+
+    /// `Uid.New` (the customers' caller's). It writes nothing: it stops when its caller goes away.
+    pub async fn new_uid(&self) -> Result<Uuid, StoreError> {
+        let _place = self.call_place().await?;
+        let answer = self.ops().uid_new(v1::UidNewRequest {}).await;
+        let answer = answer.map_err(|s| self.lost(&s))?.into_inner();
+        use v1::uid_new_answer::Answer;
+        match answer.answer {
+            Some(Answer::Uid(u)) => Uuid::from_wire(u).map_err(|_| StoreError::Unavailable),
+            Some(Answer::Failed(f)) => Err(failure(f)),
+            None => Err(StoreError::Unavailable),
+        }
     }
 
     /// Sends `request` with `send` to its end ([`Client::to_its_end`]) and converts its answer.

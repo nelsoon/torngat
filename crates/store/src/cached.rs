@@ -73,6 +73,7 @@ fn again(e: &StoreError) -> StoreError {
         StoreError::Io(e) => StoreError::Io(std::io::Error::new(e.kind(), e.to_string())),
         StoreError::Refused(m) => StoreError::Refused(m.clone()),
         StoreError::SetTooLarge(b) => StoreError::SetTooLarge(*b),
+        StoreError::UidNotIssued => StoreError::UidNotIssued,
     }
 }
 

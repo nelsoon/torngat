@@ -37,7 +37,6 @@ use torngat_api::network::{Network, NetworkSpec, ProviderNetwork, ProviderNetwor
 use torngat_api::{Name, Scope};
 use torngat_seam::allocations::{self, Allocations};
 use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Transaction, Versioned};
-use uuid::Uuid;
 
 use crate::auth::Authorized;
 use crate::crud::{Change, Input, Params, any, invalid, put_held, update_object};
@@ -73,9 +72,7 @@ pub async fn create_provider_network(
             "a provider network on this physnet and VLAN with overlapping addresses".into(),
         ));
     }
-    PROVIDER_NETWORKS
-        .create(&st, &by, n, Uuid::now_v7(), input)
-        .await
+    PROVIDER_NETWORKS.create(&st, None, n, input).await
 }
 
 pub async fn get_provider_network(
@@ -252,6 +249,8 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
     use serde_json::json;
     use torngat_store::Precondition;
+
+    use uuid::Uuid;
 
     use super::*;
 

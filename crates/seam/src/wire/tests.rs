@@ -59,6 +59,7 @@ fn store_errors() -> Vec<StoreError> {
         StoreError::SetTooLarge(SetBound::Prefixes),
         StoreError::SetTooLarge(SetBound::Rows),
         StoreError::SetTooLarge(SetBound::Bytes),
+        StoreError::UidNotIssued,
     ];
     for e in &all {
         match e {
@@ -74,7 +75,8 @@ fn store_errors() -> Vec<StoreError> {
             | StoreError::Raft(_)
             | StoreError::Io(_)
             | StoreError::Refused(_)
-            | StoreError::SetTooLarge(_) => {}
+            | StoreError::SetTooLarge(_)
+            | StoreError::UidNotIssued => {}
         }
     }
     all

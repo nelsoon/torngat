@@ -111,6 +111,11 @@ pub enum StoreError {
     /// nothing of what was read is given.
     #[error("a read of a set is over its bound: {0}")]
     SetTooLarge(SetBound),
+    /// Never the store's own answer: the seam's (`crates/seam`), for a create of the customers' API
+    /// whose object says a uid that the controller program did not issue, or that was used. Definite,
+    /// nothing was done: with another uid the create may be tried again.
+    #[error("the object's uid was not issued, or was used")]
+    UidNotIssued,
 }
 
 impl From<TransactionError> for StoreError {
