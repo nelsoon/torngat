@@ -68,7 +68,7 @@ pub(crate) enum TagCmd {
         #[command(flatten)]
         which: Which,
         /// Confirm --all without a terminal: the name of the organization or of the project again
-        #[arg(long, value_parser = parse_name, requires = "all")]
+        #[arg(long, value_parser = parse_name, conflicts_with_all = ["key", "key_uid"])]
         confirm: Option<Name>,
         #[command(flatten)]
         on: On,
