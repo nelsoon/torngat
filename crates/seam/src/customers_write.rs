@@ -121,7 +121,9 @@ impl With<'_> {
 
 /// The status of one of the four kinds: the platform's to write, but for what [`Status::take`] lets
 /// through.
-trait Status: Default + PartialEq {
+trait Status: Clone + Default + PartialEq {
+    type Spec: PartialEq;
+
     /// What the write that marks a record as being deleted adds to its generation. `None`: the
     /// customers' API never marks one of this kind.
     const MARK: Option<u64>;
@@ -129,11 +131,12 @@ trait Status: Default + PartialEq {
     /// Whether the record is the controller's to remove: something of it is, or may be, on a node.
     fn stays(&self) -> bool;
 
-    /// Takes over from `new` what the customers' API may write.
-    fn take(&mut self, new: &Self, with: &With<'_>);
+    /// Takes over from `new` what the customers' API may write; `spec` is the record's as stored.
+    fn take(&mut self, new: &Self, spec: &Self::Spec, with: &With<'_>);
 }
 
 impl Status for InstanceStatus {
+    type Spec = InstanceSpec;
     // Its node reports it stopped at that generation.
     const MARK: Option<u64> = Some(1);
 
@@ -142,7 +145,7 @@ impl Status for InstanceStatus {
     }
 
     /// The operation of its create, then that of its delete.
-    fn take(&mut self, new: &Self, with: &With<'_>) {
+    fn take(&mut self, new: &Self, _: &Self::Spec, with: &With<'_>) {
         let its_own = new.pending_operation.is_some_and(|id| with.records(id));
         if (with.makes || with.marks) && its_own {
             self.pending_operation = new.pending_operation;
@@ -151,6 +154,7 @@ impl Status for InstanceStatus {
 }
 
 impl Status for VolumeStatus {
+    type Spec = VolumeSpec;
     const MARK: Option<u64> = Some(0);
 
     fn stays(&self) -> bool {
@@ -159,7 +163,7 @@ impl Status for VolumeStatus {
 
     /// The phase of a mark; and whose a boot volume is, beside the removal of its instance
     /// ([`crate::remove_instance`]).
-    fn take(&mut self, new: &Self, with: &With<'_>) {
+    fn take(&mut self, new: &Self, _: &Self::Spec, with: &With<'_>) {
         if with.marks && new.phase == VolumePhase::Deleting {
             self.phase = new.phase;
         }
@@ -177,45 +181,51 @@ impl Status for VolumeStatus {
 }
 
 impl Status for ImageStatus {
+    type Spec = ImageSpec;
     const MARK: Option<u64> = Some(0);
 
     fn stays(&self) -> bool {
         self.node.is_some()
     }
 
-    /// The phase of a mark; and the end of an upload, which another request may have written
-    /// meanwhile: its size is then what is stored.
-    fn take(&mut self, new: &Self, with: &With<'_>) {
-        if with.marks && new.phase == ImagePhase::Deleting {
-            self.phase = new.phase;
-        }
-        if !with.makes
-            && !with.marks
-            && new.uploaded
-            && new.download_bytes.is_some()
-            && new.message.is_none()
-        {
-            if !self.uploaded {
-                self.download_bytes = new.download_bytes;
+    /// The phase of a mark; and the end of an upload, of an image that waits for one: a downloaded one
+    /// was checked against its checksum at the size its node read. Another request may have written the
+    /// end meanwhile: its size is then what is stored.
+    fn take(&mut self, new: &Self, spec: &Self::Spec, with: &With<'_>) {
+        if with.marks {
+            if new.phase == ImagePhase::Deleting {
+                self.phase = new.phase;
             }
+            return;
+        }
+        if with.makes || !new.uploaded || new.message.is_some() {
+            return;
+        }
+        let waits =
+            self.phase == ImagePhase::Pending && self.node.is_none() && spec.source.url.is_none();
+        if self.uploaded {
+            self.message = None;
+        } else if waits && new.download_bytes.is_some() {
+            self.download_bytes = new.download_bytes;
             (self.uploaded, self.message) = (true, None);
         }
     }
 }
 
 impl Status for NetworkStatus {
+    type Spec = NetworkSpec;
     const MARK: Option<u64> = None;
 
     fn stays(&self) -> bool {
         !self.allocations.is_empty()
     }
 
-    fn take(&mut self, _: &Self, _: &With<'_>) {}
+    fn take(&mut self, _: &Self, _: &Self::Spec, _: &With<'_>) {}
 }
 
 /// Whether `new` keeps what the customers' API may not change of the metadata of `old`, its uid and the
 /// time it was made aside.
-fn keeps_metadata<S: PartialEq, So: Status>(old: &Object<S, So>, new: &Object<S, So>) -> bool {
+fn keeps_metadata<So: Status>(old: &Object<So::Spec, So>, new: &Object<So::Spec, So>) -> bool {
     let (was, now) = (&old.metadata, &new.metadata);
     let mark = match was.delete_time {
         None if now.delete_time.is_some() => So::MARK,
@@ -316,39 +326,27 @@ impl Written<'_> {
         beside: &Beside<'_>,
     ) -> Result<Option<ObjectMeta>, StoreError> {
         match self.keyspace() {
-            "compute" => {
-                self.checked_as::<InstanceSpec, InstanceStatus>(store, beside)
-                    .await
-            }
-            "storage" => {
-                self.checked_as::<VolumeSpec, VolumeStatus>(store, beside)
-                    .await
-            }
-            "images" => {
-                self.checked_as::<ImageSpec, ImageStatus>(store, beside)
-                    .await
-            }
-            "network" => {
-                self.checked_as::<NetworkSpec, NetworkStatus>(store, beside)
-                    .await
-            }
+            "compute" => self.checked_as::<InstanceStatus>(store, beside).await,
+            "storage" => self.checked_as::<VolumeStatus>(store, beside).await,
+            "images" => self.checked_as::<ImageStatus>(store, beside).await,
+            "network" => self.checked_as::<NetworkStatus>(store, beside).await,
             _ => Err(self.refused("record")),
         }
     }
 
     /// [`Written::checked`] of one kind.
-    async fn checked_as<S: PartialEq, So: Status>(
+    async fn checked_as<So: Status>(
         &self,
         store: &Store,
         beside: &Beside<'_>,
     ) -> Result<Option<ObjectMeta>, StoreError>
     where
-        Object<S, So>: Scoped,
+        Object<So::Spec, So>: Scoped,
     {
         let Some(on) = &self.on else {
             return Err(self.refused("condition"));
         };
-        let read = |value| record::read::<Object<S, So>>(self.key, value);
+        let read = |value| record::read::<Object<So::Spec, So>>(self.key, value);
         let new = match self.value.map(read) {
             None => None,
             Some(Ok(new)) if !new.corrected => Some(new.record),
@@ -376,24 +374,28 @@ impl Written<'_> {
             scope: &now.scope,
             key: self.key,
         };
-        let mut status = So::default();
-        if let Some(old) = old {
+        let (mut status, mut spec) = (So::default(), &new.spec);
+        if let Some(old) = &old {
             let was = &old.metadata;
             if (was.uid, was.create_time) != (now.uid, now.create_time) {
                 return Err(self.refused("uid"));
             }
-            if !keeps_metadata(&old, &new) {
+            if !keeps_metadata(old, &new) {
                 return Err(self.refused("metadata"));
             }
             with.marks = was.delete_time != now.delete_time;
-            status = old.status;
+            (status, spec) = (old.status.clone(), &old.spec);
         } else {
             let other = |cell: &Cell| *cell != Cell::default_cell();
-            if now.delete_time.is_some() || now.cell.as_ref().is_some_and(other) {
+            // Any other generation could be one that no mark can raise.
+            if now.delete_time.is_some()
+                || now.generation != 1
+                || now.cell.as_ref().is_some_and(other)
+            {
                 return Err(self.refused("metadata"));
             }
         }
-        status.take(&new.status, &with);
+        status.take(&new.status, spec, &with);
         if status != new.status {
             return Err(self.refused("status"));
         }

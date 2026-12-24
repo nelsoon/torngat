@@ -45,7 +45,7 @@ impl Kind {
     /// changed by `with`.
     fn record(&self, name: &str, uid: Uuid, with: Value) -> Vec<u8> {
         let mut metadata = json!({"name": name, "scope": project("acme"), "uid": uid,
-            "create_time": "2026-01-01T00:00:00Z"});
+            "generation": 1, "create_time": "2026-01-01T00:00:00Z"});
         for (field, value) in with.as_object().unwrap() {
             metadata[field] = value.clone();
         }
@@ -421,7 +421,7 @@ async fn the_honest_list_is_pinned() {
         let made = issued(&seam).await;
         for status in fields.as_array().unwrap() {
             for (does, metadata) in [
-                ("makes", json!({})),
+                ("makes", json!({"generation": 1})),
                 ("changes", json!({"labels": {"x": "y"}})),
                 ("marks", marked.clone()),
             ] {
@@ -501,6 +501,43 @@ async fn a_status_written_by_the_platform_stays() {
     store.shutdown().await.unwrap();
 }
 
+/// An upload ends on an image that waits for one: not on one that a node downloads from its URL or has
+/// begun with, whose size and content the node checks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_upload_ends_only_on_an_image_that_waits_for_one() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::serving(store.clone(), None).of_caller(Caller::Tenant);
+    let [_, _, kind, _] = kinds();
+    for (url, status, passes) in [
+        (None, json!({}), true),
+        (Some("https://example.com/a.raw"), json!({}), false),
+        (None, json!({"node": "n1"}), false),
+        (None, json!({"phase": "importing"}), false),
+        (None, json!({"phase": "ready"}), false),
+        (None, json!({"phase": "failed", "message": "x"}), false),
+    ] {
+        let image = |status: &Value| {
+            let record = kind.with_status(Uuid::nil(), &json!({}), status);
+            let mut record: Value = serde_json::from_slice(&record).unwrap();
+            if let Some(url) = url {
+                record["spec"]["source"]["url"] = json!(url);
+            }
+            record.to_string().into_bytes()
+        };
+        let stored = store.put(kind.key("a"), image(&status), Precondition::None);
+        let on = Precondition::Revision(stored.await.unwrap());
+        let mut ended = status.clone();
+        ended["uploaded"] = json!(true);
+        ended["download_bytes"] = json!(1);
+        ended["message"] = Value::Null;
+        let put = seam.put(kind.key("a"), image(&ended), on).await;
+        assert_eq!(put.is_ok(), passes, "{url:?} {status}: {put:?}");
+        assert_eq!(refused(put), !passes);
+    }
+    store.shutdown().await.unwrap();
+}
+
 /// The operation an instance names is the one recorded for it in the same transaction, when it is made
 /// and when it is marked; at no other write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -514,7 +551,7 @@ async fn an_instance_names_only_an_operation_recorded_with_it() {
     let marked = json!({"delete_time": NOW, "generation": 4});
     let made = issued(&seam).await;
     for (metadata, makes, may) in [
-        (json!({}), true, true),
+        (json!({"generation": 1}), true, true),
         (marked, false, true),
         (json!({"labels": {"x": "y"}}), false, false),
     ] {
@@ -603,7 +640,13 @@ async fn what_the_platform_reads_of_the_metadata_is_kept() {
         let on = Precondition::Revision(at.unwrap());
         assert!(refused(seam.put(key.clone(), cleared, on).await));
         store.delete(key.clone(), Precondition::None).await.unwrap();
-        for metadata in [mark(3), json!({"cell": "c1"})] {
+        for metadata in [
+            mark(1),
+            json!({"generation": 1, "cell": "c1"}),
+            json!({"generation": 0}),
+            json!({"generation": 2}),
+            json!({"generation": u64::MAX}),
+        ] {
             let value = kind.with_status(issued(&seam).await, &metadata, &json!({}));
             assert!(refused(
                 seam.put(key.clone(), value, Precondition::Absent).await
