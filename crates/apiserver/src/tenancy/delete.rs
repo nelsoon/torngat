@@ -9,8 +9,9 @@
 //! 2. **empty**: what is in it is read. While the state key stays at the mark's revision, there can
 //!    only be less of it, so this look is the proof, not the one before the mark;
 //! 3. **put back** when something came between: the object is active again, and the answer names
-//!    what remains; or **end**, on the mark's revision: the object is gone, and a project's name free. An
-//!    organization's state key says `gone` for ever, so its name never is;
+//!    what remains, or the freeze; or **end**, on the mark's revision and while no freeze is on it:
+//!    the object is gone, and a project's name free. An organization's state key says `gone` for
+//!    ever, so its name never is;
 //! 4. **clear**: what no longer belongs to anyone (role bindings, request records, operations, an
 //!    organization's identity providers) is removed, in pages. Nothing is removed before the
 //!    end, so an object put back has everything it had.
