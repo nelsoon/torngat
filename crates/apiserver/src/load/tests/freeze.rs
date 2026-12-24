@@ -37,8 +37,13 @@ impl Env {
 
     /// Makes the freeze `freeze` say `deletes`, as the operator does.
     async fn say(&self, freeze: &str, deletes: &str) {
+        self.change(freeze, json!({"deletes": deletes})).await;
+    }
+
+    /// Makes the freeze `freeze` say what is in `body`.
+    async fn change(&self, freeze: &str, mut body: Value) {
         let uri = format!("{FREEZES}/{freeze}");
-        let body = json!({"deletes": deletes, "reason": "cleaning up"});
+        body["reason"] = json!("cleaning up");
         let (status, _, body) = self.call(Roles::default(), "PATCH", &uri, body).await;
         assert_eq!(status, StatusCode::OK, "{body}");
     }
@@ -773,4 +778,52 @@ async fn a_freeze_that_allows_deletes_keeps_what_it_is_on() {
     let (status, body) = make().await;
     assert_eq!(status, StatusCode::OK, "{body}");
     e.store.shutdown().await.unwrap();
+}
+
+/// A freeze of changes alone refuses the same as one that stops, and says its level.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_freeze_of_changes_refuses_as_one_that_stops() {
+    for on in [web(), org()] {
+        let e = Env::filled().await;
+        e.grant(&org(), "admin", "ann").await;
+        let freeze = e.freeze(&on).await;
+        e.change(&freeze, json!({"level": "changes"})).await;
+        let before = e.values().await;
+        let refused = async |level: &str, id: &str, deletes: bool| {
+            for (method, uri, body, _) in in_project() {
+                if method == "DELETE" && !deletes {
+                    continue;
+                }
+                let (status, _, body) = e.call(e.user("ann"), method, uri, body).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {body}");
+                let told: Value = serde_json::from_str(&body).unwrap();
+                let about = &told["error"]["details"][0]["metadata"];
+                assert_eq!(about["level"], level, "{method} {uri}: {body}");
+                assert_eq!(about["freeze"], id, "{method} {uri}: {body}");
+            }
+            assert_eq!(e.values().await, before, "{on:?}");
+        };
+        refused("changes", &freeze, true).await;
+        // Of a delete the refusal names the freeze that refuses deletes, of another change the one
+        // that goes furthest, whichever is on the organization.
+        let other = if on == web() { org() } else { web() };
+        let second = e.freeze(&other).await;
+        refused("stopped", &second, true).await;
+        e.change(&second, json!({"deletes": "allowed"})).await;
+        refused("stopped", &second, false).await;
+        for (method, uri, body, _) in in_project() {
+            if method == "DELETE" {
+                let (_, _, body) = e.call(e.user("ann"), method, uri, body).await;
+                assert!(body.contains(&freeze), "{uri}: {body}");
+            }
+        }
+        e.change(&freeze, json!({"deletes": "allowed"})).await;
+        for (method, uri, body, _) in in_project() {
+            if method == "DELETE" {
+                let (status, _, body) = e.call(e.user("ann"), method, uri, body).await;
+                assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+            }
+        }
+        e.store.shutdown().await.unwrap();
+    }
 }

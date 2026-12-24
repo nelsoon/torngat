@@ -909,6 +909,63 @@ async fn a_freeze_is_changed() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A freeze of changes alone is made and changed: the command says that the instances run and that
+/// this keeps no evidence, that they start at once when a freeze no longer stops them, and asks for
+/// the name before it stops them, also of a freeze named by its id.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_freeze_s_level_is_changed() {
+    let e = Env::new().await;
+    e.ok(&["org", "create", "acme"]).await;
+    e.ok(&["project", "create", "acme/web"]).await;
+    let web = ["freeze", "project", "acme/web", "--reason", "abuse"];
+    let changes = ["--level", "changes", "--confirm", "web"];
+    let made = e.ok(&[&web[..], &changes].concat()).await;
+    let uid = made.json()["uid"].as_str().unwrap().to_owned();
+    assert_eq!(made.json()["level"], "changes");
+    let runs = "to keep evidence, use --level stopped";
+    for said in [
+        "refuses every change in it",
+        runs,
+        "This freeze stops no instance.",
+    ] {
+        assert!(made.stderr.contains(said), "{said}: {}", made.stderr);
+    }
+
+    let change = |target, rest: &[&'static str]| {
+        [&["freeze", "change", target, "--reason", "x"], rest].concat()
+    };
+    let o = e.run(&change("acme/web", &[])).await;
+    assert!(o.code == 2 && o.stderr.contains("--level"), "{}", o.stderr);
+    for target in ["acme/web", &uid] {
+        for (confirm, why) in [
+            (&[][..], "give --confirm web"),
+            (&["--confirm", "acme"], "does not name project web"),
+        ] {
+            let stop = [&["--level", "stopped"], confirm].concat();
+            let o = e.run(&change(target, &stop)).await;
+            assert_eq!(o.code, 1, "{}", o.stderr);
+            for said in ["Freezing project acme/web stops its instances", why] {
+                assert!(o.stderr.contains(said), "{said}: {}", o.stderr);
+            }
+            let now = e.ok(&["freeze", "show", target]).await.json();
+            assert_eq!(now["level"], "changes");
+        }
+        let stop = ["--level", "stopped", "--confirm", "web"];
+        let o = e.ok(&change(target, &stop)).await;
+        assert_eq!(o.json()["level"], "stopped");
+        assert!(!o.stderr.contains(runs), "{}", o.stderr);
+        let o = e.ok(&change(target, &["--level", "changes"])).await;
+        assert_eq!(o.json()["level"], "changes");
+        for said in ["everything in it that should run starts at once", runs] {
+            assert!(o.stderr.contains(said), "{said}: {}", o.stderr);
+        }
+    }
+    let o = e.ok(&["freeze", "lift", &uid, "--reason", "x"]).await;
+    let said = "No other is on acme/web: it had stopped no instance.";
+    assert!(o.stderr.contains(said), "{}", o.stderr);
+    e.store.shutdown().await.unwrap();
+}
+
 /// A provider is recorded, listed, changed, disabled and deleted; a change keeps what was not given,
 /// and what comes too soon says how long to wait.
 #[tokio::test(flavor = "multi_thread")]

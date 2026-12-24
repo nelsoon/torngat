@@ -756,13 +756,40 @@ pub const ORGS: Columns = Columns {
 pub const ORG_PROJECTS: Columns = ORGS;
 
 /// What a freeze leaves to the customer.
-pub const STILL_ALLOWED: &str = "Its people can still read what is in it, and disable an identity \
+const STILL_ALLOWED: &str = "Its people can still read what is in it, and disable an identity \
     provider; every other change is refused.";
 
 /// The same, of a freeze that allows deletes.
-pub const STILL_ALLOWED_WITH_DELETES: &str = "Its people can still read what is in it, disable an \
+const STILL_ALLOWED_WITH_DELETES: &str = "Its people can still read what is in it, disable an \
     identity provider, and, unless another freeze on it refuses, delete what is in it: a deleted \
     disk is erased for good, with any evidence on it. Every other change is refused.";
+
+/// What a freeze that does not stop the instances leaves besides.
+const RUNNING: &str = "Its instances run, and what is inside them can still be changed, by their \
+    consoles too: to keep evidence, use --level stopped.";
+
+/// Said before a freeze is changed to one that does not stop the instances.
+pub const STARTS_AGAIN: &str = "With --level changes, everything in it that should run starts at \
+    once, as after a lift, unless another freeze stops it.";
+
+/// Whether the freeze `v` lets the instances run.
+fn runs(v: &Value) -> bool {
+    v["level"] == "changes"
+}
+
+/// What the freeze `v` leaves to the customer, by its `level` and `deletes`.
+pub fn leaves(v: &Value) -> String {
+    let allowed = if v["deletes"] == "allowed" {
+        STILL_ALLOWED_WITH_DELETES
+    } else {
+        STILL_ALLOWED
+    };
+    if runs(v) {
+        format!("{allowed} {RUNNING}")
+    } else {
+        allowed.to_owned()
+    }
+}
 
 /// Freezes (`torngat freeze list`).
 pub const FREEZES: Columns = Columns {
@@ -807,7 +834,8 @@ fn frozen(v: &Value) -> String {
 }
 
 /// What is known of the instances of a freeze, `v` as the API answers it. It never says that they
-/// are off: it says what their nodes reported. Cleaned for the terminal.
+/// are off: it says what their nodes reported. Of a freeze that lets them run it says that alone.
+/// Cleaned for the terminal.
 pub fn freeze_line(v: &Value) -> String {
     let on = frozen(v);
     let count = |of: &str| v["instances"][of].as_u64().unwrap_or(0);
@@ -816,6 +844,8 @@ pub fn freeze_line(v: &Value) -> String {
             "{on} is frozen by a record that cannot be read. To lift it: torngat freeze lift {on} \
              --reason TEXT"
         )
+    } else if runs(v) {
+        format!("{on} is frozen for changes. This freeze stops no instance.")
     } else if v["instances"].is_null() {
         format!(
             "{on} is frozen. How many of its instances stopped is not known: torngat freeze show {on}"
@@ -873,9 +903,20 @@ pub fn lifted_line(lifted: &Value, left: Option<&[Value]>) -> String {
             let on_it = |f: &&Value| {
                 project.is_none() || f["project"].is_null() || f["project"].as_str() == project
             };
-            let others: Vec<_> = left.iter().filter(on_it).map(frozen).collect();
+            let on_it = left.iter().filter(on_it);
+            let (run, stop): (Vec<_>, Vec<_>) = on_it.partition(|f| runs(f));
+            let others: Vec<_> = stop.into_iter().map(frozen).collect();
             if others.is_empty() {
-                format!("The freeze is lifted. No other is on {on}: what should run starts again.")
+                let left = match run.first() {
+                    None => format!("No other is on {on}"),
+                    Some(f) => format!("Changes are still refused by the one on {}", frozen(f)),
+                };
+                let instances = if runs(lifted) {
+                    "it had stopped no instance"
+                } else {
+                    "what should run starts again"
+                };
+                format!("The freeze is lifted. {left}: {instances}.")
             } else {
                 format!(
                     "The freeze is lifted, but {} still frozen by another: what is in it does not \
@@ -1907,5 +1948,24 @@ mod tests {
             assert!(line.contains(want), "{line}");
         }
         assert!(lifted_line(&org, None).contains("is not known"));
+        // One left that refuses changes alone stops nothing; nor did one lifted that did.
+        let changes = json!({"organization": "acme", "level": "changes"});
+        let web = of("web");
+        for (lifted, left, want) in [
+            (
+                &web,
+                vec![changes.clone()],
+                "still refused by the one on acme: what should run starts again.",
+            ),
+            (
+                &web,
+                vec![changes.clone(), of("web")],
+                "but acme/web is still frozen",
+            ),
+            (&changes, vec![], "it had stopped no instance."),
+        ] {
+            let line = lifted_line(lifted, Some(&left));
+            assert!(line.contains(want), "{line}");
+        }
     }
 }

@@ -1,5 +1,5 @@
-//! `torngat freeze`: stops a customer's instances and keeps them stopped, and lifts that again. For
-//! the operator.
+//! `torngat freeze`: refuses a customer's changes, stops the instances and keeps them stopped, and
+//! lifts that again. For the operator.
 
 use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Value, json};
@@ -12,6 +12,25 @@ use crate::tenancy::{ProjectName, parse_project, parse_uuid};
 use crate::{Cli, output};
 
 const FREEZES: &str = "/v1/platform/freezes";
+
+/// How far a freeze goes.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Level {
+    /// The customer's changes are refused; the instances run
+    Changes,
+    /// The instances are stopped too, and none starts
+    Stopped,
+}
+
+impl Level {
+    /// As the API has it.
+    fn as_sent(self) -> &'static str {
+        match self {
+            Self::Changes => "changes",
+            Self::Stopped => "stopped",
+        }
+    }
+}
 
 /// What the customer may still delete.
 #[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,14 +49,6 @@ impl Deletes {
             Self::Allowed => "allowed",
         }
     }
-
-    /// What the freeze leaves to the customer.
-    fn leaves(self) -> &'static str {
-        match self {
-            Self::Refused => output::STILL_ALLOWED,
-            Self::Allowed => output::STILL_ALLOWED_WITH_DELETES,
-        }
-    }
 }
 
 /// What a freeze says.
@@ -50,6 +61,9 @@ pub(crate) struct Why {
     /// reads it
     #[arg(long)]
     note: Option<String>,
+    /// How far it goes
+    #[arg(long, value_enum, default_value = "stopped")]
+    level: Level,
     /// Whether the customer may delete what is in it, disks and what they hold included
     #[arg(long, value_enum, default_value = "refused")]
     deletes: Deletes,
@@ -57,8 +71,9 @@ pub(crate) struct Why {
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum FreezeCmd {
-    /// Freeze an organization: the instances of all its projects are stopped and none starts, until
-    /// the freeze is lifted. Nothing is deleted. Asks you to type the organization's name
+    /// Freeze an organization: its changes are refused, and the instances of all its projects are
+    /// stopped and none starts, until the freeze is lifted. With `--level changes` they run on.
+    /// Nothing is deleted. Asks you to type the organization's name
     Org {
         #[arg(value_parser = parse_name)]
         name: Name,
@@ -68,8 +83,9 @@ pub(crate) enum FreezeCmd {
         #[arg(long, value_parser = parse_name)]
         confirm: Option<Name>,
     },
-    /// Freeze a project: its instances are stopped and none starts, until the freeze is lifted.
-    /// Nothing is deleted. Asks you to type the project's name
+    /// Freeze a project: its changes are refused, and its instances are stopped and none starts,
+    /// until the freeze is lifted. With `--level changes` they run on. Nothing is deleted. Asks you
+    /// to type the project's name
     Project {
         /// ORG/PROJECT
         #[arg(value_parser = parse_project)]
@@ -80,17 +96,25 @@ pub(crate) enum FreezeCmd {
         #[arg(long, value_parser = parse_name)]
         confirm: Option<Name>,
     },
-    /// Change what a freeze refuses. Its instances stay stopped
+    /// Change how far a freeze goes, whether it allows deletes, or both. `--level stopped` asks you to
+    /// type the name of what is frozen
     Change {
         /// The freeze's id, or what it is on: ORG or ORG/PROJECT
         #[arg(value_parser = parse_target)]
         freeze: Target,
+        /// How far it goes. With `changes`, the instances that should run start at once
+        #[arg(long, value_enum, required_unless_present = "deletes")]
+        level: Option<Level>,
         /// Whether the customer may delete what is in it, disks and what they hold included
         #[arg(long, value_enum)]
-        deletes: Deletes,
+        deletes: Option<Deletes>,
         /// Why, at most 500 bytes. Kept with the freeze, for the operator
         #[arg(long)]
         reason: String,
+        /// Confirm `--level stopped` without a terminal: the name of the organization, or of the
+        /// project without its organization
+        #[arg(long, value_parser = parse_name)]
+        confirm: Option<Name>,
     },
     /// Lift a freeze: the instances that should run start again, unless another freeze is on them, of
     /// the organization or of the project
@@ -139,6 +163,35 @@ fn parse_target(s: &str) -> Result<Target, &'static str> {
         .map_err(|_| "a freeze's id, ORG or ORG/PROJECT")
 }
 
+/// The organization `org` or its project `project`: how it is confirmed, and what a freeze of it at
+/// `level` does.
+fn does<'a>(
+    org: &'a Name,
+    project: Option<&'a Name>,
+    level: Level,
+) -> ((&'static str, &'a Name), String) {
+    let (named, on, instances) = match project {
+        None => (
+            ("organization", org),
+            format!("organization {org}"),
+            "the instances of all its projects",
+        ),
+        Some(p) => (
+            ("project", p),
+            format!("project {org}/{p}"),
+            "its instances",
+        ),
+    };
+    let does = match level {
+        Level::Changes => "refuses every change in it".to_owned(),
+        Level::Stopped => format!("stops {instances}"),
+    };
+    (
+        named,
+        format!("Freezing {on} {does} until the freeze is lifted."),
+    )
+}
+
 /// Freezes `org`, or its project `project`, once its name is confirmed.
 async fn make(
     c: &Client,
@@ -147,23 +200,12 @@ async fn make(
     why: &Why,
     confirmed: Option<&Name>,
 ) -> Result<(), String> {
-    let (named, stops) = match project {
-        None => (
-            ("organization", org),
-            format!("organization {org} stops the instances of all its projects"),
-        ),
-        Some(p) => (
-            ("project", p),
-            format!("project {org}/{p} stops its instances"),
-        ),
-    };
-    eprintln!(
-        "Freezing {stops} until the freeze is lifted. The customer reads the reason. {}",
-        why.deletes.leaves()
-    );
-    confirm(named, confirmed)?;
-    let mut body = json!({"organization": org, "level": "stopped",
+    let (named, does) = does(org, project, why.level);
+    let mut body = json!({"organization": org, "level": why.level.as_sent(),
         "deletes": why.deletes.as_sent(), "reason": why.reason});
+    let leaves = output::leaves(&body);
+    eprintln!("{does} The customer reads the reason. {leaves}");
+    confirm(named, confirmed)?;
     if let Some(p) = project {
         body["project"] = json!(p);
     }
@@ -202,21 +244,59 @@ fn id_of(freeze: &Value) -> Result<Option<String>, &'static str> {
     freeze["uid"].as_str().map(parse_uuid).transpose()
 }
 
-/// Changes the freeze that `target` names.
-async fn change(c: &Client, target: &Target, deletes: Deletes, reason: &str) -> Result<(), String> {
-    let id = match target {
-        Target::Id(id) => id.clone(),
+/// Changes the freeze that `target` names, to `stopped` once the name of what it is on is confirmed.
+async fn change(
+    c: &Client,
+    target: &Target,
+    (level, deletes): (Option<Level>, Option<Deletes>),
+    reason: &str,
+    confirmed: Option<&Name>,
+) -> Result<(), String> {
+    let (id, on) = match target {
+        Target::Id(id) => (id.clone(), None),
         Target::Of(org, project) => {
             let found = listed(c, org, project.as_ref()).await?;
-            id_of(&found)?.ok_or("its record cannot be read, so it cannot be changed: lift it")?
+            let id = id_of(&found)?;
+            let id = id.ok_or("its record cannot be read, so it cannot be changed: lift it")?;
+            (id, Some((org.clone(), project.clone())))
         }
     };
-    let body = json!({"deletes": deletes.as_sent(), "reason": reason});
-    let body = body.to_string().into_bytes();
     let one = format!("{FREEZES}/{id}");
-    show(&parse(&c.request("PATCH", &one, Some(body)).await?)?);
-    eprintln!("{}", deletes.leaves());
+    match level {
+        Some(Level::Stopped) => {
+            let (org, project) = match on {
+                Some(on) => on,
+                None => frozen_by(&parse(&c.request("GET", &one, None).await?)?)?,
+            };
+            let (named, does) = does(&org, project.as_ref(), Level::Stopped);
+            eprintln!("{does}");
+            confirm(named, confirmed)?;
+        }
+        Some(Level::Changes) => eprintln!("{}", output::STARTS_AGAIN),
+        None => {}
+    }
+    let mut body = json!({"reason": reason});
+    if let Some(level) = level {
+        body["level"] = json!(level.as_sent());
+    }
+    if let Some(deletes) = deletes {
+        body["deletes"] = json!(deletes.as_sent());
+    }
+    let body = body.to_string().into_bytes();
+    let changed = parse(&c.request("PATCH", &one, Some(body)).await?)?;
+    show(&changed);
+    eprintln!("{}", output::leaves(&changed));
     Ok(())
+}
+
+/// The organization or project that `freeze` is on.
+fn frozen_by(freeze: &Value) -> Result<(Name, Option<Name>), String> {
+    let name = |of: &str| {
+        let name = freeze[of].as_str().map(Name::new).transpose();
+        name.map_err(|_| format!("the answer names no {of}"))
+    };
+    let org = name("organization")?.ok_or("the answer names no organization")?;
+    Ok((org, name("project")?))
 }
 
 /// Lifts the freeze that `target` names, by its id, which it prints first: sent again by the names
@@ -262,9 +342,11 @@ pub(crate) async fn freeze(c: &Client, cli: &Cli, cmd: &FreezeCmd) -> Result<(),
         }
         FreezeCmd::Change {
             freeze,
+            level,
             deletes,
             reason,
-        } => change(c, freeze, *deletes, reason).await,
+            confirm,
+        } => change(c, freeze, (*level, *deletes), reason, confirm.as_ref()).await,
         FreezeCmd::Lift { freeze, reason } => lift(c, freeze, reason).await,
         FreezeCmd::List { org, lifted } => {
             let state = if *lifted { "lifted" } else { "in_force" };

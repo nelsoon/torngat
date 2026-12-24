@@ -271,11 +271,12 @@ async fn is_frozen(st: &AppState, of: &Scope) -> Result<bool, ApiError> {
     Ok(st.seam.get(&freeze_key(of)?).await?.is_some())
 }
 
-/// Whether what is in `of` is frozen: by its own freeze, or a project's by its organization's.
-pub(crate) async fn is_under_a_freeze(st: &AppState, of: &Scope) -> Result<bool, ApiError> {
+/// Whether a freeze keeps the instances in `of` stopped: its own, or a project's organization's.
+pub(crate) async fn is_stopped(st: &AppState, of: &Scope) -> Result<bool, ApiError> {
     let over = torngat_seam::holds::keys_over(of);
     for key in over.map_err(|e| ApiError::Internal(e.to_string()))? {
-        if st.seam.get(&key).await?.is_some() {
+        let freeze = st.seam.get(&key).await?;
+        if freeze.is_some_and(|v| torngat_seam::holds::terms_in(&v.value).stops()) {
             return Ok(true);
         }
     }

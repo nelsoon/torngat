@@ -234,6 +234,9 @@ a project made later under the same name never gets the key of an earlier one. K
   older node keeps running what is frozen, and an older controller lets it be changed.
 - A freeze can allow deletes (`--deletes allowed`, `torngat freeze change`). Use that only once every controller is updated:
   an older one cannot read such a freeze, and refuses deletes under it.
+- A freeze can refuse the changes alone and let the instances run (`--level changes`). Use that only once every controller is
+  updated: an older one cannot read such a freeze, and stops the instances. Before you go back to an older version, lift
+  these freezes or set them to `stopped`.
 - **Update the controllers first, then the nodes.** The controller now tells each node what is frozen, also when
   nothing is. A node of this version starts no instance until it was told once since its agent started. Under a
   controller of the previous version it is told nothing: what runs keeps running, but an instance that stops, or is new

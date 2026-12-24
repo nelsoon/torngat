@@ -26,8 +26,7 @@ use crate::crud::{
 };
 use crate::merge::{Update, server_set_in};
 use crate::revision::{check_etag, etag};
-use crate::routes::Side;
-use crate::tenancy::delete::is_under_a_freeze;
+use crate::tenancy::delete::is_stopped;
 use crate::tenancy::{Resolved, uid_now};
 use crate::{ApiError, AppState};
 
@@ -323,7 +322,7 @@ async fn read_as(st: &AppState, of: &Scope, i: Instance) -> Result<InstanceView,
 const NOT_STARTED: &str =
     "not started: the project or organization is frozen by the platform's operator";
 
-/// Gives those of `instances`, of the project `of`, that wait for a node under a freeze, the message
+/// Gives those of `instances`, of the project `of`, that a freeze keeps on no node, the message
 /// that says why. The freezes are read only when there is such an instance.
 async fn say_frozen(st: &AppState, of: &Scope, instances: &mut [Instance]) -> Result<(), ApiError> {
     let waits = |i: &&mut Instance| {
@@ -332,7 +331,7 @@ async fn say_frozen(st: &AppState, of: &Scope, instances: &mut [Instance]) -> Re
             && i.spec.power_state == PowerState::Running
     };
     let mut waiting = instances.iter_mut().filter(waits).peekable();
-    if waiting.peek().is_some() && is_under_a_freeze(st, of).await? {
+    if waiting.peek().is_some() && is_stopped(st, of).await? {
         for i in waiting {
             i.status.message = Some(NOT_STARTED.to_owned());
         }

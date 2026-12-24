@@ -8326,6 +8326,11 @@ async fn a_change_of_a_freeze_is_logged() {
     for deletes in ["allowed", "refused", "allowed"] {
         say(deletes).await;
     }
+    for level in ["changes", "stopped"] {
+        let to = json!({"level": level, "reason": "secret two"});
+        let (s, v) = call(&e.app, "PATCH", &one, Some(to), true).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
     let text = logs.text();
     let lines: Vec<_> = text
         .lines()
@@ -8335,15 +8340,19 @@ async fn a_change_of_a_freeze_is_logged() {
         "freeze made, with deletes allowed",
         "freeze changed: deletes refused",
         "freeze changed: deletes allowed",
+        "freeze changed: deletes allowed",
+        "freeze changed: deletes allowed",
     ];
     assert_eq!(lines.len(), said.len(), "{text}");
-    for (line, said) in lines.iter().zip(said) {
-        for part in [said, "WARN", "orgs/acme", uid, "by_name=test"] {
+    let levels = ["stopped", "stopped", "stopped", "changes", "stopped"];
+    for ((line, said), level) in lines.iter().zip(said).zip(levels) {
+        let level = format!("level=\"{level}\"");
+        for part in [said, "WARN", "orgs/acme", uid, "by_name=test", &level] {
             assert!(line.contains(part), "{part}: {line}");
         }
     }
     // The change that its history has no room for is in the log, which says that it is there alone.
-    for _ in 1..torngat_seam::holds::MAX_CHANGES / 2 {
+    for _ in 2..torngat_seam::holds::MAX_CHANGES / 2 {
         say("refused").await;
         say("allowed").await;
     }

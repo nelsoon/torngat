@@ -5,7 +5,7 @@ use torngat_api::Scope;
 use torngat_store::Key;
 
 use super::*;
-use crate::node_index::tests::{freeze, freeze_key, freeze_with, lift, projects};
+use crate::node_index::tests::{freeze, freeze_at, freeze_key, freeze_with, lift, projects};
 
 fn acme() -> Scope {
     Scope::Organization { org: n("acme") }
@@ -125,7 +125,7 @@ async fn a_new_leader_starts_nothing_frozen() {
 
 /// After every step of generated histories (those of [`the_view_equals_a_full_read`], in two
 /// projects) with freezes and lifts of an organization and of each project between them, some of
-/// records that do not decode, the view gives what a full read gives: what is to be placed (the
+/// changes alone, some of records that do not decode, the view gives what a full read gives: what is to be placed (the
 /// tally without the instances under a freeze) and the operations due.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_view_under_freezes_equals_a_full_read() {
@@ -148,6 +148,7 @@ async fn the_view_under_freezes_equals_a_full_read() {
             match r.below(6) {
                 0 => rev = freeze(&ctl.store, scope).await,
                 1 => rev = freeze_with(&ctl.store, scope, b"no record".to_vec()).await,
+                4 => rev = freeze_at(&ctl.store, scope, "changes").await,
                 // A delete of nothing is no change, which no feed tells.
                 2 | 3 if there => rev = lift(&ctl.store, scope).await,
                 _ => {}
@@ -155,7 +156,7 @@ async fn the_view_under_freezes_equals_a_full_read() {
             let by = tokio::time::Instant::now() + Duration::from_secs(10);
             assert!(ctl.sched.views.caught_up(number, rev, by).await);
             let at = format!("seed {seed} step {step}");
-            // The full read: a freeze's record is there, whatever it says.
+            // The full read: a freeze's record is there, whatever it says, but that it does not stop.
             let mut frozen = Vec::new();
             for (s, below) in scopes.iter().zip([
                 "compute/orgs/acme/",
@@ -163,7 +164,10 @@ async fn the_view_under_freezes_equals_a_full_read() {
                 "compute/orgs/acme/projects/db/",
             ]) {
                 let there = ctl.store.get(&freeze_key(s)).await.unwrap();
-                frozen.extend(there.map(|_| below));
+                let runs = |v: &torngat_store::Versioned| {
+                    serde_json::from_slice::<Value>(&v.value).is_ok_and(|v| v["level"] == "changes")
+                };
+                frozen.extend(there.filter(|v| !runs(v)).map(|_| below));
             }
             let is_frozen = |k: &Key| frozen.iter().any(|f| k.as_str().starts_with(f));
             let rows = list_all(&ctl.store, &keys::all_instances().unwrap())
@@ -212,4 +216,44 @@ async fn the_view_under_freezes_equals_a_full_read() {
         some_left >= 10,
         "{some_left} steps with a freeze and some left in"
     );
+}
+
+/// Under a freeze of changes alone an instance is placed, and its create ends once it runs, not
+/// before. Another freeze over it that stops, of its project or its organization, holds it; so does
+/// one made to stop, until it refuses changes alone again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_freeze_of_changes_places_what_should_run() {
+    let web = projects()[0].clone();
+    for (runs, stops) in [(acme(), web.clone()), (web, acme())] {
+        let (_dir, ctl) = controller().await;
+        put_node(&ctl, "n1", 1024, true).await;
+        let op = Uuid::now_v7();
+        let pending = |node: Option<&str>, phase: &str| {
+            let mut v: Value = serde_json::from_slice(&instance("a", node, &[])).unwrap();
+            v["status"]["phase"] = json!(phase);
+            v["status"]["pending_operation"] = json!(op);
+            serde_json::to_vec(&v).unwrap()
+        };
+        let placed = async |many| {
+            ctl.live.touch(&caller("n1"));
+            assert_eq!(schedule_once(ctl.sched(), None).await.unwrap(), many);
+        };
+        freeze_at(&ctl.store, &runs, "changes").await;
+        freeze(&ctl.store, &stops).await;
+        put_instance(&ctl, "a", instance("a", None, &[])).await;
+        placed(0).await;
+        lift(&ctl.store, &stops).await;
+        freeze(&ctl.store, &runs).await;
+        placed(0).await;
+        freeze_at(&ctl.store, &runs, "changes").await;
+        placed(1).await;
+        assert_eq!(on(&ctl, "a").await, Some(n("n1")));
+
+        for (phase, done) in [("stopped", false), ("running", true)] {
+            put_instance(&ctl, "a", pending(Some("n1"), phase)).await;
+            assert_eq!(loop_pass(&ctl, Instant::now()).await.unwrap(), 0);
+            assert_eq!(completed(&ctl, "a", op).await, done, "{phase}");
+        }
+        ctl.store.shutdown().await.unwrap();
+    }
 }

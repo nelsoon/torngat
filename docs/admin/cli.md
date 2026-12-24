@@ -531,15 +531,19 @@ See [organizations and projects](organizations.md).
 ## Freezes
 
 ```sh
-torngat freeze org acme --reason TEXT [--note TEXT] [--deletes allowed] [--confirm acme]
-torngat freeze project acme/web --reason TEXT [--note TEXT] [--deletes allowed] [--confirm web]
+torngat freeze org acme --reason TEXT [--note TEXT] [--level changes] [--deletes allowed] [--confirm acme]
+torngat freeze project acme/web --reason TEXT [--note TEXT] [--level changes] [--deletes allowed] [--confirm web]
 torngat freeze list [--org acme] [--lifted]
 torngat freeze show ID|ORG|ORG/PROJECT
-torngat freeze change ID|ORG|ORG/PROJECT --deletes allowed|refused --reason TEXT
+torngat freeze change ID|ORG|ORG/PROJECT [--level stopped|changes] [--deletes allowed|refused] --reason TEXT [--confirm NAME]
 torngat freeze lift ID|ORG|ORG/PROJECT --reason TEXT
 ```
 
 - A freeze stops the instances of the organization or the project, and none starts until it is lifted. It deletes nothing.
+- With `--level changes` it refuses the customer's changes and the instances run. That keeps no evidence: what is inside them
+  can still change.
+- `freeze change` takes `--level`, `--deletes` or both. `--level stopped` asks for the name again; `--level changes` starts
+  everything that should run, at once.
 - With `--deletes allowed`, what is in the organization or project can be deleted while it is frozen, by its people too,
   unless another freeze on it refuses. A deleted disk is erased for good, with any evidence on it.
 - The customer reads the `--reason` of a freeze. It never reads the `--note`, nor the reason of a change or a lift.

@@ -283,11 +283,11 @@ mod tests {
         }
     }
 
-    /// The record of a freeze that says `deletes`.
-    fn freeze(deletes: &str) -> Vec<u8> {
+    /// The record of a freeze at `level` that says `deletes`.
+    fn freeze(level: &str, deletes: &str) -> Vec<u8> {
         let (uid, node_uid) = (Uuid::now_v7(), Uuid::now_v7());
         let time = "2026-12-23T00:00:00Z";
-        let record = json!({"v": 1, "uid": uid, "node_uid": node_uid, "level": "stopped",
+        let record = json!({"v": 1, "uid": uid, "node_uid": node_uid, "level": level,
             "deletes": deletes, "reason": "x", "by": "admin:ops", "time": time, "changes": []});
         assert_eq!(
             Hold::decode(record.to_string().as_bytes()).is_ok(),
@@ -298,13 +298,18 @@ mod tests {
 
     /// While every freeze over it allows deletes, a deleted instance goes once its node stopped it.
     /// One that refuses them, or cannot be read, holds it back, also one that came to refuse them
-    /// between the look at it and the write.
+    /// between the look at it and the write. So does one that stops no instance.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_delete_finishes_under_a_freeze_that_allows_deletes() {
         let project = projects()[0].clone();
         let freezes = holds::keys_over(&project).unwrap();
         let any = Precondition::None;
-        for (changed, other) in [(0, 1), (1, 0)] {
+        for (changed, other, level) in [
+            (0, 1, "stopped"),
+            (1, 0, "stopped"),
+            (0, 1, "changes"),
+            (1, 0, "changes"),
+        ] {
             let (_dir, store) = store().await;
             n1(&store).await;
             let ctl = ctl(&store);
@@ -313,7 +318,8 @@ mod tests {
             store.put(ikey("a"), stopped, any).await.unwrap();
             let (changed, other) = (&freezes[changed], &freezes[other]);
             let says = async |key: &Key, deletes| {
-                store.put(key.clone(), freeze(deletes), any).await.unwrap();
+                let record = freeze(level, deletes);
+                store.put(key.clone(), record, any).await.unwrap();
             };
 
             says(other, "allowed").await;

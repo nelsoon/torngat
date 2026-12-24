@@ -27,10 +27,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use torngat_api::iam::{RoleName, RoleOwner};
 use torngat_api::tenancy::State as Life;
-use torngat_api::{Name, Scope};
-use torngat_iam::{
-    By, Evaluator, Facts, Frozen, Give, Outcome, Permission, Principal, StoredRoles, Undecided, Who,
-};
+use torngat_iam::{Evaluator, Frozen, Outcome, Permission, Principal, UnderFreeze, Who};
 use torngat_members::leader::{Follow, Leading};
 use torngat_pki::admin::AdminFingerprint;
 
@@ -1061,7 +1058,8 @@ async fn decide(
         }
         Ok(Outcome::Deny { held_by, rules }) => Err(denied(would_do(permission, held_by, rules)?)),
         Ok(Outcome::Frozen) => {
-            let (of, hold) = read.freeze.ok_or_else(|| {
+            let delete = permission.under_a_freeze() == UnderFreeze::RefusedUnlessDeletes;
+            let (of, hold) = read.named_freeze(delete).ok_or_else(|| {
                 ApiError::Internal("a refusal by a freeze that was not read".into())
             })?;
             Err(ApiError::frozen(&of, hold))

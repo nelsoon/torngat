@@ -35,7 +35,7 @@ use torngat_iam::{
     unusable_rules,
 };
 use torngat_seam::Seam;
-use torngat_seam::holds::Hold;
+use torngat_seam::holds::{Hold, Terms};
 use torngat_store::{Key, Prefix, ReadSet, Rows, SetRead, StoreError, Versioned};
 
 use crate::handlers::last_segment;
@@ -127,31 +127,28 @@ pub(crate) struct Loaded {
     earlier_tags: Vec<Scope>,
     /// What the caller was checked against, as it is now; `None` when it was not looked at.
     pub(crate) checked: Option<Stamp>,
-    /// The first node of the chain whose freeze refuses deletes, or else the first that is frozen;
-    /// with its record if that can be read. So a refusal names a freeze that makes it.
-    pub(crate) freeze: Option<(Scope, Option<Hold>)>,
+    /// The nodes of the chain that are frozen, each with its freeze's record if that can be read.
+    pub(crate) freezes: Vec<(Scope, Option<Hold>)>,
     /// Given back with the facts: the memory they take is bounded too.
     _permit: Option<OwnedSemaphorePermit>,
 }
 
-impl Loaded {
-    /// The custom roles of these names. What allows a request reads those that a role binding names,
-    /// and only a refusal all of them: a record is long.
-    pub(crate) fn roles(&self, named: impl Fn(&str) -> bool) -> StoredRoles {
-        let Some(root) = self.nodes.first() else {
-            return StoredRoles::default();
-        };
-        let rows = self.roles.iter();
-        custom_roles(&root.of, rows.filter(|(key, _)| named(last_segment(key))))
-    }
+/// What a freeze says whose record is `hold` if it can be read.
+fn terms_of(hold: Option<&Hold>) -> Terms {
+    hold.map_or(Terms::UNREADABLE, Hold::terms)
+}
 
-    /// Whether a role binding that was read names a custom role of this name.
-    pub(crate) fn binds(&self, role: &str) -> bool {
-        let mut bindings = self.facts.chain.iter().flat_map(|on| &on.bindings);
-        bindings.any(|b| {
-            let binding = b.binding.as_ref();
-            binding.is_some_and(|b| b.role_owner.is_some() && b.role.as_str() == role)
-        })
+impl Loaded {
+    /// The freeze that a refusal names, of a `delete` or of another change: the strictest, and the
+    /// first of the chain among equals. Of a delete it is one that refuses deletes, if there is one,
+    /// so that it is a freeze that makes the refusal.
+    pub(crate) fn named_freeze(self, delete: bool) -> Option<(Scope, Option<Hold>)> {
+        let strictness = |(_, hold): &(Scope, Option<Hold>)| {
+            let Terms { level, deletes } = terms_of(hold.as_ref());
+            (delete.then_some(deletes), level, deletes)
+        };
+        // The last of equals is taken: from the end, that is the first.
+        self.freezes.into_iter().rev().max_by_key(strictness)
     }
 }
 
@@ -510,16 +507,15 @@ impl Plan {
         }
         // A stranger is refused without it.
         let frozen = self.holds.into_iter().zip(values).filter(|_| !stranger);
-        let mut frozen = frozen.filter_map(|((of, _), v)| Some((of, freezes::read(&v?))));
-        let allows = |f: &(Scope, Option<Hold>)| f.1.as_ref().is_some_and(Hold::allows_deletes);
-        found.freeze = match frozen.next() {
-            Some(first) if allows(&first) => frozen.find(|f| !allows(f)).or(Some(first)),
-            first => first,
-        };
-        found.facts.frozen = match &found.freeze {
-            None => Frozen::No,
-            Some(freeze) if allows(freeze) => Frozen::ExceptDeletes,
-            Some(_) => Frozen::Whole,
+        let frozen = frozen.filter_map(|((of, _), v)| Some((of, freezes::read(&v?))));
+        found.freezes = frozen.collect();
+        let mut says = found.freezes.iter().map(|(_, h)| terms_of(h.as_ref()));
+        found.facts.frozen = if found.freezes.is_empty() {
+            Frozen::No
+        } else if says.all(Terms::allows_deletes) {
+            Frozen::ExceptDeletes
+        } else {
+            Frozen::Whole
         };
         if stranger {
             rows = Vec::new().into_iter();

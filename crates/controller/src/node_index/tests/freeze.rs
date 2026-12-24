@@ -31,7 +31,7 @@ fn told(index: &NodeIndex, node: &str) -> NodeHolds {
 }
 
 /// A freeze and its lift wake the nodes that have an instance under it, and no other; a freeze
-/// written again wakes none.
+/// written again wakes none, nor one that refuses changes alone, but when it began or ends to stop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn only_the_nodes_of_a_scope_are_woken() {
     let (_dir, store) = store().await;
@@ -66,6 +66,18 @@ async fn only_the_nodes_of_a_scope_are_woken() {
     expect([false, true, false], "acme/db lifted, acme not").await;
     lift(&store, &acme()).await;
     expect([true, true, false], "acme lifted").await;
+    // One that refuses changes alone is told to no node.
+    freeze_at(&store, &acme(), "changes").await;
+    expect([false; 3], "acme, its changes alone").await;
+    assert_eq!(told(&index, "n1"), NodeHolds::default());
+    freeze(&store, &projects()[1]).await;
+    expect([false, true, false], "acme/db stopped under it").await;
+    freeze(&store, &acme()).await;
+    expect([true, true, false], "acme made to stop").await;
+    freeze_at(&store, &acme(), "changes").await;
+    expect([true, true, false], "acme, its changes alone again").await;
+    assert_eq!(told(&index, "n1"), NodeHolds::default());
+    assert!(told(&index, "n2").covers(&projects()[1]), "by its own");
     store.shutdown().await.unwrap();
 }
 

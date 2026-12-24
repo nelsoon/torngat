@@ -1,6 +1,7 @@
 //! The operator's freeze of an organization or a project (`/v1/platform/freezes`), and what is asked
-//! to make, change and lift one. While a freeze is on it, the instances in it are stopped and none
-//! starts; it deletes nothing, and what the customer asked for is not changed.
+//! to make, change and lift one. While a freeze is on it, the customer changes nothing in it, and, at
+//! the level `stopped`, the instances in it are stopped and none starts. A freeze deletes nothing, and
+//! what the customer asked for is not changed.
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -14,20 +15,25 @@ pub const MAX_REASON_BYTES: usize = 500;
 /// Most times that one freeze is changed.
 pub const MAX_CHANGES: usize = 16;
 
-/// What a freeze does while it refuses deletes.
+/// What a freeze that stops does while it refuses deletes.
 pub const ENFORCED: [&str; 3] = [
     "nodes are told to stop its instances, and none starts",
     "changes and deletes are refused; an identity provider can still be disabled",
     "an instance that was being deleted stays until the freeze is lifted or allows deletes",
 ];
 
-/// What a freeze does while it allows deletes.
+/// What a freeze that stops does while it allows deletes.
 pub const ENFORCED_BUT_DELETES: [&str; 3] = [
     ENFORCED[0],
     "changes are refused; an identity provider can still be disabled",
     "what is in it can be deleted, with its disks, unless another freeze on it refuses; what is \
      frozen itself cannot",
 ];
+
+/// What a freeze that refuses changes alone does with the instances, in place of the first of
+/// [`ENFORCED`].
+pub const INSTANCES_RUN: &str = "its instances run, and those that should run are started; what is \
+    inside them can still change";
 
 /// What a freeze does not refuse yet: the customer can still do it. Nothing now.
 pub const NOT_ENFORCED_YET: [&str; 0] = [];
@@ -36,7 +42,9 @@ pub const NOT_ENFORCED_YET: [&str; 0] = [];
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FreezeLevel {
-    /// The instances are stopped, and none starts.
+    /// The customer's changes are refused, and the instances run as without it.
+    Changes,
+    /// As `changes`, and the instances are stopped, and none starts.
     Stopped,
 }
 
@@ -48,16 +56,6 @@ pub enum FreezeDeletes {
     Refused,
     /// What is in it, not the organization or project frozen itself.
     Allowed,
-}
-
-impl FreezeDeletes {
-    /// What a freeze that says so does.
-    pub const fn enforced(self) -> [&'static str; 3] {
-        match self {
-            Self::Refused => ENFORCED,
-            Self::Allowed => ENFORCED_BUT_DELETES,
-        }
-    }
 }
 
 /// Body of `POST /v1/platform/freezes`.
@@ -79,11 +77,15 @@ pub struct NewFreeze {
 }
 
 /// Body of `PATCH /v1/platform/freezes/{id}`: the freeze says this from then on. One that says it
-/// already is not changed.
+/// already is not changed. What is left out stays as it is; one of `level` and `deletes` must be
+/// there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChangeFreeze {
-    pub deletes: FreezeDeletes,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<FreezeLevel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deletes: Option<FreezeDeletes>,
     /// Why. For the operator: the customer goes on reading the freeze's own.
     pub reason: String,
     /// If given, the freeze must still be as it was read with this etag.
@@ -113,16 +115,20 @@ pub struct LiftFreezeOf {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error(
-    "{0} must be 1 to {MAX_REASON_BYTES} bytes, not blank, without control or hidden characters"
-)]
-pub struct FreezeError(&'static str);
+pub enum FreezeError {
+    #[error(
+        "{0} must be 1 to {MAX_REASON_BYTES} bytes, not blank, without control or hidden characters"
+    )]
+    Text(&'static str),
+    #[error("nothing to change: give level, deletes or both")]
+    NoChange,
+}
 
 fn validate_text(what: &'static str, text: &str) -> Result<(), FreezeError> {
     let ok = !text.trim().is_empty()
         && text.len() <= MAX_REASON_BYTES
         && !text.chars().any(crate::is_hidden);
-    ok.then_some(()).ok_or(FreezeError(what))
+    ok.then_some(()).ok_or(FreezeError::Text(what))
 }
 
 impl NewFreeze {
@@ -136,6 +142,9 @@ impl NewFreeze {
 
 impl ChangeFreeze {
     pub fn validate(&self) -> Result<(), FreezeError> {
+        if self.level.is_none() && self.deletes.is_none() {
+            return Err(FreezeError::NoChange);
+        }
         validate_text("reason", &self.reason)
     }
 }
@@ -189,7 +198,7 @@ pub struct Freeze {
     /// Absent while it is in force.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifted: Option<Lifted>,
-    /// [`FreezeDeletes::enforced`].
+    /// [`FreezeTerms::enforced`].
     pub enforced: Vec<String>,
     /// [`NOT_ENFORCED_YET`].
     pub not_enforced_yet: Vec<String>,
@@ -214,6 +223,20 @@ pub struct FreezeChange {
 pub struct FreezeTerms {
     pub level: FreezeLevel,
     pub deletes: FreezeDeletes,
+}
+
+impl FreezeTerms {
+    /// What a freeze that says so does.
+    pub const fn enforced(self) -> [&'static str; 3] {
+        let [stopped, changes, deletes] = match self.deletes {
+            FreezeDeletes::Refused => ENFORCED,
+            FreezeDeletes::Allowed => ENFORCED_BUT_DELETES,
+        };
+        match self.level {
+            FreezeLevel::Changes => [INSTANCES_RUN, changes, deletes],
+            FreezeLevel::Stopped => [stopped, changes, deletes],
+        }
+    }
 }
 
 /// The end of a freeze.
@@ -255,8 +278,8 @@ mod tests {
         serde_json::from_value(v)
     }
 
-    /// Only a freeze that stops can be asked for, and it refuses deletes unless it is told to allow
-    /// them; nothing unknown is taken.
+    /// A freeze refuses changes, or stops the instances too, and it refuses deletes unless it is told
+    /// to allow them; nothing unknown is taken.
     #[test]
     fn only_what_a_freeze_does_can_be_asked_for() {
         assert!(new(|_| {}).unwrap().validate().is_ok());
@@ -264,9 +287,11 @@ mod tests {
         assert!(new(|v| v["deletes"] = json!("refused")).is_ok());
         let allowed = new(|v| v["deletes"] = json!("allowed")).unwrap();
         assert_eq!(allowed.deletes, FreezeDeletes::Allowed);
+        let changes = new(|v| v["level"] = json!("changes")).unwrap();
+        assert_eq!(changes.level, FreezeLevel::Changes);
         for (field, value) in [
             ("level", json!("network")),
-            ("level", json!("changes")),
+            ("level", json!("Changes")),
             ("level", Value::Null),
             ("deletes", json!("all")),
             ("deletes", Value::Null),
@@ -289,12 +314,11 @@ mod tests {
             LiftFreeze { reason }.validate()
         };
         let change = |reason: &str| {
-            let (reason, deletes) = (reason.to_owned(), FreezeDeletes::Allowed);
-            let etag = None;
             ChangeFreeze {
-                deletes,
-                reason,
-                etag,
+                level: None,
+                deletes: Some(FreezeDeletes::Allowed),
+                reason: reason.to_owned(),
+                etag: None,
             }
             .validate()
         };
@@ -305,6 +329,41 @@ mod tests {
                 let asked = new(|v| v[field] = json!(bad)).unwrap();
                 assert!(asked.validate().is_err(), "{field} {bad:?}");
             }
+        }
+    }
+
+    /// A change says the level, whether deletes are allowed, or both.
+    #[test]
+    fn a_change_of_a_freeze_changes_something() {
+        let change = |v: Value| {
+            serde_json::from_value::<ChangeFreeze>(v)
+                .unwrap()
+                .validate()
+        };
+        for asked in [
+            json!({"level": "changes", "reason": "x"}),
+            json!({"deletes": "allowed", "reason": "x"}),
+            json!({"level": "stopped", "deletes": "refused", "reason": "x"}),
+        ] {
+            assert_eq!(change(asked.clone()), Ok(()), "{asked}");
+        }
+        assert_eq!(change(json!({"reason": "x"})), Err(FreezeError::NoChange));
+    }
+
+    /// Only a freeze that stops says that the instances are stopped, and only one that refuses
+    /// deletes that they are.
+    #[test]
+    fn a_freeze_says_what_it_does() {
+        use FreezeDeletes::{Allowed, Refused};
+        use FreezeLevel::{Changes, Stopped};
+        for (level, deletes, first, rest) in [
+            (Stopped, Refused, ENFORCED[0], ENFORCED),
+            (Stopped, Allowed, ENFORCED[0], ENFORCED_BUT_DELETES),
+            (Changes, Refused, INSTANCES_RUN, ENFORCED),
+            (Changes, Allowed, INSTANCES_RUN, ENFORCED_BUT_DELETES),
+        ] {
+            let says = FreezeTerms { level, deletes }.enforced();
+            assert_eq!((says[0], &says[1..]), (first, &rest[1..]));
         }
     }
 }
