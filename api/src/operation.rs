@@ -20,8 +20,9 @@ use crate::Scope;
 pub struct Operation {
     /// Server-set. A UUID version 7: ids sort by the time they were made.
     pub id: Uuid,
-    /// Server-set. Its resource name: `orgs/<org>/projects/<project>/operations/<id>`, or
-    /// `platform/operations/<id>`.
+    /// Server-set. Its resource name, such as `orgs/<org>/projects/<project>/operations/<id>`.
+    ///
+    /// One of the platform's is `platform/operations/<id>`: this text is in the customers' file too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Full resource path the operation acts on.

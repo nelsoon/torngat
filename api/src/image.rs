@@ -65,8 +65,8 @@ impl Checksum {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ImageSource {
-    /// The `https` address that the image is downloaded from: a public one, but for the platform's
-    /// own images if its settings allow others. Without one, the image is uploaded through the API.
+    /// The `https` address that the image is downloaded from, a public one. Without one, the image is
+    /// uploaded through the API.
     ///
     /// Downloaded by a node. Only public addresses are reached, unless the operator allows others
     /// for platform images.
