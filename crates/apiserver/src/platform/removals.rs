@@ -36,8 +36,8 @@ use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use time::OffsetDateTime;
-use torngat_api::Name;
 use torngat_api::join::CreateRenewalTokenRequest;
+use torngat_api::{Name, Scope};
 
 use time::Duration;
 use torngat_api::compute::Instance;
@@ -48,8 +48,9 @@ use torngat_api::node::{
 use torngat_iam::Principal;
 use torngat_members::cleared::How;
 use torngat_members::removal::Removal;
-use torngat_members::{Author, MemberError, Members, removal};
-use torngat_seam::{EndWait, OpError};
+use torngat_members::{MemberError, Members, removal};
+use torngat_pki::admin::AdminFingerprint;
+use torngat_seam::{EndWait, OpError, record};
 
 use super::admin_keys;
 use super::members::{logged, member_err, nodes};
@@ -326,18 +327,15 @@ pub(crate) async fn holders(st: &AppState) -> Result<BTreeMap<Name, Vec<RemovalH
     let instances = torngat_store::Prefix::new("compute", ["orgs"])
         .map_err(|e| ApiError::Internal(e.to_string()))?;
     let found = std::sync::Mutex::new(Vec::new());
-    crate::crud::any(st, &instances, |i: &Instance| {
+    crate::crud::any_keyed(st, &instances, |k, i: &Instance| {
         if let (Some(node), Some(uid), Ok(mut f)) =
             (i.status.node.as_ref(), i.status.node_uid, found.lock())
         {
-            let scope = i.metadata.scope.segments();
-            let path = scope
-                .iter()
-                .filter(|s| !matches!(**s, "orgs" | "projects"))
-                .copied()
-                .chain([i.metadata.name.as_str()])
-                .collect::<Vec<_>>()
-                .join("/");
+            // As its key says (#571): an operator stops what is named here.
+            let path = match record::place::<Instance>(k) {
+                Some((Scope::Project { org, project }, name)) => format!("{org}/{project}/{name}"),
+                _ => k.as_str().to_owned(),
+            };
             let holder = RemovalHolder {
                 instance: path,
                 disks: i.spec.boot_disk.is_some() || !i.spec.disks.is_empty(),

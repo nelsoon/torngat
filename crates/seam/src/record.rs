@@ -81,6 +81,11 @@ pub trait Scoped: Serialize + DeserializeOwned {
     fn metadata(&mut self) -> &mut ObjectMeta;
 }
 
+/// The scope and the name of the record of kind `T` at `key`; `None` for a key that is not of this kind.
+pub fn place<T: Scoped>(key: &Key) -> Option<(Scope, Name)> {
+    parts(key, T::KEY)
+}
+
 /// A record in the scope and under the name of its key.
 #[derive(Debug)]
 pub struct Read<T> {
@@ -104,7 +109,7 @@ impl<T: Serialize> Read<T> {
 /// bytes that do not decode, and for a key that is not of this kind.
 pub fn read<T: Scoped>(key: &Key, bytes: &[u8]) -> Result<Read<T>, serde_json::Error> {
     let mut record: T = serde_json::from_slice(bytes)?;
-    let Some((scope, name)) = parts(key, T::KEY) else {
+    let Some((scope, name)) = place::<T>(key) else {
         return Err(serde_json::Error::custom("not a key of this kind"));
     };
     let m = record.metadata();
