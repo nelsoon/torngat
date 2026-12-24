@@ -328,7 +328,7 @@ async fn an_honest_create_and_update_of_each_kind_pass() {
             let spare = st.seam.new_uid().await.unwrap();
             let name = Name::new(named(&format!("used-{path}"))).unwrap();
             let used = json!({
-                "metadata": {"name": name, "scope": web, "uid": spare.uid()},
+                "metadata": {"name": name, "scope": web, "uid": spare.uid(), "generation": 1},
                 "spec": {"private": {"cidr": "10.0.0.0/24"}},
             });
             let key = torngat_seam::record::network_key(&web, &name).unwrap();
