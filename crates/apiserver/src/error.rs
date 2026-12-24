@@ -6,12 +6,27 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
+use torngat_api::iam::{MAX_CUSTOM_ROLES_NAMED, PermissionDenied, RoleName};
 use torngat_seam::OpError;
 use torngat_store::StoreError;
 
 /// What `Retry-After` says when nothing was done and the request may be sent again, in seconds:
 /// about an election's length when no leader is known.
 const RETRY_AFTER: &str = "1";
+
+/// The roles that hold a permission where it was asked, from the catalogue: never what the caller,
+/// or anyone, holds.
+#[derive(Debug, Default)]
+pub struct WouldDo {
+    pub predefined: Vec<RoleName>,
+    /// Those of the organization (or the platform), for a caller who belongs to it.
+    pub custom: Vec<RoleName>,
+}
+
+fn same_as(id: Option<&str>) -> String {
+    id.map(|id| format!(": role binding {id} gives the same"))
+        .unwrap_or_default()
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum ApiError {
@@ -78,9 +93,7 @@ pub enum ApiError {
     PermissionDenied {
         permission: torngat_iam::Permission,
         resource: String,
-        /// The roles that would do there, from the catalogue: never what the caller, or anyone,
-        /// holds.
-        roles: Vec<torngat_api::iam::RoleName>,
+        roles: WouldDo,
     },
     /// The caller does not belong to the organization of the path, whether it is there or not.
     #[error("only who is signed in to {0} can ask this")]
@@ -91,15 +104,16 @@ pub enum ApiError {
         "the role {role} is given only by who holds all of it: {permission} is not granted on {resource}"
     )]
     RoleNotHeld {
-        role: torngat_api::iam::RoleName,
+        /// With its owner ([`crate::role_bindings::role_as`]).
+        role: String,
         permission: torngat_iam::Permission,
         resource: String,
-        roles: Vec<torngat_api::iam::RoleName>,
+        roles: WouldDo,
     },
-    /// The same role is given to the same user, group or account there already, by the role binding
-    /// `id`.
-    #[error("{what} already exists: role binding {id} gives the same")]
-    AlreadyGiven { what: String, id: String },
+    /// The same role is given to the same user, group or account there already: by the role binding
+    /// `id`, which only a caller who may list them there is told.
+    #[error("{what} already exists{}", same_as(.id.as_deref()))]
+    AlreadyGiven { what: String, id: Option<String> },
     /// Without it, nobody could administer the organization any more: the message says why.
     #[error("{0}")]
     WouldLockOut(String),
@@ -160,9 +174,10 @@ impl ApiError {
         let (reason, metadata) = match self {
             ApiError::PrincipalInFlight => ("PRINCIPAL_IN_FLIGHT", of_request),
             ApiError::ApiBusy => ("API_BUSY", of_request),
-            ApiError::AlreadyGiven { id, .. } => {
+            ApiError::AlreadyGiven { id: Some(id), .. } => {
                 ("ROLE_ALREADY_GIVEN", json!({"role_binding": id}))
             }
+            ApiError::AlreadyGiven { id: None, .. } => ("ROLE_ALREADY_GIVEN", json!({})),
             ApiError::PermissionDenied {
                 permission,
                 resource,
@@ -174,13 +189,18 @@ impl ApiError {
                 roles,
                 ..
             } => {
-                return Some(json!({
-                    "@type": format!("{}/PermissionDenied", torngat_pki::API_NAME),
-                    "permission": permission.name(),
-                    "resource": resource,
-                    "roles": roles,
-                    "decided_by": [],
-                }));
+                let mut detail = json!(PermissionDenied {
+                    permission: permission.name().to_owned(),
+                    resource: resource.clone(),
+                    roles: roles.predefined.clone(),
+                    custom_roles: (roles.custom.iter().take(MAX_CUSTOM_ROLES_NAMED))
+                        .cloned()
+                        .collect(),
+                    more_roles: roles.custom.len() > MAX_CUSTOM_ROLES_NAMED,
+                    decided_by: Vec::new(),
+                });
+                detail["@type"] = json!(format!("{}/PermissionDenied", torngat_pki::API_NAME));
+                return Some(detail);
             }
             _ => return None,
         };

@@ -14,7 +14,9 @@ use torngat_api::iam::{
     MAX_ROLE_RECORD_LEN,
 };
 use torngat_api::tenancy::MAX_FOLDER_DEPTH;
-use torngat_iam::{Evaluator, Outcome, Permission, Principal, Roles, Undecided, User};
+use torngat_iam::{
+    CatalogueError, Evaluator, Outcome, Permission, Principal, Roles, Undecided, User,
+};
 use torngat_members::leader::{Answer, ReadIndexed};
 use torngat_store::{MAX_SET_BYTES, MAX_SET_ROWS, Precondition, Store};
 use tower::ServiceExt as _;
@@ -86,6 +88,23 @@ impl Evaluator for As {
         scope: torngat_iam::Scope<'_>,
     ) -> Result<torngat_iam::Give, Undecided> {
         self.1.may_give(facts, who, role, owner, scope)
+    }
+
+    fn with_stored(
+        &self,
+        stored: StoredRoles,
+    ) -> Result<Option<Arc<dyn Evaluator>>, CatalogueError> {
+        Ok(Some(Arc::new(Self(self.0.clone(), self.1.with(stored)?))))
+    }
+
+    fn custom_roles(
+        &self,
+        facts: &Facts,
+        who: &Who,
+        permission: Permission,
+        scope: torngat_iam::Scope<'_>,
+    ) -> Vec<torngat_api::iam::RoleName> {
+        self.1.custom_roles(facts, who, permission, scope)
     }
 
     fn damaged<'a>(&self, facts: &'a Facts) -> Vec<(&'a Node, &'a str, NotApplied)> {
@@ -574,7 +593,7 @@ async fn a_damaged_role_binding_is_passed_over_and_told() {
     e.store.shutdown().await.unwrap();
 }
 
-/// The gate loads no custom role yet: a role binding that names one, by its owner and uid, gives
+/// A role binding that names a custom role that is not there, by its owner and uid, gives
 /// nothing, also when a predefined role has its name, and changes nothing else: the other role
 /// bindings go on, a refusal is the one of somebody with none, and the log is not told, as nothing
 /// is damaged. One of an owner this version does not know gives nothing either, and is told.
@@ -830,7 +849,7 @@ fn the_load_s_worst_case_fits_its_bound() {
     let user = As::of(id, "u").0;
     let plan = Plan::new(&Who::User(user), &on, None).unwrap();
     let nodes = plan.nodes.len();
-    assert_eq!((nodes, plan.prefixes.len()), (2, 3));
+    assert_eq!((nodes, plan.prefixes.len()), (2, 4));
     let rows = MAX_ROLE_BINDINGS_PER_NODE;
     assert!(rows <= MAX_SET_ROWS);
     // The largest record that a provider can have: each text as long as it may be, of characters
@@ -877,7 +896,7 @@ fn the_load_s_worst_case_fits_its_bound() {
     assert!(stored > 2 * (MAX_CA_LEN - 100), "{stored}");
     let provider = format!("iam/orgs/{long}/providers/{long}").len() + stored;
     let providers = MAX_PROVIDERS_PER_ORGANIZATION * provider;
-    // The custom roles of the organization, which this read is to have as well (#559).
+    // The custom roles of the organization (#559).
     let role = format!("iam/orgs/{long}/roles/{long}").len() + MAX_ROLE_RECORD_LEN;
     let roles = MAX_CUSTOM_ROLES_PER_OWNER * role;
     let worst = nodes * (STATE + rows * row) + RECORD + providers + roles;
@@ -1322,5 +1341,6 @@ fn no_decision_is_kept_between_requests() {
     }
 }
 
+mod custom;
 mod grants;
 mod proof;

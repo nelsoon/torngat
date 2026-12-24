@@ -731,7 +731,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
 
   `crates/iam` holds the principal, the catalogue of permissions (`service.resource.verb`, no
   wildcard) and the evaluator, and does no I/O. The gate's evaluator is `Roles`: `decide` with the
-  predefined catalogue, which allows the administrator's key everything. A custom method that shares a
+  predefined catalogue and, for each decision, the custom roles read for it; it allows the
+  administrator's key everything. A custom method that shares a
   path (`POST {node}:<method>`) has a permission of its own; a suffix the route lists is not part of the scope.
 
   **Roles** are in the same crate. No user can sign in yet, so in this version they decide for the
@@ -775,15 +776,18 @@ Only the API writes a type's record; the controller's passes read it, whether it
   operators, for itself; no route makes one yet. It is told from a predefined role by its owner, a
   field beside the name in a grant (`role_owner`, with the role's uid), as the two can have the
   same name. A catalogue is the predefined roles, shared, and beside them the custom ones of the one
-  owner the request is about, decoded from their records. The gate loads none yet, so a grant that
-  names one gives nothing. `Permission::class` says which permissions a custom role may hold.
+  owner the request is about, decoded from their records (`iam/orgs/<org>/roles/<name>`,
+  `iam/platform/roles/<name>`): made for one decision (`Evaluator::with_stored`) and dropped with it. A
+  grant of one is written on the revision of the role's record too, and has its uid. Whoever writes a role
+  puts its owner's state key again. `Permission::class` says which permissions a custom role may hold.
 
   **What a decision reads** (`crates/apiserver/src/load.rs`) is one `Store.ReadSet` for the request,
   and nothing of it is kept for another: for the administrator's key the state keys of the
   organization and the project in the path; for a user also the role
-  bindings on each, the organization's identity providers and the project's record, or the
-  platform's state key, bindings and providers. A state, record or provider that cannot be read
-  refuses (`503`); so does a project in a folder, whose bindings nothing reads yet. Below the root,
+  bindings on each, the organization's identity providers and custom roles and the project's record, or the
+  platform's state key, bindings, providers and custom roles. A state, record or provider that cannot be read
+  refuses (`503`), and so do more than 64 custom roles, and a project in a folder, whose bindings
+  nothing reads yet. Below the root,
   that is so only for a user who belongs to it: anyone else is refused `403` whatever is there. At
   most 32 run at once in one program for users and 32 for the administrator's keys, each with 3 s
   from the wait for its turn on. The set has in it the key that the caller's check rested on (for an

@@ -28,6 +28,8 @@ use crate::{Etag, Name};
 
 /// Longest identifier of a user or a group, in bytes.
 pub const MAX_PRINCIPAL_ID_LEN: usize = 255;
+/// Most custom roles that one refusal names.
+pub const MAX_CUSTOM_ROLES_NAMED: usize = 16;
 /// Most role bindings on one node (those it inherits are not counted).
 pub const MAX_ROLE_BINDINGS_PER_NODE: usize = 256;
 /// Longest record of a role binding as stored, in bytes. One that names a user by an identifier full
@@ -698,10 +700,13 @@ pub struct PermissionDenied {
     pub resource: String,
     /// The predefined roles that hold the permission on that kind of node.
     pub roles: Vec<RoleName>,
-    /// The custom roles that do, of the organization or the platform the node is in. Left out for a
-    /// caller who does not belong to it.
+    /// The custom roles that do, of the organization or the platform the node is in, at most
+    /// [`MAX_CUSTOM_ROLES_NAMED`]. Left out for a caller who does not belong to it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_roles: Vec<RoleName>,
+    /// There are more of them than `custom_roles` names.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub more_roles: bool,
     /// The rules that refused it. Always empty in this version.
     #[serde(default)]
     pub decided_by: Vec<String>,
@@ -984,6 +989,7 @@ mod tests {
                 .map(|r| RoleName::new(r).unwrap())
                 .into(),
             custom_roles: Vec::new(),
+            more_roles: false,
             decided_by: Vec::new(),
         };
         assert_eq!(

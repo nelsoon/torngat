@@ -7,9 +7,9 @@ use torngat_iam::{Catalogue, Role};
 use super::*;
 use crate::tenancy::race_tests::{Meanwhile, change_state};
 
-const ACME: &str = "/v1/orgs/acme/roleBindings";
-const WEB: &str = "/v1/orgs/acme/projects/web/roleBindings";
-const WEB_STATE: &str = "tenancy/state/orgs/acme/projects/web";
+pub(super) const ACME: &str = "/v1/orgs/acme/roleBindings";
+pub(super) const WEB: &str = "/v1/orgs/acme/projects/web/roleBindings";
+pub(super) const WEB_STATE: &str = "tenancy/state/orgs/acme/projects/web";
 const TENANT_ROLES: [&str; 4] = ["viewer", "editor", "auditor", "admin"];
 
 fn collection(on: &Scope) -> &'static str {
@@ -17,19 +17,19 @@ fn collection(on: &Scope) -> &'static str {
 }
 
 /// A request for a role binding.
-fn give(role: &str, kind: &str, id: &str) -> Value {
+pub(super) fn give(role: &str, kind: &str, id: &str) -> Value {
     json!({"spec": {
         "role": role,
         "principal": {"kind": kind, "provider": "idp", "id": id},
     }})
 }
 
-fn parsed(body: &str) -> Value {
+pub(super) fn parsed(body: &str) -> Value {
     serde_json::from_str(body).unwrap()
 }
 
 /// The roles there are, and `granter`, who may make role bindings and holds nothing else.
-fn with_granter() -> Roles {
+pub(super) fn with_granter() -> Roles {
     let granter = Role {
         name: RoleName::new("granter").unwrap(),
         title: String::new(),
@@ -42,7 +42,7 @@ fn with_granter() -> Roles {
 
 impl Env {
     /// The ids of the role bindings stored on `on`.
-    async fn ids(&self, on: &Scope) -> Vec<String> {
+    pub(super) async fn ids(&self, on: &Scope) -> Vec<String> {
         let prefix = given_on(on, "bindings").unwrap();
         let rows = self.store.list(&prefix, None, 1000).await.unwrap();
         rows.iter().map(|(k, _)| last_segment(k).into()).collect()
@@ -349,6 +349,39 @@ async fn a_grant_made_twice_is_refused() {
     }
     assert_eq!(e.ids(&web()).await.len(), 5);
     e.store.shutdown().await.unwrap();
+}
+
+/// The refusal names the role binding there is also when that was made once the request was decided:
+/// whether the caller may list them is then decided again, not left unsaid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_grant_made_meanwhile_is_named() {
+    for by_key in [true, false] {
+        let e = Env::new().await;
+        e.grant(&web(), "admin", "pat").await;
+        // The handler's first read, after its decision.
+        let (reached, go) = e.store.pause_next_get(at(WEB_STATE));
+        let made = async {
+            reached.await.unwrap();
+            let id = e.given(&web(), "viewer", "ann").await;
+            e.moves(&web(), Vec::new()).await;
+            drop(go);
+            id
+        };
+        let body = give("viewer", "user", "ann");
+        let call = async {
+            match by_key {
+                true => e.call(Roles::default(), "POST", WEB, body).await,
+                false => e.call(e.user("pat"), "POST", WEB, body).await,
+            }
+        };
+        let ((status, _, body), id) = tokio::join!(call, made);
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        let error = &parsed(&body)["error"];
+        assert_eq!(error["status"], "ALREADY_EXISTS", "{body}");
+        let known = json!({"role_binding": id});
+        assert_eq!(error["details"][0]["metadata"], known, "{body}");
+        e.store.shutdown().await.unwrap();
+    }
 }
 
 /// I14: 256 on a node, every one stored counted, also what cannot be read and what is an earlier
