@@ -505,6 +505,9 @@ async fn a_side_of_the_api_reads_and_writes_only_its_lists() {
         ),
     ] {
         let (here, over) = forms(&store, caller, &given).await;
+        // The store gives no uid before its lead has an entry.
+        let ready = store.put(key("compute/ready"), vec![], Precondition::None);
+        ready.await.unwrap();
         for seam in [&here, &over.seam] {
             for k in under(caller.writes().allowed) {
                 // A customer's resource is written as what it is, on its key's state (#571).

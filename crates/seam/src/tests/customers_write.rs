@@ -11,6 +11,7 @@ use torngat_store::{
 use uuid::Uuid;
 
 use super::api_callers::forms;
+use super::project_end::{keep_the_log, logged_by};
 use super::{n, open, refused};
 use crate::record::{image_key, instance_key, network_key, volume_key};
 use crate::{Caller, Seam};
@@ -162,6 +163,8 @@ async fn the_other_callers_make_uids_of_their_own() {
         let first = here.new_uid().await.unwrap().uid();
         assert_ne!(here.new_uid().await.unwrap().uid(), first, "{caller:?}");
     }
+    // The store gives no uid before its lead has an entry.
+    kinds()[0].stored(&store, "first").await;
     let customers = Seam::serving(store.clone(), None).of_caller(Caller::Tenant);
     let first = customers.new_uid().await.unwrap().uid();
     assert_eq!(customers.new_uid().await.unwrap().uid(), first);
@@ -279,5 +282,58 @@ async fn a_write_on_a_guessed_revision_is_never_sent() {
         assert_eq!(store.op_counts().1, before, "nothing was sent");
     }
     drop(over);
+    store.shutdown().await.unwrap();
+}
+
+/// A write on a revision that this replica did not have when the rule read its own copy is compared
+/// with what the leader has at it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_on_a_revision_that_came_meanwhile_is_compared_with_it() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let customers = Seam::serving(store.clone(), None).of_caller(Caller::Tenant);
+    for kind in &kinds() {
+        for honest in [true, false] {
+            let (uid, revision) = kind.stored(&store, "a").await;
+            let key = kind.key("a");
+            let (asked, answer) = store.pause_next_get(key.clone());
+            let (seam, at) = (customers.clone(), key.clone());
+            let says = if honest { uid } else { Uuid::now_v7() };
+            let value = kind.record("a", says, json!({}));
+            let next = Precondition::Revision(revision + 1);
+            let write = tokio::spawn(async move { seam.put(at, value, next).await });
+            asked.await.unwrap();
+            let theirs = kind.record("a", uid, json!({"labels": {"x": "y"}}));
+            let put = store.put(key, theirs, Precondition::None).await;
+            assert_eq!(put.unwrap(), revision + 1);
+            answer.send(()).unwrap();
+            let written = write.await.unwrap();
+            assert_eq!(written.is_ok(), honest, "{written:?}");
+            assert_eq!(refused(written), !honest);
+        }
+    }
+    store.shutdown().await.unwrap();
+}
+
+/// A create with a uid that was not given is logged as the other refusals are: its key and the part of
+/// the rule, not the uid.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_uid_is_logged_with_its_key() {
+    keep_the_log();
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let customers = Seam::serving(store.clone(), None).of_caller(Caller::Tenant);
+    for kind in &kinds() {
+        let (uid, _) = kind.stored(&store, "theirs").await;
+        assert!(not_issued(&kind.make(&customers, "forged-uid", uid).await));
+        let key = kind.key("forged-uid");
+        let lines = logged_by("customers_write", key.as_str());
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("WARN") && lines[0].contains("\"uid\""),
+            "{lines:?}"
+        );
+        assert!(!lines[0].contains(&uid.to_string()), "{lines:?}");
+    }
     store.shutdown().await.unwrap();
 }

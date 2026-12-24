@@ -119,8 +119,9 @@ pub const UID_KEPT: Duration = Duration::from_secs(600);
 /// and each uid tried has a chance of an end that is in use: this bounds how many are.
 pub const UIDS_A_SECOND: usize = 50;
 
-/// How long one waits at most for its turn among [`UIDS_A_SECOND`]; past it, it is refused.
-pub const UID_WAIT: Duration = Duration::from_secs(5);
+/// How many may wait for their turn among [`UIDS_A_SECOND`]: about 5 seconds for the last of them.
+/// One more is refused.
+pub const UIDS_WAITED_FOR: usize = 5 * UIDS_A_SECOND;
 
 /// The bounds of one caller's connections, which its server refuses past and its client queues at.
 /// Zero: of a call that is not on the caller's list.

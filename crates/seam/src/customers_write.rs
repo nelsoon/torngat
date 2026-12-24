@@ -113,23 +113,38 @@ impl Seam {
         h: &Here,
         writes: Vec<Written<'_>>,
     ) -> Result<Spent, StoreError> {
-        let mut uids = Vec::new();
+        let (mut uids, mut first) = (Vec::new(), None);
         if self.caller == Caller::Tenant {
             for w in writes {
                 if RECORDS.holds_key(w.key.as_str()) {
-                    uids.extend(new_uid_of(&h.store, w).await?);
+                    let key = w.key;
+                    if let Some(uid) = new_uid_of(&h.store, w).await? {
+                        uids.push(uid);
+                        first.get_or_insert(key);
+                    }
                 }
             }
         }
-        h.issued.spend(&h.store, &uids)
+        let spent = h.issued.spend(&h.store, &uids);
+        if let (Err(StoreError::UidNotIssued), Some(key)) = (&spent, first) {
+            log_refusal(key, "uid");
+        }
+        spent
     }
+}
+
+/// One line for a write that is refused: its key (the first it makes, of several) and the part of the
+/// rule it broke, never what it puts.
+fn log_refusal(key: &Key, why: &str) {
+    let key = key.as_str();
+    tracing::warn!(key, why, "a write of the customers' API was refused");
 }
 
 /// The uid that `w` makes a record with; `None` for a write that makes none and passes the rule.
 async fn new_uid_of(store: &Store, w: Written<'_>) -> Result<Option<Uuid>, StoreError> {
     let refused = |why: &str| {
         let key = w.key.as_str();
-        tracing::warn!(key, why, "a write of the customers' API was refused");
+        log_refusal(w.key, why);
         Err(StoreError::Refused(format!(
             "the customers' API may not write {key} so: {why}"
         )))

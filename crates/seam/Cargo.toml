@@ -50,7 +50,7 @@ torngat-uploads = { path = "../uploads" }
 [dev-dependencies]
 tempfile = "3.4"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
-tokio = { version = "1.35", features = ["rt-multi-thread", "macros", "time", "io-util"] }
+tokio = { version = "1.35", features = ["rt-multi-thread", "macros", "time", "test-util", "io-util"] }
 torngat-store = { path = "../store", features = ["test-util"] }
 # Its own tests run the handle's second form over a socket (`testing`).
 torngat-seam = { path = ".", features = ["test-util"] }

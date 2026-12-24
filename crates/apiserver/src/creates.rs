@@ -72,13 +72,23 @@ pub(crate) async fn with_new_uid<T, F>(
 where
     F: Future<Output = Result<T, ApiError>>,
 {
-    let uid = st.seam.new_uid().await?;
+    let uid = st.seam.new_uid().await.map_err(no_uid)?;
     match make(uid.clone()).await {
-        Err(ApiError::UidNotIssued) => {
+        Err(ApiError::NoUid) => {
             uid.used();
-            make(st.seam.fresh_uid().await?).await
+            make(st.seam.fresh_uid().await.map_err(no_uid)?).await
         }
         made => made,
+    }
+}
+
+/// Why no uid was given. Asking for one changes nothing, so when no answer came nothing was done.
+fn no_uid(e: StoreError) -> ApiError {
+    match e {
+        StoreError::Unavailable | StoreError::NotLeader { .. } | StoreError::Closed => {
+            ApiError::NoUid
+        }
+        e => e.into(),
     }
 }
 

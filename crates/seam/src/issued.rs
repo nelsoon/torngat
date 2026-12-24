@@ -8,26 +8,44 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use torngat_store::{LeadToken, Store, StoreError};
 use uuid::Uuid;
 
-use crate::bounds::{UID_KEPT, UID_WAIT, UIDS_A_SECOND, UIDS_UNSPENT};
+use crate::bounds::{UID_KEPT, UIDS_A_SECOND, UIDS_UNSPENT, UIDS_WAITED_FOR};
 
 fn locked<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// The uids given to one caller and not used yet, each with the time it was given.
-#[derive(Debug, Default)]
-pub(crate) struct Issued(Mutex<Set>);
+#[derive(Debug)]
+pub(crate) struct Issued {
+    set: Mutex<Set>,
+    /// Those who wait for a turn, in the order they came. Only the first of them takes one, once it is
+    /// time: a caller that leaves before holds nobody back.
+    line: tokio::sync::Mutex<()>,
+    /// The places in the line.
+    places: Semaphore,
+}
+
+impl Default for Issued {
+    fn default() -> Self {
+        Self {
+            set: Mutex::default(),
+            line: tokio::sync::Mutex::default(),
+            places: Semaphore::new(UIDS_WAITED_FOR),
+        }
+    }
+}
 
 #[derive(Debug, Default)]
 struct Set {
     /// The lead they were given in: another one's are not known.
     lead: Option<LeadToken>,
     unspent: HashMap<Uuid, Instant>,
-    /// When the last [`UIDS_A_SECOND`] were given, or are to be, the oldest first.
+    /// When the last [`UIDS_A_SECOND`] were given, the oldest first.
     turns: VecDeque<Instant>,
 }
 
@@ -39,19 +57,19 @@ pub(crate) struct Spent {
 }
 
 impl Set {
-    /// When the next uid may be given; `None` when that is too far away.
-    fn turn(&mut self, now: Instant) -> Option<Instant> {
+    /// When the next uid may be given.
+    fn turn(&self, now: Instant) -> Instant {
         let full = self.turns.len() >= UIDS_A_SECOND;
         let oldest = self.turns.front().filter(|_| full);
-        let at = oldest.map_or(now, |t| now.max(*t + Duration::from_secs(1)));
-        if at > now + UID_WAIT {
-            return None;
-        }
-        if full {
+        oldest.map_or(now, |t| now.max(*t + Duration::from_secs(1)))
+    }
+
+    /// Notes that one is given `at`.
+    fn book(&mut self, at: Instant) {
+        if self.turns.len() >= UIDS_A_SECOND {
             self.turns.pop_front();
         }
         self.turns.push_back(at);
-        Some(at)
     }
 
     /// Forgets the uids of another lead and those kept too long.
@@ -101,17 +119,36 @@ impl Set {
 }
 
 impl Issued {
-    /// A uid, once its turn has come ([`UIDS_A_SECOND`]).
+    /// Waits for a turn ([`UIDS_A_SECOND`]) and takes it; `false`, at once, when too many wait.
+    async fn turn(&self) -> bool {
+        let set = || locked(&self.set);
+        let _first = match self.line.try_lock() {
+            Ok(first) => first,
+            Err(_) => {
+                let Ok(_place) = self.places.try_acquire() else {
+                    return false;
+                };
+                self.line.lock().await
+            }
+        };
+        let at = set().turn(Instant::now());
+        tokio::time::sleep_until(at).await;
+        set().book(Instant::now());
+        true
+    }
+
+    /// A uid, once its turn has come.
     pub(crate) async fn issue(&self, store: &Store) -> Result<Uuid, StoreError> {
         let full = |why| {
             tracing::warn!(why, "no uid was given to the customers' API");
             StoreError::Unavailable
         };
         store.lead_token()?;
-        let turn = locked(&self.0).turn(Instant::now());
-        tokio::time::sleep_until(turn.ok_or_else(|| full("too many are asked for"))?).await;
+        if !self.turn().await {
+            return Err(full("too many are asked for"));
+        }
         let lead = store.lead_token()?;
-        let uid = locked(&self.0).issue(lead, Instant::now());
+        let uid = locked(&self.set).issue(lead, Instant::now());
         uid.ok_or_else(|| full("too many are not used yet"))
     }
 
@@ -120,7 +157,7 @@ impl Issued {
         if uids.is_empty() {
             return Ok(Spent::default());
         }
-        locked(&self.0).spend(store.lead_token()?, Instant::now(), uids)
+        locked(&self.set).spend(store.lead_token()?, Instant::now(), uids)
     }
 
     /// Gives back what a write used, by its answer: only when the store says that a condition failed,
@@ -128,7 +165,7 @@ impl Issued {
     pub(crate) fn settle(&self, spent: Spent, answer: &Result<u64, StoreError>) {
         use StoreError::{ConditionFailed, PreconditionFailed};
         if let Err(ConditionFailed { .. } | PreconditionFailed { .. }) = answer {
-            locked(&self.0).give_back(spent);
+            locked(&self.set).give_back(spent);
         }
     }
 }
@@ -195,6 +232,8 @@ impl Drop for Given {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+    use tokio::task::JoinSet;
+
     use super::*;
 
     const SECOND: Duration = Duration::from_secs(1);
@@ -256,37 +295,65 @@ mod tests {
             LeadToken::from_parts(1, 1),
             Instant::now(),
         );
-        let uid = locked(&issued.0).issue(lead, now).unwrap();
+        let uid = locked(&issued.set).issue(lead, now).unwrap();
         let refused = StoreError::ConditionFailed { failed: Vec::new() };
         for (answer, known) in [
             (Err(StoreError::PreconditionFailed { current: None }), true),
             (Err(refused), true),
             (Err(StoreError::Unavailable), false),
         ] {
-            let spent = locked(&issued.0).spend(lead, now, &[uid]).unwrap();
+            let spent = locked(&issued.set).spend(lead, now, &[uid]).unwrap();
             issued.settle(spent, &answer);
-            assert_eq!(locked(&issued.0).unspent.contains_key(&uid), known);
+            assert_eq!(locked(&issued.set).unspent.contains_key(&uid), known);
         }
-        let uid = locked(&issued.0).issue(lead, now).unwrap();
-        let spent = locked(&issued.0).spend(lead, now, &[uid]).unwrap();
+        let uid = locked(&issued.set).issue(lead, now).unwrap();
+        let spent = locked(&issued.set).spend(lead, now, &[uid]).unwrap();
         issued.settle(spent, &Ok(1));
-        assert!(locked(&issued.0).unspent.is_empty());
+        assert!(locked(&issued.set).unspent.is_empty());
     }
 
-    /// At most [`UIDS_A_SECOND`] in any second: those after them wait for their turn, and one whose turn
-    /// is too far away is refused and takes none.
-    #[test]
-    fn uids_are_given_at_a_bounded_rate() {
-        let (mut set, now) = (Set::default(), Instant::now());
-        let mut turns = Vec::new();
-        while let Some(at) = set.turn(now) {
-            turns.push(at);
+    /// `n` callers that ask for a turn, in this order; each one's place in it and when its turn came,
+    /// counted from `since`.
+    fn asking(
+        issued: &Arc<Issued>,
+        since: Instant,
+        n: usize,
+    ) -> JoinSet<(usize, Option<Duration>)> {
+        let ask = |i| {
+            let issued = issued.clone();
+            async move { (i, issued.turn().await.then(|| since.elapsed())) }
+        };
+        (0..n).map(ask).collect()
+    }
+
+    /// At most [`UIDS_A_SECOND`] in any second: those after them wait for their turn, in the order they
+    /// came, and one more than may wait is refused at once.
+    #[tokio::test(start_paused = true)]
+    async fn uids_are_given_at_a_bounded_rate() {
+        let (issued, start) = (Arc::new(Issued::default()), Instant::now());
+        // The first in the line is not among those who wait for a place at its head.
+        let most = UIDS_A_SECOND + 1 + UIDS_WAITED_FOR;
+        for (i, at) in asking(&issued, start, most + 1).join_all().await {
+            let then = SECOND * (i / UIDS_A_SECOND) as u32;
+            assert_eq!(at, (i < most).then_some(then), "{i}");
         }
-        let seconds = UID_WAIT.as_secs() as usize + 1;
-        assert_eq!(turns.len(), seconds * UIDS_A_SECOND);
-        for (i, at) in turns.iter().enumerate() {
-            assert_eq!(*at, now + SECOND * (i / UIDS_A_SECOND) as u32);
+        let next = asking(&issued, start, 1).join_all().await;
+        assert_eq!(next, [(0, Some(6 * SECOND))]);
+    }
+
+    /// Callers that leave while they wait take no turn: the one after them has the next.
+    #[tokio::test(start_paused = true)]
+    async fn those_who_leave_the_line_hold_nobody_back() {
+        let (issued, start) = (Arc::new(Issued::default()), Instant::now());
+        let first = asking(&issued, start, UIDS_A_SECOND).join_all().await;
+        assert!(first.iter().all(|(_, at)| *at == Some(Duration::ZERO)));
+        for _ in 0..2 {
+            let mut waiting = asking(&issued, start, UIDS_WAITED_FOR);
+            tokio::time::sleep(SECOND / 4).await;
+            assert!(waiting.try_join_next().is_none());
+            waiting.shutdown().await;
         }
-        assert_eq!(set.turn(now + SECOND), Some(now + UID_WAIT + SECOND));
+        let next = asking(&issued, start, 1).join_all().await;
+        assert_eq!(next, [(0, Some(SECOND))]);
     }
 }
