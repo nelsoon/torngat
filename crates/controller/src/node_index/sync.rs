@@ -15,9 +15,11 @@
 //!   it opens one, and the comparison removes what is not wanted there. A kind the index cannot
 //!   read for a node (an object that does not decode) keeps what was placed: nothing of it is
 //!   sent, and nothing of it is taken as gone.
-//! - **Revisions that never go back.** An object is sent at its key's revision, except the two
-//!   single objects (the networks, the image settings while not stored), sent at the revision at
-//!   which their content was last seen to change. When a node lists an object at a revision above
+//! - **Revisions that never go back.** An object is sent at its key's revision, except the
+//!   single objects made of several records (the networks, the roles, the freezes, the list of
+//!   controllers, the image settings while not stored), sent at the revision at which their
+//!   content was last seen to change, or at the build's once the index was built again
+//!   ([`State::rebuilt`]). When a node lists an object at a revision above
 //!   the one it would be sent at, but not above the index's revision and not below the object's
 //!   own (an earlier process sent it so), that revision is kept for it: the object has not changed
 //!   since (any change since would have a higher revision), so nothing is sent and the digests
@@ -187,8 +189,8 @@ pub(crate) struct SyncSide {
     networks: HashMap<Name, (Bytes, u64)>,
     /// Each node's roles object as last computed, with its revision (as the networks').
     roles: HashMap<Name, (Bytes, u64)>,
-    /// What each node is told of the freezes as last computed, with its revision: its own, as the
-    /// networks', and never one a node lists ([`NodeIndex::open_stream`]).
+    /// What each node is told of the freezes as last computed, with its revision (as the
+    /// networks').
     holds: HashMap<Name, (Bytes, u64)>,
     /// The cluster uid and this controller's Raft id, for what nodes are told of their membership
     /// of the store ([`World::member_of`]); `None`: nothing is (a controller started without them).
@@ -544,25 +546,18 @@ impl State {
         }
     }
 
-    /// The node lists its freezes at a revision above the one it would be sent: they are at the
-    /// index's from now on, whatever the node holds (see [`NodeIndex::open_stream`]).
-    fn holds_above(&mut self, node: &Name, inventory: &[Held]) {
-        let top = self.world.top;
-        let placed = self.sync.placed.get_mut(node);
-        let (Some(p), Some((_, own))) = (
-            placed.and_then(|p| p.get_mut(&HOLDS)),
-            self.sync.holds.get_mut(node),
-        ) else {
-            return;
-        };
-        let above = |h: &Held| h.kind == PKind::Holds as i32 && h.revision > p.sent;
-        if inventory.iter().any(above) {
-            *own = top;
-            *p = Placed {
-                row: top,
-                sent: top,
-            };
-        }
+    /// The index was built again, as `world`. What each node is told at a revision of the index's
+    /// own (its networks, its roles, its freezes, the list of controllers) is forgotten as last
+    /// computed, so that it is sent again at the build's revision. The index did not see what
+    /// happened since it lost its watch: content that changed and changed back looks unchanged,
+    /// and would keep a revision below that of the change between, which a node may have taken
+    /// from another controller and would then keep for good (#663).
+    pub(super) fn rebuilt(&mut self, world: World) {
+        self.world = world;
+        self.sync.networks.clear();
+        self.sync.roles.clear();
+        self.sync.holds.clear();
+        self.sync.controller_list = None;
     }
 
     /// After a build, or a change that may touch every node: every node the index follows (with
@@ -692,10 +687,7 @@ impl NodeIndex {
     ///
     /// In the same history, an object the node lists above the revision it would be sent at, but
     /// not above the index's revision nor below the object's own (as an earlier process sent it,
-    /// see the module docs), is kept at the node's revision. Never the freezes: their revision is
-    /// each controller's own count of their changes, so one above this controller's may be of a
-    /// freeze, or a lift, that came and went while the index was rebuilt. They move to the index's
-    /// revision, and are sent again.
+    /// see the module docs), is kept at the node's revision.
     pub(crate) fn open_stream(
         &self,
         node: &crate::identity::Caller,
@@ -730,9 +722,6 @@ impl NodeIndex {
         } = st.track(node, counters);
         let top = st.world.top;
         let mut adopted = 0u64;
-        if !rebase {
-            st.holds_above(node, inventory);
-        }
         if !rebase && let Some(placed) = st.sync.placed.get_mut(node) {
             for h in inventory {
                 let Some(kind) = torngat_proto::sync::known_kind(h.kind) else {

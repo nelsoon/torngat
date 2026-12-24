@@ -2871,7 +2871,7 @@ async fn run(
                 let mut st = shared.write();
                 let history_replaced =
                     st.world.history.is_some() && st.world.history != world.history;
-                st.world = world;
+                st.rebuilt(world);
                 shared.publish_writes(&st.world);
                 if history_replaced {
                     st.end_all();
