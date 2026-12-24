@@ -40,9 +40,7 @@ use torngat_api::Name;
 use torngat_api::node::{MemberKind, MemberState};
 use torngat_store::{Condition, Key, KeyError, NodeId, Prefix, Store};
 
-use crate::author::{self, Author};
-use crate::proved::{self, PutError};
-use crate::{ATTEMPTS, FormatError, MemberError, bad_form, decode, format_error, record_key};
+use crate::{ATTEMPTS, FormatError, MemberError, bad_form, decode, format_error, record_key, swap};
 
 /// The format version of a mark, of an administrator key or of nobody.
 pub const MARK_VERSION: u32 = 1;
@@ -220,12 +218,9 @@ async fn mark_while(
             let stored = decode_mark(&v.value).map_err(bad_form(WHAT, key.as_str()))?;
             return Ok((stored, false));
         }
-        match proved::put(store, key.clone(), value.clone(), None, proof).await {
-            Ok(()) => return Ok((m.clone(), true)),
-            // Another writer was first: its mark is read at the next attempt.
-            Err(PutError::Changed) => {}
-            Err(PutError::ProofMoved) => return Err(MemberError::ProofMoved),
-            Err(PutError::Store(e)) => return Err(e.into()),
+        // Else another writer was first: its mark is read at the next attempt.
+        if swap(store, &key, value.clone(), None, proof).await? {
+            return Ok((m.clone(), true));
         }
     }
     Err(MemberError::Contended)
@@ -299,12 +294,9 @@ async fn clear_report_time(
             meta.insert("update_time".into(), rfc3339(now).into());
         }
         let value = serde_json::to_vec(&record).map_err(unreadable)?;
-        match proved::put(store, key.clone(), value, Some(v.revision), proof).await {
-            Ok(()) => return Ok(Some(ahead)),
-            // Written meanwhile (a registration): read again.
-            Err(PutError::Changed) => {}
-            Err(PutError::ProofMoved) => return Err(MemberError::ProofMoved),
-            Err(PutError::Store(e)) => return Err(e.into()),
+        // Else it was written meanwhile (a registration): read again.
+        if swap(store, &key, value, Some(v.revision), proof).await? {
+            return Ok(Some(ahead));
         }
     }
     Err(MemberError::Contended)

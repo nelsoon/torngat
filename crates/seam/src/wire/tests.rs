@@ -1312,6 +1312,10 @@ mod members {
     /// and none, one key and four, a stored level, and each answer, done or refused.
     #[test]
     fn every_member_operation_s_arguments_and_answers_cross_as_themselves() {
+        let absent = || Condition::Absent {
+            key: super::key("a"),
+        };
+        let proof = || Proof::new(vec![absent()]);
         let address: SocketAddr = "10.0.0.5:7445".parse().expect("address");
         for r in [
             record(None, None),
@@ -1350,8 +1354,6 @@ mod members {
                         by,
                         drop_report_time,
                     };
-                    let at = super::key("a");
-                    let proof = || Proof::new(vec![Condition::Absent { key: at.clone() }]);
                     let sent = (n("n2"), 5u64, ending.clone(), proof());
                     let (node, id, back, held) = round(sent);
                     assert_eq!((node, id), (n("n2"), 5));
@@ -1367,10 +1369,11 @@ mod members {
             assert_eq!(round((keys.clone(), 11u64)), (keys, 11));
         }
         for kind in [MemberKind::Controller, MemberKind::NonVoting] {
-            assert_eq!(round((n("n3"), kind)), (n("n3"), kind));
-            assert_eq!(round((4u64, kind)), (4, kind));
+            assert_eq!(round((n("n3"), kind, proof())), (n("n3"), kind, proof()));
+            assert_eq!(round((4u64, kind, proof())), (4, kind, proof()));
         }
-        assert_eq!(round((4u64, address)), (4, address));
+        assert_eq!(round((4u64, address, proof())), (4, address, proof()));
+        assert_eq!(round((4u64, proof())), (4, proof()));
         for (year, release, hold) in [(2026, 1, false), (0, 999, true), (9999, 1, true)] {
             let s = Stored {
                 level: Level::new(year, release).expect("level"),
@@ -1415,26 +1418,52 @@ mod members {
                 nanos,
             })
         };
+        let unproved = || Some(v1::Proof::default());
         // Requests.
         for (node, kind) in [("n1", 0), ("n1", 3), ("Not A Name", 1)] {
             let m = v1::MemberCreateRequest {
                 node: node.into(),
                 kind,
+                proof: unproved(),
             };
-            assert!(refused_as::<(Name, MemberKind)>(m), "{node} {kind}");
+            assert!(refused_as::<(Name, MemberKind, Proof)>(m), "{node} {kind}");
         }
         for kind in [0, -1, 3] {
-            assert!(refused_as::<(u64, MemberKind)>(v1::MemberKindRequest {
+            let proof = unproved();
+            let m = v1::MemberKindRequest { id: 1, kind, proof };
+            assert!(refused_as::<(u64, MemberKind, Proof)>(m));
+        }
+        // Without the field, which is never taken for no condition.
+        for proof in [unproved(), None] {
+            let ok = proof.is_some();
+            let m = v1::MemberCreateRequest {
+                node: "n1".into(),
+                kind: 1,
+                proof: proof.clone(),
+            };
+            assert_eq!(<(Name, MemberKind, Proof)>::from_wire(m).is_ok(), ok);
+            let m = v1::MemberKindRequest {
                 id: 1,
-                kind
-            }));
+                kind: 1,
+                proof: proof.clone(),
+            };
+            assert_eq!(<(u64, MemberKind, Proof)>::from_wire(m).is_ok(), ok);
+            let m = v1::MemberAddressRequest {
+                id: 1,
+                address: "10.0.0.1:7445".into(),
+                proof: proof.clone(),
+            };
+            assert_eq!(<(u64, SocketAddr, Proof)>::from_wire(m).is_ok(), ok);
+            let m = v1::MemberRequest { id: 1, proof };
+            assert_eq!(<(u64, Proof)>::from_wire(m).is_ok(), ok);
         }
         for address in ["", "10.0.0.1", "x:7445", "10.0.0.1:99999"] {
             let m = v1::MemberAddressRequest {
                 id: 1,
                 address: address.into(),
+                proof: unproved(),
             };
-            assert!(refused_as::<(u64, SocketAddr)>(m), "{address}");
+            assert!(refused_as::<(u64, SocketAddr, Proof)>(m), "{address}");
         }
         let end = v1::MemberEndWaitRequest {
             node: "n1".into(),

@@ -2227,6 +2227,77 @@ async fn a_member_operation_s_proof_crosses_the_socket_as_the_handle_takes_it() 
     s.stop().await;
 }
 
+/// The same for the four operations that make a member record follow its node's roles (#556).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_following_operation_s_proof_crosses_the_socket_as_the_handle_takes_it() {
+    let s = serve(With::default()).await;
+    let c = s.client().await;
+    let h = Seam::serving(s.store.clone(), None);
+    m::prepare(&s.store).await;
+    m::standby(&s.store, "n1", "file").await;
+    m::standby(&s.store, "n2", "file").await;
+    m::set_node(
+        &s.store,
+        "n4",
+        json!(["controller"]),
+        "active",
+        Some(m::ADDRESS),
+    )
+    .await;
+    m::enroll(&s.store, "n4", "tpm").await;
+    let standby = MemberKind::NonVoting;
+    let adding = m::record(&s.store, "n2", standby, MemberState::Adding).await;
+    // Its node is gone.
+    let unwanted = m::record(&s.store, "n3", standby, MemberState::Ready).await;
+    let ready = m::record(&s.store, "n4", standby, MemberState::Ready).await;
+    let address = m::ADDRESS.parse().unwrap();
+    let absent = |keys: &[String]| {
+        let absent = |k: &String| torngat_store::Condition::Absent { key: key(k) };
+        crate::Proof::new(keys.iter().map(absent).collect())
+    };
+    let many = |count| -> Vec<_> { (0..count).map(|i| format!("iam/platform/{i}")).collect() };
+    let n1 = n("n1");
+    for (keys, want) in [
+        (vec!["platform/nodes/n1".to_owned()], "Err(ProofMoved)"),
+        (vec!["keys/platform".into()], "Err(Store(Refused("),
+        (many(16), "Err(Internal(\"a proof of 16 conditions"),
+    ] {
+        let created = alike(
+            None,
+            c.member_create(&n1, standby, absent(&keys)),
+            h.member_create(&n1, standby, absent(&keys)),
+        );
+        let marked = alike(
+            None,
+            c.member_mark_removing(unwanted, standby, absent(&keys)),
+            h.member_mark_removing(unwanted, standby, absent(&keys)),
+        );
+        let addressed = alike(
+            None,
+            c.member_set_address(adding, address, absent(&keys)),
+            h.member_set_address(adding, address, absent(&keys)),
+        );
+        let made = alike(
+            None,
+            c.member_make_controller(ready, absent(&keys)),
+            h.member_make_controller(ready, absent(&keys)),
+        );
+        for shown in [created.await, marked.await, addressed.await, made.await] {
+            assert!(shown.starts_with(want), "{shown}");
+        }
+    }
+    let most = || absent(&many(15));
+    c.member_create(&n1, standby, most()).await.unwrap();
+    let r = c.member_mark_removing(unwanted, standby, most()).await;
+    assert_eq!(r.unwrap().state, MemberState::Removing);
+    let r = c.member_set_address(adding, address, most()).await;
+    assert_eq!(r.unwrap().address, Some(address));
+    let r = c.member_make_controller(ready, most()).await;
+    assert_eq!(r.unwrap().kind, MemberKind::Controller);
+    assert_eq!(c.fault(), None);
+    s.stop().await;
+}
+
 /// `Project.End` across the socket gives what the handle gives (a project not there, one that is
 /// none, one ended), and is one at a time on the server: a second, of another project, asked while
 /// one runs is answered `conflict` and writes nothing, also once the first one's caller went away;
@@ -2988,7 +3059,7 @@ async fn the_member_operations_cross_the_socket_as_the_handle_gives_them() {
     // Members.Create.
     m::standby(store, "n1", "tpm").await;
     let id = c
-        .member_create(&n("n1"), MemberKind::NonVoting)
+        .member_create(&n("n1"), MemberKind::NonVoting, crate::Proof::default())
         .await
         .unwrap();
     let (current, made) = m::current(store, "n1").await.unwrap();
@@ -3002,7 +3073,10 @@ async fn the_member_operations_cross_the_socket_as_the_handle_gives_them() {
     let other = m::addr("10.0.0.8:7445");
     let roles = json!(["standby-controller"]);
     m::set_node(store, "n1", roles.clone(), "active", Some("10.0.0.8:7445")).await;
-    let r = c.member_set_address(id, other).await.unwrap();
+    let r = c
+        .member_set_address(id, other, crate::Proof::default())
+        .await
+        .unwrap();
     assert_eq!(r.address, Some(other));
     assert_eq!(r, stored(store, id).await);
     // Members.MakeController, its node holding `controller`.
@@ -3015,7 +3089,10 @@ async fn the_member_operations_cross_the_socket_as_the_handle_gives_them() {
         Some("10.0.0.8:7445"),
     )
     .await;
-    let r = c.member_make_controller(id).await.unwrap();
+    let r = c
+        .member_make_controller(id, crate::Proof::default())
+        .await
+        .unwrap();
     assert_eq!(
         (r.kind, r.state),
         (MemberKind::Controller, MemberState::Learner)
@@ -3024,7 +3101,7 @@ async fn the_member_operations_cross_the_socket_as_the_handle_gives_them() {
     // Members.MarkRemoving, its node holding the standby's role again.
     m::set_node(store, "n1", roles.clone(), "active", Some("10.0.0.8:7445")).await;
     let r = c
-        .member_mark_removing(id, MemberKind::Controller)
+        .member_mark_removing(id, MemberKind::Controller, crate::Proof::default())
         .await
         .unwrap();
     assert_eq!(r.state, MemberState::Removing);
@@ -3106,8 +3183,8 @@ async fn every_refusal_of_a_member_operation_crosses_the_socket_as_itself() {
     check(
         alike(
             None,
-            c.member_create(&n("x1"), MemberKind::NonVoting),
-            h.member_create(&n("x1"), MemberKind::NonVoting),
+            c.member_create(&n("x1"), MemberKind::NonVoting, crate::Proof::default()),
+            h.member_create(&n("x1"), MemberKind::NonVoting, crate::Proof::default()),
         )
         .await,
         "Conflict",
@@ -3116,8 +3193,8 @@ async fn every_refusal_of_a_member_operation_crosses_the_socket_as_itself() {
     check(
         alike(
             None,
-            c.member_create(&n("n4"), MemberKind::NonVoting),
-            h.member_create(&n("n4"), MemberKind::NonVoting),
+            c.member_create(&n("n4"), MemberKind::NonVoting, crate::Proof::default()),
+            h.member_create(&n("n4"), MemberKind::NonVoting, crate::Proof::default()),
         )
         .await,
         "Refused",
@@ -3127,8 +3204,8 @@ async fn every_refusal_of_a_member_operation_crosses_the_socket_as_itself() {
     check(
         alike(
             None,
-            c.member_create(&n("n1"), MemberKind::NonVoting),
-            h.member_create(&n("n1"), MemberKind::NonVoting),
+            c.member_create(&n("n1"), MemberKind::NonVoting, crate::Proof::default()),
+            h.member_create(&n("n1"), MemberKind::NonVoting, crate::Proof::default()),
         )
         .await,
         "Member(AlreadyMember",
@@ -3138,8 +3215,8 @@ async fn every_refusal_of_a_member_operation_crosses_the_socket_as_itself() {
     check(
         alike(
             None,
-            c.member_mark_removing(standby, MemberKind::NonVoting),
-            h.member_mark_removing(standby, MemberKind::NonVoting),
+            c.member_mark_removing(standby, MemberKind::NonVoting, crate::Proof::default()),
+            h.member_mark_removing(standby, MemberKind::NonVoting, crate::Proof::default()),
         )
         .await,
         "Conflict",
@@ -3147,8 +3224,8 @@ async fn every_refusal_of_a_member_operation_crosses_the_socket_as_itself() {
     check(
         alike(
             None,
-            c.member_mark_removing(99, MemberKind::NonVoting),
-            h.member_mark_removing(99, MemberKind::NonVoting),
+            c.member_mark_removing(99, MemberKind::NonVoting, crate::Proof::default()),
+            h.member_mark_removing(99, MemberKind::NonVoting, crate::Proof::default()),
         )
         .await,
         "Member(NoRecord(99",
@@ -3158,8 +3235,8 @@ async fn every_refusal_of_a_member_operation_crosses_the_socket_as_itself() {
     check(
         alike(
             None,
-            c.member_mark_removing(controller, MemberKind::NonVoting),
-            h.member_mark_removing(controller, MemberKind::NonVoting),
+            c.member_mark_removing(controller, MemberKind::NonVoting, crate::Proof::default()),
+            h.member_mark_removing(controller, MemberKind::NonVoting, crate::Proof::default()),
         )
         .await,
         "Member(State",
@@ -3189,8 +3266,8 @@ async fn every_refusal_of_a_member_operation_crosses_the_socket_as_itself() {
     check(
         alike(
             None,
-            c.member_set_address(standby, other),
-            h.member_set_address(standby, other),
+            c.member_set_address(standby, other, crate::Proof::default()),
+            h.member_set_address(standby, other, crate::Proof::default()),
         )
         .await,
         "Conflict",
@@ -3199,8 +3276,8 @@ async fn every_refusal_of_a_member_operation_crosses_the_socket_as_itself() {
     check(
         alike(
             None,
-            c.member_set_address(standby, other),
-            h.member_set_address(standby, other),
+            c.member_set_address(standby, other, crate::Proof::default()),
+            h.member_set_address(standby, other, crate::Proof::default()),
         )
         .await,
         "Member(AddressFixed",
@@ -3210,8 +3287,8 @@ async fn every_refusal_of_a_member_operation_crosses_the_socket_as_itself() {
     check(
         alike(
             None,
-            c.member_make_controller(standby),
-            h.member_make_controller(standby),
+            c.member_make_controller(standby, crate::Proof::default()),
+            h.member_make_controller(standby, crate::Proof::default()),
         )
         .await,
         "Conflict",
@@ -3228,8 +3305,8 @@ async fn every_refusal_of_a_member_operation_crosses_the_socket_as_itself() {
     check(
         alike(
             None,
-            c.member_make_controller(standby),
-            h.member_make_controller(standby),
+            c.member_make_controller(standby, crate::Proof::default()),
+            h.member_make_controller(standby, crate::Proof::default()),
         )
         .await,
         "Refused",
@@ -3237,8 +3314,8 @@ async fn every_refusal_of_a_member_operation_crosses_the_socket_as_itself() {
     check(
         alike(
             None,
-            c.member_make_controller(99),
-            h.member_make_controller(99),
+            c.member_make_controller(99, crate::Proof::default()),
+            h.member_make_controller(99, crate::Proof::default()),
         )
         .await,
         "Member(NoRecord(99",
@@ -3295,8 +3372,8 @@ async fn every_refusal_of_a_member_operation_crosses_the_socket_as_itself() {
     check(
         alike(
             None,
-            c.member_create(&n("n3"), MemberKind::NonVoting),
-            h.member_create(&n("n3"), MemberKind::NonVoting),
+            c.member_create(&n("n3"), MemberKind::NonVoting, crate::Proof::default()),
+            h.member_create(&n("n3"), MemberKind::NonVoting, crate::Proof::default()),
         )
         .await,
         "Refused",
@@ -3304,8 +3381,8 @@ async fn every_refusal_of_a_member_operation_crosses_the_socket_as_itself() {
     check(
         alike(
             None,
-            c.member_mark_removing(98, MemberKind::NonVoting),
-            h.member_mark_removing(98, MemberKind::NonVoting),
+            c.member_mark_removing(98, MemberKind::NonVoting, crate::Proof::default()),
+            h.member_mark_removing(98, MemberKind::NonVoting, crate::Proof::default()),
         )
         .await,
         "Internal",
@@ -3322,8 +3399,8 @@ async fn every_refusal_of_a_member_operation_crosses_the_socket_as_itself() {
     check(
         alike(
             None,
-            c.member_set_address(98, other),
-            h.member_set_address(98, other),
+            c.member_set_address(98, other, crate::Proof::default()),
+            h.member_set_address(98, other, crate::Proof::default()),
         )
         .await,
         "Internal",
@@ -3331,8 +3408,8 @@ async fn every_refusal_of_a_member_operation_crosses_the_socket_as_itself() {
     check(
         alike(
             None,
-            c.member_make_controller(98),
-            h.member_make_controller(98),
+            c.member_make_controller(98, crate::Proof::default()),
+            h.member_make_controller(98, crate::Proof::default()),
         )
         .await,
         "Internal",
@@ -3387,9 +3464,14 @@ async fn the_eight_are_refused_to_another_caller_before_their_body() {
     let create = v1::MemberCreateRequest {
         node: long.clone(),
         kind: 1,
+        proof: Some(v1::Proof::default()),
     };
     denied(ops.members_create(create).await.unwrap_err(), "Create");
-    let mark = v1::MemberKindRequest { id: 1, kind: 1 };
+    let mark = v1::MemberKindRequest {
+        id: 1,
+        kind: 1,
+        proof: Some(v1::Proof::default()),
+    };
     denied(
         ops.members_mark_removing(mark).await.unwrap_err(),
         "MarkRemoving",
@@ -3402,12 +3484,16 @@ async fn the_eight_are_refused_to_another_caller_before_their_body() {
     let address = v1::MemberAddressRequest {
         id: 1,
         address: long.clone(),
+        proof: Some(v1::Proof::default()),
     };
     denied(
         ops.members_set_address(address).await.unwrap_err(),
         "SetAddress",
     );
-    let make = v1::MemberRequest { id: 1 };
+    let make = v1::MemberRequest {
+        id: 1,
+        proof: Some(v1::Proof::default()),
+    };
     denied(
         ops.members_make_controller(make).await.unwrap_err(),
         "MakeController",
@@ -3448,7 +3534,10 @@ async fn a_member_operation_whose_answer_is_lost_is_an_unknown_outcome() {
     let (reached, release) = s.store.pause_next_get(key("platform/nodes/n1"));
     let ask = tokio::spawn({
         let c = c.clone();
-        async move { c.member_create(&n("n1"), MemberKind::NonVoting).await }
+        async move {
+            c.member_create(&n("n1"), MemberKind::NonVoting, crate::Proof::default())
+                .await
+        }
     });
     reached.await.unwrap();
     cut_all(&s.conns);

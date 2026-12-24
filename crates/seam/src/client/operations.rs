@@ -126,8 +126,13 @@ impl Client {
     }
 
     /// `Members.Create`, as [`crate::Seam::member_create`]: the new record's id.
-    pub async fn member_create(&self, node: &Name, kind: MemberKind) -> Result<NodeId, OpError> {
-        let request = (node.clone(), kind).to_wire();
+    pub async fn member_create(
+        &self,
+        node: &Name,
+        kind: MemberKind,
+        proof: Proof,
+    ) -> Result<NodeId, OpError> {
+        let request = (node.clone(), kind, proof).to_wire();
         self.operation(
             request,
             |mut rpc, r| async move { rpc.members_create(r).await },
@@ -140,8 +145,9 @@ impl Client {
         &self,
         id: NodeId,
         kind: MemberKind,
+        proof: Proof,
     ) -> Result<Record, OpError> {
-        self.operation((id, kind).to_wire(), |mut rpc, r| async move {
+        self.operation((id, kind, proof).to_wire(), |mut rpc, r| async move {
             rpc.members_mark_removing(r).await
         })
         .await
@@ -166,8 +172,9 @@ impl Client {
         &self,
         id: NodeId,
         address: SocketAddr,
+        proof: Proof,
     ) -> Result<Record, OpError> {
-        self.operation((id, address).to_wire(), |mut rpc, r| async move {
+        self.operation((id, address, proof).to_wire(), |mut rpc, r| async move {
             rpc.members_set_address(r).await
         })
         .await
@@ -175,8 +182,12 @@ impl Client {
 
     /// `Members.MakeController`, as [`crate::Seam::member_make_controller`]: the record as
     /// written.
-    pub async fn member_make_controller(&self, id: NodeId) -> Result<Record, OpError> {
-        self.operation(v1::MemberRequest { id }, |mut rpc, r| async move {
+    pub async fn member_make_controller(
+        &self,
+        id: NodeId,
+        proof: Proof,
+    ) -> Result<Record, OpError> {
+        self.operation((id, proof).to_wire(), |mut rpc, r| async move {
             rpc.members_make_controller(r).await
         })
         .await

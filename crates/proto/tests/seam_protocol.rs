@@ -789,3 +789,48 @@ fn seam_member_proof_encodes_as_known_answers() {
     want.extend(bytes);
     assert_eq!(end.encode_to_vec(), want);
 }
+
+/// Protocol 15 (#556 R3-5e): the encoding of what a request was decided from in the four operations
+/// that make a member record follow its node. Added beside the vectors above, which are never edited.
+#[test]
+fn seam_member_follow_proof_encodes_as_known_answers() {
+    let proof = || {
+        Some(v1::Proof {
+            conditions: vec![v1::Condition {
+                key: "a".into(),
+                kind: Some(v1::condition::Kind::Absent(v1::Unit {})),
+            }],
+        })
+    };
+    let with = |fields: &[u8], tag: u8| {
+        let mut want = fields.to_vec();
+        want.extend([tag, 7, 0x0a, 5, 0x0a, 1, b'a', 0x1a, 0]); // proof { conditions[0] }
+        want
+    };
+    let create = v1::MemberCreateRequest {
+        node: "n".into(),
+        kind: 2,
+        proof: proof(),
+    };
+    assert_eq!(
+        create.encode_to_vec(),
+        with(&[0x0a, 1, b'n', 0x10, 2], 0x1a)
+    );
+    let mark = v1::MemberKindRequest {
+        id: 5,
+        kind: 2,
+        proof: proof(),
+    };
+    assert_eq!(mark.encode_to_vec(), with(&[8, 5, 0x10, 2], 0x1a));
+    let address = v1::MemberAddressRequest {
+        id: 5,
+        address: "x".into(),
+        proof: proof(),
+    };
+    assert_eq!(address.encode_to_vec(), with(&[8, 5, 0x12, 1, b'x'], 0x1a));
+    let make = v1::MemberRequest {
+        id: 5,
+        proof: proof(),
+    };
+    assert_eq!(make.encode_to_vec(), with(&[8, 5], 0x12));
+}

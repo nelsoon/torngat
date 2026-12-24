@@ -1154,21 +1154,26 @@ message StateAnswer {}
 message MemberCreateRequest {
   string node = 1;
   MemberKind kind = 2;
+  // Without a condition after a commit that the request made with it; so in the three below.
+  Proof proof = 3;
 }
 
 message MemberKindRequest {
   uint64 id = 1;
   MemberKind kind = 2;
+  Proof proof = 3;
 }
 
 message MemberAddressRequest {
   uint64 id = 1;
   // A socket address, as `FileKeyJoinRequest.peer` is written.
   string address = 2;
+  Proof proof = 3;
 }
 
 message MemberRequest {
   uint64 id = 1;
+  Proof proof = 2;
 }
 
 message MemberRenewRequest {

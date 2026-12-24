@@ -1372,13 +1372,20 @@ impl Seam {
     }
 
     /// `Members.Create` ([`operations::create_member`]): the new record's id.
-    pub async fn member_create(&self, node: &Name, kind: MemberKind) -> Result<NodeId, OpError> {
+    pub async fn member_create(
+        &self,
+        node: &Name,
+        kind: MemberKind,
+        proof: Proof,
+    ) -> Result<NodeId, OpError> {
         self.may_operate("MembersCreate")?;
         match &self.form {
             Form::Here(h) => {
-                operations::create_member(&h.store, node, kind, OffsetDateTime::now_utc()).await
+                self.may_rest_on(&proof)?;
+                let now = OffsetDateTime::now_utc();
+                operations::create_member(&h.store, node, kind, now, &proof).await
             }
-            Form::There(c) => c.member_create(node, kind).await,
+            Form::There(c) => c.member_create(node, kind, proof).await,
         }
     }
 
@@ -1387,14 +1394,16 @@ impl Seam {
         &self,
         id: NodeId,
         kind: MemberKind,
+        proof: Proof,
     ) -> Result<Record, OpError> {
         self.may_operate("MembersMarkRemoving")?;
         match &self.form {
             Form::Here(h) => {
-                operations::mark_member_removing(&h.store, id, kind, OffsetDateTime::now_utc())
-                    .await
+                self.may_rest_on(&proof)?;
+                let now = OffsetDateTime::now_utc();
+                operations::mark_member_removing(&h.store, id, kind, now, &proof).await
             }
-            Form::There(c) => c.member_mark_removing(id, kind).await,
+            Form::There(c) => c.member_mark_removing(id, kind, proof).await,
         }
     }
 
@@ -1419,32 +1428,42 @@ impl Seam {
         &self,
         id: NodeId,
         address: SocketAddr,
+        proof: Proof,
     ) -> Result<Record, OpError> {
         self.may_operate("MembersSetAddress")?;
         match &self.form {
-            Form::Here(h) => operations::set_member_address(&h.store, id, address).await,
-            Form::There(c) => c.member_set_address(id, address).await,
+            Form::Here(h) => {
+                self.may_rest_on(&proof)?;
+                operations::set_member_address(&h.store, id, address, &proof).await
+            }
+            Form::There(c) => c.member_set_address(id, address, proof).await,
         }
     }
 
     /// `Members.MakeController` ([`operations::make_member_controller`]): the record as written.
-    pub async fn member_make_controller(&self, id: NodeId) -> Result<Record, OpError> {
+    pub async fn member_make_controller(
+        &self,
+        id: NodeId,
+        proof: Proof,
+    ) -> Result<Record, OpError> {
         self.may_operate("MembersMakeController")?;
         match &self.form {
             Form::Here(h) => {
+                self.may_rest_on(&proof)?;
                 #[cfg(feature = "test-util")]
                 if let Some(go) = h.held.lock().unwrap_or_else(|p| p.into_inner()).take() {
                     let store = h.store.clone();
                     tokio::spawn(async move {
                         drop(go.acquire().await);
                         let now = OffsetDateTime::now_utc();
-                        let _ = operations::make_member_controller(&store, id, now).await;
+                        let _ = operations::make_member_controller(&store, id, now, &proof).await;
                     });
                     return Err(OpError::Store(StoreError::Unavailable));
                 }
-                operations::make_member_controller(&h.store, id, OffsetDateTime::now_utc()).await
+                let now = OffsetDateTime::now_utc();
+                operations::make_member_controller(&h.store, id, now, &proof).await
             }
-            Form::There(c) => c.member_make_controller(id).await,
+            Form::There(c) => c.member_make_controller(id, proof).await,
         }
     }
 

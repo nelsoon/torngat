@@ -20,8 +20,9 @@
 //!   keys ([`AdminKeys`]);
 //! - `Level.Hold` ([`set_level_hold`]).
 //!
-//! `Node.RenewalToken`, `Level.Hold`, `Members.Renew` and `Members.EndWait` are asked with what the
-//! request was decided from ([`Proof`], #556) and write only while it holds.
+//! `Node.RenewalToken`, `Level.Hold` and the six on member records are asked with what the request
+//! was decided from ([`Proof`], #556) and write only while it holds. For what follows a commit that
+//! the request made with it, the four that make a record follow its node's roles are given none.
 //!
 //! The operations that sign ([`Operations`]) are implemented in `torngat_controller`, which holds
 //! the CA: `Node.RenewCertificate` and `Member.FirstCertificates` (S2-3a-1), and the join's five,

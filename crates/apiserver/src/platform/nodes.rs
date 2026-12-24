@@ -65,9 +65,8 @@ pub async fn update_node(
     // The placement of the node and of `compute` (absent: the node does not hold it) after a
     // change of either, for the log.
     let placed = std::sync::Mutex::new(None::<(Placement, Option<Placement>)>);
-    // The roles at the first read. A list of roles replaces the one there, so without an etag it is
-    // not made on roles that another change wrote meanwhile: it would undo that change.
-    let seen = std::sync::OnceLock::new();
+    // Whether anything was: an update that changes nothing makes no commit.
+    let wrote = std::sync::atomic::AtomicBool::new(false);
     let check = async |old: Node, new: NodeSpec| {
         if let Ok(mut b) = before.lock() {
             *b = Some(old.spec.clone());
@@ -165,12 +164,16 @@ pub async fn update_node(
             value
         };
         let change = compute.lock().ok().and_then(|mut c| c.take());
-        match change {
-            None => Ok(authorized
-                .put(key, value, Precondition::Revision(rev))
-                .await),
-            Some(change) => role_write(&st, &authorized, key, value, rev, change).await,
-        }
+        let done = match change {
+            None => {
+                authorized
+                    .put(key, value, Precondition::Revision(rev))
+                    .await
+            }
+            Some(change) => role_write(&st, &authorized, key, value, rev, change).await?,
+        };
+        wrote.fetch_or(done.is_ok(), std::sync::atomic::Ordering::Relaxed);
+        Ok(done)
     };
     let read = |v| {
         fn empty<T>(m: &std::sync::Mutex<Option<T>>) {
@@ -219,7 +222,12 @@ pub async fn update_node(
         generation: node.metadata.generation,
         by: by_name,
     });
-    let members = super::members::follow_roles(&st, &n, undo.as_ref()).await?;
+    // Without the proof once the update is committed with it; else the first write takes it.
+    let by = match wrote.into_inner() {
+        true => authorized.finishing(),
+        false => authorized,
+    };
+    let members = super::members::follow_roles(&st, by, &n, undo.as_ref()).await?;
     let records = NodeRecords::read(&st, &[&node.metadata.name]).await?;
     with_server_status(&st, &mut node, &members, &records, &mut None).await?;
     Ok(Json(node))

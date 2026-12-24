@@ -237,8 +237,8 @@ impl v1::operations_server::Operations for Ops {
         &self,
         r: Request<v1::MemberCreateRequest>,
     ) -> Result<Response<v1::MemberIdAnswer>, Status> {
-        self.op(r, Wire::from_wire, |seam, (node, kind)| async move {
-            seam.member_create(&node, kind).await.to_wire()
+        self.op(r, Wire::from_wire, |seam, (node, kind, proof)| async move {
+            seam.member_create(&node, kind, proof).await.to_wire()
         })
         .await
     }
@@ -247,8 +247,8 @@ impl v1::operations_server::Operations for Ops {
         &self,
         r: Request<v1::MemberKindRequest>,
     ) -> Result<Response<v1::MemberRecordAnswer>, Status> {
-        self.op(r, Wire::from_wire, |seam, (id, kind)| async move {
-            seam.member_mark_removing(id, kind).await.to_wire()
+        self.op(r, Wire::from_wire, |seam, (id, kind, proof)| async move {
+            seam.member_mark_removing(id, kind, proof).await.to_wire()
         })
         .await
     }
@@ -267,9 +267,13 @@ impl v1::operations_server::Operations for Ops {
         &self,
         r: Request<v1::MemberAddressRequest>,
     ) -> Result<Response<v1::MemberRecordAnswer>, Status> {
-        self.op(r, Wire::from_wire, |seam, (id, address)| async move {
-            seam.member_set_address(id, address).await.to_wire()
-        })
+        self.op(
+            r,
+            Wire::from_wire,
+            |seam, (id, address, proof)| async move {
+                seam.member_set_address(id, address, proof).await.to_wire()
+            },
+        )
         .await
     }
 
@@ -277,11 +281,9 @@ impl v1::operations_server::Operations for Ops {
         &self,
         r: Request<v1::MemberRequest>,
     ) -> Result<Response<v1::MemberRecordAnswer>, Status> {
-        self.op(
-            r,
-            |m| Ok(m.id),
-            |seam, id| async move { seam.member_make_controller(id).await.to_wire() },
-        )
+        self.op(r, Wire::from_wire, |seam, (id, proof)| async move {
+            seam.member_make_controller(id, proof).await.to_wire()
+        })
         .await
     }
 

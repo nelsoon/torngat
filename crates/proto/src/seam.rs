@@ -43,7 +43,9 @@ use crate::codec::BoundedDecoder;
 /// says that it changed (#556 R3-5e).
 /// 13: the same in `Members.Renew`, which has a request of its own, and in `Members.EndWait` (#556
 /// R3-5e).
-pub const SEAM_PROTOCOL: u32 = 13;
+/// 15: the same in `Members.Create`, `Members.MarkRemoving`, `Members.SetAddress` and
+/// `Members.MakeController` (#556 R3-5e).
+pub const SEAM_PROTOCOL: u32 = 15;
 
 /// The metadata key every seam call carries [`SEAM_PROTOCOL`] in, as decimal text.
 pub const SEAM_PROTOCOL_HEADER: &str = "torngat-seam-protocol";

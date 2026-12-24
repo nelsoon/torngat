@@ -201,7 +201,9 @@ async fn a_member_is_made_only_for_a_node_that_passes_the_grant_on_the_operation
     let n1 = n("n1");
     let refuses = async |what: &str, check: &dyn Fn(&Result<u64, OpError>) -> bool| {
         let before = counter(&store).await;
-        let r = seam.member_create(&n1, MemberKind::NonVoting).await;
+        let r = seam
+            .member_create(&n1, MemberKind::NonVoting, crate::Proof::default())
+            .await;
         assert!(check(&r), "{what}: {r:?}");
         assert_eq!(current(&store, "n1").await, None, "{what}");
         assert_eq!(counter(&store).await, before, "{what}");
@@ -231,7 +233,7 @@ async fn a_member_is_made_only_for_a_node_that_passes_the_grant_on_the_operation
     .await
     .unwrap();
     let id = seam
-        .member_create(&n1, MemberKind::NonVoting)
+        .member_create(&n1, MemberKind::NonVoting, crate::Proof::default())
         .await
         .unwrap();
     let (cur, r) = current(&store, "n1").await.unwrap();
@@ -280,7 +282,7 @@ async fn the_new_member_s_key_is_the_identity_s_never_the_caller_s() {
     )
     .await
     .unwrap();
-    seam.member_create(&n("n1"), MemberKind::NonVoting)
+    seam.member_create(&n("n1"), MemberKind::NonVoting, crate::Proof::default())
         .await
         .unwrap();
     let (_, r) = current(&store, "n1").await.unwrap();
@@ -308,7 +310,9 @@ async fn a_record_is_marked_removing_only_when_its_node_no_longer_holds_its_role
         let node = if id == s { "n1" } else { "n2" };
         set_node(&store, node, roles.clone(), "active", Some(ADDRESS)).await;
         let before = record_bytes(&store, id).await;
-        let r = seam.member_mark_removing(id, kind).await;
+        let r = seam
+            .member_mark_removing(id, kind, crate::Proof::default())
+            .await;
         assert!(conflict(&r), "{roles}: {r:?}");
         assert_eq!(record_bytes(&store, id).await, before, "{roles}");
     }
@@ -323,13 +327,13 @@ async fn a_record_is_marked_removing_only_when_its_node_no_longer_holds_its_role
     )
     .await;
     let r = seam
-        .member_mark_removing(c, MemberKind::Controller)
+        .member_mark_removing(c, MemberKind::Controller, crate::Proof::default())
         .await
         .unwrap();
     assert_eq!(r.state, MemberState::Removing);
     set_node(&store, "n1", json!(["compute"]), "active", Some(ADDRESS)).await;
     let r = seam
-        .member_mark_removing(s, MemberKind::NonVoting)
+        .member_mark_removing(s, MemberKind::NonVoting, crate::Proof::default())
         .await
         .unwrap();
     assert_eq!(r.state, MemberState::Removing);
@@ -345,12 +349,14 @@ async fn a_record_is_marked_removing_only_when_its_node_no_longer_holds_its_role
     )
     .await;
     let r = seam
-        .member_mark_removing(d, MemberKind::NonVoting)
+        .member_mark_removing(d, MemberKind::NonVoting, crate::Proof::default())
         .await
         .unwrap();
     assert_eq!(r.state, MemberState::Removing);
     // No such record.
-    let r = seam.member_mark_removing(99, MemberKind::NonVoting).await;
+    let r = seam
+        .member_mark_removing(99, MemberKind::NonVoting, crate::Proof::default())
+        .await;
     assert!(
         matches!(
             r,
@@ -372,13 +378,17 @@ async fn a_mark_is_decided_by_the_record_s_kind_not_the_kind_asked() {
     standby(&store, "n1", "tpm").await;
     let s = record(&store, "n1", MemberKind::NonVoting, MemberState::Ready).await;
     let before = record_bytes(&store, s).await;
-    let r = seam.member_mark_removing(s, MemberKind::Controller).await;
+    let r = seam
+        .member_mark_removing(s, MemberKind::Controller, crate::Proof::default())
+        .await;
     assert!(conflict(&r), "{r:?}");
     assert_eq!(record_bytes(&store, s).await, before);
     standby(&store, "n2", "tpm").await;
     let c = record(&store, "n2", MemberKind::Controller, MemberState::Learner).await;
     let before = record_bytes(&store, c).await;
-    let r = seam.member_mark_removing(c, MemberKind::NonVoting).await;
+    let r = seam
+        .member_mark_removing(c, MemberKind::NonVoting, crate::Proof::default())
+        .await;
     assert!(
         matches!(
             r,
@@ -401,15 +411,22 @@ async fn an_address_is_set_only_while_the_node_s_spec_asks_for_it() {
     standby(&store, "n1", "tpm").await;
     let id = record(&store, "n1", MemberKind::NonVoting, MemberState::Adding).await;
     let before = record_bytes(&store, id).await;
-    let r = seam.member_set_address(id, addr("10.0.0.8:7445")).await;
+    let r = seam
+        .member_set_address(id, addr("10.0.0.8:7445"), crate::Proof::default())
+        .await;
     assert!(conflict(&r), "{r:?}");
     assert_eq!(record_bytes(&store, id).await, before);
     set_node(&store, "n1", json!(["compute"]), "active", Some(ADDRESS)).await;
-    let r = seam.member_set_address(id, addr(ADDRESS)).await;
+    let r = seam
+        .member_set_address(id, addr(ADDRESS), crate::Proof::default())
+        .await;
     assert!(conflict(&r), "the role taken away: {r:?}");
     assert_eq!(record_bytes(&store, id).await, before);
     standby(&store, "n1", "tpm").await;
-    let r = seam.member_set_address(id, addr(ADDRESS)).await.unwrap();
+    let r = seam
+        .member_set_address(id, addr(ADDRESS), crate::Proof::default())
+        .await
+        .unwrap();
     assert_eq!(r.address, Some(addr(ADDRESS)));
     store.shutdown().await.unwrap();
 }
@@ -425,7 +442,10 @@ async fn an_address_changed_again_before_the_operation_is_not_set() {
     let (reached, release) = store.pause_next_get(torngat_members::record_key(id).unwrap());
     let asked = tokio::spawn({
         let seam = seam.clone();
-        async move { seam.member_set_address(id, addr(ADDRESS)).await }
+        async move {
+            seam.member_set_address(id, addr(ADDRESS), crate::Proof::default())
+                .await
+        }
     });
     reached.await.unwrap();
     set_node(
@@ -452,19 +472,28 @@ async fn a_standby_s_record_becomes_a_controller_s_only_under_a_controller_s_che
     standby(&store, "n1", "file").await;
     let id = record(&store, "n1", MemberKind::NonVoting, MemberState::Learner).await;
     let before = record_bytes(&store, id).await;
-    let r = seam.member_make_controller(id).await;
+    let r = seam
+        .member_make_controller(id, crate::Proof::default())
+        .await;
     assert!(conflict(&r), "the standby's role: {r:?}");
     set_node(&store, "n1", json!(["controller"]), "active", Some(ADDRESS)).await;
-    let r = seam.member_make_controller(id).await;
+    let r = seam
+        .member_make_controller(id, crate::Proof::default())
+        .await;
     assert!(refused_with(&r, "holds its key in a file"), "{r:?}");
     assert_eq!(record_bytes(&store, id).await, before);
     enroll(&store, "n1", "tpm").await;
     boot_signers(&store, false).await;
-    let r = seam.member_make_controller(id).await;
+    let r = seam
+        .member_make_controller(id, crate::Proof::default())
+        .await;
     assert!(refused_with(&r, "accepts no certificate"), "{r:?}");
     assert_eq!(record_bytes(&store, id).await, before);
     boot_signers(&store, true).await;
-    let r = seam.member_make_controller(id).await.unwrap();
+    let r = seam
+        .member_make_controller(id, crate::Proof::default())
+        .await
+        .unwrap();
     assert_eq!(
         (r.kind, r.state),
         (MemberKind::Controller, MemberState::Learner)
@@ -766,8 +795,8 @@ async fn two_creates_for_one_node_in_any_order_leave_one_current_record() {
     standby(&store, "n1", "tpm").await;
     let n1 = n("n1");
     let (a, b) = tokio::join!(
-        seam.member_create(&n1, MemberKind::NonVoting),
-        seam.member_create(&n1, MemberKind::NonVoting)
+        seam.member_create(&n1, MemberKind::NonVoting, crate::Proof::default()),
+        seam.member_create(&n1, MemberKind::NonVoting, crate::Proof::default())
     );
     let made: Vec<_> = [&a, &b]
         .into_iter()
@@ -809,7 +838,7 @@ async fn a_serving_program_that_writes_the_role_has_a_member_made() {
     .await
     .unwrap();
     let id = seam
-        .member_create(&n("n1"), MemberKind::NonVoting)
+        .member_create(&n("n1"), MemberKind::NonVoting, crate::Proof::default())
         .await
         .unwrap();
     let (cur, r) = current(&store, "n1").await.unwrap();

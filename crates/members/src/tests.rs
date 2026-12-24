@@ -321,7 +321,7 @@ async fn a_standby_becomes_a_controller_only_once_it_holds_a_copy() {
     let s = one(dir.path()).await;
     let id = create(&s, &new("n1"), at(1)).await.unwrap();
     assert!(matches!(
-        make_controller(&s, id, at(2)).await,
+        make_controller(&s, id, at(2), &[]).await,
         Err(MemberError::State { .. })
     ));
     set_state(&s, id, &[MemberState::Adding], MemberState::Learner, at(3))
@@ -330,7 +330,7 @@ async fn a_standby_becomes_a_controller_only_once_it_holds_a_copy() {
     set_state(&s, id, &[MemberState::Learner], MemberState::Ready, at(4))
         .await
         .unwrap();
-    let r = make_controller(&s, id, at(5)).await.unwrap();
+    let r = make_controller(&s, id, at(5), &[]).await.unwrap();
     assert_eq!(
         r,
         Record {
@@ -362,11 +362,11 @@ async fn a_standby_becomes_a_controller_only_once_it_holds_a_copy() {
     ));
     // A controller already, the first member (a voter), one being removed, a removed one.
     assert!(matches!(
-        make_controller(&s, id, at(6)).await,
+        make_controller(&s, id, at(6), &[]).await,
         Err(MemberError::State { .. })
     ));
     assert!(matches!(
-        make_controller(&s, FIRST_ID, at(6)).await,
+        make_controller(&s, FIRST_ID, at(6), &[]).await,
         Err(MemberError::State { .. })
     ));
     set_state(
@@ -379,7 +379,7 @@ async fn a_standby_becomes_a_controller_only_once_it_holds_a_copy() {
     .await
     .unwrap();
     assert!(matches!(
-        make_controller(&s, id, at(8)).await,
+        make_controller(&s, id, at(8), &[]).await,
         Err(MemberError::State { .. })
     ));
     set_state(
@@ -392,7 +392,7 @@ async fn a_standby_becomes_a_controller_only_once_it_holds_a_copy() {
     .await
     .unwrap();
     assert!(matches!(
-        make_controller(&s, id, at(10)).await,
+        make_controller(&s, id, at(10), &[]).await,
         Err(MemberError::Removed(_))
     ));
     s.shutdown().await.unwrap();
@@ -1095,7 +1095,7 @@ async fn an_address_changes_only_while_adding() {
     // Member 1, a voter: fixed.
     let before = s.get(&record_key(FIRST_ID).unwrap()).await.unwrap();
     assert!(matches!(
-        set_address(&s, FIRST_ID, b).await,
+        set_address(&s, FIRST_ID, b, &[]).await,
         Err(MemberError::AddressFixed {
             state: MemberState::Voter,
             ..
@@ -1104,10 +1104,10 @@ async fn an_address_changes_only_while_adding() {
     assert_eq!(s.get(&record_key(FIRST_ID).unwrap()).await.unwrap(), before);
     // A member adding: corrected, again and again; once removing, fixed.
     let id = create(&s, &new("n2"), at(1)).await.unwrap();
-    assert_eq!(set_address(&s, id, a).await.unwrap().address, Some(a));
-    assert_eq!(set_address(&s, id, b).await.unwrap().address, Some(b));
+    assert_eq!(set_address(&s, id, a, &[]).await.unwrap().address, Some(a));
+    assert_eq!(set_address(&s, id, b, &[]).await.unwrap().address, Some(b));
     assert!(matches!(
-        set_address(&s, id, "127.0.0.1:7445".parse().unwrap()).await,
+        set_address(&s, id, "127.0.0.1:7445".parse().unwrap(), &[]).await,
         Err(MemberError::BadAddress)
     ));
     set_state(&s, id, &[MemberState::Adding], MemberState::Removing, at(2))
@@ -1115,7 +1115,7 @@ async fn an_address_changes_only_while_adding() {
         .unwrap();
     let before = s.get(&record_key(id).unwrap()).await.unwrap();
     assert!(matches!(
-        set_address(&s, id, a).await,
+        set_address(&s, id, a, &[]).await,
         Err(MemberError::AddressFixed {
             state: MemberState::Removing,
             ..
@@ -1130,7 +1130,7 @@ async fn an_address_changes_only_while_adding() {
         .await
         .unwrap();
     assert!(matches!(
-        set_address(&s, c2, a).await,
+        set_address(&s, c2, a, &[]).await,
         Err(MemberError::AddressFixed {
             state: MemberState::Removing,
             ..
@@ -1264,7 +1264,7 @@ async fn a_state_change_of_a_kind_leaves_a_record_of_another_kind() {
     set_state(&s, id, &[MemberState::Adding], MemberState::Learner, at(2))
         .await
         .unwrap();
-    make_controller(&s, id, at(3)).await.unwrap();
+    make_controller(&s, id, at(3), &[]).await.unwrap();
     let before = s.get(&record_key(id).unwrap()).await.unwrap();
     for to in [MemberState::Ready, MemberState::Removing] {
         assert!(matches!(

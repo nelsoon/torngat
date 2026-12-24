@@ -473,6 +473,26 @@ impl Authorized {
         }
     }
 
+    /// [`Authorized::operate`] for a request that may write more than once: once an operation is done,
+    /// this handle goes on without the proof ([`Authorized::finishing`]), and an operation asked with
+    /// such a one is given none.
+    pub(crate) async fn operate_in_turn<T, F>(
+        &mut self,
+        ask: impl Fn(torngat_seam::Proof) -> F,
+    ) -> Result<Result<T, OpError>, ApiError>
+    where
+        F: Future<Output = Result<T, OpError>>,
+    {
+        if matches!(self.proof.needs, Needs::NoProof) {
+            return Ok(ask(torngat_seam::Proof::default()).await);
+        }
+        let done = self.operate(ask).await?;
+        if done.is_ok() {
+            *self = self.finishing();
+        }
+        Ok(done)
+    }
+
     /// [`Authorized::transact`] of the one write that [`torngat_seam::Seam::put`] makes.
     pub(crate) async fn put(
         &self,
