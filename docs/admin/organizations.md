@@ -51,6 +51,24 @@ torngat project update acme/web --description "public site"
 
 `status.phase` is `active`, or `deleting` while the object is being deleted.
 
+## Your own workloads
+
+For machines of your own (a wiki, a build server), you can make an organization as you would for a customer, under any name
+that is free:
+
+```sh
+torngat org create ops --display-name "Our own machines"
+torngat project create ops/tools
+```
+
+- It is an ordinary organization, under the same rules as a customer's: it has no right that a customer's does not have,
+  and nothing on the platform treats it differently.
+- Customers' machines and yours share the same nodes. Nothing keeps room for yours: when the nodes are full, yours do not
+  start either.
+- An administrator's key is the only way in, here as in every organization: nobody can sign in with an account yet.
+- Do not run there what you need to repair the platform, such as the only copy of its [backups](backup.md): it is not
+  there when the platform is down.
+
 ## Delete
 
 ```sh

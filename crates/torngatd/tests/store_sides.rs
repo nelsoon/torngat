@@ -107,6 +107,7 @@ enum Side {
 }
 
 use Side::{Controller, Op, Scheduling, Serving};
+use torngat_api::tenancy::RESERVED_ORGANIZATION_NAMES;
 
 /// The named operations of the controller program, by the spec of step 2 (5.3, part 3), and the
 /// three of S2-2 (owner's decisions Q320 a, Q322 a, Q323 a, Q332 a on #144). A side [`Op`] names
@@ -3348,4 +3349,160 @@ fn the_list_of_operations_is_pinned() {
         })
         .collect();
     assert_eq!(off, NOT_YET.iter().map(|(op, _)| *op).collect::<Vec<_>>());
+}
+
+/// Where a production file holds one of the names no organization can have, but as the keyspace of
+/// a key: the file, the name, how often, and what it is there. None is an organization's name.
+const RESERVED_WORDS: &[(&str, &str, usize, &str)] = &[
+    (
+        "api/src/iam.rs",
+        "platform",
+        2,
+        "the node a role is on, in its text; the kind of a custom role's owner",
+    ),
+    ("api/src/name.rs", "platform", 1, "the platform's path"),
+    ("api/src/tenancy.rs", "platform", 1, "the list itself"),
+    ("api/src/tenancy.rs", "system", 1, "the list itself"),
+    ("api/src/tenancy.rs", "torngat", 1, "the list itself"),
+    ("api/src/tenancy.rs", "default", 1, "the list itself"),
+    (
+        "api/src/view/samples.rs",
+        "torngat",
+        1,
+        "an audience, for tests",
+    ),
+    (
+        "crates/agent/src/router.rs",
+        "default",
+        2,
+        "the default route",
+    ),
+    ("crates/apiserver/src/crud.rs", "platform", 1, "a keyspace"),
+    (
+        "crates/apiserver/src/load.rs",
+        "platform",
+        2,
+        "a part of `iam`",
+    ),
+    ("crates/cli/src/main.rs", "torngat", 1, "the command"),
+    (
+        "crates/cli/src/output.rs",
+        "platform",
+        1,
+        "what is in no project, in a table",
+    ),
+    (
+        "crates/controller/src/keys.rs",
+        "platform",
+        2,
+        "the platform's own key",
+    ),
+    (
+        "crates/controller/src/volume_keys.rs",
+        "platform",
+        1,
+        "the platform's own key",
+    ),
+    ("crates/fetch/src/lib.rs", "torngat", 1, "the user agent"),
+    (
+        "crates/iam/src/lib.rs",
+        "platform",
+        1,
+        "the platform's scope, in its text",
+    ),
+    ("crates/pki/src/lib.rs", "platform", 3, "a keyspace"),
+    (
+        "crates/pki/src/lib.rs",
+        "torngat",
+        1,
+        "the root of the DNS names",
+    ),
+    ("crates/store/src/lib.rs", "torngat", 1, "the Raft group"),
+    (
+        "crates/torngatd/src/recover.rs",
+        "platform",
+        1,
+        "the platform's own key",
+    ),
+];
+
+/// The names no organization can have ([`RESERVED_ORGANIZATION_NAMES`]) among the tokens `t`, but where one is the keyspace of a key
+/// (`Key::new("platform", ..)`, `Prefix::new(..)`, `store_key(..)`, `keyspace: "platform"`).
+fn reserved_words(t: &[Tok]) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for (i, tok) in t.iter().enumerate() {
+        let Tok::Str(s) = tok else { continue };
+        let Some(word) = RESERVED_ORGANIZATION_NAMES.into_iter().find(|w| w == s) else {
+            continue;
+        };
+        let before = |n: usize| i.checked_sub(n).and_then(|k| t.get(k));
+        let new = is_ident(before(2), "new")
+            && (is_ident(before(5), "Key") || is_ident(before(5), "Prefix"));
+        let call = is_punct(before(1), '(') && (new || is_ident(before(2), "store_key"));
+        let field = is_punct(before(1), ':') && is_ident(before(2), "keyspace");
+        if !call && !field {
+            out.push(word);
+        }
+    }
+    out
+}
+
+/// The code that may name an organization by a reserved name, in the form of [`RESERVED_WORDS`]:
+/// none today. The platform's own organization (#553) adds the function that makes it here.
+const NAMES_AN_ORGANIZATION: &[(&str, &str, usize, &str)] = &[];
+
+/// No organization has a right of its own, nor is one treated by its name (#553): the reserved
+/// names are asked for in one place, by the function that writes an organization, and no other
+/// production code holds one of them as a name. A new row in [`RESERVED_WORDS`] says what the word
+/// is; an organization's name goes in [`NAMES_AN_ORGANIZATION`]. A name that is put together, or read
+/// from a file, is not seen.
+#[test]
+fn no_code_treats_an_organization_by_its_name() {
+    let see = |src: &str| reserved_words(&strip_tests(&lex(src)).0);
+    assert_eq!(see(r#"if org.as_str() == "platform" {}"#), ["platform"]);
+    assert_eq!(see(r#"match o { "default" | "system" => 1 }"#).len(), 2);
+    assert_eq!(see(r#"Name::new("torngat")"#), ["torngat"]);
+    let keys = r#"torngat_store::Key::new("platform", ["a"]); Kind { keyspace: "platform" }"#;
+    assert!(see(keys).is_empty());
+
+    // The scan's files, and the two crates it leaves out.
+    let mut files: Vec<(String, Vec<Tok>)> = read_files(&root())
+        .into_iter()
+        .map(|f| (f.path, f.toks))
+        .collect();
+    for dir in ["api/src", "crates/store/src"] {
+        let mut todo = vec![root().join(dir)];
+        while let Some(p) = todo.pop() {
+            if p.ends_with("tests") || p.ends_with("tests.rs") {
+                continue;
+            }
+            if p.is_dir() {
+                todo.extend(std::fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+            } else if p.extension().is_some_and(|x| x == "rs") {
+                let path = p.strip_prefix(root()).unwrap().to_string_lossy();
+                let src = std::fs::read_to_string(&p).unwrap();
+                files.push((path.into_owned(), strip_tests(&lex(&src)).0));
+            }
+        }
+    }
+    let mut words = BTreeMap::new();
+    let (mut asking, mut reading) = (Vec::new(), Vec::new());
+    for (path, toks) in &files {
+        for word in reserved_words(toks) {
+            *words.entry((path.as_str(), word)).or_insert(0) += 1;
+        }
+        let list = |t: &&Tok| is_ident(Some(t), "RESERVED_ORGANIZATION_NAMES");
+        reading.extend(toks.iter().filter(list).map(|_| path.as_str()));
+        let check = |t: &Tok| is_ident(Some(t), "validate_organization_name");
+        let asks = |f: &Func| toks[f.body.0..f.body.1].iter().any(check);
+        asking.extend(functions(toks).into_iter().filter(asks).map(|f| f.name));
+    }
+    assert_eq!(asking, ["create_organization_as"]);
+    // The list itself, and the check that reads it.
+    assert_eq!(reading, ["api/src/tenancy.rs"; 2]);
+    let listed = RESERVED_WORDS
+        .iter()
+        .chain(NAMES_AN_ORGANIZATION)
+        .map(|(f, w, n, _)| ((*f, *w), *n));
+    assert_eq!(words, listed.collect());
 }

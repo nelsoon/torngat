@@ -60,7 +60,9 @@ at most 10,000 objects and then answers what it found, so a page can be short, o
 token: only a page without one is the last.
 
 **Organizations and projects** (`crates/apiserver/src/tenancy.rs`, types in `api/src/tenancy.rs`; #555, being built: made,
-read, changed and deleted; no folder yet). In the keyspace `tenancy`:
+read, changed and deleted; no folder yet). Four names are reserved, refused by the function that writes an
+organization; no code treats an organization by its name (#553; the platform's own is not built yet). In the keyspace
+`tenancy`:
 
 | Key | Holds |
 |---|---|
