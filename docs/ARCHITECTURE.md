@@ -819,9 +819,10 @@ Only the API writes a type's record; the controller's passes read it, whether it
   `/v1/orgs/{org}/projects/{project}/tagBindings` (`crates/apiserver/src/tag_bindings.rs`). `GET` answers the tags that
   count on the node, inherited ones too, each with the node it is on. `POST {key, value}` takes the place of another
   value of the key. `iam.tagBindings.create` and `delete` are asked on the organization, for a project's tags too.
-  `DELETE .../tagBindings/{key}` takes off one, `?key_uid=<uid>` one whose key is gone or cannot be read, and `DELETE`
-  without either all of them, for the administrator's key alone. Each write is made on the revisions of the
-  organization's state key, which it puts again, of the project's, of the key's record and of the node's tags.
+  `DELETE .../tagBindings/{key}` takes off one, `?key_uid=<uid>` one whose key is gone or cannot be read, and
+  `?all=true` all of them, for the administrator's key alone; any other query is refused. Each write is made on the
+  revisions of the organization's state key, which it puts again, of the project's and of the node's tags. The key's
+  record needs no condition: its writers put the organization's state key, which is read first.
 
   **What a decision reads** (`crates/apiserver/src/load.rs`) is one `Store.ReadSet` for the request,
   and nothing of it is kept for another: for the administrator's key the state keys of the

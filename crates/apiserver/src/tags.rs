@@ -463,8 +463,16 @@ async fn none_has(
         return Ok(());
     }
     let these = named_to(by, Permission::IamTagKeysList, org, found).await?;
+    // The tag of a key that cannot be read has no name to take it off by.
+    let how = match gone {
+        Gone::NoneOf(_) => {
+            ". A GET of .../tagBindings there shows the key_uid of a tag without a key: \
+             DELETE .../tagBindings?key_uid=<uid> takes it off"
+        }
+        _ => "",
+    };
     Err(ApiError::FailedPrecondition(format!(
-        "{what} is attached to something, take it off first{these}"
+        "{what} is attached to something, take it off first{these}{how}"
     )))
 }
 

@@ -138,14 +138,18 @@ pub async fn delete_tag_binding(
     Ok(Show(Empty {}))
 }
 
+/// A parameter that is not known is refused: one mistyped must not change what is taken off.
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeleteTagsQuery {
     key_uid: Option<Uuid>,
+    #[serde(default)]
+    all: bool,
 }
 
-/// Takes off the tag of the key `key_uid`, also when no key of that uid can be read; without it all
-/// of the node's, also when they cannot be read. That is for the administrator's key alone, as nobody
-/// can say which rules it lifts.
+/// Takes off the tag of the key `key_uid`, also when no key of that uid can be read; or `all` of the
+/// node's, also when they cannot be read. That is for the administrator's key alone, as nobody can
+/// say which rules it lifts.
 pub async fn delete_tag_bindings(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
@@ -154,11 +158,15 @@ pub async fn delete_tag_bindings(
     q: Params<DeleteTagsQuery>,
 ) -> Result<Show<Empty>, ApiError> {
     let of = target(&params)?;
-    let key_uid = query(q)?.key_uid;
-    if key_uid.is_none() {
-        by.admin_key().ok_or(ApiError::AdminKeyOnly)?;
-    }
-    let edit = key_uid.map(Edit::TakeOffUid);
+    let DeleteTagsQuery { key_uid, all } = query(q)?;
+    let edit = match (key_uid, all) {
+        (Some(uid), false) => Some(Edit::TakeOffUid(uid)),
+        (None, true) => {
+            by.admin_key().ok_or(ApiError::AdminKeyOnly)?;
+            None
+        }
+        _ => return Err(invalid("give key_uid, or all=true, and not both")),
+    };
     change(st, by, &authorized, of, edit).await?;
     Ok(Show(Empty {}))
 }
@@ -173,8 +181,9 @@ fn as_read(key: Key, stored: Option<u64>) -> Condition {
 /// Makes `edit` of the tags of `of`, in the organization that the request was decided on, or takes
 /// them all off (`None`); answers the uids of the key and the value that it attached.
 ///
-/// Written on all that it rests on: the organization's state key, which it puts again; a project's,
-/// which must be active; the record of the key that it names; and the tags as they were read.
+/// Written on the organization's state key, read before all the rest, which it puts again; and on a
+/// project's, which must be active. The record of the key that it names is no condition: whatever
+/// writes one puts the organization's state key.
 async fn change(
     st: AppState,
     by: Principal,
@@ -204,6 +213,8 @@ async fn change(
             }
             let key = tags_at(&of)?;
             let stored = st.seam.get(&key).await?;
+            // Whatever writes tags puts the organization's state key too, and would fail this write by
+            // it. In case a later writer does not: what it wrote is never overwritten unseen.
             more.push(as_read(key.clone(), stored.as_ref().map(|v| v.revision)));
             let mut made = Made::default();
             let left = match (&edit, stored) {
@@ -223,7 +234,6 @@ async fn change(
                     left
                 }
             };
-            more.extend(made.rests);
             let write = if left.is_empty() {
                 Operation::Delete { key }
             } else {
@@ -249,8 +259,6 @@ struct Made {
     attached: Option<(Uuid, Uuid)>,
     /// For the log.
     change: String,
-    /// The key's record as it was read.
-    rests: Option<Condition>,
 }
 
 /// Makes `edit` of `tags`, which are those of `of`.
@@ -264,11 +272,10 @@ async fn edited(
     let root = &by.node()?.of;
     let missing =
         |key: &dyn std::fmt::Display| ApiError::NotFound(format!("{}/tagBindings/{key}", path(of)));
-    let (attached, change, rests) = match edit {
+    let (attached, change) = match edit {
         Edit::Attach(asked) => {
             let named = Named::of(root, asked.key.clone())?;
-            let at = named.stored_at()?;
-            let stored = st.seam.get(&at).await?;
+            let stored = st.seam.get(&named.stored_at()?).await?;
             let none = |what: String| invalid(format!("there is no {what}"));
             let stored = stored.ok_or_else(|| none(named.path()))?;
             let key = named.read(&stored)?;
@@ -278,7 +285,8 @@ async fn edited(
                 .uid;
             let was = tags.insert(key.uid, value);
             // In the place of another, which it takes off.
-            if was.is_some_and(|was| was != value) {
+            let was = was.filter(|was| *was != value);
+            if was.is_some() {
                 by.also_now(Permission::IamTagBindingsDelete, root).await?;
             }
             if tags.len() > MAX_TAGS_PER_NODE {
@@ -287,33 +295,33 @@ async fn edited(
                     path(of)
                 )));
             }
-            let change = format!("attached: {}={} ({value})", asked.key, asked.value);
-            let rests = as_read(at, Some(stored.revision));
-            (Some((key.uid, value)), change, Some(rests))
+            let mut change = format!("attached: {}={} ({value})", asked.key, asked.value);
+            if let Some(was) = was {
+                let name = key.values.iter().find(|v| v.uid == was).map(|v| &v.name);
+                let name = name.map_or("a value that is gone", Name::as_str);
+                change += &format!(", in the place of {name} ({was})");
+            }
+            (Some((key.uid, value)), change)
         }
         Edit::TakeOff(key) => {
             let named = Named::of(root, key.clone())?;
             let stored = st.seam.get(&named.stored_at()?).await?;
             let uid = named.read(&stored.ok_or_else(|| missing(key))?)?.uid;
             tags.remove(&uid).ok_or_else(|| missing(key))?;
-            (None, format!("taken off: {key} ({uid})"), None)
+            (None, format!("taken off: {key} ({uid})"))
         }
         Edit::TakeOffUid(uid) => {
             tags.remove(uid).ok_or_else(|| missing(uid))?;
-            (None, format!("taken off: {uid}"), None)
+            (None, format!("taken off: {uid}"))
         }
     };
-    Ok(Made {
-        attached,
-        change,
-        rests,
-    })
+    Ok(Made { attached, change })
 }
 
 fn unreadable_tags(of: &Scope) -> ApiError {
     ApiError::FailedPrecondition(format!(
         "{0} has tags that cannot be read: an administrator's key can take all of them off, with \
-         DELETE {0}/tagBindings",
+         DELETE {0}/tagBindings?all=true",
         path(of)
     ))
 }

@@ -148,6 +148,9 @@ impl Given {
                 parent: None,
                 state: Some(state),
                 bindings,
+                // Not read here, where nothing looks at one. This must end with the first change that
+                // judges the condition of a role binding in `standing`: a project then needs its
+                // organization's tags here too.
                 tags: None,
             },
             providers: rows.into_iter().map(provider).collect(),

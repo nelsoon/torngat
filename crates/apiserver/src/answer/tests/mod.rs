@@ -617,7 +617,11 @@ fn row(route: &Route) -> Option<Row> {
             Verb::Post => row(ask(live(), "", prod))
                 .refuses(400, ask(live(), "", "{"))
                 .refuses(400, ask(live(), "", json!({"key": "env", "value": "none"}))),
-            Verb::Delete => nothing(ask(live(), "", "")),
+            Verb::Delete if single => nothing(ask(live(), "", "")),
+            // The one that refuses what is nobody's parameter.
+            Verb::Delete => {
+                nothing(ask(live(), ONLY_KNOWN, "")).refuses(400, ask(live(), "all=true", ""))
+            }
             _ => return None,
         });
     }
@@ -848,8 +852,11 @@ impl Env {
         };
         let request = Request::builder()
             .method(route.verb.method())
-            // `view` is nobody's parameter: it asks for nothing more.
-            .uri(format!("{uri}?view=whole&{}", ask.query))
+            .uri(match ask.query.as_str() {
+                ONLY_KNOWN => format!("{uri}?{ONLY_KNOWN}"),
+                // `view` is nobody's parameter: it asks for nothing more.
+                query => format!("{uri}?view=whole&{query}"),
+            })
             .header(header::CONTENT_TYPE, "application/json")
             .extension(testing::admin())
             .extension(Listener::Network)
@@ -860,6 +867,9 @@ impl Env {
         (head.status.as_u16(), head.headers, body)
     }
 }
+
+/// The query of a route that refuses a parameter that it does not know.
+const ONLY_KNOWN: &str = "all=true&";
 
 /// Whether `path` is in the pinned list `shown`, or is an empty object or list that a field of it
 /// would be in: [`paths`] gives one only when there is nothing in it.

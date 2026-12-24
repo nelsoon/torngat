@@ -342,9 +342,11 @@ of its reads, lists, creates and changes:
   them, `DELETE .../tagBindings/{key}` takes one off. Who is `admin` of the project only can read
   them, not change them. Nothing depends on a tag yet.
 - A tag key or a value that is attached cannot be deleted: take it off first. The answer names the first ten places.
+- A tag key that cannot be read cannot be deleted either while something may have it. `GET .../tagBindings` shows such a
+  tag with a `key_uid` and no `key`: take it off with `DELETE .../tagBindings?key_uid=<uid>`, then delete the key.
 - A project's tags go with it: one that is deleted and made again under its name has none of its own.
 - When the tags of an organization or a project cannot be read, everyone but an administrator's key is refused there with
-  `503`. With such a key, `DELETE .../tagBindings` takes all of them off; then attach them again.
+  `503`. With such a key, `DELETE .../tagBindings?all=true` takes all of them off; then attach them again.
 - A role of your own that is given to someone cannot be deleted: remove its role bindings first. One that is shown as
   `unreadable` gives nothing: remove the role bindings that name it, delete it, make it again and give it again.
 - A permission of your own role that this version does not let such a role hold is in `inactive_permissions` and gives

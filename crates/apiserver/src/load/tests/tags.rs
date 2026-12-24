@@ -315,7 +315,7 @@ async fn every_tag_write_rewrites_the_state_key() {
         ("POST", WEB_TAGS, tag("env", "prod")),
         ("POST", WEB_TAGS, tag("env", "dev")),
         ("DELETE", &format!("{WEB_TAGS}/env"), json!({})),
-        ("DELETE", ACME_TAGS, json!({})),
+        ("DELETE", &format!("{ACME_TAGS}?all=true"), json!({})),
         ("DELETE", PROD, json!({})),
         ("DELETE", ENV, json!({})),
     ] {
@@ -456,8 +456,11 @@ async fn a_tag_key_that_cannot_be_read_is_not_deleted_while_a_node_may_have_it()
     e.tagged(&web(), &env, "prod", None).await;
     e.put(ENV_KEY, json!({"v": 9})).await;
     let got = e.key("DELETE", ENV, json!({})).await;
+    assert!(got.1.to_string().contains("tagBindings?key_uid="));
     refused(got, 400, "take it off first: orgs/acme/projects/web");
-    e.delete(&tags_of(&web())).await;
+    let uid = env["uid"].as_str().unwrap();
+    e.does("DELETE", &format!("{WEB_TAGS}?key_uid={uid}"), json!({}))
+        .await;
     e.does("DELETE", ENV, json!({})).await;
     e.store.shutdown().await.unwrap();
 }
@@ -517,7 +520,8 @@ async fn a_tag_attached_while_it_is_deleted_is_kept() {
 }
 
 /// The other order: a value that is deleted, by itself or with its key, once the attach has read it
-/// is not attached, nor is one to a project whose delete began meanwhile.
+/// is not attached. Nor is any to a project, or an organization, whose delete began meanwhile, nor to a
+/// project that was made again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_tag_deleted_while_it_is_attached_is_not_there() {
     for tags in [ACME_TAGS, WEB_TAGS] {
@@ -539,21 +543,80 @@ async fn a_tag_deleted_while_it_is_attached_is_not_there() {
             e.store.shutdown().await.unwrap();
         }
     }
+    for (tags, of, change, status, why) in [
+        (
+            WEB_TAGS,
+            web(),
+            Meanwhile::DeleteBegan,
+            400,
+            "is being deleted",
+        ),
+        (
+            WEB_TAGS,
+            web(),
+            Meanwhile::MadeAgain,
+            409,
+            "changed: read it again",
+        ),
+        (
+            ACME_TAGS,
+            org(),
+            Meanwhile::DeleteBegan,
+            400,
+            "is being deleted",
+        ),
+        (
+            WEB_TAGS,
+            org(),
+            Meanwhile::DeleteBegan,
+            400,
+            "is being deleted",
+        ),
+    ] {
+        let e = Env::new().await;
+        e.does("POST", KEYS, env_key()).await;
+        let was = uid(&e.store, &of).await;
+        let (reached, go) = e.store.pause_after_next_get(at(ENV_KEY));
+        let meanwhile = async {
+            reached.await.unwrap();
+            change_state(&e.st, &of, was, change).await;
+            drop(go);
+        };
+        let asked = ("POST", tags, tag("env", "prod"));
+        let (got, v) = e.call_beside(Roles::default(), asked, meanwhile).await;
+        assert_eq!(got, status, "{tags} {change:?}: {v}");
+        assert!(v.contains(why), "{v}");
+        for of in [org(), web()] {
+            let stored = e.store.get(&at(&tags_of(&of))).await.unwrap();
+            assert!(stored.is_none());
+        }
+        e.store.shutdown().await.unwrap();
+    }
+}
+
+/// All the tags are taken off only when that is said: a parameter that is mistyped, or none, or both
+/// take off nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn all_tags_are_taken_off_only_when_asked() {
     let e = Env::new().await;
-    e.does("POST", KEYS, env_key()).await;
-    let web_uid = uid(&e.store, &web()).await;
-    let (reached, go) = e.store.pause_after_next_get(at(ENV_KEY));
-    let ends = async {
-        reached.await.unwrap();
-        change_state(&e.st, &web(), web_uid, Meanwhile::DeleteBegan).await;
-        drop(go);
-    };
-    let asked = ("POST", WEB_TAGS, tag("env", "prod"));
-    let (status, v) = e.call_beside(Roles::default(), asked, ends).await;
-    assert_eq!(status, 400, "{v}");
-    assert!(v.contains("is being deleted"), "{v}");
-    let stored = e.store.get(&at(&tags_of(&web()))).await.unwrap();
-    assert!(stored.is_none());
+    let env = e.does("POST", KEYS, env_key()).await;
+    e.does("POST", WEB_TAGS, tag("env", "prod")).await;
+    let before = e.raw(&tags_of(&web())).await;
+    let uid = env["uid"].as_str().unwrap();
+    for query in [
+        String::new(),
+        "?all=false".into(),
+        "?key=env".into(),
+        format!("?keyUid={uid}"),
+        format!("?all=true&keyUid={uid}"),
+        format!("?all=true&key_uid={uid}"),
+    ] {
+        let asked = e.key("DELETE", &format!("{WEB_TAGS}{query}"), json!({}));
+        assert_eq!(asked.await.0, 400, "{query}");
+        assert_eq!(e.raw(&tags_of(&web())).await, before, "{query}");
+    }
+    e.does("DELETE", &format!("{WEB_TAGS}?all=true"), json!({}))
+        .await;
     e.store.shutdown().await.unwrap();
 }
 
@@ -634,6 +697,7 @@ async fn a_project_s_administrator_attaches_no_tag() {
     e.grant(&web(), "admin", "of-web").await;
     e.grant(&org(), "editor", "eddy").await;
     let one = format!("{WEB_TAGS}/env");
+    let all = format!("{WEB_TAGS}?all=true");
     let by_uid = format!("{WEB_TAGS}?key_uid={}", env["uid"].as_str().unwrap());
     for who in ["of-web", "eddy", "nobody"] {
         for (method, uri, body, needs) in [
@@ -645,7 +709,7 @@ async fn a_project_s_administrator_attaches_no_tag() {
             ),
             ("DELETE", &one, json!({}), "iam.tagBindings.delete"),
             ("DELETE", &by_uid, json!({}), "iam.tagBindings.delete"),
-            ("DELETE", WEB_TAGS, json!({}), "iam.tagBindings.delete"),
+            ("DELETE", &all, json!({}), "iam.tagBindings.delete"),
         ] {
             refused(e.says(e.user(who), (method, uri, body)).await, 403, needs);
         }
@@ -742,6 +806,7 @@ async fn items(e: &Env, tags: &str) -> usize {
 async fn tags_that_cannot_be_read_are_the_key_s_to_take_off() {
     for (of, tags) in [(org(), ACME_TAGS), (web(), WEB_TAGS)] {
         let e = Env::new().await;
+        let all = format!("{tags}?all=true");
         let env = e.does("POST", KEYS, env_key()).await;
         e.grant(&org(), "admin", "ada").await;
         let stranger = As::of(Uuid::from_u128(9), "x");
@@ -760,7 +825,7 @@ async fn tags_that_cannot_be_read_are_the_key_s_to_take_off() {
             assert!(!got.1.to_string().contains("secret-text"));
             refused(got, 400, "has tags that cannot be read");
         }
-        e.does("DELETE", tags, json!({})).await;
+        e.does("DELETE", &all, json!({})).await;
         assert_eq!(e.status(e.user("ada"), "GET", NETWORKS).await, 200);
 
         e.tagged(&of, &env, "prod", Some(Uuid::from_u128(80))).await;
@@ -777,15 +842,15 @@ async fn tags_that_cannot_be_read_are_the_key_s_to_take_off() {
             axum::Extension(testing::service_account(1)),
             axum::Extension(let_in(&e.st, &org()).await.unwrap()),
             axum::extract::Path(names),
-            Ok(axum::extract::Query::try_from_uri(&tags.parse().unwrap()).unwrap()),
+            Ok(axum::extract::Query::try_from_uri(&all.parse().unwrap()).unwrap()),
         );
         let refused = asked.await.err().unwrap();
         assert!(matches!(refused, ApiError::AdminKeyOnly), "{refused:?}");
         assert_eq!(items(&e, tags).await, 1);
-        e.does("DELETE", tags, json!({})).await;
+        e.does("DELETE", &all, json!({})).await;
         assert_eq!(items(&e, tags).await, 0);
         // With none there, nothing is to be done.
-        e.does("DELETE", tags, json!({})).await;
+        e.does("DELETE", &all, json!({})).await;
         e.store.shutdown().await.unwrap();
     }
 }
