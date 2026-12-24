@@ -139,6 +139,46 @@ async fn one_role_is_granted_where_it_is_needed() {
     e.store.shutdown().await.unwrap();
 }
 
+/// Who may change an object and not read it learns nothing of it by sending what they guess: right
+/// or not, what only the platform sets is refused alike. For who may read it, it is compared.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_may_not_be_read_is_not_compared() {
+    let e = Env::new().await;
+    let (status, made) = e.asks(Roles::default(), NEW_NETWORK, network()).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let update = "network.networks.update";
+    e.role("blind", 1, &[update]).await;
+    e.give_own(WEB, "blind", "ann").await;
+    e.role("sees", 2, &[update, "network.networks.get"]).await;
+    e.give_own(WEB, "sees", "bob").await;
+    let one = format!("{NETWORKS}/{}", made["metadata"]["name"].as_str().unwrap());
+    let ask = async |who: &str, metadata: Option<&Value>| {
+        let mut body = json!({"labels": {"by": who}});
+        if let Some(metadata) = metadata {
+            body["metadata"] = metadata.clone();
+        }
+        let (status, _, said) = e.call(e.user(who), "PATCH", &one, body).await;
+        (status, said)
+    };
+    let (_, _, read) = e.call(e.user("bob"), "GET", &one, json!({})).await;
+    let right = parsed(&read)["metadata"].take();
+    let wrong = json!({"uid": Uuid::nil()});
+    assert_eq!(e.status(e.user("ann"), "GET", &one).await, 403);
+    let blind = ask("ann", Some(&right)).await;
+    assert_eq!(blind.0, StatusCode::BAD_REQUEST, "{}", blind.1);
+    assert!(blind.1.contains("set by the platform"), "{}", blind.1);
+    assert_eq!(ask("ann", Some(&wrong)).await, blind);
+    let (status, said) = ask("bob", Some(&wrong)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
+    let differs = "metadata.uid is not what the object has now";
+    assert!(said.contains(differs), "{said}");
+    let (status, said) = ask("bob", Some(&right)).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    let (status, said) = ask("ann", None).await;
+    assert_eq!(status, StatusCode::OK, "{said}");
+    e.store.shutdown().await.unwrap();
+}
+
 /// X6, X7: a stored role that cannot be read gives nothing, one with a permission that is not known
 /// gives the rest, and neither stops another: both are told to the log. The binding of the first
 /// says why it does not apply.

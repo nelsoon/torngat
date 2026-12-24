@@ -406,7 +406,212 @@ fn objects(v: &Value, at: &str) -> Vec<String> {
     own.into_iter().chain(below).collect()
 }
 
-/// Every create that takes a body, each after what it names: its address, and a body it takes.
+/// A change of the spec that the object at `one` takes; of a network, whose spec never changes, none.
+fn change_of(one: &str) -> Value {
+    let changes = [
+        ("/providerNetworks/", json!({"dns": ["192.0.2.1"]})),
+        ("/hostNetworks/", json!({"mtu": 9000})),
+        ("/networks/", json!({})),
+        ("/identityProviders/", json!({"audiences": ["other"]})),
+        ("/nodes/", json!({"placement": "ineligible"})),
+        ("/storagePools/", json!({"scrub_interval_days": 7})),
+        ("/volumes/", json!({"delete_protection": true})),
+        ("/instances/", json!({"vcpus": 1})),
+    ];
+    let found = changes.into_iter().find(|(part, _)| one.contains(part));
+    found.map_or_else(|| json!({"description": "new"}), |(_, change)| change)
+}
+
+/// Every kind, each object made with two labels.
+async fn filled() -> (Env, Vec<Kind>) {
+    let e = env().await;
+    for k in kinds() {
+        let (method, uri) = match &k.create {
+            Some((collection, id)) => (Method::POST, format!("{collection}?{id}={}", k.name)),
+            None => (Method::PATCH, k.one.clone()),
+        };
+        let body = json!({"spec": k.spec, "labels": {"a": "1", "b": "2"}});
+        let (s, v) = call(&e.app, method, &uri, Some(&body)).await;
+        assert_eq!(s, StatusCode::OK, "{uri}: {v}");
+    }
+    (e, kinds())
+}
+
+/// An object as read, sent back whole with one field of its spec and one label changed, is taken:
+/// what only the platform sets is what the object has, and is ignored. So is a part of it, and a
+/// `null` for what the object does not show.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_object_sent_back_as_read_is_taken() {
+    let (e, kinds) = filled().await;
+    for k in kinds {
+        let get = async || {
+            let (s, v) = call(&e.app, Method::GET, &k.one, None).await;
+            assert_eq!(s, StatusCode::OK, "{}: {v}", k.one);
+            v
+        };
+        let read = get().await;
+        for part in [
+            json!({"metadata": read["metadata"]}),
+            json!({"status": read["status"]}),
+            json!({"metadata": {"name": read["metadata"]["name"], "delete_time": null}}),
+            json!({"metadata": {}, "status": {}}),
+        ] {
+            let (s, v) = call(&e.app, Method::PATCH, &k.one, Some(&part)).await;
+            assert_eq!(s, StatusCode::OK, "{}: {v}", k.one);
+            assert_eq!(get().await, read, "nothing was asked for");
+        }
+        let mut body = read.clone();
+        let change = change_of(&k.one);
+        for (field, value) in change.as_object().unwrap() {
+            assert_ne!(body["spec"][field], *value, "{}", k.one);
+            body["spec"][field] = value.clone();
+        }
+        body["labels"] = json!({"a": "3"});
+        // Some changes need it.
+        body["etag"] = read["metadata"]["etag"].clone();
+        let (s, v) = call(&e.app, Method::PATCH, &k.one, Some(&body)).await;
+        assert_eq!(s, StatusCode::OK, "{}: {v}", k.one);
+        let now = get().await;
+        assert_eq!(now["spec"], body["spec"], "{}", k.one);
+        assert_eq!(now["metadata"]["labels"], json!({"a": "3", "b": "2"}));
+        assert_eq!(now["metadata"]["uid"], read["metadata"]["uid"]);
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// The path of each value in `v` that is no object, or an empty one.
+fn values(v: &Value, at: &str) -> Vec<String> {
+    match v.as_object().filter(|fields| !fields.is_empty()) {
+        Some(fields) => {
+            let below = fields.iter().map(|(k, v)| values(v, &format!("{at}/{k}")));
+            below.flatten().collect()
+        }
+        None => vec![at.to_owned()],
+    }
+}
+
+/// Another value of the same form.
+fn other(v: &Value) -> Value {
+    match v {
+        Value::Null => json!(1),
+        Value::Bool(b) => json!(!b),
+        Value::Number(n) => json!(n.as_u64().unwrap() + 1),
+        Value::String(s) => json!(format!("{s}0")),
+        Value::Array(items) => [&items[..], &[json!("s3cret")]].concat().into(),
+        Value::Object(_) => json!({"s3cret": 1}),
+    }
+}
+
+/// Each field of what only the platform sets that is not what the object has refuses the change,
+/// for every kind: the answer names it, and says nothing of what was sent or of what is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_only_field_that_differs_is_refused() {
+    let (e, kinds) = filled().await;
+    for k in kinds {
+        let (_, read) = call(&e.app, Method::GET, &k.one, None).await;
+        let ask = async |part: Value| {
+            let mut body = json!({"labels": {"a": "3"}});
+            for (name, value) in part.as_object().unwrap() {
+                body[name] = value.clone();
+            }
+            let answer = call(&e.app, Method::PATCH, &k.one, Some(&body)).await;
+            let said = refused(&k.one, &answer);
+            assert!(!said.contains("s3cret"), "{said}");
+            let (_, after) = call(&e.app, Method::GET, &k.one, None).await;
+            assert_eq!(after, read, "{body}");
+            said
+        };
+        let differs = |at: &str| {
+            format!(
+                "{at} is not what the object has now: remove it, or read the object again (labels \
+                 are changed in labels, at the top level)"
+            )
+        };
+        for part in ["metadata", "status"] {
+            for at in values(&read[part], "") {
+                let mut sent = read[part].clone();
+                let field = sent.pointer_mut(&at).unwrap();
+                *field = other(field);
+                let path = if part == "metadata" && at.starts_with("/labels/") {
+                    "metadata.labels".into()
+                } else {
+                    format!("{part}{}", at.replace('/', "."))
+                };
+                let said = ask(json!({part: sent})).await;
+                assert_eq!(said, differs(&path), "{}", k.one);
+            }
+            for sent in [
+                json!(null),
+                json!("s3cret"),
+                json!({"s3cret": 1}),
+                json!([]),
+            ] {
+                assert_eq!(ask(json!({part: sent})).await, differs(part));
+            }
+        }
+        // A label taken away or added there is no change of the labels, and is not taken for one.
+        for labels in [
+            json!({"a": "1"}),
+            json!({"a": "1", "b": "2", "s3cret": "3"}),
+        ] {
+            let said = ask(json!({"metadata": {"labels": labels}})).await;
+            assert_eq!(said, differs("metadata.labels"));
+        }
+        // What a tenant is not shown is refused alike, whether it is right or not.
+        if k.one.starts_with("/v1/orgs/") {
+            for (part, field, right) in [("metadata", "cell", "c0"), ("status", "node", "n1")] {
+                for guess in [right, "s3cret"] {
+                    let said = ask(json!({part: {field: guess}})).await;
+                    assert_eq!(said, differs(part));
+                }
+            }
+        }
+        for uid in [read["metadata"]["uid"].clone(), Value::Null] {
+            let said = ask(json!({"uid": uid})).await;
+            assert!(said.contains("set by the platform"), "{said}");
+        }
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// A change is compared only for who may read the object: each one that a `PATCH` changes is read by
+/// a `GET` at its path, whose permission has the same name but for its verb.
+#[test]
+fn each_changed_object_has_a_permission_to_read_it() {
+    let table = routes::table();
+    let asked = |verb, path: &str| {
+        let mut routes = table.routes();
+        let r = routes.find(|r| r.verb == verb && r.path == path).unwrap();
+        match r.access {
+            routes::Access::Needs(needs) => needs.permission.name(),
+            _ => panic!("{path} asks no permission"),
+        }
+    };
+    for k in kinds() {
+        let mut routes = table.routes();
+        let change = routes.find(|r| r.verb == routes::Verb::Patch && is_at(&k.one, r.path));
+        let path = change.unwrap().path;
+        let kind = asked(routes::Verb::Patch, path).strip_suffix(".update");
+        let get = format!("{}.get", kind.unwrap());
+        assert_eq!(asked(routes::Verb::Get, path), get);
+    }
+}
+
+/// The organization's own role `billing`, as the store holds it: no request makes one yet.
+async fn put_own_role(store: &Store) {
+    let time = "2026-12-23T00:00:00Z";
+    let role = json!({
+        "v": 1, "uid": "00000000-0000-4000-8000-000000000002", "name": "billing", "title": "",
+        "description": "", "permissions": ["compute.instances.list"],
+        "create_time": time, "created_by": "test", "update_time": time, "updated_by": "test",
+    });
+    let key = Key::new("iam", ["orgs", "acme", "roles", "billing"]).unwrap();
+    let role = serde_json::to_vec(&role).unwrap();
+    store.put(key, role, Precondition::Absent).await.unwrap();
+}
+
+/// Every create that takes a body, each after what it names: its address, and a body it takes. One
+/// names the role of [`put_own_role`].
 fn creates() -> Vec<(String, Value)> {
     let key = format!("torngatk1-sha256:{}", "a".repeat(64));
     let without_a_spec = [

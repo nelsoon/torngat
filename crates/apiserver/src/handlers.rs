@@ -815,6 +815,50 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 
+    /// What only the platform sets is compared at each attempt with the object as it is read for that
+    /// one: when a report came first, the status sent is not the object's any more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_attempt_made_again_compares_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let scope = project_scope("acme", "web").unwrap();
+        let vm = Name::new("vm").unwrap();
+        let key = instance_key(&scope, &vm).unwrap();
+        let uid = Uuid::now_v7();
+        let instance = |phase: &str| {
+            let meta = json!({"name": "vm", "scope": scope, "uid": uid, "generation": 1});
+            let spec = json!({"vcpus": 1, "memory_mib": 64});
+            let status = json!({"phase": phase});
+            serde_json::to_vec(&json!({"metadata": meta, "spec": spec, "status": status})).unwrap()
+        };
+        let put = async |v| store.put(key.clone(), v, Precondition::None).await.unwrap();
+        for reported in ["running", "pending"] {
+            put(instance("pending")).await;
+            let body = json!({"labels": {"env": "dev"}, "status": {"phase": "pending"}});
+            let upd = serde_json::from_value(body).unwrap();
+            let tries = std::sync::atomic::AtomicUsize::new(0);
+            let by = let_in(&st, &scope).await.unwrap();
+            let r = update_then(&st, &by, &scope, &vm, upd, async || {
+                if tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    put(instance(reported)).await;
+                }
+            })
+            .await;
+            let stored = store.get(&key).await.unwrap().unwrap().value;
+            if reported == "running" {
+                let Err(ApiError::InvalidArgument(said)) = r else {
+                    panic!("{r:?}");
+                };
+                assert!(said.starts_with("status.phase is not what"), "{said}");
+                assert_eq!((tries.into_inner(), stored), (1, instance(reported)));
+            } else {
+                assert_eq!((tries.into_inner(), r.unwrap().metadata.uid), (2, uid));
+            }
+        }
+        store.shutdown().await.unwrap();
+    }
+
     /// An update whose instance is deleted and made again under its name, with the same spec and
     /// labels, between its read and its write is refused: the new one stays as it was made. After a
     /// status write there it is tried again and made.
