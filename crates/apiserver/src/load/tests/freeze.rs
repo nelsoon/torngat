@@ -226,6 +226,67 @@ async fn a_frozen_customer_can_still_stop_a_provider() {
     e.store.shutdown().await.unwrap();
 }
 
+/// No role is given or taken away on what is frozen, itself or by its organization's freeze, also by
+/// a request that was let in before; the administrator's key is refused the same, and who has which
+/// role is still read. After the lift it goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frozen_customer_gives_and_takes_no_role() {
+    const ON_ORG: &str = "/v1/orgs/acme/roleBindings";
+    const ON_WEB: &str = "/v1/orgs/acme/projects/web/roleBindings";
+    for (frozen, on, all) in [
+        (org(), org(), ON_ORG),
+        (org(), web(), ON_WEB),
+        (web(), web(), ON_WEB),
+    ] {
+        let e = Env::new().await;
+        e.grant(&org(), "admin", "ann").await;
+        let vera_s = e.grant(&on, "viewer", "vera").await;
+        let one = format!("{all}/{}", vera_s.rsplit('/').next().unwrap());
+        let new = json!({"spec": {
+            "role": "viewer",
+            "principal": {"kind": "user", "provider": "idp", "id": "bob"},
+        }});
+        let bindings = given_on(&on, "bindings").unwrap();
+        let given = async || e.store.list(&bindings, None, 100).await.unwrap();
+        let before = given().await;
+        for (method, uri, body) in [
+            ("POST", all, new.clone()),
+            ("DELETE", one.as_str(), json!({})),
+        ] {
+            let what = format!("{method} on {on:?}, frozen: {frozen:?}");
+            let (reached, go) = e.store.pause_next_get(state_key(&on).unwrap());
+            let freeze = async {
+                reached.await.unwrap();
+                let freeze = e.freeze(&frozen).await;
+                drop(go);
+                freeze
+            };
+            let let_in = e.call(e.user("ann"), method, uri, body.clone());
+            let both = async { tokio::join!(let_in, freeze) };
+            let both = tokio::time::timeout(Duration::from_secs(60), both).await;
+            let ((status, _, told), freeze) = both.unwrap();
+            assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {told}");
+            assert!(told.contains("FROZEN"), "{what}: {told}");
+            for later in [
+                e.call(e.user("ann"), method, uri, body.clone()).await,
+                e.call(Roles::default(), method, uri, body).await,
+            ] {
+                assert_eq!((later.0, later.2), (status, told.clone()), "{what}");
+            }
+            assert_eq!(given().await, before, "{what}");
+            for uri in [all, one.as_str()] {
+                let read = e.status(e.user("ann"), "GET", uri).await;
+                assert_eq!(read, StatusCode::OK, "{uri}, {what}");
+            }
+            e.lift(&freeze).await;
+        }
+        let (status, _, body) = e.call(e.user("ann"), "DELETE", &one, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(given().await.len(), before.len() - 1);
+        e.store.shutdown().await.unwrap();
+    }
+}
+
 /// F25: an upload's parts and its finish are refused under a freeze; what was sent stays and can be
 /// read, and the upload goes on after the lift.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
