@@ -2416,16 +2416,24 @@ fn wait_applied_is_called_only_where_allowed() {
 /// (`crates/controller/src/disks.rs`, #145: an instance's boot volume and, by its `create_volume`
 /// called from `crates/controller/src/images.rs`, an image's volumes, each made on the condition
 /// that its owner's record is as read), and the API's organizations and projects
-/// (`crates/apiserver/src/tenancy.rs`, #555: a record made with its state key, on the condition
-/// that neither is there, and a write in one on the condition that its state key is as read), and
-/// `Volume.Key` (`crates/controller/src/volume_keys.rs`, #555: a project's key record and a
-/// volume's, on the condition that the project's state key is as read), and `Project.End`
+/// (`crates/apiserver/src/tenancy.rs` and `crates/apiserver/src/platform/organizations.rs`, #555: a
+/// record made with its state key, on the condition that neither is there, and a write in one on
+/// the condition that its state key is as read), the platform's own
+/// (`crates/apiserver/src/tenancy/platform.rs`, #553, made in the same way), the platform's state key
+/// (`crates/apiserver/src/platform/state.rs`, #557: a write of what decides who may do what on the
+/// platform, with that key put again on the condition that it is as read), and `Volume.Key`
+/// (`crates/controller/src/volume_keys.rs`, #555: a project's key record and a volume's, on the
+/// condition that the project's state key is as read), and `Project.End`
 /// (`crates/seam/src/operations/project.rs`, #555: a project's record and state key deleted and its
-/// key's tombstone put, on the condition that the state key and the key record are as read). A
-/// change that adds a caller adds its file here by name.
+/// key's tombstone put, on the condition that the state key and the key record are as read and that
+/// no freeze is on it), and the writes of the API's requests
+/// (`crates/apiserver/src/auth/proof.rs`, #556: each on what its request was decided from), with
+/// the tests of these, and the freeze's tests (`crates/controller/tests/freeze.rs`, #552: an
+/// instance placed in the change that freezes it). A change that adds a caller adds its file here by
+/// name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 26] = [
+    const ALLOWED: [&str; 35] = [
         "crates/store/src/lib.rs",
         // It names the function of `auth/proof.rs`, as a string, and calls nothing.
         "crates/torngatd/tests/store_sides.rs",
@@ -2510,9 +2518,14 @@ fn transact_is_called_only_where_allowed() {
 /// instance's record (`crates/seam/src/remove_instance.rs`, #602, likewise), the volumes of
 /// instances and images (`crates/controller/src/disks.rs`, #145, likewise, for
 /// `crates/controller/src/images.rs` too), the API's organizations and projects
-/// (`crates/apiserver/src/tenancy.rs`, #555, likewise), `Volume.Key`
-/// (`crates/controller/src/volume_keys.rs`, #555, likewise) and `Project.End`
-/// (`crates/seam/src/operations/project.rs`, #555, likewise). (A struct literal or a decoded
+/// (`crates/apiserver/src/tenancy.rs` and
+/// `crates/apiserver/src/platform/organizations.rs`, #555, likewise), the platform's own
+/// (`crates/apiserver/src/tenancy/platform.rs`, #553, likewise), the platform's state key
+/// (`crates/apiserver/src/platform/state.rs`, #557, likewise), `Volume.Key`
+/// (`crates/controller/src/volume_keys.rs`, #555, likewise), `Project.End`
+/// (`crates/seam/src/operations/project.rs`, #555, likewise), the API's plain writes made on the
+/// proof of their request (`crates/apiserver/src/auth/proof.rs`, #556, likewise), with its tests,
+/// and the freeze's tests (`crates/controller/tests/freeze.rs`, #552). (A struct literal or a decoded
 /// entry is not caught by a name: those are for tests and the decoders.)
 #[test]
 fn a_transaction_entry_is_made_only_where_allowed() {

@@ -71,8 +71,13 @@ cannot be read, or that the project's key "still wraps the key of a volume": the
 - `409 ABORTED` with "the delete of a project is being finished" means that another project's delete is at its last step, or
   that your own, sent before, still goes on: send the same delete again.
 - If no answer comes, or `503`, or an answer with a `cleanup` text (the project is deleted, but not all that was kept of
-  it is removed yet), send the same delete again, with the `uid`. `404 NOT_FOUND` then means that it was done. Until then the project
-  may stay `deleting`: nothing can be created in it, and what is in it can still be deleted.
+  it is removed yet), send the same delete again, with the `uid`. `404 NOT_FOUND` then means that it was done. `403 PERMISSION_DENIED`
+  after a delete you sent can mean the same, when your role was on the project alone and went with it: an `admin` of the
+  organization can send it again. Until then the project
+  may stay `deleting`: nothing can be created or changed in it, and what is in it can still be deleted. A role on it can
+  still be taken away, and none can be given.
+- The roles given on the project go with it. If many of them are taken away while the delete runs, it can answer
+  `409 ABORTED`: send it again.
 - There is no undo. The key that protects the project's disks is no longer given out by the platform. A backup that the
   operator made before still holds it.
 - The project's operations can no longer be read, and what the platform kept of the creates sent with a

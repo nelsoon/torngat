@@ -18,8 +18,9 @@ pub(crate) const PROJECT_END_BUSY: &str =
     "the delete of a project is being finished: send this one again";
 
 /// `Project.End`: the project `scope`, whose uid is `uid`, is gone and its key is no longer given
-/// out, in one write, or nothing changed. `marked` is the revision of its state key since it says
-/// `deleting`. On its own reads:
+/// out, in one write, or nothing changed. `marked` is the revision of its state key, `deleting`, as
+/// the delete last read it: the removal of a role binding on the project puts the key again as it
+/// is. On its own reads:
 ///
 /// 1. the state key is at `marked`, of `uid` and `deleting`. None is [`OpError::NotFound`], any
 ///    other [`OpError::Conflict`]. And no freeze of its own is on `scope`: one that ends frozen would

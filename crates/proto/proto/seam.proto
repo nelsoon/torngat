@@ -210,7 +210,7 @@ service Operations {
   rpc MembersEndWait(MemberEndWaitRequest) returns (MemberEndWaitAnswer);
   rpc AdminKeysReplace(AdminKeysReplaceRequest) returns (OpAnswer);
   rpc LevelHold(LevelHoldRequest) returns (LevelAnswer);
-  // `Project.End` (protocol 8, #555 R3-3c): ends a project being deleted and destroys its key, in
+  // `Project.End` (protocol 9, #555 R3-3c): ends a project being deleted and destroys its key, in
   // one write. One at a time on the server: a second asked meanwhile is answered
   // `failed { conflict }`.
   rpc ProjectEnd(ProjectEndRequest) returns (OpAnswer);
@@ -868,7 +868,8 @@ message ProjectEndRequest {
   Scope scope = 1;
   // The project's, 16 bytes.
   bytes uid = 2;
-  // The revision of the project's state key since it says `deleting`. Compared, never stored.
+  // The revision of the project's state key, `deleting`, as the delete last read it. Compared,
+  // never stored.
   uint64 marked = 3;
 }
 

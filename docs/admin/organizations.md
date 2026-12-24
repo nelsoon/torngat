@@ -95,8 +95,9 @@ torngat org delete acme
   the delete of its projects.
 - A refused delete changes nothing, and does not disturb what runs in the project.
 - With a project go the records of the creates made in it (the request ids, with the names, `spec`s, SSH keys and labels
-  that were sent) and its operations. With an organization goes the record of its own request id. Backups made before
-  still hold them.
+  that were sent), its operations and the roles given on it. With an organization go the record of its own request id,
+  its identity providers and the roles given on it. None of these hold a delete back. Backups made before still hold
+  them.
 - With a project goes its key, which protects the keys of its disks: the platform no longer gives it out, and never makes
   another for that project. It is not erased from everything the cluster ever wrote: a backup made before, and for a time
   the controllers' own disks, still hold it, encrypted. Delete old backups that you no longer need.
@@ -109,6 +110,8 @@ torngat org delete acme
   cluster: seconds, for tens of thousands of volumes. If no answer comes in time, send the same delete again.
 - One project's delete is finished at a time, for the whole cluster: one sent meanwhile can be answered `409 ABORTED`, "the
   delete of a project is being finished". Many deletes in a row, of any customer, delay the others.
+- While a project is `deleting`, a role on it can still be taken away, and none can be given. While an organization is
+  `deleting`, neither can be done.
 - There is no way back, but for a [restore](backup.md). `torngat org delete` therefore asks you to type the organization's
   name again: that name can never be used again. In a script, give it with
   `--confirm acme`.
@@ -161,7 +164,8 @@ organization: it answers the one the first request made, as it is now.
 | `200` | deleted. With a `cleanup` text: send the same delete again, until `404`, to remove the rest of what was kept of it |
 | `503`, "what the deleted ... left is still being removed" | deleted by an earlier try, and what was kept of it is still being removed: send the same delete again |
 | `404 NOT_FOUND` | there is none of this name: it was deleted, perhaps by an earlier try of yours |
-| `400 FAILED_PRECONDITION` | it is not empty; the message lists what is in it (`instances, volumes`). Nothing was changed |
+| `403 PERMISSION_DENIED` | the caller has no right to delete it, or, for a project, had it by a role on the project that an earlier try already deleted |
+| `400 FAILED_PRECONDITION` | it is not empty; the message lists what is in it (`instances, volumes`). Or it is `system`, which cannot be deleted. Nothing was changed |
 | `400 FAILED_PRECONDITION`, "still has the key of volume" | the volume is gone and its key is not: the stored records do not agree. The project is active again, with all it had. The controller destroys that key in about a minute: send the delete again then. If it is still refused, see [Troubleshooting](troubleshooting.md) |
 | `400 FAILED_PRECONDITION`, "the key record of a volume cannot be read" | a stored record is damaged, and it may need the key of this project; the controller log names the volume: see [Troubleshooting](troubleshooting.md). The project is active again |
 | `400 FAILED_PRECONDITION`, "still wraps the key of a volume that is not in it" | the stored records do not agree; the controller log names the volume: see [Troubleshooting](troubleshooting.md). The project is active again |

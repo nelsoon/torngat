@@ -9,12 +9,24 @@
 //! 2. **empty**: what is in it is read. While the state key stays at the mark's revision, there can
 //!    only be less of it, so this look is the proof, not the one before the mark;
 //! 3. **put back** when something came between: the object is active again, and the answer names
-//!    what remains; or **end**, on the mark's revision: the object is gone, and a project's name free. An
-//!    organization's state key says `gone` for ever, so its name never is. A project is ended by the
-//!    controller program, with its key ([`end`]); its refusal puts the project back too, and an
-//!    answer that was lost does not: the project may be gone;
-//! 4. **clear**: what no longer belongs to anyone (request records, operations) is removed, in
-//!    pages. Nothing is removed before the end, so an object put back has everything it had.
+//!    what remains, or the freeze; or **end**, on the mark's revision and while no freeze is on it:
+//!    the object is gone, and a project's name free. An organization's state key says `gone` for
+//!    ever, so its name never is. A project is ended by the controller program, with its key
+//!    ([`end`]); its refusal puts the project back too, and an answer that was lost does not: the
+//!    project may be gone;
+//! 4. **clear**: what no longer belongs to anyone (role bindings, request records, operations, an
+//!    organization's identity providers) is removed, in pages. Nothing is removed before the
+//!    end, so an object put back has everything it had.
+//!
+//! The mark is proved ([`crate::auth::proof`]). What follows it is not, also when an earlier delete
+//! made it and this one goes on: the mark was made by someone who proved the right to it, and what
+//! follows ends the object if it is empty or puts it back if not, whoever sends the delete again.
+//! That one is decided at the gate alone. A project's end is made by the controller program ([`end`]),
+//! which cannot carry this one's proof, and a new mark to carry it would stop an end still being made.
+//!
+//! The removal of a role binding on a project puts its state key again as it is, also while that
+//! says `deleting` ([`crate::role_bindings`]): the delete then goes on from step 2, at the new
+//! revision.
 //!
 //! A delete cut between two steps is sent again: one left `deleting` goes on from step 2; where the
 //! object is gone, the clear goes on. A create of a project clears first too
@@ -29,14 +41,13 @@ use torngat_api::operation::Operation as LongRunning;
 use torngat_api::tenancy::{State as Life, StateKey};
 use torngat_api::view::Deleted;
 use torngat_api::{Etag, Scope};
-use torngat_iam::Principal;
 use torngat_seam::OpError;
 use torngat_store::{Condition, Key, MAX_OPERATIONS, Operation, Prefix, StoreError, Versioned};
 use uuid::Uuid;
 
 use super::{
-    CreateRequest, changed, changed_text, log_write, organization, path, record_key, state_key,
-    state_now, unreadable, write_at,
+    changed, changed_text, log_write, organization, path, record_key, refuse_for_the_platform_s,
+    state_key, state_now, unreadable, write_at,
 };
 use crate::answer::Show;
 use crate::auth::Authorized;
@@ -152,6 +163,7 @@ pub(crate) async fn delete(
         refuse_for_the_platform_s(org, "it cannot be deleted")?;
     }
     let etag = asked.etag.map(Etag);
+    let mut last = changed(of);
     for failed in 0..CAS_RETRIES {
         if failed > 0 {
             retry_wait(failed).await;
@@ -200,30 +212,40 @@ pub(crate) async fn delete(
             }
             continue;
         }
-        let done = match end(st, of, uid, marked).await? {
+        let done = match end(st, &by, of, uid, marked).await? {
             Ok(gone_at) => Ok(gone_at),
             Err(OpError::Store(e)) => Err(e),
             Err(OpError::Refused(why)) => {
-                put_back(st, by, of, uid, marked).await?;
-                return Err(ApiError::FailedPrecondition(why));
+                if put_back(st, &by, of, (uid, mark), marked, REFUSED).await? {
+                    return Err(ApiError::FailedPrecondition(why));
+                }
+                continue;
             }
-            // Another delete ended it, or found something in it and put it back, or is at it.
             Err(OpError::NotFound(why) | OpError::Conflict(why)) => {
-                to_delete(st, of, Some(uid)).await?;
-                return Err(ApiError::Aborted(why));
+                let (now, _) = to_delete(st, of, Some(uid)).await?;
+                if now.state != mark {
+                    // Another delete ended it, or found something in it and put it back.
+                    return Err(ApiError::Aborted(why));
+                }
+                if is_frozen(st, of).await?
+                    && put_back(st, &by, of, (uid, mark), marked, FROZEN).await?
+                {
+                    return Err(frozen(of));
+                }
+                // The freeze that refused the write is lifted since, a role binding was removed, or
+                // another end runs.
+                last = ApiError::Aborted(why);
+                continue;
             }
             Err(e) => return Err(e.into()),
         };
-        log_write(by, of, uid, "deleted", &done);
+        log_write(by.principal(), of, uid, "deleted", &done);
         let gone = done?.map(|at| (uid, at));
-        return Ok(Json(if clear_after_end(st, of, gone).await {
-            serde_json::json!({})
-        } else {
-            serde_json::json!({"cleanup": "deleted, but what it left is not all removed \
-                yet: send the same delete again to go on, until it answers 404"})
-        }));
+        let cleared = clear_after_end(st, of, gone).await;
+        let cleanup = (!cleared).then(|| UNFINISHED.to_owned());
+        return Ok(Deleted { cleanup });
     }
-    Err(changed(of))
+    Err(last)
 }
 
 /// The key of the freeze on `of` itself.
@@ -260,12 +282,13 @@ pub(crate) fn state_as(of: &Scope, uid: Uuid, state: Life) -> Result<Operation, 
 /// What [`put_back`] is logged with, by its reason.
 const NOT_EMPTY: &str = "active again, as it is not empty";
 const FROZEN: &str = "active again, as it is frozen";
+const REFUSED: &str = "active again, as its end was refused";
 
 /// Makes `of` active again, on the condition that its state key is still at `marked`: it was not
-/// empty after its mark, or a freeze is on it. Done also when another delete put it back or marked
-/// it again since; one that ended it, or that the name has another object, is [`to_delete`]'s error.
-/// Not done (`false`) when it still has this very `mark`, at another revision: a role binding on it
-/// was removed.
+/// empty after its mark, a freeze is on it, or its end was refused. Done also when another delete
+/// put it back or marked it again since; one that ended it, or that the name has another object, is
+/// [`to_delete`]'s error. Not done (`false`) when it still has this very `mark`, at another
+/// revision: a role binding on it was removed.
 async fn put_back(
     st: &AppState,
     by: &Authorized,
@@ -328,13 +351,15 @@ fn under(keyspace: &str, segs: Vec<&str>) -> Result<Prefix, ApiError> {
 }
 
 /// The last write of a delete: `of`, whose object has `uid`, is gone, on the condition that its
-/// state key is still at `marked`. An organization's is the revision of its `gone` state key.
+/// state key is still at `marked` and that no freeze is on it. An organization's is the revision of
+/// its `gone` state key.
 ///
 /// A project's is the controller program's `Project.End`, which destroys the project's key in the
 /// same write, on its own checks. It is refused ([`OpError::Refused`]: nothing was written) while a
-/// disk of the project still has its key.
-async fn end(
+/// disk of the project still has its key, or a freeze is on the project.
+pub(super) async fn end(
     st: &AppState,
+    by: &Authorized,
     of: &Scope,
     uid: Uuid,
     marked: u64,
@@ -345,7 +370,10 @@ async fn end(
     let record = record_key(of)?;
     let gone = state_as(of, uid, Life::Gone(now()))?;
     let writes = vec![Operation::Delete { key: record }, gone];
-    let done = write_at(st, of, Some(marked), None, writes).await?;
+    let unfrozen = Condition::Absent {
+        key: freeze_key(of)?,
+    };
+    let done = write_at(by, of, Some(marked), Some(unfrozen), writes).await?;
     Ok(done.map(Some).map_err(|e| match e {
         StoreError::ConditionFailed { .. } => OpError::Conflict(changed_text(of)),
         e => e.into(),
