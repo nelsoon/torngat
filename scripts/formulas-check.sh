@@ -10,8 +10,9 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 top=$PWD
-# Nothing of the machine's own settings, no other toolchain, no network.
+# Nothing of the machine's own settings, and no other toolchain.
 export GOENV=off GOTOOLCHAIN=local GOWORK=off CGO_ENABLED=0
+unset GOPROXY GOSUMDB GOPRIVATE GONOPROXY GONOSUMDB GOINSECURE
 want=go$(sed -n 's/^go //p' formulas/go.mod)
 have=$(go env GOVERSION)
 [ "$have" = "$want" ] || { echo "formulas-check: go.mod names $want, and this is $have" >&2; exit 1; }
