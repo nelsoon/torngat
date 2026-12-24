@@ -938,6 +938,43 @@ mod tests {
         assert!(read("all::<Volume>(") < read("all::<Image>("));
     }
 
+    /// An image record under a customer's key that says it is the platform's image `m`, being deleted,
+    /// with that image's uid: the platform image's volume stays (#571), and the record at the customer's
+    /// key is what goes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_image_that_says_platform_does_not_delete_the_platform_s_volume() {
+        use crate::node_index::tests::{n, projects};
+        let (_dir, store, ctl, mut image) = importing().await;
+        image.status.phase = ImagePhase::Ready;
+        put_image(&store, &image).await;
+        let v: Volume = obj(
+            image_volume(&n("m")).unwrap().as_str(),
+            json!({"volume_type": "fast", "size_gib": 2}),
+            json!({"phase": "ready", "owner": {"image": image.metadata.uid},
+                   "pool": {"name": "p1", "uid": Uuid::now_v7()}}),
+        );
+        let vkey = keys::volume(&Scope::Platform, &v.metadata.name).unwrap();
+        let bytes = serde_json::to_vec(&v).unwrap();
+        store
+            .put(vkey.clone(), bytes.clone(), Precondition::None)
+            .await
+            .unwrap();
+        let mut lie = image.clone();
+        lie.metadata.delete_time = Some(now());
+        lie.status.phase = ImagePhase::Deleting;
+        let at = keys::image(&projects()[0], &n("m")).unwrap();
+        let lie = serde_json::to_vec(&lie).unwrap();
+        store
+            .put(at.clone(), lie, Precondition::None)
+            .await
+            .unwrap();
+        images_once(ctl.sched()).await.unwrap();
+        assert_eq!(store.get(&vkey).await.unwrap().unwrap().value, bytes);
+        assert!(store.get(&at).await.unwrap().is_none());
+        assert!(store.get(&image_key(&image)).await.unwrap().is_some());
+        store.shutdown().await.unwrap();
+    }
+
     /// An image that node n1 imports, whose two sizes are reported and whose volumes are not made
     /// yet, on the store of a controller.
     async fn importing() -> (tempfile::TempDir, torngat_store::Store, Controller, Image) {

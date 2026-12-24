@@ -24,6 +24,7 @@ use torngat_api::network::{
 use torngat_api::node::Node;
 use torngat_api::{Name, Object, Scope};
 use torngat_seam::allocations::{Allocations, Unreadable, as_read};
+use torngat_seam::record::Record;
 use torngat_store::{
     Condition, Key, KeyError, Kv, MAX_CONDITIONS, Operation, Precondition, StoreError, Transaction,
     Versioned,
@@ -312,7 +313,7 @@ async fn write_interfaces(
         let Some(v) = kv.get(&key).await? else {
             return Ok(None);
         };
-        let mut i: Instance = serde_json::from_slice(&v.value)?;
+        let mut i = Instance::decode(&key, &v.value)?;
         if i.metadata.uid != inst.metadata.uid || i.spec.interfaces != inst.spec.interfaces {
             return Ok(None);
         }

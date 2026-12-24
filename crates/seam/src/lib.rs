@@ -63,6 +63,7 @@ pub mod operations;
 mod organization_state;
 mod platform_images;
 pub mod project_key;
+pub mod record;
 pub mod relay;
 mod remove_instance;
 pub mod server;

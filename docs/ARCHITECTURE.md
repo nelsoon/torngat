@@ -119,6 +119,12 @@ key of a volume of the project is not destroyed, the API puts the project back t
 When its answer is lost, the project may be gone, so nothing is put back: the delete sent again finds out. A project made
 again under the name has another uid, so another key.
 
+**A record is what its key says** (`crates/seam/src/record.rs`; #571). The keys of instances, volumes, images and
+networks are built, and read back, in one place, and the controller and the seam's operations decode such a record only
+with its key, whose scope and name replace those in the record. The lists of who may write what go by the key, so this
+makes them hold for what is done with a record too. The node index logs a record that said otherwise and sends its
+node the corrected one. The kinds that are the platform's alone are decoded as they are stored.
+
 **What is made in a project** (`crates/apiserver/src/creates.rs`). Every create of an instance, a volume, an image or a
 network in a project goes through one function, `creates::create_in`, and is one transaction: the object, on the
 condition that none has its name; its operation, if it has one; the record of its request id, if it has one; and the

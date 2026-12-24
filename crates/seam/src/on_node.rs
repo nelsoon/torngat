@@ -2,7 +2,6 @@
 //! makes again on the controller program's side (owner's decision Q323 a). One function for both,
 //! over the store (the operation) or the serving program's handle (the API).
 
-use serde::de::DeserializeOwned;
 use torngat_api::Name;
 use torngat_api::compute::Instance;
 use torngat_api::image::{Image, ImagePhase};
@@ -13,6 +12,7 @@ use torngat_store::{Key, Kv, Prefix};
 use uuid::Uuid;
 
 use crate::OpError;
+use crate::record::Record;
 
 /// Every name [`on_node`] and [`compute_removal`] give of what keeps a node: an
 /// `OpError::Holds` that crosses the seam's socket is taken back for these names only
@@ -53,7 +53,7 @@ const PAGE: usize = 100;
 
 /// Whether any object under `prefix` (each decoded as `T`; one that does not decode is an error)
 /// passes `f`, by pages.
-async fn any<T: DeserializeOwned>(
+async fn any<T: Record>(
     kv: &impl Kv,
     prefix: &Prefix,
     f: impl Fn(&T) -> bool,
@@ -63,8 +63,8 @@ async fn any<T: DeserializeOwned>(
         let rows = kv.list(prefix, after.as_ref(), PAGE).await?;
         let full = rows.len() == PAGE;
         after = rows.last().map(|(k, _)| k.clone());
-        for (_, v) in rows {
-            if f(&serde_json::from_slice(&v.value)?) {
+        for (k, v) in rows {
+            if f(&T::decode(&k, &v.value)?) {
                 return Ok(true);
             }
         }

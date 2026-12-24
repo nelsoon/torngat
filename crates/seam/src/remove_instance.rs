@@ -5,10 +5,10 @@
 
 use torngat_api::compute::Instance;
 use torngat_api::storage::{Volume, VolumeOwner};
-use torngat_api::{Name, Scope};
-use torngat_store::{Condition, Key, Kv, Operation, StoreError, Transaction};
+use torngat_store::{Condition, KeyError, Kv, Operation, StoreError, Transaction};
 
 use crate::allocations::as_read;
+use crate::record::{self, Record};
 
 /// Removes `inst`, read at `revision`, and in the same transaction settles its boot volume as
 /// `boot_disk.keep` says in that record: kept, the volume loses its owner and nothing deletes it
@@ -32,7 +32,7 @@ pub async fn remove_instance<E: From<StoreError>>(
     with: impl Future<Output = Result<(Vec<Condition>, Vec<Operation>), E>>,
 ) -> Result<u64, E> {
     let (scope, name) = (&inst.metadata.scope, &inst.metadata.name);
-    let ikey = key("compute", scope, "instances", name)?;
+    let ikey = record::instance_key(scope, name).map_err(no_key)?;
     let mut conditions = vec![Condition::Revision {
         key: ikey.clone(),
         revision,
@@ -40,11 +40,11 @@ pub async fn remove_instance<E: From<StoreError>>(
     let mut operations = vec![Operation::Delete { key: ikey }];
     // An instance's name too long for its boot volume's: none could be made.
     if let (Some(boot), Ok(Some(volume))) = (&inst.spec.boot_disk, inst.spec.boot_volume(name)) {
-        let vkey = key("storage", scope, "volumes", &volume)?;
+        let vkey = record::volume_key(scope, &volume).map_err(no_key)?;
         let read = kv.get(&vkey).await?;
         conditions.push(as_read(&vkey, read.as_ref()));
         if let Some(read) = read {
-            let mut v: Volume = serde_json::from_slice(&read.value).map_err(json)?;
+            let mut v = Volume::decode(&vkey, &read.value).map_err(json)?;
             let owner = (!boot.keep).then_some(VolumeOwner::Instance {
                 instance: inst.metadata.uid,
                 delete_with_it: true,
@@ -74,10 +74,8 @@ pub async fn remove_instance<E: From<StoreError>>(
     })
 }
 
-fn key(keyspace: &str, scope: &Scope, kind: &str, name: &Name) -> Result<Key, StoreError> {
-    let mut segs = scope.segments();
-    segs.extend([kind, name.as_str()]);
-    Key::new(keyspace, segs).map_err(|e| StoreError::Refused(e.to_string()))
+fn no_key(e: KeyError) -> StoreError {
+    StoreError::Refused(e.to_string())
 }
 
 fn json(e: serde_json::Error) -> StoreError {

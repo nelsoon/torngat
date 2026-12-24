@@ -11,6 +11,7 @@ use torngat_api::tenancy::{State, StateKey, TenancyKind};
 use torngat_api::{Name, Scope};
 use torngat_keys::{PlatformKey, Purpose, Secret, Wrapped};
 use torngat_seam::project_key::{LiveProjectKey, ProjectKeyRecord, is_a_system_project_s};
+use torngat_seam::record::Record;
 use torngat_seam::{
     KeyFuture, OpError, PlatformKeyOperations, QuestionFuture, SchedulingQuestions, VolumeKeyAnswer,
 };
@@ -39,6 +40,8 @@ pub struct PlatformScopeKeyRecord {
     pub platform_key: String,
     pub wrapped: Wrapped,
 }
+
+impl Record for PlatformScopeKeyRecord {}
 
 /// What a volume is refused with whose project key cannot be found: every disk of a project made
 /// before the keys went by uid, whose key record is under the project's name, which nothing reads.
@@ -109,16 +112,9 @@ pub async fn load_platform_key(
     Ok(key)
 }
 
-fn decode<T: serde::de::DeserializeOwned>(v: &Versioned) -> Result<T, OpError> {
-    Ok(serde_json::from_slice(&v.value)?)
-}
-
-async fn get<T: serde::de::DeserializeOwned>(
-    store: &Store,
-    key: &Key,
-) -> Result<Option<T>, OpError> {
+async fn get<T: Record>(store: &Store, key: &Key) -> Result<Option<T>, OpError> {
     let v = store.get(key).await?;
-    v.as_ref().map(decode).transpose()
+    Ok(v.map(|v| T::decode(key, &v.value)).transpose()?)
 }
 
 fn internal(e: impl std::fmt::Display) -> OpError {
@@ -275,6 +271,11 @@ async fn check_and_get(
             return Err(OpError::Lost(
                 "the volume's key is gone: it is not made again".into(),
             ));
+        }
+        // Made for the volume at another place, which has the uid too: as one that is not here.
+        if (old.as_ref()).is_some_and(|r| (&r.scope, &r.name) != (scope, name)) {
+            tracing::error!(volume = %uid, "the volume's key is of a volume at another place");
+            return Err(denied());
         }
         if old.as_ref().is_some_and(|r| r.wrapped.is_none()) {
             return Err(OpError::Refused("the volume's key is destroyed".into()));
@@ -570,8 +571,9 @@ async fn destroy_if_gone(store: &Store, at: &Key, v: Versioned) -> Result<bool, 
     if rec.wrapped.is_none() {
         return Ok(false);
     }
-    if let Some(cur) = store.get(&keys::volume(&rec.scope, &rec.name)?).await? {
-        let volume: Volume = serde_json::from_slice(&cur.value)?;
+    let of = keys::volume(&rec.scope, &rec.name)?;
+    if let Some(cur) = store.get(&of).await? {
+        let volume = Volume::decode(&of, &cur.value)?;
         if keys::volume_key(volume.metadata.uid)? == *at {
             return Ok(false);
         }

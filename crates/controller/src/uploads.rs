@@ -27,9 +27,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use torngat_api::image::{Image, ImagePhase};
-use torngat_members::leader::Current;
-use torngat_seam::{Seam, holds};
-use torngat_store::{Key, Leadership as _, Rows};
+use torngat_seam::record::Record;
+use torngat_store::{Leadership as _, Rows};
 use torngat_uploads::{Uploads, Verdict};
 use uuid::Uuid;
 
@@ -89,23 +88,9 @@ impl Images {
             undecoded: 0,
             blind: 0,
         };
-        // By its key, whatever its record holds.
-        let is_freeze = |key: &Key| holds::frozen_at(key).is_some();
-        let freezes: BTreeSet<_> = rows
-            .iter()
-            .map(|(k, _)| k)
-            .filter(|k| is_freeze(k))
-            .collect();
-        let frozen = |i: &Image| {
-            let over = holds::keys_over(&i.metadata.scope);
-            over.is_ok_and(|over| over.iter().any(|key| freezes.contains(key)))
-        };
-        for (_, v) in rows.iter().filter(|(k, _)| !is_freeze(k)) {
-            let (uid, verdict) = match serde_json::from_slice::<Image>(&v.value) {
-                Ok(i) => match verdict(Some(&i)) {
-                    Verdict::InProgress if frozen(&i) => (i.metadata.uid, Verdict::Held),
-                    verdict => (i.metadata.uid, verdict),
-                },
+        for (k, v) in rows {
+            let (uid, verdict) = match Image::decode(k, &v.value) {
+                Ok(i) => (i.metadata.uid, verdict(Some(&i))),
                 Err(_) => {
                     images.undecoded += 1;
                     match uid_of(&v.value) {

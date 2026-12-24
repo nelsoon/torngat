@@ -4023,6 +4023,7 @@ const RESERVED_WORDS: &[(&str, &str, usize, &str)] = &[
         "the paths of the sessions of the platform's own people, and of their count",
     ),
     ("crates/pki/src/lib.rs", "platform", 3, "a keyspace"),
+    ("crates/seam/src/record.rs", "platform", 1, "its scope"),
     (
         "crates/pki/src/lib.rs",
         "torngat",
@@ -4135,6 +4136,62 @@ fn no_code_treats_an_organization_by_its_name() {
         .chain(NAMES_AN_ORGANIZATION)
         .map(|(f, w, n, _)| ((*f, *w), *n));
     assert_eq!(words, listed.collect());
+}
+
+/// The functions of the controller and of the seam that decode JSON and name one of the kinds whose
+/// record is what its key says, or a type that can be one, and what each decodes instead.
+const DECODES_BESIDE_A_SCOPED_RECORD: &[&str] = &[
+    "crates/controller/src/images.rs images_once", // nodes
+    "crates/controller/src/membership.rs read",    // nodes
+    "crates/controller/src/node_index.rs decode",  // the platform's kinds (`own` below)
+    "crates/controller/src/node_index.rs instance_row", // the node one that does not decode names
+    "crates/controller/src/ops.rs complete",       // an operation
+    "crates/controller/src/volume_keys.rs destroy_if_gone", // a key record
+    "crates/seam/src/on_node.rs on_node",          // a node
+    "crates/seam/src/operations/volume.rs destroy_between", // a key record
+];
+
+/// An instance, a volume, an image or a network is decoded with its key (#571), so that what the record
+/// says of its scope and its name decides nothing. A function that decodes JSON and names one of them,
+/// or is generic over what it decodes, is listed with the reason, or fails here. Not seen: a type that
+/// is told to the decode by nothing in the function, such as a field's.
+#[test]
+fn every_scoped_record_is_decoded_with_its_key() {
+    const KINDS: [&str; 5] = ["Instance", "Volume", "Image", "Network", "DeserializeOwned"];
+    const DECODES: [&str; 4] = ["from_slice", "from_value", "from_str", "from_reader"];
+    let any = |t: &[Tok], of: &[&str]| t.iter().any(|t| of.iter().any(|w| is_ident(Some(t), w)));
+    let see = |toks: &[Tok]| -> Vec<String> {
+        let beside = |f: &Func| {
+            any(&toks[f.body.0..f.body.1], &DECODES) && any(&toks[f.sig..f.body.1], &KINDS)
+        };
+        functions(toks)
+            .into_iter()
+            .filter(beside)
+            .map(|f| f.name)
+            .collect()
+    };
+    // `decode::<Volume>(b)`: a decode of its own, without the key.
+    let own = |t: &[Tok]| {
+        t.windows(5).any(|w| {
+            is_ident(w.first(), "decode") && is_punct(w.get(3), '<') && any(&w[4..], &KINDS)
+        })
+    };
+    assert!(own(&lex("decode::<Volume>(b)")) && !own(&lex("Volume::decode(k, b)")));
+    let src = "fn a() { from_slice::<Volume>(b) } fn b(v: &Image) { let n: Node = from_slice(b); }
+        fn c<T: DeserializeOwned>() -> T { from_slice(b) } fn d() { Volume::decode(k, b) }
+        fn e() -> Node { from_slice(b) }";
+    assert_eq!(see(&lex(src)), ["a", "b", "c"]);
+
+    let mut found = Vec::new();
+    for (path, toks) in &production_files() {
+        let ours = ["crates/controller/src/", "crates/seam/src/"];
+        if ours.iter().any(|p| path.starts_with(p)) && path != "crates/seam/src/record.rs" {
+            assert!(!own(toks), "{path}");
+            found.extend(see(toks).iter().map(|f| format!("{path} {f}")));
+        }
+    }
+    found.sort();
+    assert_eq!(found, DECODES_BESIDE_A_SCOPED_RECORD);
 }
 
 /// The platform's own organization differs from any other only where the list says (#553).

@@ -16,6 +16,7 @@ use serde_json::{Value, json};
 use torngat_api::Name;
 use torngat_api::compute::{Instance, PowerState};
 use torngat_api::node::{Node, NodePhase};
+use torngat_seam::record::Record;
 use torngat_store::{Key, Versioned};
 use uuid::Uuid;
 
@@ -61,7 +62,7 @@ fn oracle_refusing(
     let mut count: HashMap<Uuid, usize> = HashMap::new();
     let mut pending = Vec::new();
     for (k, v) in instances {
-        let Ok(i) = serde_json::from_slice::<Instance>(&v.value) else {
+        let Ok(i) = Instance::decode(&k, &v.value) else {
             continue;
         };
         match &i.status.node {

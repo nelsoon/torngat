@@ -18,7 +18,7 @@ use torngat_proto::API_VERSION;
 use torngat_proto::protocol::{NOT_OF_FORM, Speaks};
 use torngat_proto::v1::control_server::Control;
 use torngat_proto::v1::*;
-use torngat_seam::channel::uploads::ReadError;
+use torngat_seam::record::Record;
 use torngat_seam::{OpError, Seam};
 use torngat_store::{Kv, Precondition, StoreError};
 use uuid::Uuid;
@@ -1118,27 +1118,14 @@ impl Control for ControlService {
         let r = req.into_inner();
         let (scope, name, uid) = scoped_object(r.org, r.project, r.name, &r.uid)?;
         let key = keys::image(&scope, &name).map_err(internal)?;
-        let image: Option<torngat_api::image::Image> =
-            match self.ctl.seam.get(&key).await.map_err(store_err)? {
-                Some(v) => Some(serde_json::from_slice(&v.value).map_err(internal)?),
-                None => None,
-            };
-        let may = |i: &torngat_api::image::Image| images::may_read_upload(i, &me, uid);
-        let image = image
-            .filter(may)
-            .ok_or_else(|| Status::permission_denied("the image is not imported by this node"))?;
-        if let (Some(from), Scope::Project { .. }) = (&self.ctl.project_uploads, &scope) {
-            let limits = images::settings(&self.ctl.seam).await.map_err(internal)?;
-            let most = limits.max_image_gib.saturating_mul(1 << 30);
-            // Answered at once: the wait for a turn is the stream's, which no limit of the call
-            // cuts.
-            let reading = from.read(me.uid, &scope, &image, r.offset, most);
-            return Ok(Response::new(Box::pin(
-                reading.map_err(upload_unread)?.map(|part| {
-                    let chunk = part.map(|data| UploadChunk { data });
-                    chunk.map_err(upload_unread)
-                }),
-            )));
+        let image = match self.ctl.seam.get(&key).await.map_err(store_err)? {
+            Some(v) => Some(torngat_api::image::Image::decode(&key, &v.value).map_err(internal)?),
+            None => None,
+        };
+        if !image.is_some_and(|i| images::may_read_upload(&i, &me, uid)) {
+            return Err(Status::permission_denied(
+                "the image is not imported by this node",
+            ));
         }
         let uploads = self
             .ctl
@@ -1440,7 +1427,7 @@ async fn assigned_instance(
     let Some(v) = seam.get(key).await.map_err(store_err)? else {
         return Err(denied());
     };
-    let inst: Instance = serde_json::from_slice(&v.value).map_err(internal)?;
+    let inst = Instance::decode(key, &v.value).map_err(internal)?;
     if inst.metadata.uid != uid || !me.holds(inst.status.node.as_ref(), inst.status.node_uid) {
         return Err(denied());
     }
@@ -1583,7 +1570,7 @@ pub(crate) async fn assigned_to(
     let rows = crate::scheduler::list_all(store, &prefix).await?;
     let mut out = Vec::new();
     for (k, v) in rows {
-        let on = match serde_json::from_slice::<Instance>(&v.value) {
+        let on = match Instance::decode(&k, &v.value) {
             Ok(i) => me.is_some_and(|u| {
                 crate::node_refs::is_on(i.status.node.as_ref(), i.status.node_uid, (node, u))
             }),
