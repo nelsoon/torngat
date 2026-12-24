@@ -21,6 +21,15 @@ use uuid::Uuid;
 
 /// A session of the node of `cfg`, as the agent runs it, without storage.
 fn session(cfg: AgentConfig, runtime: &FakeRuntime) -> tokio::task::JoinHandle<()> {
+    session_keeping(cfg, runtime, torngat_agent::Kept::default())
+}
+
+/// As [`session`], with what the agent keeps given by the test.
+fn session_keeping(
+    cfg: AgentConfig,
+    runtime: &FakeRuntime,
+    kept: torngat_agent::Kept,
+) -> tokio::task::JoinHandle<()> {
     let runtime = runtime.clone();
     tokio::spawn(async move {
         let connector = torngat_agent::Connector::new(&cfg).unwrap();
@@ -38,7 +47,7 @@ fn session(cfg: AgentConfig, runtime: &FakeRuntime) -> tokio::task::JoinHandle<(
             &mut storage,
             &mut importer,
             &mut torngat_agent::net::Off,
-            &torngat_agent::Kept::default(),
+            &kept,
         )
         .await;
         panic!("the session ended: {ended:?}");
@@ -255,7 +264,10 @@ async fn a_frozen_instance_is_not_started_again() {
     for (key, _, value) in &vms {
         put(&e, key, value.clone()).await;
     }
-    let s = session(cfg, &runtime);
+    let kept = torngat_agent::Kept::default();
+    let held = kept.held_revisions().unwrap();
+    let freezes = || held(torngat_proto::v1::Kind::Holds, "");
+    let s = session_keeping(cfg, &runtime, kept);
     let all = async |phase: &str, why: Option<&str>| {
         for (key, ..) in &vms {
             until(phase, || async {
@@ -268,8 +280,18 @@ async fn a_frozen_instance_is_not_started_again() {
     };
     all("running", None).await;
     let web = freeze_key(&project("web"));
+    // The guest ends just before the freeze: no pass of the agent looks between the two, as it would
+    // start it again, and say so. The one in flight is past both, at the start of a third.
+    let hold = Arc::new(tokio::sync::Semaphore::new(0));
+    runtime.hold_starts(hold.clone());
+    let (other, _, value) = placed(&project("db"), "other");
+    put(&e, &other, value).await;
+    until("a start held", || async { runtime.holding() == 1 }).await;
+    let told = freezes();
     runtime.ends(vms[1].1);
     put(&e, &web, b"any".to_vec()).await;
+    until("the node told", || async { freezes() != told }).await;
+    hold.add_permits(100);
     all("stopped", Some(FROZEN)).await;
     tokio::time::sleep(2 * torngat_agent::STORAGE_RETRY + Duration::from_secs(1)).await;
     all("stopped", Some(FROZEN)).await;

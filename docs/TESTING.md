@@ -69,6 +69,9 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
   `crates/controller/tests/host_status.rs`).
 - A case that is only there when two things happen within a time measures that time, and is made again
   when the machine took longer (`a_session_its_node_closed_just_before_the_change_is_closed_with_1012`).
+- Two things that a program must find together, with none of its passes between them, are made while a
+  pass is held, not one quickly after the other (`a_frozen_instance_is_not_started_again` in
+  `crates/controller/tests/freeze.rs`).
 - A write that answered `Unavailable` may not be committed yet, and a read made then may answer the
   old value: a test that needs it committed and not applied waits until a read index is past it,
   with a deadline (`callers_of_a_cached_value_share_a_failed_read`).
