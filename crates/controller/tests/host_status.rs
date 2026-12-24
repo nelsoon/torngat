@@ -8,7 +8,7 @@ mod common;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use common::{Env, env, n, node_cfg};
+use common::{Env, env, env_with_time, n, node_cfg};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use torngat_agent::{AgentConfig, Kept};
@@ -421,11 +421,31 @@ async fn writes_in_one_session(e: &Env, cfg: &AgentConfig, kept: &Kept) -> Vec<N
     writes
 }
 
+/// `writes`, the first made to `before`, without those that say only that the memory of the machine
+/// the test runs on changed: that of a virtual machine can, every few seconds, and the node then
+/// rightly reports it.
+fn but_for_the_memory(mut before: Node, mut writes: Vec<Node>) -> Vec<Node> {
+    let without = |node: &Node| {
+        let mut status = node.status.clone();
+        for numa in &mut status.inventory.numa_nodes {
+            numa.memory_bytes = 0;
+        }
+        status
+    };
+    writes.retain(|node| {
+        let last = std::mem::replace(&mut before, node.clone());
+        node.status == last.status || without(node) != without(&last)
+    });
+    writes
+}
+
 /// A session starts with the host status last reported (a controller restarted, the agent kept
 /// running): one `Register`, with the same `host`, and nothing more unless it changed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_reconnect_sends_the_host_status_once() {
-    let e = env(Vec::new(), false).await;
+    // A report that failed is sent again by the next session: that nothing changed is only true
+    // of reports that were all taken.
+    let e = env_with_time().await;
     let cfg = node_cfg(&e, "n1", "active").await;
     let tree = host_tree("2026.1.1");
     let kept = Kept::with_host_root(tree.path().to_path_buf());
@@ -444,7 +464,9 @@ async fn a_reconnect_sends_the_host_status_once() {
     );
 
     // A reconnect, nothing changed: its `Register` carries the same host and writes nothing.
+    let (before, _) = stored(&e, "n1").await;
     let again = writes_in_one_session(&e, &cfg, &kept).await;
+    let again = but_for_the_memory(before, again);
     assert!(again.is_empty(), "{again:?}");
 
     // A reconnect after the platform changed: the first `Register` still says what was
@@ -455,7 +477,9 @@ async fn a_reconnect_sends_the_host_status_once() {
         "SYSEXT_VERSION_ID=2026.1.2\n",
     )
     .unwrap();
+    let (before, _) = stored(&e, "n1").await;
     let changed = writes_in_one_session(&e, &cfg, &kept).await;
+    let changed = but_for_the_memory(before, changed);
     assert_eq!(changed.len(), 1, "{changed:?}");
     assert_eq!(
         changed[0]

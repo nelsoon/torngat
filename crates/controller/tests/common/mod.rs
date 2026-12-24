@@ -40,18 +40,27 @@ pub async fn env(tpm_anchors: Vec<Vec<u8>>, tpm_required: bool) -> Env {
 
 /// Without the controller's background passes if `passes` is false: for tests that set states by hand.
 pub async fn env_with(tpm_anchors: Vec<Vec<u8>>, tpm_required: bool, passes: bool) -> Env {
-    env_full(tpm_anchors, tpm_required, passes, true, None).await
+    env_full(tpm_anchors, tpm_required, passes, true, None, None).await
+}
+
+/// As [`env()`], its store given a minute for each read and write: on a busy disk a call takes
+/// longer, and does not fail. For a test that counts the writes: an agent sends a report that
+/// failed again.
+pub async fn env_with_time() -> Env {
+    let bound = Some(Duration::from_secs(60));
+    env_full(Vec::new(), false, true, true, None, bound).await
 }
 
 /// A controller that refuses a node's writes past a write budget of `burst`, refilled at one a
 /// `every` (#158), with no background passes.
 pub async fn env_enforcing(burst: u32, every: Duration) -> Env {
-    env_full(Vec::new(), false, false, true, Some((burst, every))).await
+    let budget = Some((burst, every));
+    env_full(Vec::new(), false, false, true, budget, None).await
 }
 
 /// A controller that does not renew certificates (no CA given to it).
 pub async fn env_without_ca() -> Env {
-    env_full(Vec::new(), false, true, false, None).await
+    env_full(Vec::new(), false, true, false, None, None).await
 }
 
 async fn env_full(
@@ -60,12 +69,16 @@ async fn env_full(
     passes: bool,
     renews: bool,
     budget: Option<(u32, Duration)>,
+    bound: Option<Duration>,
 ) -> Env {
     let dir = TempDir::new().unwrap();
     let net = TestNet::default();
-    let store = Store::open(dir.path(), 1, default_config(), net.factory(1))
+    let mut store = Store::open(dir.path(), 1, default_config(), net.factory(1))
         .await
         .unwrap();
+    if let Some(bound) = bound {
+        store = store.with_timeouts(bound, bound);
+    }
     net.register(1, store.raft().clone());
     store
         .initialize(BTreeMap::from([(1, Node::default())]))

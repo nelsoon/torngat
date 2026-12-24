@@ -61,6 +61,11 @@ Other causes of tests that failed only on a loaded machine (#139), and what the 
   (`a_barrier_that_waits_too_long_answers_unavailable_and_the_next_is_taken`).
 - A test that something is not held back by a lock holds that lock until the work is done, not for a
   time that the work must be quicker than (`the_lock_of_the_members_seen_never_holds_raft_back`).
+- An agent sends a report again that failed: a test that counts writes gives the store more time
+  (`env_with_time` in `crates/controller/tests/common/mod.rs`), so that a call is slow and does not fail.
+- The memory of a virtual machine can change while a test runs on it, and an agent reports it: such a
+  report is not one of the writes a test counts (`but_for_the_memory` in
+  `crates/controller/tests/host_status.rs`).
 - A write that answered `Unavailable` may not be committed yet, and a read made then may answer the
   old value: a test that needs it committed and not applied waits until a read index is past it,
   with a deadline (`callers_of_a_cached_value_share_a_failed_read`).
