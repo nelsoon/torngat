@@ -15,24 +15,12 @@ use crate::auth::exchange::{
 };
 use crate::body_time::{BODY_TIME, SIGN_IN_BODY_TIME};
 
-const SESSIONS: &str = "/v1/orgs/acme/sessions";
-const COUNT_KEY: &str = "iam/orgs/acme/sessioncount";
-
-pub(super) fn exchange(token: &str) -> Request<Body> {
-    let asked = json!({"grant": "provider_token", "client": "cli"});
-    request("POST", SESSIONS, token, asked)
-}
+pub(super) const COUNT_KEY: &str = "iam/orgs/acme/sessioncount";
 
 impl SignedIn {
-    async fn exchange(&self, token: &str) -> Answered {
-        self.send(exchange(token)).await
-    }
-
     /// The token of a new session of `subject`, who has one place each time.
     async fn session(&self, subject: &str) -> SessionToken {
-        let (status, _, v) = self.exchange(&self.token(subject)).await;
-        assert_eq!(status, 201, "{v}");
-        SessionToken::parse(v["token"].as_str().unwrap()).unwrap()
+        SessionToken::parse(&self.signed(subject).await).unwrap()
     }
 
     /// The sessions stored for `acme`, by key.
@@ -72,6 +60,17 @@ impl SignedIn {
 
     /// A session of `subject` made `ago` that lasts for `lasts`, as stored.
     fn made(&self, subject: &str, ago: Duration, lasts: Duration) -> (String, Vec<u8>) {
+        let (token, value) = self.made_with_token(subject, ago, lasts);
+        (key_of(token.id()), value)
+    }
+
+    /// The same, with its token in place of its key.
+    pub(super) fn made_with_token(
+        &self,
+        subject: &str,
+        ago: Duration,
+        lasts: Duration,
+    ) -> (SessionToken, Vec<u8>) {
         let from = now() - ago;
         let person = torngat_iam::Person {
             owner: PersonOwner::Organization {
@@ -92,7 +91,7 @@ impl SignedIn {
         };
         let client = Name::new("cli").unwrap();
         let (token, session) = StoredSession::make(&sign_in, client, from).unwrap();
-        (key_of(token.id()), session.encode().unwrap().unwrap())
+        (token, session.encode().unwrap().unwrap())
     }
 }
 
@@ -228,7 +227,9 @@ async fn a_token_in_its_leeway_makes_no_session() {
     let s = SignedIn::new().await;
     let ends = now().unix_timestamp() - 5;
     let late = s.token_with(json!({"iat": ends - 60, "exp": ends}));
-    assert_eq!(s.get(WHOAMI, &late).await.0, 200, "it is in its leeway");
+    let presented = SignIn::new(s.keys.clone()).presented(taken(&late), acme());
+    let still = presented.check(&s.e.st.seam, false).await;
+    assert!(still.is_ok(), "it is in its leeway: {still:?}");
     let (status, _, v) = s.exchange(&late).await;
     assert_eq!(
         (status.as_u16(), reason(&v)),
@@ -446,7 +447,8 @@ async fn a_ninth_session_takes_no_place_and_a_sign_in_is_no_refusal() {
     s.set_count(3840).await;
     assert_eq!(s.exchange(&s.token("bob")).await.0, 429);
     assert_eq!(s.e.st.places.denials(), 0);
-    assert_eq!(s.get(NETWORKS, &s.token("bob")).await.0, 403);
+    let ann = s.session("ann").await.encode();
+    assert_eq!(s.get(NETWORKS, &ann).await.0, 403);
     assert_eq!(s.e.st.places.denials(), 1, "a refused request is counted");
     s.end().await;
 }
@@ -530,7 +532,7 @@ impl ReadIndexed for AfterRead {
     fn read_set(&self, set: ReadSet, _: Instant) -> Answer<'_, SetRead> {
         Box::pin(async move {
             let read = self.0.store.read_set(&set).await;
-            // The exchange's own read alone has the count among its keys.
+            // Only the reads that an exchange and a sign-out write on have the count among their keys.
             if set.keys().contains(&at(COUNT_KEY)) {
                 self.0.entered.fetch_add(1, Ordering::SeqCst);
                 self.0.go.acquire().await?.forget();
@@ -541,8 +543,25 @@ impl ReadIndexed for AfterRead {
 }
 
 impl SignedIn {
-    /// The same API, whose exchanges wait once they have read.
-    fn held_after_reading(&mut self) -> Arc<Held> {
+    /// The state key of `acme` as its delete leaves it.
+    fn state_gone(&self) -> Operation {
+        let state = StateKey {
+            uid: self.e.acme,
+            state: Life::Gone(now()),
+        };
+        let (key, value) = (state_key(&org()).unwrap(), state.encode().unwrap());
+        Operation::Put { key, value }
+    }
+
+    /// Marks `acme` as gone, with `and` in the same write; what else it has stays.
+    pub(super) async fn gone(&self, and: Vec<Operation>) {
+        let writes = [vec![self.state_gone()], and].concat();
+        let txn = Transaction::new(Vec::new(), writes);
+        self.e.store.transact(txn).await.unwrap();
+    }
+
+    /// The same API, whose exchanges and sign-outs wait once they have read.
+    pub(super) fn held_after_reading(&mut self) -> Arc<Held> {
         let held = Held::new(&self.e.store);
         let after = Arc::new(AfterRead(held.clone()));
         self.e.st.seam = self.e.st.seam.clone().with_read_index(after);
@@ -601,19 +620,15 @@ async fn an_exchange_ends_with_its_provider_and_its_organization() {
     let state = state_key(&org()).unwrap();
     let get = async |key: &Key| s.e.store.get(key).await.unwrap().unwrap().value;
     let (was, provider) = (get(&state).await, get(&at(IDP_KEY)).await);
-    let gone = StateKey {
-        uid: s.e.acme,
-        state: Life::Gone(now()),
-    };
-    let put = |value| Operation::Put {
+    let moved = Operation::Put {
         key: state.clone(),
-        value,
+        value: was.clone(),
     };
     let no_provider = || Operation::Delete { key: at(IDP_KEY) };
     let ends = [
         vec![no_provider()],
-        vec![no_provider(), put(was.clone())],
-        vec![put(gone.encode().unwrap())],
+        vec![no_provider(), moved],
+        vec![s.state_gone()],
     ];
     for (n, end) in ends.into_iter().enumerate() {
         let what = format!("{end:?}");
@@ -765,6 +780,7 @@ async fn one_organization_s_exchanges_leave_places_to_others() {
     assert_eq!((0..8).flat_map(four).count(), 32);
 
     let mut s = SignedIn::new().await;
+    let session = s.signed("ann").await;
     let held = s.held_after_reading();
     let four = (0..4).map(|n| {
         let token = s.token(&format!("p{n}"));
@@ -784,7 +800,7 @@ async fn one_organization_s_exchanges_leave_places_to_others() {
             "nothing was read: {v}"
         );
         // The decisions of those who are signed in have their own.
-        assert_eq!(s.get(NETWORKS, &s.token("ann")).await.0, 403);
+        assert_eq!(s.get(NETWORKS, &session).await.0, 403);
         held.go.add_permits(1000);
     };
     let (made, ()) = tokio::join!(futures_util::future::join_all(four), fifth);
@@ -818,6 +834,7 @@ async fn slow_bodies_do_not_fill_the_api() {
     assert_eq!((ARRIVING_IN_ORGANIZATION, ARRIVING), (16, 64));
     let s = SignedIn::new().await;
     let read = Arc::new(Semaphore::new(0));
+    let session = s.session("bob").await.encode();
     let ann = s.token("ann");
     let began = std::time::Instant::now();
     let bodies: Vec<_> = (0..ARRIVING_IN_ORGANIZATION)
@@ -832,7 +849,7 @@ async fn slow_bodies_do_not_fill_the_api() {
         (503, &"1".parse().unwrap()),
         "{v}"
     );
-    assert_eq!(s.get(WHOAMI, &bob).await.0, 200);
+    assert_eq!(s.get(WHOAMI, &session).await.0, 200);
     for body in bodies {
         let answer = body.await.unwrap().unwrap();
         assert_eq!(answer.status(), StatusCode::REQUEST_TIMEOUT);
@@ -933,7 +950,8 @@ impl Leadership for Sees {
 }
 
 /// Where a bearer cannot be judged, off the leader, it is told to come again, `503` and never `401`,
-/// which the CLI would take for "over": a good one as a bad one, and none is counted. One without a
+/// which the CLI would take for "over": a good one as a bad one, at the exchange and on the routes about
+/// one's own session, and none is counted. One without a
 /// bearer, and a bearer on another route, are refused as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn off_the_leader_a_bearer_is_told_to_come_again() {
@@ -970,10 +988,16 @@ async fn off_the_leader_a_bearer_is_told_to_come_again() {
         };
         for token in [&*s.token("ann"), "x"] {
             for _ in 0..crate::auth::MAX_REFUSALS + 1 {
-                let told = send(exchange(token)).await;
-                assert_eq!(told.status(), 503, "{sees:?} {peer:?}");
-                assert_eq!(told.headers()["retry-after"], "1");
-                assert!(told.headers().get("location").is_none());
+                for req in [
+                    exchange(token),
+                    request("GET", CURRENT, token, json!(null)),
+                    request("DELETE", CURRENT, token, json!(null)),
+                ] {
+                    let told = send(req).await;
+                    assert_eq!(told.status(), 503, "{sees:?} {peer:?}");
+                    assert_eq!(told.headers()["retry-after"], "1");
+                    assert!(told.headers().get("location").is_none());
+                }
             }
         }
         if sees.is_some() {
@@ -1084,11 +1108,17 @@ fn every_writer_of_a_session_writes_the_count() {
     }
     assert!(read > 100, "{read} files");
     named.sort();
-    let known = ["apiserver/src/auth/exchange.rs", "torngatd/src/backup.rs"];
+    let known = [
+        "apiserver/src/auth/exchange.rs",
+        "apiserver/src/auth/session.rs",
+        "torngatd/src/backup.rs",
+    ];
     assert_eq!(named.len(), known.len(), "{named:?}");
     for (path, known) in named.iter().zip(known) {
         assert!(path.ends_with(known), "{path:?}");
     }
+    let session = include_str!("../../../auth/session.rs");
+    assert!(!session.contains("Transaction::new(") && !session.contains(".transact("));
     let source = include_str!("../../../auth/exchange.rs");
     let count = |what| source.matches(what).count();
     assert_eq!((count("Transaction::new("), count(".transact(")), (1, 1));

@@ -40,13 +40,14 @@ use crate::error::WouldDo;
 use crate::handlers::{name, project_scope};
 use crate::load::{Loaded, Loads, NodeRead, Stamp};
 use crate::role_bindings::role_as;
-use crate::routes::{self, Access, Place, Side};
+use crate::routes::{self, Access, Place, ScopeFrom, Side};
 use crate::tenancy::path;
 use crate::tokens::{self, Presented, Vouched};
 use crate::{ApiError, AppState, Gate, Listener, body_time, places, query};
 
 pub mod exchange;
 pub(crate) mod proof;
+pub(crate) mod session;
 
 use exchange::Exchange;
 use proof::{Again, Proof};
@@ -442,10 +443,12 @@ pub async fn gate(
 enum Credential {
     /// The key that its connection proved, if it proved one.
     Key(Option<AdminFingerprint>),
-    /// The token of a person of the organization in its path.
+    /// The token of a provider, for a session ([`exchange`]).
     Token(Presented),
-    /// A bearer sent to the exchange on a controller that does not lead, not looked at: it cannot be
-    /// judged here, so it is neither good nor refused.
+    /// The session of a person of the organization in its path, or a bearer that is none.
+    Session(session::Sent),
+    /// A bearer sent to a route about sessions on a controller that does not lead, not looked at: it
+    /// cannot be judged here, so it is neither good nor refused.
     NotHere,
 }
 
@@ -455,28 +458,35 @@ impl From<Option<AdminFingerprint>> for Credential {
     }
 }
 
-/// What `req` comes with, taken off it, `Authorization` too, whatever it holds. A token is read only
+/// What `req` comes with, taken off it, `Authorization` too, whatever it holds. A bearer is a session,
+/// and at the exchange, there alone, the token of a provider. It is read only
 /// where the gate has what it is checked with ([`Gate::tokens`]), on the network listener, for a
 /// request served here on a route that names an organization which this side serves (#553), and only
-/// when the connection proved no key: a key beside a token is judged alone. Every other request is one
-/// without a token.
+/// when the connection proved no key: a key beside a bearer is judged alone. Every other request is
+/// one without a bearer.
 fn credential(gate: &Gate, admitted: &Admitted<'_>, req: &mut Request) -> Credential {
     let key = req.extensions_mut().remove::<ClientKey>().and_then(|k| k.0);
     let token = tokens::take_token(req.headers_mut());
     let network = req.extensions().get::<Listener>() == Some(&Listener::Network);
     let here = admitted.place == Place::Here && admitted.check == KeyCheck::Current;
-    let exchange = admitted.route.is_some_and(|r| r.access == Access::Exchange);
+    let access = admitted.route.map(|r| r.access);
+    let exchange = access == Some(Access::Exchange);
+    let of_sessions = exchange || access == Some(Access::Session);
     if let (None, Some(token), Some(tokens), true) = (key, token, &gate.tokens, network)
         && admitted.route.is_some_and(takes_people)
-        && (here || exchange)
+        && (here || of_sessions)
         && let Some(org) = organization_in(req.uri().path())
         && gate
             .only
             .is_none_or(|side| side == Side::of_organization(org.as_str()))
     {
-        return match here {
-            true => Credential::Token(tokens.presented(token, org)),
-            false => Credential::NotHere,
+        return if !here {
+            Credential::NotHere
+        } else if exchange {
+            Credential::Token(tokens.presented(token, org))
+        } else {
+            let reads = tokens.sessions().clone();
+            Credential::Session(session::Sent::new(token.session(), org, reads))
         };
     }
     Credential::Key(key)
@@ -500,15 +510,17 @@ struct Caller {
     principal: Principal,
     /// What the check rested on, as it was read then: the write that the request makes must find
     /// it so ([`proof`]). For an administrator's key the list of the keys; for a person their
-    /// provider's record. `None`: this member's own copy, with which nothing is served that writes.
+    /// session's record, and at the exchange their provider's. `None`: this member's own copy, with
+    /// which nothing is served that writes.
     checked: Option<Stamp>,
-    /// Of a person who came with their provider's token.
+    /// Of a person: what their provider vouched for them with.
     vouched: Option<Vouched>,
+    /// Of a person who came with a session.
+    session: Option<Arc<session::Open>>,
 }
 
 impl Caller {
-    /// Whether the time of what they signed in with is over, though a token is accepted for
-    /// [`torngat_oidc::LEEWAY`] more.
+    /// Whether the time of what they signed in with is over.
     fn is_over(&self) -> bool {
         matches!(&self.principal, Principal::User(p) if p.until <= crate::handlers::now())
     }
@@ -580,12 +592,13 @@ async fn identify(
     check: KeyCheck,
     in_check: Option<Check>,
 ) -> Result<Caller, ApiError> {
-    let token = match presented {
+    let person = match presented {
         Credential::Key(key) => return authenticate(state, *key, check, in_check).await,
-        Credential::Token(token) => token,
+        Credential::Token(token) => signed_in(state, token, false).await,
+        Credential::Session(sent) => sent.check(state).await,
         Credential::NotHere => return Err(ApiError::SignInUnchecked),
     };
-    let person = signed_in(state, token, false).await;
+    // Not one that ended ([`ApiError::SessionEnded`]): its secret held, so it is no guess.
     let refused = matches!(
         person,
         Err(ApiError::Unauthenticated | ApiError::TokenRefused(_) | ApiError::SignInRefusedForNow)
@@ -603,6 +616,7 @@ async fn signed_in(state: &AppState, token: &Presented, again: bool) -> Result<C
         principal: Principal::User(by.person),
         checked: Some(by.record),
         vouched: Some(by.vouched),
+        session: None,
     })
 }
 
@@ -641,6 +655,7 @@ async fn authenticate(
                         principal: Principal::AdminKey { name, fingerprint },
                         checked: revision.is_some().then_some(Stamp { key, revision }),
                         vouched: None,
+                        session: None,
                     });
                 }
                 Err(e @ (ApiError::KeyUnchecked | ApiError::NotCaughtUp)) => return Err(e),
@@ -725,6 +740,8 @@ enum Asked {
     For(Option<Permission>, On),
     /// To have come with a provider's token, for a session.
     Exchange,
+    /// To belong there, with a session, which the route is about.
+    Session(On),
     /// A path parameter does not decode, so on what cannot be told: nothing is decided, and this
     /// answer (the one every handler's own reading of it gives) stands in for the handler's.
     Undecoded(Response),
@@ -743,12 +760,14 @@ async fn needs_of(route: Option<&routes::Route>, req: &mut Request) -> Result<As
         Ok(Path(params)) => params,
         Err(e) => return Ok(Asked::Undecoded(e.into_response())),
     };
+    let named = |from: ScopeFrom| {
+        let param = |name: &str| Some(params.iter().find(|(n, _)| n == name)?.1.as_str());
+        Some((None, from.of(param)?))
+    };
     let asked = match access {
         Access::Needs(needs) => needs.of(&params).map(|(p, scope)| (Some(p), scope)),
-        Access::SignedIn { scope } => scope.and_then(|from| {
-            let param = |name: &str| Some(params.iter().find(|(n, _)| n == name)?.1.as_str());
-            Some((None, from.of(param)?))
-        }),
+        Access::SignedIn { scope } => scope.and_then(named),
+        Access::Session => named(ScopeFrom::Organization),
         Access::AnyCaller | Access::Exchange => None,
     };
     let (permission, scope) =
@@ -758,7 +777,10 @@ async fn needs_of(route: Option<&routes::Route>, req: &mut Request) -> Result<As
         On::Node(on) if past_a_freeze => On::PastAFreeze(on),
         on => on,
     };
-    Ok(Asked::For(permission, on))
+    Ok(match access {
+        Access::Session => Asked::Session(on),
+        _ => Asked::For(permission, on),
+    })
 }
 
 /// Whether the path of `req` is of an organization that the operators' side does not serve (#553):
@@ -797,17 +819,33 @@ async fn permit(
         let unknown = crate::not_found().await.into_response();
         return Ok((caller, Some(unknown)));
     }
-    match needs_of(route, req).await? {
+    let asked = needs_of(route, req).await?;
+    // As on every route: a key is told of a wrong parameter before it is told that it has no session
+    // and needs none.
+    if let (Asked::Exchange | Asked::Session(_), Some(route)) = (&asked, route) {
+        query::check(req.uri(), route.query)?;
+    }
+    match asked {
         Asked::Nothing => Ok((caller, None)),
         Asked::Undecoded(answer) => Ok((caller, Some(answer))),
         Asked::Exchange => {
-            // First, as on every route: a key is told of a wrong parameter, then that it needs no session.
-            if let Some(route) = route {
-                query::check(req.uri(), route.query)?;
-            }
             let source = req.extensions().get::<Limited>().map(|l| l.source);
             let exchange = Exchange::new(gate, caller.clone(), again, source)?;
             req.extensions_mut().insert(exchange);
+            Ok((caller, None))
+        }
+        Asked::Session(on) => {
+            if matches!(caller.principal, Principal::AdminKey { .. }) {
+                return Err(ApiError::FailedPrecondition(
+                    "an administrator key has no session: it was not signed in with".into(),
+                ));
+            }
+            let on = on.asked_of(gate.only);
+            let caller = authorize(gate, caller, || again.check(), None, &on, None).await?;
+            let caller = caller.caller;
+            let current = session::Current::of(&gate.state, &caller);
+            let current = current.ok_or(ApiError::Unauthenticated)?;
+            req.extensions_mut().insert(current);
             Ok((caller, None))
         }
         Asked::For(permission, on) => {
@@ -905,6 +943,7 @@ async fn belongs(
     if read.checked.is_some() && read.checked.as_ref() != checked {
         return Ok(None);
     }
+    session::still_vouched(caller, &read)?;
     match torngat_iam::belongs(&read.facts, &who, on.scope()) {
         Ok(true) => Ok(Some(Decided {
             caller: caller.clone(),
@@ -968,6 +1007,7 @@ async fn decide(
     {
         return Ok(None);
     }
+    session::still_vouched(caller, &read)?;
     if let On::PastAFreeze(_) = on {
         read.facts.frozen = Frozen::No;
     }
@@ -1078,7 +1118,8 @@ async fn decide(
                     }
                 }
             }
-            tracing::debug!(caller = %caller.principal.name(), %permission, ?scope,
+            let session = caller.session.as_ref().map(|open| &open.id);
+            tracing::debug!(caller = %caller.principal.name(), session, %permission, ?scope,
                 by = allowed_by(&by, &read.facts), "allowed");
             Ok(Some(Decided {
                 caller: caller.clone(),
@@ -2532,8 +2573,8 @@ mod tests {
                         let one = scope.is_some() || r.path.ends_with("/{role}");
                         let want = if one { 404 } else { 200 };
                         assert_eq!(answer.0.status(), want, "{r:?}");
-                    } else if r.access == Access::Exchange {
-                        // An administrator's key needs no session.
+                    } else if matches!(r.access, Access::Exchange | Access::Session) {
+                        // An administrator's key needs no session, and has none.
                         assert_eq!(answer.0.status(), StatusCode::BAD_REQUEST, "{r:?}");
                     } else {
                         assert_refused(evaluator, &answer, &format!("{r:?}"));
@@ -2615,6 +2656,7 @@ mod tests {
                 principal,
                 checked: None,
                 vouched: None,
+                session: None,
             };
             let again = proof::Again::answering(|| Err(ApiError::KeyUnchecked));
             let mut req = request(Method::GET, path, Body::empty());
@@ -2658,6 +2700,7 @@ mod tests {
                     principal,
                     checked: None,
                     vouched: None,
+                    session: None,
                 };
                 let gate = gate.clone();
                 let again = proof::Again::answering(|| Err(ApiError::KeyUnchecked));
@@ -2733,6 +2776,7 @@ mod tests {
                     principal,
                     checked: None,
                     vouched: None,
+                    session: None,
                 };
                 let on = On::Node(Scope::Organization {
                     org: torngat_api::Name::new(org).unwrap(),
@@ -2800,6 +2844,7 @@ mod tests {
                     principal,
                     checked: None,
                     vouched: None,
+                    session: None,
                 };
                 let on = On::Node(Scope::Organization {
                     org: torngat_api::Name::new(org).unwrap(),
@@ -2857,6 +2902,7 @@ mod tests {
                 principal: crate::testing::principal(),
                 checked,
                 vouched: None,
+                session: None,
             };
             let (read, on) = (Permission::TenancyOrganizationsGet, On::Node(acme()));
             let decided = authorize(&gate, caller, again, Some(read), &on, None).await?;
@@ -2878,6 +2924,7 @@ mod tests {
                     revision: None,
                 }),
                 vouched: None,
+                session: None,
             };
             let checks = std::cell::Cell::new(1);
             let again = || {

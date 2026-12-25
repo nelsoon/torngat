@@ -80,8 +80,8 @@ const PAGE: usize = 100;
 /// Pages read to find sessions that ended before anybody is told that the organization is full. About a
 /// fifth of a full organization, so that who is refused over and over costs no more than that each time.
 const PAGES: usize = 8;
-/// How often one exchange is tried while what it rests on changes.
-const TRIES: usize = 5;
+/// How often one exchange, or the end of one session, is tried while what it rests on changes.
+pub(super) const TRIES: usize = 5;
 
 /// The places of the exchanges at once, shared by its clones.
 #[derive(Debug, Clone)]
@@ -193,11 +193,125 @@ impl<'a> SignedInNow<'a> {
 }
 
 /// What one try read, in one view of the store.
-struct Found {
+pub(super) struct Found {
     state: Option<Versioned>,
-    /// The revision of the provider's record.
-    record: Option<u64>,
+    /// The one record that the try rests on: the provider's, or the session's own.
+    record: Stamp,
     count: Option<Versioned>,
+}
+
+impl Found {
+    /// Whether the organization `org` with the `uid` is there, and no other under its name.
+    pub(super) fn is_of(&self, org: &Name, uid: uuid::Uuid) -> bool {
+        let state = self.state.as_ref();
+        let state = state.and_then(|v| read_state(&organization(org), v).ok());
+        state.is_some_and(|s| s.uid == uid && !matches!(s.state, Life::Gone(_)))
+    }
+
+    /// Whether the record is as it was read before.
+    pub(super) fn has(&self, record: &Stamp) -> bool {
+        self.record == *record
+    }
+
+    /// How many sessions the organization has; `None`: nobody can tell from the count.
+    pub(super) fn sessions(&self) -> Option<u32> {
+        let count = SessionCount::decode(&self.count.as_ref()?.value).ok()?;
+        Some(count.0)
+    }
+}
+
+/// The sessions of an organization in the store: the one place that reads them together with their
+/// count, and that writes either.
+pub(super) struct Stored<'a> {
+    state: &'a AppState,
+    org: &'a Name,
+}
+
+impl<'a> Stored<'a> {
+    pub(super) fn new(state: &'a AppState, org: &'a Name) -> Self {
+        Self { state, org }
+    }
+
+    /// The organization's state and count, the record at `record`, and what is under `own`.
+    pub(super) async fn read(
+        &self,
+        record: &Key,
+        own: Vec<Prefix>,
+    ) -> Result<(Found, Rows), ApiError> {
+        let state = state_key(&organization(self.org))?;
+        let set = ReadSet::new(vec![state, record.clone(), count_key(self.org)?], own)?;
+        let until = tokio::time::Instant::now() + LOAD_WITHIN;
+        let read = self.state.seam.read_set(set, until).await;
+        let read = read.map_err(|e| unread(self.org, e))?;
+        let mut values = read.keys.into_iter();
+        let mut next = || values.next().flatten();
+        let found = Found {
+            state: next(),
+            record: Stamp {
+                key: record.clone(),
+                revision: next().map(|v| v.revision),
+            },
+            count: next(),
+        };
+        let own = read.prefixes.into_iter().next().unwrap_or_default();
+        Ok((found, own))
+    }
+
+    /// The one write of sessions: `new` is there, those of `removed` are not, and the organization
+    /// has `count`, all at once, while all is as `found`. `false`: it is not, and nothing is written.
+    pub(super) async fn commit(
+        &self,
+        found: &Found,
+        count: u32,
+        new: Option<(Key, Vec<u8>)>,
+        removed: Vec<Key>,
+    ) -> Result<bool, ApiError> {
+        let revision = |v: &Option<Versioned>| v.as_ref().map(|v| v.revision);
+        let count_key = count_key(self.org)?;
+        let state = state_key(&organization(self.org))?;
+        let mut conditions = vec![
+            at(state, revision(&found.state)),
+            at(found.record.key.clone(), found.record.revision),
+            at(count_key.clone(), revision(&found.count)),
+        ];
+        let mut operations = vec![Operation::Put {
+            key: count_key,
+            value: SessionCount(count).encode()?,
+        }];
+        if let Some((key, value)) = new {
+            conditions.push(Condition::Absent { key: key.clone() });
+            operations.push(Operation::Put { key, value });
+        }
+        operations.extend(removed.into_iter().map(|key| Operation::Delete { key }));
+        let txn = Transaction::new(conditions, operations);
+        match self.state.seam.transact(txn).await {
+            Ok(_) => Ok(true),
+            Err(StoreError::ConditionFailed { .. }) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Makes the count from the sessions there are, while the one that `found` holds cannot be used.
+    /// When something changed meanwhile, nothing is written.
+    pub(super) async fn count_again(&self, found: &Found) -> Result<(), ApiError> {
+        if found.count.is_some() {
+            tracing::warn!(org = %self.org, "the count of an organization's sessions is damaged: \
+                they are counted again");
+        }
+        let all = sessions_under(self.org, &[])?;
+        let (mut sessions, mut after) = (0, None);
+        loop {
+            let page = self.state.seam.list(&all, after.as_ref(), PAGE).await;
+            let page = page.map_err(|e| unread(self.org, e))?;
+            sessions += page.len() as u32;
+            match page.into_iter().next_back() {
+                Some((last, _)) => after = Some(last),
+                None => break,
+            }
+        }
+        let made = self.commit(found, sessions, None, Vec::new());
+        made.await.map(|_| ())
+    }
 }
 
 impl Exchange {
@@ -261,17 +375,15 @@ impl Exchange {
         let holder = Holder::person(by.person.provider_uid, by.person.subject.as_str());
         let (part, rest) = holder.parts();
         let own = sessions_under(by.org, &[part, rest])?;
-        let (found, own_rows) = self.read(&by, own.clone()).await?;
-        let here = (found.state.as_ref()).is_some_and(|v| is_here(&by, v));
-        if !here || found.record != by.record.revision {
+        let stored = Stored::new(&self.gate.state, by.org);
+        let (found, own_rows) = stored.read(&by.record.key, vec![own.clone()]).await?;
+        if !found.is_of(by.org, by.uid) || !found.has(by.record) {
             // Who the token names, by the records as they are: refused when it is nobody now.
             *caller = self.again.check().await?;
             return Ok(None);
         }
-        let count = found.count.as_ref();
-        let count = count.and_then(|v| SessionCount::decode(&v.value).ok());
-        let Some(SessionCount(count)) = count else {
-            self.count_again(&by, &found).await?;
+        let Some(count) = found.sessions() else {
+            stored.count_again(&found).await?;
             return Ok(None);
         };
 
@@ -300,7 +412,7 @@ impl Exchange {
         let going = (ended.len() + oldest.len()) as u32;
         let Some(kept) = count.checked_sub(going) else {
             // It says fewer than there are.
-            self.count_again(&by, &found).await?;
+            stored.count_again(&found).await?;
             return Ok(None);
         };
         // One in the place of an older one of theirs takes no other.
@@ -321,7 +433,7 @@ impl Exchange {
             // Those that ended go although nobody gets in yet: they would fill it for good. None that
             // still lets somebody in does.
             let left = count - ended.len() as u32;
-            self.commit(&by, &found, left, None, ended).await?;
+            stored.commit(&found, left, None, ended).await?;
             return Ok(None);
         }
 
@@ -331,61 +443,8 @@ impl Exchange {
         let value = value.ok_or_else(|| ApiError::Internal("a session is too long".into()))?;
         ended.extend(oldest);
         let new = Some((key, value));
-        let made = self.commit(&by, &found, kept + 1, new, ended).await?;
+        let made = stored.commit(&found, kept + 1, new, ended).await?;
         Ok(made.then_some((token, session)))
-    }
-
-    /// The one write of sessions: `new` is there, those of `removed` are not, and the organization
-    /// has `count`, all at once, while all is as `found`. `false`: it is not, and nothing is written.
-    async fn commit(
-        &self,
-        by: &SignedInNow<'_>,
-        found: &Found,
-        count: u32,
-        new: Option<(Key, Vec<u8>)>,
-        removed: Vec<Key>,
-    ) -> Result<bool, ApiError> {
-        let revision = |v: &Option<Versioned>| v.as_ref().map(|v| v.revision);
-        let count_key = count_key(by.org)?;
-        let mut conditions = vec![
-            at(state_key(&organization(by.org))?, revision(&found.state)),
-            at(by.record.key.clone(), found.record),
-            at(count_key.clone(), revision(&found.count)),
-        ];
-        let mut operations = vec![Operation::Put {
-            key: count_key,
-            value: SessionCount(count).encode()?,
-        }];
-        if let Some((key, value)) = new {
-            conditions.push(Condition::Absent { key: key.clone() });
-            operations.push(Operation::Put { key, value });
-        }
-        operations.extend(removed.into_iter().map(|key| Operation::Delete { key }));
-        let txn = Transaction::new(conditions, operations);
-        match self.gate.state.seam.transact(txn).await {
-            Ok(_) => Ok(true),
-            Err(StoreError::ConditionFailed { .. }) => Ok(false),
-            Err(e) => Err(e.into()),
-        }
-    }
-
-    /// What a try goes by, and what is under `own`, the person's sessions.
-    async fn read(&self, by: &SignedInNow<'_>, own: Prefix) -> Result<(Found, Rows), ApiError> {
-        let of = organization(by.org);
-        let keys = vec![state_key(&of)?, by.record.key.clone(), count_key(by.org)?];
-        let set = ReadSet::new(keys, vec![own])?;
-        let until = tokio::time::Instant::now() + LOAD_WITHIN;
-        let read = self.gate.state.seam.read_set(set, until).await;
-        let read = read.map_err(|e| unread(by.org, e))?;
-        let mut values = read.keys.into_iter();
-        let mut next = || values.next().flatten();
-        let found = Found {
-            state: next(),
-            record: next().map(|v| v.revision),
-            count: next(),
-        };
-        let own = read.prefixes.into_iter().next().unwrap_or_default();
-        Ok((found, own))
     }
 
     /// Sessions of the organization that ended, [`REMOVED`] at most, looked for in [`PAGES`] pages from
@@ -448,29 +507,6 @@ impl Exchange {
         Ok(Some(matches!(outcome, Outcome::Allow { .. })))
     }
 
-    /// Makes the count from the sessions there are, while the one that `found` holds cannot be used.
-    /// When something changed meanwhile, nothing is written.
-    async fn count_again(&self, by: &SignedInNow<'_>, found: &Found) -> Result<(), ApiError> {
-        if found.count.is_some() {
-            tracing::warn!(org = %by.org, "the count of an organization's sessions is damaged: \
-                they are counted again");
-        }
-        let all = sessions_under(by.org, &[])?;
-        let (mut sessions, mut after) = (0, None);
-        loop {
-            let read = self.gate.state.seam.list(&all, after.as_ref(), PAGE);
-            let page = read.await;
-            let page = page.map_err(|e| unread(by.org, e))?;
-            sessions += page.len() as u32;
-            match page.into_iter().next_back() {
-                Some((last, _)) => after = Some(last),
-                None => break,
-            }
-        }
-        let made = self.commit(by, found, sessions, None, Vec::new());
-        made.await.map(|_| ())
-    }
-
     fn answer(
         &self,
         by: Principal,
@@ -480,30 +516,29 @@ impl Exchange {
         let (id, client) = (token.id().id(), session.client());
         let (person, source) = (by.name(), self.source);
         tracing::info!(%person, session = id, %client, ?source, "signed in: a session was made");
-        let expire_time = session.expire_time();
-        let left = (expire_time - now()).whole_seconds();
         Ok(NewSession(CreateSessionResponse {
             token: std::mem::take(&mut *token.encode()),
-            session: SessionInfo {
-                id: id.to_owned(),
-                create_time: session.create_time(),
-                expire_time,
-                expires_in: left.try_into().unwrap_or(0),
-                client: client.clone(),
-            },
+            session: session_info(id, session),
             who: tokens::who(by),
         }))
     }
 }
 
-fn organization(org: &Name) -> Scope {
-    Scope::Organization { org: org.clone() }
+/// What its holder is told of a session.
+pub(super) fn session_info(id: &str, session: &StoredSession) -> SessionInfo {
+    let expire_time = session.expire_time();
+    let left = (expire_time - now()).whole_seconds();
+    SessionInfo {
+        id: id.to_owned(),
+        create_time: session.create_time(),
+        expire_time,
+        expires_in: left.try_into().unwrap_or(0),
+        client: session.client().clone(),
+    }
 }
 
-/// Whether the state key `v` says that the organization that vouched is there, and no other.
-fn is_here(by: &SignedInNow<'_>, v: &Versioned) -> bool {
-    let state = read_state(&organization(by.org), v);
-    state.is_ok_and(|s| s.uid == by.uid && !matches!(s.state, Life::Gone(_)))
+pub(super) fn organization(org: &Name) -> Scope {
+    Scope::Organization { org: org.clone() }
 }
 
 /// The sessions of `org` whose holder begins with `below`: all, one part in 256, one person's.

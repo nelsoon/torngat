@@ -6,6 +6,7 @@ use torngat_oidc::{ProviderKeys, Record, Unverified};
 use torngat_store::Operation;
 
 mod exchange;
+mod session;
 
 use super::custom::{READS as ROLE_READS, give_own};
 use super::custom_routes::{NEW_OPS, OPS, OPS_KEY, ROLES};
@@ -18,6 +19,8 @@ use crate::handlers::now;
 use crate::tokens::{Checked, MAX_KEPT, READS, SignIn, Token, checks, take_token, verified};
 
 const WHOAMI: &str = "/v1/orgs/acme/whoami";
+const SESSIONS: &str = "/v1/orgs/acme/sessions";
+const CURRENT: &str = "/v1/orgs/acme/sessions/current";
 const NETWORK_KEY: &str = "network/orgs/acme/projects/web/networks/n1";
 const NETWORK: &str = "/v1/orgs/acme/projects/web/networks/n1";
 
@@ -34,8 +37,7 @@ type Answered = (StatusCode, HeaderMap, Value);
 impl SignedIn {
     async fn new() -> Self {
         let s = Self::without_keys().await;
-        let (status, ..) = s.get(WHOAMI, &s.token("ann")).await;
-        assert_eq!(status, 503);
+        assert_eq!(s.exchange(&s.token("ann")).await.0, 503);
         s.keys.settled().await;
         s
     }
@@ -59,11 +61,16 @@ impl SignedIn {
         record
     }
 
-    /// Changes the record of `acme`'s provider, as every writer of one does.
+    /// Changes the record of `acme`'s provider, as every writer of one does: other settings are another
+    /// generation of it.
     async fn change(&self, change: impl FnOnce(&mut Value)) {
         let value = self.e.store.get(&at(IDP_KEY)).await.unwrap().unwrap();
-        let mut record = serde_json::from_slice(&value.value).unwrap();
+        let was: Value = serde_json::from_slice(&value.value).unwrap();
+        let mut record = was.clone();
         change(&mut record);
+        let generation = was["metadata"]["generation"].as_u64().unwrap();
+        let another = u64::from(record["spec"] != was["spec"]);
+        record["metadata"]["generation"] = json!(generation + another);
         let value = record.to_string().into_bytes();
         let key = at(IDP_KEY);
         self.e
@@ -96,6 +103,22 @@ impl SignedIn {
         let body = to_bytes(body, usize::MAX).await.unwrap();
         let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
         (head.status, head.headers, body)
+    }
+
+    async fn exchange(&self, token: &str) -> Answered {
+        self.send(exchange(token)).await
+    }
+
+    /// The text of a session made with the provider's `token`.
+    async fn exchanged(&self, token: &str) -> String {
+        let (status, _, v) = self.exchange(token).await;
+        assert_eq!(status, 201, "{v}");
+        v["token"].as_str().unwrap().to_owned()
+    }
+
+    /// The text of a new session of `subject`.
+    async fn signed(&self, subject: &str) -> String {
+        self.exchanged(&self.token(subject)).await
     }
 
     async fn get(&self, uri: &str, token: &str) -> Answered {
@@ -154,6 +177,12 @@ fn request(method: &str, uri: &str, token: &str, body: Value) -> Request<Body> {
         .unwrap()
 }
 
+/// The request that exchanges `token` for a session.
+fn exchange(token: &str) -> Request<Body> {
+    let asked = json!({"grant": "provider_token", "client": "cli"});
+    request("POST", SESSIONS, token, asked)
+}
+
 /// `token` as a request brings it.
 fn taken(token: &str) -> Token {
     let mut headers = HeaderMap::new();
@@ -170,14 +199,14 @@ fn reason(v: &Value) -> &Value {
     &v["error"]["details"][0]["reason"]
 }
 
-/// Somebody whose provider signed their token is who it says, in that organization, without any role,
+/// Somebody whose provider signed the token they made a session of is who it says, in that organization, without any role,
 /// and does what the roles granted to them or to their group give. Until the provider's keys were
 /// fetched, they are told to come again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_person_signs_in_and_has_what_is_granted_to_them() {
     let s = SignedIn::without_keys().await;
     let ann = s.token("ann");
-    let (status, head, v) = s.get(WHOAMI, &ann).await;
+    let (status, head, v) = s.exchange(&ann).await;
     assert_eq!(
         (status.as_u16(), &head["retry-after"]),
         (503, &"1".parse().unwrap())
@@ -188,6 +217,7 @@ async fn a_person_signs_in_and_has_what_is_granted_to_them() {
     );
     s.keys.settled().await;
 
+    let ann = s.exchanged(&ann).await;
     let (status, _, v) = s.get(WHOAMI, &ann).await;
     assert_eq!(status, 200, "{v}");
     let until = v["until"].clone();
@@ -199,15 +229,18 @@ async fn a_person_signs_in_and_has_what_is_granted_to_them() {
     // What a token says nothing of is told apart from "in no group".
     let mut silent = SignedIn::claims("ann");
     silent.as_object_mut().unwrap().remove("groups");
-    let (_, _, v) = s.get(WHOAMI, &s.idp.token(&silent)).await;
+    let (_, _, v) = s
+        .get(WHOAMI, &s.exchanged(&s.idp.token(&silent)).await)
+        .await;
     assert_eq!(v["groups"], json!(null));
-    let (_, _, v) = s.get(WHOAMI, &s.token_with(json!({"groups": []}))).await;
+    let none = s.exchanged(&s.token_with(json!({"groups": []}))).await;
+    let (_, _, v) = s.get(WHOAMI, &none).await;
     assert_eq!(v["groups"], json!([]));
 
     assert_eq!(s.get(NETWORKS, &ann).await.0, 403);
     s.e.grant(&web(), "viewer", "ann").await;
     assert_eq!(s.get(NETWORKS, &ann).await.0, 200);
-    let bob = s.token("bob");
+    let bob = s.signed("bob").await;
     assert_eq!(s.get(NETWORKS, &bob).await.0, 403);
     let new = request("POST", NEW_NETWORK, &ann, network());
     assert_eq!(s.send(new).await.0, 403, "a viewer does not write");
@@ -225,7 +258,7 @@ async fn a_person_who_signed_in_gives_an_own_role_and_takes_it_back() {
     let s = SignedIn::new().await;
     s.e.role("reader", 1, &["network.networks.list"]).await;
     s.e.grant(&org(), "admin", "ann").await;
-    let (ann, bob) = (s.token("ann"), s.token("bob"));
+    let (ann, bob) = (s.signed("ann").await, s.signed("bob").await);
     assert_eq!(s.get(NETWORKS, &bob).await.0, 403);
     let give = |by: &str, to: &str| request("POST", ACME, by, give_own("reader", to));
     let (status, _, made) = s.send(give(&ann, "bob")).await;
@@ -249,7 +282,7 @@ async fn a_person_who_signed_in_gives_an_own_role_and_takes_it_back() {
 async fn a_person_who_signed_in_reads_and_makes_the_organization_s_roles() {
     let s = SignedIn::new().await;
     s.e.grant(&org(), "admin", "ann").await;
-    let (ann, bob) = (s.token("ann"), s.token("bob"));
+    let (ann, bob) = (s.signed("ann").await, s.signed("bob").await);
     let make = |by: &str| {
         let body = json!({"title": "Operations", "permissions": ROLE_READS});
         request("POST", NEW_OPS, by, body)
@@ -271,12 +304,15 @@ async fn a_person_who_signed_in_reads_and_makes_the_organization_s_roles() {
 
     let stop = async || s.change(|r| r["spec"]["disabled"] = json!(true)).await;
     for (method, body) in [("PATCH", json!({"title": "New"})), ("DELETE", json!({}))] {
-        let req = request(method, OPS, &ann, body);
+        // Of a new session each time, as the stop ended the one before.
+        let req = request(method, OPS, &s.signed("ann").await, body);
         let (status, v) = s.write(req, OPS_KEY, stop).await;
         assert_eq!(status, 401, "{method}: {v}");
         assert_eq!(stored().await, was, "{method}");
         s.change(|r| r["spec"]["disabled"] = json!(false)).await;
+        tokio::time::sleep(crate::tokens::KEPT).await;
     }
+    let ann = s.signed("ann").await;
 
     testing::write_project(&s.e.store, "beta", "web").await;
     for path in ["roles", "roles/ops", "roles/viewer"] {
@@ -300,13 +336,13 @@ async fn a_person_who_signed_in_attaches_a_tag() {
     const STORED: &str = "iam/orgs/acme/tags";
     let s = SignedIn::new().await;
     s.e.grant(&org(), "admin", "ann").await;
-    let ann = s.token("ann");
+    let ann = s.signed("ann").await;
     let key = json!({"name": "env", "values": [{"name": "prod"}, {"name": "dev"}]});
     let made = request("POST", "/v1/orgs/acme/tagKeys", &ann, key);
     let (status, _, v) = s.send(made).await;
     assert_eq!(status, 200, "{v}");
-    let attach = |value: &str| request("POST", TAGS, &ann, json!({"key": "env", "value": value}));
-    let (status, _, v) = s.send(attach("prod")).await;
+    let attach = |by: &str, value| request("POST", TAGS, by, json!({"key": "env", "value": value}));
+    let (status, _, v) = s.send(attach(&ann, "prod")).await;
     assert_eq!(status, 200, "{v}");
     let stored = async || s.e.store.get(&at(STORED)).await.unwrap();
     let was = stored().await;
@@ -314,11 +350,14 @@ async fn a_person_who_signed_in_attaches_a_tag() {
 
     let stop = async || s.change(|r| r["spec"]["disabled"] = json!(true)).await;
     let tag_key = "iam/orgs/acme/tag-keys/env";
-    let (status, v) = s.write(attach("dev"), tag_key, stop).await;
+    let (status, v) = s.write(attach(&ann, "dev"), tag_key, stop).await;
     assert_eq!(status, 401, "{v}");
     assert_eq!(stored().await, was);
     s.change(|r| r["spec"]["disabled"] = json!(false)).await;
-    let (status, _, v) = s.send(attach("dev")).await;
+    // The stop ended the session.
+    tokio::time::sleep(crate::tokens::KEPT).await;
+    let ann = s.signed("ann").await;
+    let (status, _, v) = s.send(attach(&ann, "dev")).await;
     assert_eq!(status, 200, "{v}");
 
     s.e.put(STORED, json!({"v": 9, "text": "secret-text"}))
@@ -359,7 +398,7 @@ impl SignedIn {
         for who in ["ann", "bob"] {
             s.e.grant(&web(), "editor", who).await;
         }
-        let made = request("POST", NEW_NETWORK, &s.token("ann"), network());
+        let made = request("POST", NEW_NETWORK, &s.signed("ann").await, network());
         let (status, _, v) = s.send(made).await;
         assert_eq!(status, 200, "{v}");
         s
@@ -377,7 +416,7 @@ fn refused_by(rule: &str, (status, v): (u16, Value)) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deny_rule_refuses_a_person_who_signed_in() {
     let s = SignedIn::with_network().await;
-    let (ann, eve) = (s.token("ann"), s.token("eve"));
+    let (ann, eve) = (s.signed("ann").await, s.signed("eve").await);
     let without = s.change_network(&eve).await;
     s.rule_about("freeze", json!([{"kind": "users"}])).await;
     refused_by("freeze", s.change_network(&ann).await);
@@ -395,12 +434,12 @@ async fn a_deny_rule_refuses_a_person_who_signed_in() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_groups_of_a_token_meet_a_deny_rule() {
     let s = SignedIn::with_network().await;
-    let in_dev = s.token("ann");
-    let in_ops = s.token_with(json!({"groups": ["ops"]}));
-    let in_none = s.token_with(json!({"groups": []}));
+    let in_dev = s.signed("ann").await;
+    let in_ops = s.exchanged(&s.token_with(json!({"groups": ["ops"]}))).await;
+    let in_none = s.exchanged(&s.token_with(json!({"groups": []}))).await;
     let mut claims = SignedIn::claims("ann");
     claims.as_object_mut().unwrap().remove("groups");
-    let silent = s.idp.token(&claims);
+    let silent = s.exchanged(&s.idp.token(&claims)).await;
     let dev = json!({"kind": "group", "provider": "idp", "provider_uid": IDP, "id": "dev"});
 
     s.rule_about("not-dev", json!([dev])).await;
@@ -431,7 +470,7 @@ async fn the_groups_of_a_token_meet_a_deny_rule() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deny_rule_names_a_user_of_a_provider() {
     let s = SignedIn::with_network().await;
-    let (ann, bob) = (s.token("ann"), s.token("bob"));
+    let (ann, bob) = (s.signed("ann").await, s.signed("bob").await);
     let user = |provider: Uuid| json!([{"kind": "user", "provider": "idp", "provider_uid": provider, "id": "ann"}]);
     s.rule_about("not-ann", user(IDP)).await;
     refused_by("not-ann", s.change_network(&ann).await);
@@ -450,7 +489,7 @@ async fn a_deny_rule_names_a_user_of_a_provider() {
 async fn a_damaged_deny_rule_does_not_hide_who_signed_in() {
     let s = SignedIn::with_network().await;
     s.e.grant(&org(), "admin", "ada").await;
-    let (ann, ada) = (s.token("ann"), s.token("ada"));
+    let (ann, ada) = (s.signed("ann").await, s.signed("ada").await);
     s.e.put_rule("x", b"secret-text".to_vec()).await;
     let (status, head, v) = s.get(NETWORK, &ann).await;
     assert_eq!(
@@ -483,7 +522,7 @@ async fn a_damaged_deny_rule_does_not_hide_who_signed_in() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deny_rule_made_before_the_commit_refuses_a_person_s_write() {
     let s = SignedIn::with_network().await;
-    let ann = s.token("ann");
+    let ann = s.signed("ann").await;
     let stored = async || s.e.store.get(&at(NETWORK_KEY)).await.unwrap().unwrap();
     let was = stored().await;
     let freeze = async || s.rule_about("freeze", json!([{"kind": "users"}])).await;
@@ -517,7 +556,7 @@ async fn a_deny_rule_made_before_the_commit_refuses_a_person_s_write() {
 async fn a_person_who_signed_in_makes_a_deny_rule_and_deletes_it() {
     let s = SignedIn::with_network().await;
     s.e.grant(&org(), "admin", "ada").await;
-    let (ada, bob) = (s.token("ada"), s.token("bob"));
+    let (ada, bob) = (s.signed("ada").await, s.signed("bob").await);
     let make = |by: &str| {
         let bob = json!([{"kind": "user", "provider": "idp", "id": "bob"}]);
         let body = json!({"node": node(&org()), "spec": {"principals": bob, "sets": ["changes"]}});
@@ -531,13 +570,16 @@ async fn a_person_who_signed_in_makes_a_deny_rule_and_deletes_it() {
     let stored = async || s.e.store.get(&at(&rule_key("not-bob"))).await.unwrap();
     let was = stored().await;
     assert!(was.is_some());
-    let delete = || request("DELETE", &format!("{RULES}/not-bob"), &ada, json!({}));
+    let delete = |by: &str| request("DELETE", &format!("{RULES}/not-bob"), by, json!({}));
     let stop = async || s.change(|r| r["spec"]["disabled"] = json!(true)).await;
-    let (status, v) = s.write(delete(), &rule_key("not-bob"), stop).await;
+    let (status, v) = s.write(delete(&ada), &rule_key("not-bob"), stop).await;
     assert_eq!(status, 401, "{v}");
     assert_eq!(stored().await, was);
     s.change(|r| r["spec"]["disabled"] = json!(false)).await;
-    let (status, _, v) = s.send(delete()).await;
+    // The stop ended the sessions.
+    tokio::time::sleep(crate::tokens::KEPT).await;
+    let (ada, bob) = (s.signed("ada").await, s.signed("bob").await);
+    let (status, _, v) = s.send(delete(&ada)).await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(s.change_network(&bob).await.0, 200);
     s.end().await;
@@ -547,19 +589,27 @@ async fn a_person_who_signed_in_makes_a_deny_rule_and_deletes_it() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_the_customers_network_listener_reads_a_token() {
     let s = SignedIn::new().await;
-    let ann = s.token("ann");
-    let read = |listener: Option<Listener>| {
-        let mut req = request("GET", WHOAMI, &ann, json!(null));
+    let (token, session) = (s.token("ann"), s.signed("ann").await);
+    let on = |mut req: Request<Body>, listener: Option<Listener>| {
         req.extensions_mut().remove::<Listener>();
         listener.map(|l| req.extensions_mut().insert(l));
         req
     };
+    // Both that are read: a provider's token, at the exchange, and a session.
+    let read = |listener| {
+        [
+            on(exchange(&token), listener),
+            on(request("GET", WHOAMI, &session, json!(null)), listener),
+        ]
+    };
     for (listener, want) in [
-        (Some(Listener::Network), 200),
-        (Some(Listener::Loopback), 401),
-        (None, 401),
+        (Some(Listener::Network), [201, 200]),
+        (Some(Listener::Loopback), [401, 401]),
+        (None, [401, 401]),
     ] {
-        assert_eq!(s.send(read(listener)).await.0, want, "{listener:?}");
+        for (req, want) in read(listener).into_iter().zip(want) {
+            assert_eq!(s.send(req).await.0, want, "{listener:?}");
+        }
     }
     for app in [
         crate::router(s.e.st.clone()),
@@ -569,21 +619,23 @@ async fn only_the_customers_network_listener_reads_a_token() {
             Arc::new(Roles::default()),
         ),
     ] {
-        let answer = app.oneshot(read(Some(Listener::Network))).await.unwrap();
-        assert_eq!(answer.status(), 401);
+        for req in read(Some(Listener::Network)) {
+            let answer = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(answer.status(), 401);
+        }
     }
     s.end().await;
 }
 
-/// #553: a side reads no token for an organization that the other serves, whatever is recorded there: it
-/// answers as to a caller without a credential, and as of an organization of its own side that nobody
-/// made, reads nothing of the other's and fetches no keys. The operators' side has nothing to check a
-/// token with today; it is held to the same when given it.
+/// #553: a side reads no provider's token and no session for an organization that the other serves,
+/// whatever is recorded there: it answers as to a caller without a credential, and as of an
+/// organization of its own side that nobody made, reads nothing of the other's and fetches no keys.
+/// The operators' side has nothing to check a token with today; it is held to the same when given it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_side_reads_no_token_for_an_organization_of_the_other() {
     use crate::routes::Side;
     let s = SignedIn::new().await;
-    let ann = s.token("ann");
+    let (ann, session) = (s.token("ann"), s.signed("ann").await);
     // Those for the keys that are held: the list is empty from here.
     assert_eq!(s.idp.requests().len(), 2);
     let of = |side, tokens| {
@@ -592,8 +644,8 @@ async fn a_side_reads_no_token_for_an_organization_of_the_other() {
     };
     let ask = async |app: &axum::Router, org: &str, tokens: bool| {
         let mut answers = Vec::new();
-        let whoami = request("GET", WHOAMI, &ann, json!(null));
-        for mut req in [exchange::exchange(&ann), whoami] {
+        let session = |uri| request("GET", uri, &session, json!(null));
+        for mut req in [exchange(&ann), session(WHOAMI), session(CURRENT)] {
             let uri = req.uri().path().replace("acme", org);
             *req.uri_mut() = uri.parse().unwrap();
             if !tokens {
@@ -647,10 +699,12 @@ async fn a_side_reads_no_token_for_an_organization_of_the_other() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_certificate_beside_a_token_is_judged_alone() {
     let s = SignedIn::new().await;
-    let ann = s.token("ann");
+    let (ann, session) = (s.token("ann"), s.signed("ann").await);
     let other = testing::proved(Some(torngat_pki::admin::AdminFingerprint([9; 32])));
     for (key, token, want) in [
         (other, &*ann, 401),
+        (other, &*session, 401),
+        (testing::admin(), &*session, 200),
         (testing::admin(), &*ann, 200),
         (testing::admin(), "nothing", 200),
     ] {
@@ -704,7 +758,7 @@ fn two_authorization_headers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_token_s_refusal_has_a_reason_only_after_its_signature() {
     let s = SignedIn::new().await;
-    let mut without = request("GET", WHOAMI, "", json!(null));
+    let mut without = exchange("");
     without.headers_mut().remove(header::AUTHORIZATION);
     let (status, _, nothing) = s.send(without).await;
     assert_eq!(status, 401);
@@ -727,7 +781,7 @@ async fn a_token_s_refusal_has_a_reason_only_after_its_signature() {
         &s.token_with(json!({"aud": "other"})),
         &s.token_with(json!({"exp": "soon"})),
     ] {
-        let (status, _, v) = s.get(WHOAMI, token).await;
+        let (status, _, v) = s.exchange(token).await;
         assert_eq!((status.as_u16(), &v), (401, &nothing), "{token}");
     }
 
@@ -745,7 +799,7 @@ async fn a_token_s_refusal_has_a_reason_only_after_its_signature() {
             "GROUPS_NOT_IN_TOKEN",
         ),
     ] {
-        let (status, head, v) = s.get(WHOAMI, &s.token_with(claims)).await;
+        let (status, head, v) = s.exchange(&s.token_with(claims)).await;
         assert_eq!((status.as_u16(), reason(&v)), (401, &json!(why)), "{v}");
         assert_eq!(v["error"]["status"], "UNAUTHENTICATED");
         assert_eq!(head["connection"], "close");
@@ -758,51 +812,44 @@ async fn a_token_s_refusal_has_a_reason_only_after_its_signature() {
     // A key id that is not held has the keys fetched again, and is told to come back until then. One
     // that the provider does not have is no reason to tell either.
     s.idp.rotate("k2");
-    let (status, _, v) = s.get(WHOAMI, &s.token("ann")).await;
+    let (status, _, v) = s.exchange(&s.token("ann")).await;
     assert_eq!(status, 503, "{v}");
     s.keys.settled().await;
-    assert_eq!(s.get(WHOAMI, &s.token("ann")).await.0, 200);
+    assert_eq!(s.exchange(&s.token("ann")).await.0, 201);
     s.idp.rotate("made-up");
-    let (status, _, v) = s.get(WHOAMI, &s.token("ann")).await;
+    let (status, _, v) = s.exchange(&s.token("ann")).await;
     assert_eq!((status.as_u16(), &v), (401, &nothing));
     s.end().await;
 }
 
-/// N4, F1, F2: what changed since the providers were last read is seen by the decision, which checks
-/// the token again against the record as it is.
+/// N4, F1, F2: what changed since the providers were last read is seen by the exchange's own read, and
+/// the token is checked again against the record as it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_provider_changed_before_the_decision_is_checked_again() {
     let s = SignedIn::new().await;
-    s.e.grant(&web(), "viewer", "ann").await;
     let ann = s.token("ann");
     let later = json!("2100-01-01T00:00:00Z");
     type Change = (&'static str, Value, u16, Value);
     let changes: [Change; 6] = [
-        ("max_token_age_seconds", json!(7200), 200, json!(null)),
+        ("max_token_age_seconds", json!(7200), 201, json!(null)),
         ("disabled", json!(true), 401, json!(null)),
         ("audiences", json!(["other"]), 401, json!(null)),
         ("algorithms", json!(["RS256"]), 401, json!(null)),
         ("tokens_not_before", later, 401, json!("SIGNED_OUT")),
-        ("scopes", json!(["profile"]), 200, json!(null)),
+        ("scopes", json!(["profile"]), 201, json!(null)),
     ];
     for (field, value, want, why) in changes {
-        for uri in [WHOAMI, NETWORKS] {
-            let was = s.e.store.get(&at(IDP_KEY)).await.unwrap().unwrap().value;
-            assert_eq!(s.get(uri, &ann).await.0, 200, "{field}: read, and kept");
-            s.change(|r| r["spec"][field] = value.clone()).await;
-            let (status, _, v) = s.get(uri, &ann).await;
-            assert_eq!(
-                (status.as_u16(), reason(&v)),
-                (want, &why),
-                "{field} {uri}: {v}"
-            );
-            // As it was, but for what the keys held go by.
-            s.change(|r| *r = serde_json::from_slice(&was).unwrap())
-                .await;
-            tokio::time::sleep(crate::tokens::KEPT).await;
-            let _ = s.get(uri, &ann).await;
-            s.keys.settled().await;
-        }
+        let was = s.e.store.get(&at(IDP_KEY)).await.unwrap().unwrap().value;
+        assert_eq!(s.exchange(&ann).await.0, 201, "{field}: read, and kept");
+        s.change(|r| r["spec"][field] = value).await;
+        let (status, _, v) = s.exchange(&ann).await;
+        assert_eq!((status.as_u16(), reason(&v)), (want, &why), "{field}: {v}");
+        // As it was, but for what the keys held go by.
+        s.change(|r| *r = serde_json::from_slice(&was).unwrap())
+            .await;
+        tokio::time::sleep(crate::tokens::KEPT).await;
+        let _ = s.exchange(&ann).await;
+        s.keys.settled().await;
     }
     s.end().await;
 }
@@ -813,63 +860,72 @@ async fn a_provider_changed_before_the_decision_is_checked_again() {
 async fn a_sign_in_that_ended_before_the_commit_writes_nothing() {
     let s = SignedIn::new().await;
     let binding = s.e.grant(&web(), "editor", "ann").await;
-    let new = request("POST", NEW_NETWORK, &s.token("ann"), network());
+    let new = request("POST", NEW_NETWORK, &s.signed("ann").await, network());
     assert_eq!(s.send(new).await.0, 200);
     let network = async || s.e.store.get(&at(NETWORK_KEY)).await.unwrap().unwrap();
     let was = network().await;
     let spec = async |field: &'static str, value: Value| {
         s.change(|r| r["spec"][field] = value).await;
     };
+    // A new session, once what was changed is no longer kept from before.
+    let signed = async || {
+        tokio::time::sleep(crate::tokens::KEPT).await;
+        s.signed("ann").await
+    };
+    let ended = json!(torngat_api::session::SESSION_ENDED);
 
     // Over by its own time while the request waits, though nothing changed in the store.
-    let ends = now().unix_timestamp() - 45;
-    let ending = s.token_with(json!({"iat": ends - 60, "exp": ends}));
-    let refused_from = ends + torngat_oidc::LEEWAY.whole_seconds();
+    // Ten seconds from now, for a busy machine to get as far as the wait in them.
+    let ends = now().unix_timestamp() + 10;
+    let ending = s.exchanged(&s.token_with(json!({"exp": ends}))).await;
     let wait = async || {
-        while now().unix_timestamp() < refused_from {
+        while now().unix_timestamp() < ends {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
     };
     let (status, v) = s.patch(&ending, wait).await;
-    assert_eq!((status, reason(&v)), (401, &json!("TOKEN_EXPIRED")), "{v}");
+    assert_eq!((status, reason(&v)), (401, &ended), "{v}");
     assert_eq!(network().await, was);
 
-    let ann = s.token("ann");
-    let (status, v) = s
-        .patch(&ann, async || spec("disabled", json!(true)).await)
-        .await;
-    assert_eq!(status, 401, "{v}");
-    spec("disabled", json!(false)).await;
     let later = json!("2100-01-01T00:00:00Z");
-    let out = async || spec("tokens_not_before", later).await;
-    let (status, v) = s.patch(&ann, out).await;
-    assert_eq!((status, reason(&v)), (401, &json!("SIGNED_OUT")), "{v}");
-    spec("tokens_not_before", json!(null)).await;
+    for (field, value, off) in [
+        ("disabled", json!(true), json!(false)),
+        ("tokens_not_before", later, json!(null)),
+        // Any change of the settings, a harmless one too.
+        ("max_token_age_seconds", json!(3600), json!(7200)),
+    ] {
+        spec(field, off.clone()).await;
+        let stop = async || spec(field, value).await;
+        let (status, v) = s.patch(&signed().await, stop).await;
+        assert_eq!((status, reason(&v)), (401, &ended), "{field}: {v}");
+        assert_eq!(network().await, was, "{field}");
+        spec(field, off).await;
+    }
+    let provider = s.e.store.get(&at(IDP_KEY)).await.unwrap().unwrap().value;
+    let deleted = async || {
+        let gone = Operation::Delete { key: at(IDP_KEY) };
+        s.e.moves(&org(), vec![gone]).await;
+    };
+    let (status, v) = s.patch(&signed().await, deleted).await;
+    assert_eq!((status, reason(&v)), (401, &ended), "deleted: {v}");
+    assert_eq!(network().await, was);
+    s.e.put_raw(IDP_KEY, provider).await;
+    let ann = signed().await;
     let (status, v) = s
         .patch(&ann, async || s.e.revoke(&web(), &binding).await)
         .await;
     assert_eq!(status, 403, "{v}");
     assert_eq!(network().await, was);
 
-    // What is no reason to refuse: another change of the provider, and the last minute that every
-    // token is accepted for.
+    // What is no reason to refuse: a change of the provider that is none of its settings, such as other
+    // keys than those held, which a session does not need.
     s.e.grant(&web(), "editor", "ann").await;
-    let longer = async || spec("max_token_age_seconds", json!(7200)).await;
-    let (status, v) = s.patch(&ann, longer).await;
-    assert_eq!(status, 200, "{v}");
-    let ends = now().unix_timestamp() - 30;
-    let last = s.token_with(json!({"iat": ends - 60, "exp": ends}));
-    assert_eq!(s.patch(&last, async || ()).await.0, 200);
-
-    // Other keys than those held: nothing is written before they are.
-    let was = network().await;
     let raised = async || {
         s.change(|r| r["status"]["keys_generation"] = json!(1))
             .await
     };
     let (status, v) = s.patch(&ann, raised).await;
-    assert_eq!(status, 503, "{v}");
-    assert_eq!(network().await, was);
+    assert_eq!(status, 200, "{v}");
     s.end().await;
 }
 
@@ -880,7 +936,7 @@ async fn a_sign_in_that_ended_before_the_commit_writes_nothing() {
 async fn a_user_of_one_organization_is_nobody_on_another_s_path() {
     let s = SignedIn::new().await;
     s.e.grant(&org(), "admin", "ann").await;
-    let ann = s.token("ann");
+    let (token, ann) = (s.token("ann"), s.signed("ann").await);
     assert_eq!(s.get(NETWORKS, &ann).await.0, 200);
     let of = |org: &str| Scope::Organization {
         org: Name::new(org).unwrap(),
@@ -894,12 +950,28 @@ async fn a_user_of_one_organization_is_nobody_on_another_s_path() {
     let same = s.record(&of("gamma"), Uuid::from_u128(21));
     s.e.put("iam/orgs/gamma/providers/idp", same).await;
     for nobody in ["beta", "nowhere", "Not A Name"] {
-        let uri = format!("/v1/orgs/{}/whoami", nobody.replace(' ', "%20"));
-        assert_eq!(s.get(&uri, &ann).await.0, 401, "{nobody}");
+        let of = format!("/v1/orgs/{}", nobody.replace(' ', "%20"));
+        assert_eq!(
+            s.get(&format!("{of}/whoami"), &ann).await.0,
+            401,
+            "{nobody}"
+        );
+        let there = request("POST", &format!("{of}/sessions"), &token, json!({}));
+        assert_eq!(s.send(there).await.0, 401, "{nobody}");
     }
-    let gamma = "/v1/orgs/gamma/whoami";
-    assert_eq!(s.get(gamma, &ann).await.0, 503);
+    let there = || {
+        let asked = json!({"grant": "provider_token", "client": "cli"});
+        request("POST", "/v1/orgs/gamma/sessions", &token, asked)
+    };
+    assert_eq!(s.send(there()).await.0, 503);
     s.keys.settled().await;
+    let (status, _, v) = s.send(there()).await;
+    assert_eq!(status, 201, "{v}");
+    let of_acme = ann;
+    let ann = v["token"].as_str().unwrap().to_owned();
+    let gamma = "/v1/orgs/gamma/whoami";
+    assert_eq!(s.get(gamma, &of_acme).await.0, 401);
+    assert_eq!(s.get(WHOAMI, &ann).await.0, 401);
     let (status, _, v) = s.get(gamma, &ann).await;
     assert_eq!(
         (status.as_u16(), &v["organization"]),
@@ -939,7 +1011,7 @@ async fn a_person_s_owner_is_whose_providers_were_read() {
 async fn a_token_is_nobody_s_where_no_organization_is_named() {
     let s = SignedIn::new().await;
     s.e.grant(&org(), "admin", "ann").await;
-    let ann = s.token("ann");
+    let (ann, session) = (s.token("ann"), s.signed("ann").await);
     for uri in [
         "/v1/version",
         "/v1/operations/0193b2a4-0000-7000-8000-000000000001",
@@ -948,6 +1020,7 @@ async fn a_token_is_nobody_s_where_no_organization_is_named() {
         "/",
     ] {
         assert_eq!(s.get(uri, &ann).await.0, 401, "{uri}");
+        assert_eq!(s.get(uri, &session).await.0, 401, "{uri}");
     }
     s.end().await;
 }
@@ -960,9 +1033,9 @@ fn an_address() -> Limited {
     }
 }
 
-/// The status that `app` answers `token` with, sent from `from`.
+/// The status that `app` answers the exchange of `token` with, sent from `from`.
 async fn asked_from(app: &axum::Router, from: &Limited, token: &str) -> u16 {
-    let mut req = request("GET", WHOAMI, token, json!(null));
+    let mut req = exchange(token);
     req.extensions_mut().insert(from.clone());
     app.clone().oneshot(req).await.unwrap().status().as_u16()
 }
@@ -985,7 +1058,7 @@ async fn a_token_refused_by_the_last_list_is_counted() {
     let forged = format!("{of_ann}.{signature}");
     for refused in [&forged, &expired] {
         let from = an_address();
-        assert_eq!(asked_from(&app, &from, &ann).await, 200);
+        assert_eq!(asked_from(&app, &from, &ann).await, 201);
         let full = by.reads().try_acquire_many(READS as u32).unwrap();
         tokio::time::sleep(crate::tokens::KEPT).await;
         for _ in 0..12 {
@@ -1010,11 +1083,11 @@ async fn a_new_key_of_a_provider_holds_no_address_back() {
     let ask = async |token: &str| asked_from(&s.app, &from, token).await;
     s.idp.rotate("k2");
     let ann = s.token("ann");
-    let (status, head, _) = s.get(WHOAMI, &ann).await;
+    let (status, head, _) = s.exchange(&ann).await;
     let again = &head["retry-after"];
     assert_eq!((status.as_u16(), again), (503, &"1".parse().unwrap()));
     s.keys.settled().await;
-    assert_eq!(ask(&ann).await, 200);
+    assert_eq!(ask(&ann).await, 201);
     let elsewhere = Double::start().await;
     elsewhere.rotate("made-up");
     let made_up = elsewhere.token(&SignedIn::claims("ann"));
@@ -1036,7 +1109,7 @@ async fn a_new_key_of_a_provider_holds_no_address_back() {
         assert_eq!(ask(&after).await, 503);
         s.keys.settled().await;
     }
-    assert_eq!(ask(&before).await, 200);
+    assert_eq!(ask(&before).await, 201);
     s.end().await;
 }
 
@@ -1057,7 +1130,7 @@ async fn a_key_that_comes_during_the_check_is_used() {
     let old = held();
     s.idp.rotate("k2");
     let ann = s.token("ann");
-    assert_eq!(s.get(WHOAMI, &ann).await.0, 503);
+    assert_eq!(s.exchange(&ann).await.0, 503);
     s.keys.settled().await;
     let new = held();
     let token = Unverified::parse(ann.as_bytes()).unwrap();
@@ -1084,10 +1157,11 @@ async fn a_person_of_a_frozen_organization_signs_in_and_reads() {
     let asked = ("POST", "/v1/platform/freezes", freeze);
     let (status, _, said) = s.e.call(Roles::default(), asked.0, asked.1, asked.2).await;
     assert_eq!(status, 200, "{said}");
-    let (status, _, v) = s.get(WHOAMI, &s.token("ann")).await;
+    let ann = s.signed("ann").await;
+    let (status, _, v) = s.get(WHOAMI, &ann).await;
     assert_eq!((status.as_u16(), &v["subject"]), (200, &json!("ann")));
-    assert_eq!(s.get(NETWORK, &s.token("ann")).await.0, 200);
-    let (status, _, v) = s.get("/v1/orgs/acme/freezes", &s.token("ada")).await;
+    assert_eq!(s.get(NETWORK, &ann).await.0, 200);
+    let (status, _, v) = s.get("/v1/orgs/acme/freezes", &s.signed("ada").await).await;
     assert_eq!(
         (status.as_u16(), &v["items"][0]["reason"]),
         (200, &json!("unpaid"))
@@ -1102,7 +1176,7 @@ async fn a_person_of_a_frozen_organization_signs_in_and_reads() {
 async fn a_person_who_signed_in_changes_nothing_under_a_freeze() {
     let s = SignedIn::with_network().await;
     s.e.grant(&org(), "admin", "ada").await;
-    let (ann, ada) = (s.token("ann"), s.token("ada"));
+    let (ann, ada) = (s.signed("ann").await, s.signed("ada").await);
     let was = s.e.store.get(&at(NETWORK_KEY)).await.unwrap();
     let freeze = async || {
         let freeze = json!({"organization": "acme", "level": "stopped", "reason": "unpaid"});
@@ -1152,10 +1226,13 @@ async fn a_refused_token_is_counted_and_a_later_is_not() {
 /// which would be `401`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_token_is_not_refused_for_a_record_that_cannot_be_read() {
-    let s = SignedIn::without_keys().await;
+    let s = SignedIn::new().await;
+    let session = s.signed("ann").await;
     s.e.put_raw("iam/orgs/acme/providers/other", b"{}".to_vec())
         .await;
-    assert_eq!(s.get(WHOAMI, &s.token("ann")).await.0, 503);
+    tokio::time::sleep(crate::tokens::KEPT).await;
+    assert_eq!(s.exchange(&s.token("ann")).await.0, 503);
+    assert_eq!(s.get(WHOAMI, &session).await.0, 503);
     s.end().await;
 }
 
@@ -1293,23 +1370,22 @@ async fn the_last_list_lets_on_and_refuses_nobody() {
     ));
     s.change(|r| r["spec"]["disabled"] = json!(false)).await;
     let _full = by.reads().try_acquire_many(READS as u32).unwrap();
-    let _ = s.get(WHOAMI, &ann).await;
+    let _ = s.exchange(&ann).await;
     s.keys.settled().await;
     later().await;
-    assert_eq!(s.get(WHOAMI, &ann).await.0, 200);
+    assert_eq!(s.exchange(&ann).await.0, 201);
     let told = check(&ann).await;
     assert!(matches!(told, Err(ApiError::SignInUnchecked)), "{told:?}");
-    assert_eq!(s.get(WHOAMI, &ann).await.0, 200, "the keys are held still");
+    assert_eq!(s.exchange(&ann).await.0, 201, "the keys are held still");
     s.end().await;
 }
 
 /// Somebody who signed in and was granted nothing: `403` on every route of an organization and of
-/// what is in it, and `whoami` alone answers them, but for the exchange, which makes
-/// them a session.
+/// what is in it, but for `whoami` and the routes about their own session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_person_without_a_role_is_denied_on_every_route_of_an_organization() {
     let s = SignedIn::new().await;
-    let ann = s.token("ann");
+    let mut ann = s.signed("ann").await;
     let table = crate::routes::table();
     let of_people = |r: &&crate::routes::Route| r.path.starts_with("/v1/orgs/");
     let mut denied = 0;
@@ -1322,13 +1398,18 @@ async fn a_person_without_a_role_is_denied_on_every_route_of_an_organization() {
         let want = match (route.access, route.path.ends_with("/{role}")) {
             // The organization has no role `role`.
             (crate::routes::Access::SignedIn { .. }, true) => 404,
-            (crate::routes::Access::SignedIn { .. }, false) => 200,
-            // It asks for no role, and this body asks for nothing.
-            (crate::routes::Access::Exchange, _) => 400,
+            (crate::routes::Access::SignedIn { .. } | crate::routes::Access::Session, _) => 200,
+            // It takes a provider's token, and no session.
+            (crate::routes::Access::Exchange, _) => 401,
             _ => 403,
         };
         assert_eq!(status, want, "{method} {uri}: {v}");
         denied += usize::from(want == 403);
+        if (route.access, route.verb)
+            == (crate::routes::Access::Session, crate::routes::Verb::Delete)
+        {
+            ann = s.signed("ann").await;
+        }
     }
     assert!(denied > 20, "{denied}");
     s.end().await;
@@ -1339,7 +1420,7 @@ async fn a_person_without_a_role_is_denied_on_every_route_of_an_organization() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_wrong_path_is_told_to_a_person_as_to_a_key() {
     let s = SignedIn::new().await;
-    let ann = s.token("ann");
+    let ann = s.signed("ann").await;
     for uri in [
         "/v1/orgs/acme/projects/Not%20A%20Name/networks",
         "/v1/orgs/acme/projects/%FF/networks",
@@ -1356,8 +1437,7 @@ async fn a_wrong_path_is_told_to_a_person_as_to_a_key() {
     s.end().await;
 }
 
-/// N1: no program takes a token yet, and none is to before R3-11d2, which leaves a provider's tokens
-/// to the exchange alone. The first that does is the customers' side of the API server,
+/// N1: no program takes a token or a session yet. The first that does is the customers' side of the API server,
 /// together with what the notes say of it (`docs/SECURITY-NOTES.md`, IAM).
 #[test]
 fn only_the_api_server_checks_tokens() {

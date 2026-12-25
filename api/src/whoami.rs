@@ -29,8 +29,8 @@ pub enum WhoAmI {
         /// Whether the provider names groups by a name that another group can have later, not by an
         /// id.
         groups_are_names: bool,
-        /// The end of the token: its own, or when it is older than its provider's tokens may be, if
-        /// that is sooner. Past its own end it is accepted for 60 s more, as clocks differ.
+        /// The end of the session, which is that of the provider's token it was made from: the
+        /// token's own, or when it is older than its provider's tokens may be, if that is sooner.
         #[serde(with = "time::serde::rfc3339")]
         until: OffsetDateTime,
     },

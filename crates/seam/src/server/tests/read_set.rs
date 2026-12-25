@@ -121,20 +121,23 @@ async fn a_set_over_a_bound_is_refused_across_the_socket() {
         let rows = (first..first + MAX_OPERATIONS).map(|i| format!("ops/r/{i:04}"));
         put_together(&s.store, rows, b"v").await;
     }
-    let half = MAX_SET_BYTES / 2 - "compute/b/1".len();
-    put(&s.store, "compute/b/1", vec![1; half]).await;
-    put(&s.store, "compute/b/2", vec![2; half]).await;
+    // Three rows of a third each: half of the bound is more than a value may have.
+    const { assert!(MAX_SET_BYTES.is_multiple_of(3)) };
+    let third = MAX_SET_BYTES / 3 - "compute/b/1".len();
+    for i in 1..=3 {
+        put(&s.store, &format!("compute/b/{i}"), vec![i; third]).await;
+    }
     let (rows, bytes) = (set(&[], &["ops/r"]), set(&[], &["compute/b"]));
     let forms = forms(&s).await;
     for seam in &forms {
         let read = seam.read_set(rows.clone(), soon()).await.unwrap();
         assert_eq!(read.prefixes[0].len(), MAX_SET_ROWS);
         let read = seam.read_set(bytes.clone(), soon()).await.unwrap();
-        assert_eq!(read.prefixes[0].len(), 2);
+        assert_eq!(read.prefixes[0].len(), 3);
     }
     put(&s.store, "ops/r/one-more", b"v".to_vec()).await;
     // Its key alone is past the bound.
-    put(&s.store, "compute/b/3", vec![]).await;
+    put(&s.store, "compute/b/4", vec![]).await;
     for seam in &forms {
         for (asked, bound) in [(&rows, SetBound::Rows), (&bytes, SetBound::Bytes)] {
             let refused = seam.read_set(asked.clone(), soon()).await;

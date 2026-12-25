@@ -1,12 +1,13 @@
-//! A person's token as the credential of a request (#557): whose providers are asked, the checks of
-//! `torngat_oidc` against the one that vouches for it, and who the person is.
+//! A provider's token as the credential of one request, the exchange for a session (#557, #558):
+//! whose providers are asked, the checks of `torngat_oidc` against the one that vouches for it, and
+//! who the person is.
 //!
 //! The organization that the path names says whose providers count, so a person is somebody in that
 //! organization alone. Its providers are read once a second at most, and at most [`READS`] such reads
 //! run at once ([`SignIn::providers_of`]): a token that nobody signed names any organization and
-//! costs no more. What was found then only refuses, or is checked again: the decision's own read
-//! finds the provider's record as it is ([`crate::load`]), and when it is another one by then, the
-//! token is checked again against the record of that moment ([`Presented::check`]).
+//! costs no more. What was found then only refuses, or is checked again: the exchange's own read
+//! finds the provider's record as it is, and when it is another one by then, the token is checked
+//! again against the record of that moment ([`Presented::check`]).
 //!
 //! Nothing of a token is logged before its signature held, and after it only the provider's path and
 //! the reason. No program gives the API the keys it checks tokens with yet
@@ -30,6 +31,7 @@ use torngat_iam::{Person, PersonOwner, Principal, Subject};
 use torngat_oidc::{
     Algorithm, KeySet, KeySource, ProviderKeys, Record, Refusal, Signed, Unverified,
 };
+use torngat_pki::SessionToken;
 use torngat_seam::Seam;
 use torngat_store::{ReadSet, SetRead};
 use uuid::Uuid;
@@ -39,6 +41,7 @@ use crate::ApiError;
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::auth::exchange::Exchanges;
+use crate::auth::session;
 use crate::handlers::{last_segment, now};
 use crate::identity_providers::whole_record;
 use crate::load::{LOAD_WITHIN, Stamp, given_on};
@@ -59,6 +62,13 @@ pub(crate) struct Token(Arc<Zeroizing<Vec<u8>>>);
 impl fmt::Debug for Token {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("Token(..)")
+    }
+}
+
+impl Token {
+    /// It as a session of Torngat's own; `None`: it is none.
+    pub(crate) fn session(&self) -> Option<SessionToken> {
+        SessionToken::parse(std::str::from_utf8(&self.0).ok()?).ok()
     }
 }
 
@@ -92,6 +102,7 @@ struct Inner {
     kept: Mutex<HashMap<Name, Arc<Slot>>>,
     reads: Arc<Semaphore>,
     exchanges: Exchanges,
+    sessions: Arc<Semaphore>,
 }
 
 /// The providers of one organization, locked while they are read: the others who ask wait for it.
@@ -294,7 +305,13 @@ impl SignIn {
             kept: Mutex::default(),
             reads: Arc::new(Semaphore::new(READS)),
             exchanges: Exchanges::default(),
+            sessions: Arc::new(Semaphore::new(session::READS)),
         }))
+    }
+
+    /// The places of the reads of sessions at once.
+    pub(crate) fn sessions(&self) -> &Arc<Semaphore> {
+        &self.0.sessions
     }
 
     /// The places of the exchanges at once.

@@ -37,6 +37,7 @@ use torngat_iam::{
 use torngat_seam::Seam;
 use torngat_seam::holds::{Hold, Terms};
 use torngat_store::{Key, Prefix, ReadSet, Rows, SetRead, StoreError, Versioned};
+use uuid::Uuid;
 
 use crate::handlers::last_segment;
 use crate::identity_providers::whole_record;
@@ -129,6 +130,8 @@ pub(crate) struct Loaded {
     pub(crate) checked: Option<Stamp>,
     /// The nodes of the chain that are frozen, each with its freeze's record if that can be read.
     pub(crate) freezes: Vec<(Scope, Option<Hold>)>,
+    /// The `metadata.generation` of the record of the caller's provider; `None`: there is none.
+    pub(crate) provider_generation: Option<u64>,
     /// Given back with the facts: the memory they take is bounded too.
     _permit: Option<OwnedSemaphorePermit>,
 }
@@ -366,8 +369,8 @@ fn unreadable(on: &Scope, why: impl std::fmt::Display) -> ApiError {
 
 /// What a decision reads.
 struct Plan {
-    /// Whose provider vouched for the caller; `None` for the administrator's key.
-    user_of: Option<Owner>,
+    /// Whose provider vouched for the caller, and its uid; `None` for the administrator's key.
+    user_of: Option<(Owner, Uuid)>,
     /// The nodes from the root down, each with its state key.
     nodes: Vec<(Scope, Key)>,
     /// For a user in a project: its record, which says the folder it is in.
@@ -398,7 +401,7 @@ impl Plan {
         let user_of = match who {
             // Without a grant in the facts, an account has nothing: the gate refuses it before this.
             Who::Key | Who::Account(_) => None,
-            Who::User(user) => Some(user.owner),
+            Who::User(user) => Some((user.owner, user.provider_uid)),
         };
         let user = user_of.is_some();
         let mut plan = Self {
@@ -468,7 +471,8 @@ impl Plan {
         let mut rows = read.prefixes.into_iter();
         let mut found = Loaded::default();
         let on_platform = matches!(self.nodes.first(), Some((Scope::Platform, _)));
-        let owner = self.user_of;
+        let owner = self.user_of.map(|(owner, _)| owner);
+        let provider = self.user_of.map(|(_, uid)| uid);
         let mut stranger = owner.is_some_and(|o| (o == Owner::Platform) != on_platform);
         // Every state first: when one cannot be read, nothing else is looked at.
         for (of, key) in self.nodes {
@@ -556,6 +560,9 @@ impl Plan {
                 return Err(key);
             };
             let (uid, disabled) = (metadata.uid, spec.disabled);
+            if Some(uid) == provider {
+                found.provider_generation = Some(metadata.generation);
+            }
             found.facts.providers.push(Provider { uid, disabled });
         }
         found.roles = rows.next().unwrap_or_default();

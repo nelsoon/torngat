@@ -763,19 +763,20 @@ Only the API writes a type's record; the controller's passes read it, whether it
   2. *Authentication* (`authenticate`): the key the connection proved gives a
      `torngat_iam::Principal`: an `AdminKey` (its name in the store and its fingerprint). A
      `User` is a person who signed in (`Person`, #557: of an organization or of the platform, by whose
-     provider vouched for them): `tokens.rs` makes one of the token in
-     `Authorization`, checked with `crates/oidc` against the identity providers of the organization
-     in the path. Only a gate that was given the keys to check with does (`customers_router`), and no
+     provider vouched for them): `auth/session.rs` makes one of the session in `Authorization`, and at
+     the exchange `tokens.rs` one of a provider's token, checked with `crates/oidc` against the
+     identity providers of the organization in the path. Only a gate that was given the keys to check with does (`customers_router`), and no
      program makes one yet. A `ServiceAccount` (#558) is there too, and nothing authenticates it.
-     Handlers read the principal; the raw key and the token are taken off the request.
+     Handlers read the principal; the raw key and the bearer are taken off the request.
   3. *Authorization* (`authorize`): what the route asks of its caller, declared with it in the
      table (`routes::Access`, an argument of `Routes::add`): a permission and where its scope is
      in the path, or any authenticated caller (`GET /v1/version`), or whoever is signed in
      (`SignedIn`; for reads alone): at all (`GET /v1/roles`), or to the organization in the path
      (`torngat_iam::belongs`: its own users through a provider that is not disabled, and the
      administrator's key; `GET /v1/orgs/{org}/whoami`, and its custom roles), or a person with a
-     provider's token, for a session (`Exchange`: `POST /v1/orgs/{org}/sessions`). A person calls the
-     routes of an organization and of what is in it, and no other, so not `GET /v1/roles`. The gate
+     provider's token, for a session (`Exchange`: `POST /v1/orgs/{org}/sessions`), or a person about
+     the session they came with (`Session`: `GET` and `DELETE /v1/orgs/{org}/sessions/current`). A
+     person calls the routes of an organization and of what is in it, and no other, so not `GET /v1/roles`. The gate
      reads what the decision needs (`load.rs`, below) and the evaluator (`torngat_iam::Evaluator`) decides; only
      an allow goes on, a denial is `403`, a read or an evaluation that fails `503`. Then the request is served here or sent to the leader. (A path that does
      not decode gives no scope and no decision: `400` where it is served, else sent on.)
@@ -926,9 +927,16 @@ Only the API writes a type's record; the controller's passes read it, whether it
   revisions of the organization's state key, which it puts again, of the project's and of the node's tags. The key's
   record needs no condition: its writers put the organization's state key, which is read first.
 
-  A **session** (#558, being built) is what a person who signed in is to send in place of their
+  A **session** (#558, being built) is what a person who signed in sends in place of their
   provider's token, which they exchange for it once; it ends when that token would have. The gate
-  takes none as a credential yet. Its token is in
+  takes a provider's token at the exchange alone, and a session everywhere else
+  (`crates/apiserver/src/auth/session.rs`): it reads the session's record with its organization's
+  state, 64 such reads at once, and compares the secret before anything is read for a decision. The
+  decision then reads the provider's record, whose `metadata.generation` must be the one in the
+  session, so any change of a provider's settings ends its sessions, and undoing it brings none back.
+  The session's record is a condition of the request's first write.
+  `GET` and `DELETE /v1/orgs/{org}/sessions/current` show and end the caller's own. No program reads
+  either credential yet. Its token is in
   `crates/pki/src/session.rs`, beside the join token; its record (the person, their provider and the
   generation of its record, the end; never the secret) in `crates/iam/src/session.rs`, at
   `iam/orgs/<org>/sessions/<2>/<62>/<id>`, the 64 digits being a hash that is the same for all the
@@ -1226,8 +1234,10 @@ instance's link cleared (one transaction).
   yet), and `api/src/whoami.rs` is what a caller is told of itself.
   The providers of an organization are read once a second at most before a token's signature is checked
   (while too many others are being read, the list as last read is used, which refuses nobody);
-  the decision's own read then has the provider's record in it, and at another revision the token is
-  checked again against the record of that moment. The record's revision is a condition of the write.
+  the exchange's own read then has the provider's record in it, and at another revision the token is
+  checked again against the record of that moment. The record's revision is a condition of the
+  session's write. Everywhere else the condition is the revision of the caller's session's record, and
+  each decision compares the generation of the provider's record with the session's.
 - An organization's identity providers (`api/src/identity.rs`, `crates/apiserver/src/identity_providers.rs`):
   recorded, changed and deleted at `/v1/orgs/{org}/identityProviders`; nobody signs in with one yet. In the
   keyspace `iam`:
@@ -2006,7 +2016,7 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   `Store.ReadSet` (protocol 7, #556 R3-5b; not the scheduling caller's, `Seam::read_set`) reads up to
   16 keys and every key under up to 8 prefixes from one view, behind a read index of the leader
   asked after the call, on any replica: every key and prefix checked against the caller's read list
-  before anything is asked, at most 256 rows under each prefix and 2 MiB of keys and values in
+  before anything is asked, at most 256 rows under each prefix and 2.25 MiB of keys and values in
   all, one message, whole or an error that names the bound passed. It is a call among the calls in
   flight, not a full reading. The API's gate reads with it what a decision needs.
   `Backup.Make` is a stream: its length, then chunks of at most 1 MiB that must add up to it; one

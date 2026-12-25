@@ -116,7 +116,7 @@ use crate::iam::{Policy, Role, RoleBinding};
 use crate::identity::{IdentityProviderSpec, IdentityProviderStatus};
 use crate::image::{ImageFormat, ImagePhase, ImageSpec, ImageStatus};
 use crate::network::{InterfaceStatus, NetworkSpec, NetworkStatus};
-use crate::session::CreateSessionResponse;
+use crate::session::{CreateSessionResponse, SessionInfo};
 use crate::storage::{Fill, VolumeOwner, VolumePhase, VolumeSpec, VolumeStatus};
 use crate::tag::{TagBinding, TagKey};
 use crate::tenancy::{
@@ -170,6 +170,7 @@ shown!(
     Operation,
     WhoAmI,
     CreateSessionResponse,
+    SessionInfo,
     Upload,
     UploadPart,
     Deleted,

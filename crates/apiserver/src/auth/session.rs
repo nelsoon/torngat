@@ -1,0 +1,203 @@
+//! A session (`torngatu1.…`), which a person has of the exchange ([`super::exchange`], #558), as the
+//! credential of every other request, and the two routes about the caller's own.
+//!
+//! It is looked up under the organization in the path, by one read of its record and of that
+//! organization's state, before anything is read for a decision: so nobody without a session's secret
+//! takes one of the places of the decisions' reads. At most [`READS`] are made at once.
+//!
+//! The record is what the caller's check rests on: when it is gone, whatever was let in with it writes
+//! nothing more ([`super::proof`]). A change of the provider's settings, its stop among them, is
+//! found by the decision, whose read has the provider's record too ([`still_vouched`]).
+
+use axum::extract::Extension;
+use tokio::sync::Semaphore;
+use torngat_api::Name;
+use torngat_api::session::SessionInfo;
+use torngat_api::view::Empty;
+use torngat_iam::{Owner, StoredSession, session_path};
+use torngat_pki::SessionToken;
+use torngat_store::ReadSet;
+
+use super::exchange::{Stored, TRIES, organization, session_info};
+use super::*;
+use crate::answer::Show;
+use crate::crud::retry_wait;
+use crate::handlers::{now, store_key};
+use crate::load::{LOAD_WITHIN, Loaded};
+use crate::tenancy::{read_state, state_key};
+
+/// Reads of sessions at once in one program: past them, `503` to come again. Chosen, not measured.
+pub const READS: usize = 64;
+
+/// The bearer of a request, and the organization in its path.
+#[derive(Debug, Clone)]
+pub(super) struct Sent {
+    /// `None`: it is no session, so nobody's.
+    token: Option<Arc<SessionToken>>,
+    org: Name,
+    reads: Arc<Semaphore>,
+}
+
+/// The session that a caller came with.
+#[derive(Debug)]
+pub(super) struct Open {
+    /// Its name, which is no secret.
+    pub(super) id: String,
+    stored: StoredSession,
+}
+
+impl Sent {
+    pub(super) fn new(token: Option<SessionToken>, org: Name, reads: Arc<Semaphore>) -> Self {
+        let token = token.map(Arc::new);
+        Self { token, org, reads }
+    }
+
+    /// Whose session it is, as the store has it now. `401` without a reason unless its secret held;
+    /// `503` while that cannot be told.
+    pub(super) async fn check(&self, state: &AppState) -> Result<Caller, ApiError> {
+        let token = self.token.as_ref().ok_or(ApiError::Unauthenticated)?;
+        let place = self.reads.clone().try_acquire_owned();
+        let place = place.map_err(|_| ApiError::SignInUnchecked)?;
+        let of = organization(&self.org);
+        let (keyspace, path) = session_path(&self.org, token.id());
+        let key = store_key(keyspace, &path)?;
+        let set = ReadSet::new(vec![state_key(&of)?, key.clone()], Vec::new())?;
+        let (state, by) = (state.clone(), tokio::time::Instant::now() + LOAD_WITHIN);
+        // In a task of its own, with its place: a caller that goes away does not end the read.
+        let read = async move { (state.seam.read_set(set, by).await, place) };
+        let (read, _place) = tokio::spawn(read).await.map_err(|e| self.unread(e))?;
+        let mut values = read.map_err(|e| self.unread(e))?.keys.into_iter();
+        let mut next = || values.next().flatten();
+
+        let there = next().map(|v| read_state(&of, &v)).transpose();
+        let there = there.map_err(|_| self.unread("its state cannot be read"))?;
+        let owner = there.filter(|s| !matches!(s.state, Life::Gone(_)));
+        let found = next();
+        let revision = found.as_ref().map(|v| v.revision);
+        let stored = owner.zip(found).and_then(|(owner, v)| {
+            let owner = Owner::Organization(owner.uid);
+            let read = StoredSession::decode(owner, token.id(), &v.value);
+            read.map_err(|e| self.damaged(&e)).ok()
+        });
+        // The same work whether or not there is one.
+        let proved = token.proves(stored.as_ref().map(StoredSession::secret_sha256));
+        let Some(stored) = stored.filter(|_| proved) else {
+            return Err(ApiError::Unauthenticated);
+        };
+        if stored.ended(now()) {
+            return Err(ApiError::SessionEnded);
+        }
+        let person = stored.person().ok_or(ApiError::Unauthenticated)?;
+        Ok(Caller {
+            principal: Principal::User(person),
+            checked: Some(Stamp { key, revision }),
+            vouched: Some(Vouched {
+                issued: stored.token_iat(),
+                generation: stored.provider_generation(),
+            }),
+            session: Some(Arc::new(Open {
+                id: token.id().id().to_owned(),
+                stored,
+            })),
+        })
+    }
+
+    /// Logged at most once every few seconds: every request finds it so while it lasts.
+    fn unread(&self, why: impl std::fmt::Display) -> ApiError {
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        if due(&LAST) {
+            tracing::error!(org = %self.org, error = %why, "a session was not read: refused for now");
+        }
+        ApiError::SignInUnchecked
+    }
+
+    /// A stored session that lets nobody in. Whoever sent its name may not know its secret.
+    fn damaged(&self, why: &torngat_iam::SessionDamage) {
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        if due(&LAST) {
+            tracing::warn!(org = %self.org, error = %why, "a stored session lets nobody in");
+        }
+    }
+}
+
+/// Refuses who came by a provider that has other settings now than they signed in under: stopped,
+/// everybody signed out, or gone. In the view of the decision that `read` is for; nothing to say where
+/// that read no provider.
+pub(super) fn still_vouched(caller: &Caller, read: &Loaded) -> Result<(), ApiError> {
+    match caller.vouched {
+        Some(by) if !read.nodes.is_empty() && read.provider_generation != Some(by.generation) => {
+            Err(ApiError::SessionEnded)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The caller's own session, for the routes about it.
+#[derive(Debug, Clone)]
+pub(crate) struct Current {
+    state: AppState,
+    open: Arc<Open>,
+    org: Name,
+    org_uid: uuid::Uuid,
+    /// The record as it was read.
+    record: Stamp,
+}
+
+impl Current {
+    /// `None`: they came with none.
+    pub(super) fn of(state: &AppState, caller: &Caller) -> Option<Self> {
+        let Principal::User(person) = &caller.principal else {
+            return None;
+        };
+        let torngat_iam::PersonOwner::Organization { name, uid } = &person.owner else {
+            return None;
+        };
+        Some(Self {
+            state: state.clone(),
+            open: caller.session.clone()?,
+            org: name.clone(),
+            org_uid: *uid,
+            record: caller.checked.clone()?,
+        })
+    }
+
+    /// Removes it, with the organization's count. One that is gone already is ended too, and so is each
+    /// one of an organization that is: what is left of those goes with it, and no count is written.
+    async fn end(&self) -> Result<(), ApiError> {
+        let stored = Stored::new(&self.state, &self.org);
+        for tried in 0..TRIES {
+            if tried > 0 {
+                retry_wait(tried).await;
+            }
+            let (found, _) = stored.read(&self.record.key, Vec::new()).await?;
+            if !found.has(&self.record) || !found.is_of(&self.org, self.org_uid) {
+                return Ok(());
+            }
+            match found.sessions().and_then(|n| n.checked_sub(1)) {
+                Some(left) => {
+                    let gone = vec![self.record.key.clone()];
+                    if stored.commit(&found, left, None, gone).await? {
+                        let (session, org) = (&self.open.id, &self.org);
+                        tracing::info!(session, %org, "a session was ended by its holder");
+                        return Ok(());
+                    }
+                }
+                None => stored.count_again(&found).await?,
+            }
+        }
+        Err(ApiError::SessionNotEnded)
+    }
+}
+
+/// `GET /v1/orgs/{org}/sessions/current`: the session that the request came with.
+pub(crate) async fn get_current(Extension(current): Extension<Current>) -> Show<SessionInfo> {
+    Show(session_info(&current.open.id, &current.open.stored))
+}
+
+/// `DELETE /v1/orgs/{org}/sessions/current`: ends it. No request is let in with it from the commit
+/// on, and what was let in before writes nothing more.
+pub(crate) async fn end_current(
+    Extension(current): Extension<Current>,
+) -> Result<Show<Empty>, ApiError> {
+    current.end().await.map(|()| Show(Empty {}))
+}

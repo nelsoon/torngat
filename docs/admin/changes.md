@@ -414,8 +414,9 @@ of its reads, lists, creates and changes:
   `/v1/platform/identityProviders`. Nobody can sign in with those yet either. A cluster that is
   updated has nothing to do for them.
 - `GET /v1/orgs/{org}/whoami` is new: it answers the name of the administrator key that a request is made with.
-- `POST /v1/orgs/{org}/sessions` is new: it will give people who sign in a session. **It takes nobody's sign-in yet**, and
-  refuses an administrator key (`400`), which needs no session.
+- `POST /v1/orgs/{org}/sessions` is new: it will give people who sign in a session, and
+  `GET` and `DELETE /v1/orgs/{org}/sessions/current` will show and end it. **They take nobody's sign-in yet**, and
+  refuse an administrator key (`400`), which has no session and needs none.
 
 ## The command-line client can keep a person's sign-in
 

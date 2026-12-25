@@ -12,7 +12,7 @@ use torngat_api::constraints::Violation;
 use torngat_api::iam::{
     DENIED_BY_RULE, MAX_CUSTOM_ROLES_NAMED, MAX_DENY_RULES_NAMED, PermissionDenied, RoleName,
 };
-use torngat_api::session::ORGANIZATION_SESSIONS_FULL;
+use torngat_api::session::{ORGANIZATION_SESSIONS_FULL, SESSION_ENDED};
 use torngat_seam::OpError;
 use torngat_seam::holds::Hold;
 use torngat_store::StoreError;
@@ -140,6 +140,10 @@ pub enum ApiError {
     /// `Retry-After` as [`ApiError::NoLeader`].
     #[error("a sign-in cannot be checked now: retry")]
     SignInUnchecked,
+    /// The caller's session, whose secret held, is over: its time, or the settings of the provider it was
+    /// made by. `401`: a new sign-in gives another.
+    #[error("this session has ended: sign in again")]
+    SessionEnded,
     /// As many sign-ins are made at once as may be, in the caller's organization or on this
     /// controller, or the organization changed too often, or it took too long, to end this one, or the
     /// organization is full of sessions that ended and are being removed ([`crate::auth::exchange`]).
@@ -147,6 +151,10 @@ pub enum ApiError {
     /// session that nobody holds.
     #[error("too many sign-ins are being made at once: retry")]
     SignInBusy,
+    /// The caller's session is not ended, as the organization's sessions kept changing. Nothing was
+    /// done: `503` with `Retry-After`.
+    #[error("this session could not be ended now: retry")]
+    SessionNotEnded,
     /// The organization has as many sessions as it may, those kept for its administrators apart:
     /// `429` without `Retry-After`, as waiting a second does not help. Nothing was done.
     #[error(
@@ -290,7 +298,7 @@ impl ApiError {
     fn parts(&self) -> (StatusCode, &'static str) {
         match self {
             ApiError::InvalidArgument(_) => (StatusCode::BAD_REQUEST, "INVALID_ARGUMENT"),
-            ApiError::Unauthenticated | ApiError::TokenRefused(_) => {
+            ApiError::Unauthenticated | ApiError::TokenRefused(_) | ApiError::SessionEnded => {
                 (StatusCode::UNAUTHORIZED, "UNAUTHENTICATED")
             }
             ApiError::TooManyRefusals
@@ -324,6 +332,7 @@ impl ApiError {
             | ApiError::KeyUnchecked
             | ApiError::SignInUnchecked
             | ApiError::SignInBusy
+            | ApiError::SessionNotEnded
             | ApiError::SignInRefusedForNow
             | ApiError::PermissionUnchecked
             | ApiError::DenyRulesUnreadable
@@ -341,6 +350,7 @@ impl ApiError {
                 | ApiError::KeyUnchecked
                 | ApiError::SignInUnchecked
                 | ApiError::SignInBusy
+                | ApiError::SessionNotEnded
                 | ApiError::SignInRefusedForNow
                 | ApiError::PermissionUnchecked
                 | ApiError::DenyRulesUnreadable
@@ -369,6 +379,7 @@ impl ApiError {
             ApiError::PrincipalInFlight => ("PRINCIPAL_IN_FLIGHT", of_request),
             ApiError::ApiBusy => ("API_BUSY", of_request),
             ApiError::SessionsFull => (ORGANIZATION_SESSIONS_FULL, json!({})),
+            ApiError::SessionEnded => (SESSION_ENDED, json!({})),
             ApiError::TokenRefused(refusal) => (refusal.public_reason()?, json!({})),
             ApiError::AlreadyGiven { id: Some(id), .. } => {
                 ("ROLE_ALREADY_GIVEN", json!({"role_binding": id}))

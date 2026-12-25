@@ -637,10 +637,10 @@ async fn the_customers_side_answers_the_platform_organization_as_a_name_that_is_
         let system = keyless("system").await;
         assert_eq!(system.0, StatusCode::UNAUTHORIZED, "{r:?}");
         assert_eq!(system, keyless("nobody").await, "{r:?}");
-        // No role decides the exchange: a key is told the same of every organization, that it
-        // needs none. A person's token is another test's
+        // No role decides the exchange nor what is about one's own session: a key is told the same
+        // of every organization, that it needs none. A person's token is another test's
         // (`a_side_reads_no_token_for_an_organization_of_the_other`).
-        if r.access == routes::Access::Exchange {
+        if matches!(r.access, routes::Access::Exchange | routes::Access::Session) {
             let told = ask("system", true, None).await;
             assert_eq!(told.0, StatusCode::BAD_REQUEST, "{r:?}");
             assert_eq!(told, ask("nobody", true, None).await, "{r:?}");
@@ -1003,7 +1003,7 @@ fn the_load_s_worst_case_fits_its_bound() {
     let id = Uuid::max();
     let key = format!("iam/{}/bindings/{id}", on.segments().join("/"));
     let row = key.len() + MAX_ROLE_BINDING_RECORD_LEN;
-    let user = As::of(id, "u").0;
+    let user = Who::User(As::of(id, "u").0);
     let asked = Some(Permission::ComputeInstancesCreate);
     // They signed in: their provider's record is read with the others, and not once more.
     let key = Key::new("iam", ["orgs", &long, "providers", &long]).unwrap();
@@ -1011,10 +1011,18 @@ fn the_load_s_worst_case_fits_its_bound() {
         key,
         revision: Some(1),
     };
-    let plan = Plan::new(&Who::User(user), &on, Some(&signed_in), asked).unwrap();
+    let plan = Plan::new(&user, &on, Some(&signed_in), asked).unwrap();
     assert!(!plan.set().unwrap().keys().contains(&signed_in.key));
     let nodes = plan.nodes.len();
     assert_eq!((nodes, plan.prefixes.len()), (2, 5));
+    // With a session, its record is read beside them.
+    let signed_in = Stamp {
+        key: Key::new("iam", ["orgs", &long, "sessions", &long, &long]).unwrap(),
+        revision: Some(1),
+    };
+    let by_session = Plan::new(&user, &on, Some(&signed_in), asked).unwrap();
+    assert!(by_session.set().unwrap().keys().contains(&signed_in.key));
+    let session = signed_in.key.as_str().len() + torngat_iam::MAX_SESSION_RECORD_LEN;
     let rows = MAX_ROLE_BINDINGS_PER_NODE;
     assert!(rows <= MAX_SET_ROWS);
     // The largest record that a provider can have: each text as long as it may be, of characters
@@ -1075,6 +1083,7 @@ fn the_load_s_worst_case_fits_its_bound() {
     // The conditions of its role bindings, beside the rest of each (#559).
     let of_node = STATE + freeze + rows * row + MAX_CONDITION_BYTES_PER_NODE + tags;
     let worst = nodes * of_node + RECORD + providers + roles + rules;
+    let worst = worst + session;
     assert!(worst <= MAX_SET_BYTES, "{worst}");
     // And every formula stored on them can be asked in one decision.
     let formulas = nodes * MAX_CONDITIONS_PER_NODE + MAX_DENY_RULES_PER_ORGANIZATION;

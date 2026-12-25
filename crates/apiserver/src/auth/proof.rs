@@ -14,8 +14,8 @@
 //! `ABORTED`; and what goes on is written on the new proof. A request is decided [`CAS_RETRIES`]
 //! times at most in all, and then told to come again.
 //!
-//! A person's token can end by its own time while the request's body arrives, which changes nothing in
-//! the store: once its time is over, it is checked again before the write is sent.
+//! A person's session can end by its own time while the request's body arrives, which changes nothing
+//! in the store: once its time is over, it is checked again before the write is sent.
 //!
 //! Only the first commit of a request is proved. A later write that ends what that commit began is
 //! made with [`Authorized::finishing`], or on the store itself: a role taken away in between must
@@ -52,6 +52,7 @@ impl Again {
                 match presented {
                     Credential::Key(key) => authenticate(&state, key, check, None).await,
                     Credential::Token(token) => signed_in(&state, &token, true).await,
+                    Credential::Session(sent) => sent.check(&state).await,
                     Credential::NotHere => Err(ApiError::SignInUnchecked),
                 }
             })
@@ -363,7 +364,7 @@ impl Authorized {
         self.decide_now().await.map_err(|e| self.as_answer(e))
     }
 
-    /// Refuses a write by somebody whose token has ended since it was checked.
+    /// Refuses a write by somebody whose session has ended since it was checked.
     async fn not_over(&self) -> Result<(), ApiError> {
         let over = self.proof.now().decided.caller.is_over();
         if self.proof.needs != Needs::NoProof
@@ -659,6 +660,7 @@ impl Authorized {
             principal,
             checked: None,
             vouched: None,
+            session: None,
         };
         let same = caller.clone();
         let again = Again::answering(move || Ok(same.clone()));
@@ -702,6 +704,7 @@ pub(crate) async fn let_in(st: &AppState, on: &Scope) -> Result<Authorized, ApiE
             principal: crate::testing::principal(),
             checked: None,
             vouched: None,
+            session: None,
         },
     };
     let decided = authorize(&gate, caller, || again.check(), asked.0, &asked.1, None).await?;

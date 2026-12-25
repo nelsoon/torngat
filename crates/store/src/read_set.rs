@@ -14,7 +14,7 @@ pub const MAX_SET_PREFIXES: usize = 8;
 pub const MAX_SET_ROWS: usize = 256;
 
 /// Most bytes a [`ReadSet`] reads in all: the keys and the values of what it finds.
-pub const MAX_SET_BYTES: usize = 2 << 20;
+pub const MAX_SET_BYTES: usize = (2 << 20) + (256 << 10);
 
 /// The bound of a [`ReadSet`] that was passed ([`StoreError::SetTooLarge`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
