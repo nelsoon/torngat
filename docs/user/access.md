@@ -129,6 +129,8 @@ torngat deny-rule delete acme/no-prod-deletes
 
 - **Where**: `--project ORG/PROJECT`, on that project; or `--whole-org`, on the organization, and it counts in all of its projects. One of
   the two is needed: the project is never taken from `TORNGAT_PROJECT`. Nothing in a project lifts a rule.
+  To hold the [tags](tags.md) of a project, put the rule on the organization: tags are changed with a permission there, so a rule on the
+  project does not hold them.
 - **Who** (`--for`, 1 to 4 times): `all`, `users`, `service_accounts`, or one `user:PROVIDER/ID` or `group:PROVIDER/ID`, written as in a role.
   `--except` lets up to 4 of them through.
 - **What**: `--permission`, up to 16 by name, or `--changes`: everything that is more than reading, consoles too.
@@ -153,8 +155,6 @@ torngat deny-rule delete acme/no-prod-deletes
 - An exception for somebody of an identity provider that was deleted since lets nobody through. The rule still says `active`.
 - **A rule can hold back the emergency stop of an identity provider**, when it denies you every change or `iam.providers.update`.
   Delete the rule first, or ask the platform's operator, whose key no rule holds back.
-- To keep something from everyone in a project, name `all` there. A person whom a rule on one project stops can still give a role on the
-  whole organization, if they hold it there, to somebody else.
 
 `torngat deny-rule list` is for an `admin` and an `auditor` of the organization. **STATE** (`status.state` in the API) says what each does:
 
@@ -167,6 +167,17 @@ torngat deny-rule delete acme/no-prod-deletes
 
 A request that is refused for such a damaged rule answers `503` with the reason `DENY_RULES_UNREADABLE`. An `admin` deletes the one that is
 `unreadable`, by its name (`torngat deny-rule delete`), and makes it again. Nothing of what it said is shown: keep a copy of your rules. The same answer comes when there are more than 32: delete some.
+
+## Keep access small
+
+- **Have few people with `admin` on the organization.** They can do everything in it, and lift every deny rule. Give a role on a project when
+  that is enough.
+- **Who only adds people needs no `admin`.** You can give only what you hold yourself. So with a role of your own that has the permissions of
+  `viewer` and `iam.roleBindings.create`, a person can give `viewer`, or that same role, and cannot give `editor`.
+- **To protect a project, make the rule for everyone, except the people who may change it**, as in the example above. Whoever gets a role
+  later is then kept out too. `--for all` is people and service accounts; `--for users` leaves the service accounts out.
+- **A rule that names one person is weak when that person may give roles.** Stopped in one project, they can still give a role on the whole
+  organization, if they hold it there, to somebody else whom the rule does not name.
 
 ## The API
 

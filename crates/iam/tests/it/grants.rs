@@ -7,21 +7,23 @@ use torngat_api::iam::{
 };
 use torngat_api::identity::Groups;
 use torngat_iam::{
-    Account, BindingRecord, Catalogue, Format, Principal as Caller, Provider, StoredBinding,
-    standing,
+    Account, BindingRecord, Catalogue, Condition, ConditionBound, Format, FormulaEnv,
+    MAX_CONDITION_LEN, MAX_FORMULA_LEN, NamedTag, NamedValue, Principal as Caller, Provider,
+    StoredBinding, room_for, standing,
 };
 use uuid::Uuid;
 
-use crate::world::{World, active, name, org, person, principal, project, role, uid};
+use crate::world::{World, active, condition, name, org, person, principal, project, role, uid};
 
 const ID: &str = "0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b";
 
-/// Records as stored, version 1: of a predefined role to a group, of a custom role to a user, and to
-/// a service account on the platform. Only ever added to.
-const KNOWN: [&str; 3] = [
+/// Records as stored, version 1: of a predefined role to a group, of a custom role to a user, to a
+/// service account on the platform, and with a condition. Only ever added to.
+const KNOWN: [&str; 4] = [
     r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","node":{"kind":"folder","org":"acme","folder":"eng"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","role":"viewer","principal":{"kind":"group","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ops"},"create_time":"2026-12-23T10:00:00Z","created_by":"laptop","origin":"setup_code"}"#,
     r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","node":{"kind":"project","org":"acme","project":"web"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","role":"billing","role_owner":"organization","role_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e","principal":{"kind":"user","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ann"},"create_time":"2026-12-23T10:00:00Z","created_by":"laptop","origin":"direct"}"#,
     r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","node":{"kind":"platform"},"role":"platform.viewer","principal":{"kind":"service_account","owner":{"kind":"platform"},"account":"app","account_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6f"},"create_time":"2026-12-23T10:00:00Z","created_by":"laptop","origin":"recovery"}"#,
+    r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","node":{"kind":"organization","org":"acme"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","role":"editor","principal":{"kind":"group","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ops"},"create_time":"2026-12-24T10:00:00Z","created_by":"laptop","origin":"direct","condition":{"title":"Until March, not in production","formula":{"env":"condition/1","text":"resource.tags.env != 'prod' && request.time < timestamp('2027-03-01T00:00:00Z')","tags":[{"key":"env","key_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a70","values":[{"name":"prod","uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a71"}]}]}}}"#,
 ];
 
 fn read(value: &[u8]) -> Option<BindingRecord> {
@@ -39,11 +41,16 @@ fn the_role_binding_record_known_answer() {
         assert_eq!(record.uid.to_string(), ID);
         assert_eq!(encoded(&record).unwrap(), known.as_bytes());
     }
-    let [group, user, account] = KNOWN.map(|k| read(k.as_bytes()).unwrap());
+    let [group, user, account, conditional] = KNOWN.map(|k| read(k.as_bytes()).unwrap());
     assert_eq!((group.role_owner, group.role_uid), (None, None));
     assert_eq!(group.origin, Origin::SetupCode);
     assert_eq!(user.role_owner, Some(RoleOwner::Organization));
     assert_eq!((account.node, account.node_uid), (Node::Platform {}, None));
+    assert_eq!((group.condition, user.condition), (None, None));
+    let condition = conditional.condition.unwrap();
+    assert_eq!(condition.title, "Until March, not in production");
+    assert_eq!(condition.formula.env, FormulaEnv::Condition1);
+    assert_eq!(condition.formula.tags[0].values[0].name, name("prod"));
 }
 
 /// A field that is not known is refused, wherever it is: left out, a later release's condition
@@ -178,6 +185,7 @@ fn longest(principal: Principal, by: &Caller) -> BindingRecord {
         // The names of a person's organization and provider longest too.
         created_by: by.author() + &long + &long,
         origin: Origin::SetupCode,
+        condition: None,
     }
 }
 
@@ -236,6 +244,179 @@ fn the_longest_role_binding_of_plain_text_fits_its_record() {
     );
 }
 
+/// A condition is read whole or its role binding gives nothing: never as one without it, and none of
+/// what it says is left out. Its title alone decides nothing, and is blank when no request could have it.
+#[test]
+fn a_damaged_condition_is_never_read_as_none() {
+    let known: Value = serde_json::from_str(KNOWN[3]).unwrap();
+    let with = |at: &str, value: Value| {
+        let mut other = known.clone();
+        *other.pointer_mut(at).unwrap() = value;
+        read(other.to_string().as_bytes())
+    };
+    let (long, nil) = ("a".repeat(1025), uid(0));
+    let tag = &known["condition"]["formula"]["tags"][0];
+    let value = &tag["values"][0];
+    for (at, damaged) in [
+        ("/condition", json!(null)),
+        ("/condition", json!({})),
+        ("/condition", json!("true")),
+        ("/condition", json!(["", known["condition"]["formula"]])),
+        ("/condition/formula", json!(null)),
+        ("/condition/formula/env", json!("condition/2")),
+        ("/condition/formula/env", json!({"condition/1": null})),
+        ("/condition/formula/text", json!("")),
+        ("/condition/formula/text", json!("true\n")),
+        ("/condition/formula/text", json!("true\u{202E}")),
+        ("/condition/formula/text", json!(long)),
+        ("/condition/formula/tags", json!(null)),
+        ("/condition/formula/tags", json!([tag, tag])),
+        ("/condition/formula/tags/0/key_uid", json!(nil)),
+        ("/condition/formula/tags/0/values", json!([value, value])),
+        ("/condition/formula/tags/0/values/0/uid", json!(nil)),
+    ] {
+        assert_eq!(with(at, damaged.clone()), None, "{at}: {damaged}");
+    }
+    for at in [
+        "",
+        "/formula",
+        "/formula/tags/0",
+        "/formula/tags/0/values/0",
+    ] {
+        let mut other = known.clone();
+        let within = other.pointer_mut(&format!("/condition{at}")).unwrap();
+        within["negate"] = json!(true);
+        assert_eq!(read(other.to_string().as_bytes()), None, "{at:?}");
+    }
+    let mut blank = read(KNOWN[3].as_bytes()).unwrap();
+    blank.condition.as_mut().unwrap().title.clear();
+    // The last is longer than a condition may be: it is not what is measured.
+    for bad in ["a\nb".to_owned(), "a".repeat(65), "a".repeat(9000)] {
+        assert_eq!(with("/condition/title", json!(bad)), Some(blank.clone()));
+        let mut asked = blank.clone();
+        asked.condition.as_mut().unwrap().title = bad;
+        assert_eq!(encoded(&asked), None);
+    }
+}
+
+/// A condition takes nothing of the length that the rest of the record may have, nor gives it any, and
+/// has a bound of its own. The longest formula of plain text fits, one byte more does not.
+#[test]
+fn a_condition_has_a_bound_of_its_own() {
+    let mut record = read(KNOWN[0].as_bytes()).unwrap();
+    record.created_by += &"a".repeat(1536 - KNOWN[0].len());
+    record.condition = Some(condition(&"a".repeat(MAX_FORMULA_LEN)));
+    assert_eq!(read(&encoded(&record).unwrap()), Some(record.clone()));
+    let mut long = record.clone();
+    long.created_by.push('a');
+    assert_eq!(encoded(&long), None);
+    assert_eq!(read(&serde_json::to_vec(&long).unwrap()), None);
+    record.condition = Some(condition(&"a".repeat(MAX_FORMULA_LEN + 1)));
+    assert_eq!(encoded(&record), None);
+
+    // As many values named as fit, each at its longest: then one more.
+    let value = |v: u128| NamedValue {
+        name: name(&format!("a{v:062}")),
+        uid: uid(1000 + v),
+    };
+    let with = |values: u128| {
+        let mut record = read(KNOWN[0].as_bytes()).unwrap();
+        let mut condition = condition("true");
+        condition.formula.tags = (0..values.div_ceil(16))
+            .map(|k| NamedTag {
+                key: name(&format!("a{k:062}")),
+                key_uid: uid(1 + k),
+                values: (16 * k..values.min(16 * k + 16)).map(value).collect(),
+            })
+            .collect();
+        record.condition = Some(condition);
+        record
+    };
+    let most = (1..).take_while(|n| encoded(&with(*n)).is_some()).last();
+    let most = most.unwrap();
+    assert!(most > 40, "{most}");
+    let len = |n| serde_json::to_vec(&with(n)).unwrap().len() - KNOWN[0].len();
+    assert!(len(most) <= MAX_CONDITION_LEN && len(most + 1) > MAX_CONDITION_LEN);
+    let over = serde_json::to_vec(&with(most + 1)).unwrap();
+    assert_eq!(read(&over), None);
+    // To the byte.
+    let mut exact = with(most);
+    let text = &mut exact.condition.as_mut().unwrap().formula.text;
+    text.push_str(&"a".repeat(MAX_CONDITION_LEN - len(most)));
+    let value = encoded(&exact).unwrap();
+    assert_eq!(value.len(), KNOWN[0].len() + 8192);
+    assert_eq!(read(&value), Some(exact.clone()));
+    let text = &mut exact.condition.as_mut().unwrap().formula.text;
+    text.push('a');
+    assert_eq!(encoded(&exact), None);
+    assert_eq!(read(&serde_json::to_vec(&exact).unwrap()), None);
+}
+
+/// A formula names at most 16 tag keys, and 16 values of each: one more is neither written nor read,
+/// however short.
+#[test]
+fn a_condition_names_a_bounded_number_of_tags() {
+    let with = |keys: u128, values: u128| {
+        let mut record = read(KNOWN[0].as_bytes()).unwrap();
+        let mut condition = condition("true");
+        let value = |v| NamedValue {
+            name: name(&format!("v{v}")),
+            uid: uid(100 + v),
+        };
+        let tag = |k| NamedTag {
+            key: name(&format!("k{k}")),
+            key_uid: uid(1 + k),
+            values: (0..values).map(value).collect(),
+        };
+        condition.formula.tags = (0..keys).map(tag).collect();
+        record.condition = Some(condition);
+        record
+    };
+    for (keys, values, is_fit) in [(16, 0, true), (17, 0, false), (1, 16, true), (1, 17, false)] {
+        let record = with(keys, values);
+        let value = serde_json::to_vec(&record).unwrap();
+        assert!(value.len() < 4096, "{}", value.len());
+        assert_eq!(encoded(&record).is_some(), is_fit, "{keys} of {values}");
+        let kept = is_fit.then_some(record);
+        assert_eq!(read(&value), kept, "{keys} of {values}");
+    }
+}
+
+/// A node has room for 32 role bindings with a condition and for 16 KiB of conditions as stored; those
+/// without one take none of it.
+#[test]
+fn the_conditions_of_a_node_are_bounded() {
+    let known = read(KNOWN[0].as_bytes()).unwrap();
+    let with = |condition: Option<Condition>| StoredBinding {
+        id: ID.to_owned(),
+        binding: Some(BindingRecord {
+            condition,
+            ..known.clone()
+        }),
+    };
+    let short = condition("true");
+    let mut there = vec![with(None); 200];
+    there.extend(vec![with(Some(short.clone())); 31]);
+    assert_eq!(room_for(&there, &short), Ok(()));
+    there.push(with(Some(short.clone())));
+    assert_eq!(room_for(&there, &short), Err(ConditionBound::Count));
+
+    // What each adds to its record.
+    let len = |c: &Condition| {
+        let of = |c| encoded(with(c).binding.as_ref().unwrap()).unwrap().len();
+        of(Some(c.clone())) - of(None)
+    };
+    let sized = |n: usize| condition(&"a".repeat(n - len(&short) + "true".len()));
+    let of_1k = sized(1024);
+    assert_eq!(len(&of_1k), 1024);
+    let mut there = vec![with(Some(of_1k.clone())); 15];
+    assert_eq!(room_for(&there, &of_1k), Ok(()));
+    there[0] = with(Some(sized(1025)));
+    assert_eq!(room_for(&there, &of_1k), Err(ConditionBound::Bytes));
+    let unfit = Err(ConditionBound::Unfit);
+    assert_eq!(room_for(&[], &condition("")), unfit);
+}
+
 /// The bound of a record itself is written and read, one byte more is neither.
 #[test]
 fn a_role_binding_record_is_read_up_to_its_bound() {
@@ -278,7 +459,7 @@ fn a_role_binding_of_an_unknown_origin_is_neither_read_nor_written() {
 
 /// Two give the same when all that a request says is equal: what the server sets of them, the node
 /// too, does not tell them apart; the role, its owner, the kind of whom it is for, their identifier
-/// and their provider do.
+/// and their provider do. So do the formula of a condition and the tags it names, not its title.
 #[test]
 fn what_gives_the_same_is_told() {
     let known: Value = serde_json::from_str(KNOWN[1]).unwrap();
@@ -304,4 +485,20 @@ fn what_gives_the_same_is_told() {
         assert_eq!(one.gives_as(&changed), same, "{at}");
         assert_eq!(changed.gives_as(&one), same, "{at}");
     }
+
+    let known = read(KNOWN[3].as_bytes()).unwrap();
+    let changed = |change: fn(&mut Condition)| {
+        let mut other = known.clone();
+        change(other.condition.as_mut().unwrap());
+        (known.gives_as(&other), other.gives_as(&known))
+    };
+    assert_eq!(changed(|c| c.title.clear()), (true, true));
+    let differs = (false, false);
+    assert_eq!(changed(|c| c.formula.text = "true".into()), differs);
+    assert_eq!(changed(|c| c.formula.tags[0].key_uid = uid(77)), differs);
+    let always = BindingRecord {
+        condition: None,
+        ..known.clone()
+    };
+    assert!(!known.gives_as(&always) && !always.gives_as(&known));
 }

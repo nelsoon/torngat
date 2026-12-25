@@ -307,7 +307,7 @@ impl Loads {
     }
 
     /// Whether this is to be logged now. Role bindings, roles and deny rules are counted apart: none
-    /// hides another.
+    /// hides another. The tags of an earlier object share the places of the role bindings.
     fn first_seen(&self, what: String) -> bool {
         let mut logged = self.damaged.lock().unwrap_or_else(PoisonError::into_inner);
         if logged.0.elapsed() >= DAMAGED_EVERY {

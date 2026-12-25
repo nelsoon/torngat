@@ -769,8 +769,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   value given to each decision, so that customers' own roles are more entries of it. A role
   binding (`api/src/iam.rs`; people say *grant*) gives one role to one user or group on one node,
   and reaches everything below that node. As stored (`iam/<the node's path>/bindings/<id>`, `BindingRecord` in
-  `crates/iam/src/grant.rs`) it has a format of its own, version 1, at most 1,536 bytes, so that the most
-  there can be for one decision fit in one read; the types of the request and the answer are apart from it. `decide` is given the catalogue, the facts the gate read
+  `crates/iam/src/grant.rs`) it has a format of its own, version 1, at most 1,536 bytes beside its condition, which has
+  its own 8 KiB, so that the most there can be for one decision fit in one read; the types of the request and the answer are apart from it. `decide` is given the catalogue, the facts the gate read
   (the node, those above it up to the organization, their grants, the identity providers), who
   asks, the permission and the scope. It answers what allowed the request, for the log, or which
   roles would have, for the caller; or that it cannot decide, which is never an allow. A stored
@@ -856,8 +856,19 @@ Only the API writes a type's record; the controller's passes read it, whether it
   A **tag** (`api/src/tag.rs`, `crates/iam/src/tag.rs`) is a key and one of its values (`env`, `prod`), for
   rules to read: defined on an organization, attached to it or to a project, which has the
   organization's tags too and its own value first (`Facts::tags`). It is not a label, which no decision
-  reads. `NodeFacts.tags` is filled for a user's decisions, and the time (`Facts.now`) for none (`None`). Nothing decides on
-  either yet.
+  reads. `NodeFacts.tags` is filled for a user's decisions, and the time (`Facts.now`) for none (`None`). Nothing here
+  decides on either: a condition does.
+
+  A **condition** (`crates/iam/src/condition.rs`) is a formula (CEL) on a role binding, which gives its role only when it is
+  true, for the tags of the node asked about and the time. `crates/iam` runs none. `formulas_asked` names those that could make the
+  difference for a question, each once, and none when a binding without a condition allows; whoever decides
+  has them answered and gives `decide` the answers (`Facts::answers`: true, false, or not there). A binding whose
+  formula has no answer does not allow, and nothing is decided when it could have. `standing` does not judge a
+  condition; `may_give` and `is_last_administrator` leave such bindings out. As stored it is an optional field of the
+  binding's record, version 1, with a title, the formula and the uids of the tags that it names. A node has room for 32
+  and for 16 KiB of them (`room_for`). A deny rule can have a condition of the same form, in its record and within its
+  8 KiB. It refuses unless the formula is false: with no answer nothing is decided. A rule without a condition refuses
+  whatever the others say. `formulas_asked` names the formulas of both. Nothing stores, shows or runs one yet.
 
   Tag keys are made, listed, read and deleted at `/v1/orgs/{org}/tagKeys` (`crates/apiserver/src/tags.rs`), with
   `iam.tagKeys.create`, `list` and `delete` asked on the organization; a value is added to a key at

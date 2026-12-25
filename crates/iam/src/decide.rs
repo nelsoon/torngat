@@ -10,10 +10,12 @@
 //! left out, a role binding that is damaged, or names a role that is not known or cannot be read:
 //! a binding and a role only ever give, so without one nobody gets more, and the others go on.
 //! Where leaving a permission of a role out would make a check easier to pass, the check fails
-//! ([`Give::InactivePermission`]). A deny rule only ever takes away: one that cannot be read is an
-//! error, for all whom it could be about.
+//! ([`Give::InactivePermission`]). A role binding with a condition gives only when its formula was
+//! answered with true; where one that was not answered could have made the difference, nothing is
+//! decided. A deny rule only ever takes away: one that cannot be read is an error, for all whom it
+//! could be about, and one with a condition refuses unless its formula was answered with false.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use time::OffsetDateTime;
 use torngat_api::Name;
@@ -28,8 +30,8 @@ use uuid::Uuid;
 
 use crate::custom::{IMPLIES, Implies, imply};
 use crate::{
-    Account, BindingRecord, Catalogue, DenyRule, Permission, PersonOwner, Principal, Scope,
-    StoredBinding, StoredDenyRule, Tags,
+    Account, BindingRecord, Catalogue, DenyRule, Formula, MAX_FORMULAS_ASKED, Permission,
+    PersonOwner, Principal, Scope, StoredBinding, StoredDenyRule, Tags,
 };
 
 /// Who asks, as a decision sees it.
@@ -94,8 +96,11 @@ pub struct Facts {
     /// be about is allowed anything.
     pub rules: Option<Vec<StoredDenyRule>>,
     /// The time the decision is made at. `None`: none was given, and what needs it must be an error,
-    /// never an allow. Nothing needs it yet (#559).
+    /// never an allow. Nothing here needs it yet (#559): a formula does, and is answered elsewhere.
     pub now: Option<OffsetDateTime>,
+    /// Whether each of the formulas that [`formulas_asked`] names is true, for the node asked about,
+    /// with its tags and at `now`. One that is not here has no answer, which is not that it is false.
+    pub answers: BTreeMap<Formula, bool>,
 }
 
 /// One node of a chain.
@@ -109,7 +114,7 @@ pub struct NodeFacts {
     /// Every role binding stored under the node's name, one that does not decode too.
     pub bindings: Vec<StoredBinding>,
     /// The tags attached to the node itself ([`Facts::tags`] has the inherited ones too). `None`: they
-    /// were not read, which is not that there are none. Nothing decides on them yet (#559).
+    /// were not read, which is not that there are none. No decision reads them: a formula does (#559).
     pub tags: Option<Tags>,
 }
 
@@ -145,8 +150,8 @@ pub enum Outcome {
 pub enum By {
     /// The rule that an administrator's key may do everything.
     AdminKey,
-    /// The role binding `id`. When several allow, the one nearest the organization, and there the
-    /// one with the lowest id.
+    /// The role binding `id`. When several allow, one without a condition; of those, or without any,
+    /// the one nearest the organization, and there the one with the lowest id.
     Binding {
         id: Uuid,
         node: Node,
@@ -169,15 +174,43 @@ pub enum Undecided {
     TooManyDenyRules,
     #[error("a deny rule cannot be read")]
     UnreadableDenyRule,
+    #[error("more than {MAX_FORMULAS_ASKED} conditions could make the difference")]
+    TooManyFormulas,
+    #[error("a condition that could make the difference has no answer")]
+    NoAnswer,
 }
 
 /// Whether `who` has `permission` on `scope`. `facts` are not looked at for an administrator's key.
+/// The formulas are asked before, by [`formulas_asked`] alone, which bounds them.
 pub fn decide(
     catalogue: &Catalogue,
     facts: &Facts,
     who: &Who,
     permission: Permission,
     scope: Scope<'_>,
+) -> Result<Outcome, Undecided> {
+    ask(catalogue, facts, who, permission, scope, false)
+}
+
+/// Whether `who` has `permission` on `scope` to give it to others, as [`first_lacking`] asks it of each:
+/// what they have under a condition does not count. It tells why one is lacking.
+pub fn decide_for_giving(
+    catalogue: &Catalogue,
+    facts: &Facts,
+    who: &Who,
+    permission: Permission,
+    scope: Scope<'_>,
+) -> Result<Outcome, Undecided> {
+    ask(catalogue, facts, who, permission, scope, true)
+}
+
+fn ask(
+    catalogue: &Catalogue,
+    facts: &Facts,
+    who: &Who,
+    permission: Permission,
+    scope: Scope<'_>,
+    for_giving: bool,
 ) -> Result<Outcome, Undecided> {
     let rules = &rules_about(facts, who, scope);
     STEPS.decide(&Question {
@@ -187,7 +220,35 @@ pub fn decide(
         permission,
         scope,
         rules,
+        for_giving,
     })
+}
+
+/// The formulas that [`decide`] needs answers to for the same question, in [`Facts::answers`]: those of
+/// the role bindings that would give the caller the permission, unless one without a condition does;
+/// and, when any would, those of the deny rules that would refuse it, unless one without does.
+pub fn formulas_asked<'a>(
+    catalogue: &Catalogue,
+    facts: &'a Facts,
+    who: &Who,
+    permission: Permission,
+    scope: Scope<'_>,
+) -> Result<BTreeSet<&'a Formula>, Undecided> {
+    if *who == Who::Key {
+        return Ok(BTreeSet::new());
+    }
+    let giving = giving(catalogue, facts, who, permission, scope)?;
+    if giving.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let denying = denying(&rules_about(facts, who, scope), permission)?;
+    let of_rules = denying.into_iter().filter_map(DenyRule::formula);
+    let of_grants = giving.into_iter().filter_map(BindingRecord::formula);
+    let formulas: BTreeSet<_> = of_grants.chain(of_rules).collect();
+    if formulas.len() > MAX_FORMULAS_ASKED {
+        return Err(Undecided::TooManyFormulas);
+    }
+    Ok(formulas)
 }
 
 /// Whether `who` belongs where `scope` is, for what asks them no permission: a user of the
@@ -230,6 +291,8 @@ pub fn may_give(
 
 /// Whether `who` holds all of the role of this name and owner on `scope`, without which nobody
 /// gives it to anyone. Not the permission to make role bindings there, which is asked beside it.
+/// What someone holds under a condition does not count, whatever its answer: they would give it to
+/// others without that condition.
 pub fn may_give_role(
     catalogue: &Catalogue,
     facts: &Facts,
@@ -255,7 +318,8 @@ pub fn may_give_role(
 }
 
 /// The first of `permissions`, and of what they imply, that `who` does not hold on `scope`; `None`
-/// when they hold them all. Nobody makes a role of more than they hold, nor adds more to one.
+/// when they hold them all, none of them under a condition. Nobody makes a role of more than they
+/// hold, nor adds more to one.
 pub fn first_lacking(
     catalogue: &Catalogue,
     facts: &Facts,
@@ -278,6 +342,7 @@ pub(crate) fn first_lacking_implied(
     imply(&mut permissions, implies);
     // Once for all of them: a user can be in many groups.
     let rules = &rules_about(facts, who, scope);
+    let mut is_open = false;
     for permission in permissions {
         let question = Question {
             catalogue,
@@ -286,10 +351,18 @@ pub(crate) fn first_lacking_implied(
             permission,
             scope,
             rules,
+            for_giving: true,
         };
-        if let Outcome::Deny { .. } = STEPS.decide(&question)? {
-            return Ok(Some(permission));
+        match STEPS.decide(&question) {
+            Ok(Outcome::Allow { .. }) => {}
+            Ok(Outcome::Deny { .. }) => return Ok(Some(permission)),
+            // One of the others may be lacking whatever the answer is.
+            Err(Undecided::NoAnswer) => is_open = true,
+            Err(e) => return Err(e),
         }
+    }
+    if is_open {
+        return Err(Undecided::NoAnswer);
     }
     Ok(None)
 }
@@ -313,8 +386,9 @@ pub fn custom_roles_for(
     }
 }
 
-/// Why `stored`, read on `on`, gives nothing now; `None` when it gives its role. `providers` are
-/// those of the node's organization, or the platform's.
+/// Why `stored`, read on `on`, gives nothing now; `None` when it gives its role, or does when its
+/// condition is true, which is for each request to ask and not said here. `providers` are those of the
+/// node's organization, or the platform's.
 pub fn standing(
     catalogue: &Catalogue,
     on: &NodeFacts,
@@ -399,7 +473,8 @@ pub fn damaged<'a>(
 
 /// Whether the role binding `id` is the last that gives a person, or a group of them, the
 /// predefined `admin` role on the organization `on`: without it, nobody could administer the
-/// organization. A service account never counts: its keys end on a date.
+/// organization. A service account never counts: its keys end on a date. Nor does one with a
+/// condition: it can stop being true, and nobody could answer it.
 pub fn is_last_administrator(
     catalogue: &Catalogue,
     on: &NodeFacts,
@@ -410,6 +485,7 @@ pub fn is_last_administrator(
         stored.binding.as_ref().is_some_and(|b| {
             b.role.as_str() == "admin"
                 && b.role_owner.is_none()
+                && b.condition.is_none()
                 && matches!(b.principal, Grantee::User(_) | Grantee::Group(_))
         }) && standing(catalogue, on, providers, stored).is_none()
     };
@@ -527,6 +603,24 @@ fn rules_about<'a>(facts: &'a Facts, who: &Who, scope: Scope<'_>) -> About<'a> {
     Ok(rules)
 }
 
+/// Those of the rules about a caller that deny them the permission, unless their conditions are false,
+/// in the order of their names. Those without a condition alone, when there are any: no other makes a
+/// difference. Never an error for a permission that no rule denies: what repairs the rules must not
+/// need them, nor the answer to a formula.
+fn denying<'a>(about: &About<'a>, permission: Permission) -> Result<Vec<&'a DenyRule>, Undecided> {
+    if !permission.deniable() {
+        return Ok(Vec::new());
+    }
+    let about = about.as_ref().map_err(Clone::clone)?;
+    let denying = about.iter().copied().filter(|r| r.denies(permission));
+    let mut rules: Vec<_> = denying.collect();
+    if rules.iter().any(|r| r.formula().is_none()) {
+        rules.retain(|r| r.formula().is_none());
+    }
+    rules.sort_by_key(|r| &r.record().name);
+    Ok(rules)
+}
+
 /// The deny rules that let nothing be decided ([`Undecided::UnreadableDenyRule`]), by the name in
 /// their key, which deletes them. For the log.
 pub fn unusable_rules(facts: &Facts) -> Vec<&str> {
@@ -549,6 +643,9 @@ struct Question<'a> {
     permission: Permission,
     scope: Scope<'a>,
     rules: &'a About<'a>,
+    /// Whether the caller is to hold it to give it to others: what they have under a condition does
+    /// not count then.
+    for_giving: bool,
 }
 
 /// Whether a step refuses. One that cannot say is an error, and never passed over as a role
@@ -576,7 +673,7 @@ impl Steps {
         if refused(self.deny)? {
             return Ok(q.deny());
         }
-        let rules = q.refusing_rules()?;
+        let rules = denying(q.rules, q.permission)?;
         if refused(self.ceiling)? {
             return Ok(q.deny());
         }
@@ -584,13 +681,10 @@ impl Steps {
             Who::Key => Outcome::Allow { by: By::AdminKey },
             Who::User(_) | Who::Account(_) => q.by_binding()?,
         };
-        Ok(match outcome {
-            Outcome::Allow { .. } if !rules.is_empty() => Outcome::Deny {
-                held_by: Vec::new(),
-                rules,
-            },
-            outcome => outcome,
-        })
+        match outcome {
+            Outcome::Allow { .. } => Ok(q.refused_by(&rules)?.unwrap_or(outcome)),
+            Outcome::Deny { .. } => Ok(outcome),
+        }
     }
 }
 
@@ -603,73 +697,123 @@ impl Question<'_> {
         }
     }
 
-    /// The organization's rules that deny the caller the permission here, in the order of their
-    /// names. Never an error for a permission that no rule denies: what repairs the rules must not
-    /// need them.
-    fn refusing_rules(&self) -> Result<Vec<Name>, Undecided> {
-        if !self.permission.deniable() {
-            return Ok(Vec::new());
+    /// The refusal by those of `rules`, which deny the caller the permission here, whose conditions are
+    /// true or that have none. `None` when every one is false. An error when one has no answer and no
+    /// other refuses: it is not passed over, and not told as a refusal by that rule.
+    fn refused_by(&self, rules: &[&DenyRule]) -> Result<Option<Outcome>, Undecided> {
+        let answer = |r: &&&DenyRule| match r.formula() {
+            None => Some(true),
+            Some(formula) => self.facts.answers.get(formula).copied(),
+        };
+        let refusing = rules.iter().filter(|r| answer(r) == Some(true));
+        let names: Vec<_> = refusing.map(|r| r.record().name.clone()).collect();
+        if !names.is_empty() {
+            return Ok(Some(Outcome::Deny {
+                held_by: Vec::new(),
+                rules: names,
+            }));
         }
-        let about = self.rules.as_ref().map_err(Clone::clone)?;
-        let denying = about.iter().filter(|r| r.denies(self.permission));
-        let mut names: Vec<_> = denying.map(|r| r.record().name.clone()).collect();
-        names.sort();
-        Ok(names)
+        if rules.iter().any(|r| answer(&r).is_none()) {
+            return Err(Undecided::NoAnswer);
+        }
+        Ok(None)
     }
 
-    /// Allows by a role binding that names the caller on a node of the chain, or refuses.
+    /// Allows by a role binding that names the caller on a node of the chain, or refuses. An error when
+    /// only the condition of one could tell, and it has no answer.
     fn by_binding(&self) -> Result<Outcome, Undecided> {
-        if let Scope::Operation { .. } = self.scope {
-            return Ok(self.deny());
-        }
-        let (root, chain) = (root(self.facts, self.scope)?, &self.facts.chain);
-        if !is_somebody(self.who, root, chain) {
-            return Ok(self.deny());
-        }
-        let over = |on: &&NodeFacts| on.bindings.len() > MAX_ROLE_BINDINGS_PER_NODE;
-        if let Some(on) = chain.iter().find(over) {
-            return Err(Undecided::TooManyBindings(on.node.clone()));
-        }
-        let by = chain.iter().find_map(|on| {
-            let here = on.bindings.iter().filter_map(|b| self.gives(on, b));
-            here.min_by_key(|b| b.uid)
-        });
-        Ok(match by {
-            None => self.deny(),
-            Some(b) => Outcome::Allow {
+        let giving = giving(
+            self.catalogue,
+            self.facts,
+            self.who,
+            self.permission,
+            self.scope,
+        )?;
+        let answer = |b: &&BindingRecord| match b.formula() {
+            None => Some(true),
+            Some(_) if self.for_giving => Some(false),
+            Some(formula) => self.facts.answers.get(formula).copied(),
+        };
+        match giving.iter().find(|b| answer(b) == Some(true)) {
+            Some(b) => Ok(Outcome::Allow {
                 by: By::Binding {
                     id: b.uid,
                     node: b.node.clone(),
                     role: b.role.clone(),
                 },
-            },
-        })
-    }
-
-    /// The role binding `stored`, read on `on`, if it gives the caller the permission.
-    fn gives<'b>(&self, on: &NodeFacts, stored: &'b StoredBinding) -> Option<&'b BindingRecord> {
-        if standing(self.catalogue, on, &self.facts.providers, stored).is_some() {
-            return None;
+            }),
+            None if giving.iter().any(|b| answer(b).is_none()) => Err(Undecided::NoAnswer),
+            None => Ok(self.deny()),
         }
-        let b = stored.binding.as_ref()?;
-        let role = self.catalogue.find(&b.role, b.role_owner)?;
-        // The caller last: a user can be in many groups.
-        let gives = role.permissions.contains(&self.permission)
-            && match (&b.principal, self.who) {
-                (Grantee::User(to), Who::User(user)) => {
-                    to.provider_uid == Some(user.provider_uid) && to.id == user.id
-                }
-                (Grantee::Group(to), Who::User(user)) => {
-                    to.provider_uid == Some(user.provider_uid)
-                        && matches!(&user.groups, Groups::Stated(g) if g.contains(&to.id))
-                }
-                (Grantee::ServiceAccount(to), Who::Account(account)) => {
-                    to.account_uid == Some(account.uid) && to.owner == account.owner
-                }
-                _ => false,
-            };
-        gives.then_some(b)
     }
+}
+
+/// The role bindings that give the caller the permission, if their conditions are true, from the
+/// organization down and by id on each node. The first without a condition alone, when there is one
+/// on a node: no other makes a difference.
+fn giving<'a>(
+    catalogue: &Catalogue,
+    facts: &'a Facts,
+    who: &Who,
+    permission: Permission,
+    scope: Scope<'_>,
+) -> Result<Vec<&'a BindingRecord>, Undecided> {
+    if let Scope::Operation { .. } = scope {
+        return Ok(Vec::new());
+    }
+    let (root, chain) = (root(facts, scope)?, &facts.chain);
+    if !is_somebody(who, root, chain) {
+        return Ok(Vec::new());
+    }
+    let over = |on: &&NodeFacts| on.bindings.len() > MAX_ROLE_BINDINGS_PER_NODE;
+    if let Some(on) = chain.iter().find(over) {
+        return Err(Undecided::TooManyBindings(on.node.clone()));
+    }
+    let mut giving = Vec::new();
+    for on in chain {
+        let mut here: Vec<_> = (on.bindings.iter())
+            .filter_map(|b| gives(catalogue, facts, who, permission, on, b))
+            .collect();
+        here.sort_by_key(|b| b.uid);
+        if let Some(always) = here.iter().find(|b| b.condition.is_none()) {
+            return Ok(vec![always]);
+        }
+        giving.append(&mut here);
+    }
+    Ok(giving)
+}
+
+/// The role binding `stored`, read on `on`, if it gives the caller the permission, its condition
+/// aside.
+fn gives<'a>(
+    catalogue: &Catalogue,
+    facts: &Facts,
+    who: &Who,
+    permission: Permission,
+    on: &NodeFacts,
+    stored: &'a StoredBinding,
+) -> Option<&'a BindingRecord> {
+    if standing(catalogue, on, &facts.providers, stored).is_some() {
+        return None;
+    }
+    let b = stored.binding.as_ref()?;
+    let role = catalogue.find(&b.role, b.role_owner)?;
+    // The caller last: a user can be in many groups.
+    let gives = role.permissions.contains(&permission)
+        && match (&b.principal, who) {
+            (Grantee::User(to), Who::User(user)) => {
+                to.provider_uid == Some(user.provider_uid) && to.id == user.id
+            }
+            (Grantee::Group(to), Who::User(user)) => {
+                to.provider_uid == Some(user.provider_uid)
+                    && matches!(&user.groups, Groups::Stated(g) if g.contains(&to.id))
+            }
+            (Grantee::ServiceAccount(to), Who::Account(account)) => {
+                to.account_uid == Some(account.uid) && to.owner == account.owner
+            }
+            _ => false,
+        };
+    gives.then_some(b)
 }
 
 /// The first node of the chain, once the chain is known to be the scope's: from the
@@ -754,6 +898,7 @@ mod tests {
             create_time: OffsetDateTime::UNIX_EPOCH,
             created_by: "laptop".into(),
             origin: Origin::Direct,
+            condition: None,
         };
         let facts = Facts {
             chain: vec![NodeFacts {
@@ -772,6 +917,7 @@ mod tests {
             }],
             rules: Some(Vec::new()),
             now: None,
+            answers: BTreeMap::new(),
         };
         let ask = |who| {
             let outcome = Steps { deny, ceiling }.decide(&Question {
@@ -781,6 +927,7 @@ mod tests {
                 permission,
                 scope: Scope::Platform,
                 rules: &Ok(Vec::new()),
+                for_giving: false,
             })?;
             Ok(matches!(outcome, Outcome::Allow { .. }))
         };
@@ -888,6 +1035,7 @@ mod tests {
             }],
             rules: None,
             now: None,
+            answers: BTreeMap::new(),
         };
         let ann = Who::User(User {
             owner: Owner::Organization(acme),
@@ -903,6 +1051,7 @@ mod tests {
                 permission: CREATE,
                 scope: Scope::Organization { org: "acme" },
                 rules,
+                for_giving: false,
             })?;
             Ok(match outcome {
                 Outcome::Allow { .. } => None,

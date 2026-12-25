@@ -10,15 +10,16 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_api::deny::{DenyPrincipal, DenyRuleError, NewDenyRuleSpec, PermissionSet};
-use torngat_api::iam::Node;
+use torngat_api::iam::{Node, present};
 use torngat_api::identity::Groups;
 use uuid::Uuid;
 
 use crate::custom::{IMPLIES, Implies, imply};
 use crate::record::{Misread, exactly, written};
-use crate::{Format, Permission, Who};
+use crate::{Condition, Format, Formula, Permission, Who};
 
-/// Longest record of a deny rule as stored, in bytes: every rule that a request can ask for fits.
+/// Longest record of a deny rule as stored, in bytes, its condition too. Every rule without one that a
+/// request can ask for fits; one with a condition may not, and is then not stored.
 pub const MAX_DENY_RULE_RECORD_LEN: usize = 8 * 1024;
 
 /// Why what is stored of a deny rule is not read. For the log: it repeats nothing of what is stored.
@@ -34,6 +35,8 @@ pub enum DenyRuleDamage {
     Permission,
     #[error(transparent)]
     OutOfBounds(#[from] DenyRuleError),
+    #[error("its condition is not one that can be stored")]
+    Condition,
 }
 
 /// A deny rule as stored, at-rest format version 1: JSON with these fields and no other.
@@ -53,12 +56,24 @@ pub struct DenyRuleRecord {
     #[serde(with = "time::serde::rfc3339")]
     pub create_time: OffsetDateTime,
     pub created_by: String,
+    /// Absent: it holds whatever the tags and the time are. It takes its part of the bound of the record.
+    /// A release from before there were conditions does not read a rule with one, which stops the
+    /// organization there.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub condition: Option<Condition>,
 }
 
 impl DenyRuleRecord {
     /// As stored; an error when it would not be read again.
     pub fn encode(&self) -> Result<Vec<u8>, DenyRuleDamage> {
         self.check()?;
+        if !self.condition.as_ref().is_none_or(Condition::has_title) {
+            return Err(DenyRuleDamage::Condition);
+        }
         Ok(written(self, MAX_DENY_RULE_RECORD_LEN)?)
     }
 
@@ -82,6 +97,9 @@ impl DenyRuleRecord {
         let mut principals = self.spec.principals.iter().chain(&self.spec.except);
         if self.uid.is_nil() || self.node_uid.is_nil() || !principals.all(named) {
             return Err(DenyRuleDamage::Uid);
+        }
+        if (self.condition.as_ref()).is_some_and(|c| c.stored_len().is_none()) {
+            return Err(DenyRuleDamage::Condition);
         }
         let mut denied = BTreeSet::new();
         for name in &self.spec.permissions {
@@ -159,11 +177,15 @@ impl StoredDenyRule {
 
 impl DenyRule {
     fn decode(name: &str, value: &[u8]) -> Result<Self, DenyRuleDamage> {
-        let record: DenyRuleRecord = exactly(value, MAX_DENY_RULE_RECORD_LEN)?;
+        let mut record: DenyRuleRecord = exactly(value, MAX_DENY_RULE_RECORD_LEN)?;
         if record.name.as_str() != name {
             return Err(DenyRuleDamage::AnotherName);
         }
         let denied = record.check()?;
+        // It decides nothing, so it stops nobody.
+        if let Some(c) = record.condition.as_mut().filter(|c| !c.has_title()) {
+            c.title.clear();
+        }
         Ok(Self { record, denied })
     }
 
@@ -173,6 +195,11 @@ impl DenyRule {
 
     pub fn denies(&self, permission: Permission) -> bool {
         self.denied.contains(&permission)
+    }
+
+    /// What must not be false for it to refuse.
+    pub fn formula(&self) -> Option<&Formula> {
+        self.record.condition.as_ref().map(|c| &c.formula)
     }
 
     /// Whether it is about `who`: one of its principals names them, and no exception does. In doubt

@@ -218,6 +218,7 @@ async fn create_in(
         spec: asked.spec,
         create_time: now(),
         created_by: by.author(),
+        condition: None,
     };
     for failed in 0..CAS_RETRIES {
         if failed > 0 {

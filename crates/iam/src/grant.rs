@@ -9,7 +9,7 @@ use torngat_api::iam::{
 };
 use uuid::Uuid;
 
-use crate::Format;
+use crate::{Condition, Format, Formula, MAX_CONDITION_LEN};
 
 /// A role binding as stored, at-rest format version 1: JSON with these fields and no other. What a
 /// later release adds could narrow what it gives, so it is never left out: such a record is not
@@ -49,16 +49,26 @@ pub struct BindingRecord {
     pub create_time: OffsetDateTime,
     pub created_by: String,
     pub origin: Origin,
+    /// Absent: it gives its role whatever the tags and the time are. A release from before there were
+    /// conditions does not read a record with one, which gives nothing there.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub condition: Option<Condition>,
 }
 
 impl BindingRecord {
     /// The record in `value`; `None` when it is not one that [`Self::encode`] writes, but for the
-    /// order of its fields and the word of an unknown owner.
+    /// order of its fields and the word of an unknown owner. The title of a condition never damages
+    /// it: one that no request could have is left blank, and is not measured, but for the bound of all
+    /// that is read here.
     fn decode(value: &[u8]) -> Option<Self> {
-        if value.len() > MAX_ROLE_BINDING_RECORD_LEN {
+        if value.len() > MAX_ROLE_BINDING_RECORD_LEN + MAX_CONDITION_LEN {
             return None;
         }
-        let record: Self = serde_json::from_slice(value).ok()?;
+        let mut record: Self = serde_json::from_slice(value).ok()?;
         // serde takes other forms too, such as an array of the fields in their order.
         let mut stored: Value = serde_json::from_slice(value).ok()?;
         if record.origin == Origin::Other {
@@ -67,15 +77,41 @@ impl BindingRecord {
         if record.role_owner == Some(RoleOwner::Other) {
             *stored.get_mut("role_owner")? = serde_json::to_value(RoleOwner::Other).ok()?;
         }
-        (serde_json::to_value(&record).ok()? == stored).then_some(record)
+        if serde_json::to_value(&record).ok()? != stored {
+            return None;
+        }
+        let mut len = value.len();
+        if let Some(c) = record.condition.as_mut().filter(|c| !c.has_title()) {
+            let title = serde_json::to_vec(&c.title).ok()?.len();
+            len = len.saturating_sub(title - r#""""#.len());
+            c.title.clear();
+        }
+        record.fits(len).then_some(record)
+    }
+
+    /// Whether it may be `len` bytes long: its condition has a bound of its own, and takes none of the
+    /// rest's.
+    fn fits(&self, len: usize) -> bool {
+        let condition = match &self.condition {
+            None => Some(0),
+            Some(c) => c.stored_len(),
+        };
+        condition.is_some_and(|c| len <= MAX_ROLE_BINDING_RECORD_LEN + c)
     }
 
     /// As stored; `None` when it is not to be: it would be longer than a binding is read, or would
     /// lose a word this version does not know ([`RoleOwner::Other`], [`Origin::Other`]).
     pub fn encode(&self) -> Result<Option<Vec<u8>>, serde_json::Error> {
         let value = serde_json::to_vec(self)?;
-        let kept = self.role_owner != Some(RoleOwner::Other) && self.origin != Origin::Other;
-        Ok((kept && value.len() <= MAX_ROLE_BINDING_RECORD_LEN).then_some(value))
+        let kept = self.role_owner != Some(RoleOwner::Other)
+            && self.origin != Origin::Other
+            && self.condition.as_ref().is_none_or(Condition::has_title);
+        Ok((kept && self.fits(value.len())).then_some(value))
+    }
+
+    /// What must be true for it to give its role.
+    pub fn formula(&self) -> Option<&Formula> {
+        self.condition.as_ref().map(|c| &c.formula)
     }
 
     /// Whether both give the same: all that a request says of a binding is equal, so that a node
@@ -93,11 +129,14 @@ impl BindingRecord {
             create_time: _,
             created_by: _,
             origin: _,
+            // Its title says nothing of what it gives.
+            condition: _,
         } = self;
         *role == other.role
             && *role_owner == other.role_owner
             && *role_uid == other.role_uid
             && *principal == other.principal
+            && self.formula() == other.formula()
     }
 }
 
