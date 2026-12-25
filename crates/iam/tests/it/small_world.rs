@@ -33,15 +33,22 @@
 //!   gone through whole in `custom.rs`: here one has a single open one.
 //! - A question about an operation; a grant that states another node than the one it is stored on; a
 //!   provider read twice. `decisions.rs` has tests of the last two.
-//! - The deny rules and the credential's ceiling, of which there are none yet.
+//! - With deny rules: other grants than those of [`everybody`] and of the group; more than two rules, of
+//!   which `model/deny.rs` draws up to three; more than one exception; one named permission that is not a
+//!   read. No rule is on a folder. What a stored rule can be, and how it is damaged, is in `deny.rs`.
+//! - With tags: more than one key; other rules than those of the test with two of them, and other grants
+//!   than those of [`everybody`]; a node that is not active, a provider that is not enabled.
+//! - The credential's ceiling, of which there is none yet.
 
 use time::OffsetDateTime;
-use torngat_api::iam::{AccountOwner, AccountRef, Node, Origin, Principal, RoleOwner};
+use torngat_api::deny::{DenyPrincipal, NewDenyRuleSpec, PermissionSet};
+use torngat_api::iam::{AccountOwner, AccountRef, Identity, Node, Origin, Principal, RoleOwner};
+use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
-    Account, BindingRecord, By, Catalogue, CustomOwner, Facts, Format, Give, NodeFacts, Outcome,
-    Owner, Permission, Provider, StoredBinding, StoredRole, Undecided, User, Who, decide,
-    decode_roles, may_give,
+    Account, BindingRecord, By, Catalogue, CustomOwner, DenyRuleRecord, Facts, Format, Give,
+    NodeFacts, Outcome, Owner, Permission, Provider, StoredBinding, StoredDenyRule, StoredRole,
+    Tags, Undecided, User, Who, decide, decode_roles, may_give,
 };
 
 use crate::model::means;
@@ -119,10 +126,42 @@ enum Caller {
     Key,
     /// `ann` of the first provider of this place; whether she is in `staff`.
     Ann(Place, bool),
+    /// The same `ann`, whose token does not state her groups.
+    AnnSilent(Place),
     /// The `ann` of an earlier organization `acme`, by a provider of the same uid.
     AnnBefore,
     /// The account `app` of this owner; whether that owner is an earlier object of its name.
     App(Place, bool),
+}
+
+/// Who a deny rule is about, or lets through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Whom {
+    All,
+    Users,
+    Accounts,
+    One(To),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Denies {
+    /// What a viewer may do, by its name.
+    Read,
+    /// The set `changes`.
+    Changes,
+    /// The rule does not decode.
+    Unreadable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Rule {
+    /// Never a folder.
+    on: Place,
+    /// Made on an earlier object of the name.
+    before: bool,
+    about: Whom,
+    except: Option<Whom>,
+    denies: Denies,
 }
 
 /// The uid of what had a name before, of each owner's account and of the one before it, and of `ops`.
@@ -149,8 +188,38 @@ struct Case {
     lives: Vec<(Place, Life)>,
     healths: Vec<(u128, Health)>,
     grants: Vec<Grant>,
+    /// The deny rules of `acme`.
+    rules: Vec<Rule>,
+    /// What was read of the tags of each place; of one that is not here, nothing was.
+    tags: Vec<(Place, Tagged)>,
     caller: Caller,
     permission: Permission,
+}
+
+/// What a place has of the one tag key there is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tagged {
+    NotRead,
+    No,
+    Prod,
+    Dev,
+}
+
+/// The uids of the tag key and of its two values.
+const ENV: u128 = 60;
+const PROD: u128 = 61;
+const DEV: u128 = 62;
+
+impl Tagged {
+    fn stored(self) -> Option<Tags> {
+        let of = |value| Some(Tags::from([(uid(ENV), uid(value))]));
+        match self {
+            Self::NotRead => None,
+            Self::No => Some(Tags::new()),
+            Self::Prod => of(PROD),
+            Self::Dev => of(DEV),
+        }
+    }
 }
 
 impl Place {
@@ -201,6 +270,8 @@ impl Case {
             lives: Vec::new(),
             healths: Vec::new(),
             grants,
+            rules: Vec::new(),
+            tags: Vec::new(),
             caller: Caller::Key,
             permission: READS[usize::from(asked == Platform)],
         }
@@ -214,6 +285,11 @@ impl Case {
     fn health_of(&self, provider: u128) -> Health {
         let other = self.healths.iter().find(|(p, _)| *p == provider);
         other.map_or(Health::Enabled, |(_, health)| *health)
+    }
+
+    fn tagged(&self, place: Place) -> Tagged {
+        let read = self.tags.iter().find(|(p, _)| *p == place);
+        read.map_or(Tagged::NotRead, |(_, tagged)| *tagged)
     }
 
     /// The object of the name is there, being deleted or not.
@@ -235,22 +311,91 @@ impl Case {
         }
     }
 
-    /// Whether the caller is allowed.
-    fn expected(&self) -> bool {
+    /// Whether the caller is somebody where it is asked. The key needs no place.
+    fn belongs(&self) -> bool {
         // I12: nobody but the key has anything below what is not there.
         let (_, above) = self.path().split_last().unwrap();
         let is_in_something = above.iter().all(|p| self.is_there(*p));
         let belongs = match self.caller {
-            Caller::Key => return true,
-            Caller::AnnBefore => false,
+            Caller::Key | Caller::AnnBefore => false,
             // I3: a person is somebody in the organization of their provider only.
-            Caller::Ann(home, _) => home == self.asked.home() && self.is_there(home),
+            Caller::Ann(home, _) | Caller::AnnSilent(home) => {
+                home == self.asked.home() && self.is_there(home)
+            }
             // S-R7, S-R22: an account, where its very owner is among what was read.
             Caller::App(owner, before) => {
                 !before && self.path().contains(&owner) && self.is_there(owner)
             }
         };
-        belongs && is_in_something && self.grants.iter().any(|g| self.counts(g))
+        belongs && is_in_something
+    }
+
+    /// Whether the caller would be allowed if there was no deny rule.
+    fn granted(&self) -> bool {
+        self.caller == Caller::Key || self.belongs() && self.grants.iter().any(|g| self.counts(g))
+    }
+
+    /// Whether nothing is decided for the caller, as a rule cannot be read: it could be about anyone
+    /// of the organization. One on an organization `acme` before this one is no better: there never was
+    /// one.
+    fn stops(&self) -> bool {
+        let is_damaged = |r: &Rule| r.denies == Denies::Unreadable || r.on == Acme && r.before;
+        self.belongs() && self.rules.iter().any(is_damaged)
+    }
+
+    /// Whether the caller is allowed.
+    fn expected(&self) -> bool {
+        self.granted() && !self.stops() && !self.rules.iter().any(|r| self.refuses(r))
+    }
+
+    /// Whether this rule refuses the caller the permission (I15).
+    fn refuses(&self, r: &Rule) -> bool {
+        let name = self.permission.name();
+        let denies = match r.denies {
+            Denies::Read => self.permission == READS[0],
+            // What deletes a rule is never denied.
+            Denies::Changes => {
+                !name.ends_with(".get")
+                    && !name.ends_with(".list")
+                    && name != "iam.denyRules.delete"
+            }
+            Denies::Unreadable => false,
+        };
+        // In doubt it is about the caller, and lets nobody through.
+        denies
+            && self.path().contains(&r.on)
+            && self.is_there(r.on)
+            && !r.before
+            && self.is_named(r.about, true)
+            && !r.except.is_some_and(|e| self.is_named(e, false))
+    }
+
+    /// Whether a rule's `whom` is the caller. `in_doubt`: whether who does not state their groups is
+    /// in one of their provider, and an account is the one of its uid and another owner.
+    fn is_named(&self, whom: Whom, in_doubt: bool) -> bool {
+        let is_account = matches!(self.caller, Caller::App(..));
+        match (whom, self.caller) {
+            // The key is the platform's: no customer's rule is about it.
+            (_, Caller::Key) => false,
+            (Whom::All, _) => true,
+            (Whom::Users, _) => !is_account,
+            (Whom::Accounts, _) => is_account,
+            (Whom::One(To::User(p, id)), Caller::Ann(home, _) | Caller::AnnSilent(home)) => {
+                id == "ann" && p == home.first_provider()
+            }
+            (Whom::One(To::Group(p, id)), Caller::Ann(home, in_staff)) => {
+                in_staff && id == "staff" && p == home.first_provider()
+            }
+            (Whom::One(To::Group(p, _)), Caller::AnnSilent(home)) => {
+                in_doubt && p == home.first_provider()
+            }
+            // Every `app` has the same uid here, which no two accounts have elsewhere: a rule whose
+            // owner is not the caller's is a doubt.
+            (Whom::One(To::Account(of, id)), Caller::App(owner, _)) => {
+                id == APP && (in_doubt || of == owner)
+            }
+            (Whom::One(_), _) => false,
+        }
     }
 
     /// Whether this grant gives the caller the permission.
@@ -266,7 +411,7 @@ impl Case {
             of_the_place && self.health_of(p) == Health::Enabled
         };
         let to_caller = match (g.to, self.caller) {
-            (To::User(p, id), Caller::Ann(home, _)) => {
+            (To::User(p, id), Caller::Ann(home, _) | Caller::AnnSilent(home)) => {
                 id == "ann" && p == home.first_provider() && vouches(p)
             }
             (To::Group(p, id), Caller::Ann(home, in_staff)) => {
@@ -290,7 +435,12 @@ impl Case {
     /// How far it is from a world where all is well: of the questions that differ, the nearest is shown.
     fn size(&self) -> usize {
         let before = self.grants.iter().filter(|g| g.before).count();
-        10 * self.grants.len() + before + self.lives.len() + self.healths.len()
+        let excepts = self.rules.iter().filter(|r| r.except.is_some()).count();
+        10 * (self.grants.len() + self.rules.len())
+            + before
+            + excepts
+            + self.lives.len()
+            + self.healths.len()
     }
 }
 
@@ -314,7 +464,7 @@ impl Case {
                 })
             }),
             bindings: Vec::new(),
-            tags: None,
+            tags: self.tagged(place).stored(),
         };
         let ours = PROVIDERS.iter().filter(|p| p.1 == self.asked.home());
         let there = ours.filter(|p| self.health_of(p.0) != Health::Deleted);
@@ -325,6 +475,7 @@ impl Case {
         let mut facts = Facts {
             chain: self.path().iter().copied().map(node).collect(),
             providers: providers.collect(),
+            rules: Some((0..).zip(&self.rules).map(|(n, r)| r.stored(n)).collect()),
             now: None,
         };
         for (id, g) in (100..).zip(&self.grants) {
@@ -347,8 +498,17 @@ impl Caller {
                     .map_or(Owner::Platform, |id| Owner::Organization(uid(id))),
                 provider_uid: uid(home.first_provider()),
                 id: "ann".to_owned(),
-                groups: in_staff.then(|| "staff".to_owned()).into_iter().collect(),
+                groups: Groups::Stated(in_staff.then(|| "staff".to_owned()).into_iter().collect()),
             }),
+            Self::AnnSilent(home) => {
+                let Who::User(ann) = Self::Ann(home, true).who() else {
+                    unreachable!()
+                };
+                Who::User(User {
+                    groups: Groups::NotStated,
+                    ..ann
+                })
+            }
             Self::AnnBefore => {
                 let Who::User(ann) = Self::Ann(Acme, true).who() else {
                     unreachable!()
@@ -417,6 +577,56 @@ impl Grant {
             _ => {}
         }
         read
+    }
+}
+
+impl Whom {
+    fn principal(self) -> DenyPrincipal {
+        let of = |provider, id: &str| Identity {
+            provider: name("corp"),
+            provider_uid: Some(uid(provider)),
+            id: id.to_owned(),
+        };
+        match self {
+            Self::All => DenyPrincipal::All {},
+            Self::Users => DenyPrincipal::Users {},
+            Self::Accounts => DenyPrincipal::ServiceAccounts {},
+            Self::One(To::User(p, id)) => DenyPrincipal::User(of(p, id)),
+            Self::One(To::Group(p, id)) => DenyPrincipal::Group(of(p, id)),
+            Self::One(To::Account(owner, id)) => DenyPrincipal::ServiceAccount(AccountRef {
+                owner: owner.owner(),
+                account: name("app"),
+                account_uid: Some(uid(id)),
+            }),
+        }
+    }
+}
+
+impl Rule {
+    /// Named by its place in the list.
+    fn stored(&self, n: usize) -> StoredDenyRule {
+        let named = format!("r{n}");
+        let (permissions, sets) = match self.denies {
+            Denies::Read => (vec![READS[0].name().to_owned()], vec![]),
+            Denies::Changes => (vec![], vec![PermissionSet::Changes]),
+            Denies::Unreadable => return StoredDenyRule::decode(&named, b"{}"),
+        };
+        let record = DenyRuleRecord {
+            v: Format,
+            uid: uid(800 + n as u128),
+            name: name(&named),
+            node: self.on.node(),
+            node_uid: uid(if self.before { BEFORE } else { self.on as u128 }),
+            spec: NewDenyRuleSpec {
+                principals: vec![self.about.principal()],
+                except: self.except.iter().map(|e| e.principal()).collect(),
+                permissions,
+                sets,
+            },
+            create_time: OffsetDateTime::UNIX_EPOCH,
+            created_by: "laptop".to_owned(),
+        };
+        StoredDenyRule::decode(&named, &record.encode().unwrap())
     }
 }
 
@@ -590,14 +800,26 @@ impl Size {
         grants
     }
 
-    /// Asks everything about `asked` with each of these sets of grants stored, in each of these states.
+    /// Asks everything about `asked` with each of these sets of grants and rules stored, in each of these states.
     fn ask(
         &self,
         asked: Place,
         states: &[States],
-        sets: impl Iterator<Item = Vec<Grant>>,
+        sets: impl Iterator<Item = (Vec<Grant>, Vec<Rule>)>,
         compared: &mut Compared,
     ) {
+        self.ask_of(Case::new(asked, Vec::new()), states, sets, compared);
+    }
+
+    /// The same in the world of `case`, with its tags.
+    fn ask_of(
+        &self,
+        mut case: Case,
+        states: &[States],
+        sets: impl Iterator<Item = (Vec<Grant>, Vec<Rule>)>,
+        compared: &mut Compared,
+    ) {
+        let asked = case.asked;
         let on_platform = usize::from(asked == Platform);
         let permissions = [READS[on_platform], WRITES[on_platform]];
         let catalogue = catalogue(asked, &[WRITES[on_platform]]);
@@ -607,9 +829,8 @@ impl Size {
             PREDEFINED.into_iter().filter(holds).collect::<Vec<_>>()
         });
         let callers: Vec<_> = self.callers.iter().map(|c| (*c, c.who())).collect();
-        let mut case = Case::new(asked, Vec::new());
-        for grants in sets {
-            case.grants = grants;
+        for (grants, rules) in sets {
+            (case.grants, case.rules) = (grants, rules);
             for (lives, healths) in states {
                 case.lives.clone_from(lives);
                 case.healths.clone_from(healths);
@@ -633,18 +854,21 @@ impl Size {
     /// No grant, and every one.
     fn ask_one(&self, asked: Place, states: &[States], compared: &mut Compared) {
         let one = self.grants(above(asked)).into_iter().map(|g| vec![g]);
-        self.ask(asked, states, [vec![]].into_iter().chain(one), compared);
+        let sets = [vec![]].into_iter().chain(one);
+        self.ask(asked, states, sets.map(|g| (g, vec![])), compared);
     }
 
     /// Every two grants, one twice too, both ways round.
     fn ask_two(&self, asked: Place, states: &[States], compared: &mut Compared) {
-        self.ask(asked, states, twos(&self.grants(above(asked))), compared);
+        let grants = self.grants(above(asked));
+        let sets = twos(&grants).map(|g| (g, vec![]));
+        self.ask(asked, states, sets, compared);
     }
 }
 
-fn twos(grants: &[Grant]) -> impl Iterator<Item = Vec<Grant>> {
-    let both = |a: &Grant| grants.iter().map(|b| vec![*a, *b]).collect::<Vec<_>>();
-    grants.iter().flat_map(both)
+fn twos<T: Copy>(all: &[T]) -> impl Iterator<Item = Vec<T>> {
+    let both = |a: &T| all.iter().map(|b| vec![*a, *b]).collect::<Vec<_>>();
+    all.iter().flat_map(both)
 }
 
 /// The place, and those it is in while all is there.
@@ -703,7 +927,8 @@ fn near(asked: Place) -> Vec<States> {
 
 impl Case {
     /// Whether the answer is what it should be. An allow is by the key's rule for the key and by a grant
-    /// that counts for another. A refusal names the roles that would do, the same whatever is stored (I6).
+    /// that counts for another. A refusal names the roles that would do, the same whatever is stored (I6);
+    /// or, to who a grant allows, the rules that refuse. Only a rule that cannot be read is an error.
     fn agrees(&self, got: &Result<Outcome, Undecided>, expected: bool, known: &[&str]) -> bool {
         match got {
             Ok(Outcome::Allow { by }) => {
@@ -717,11 +942,19 @@ impl Case {
                         By::Binding { id, .. } => counts(*id),
                     }
             }
-            Ok(Outcome::Deny { held_by }) => {
+            Ok(Outcome::Deny { held_by, rules }) => {
                 let told = held_by.iter().map(|r| r.as_str());
-                !expected && told.eq(known.iter().copied())
+                let refusing = (0..self.rules.len()).filter(|n| self.refuses(&self.rules[*n]));
+                let refusing: Vec<_> = refusing.map(|n| name(&format!("r{n}"))).collect();
+                !expected
+                    && !self.stops()
+                    && if self.granted() {
+                        held_by.is_empty() && *rules == refusing
+                    } else {
+                        rules.is_empty() && told.eq(known.iter().copied())
+                    }
             }
-            Err(_) => false,
+            Err(e) => self.stops() && *e == Undecided::UnreadableDenyRule,
         }
     }
 }
@@ -779,11 +1012,175 @@ fn every_question_with_two_grants_on_a_project_in_a_folder() {
     two_grants(Web, 3_150_000, 166_568);
 }
 
-/// Asks of each caller whether they may give each role there, with each of these sets of grants stored.
+const ANN: Whom = Whom::One(To::User(10, "ann"));
+const STAFF: Whom = Whom::One(To::Group(10, "staff"));
+const ACME_S_APP: Whom = Whom::One(To::Account(Acme, APP));
+
+/// Everybody of `acme` whom a rule is asked about, and those whom none is about.
+const RULED: Size = Size {
+    gives: &[],
+    to: &[],
+    callers: &[
+        Caller::Key,
+        Caller::Ann(Acme, false),
+        Caller::Ann(Acme, true),
+        Caller::AnnSilent(Acme),
+        Caller::AnnBefore,
+        Caller::Ann(Umbrella, true),
+        Caller::AnnSilent(Platform),
+        Caller::App(Acme, false),
+        Caller::App(Web, false),
+        Caller::App(Db, false),
+        Caller::App(Platform, false),
+    ],
+};
+
+/// Every rule on these places, about each of `abouts` but for each of `excepts`; and one that cannot
+/// be read.
+fn rules(on: &[Place], abouts: &[Whom], excepts: &[Option<Whom>]) -> Vec<Rule> {
+    let mut rules = vec![Rule {
+        on: on[0],
+        before: false,
+        about: abouts[0],
+        except: None,
+        denies: Denies::Unreadable,
+    }];
+    for on in on {
+        for before in [false, true] {
+            for about in abouts {
+                for except in excepts {
+                    for denies in [Denies::Read, Denies::Changes] {
+                        rules.push(Rule {
+                            on: *on,
+                            before,
+                            about: *about,
+                            except: *except,
+                            denies,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    rules
+}
+
+/// `admin` for everybody of `acme`, where each can have it: a rule is in front of every allow.
+fn everybody() -> Vec<Grant> {
+    let admin = |on, to| Grant {
+        on,
+        before: false,
+        gives: Gives::Predefined("admin"),
+        to,
+    };
+    vec![
+        admin(Acme, To::User(10, "ann")),
+        admin(Acme, To::Account(Acme, APP)),
+        admin(Web, To::Account(Web, APP)),
+        admin(Db, To::Account(Db, APP)),
+    ]
+}
+
+/// I15, with one rule: on each node that can have one, about each kind of caller, with an exception and
+/// without, for who states their groups and who does not.
+#[test]
+fn every_question_with_one_rule() {
+    let abouts = [
+        Whom::All,
+        Whom::Users,
+        Whom::Accounts,
+        ANN,
+        Whom::One(To::User(10, "bob")),
+        // Named as the group is.
+        Whom::One(To::User(10, "staff")),
+        Whom::One(To::User(11, "ann")),
+        STAFF,
+        Whom::One(To::Group(10, "other")),
+        Whom::One(To::Group(11, "staff")),
+        ACME_S_APP,
+        Whom::One(To::Account(Acme, APP_BEFORE)),
+        Whom::One(To::Account(Web, APP)),
+        Whom::One(To::Account(Db, APP)),
+    ];
+    // A rule cannot let everyone through.
+    let but_for = abouts[1..].iter().map(|a| Some(*a));
+    let excepts: Vec<_> = [None].into_iter().chain(but_for).collect();
+    let rules = rules(&[Acme, Web, Db], &abouts, &excepts);
+    let by_group = vec![Grant {
+        to: To::Group(10, "staff"),
+        ..everybody()[0]
+    }];
+    let mut compared = Compared::default();
+    for asked in [Acme, Eng, Web, Db] {
+        let all_well = states(asked, 0, 0);
+        let any = [all_well.clone(), states(asked, 1, 0)].concat();
+        for (grants, states) in [
+            (everybody(), &any),
+            (by_group.clone(), &all_well),
+            (vec![], &all_well),
+        ] {
+            let sets = rules.iter().map(|r| (grants.clone(), vec![*r]));
+            RULED.ask(asked, states, sets, &mut compared);
+        }
+    }
+    compared.end(1_604_746, 413_198);
+}
+
+/// With two rules, both ways round: either refuses, and an exception of one is none of the other.
+#[test]
+fn every_question_with_two_rules() {
+    let abouts = [Whom::All, Whom::Users, STAFF, ACME_S_APP];
+    let rules = rules(&[Acme, Web], &abouts, &[None, Some(ANN), Some(STAFF)]);
+    let mut compared = Compared::default();
+    for asked in [Acme, Web] {
+        let sets = twos(&rules).map(|r| (everybody(), r));
+        RULED.ask(asked, &states(asked, 0, 0), sets, &mut compared);
+    }
+    compared.end(413_996, 112_334);
+}
+
+/// With tags: whichever each node has, also where they were not read, every answer is the one without
+/// them, as no rule and no grant reads one. And the tag that counts on a node is its own, or that of the
+/// nearest above it, an error where one of them was not read.
+#[test]
+fn every_question_with_one_rule_and_tags() {
+    let abouts = [Whom::All, Whom::Users, STAFF, ACME_S_APP];
+    let rules = rules(&[Acme, Web], &abouts, &[None, Some(ANN), Some(STAFF)]);
+    let mut compared = Compared::default();
+    for asked in [Acme, Web] {
+        let each = above(asked).iter().map(|p| {
+            let of = [Tagged::NotRead, Tagged::No, Tagged::Prod, Tagged::Dev];
+            of.map(|tagged| (*p, tagged)).to_vec()
+        });
+        let each: Vec<_> = each.collect();
+        for tags in choose(&each, each.len()) {
+            let case = Case {
+                tags,
+                ..Case::new(asked, Vec::new())
+            };
+            let mut counts = Ok(Tagged::No);
+            for place in case.path() {
+                counts = match (counts, case.tagged(*place)) {
+                    (Err(first), _) => Err(first),
+                    (_, Tagged::NotRead) => Err(Undecided::TagsNotRead(place.node())),
+                    (above, Tagged::No) => above,
+                    (_, own) => Ok(own),
+                };
+            }
+            let counts = counts.map(|t| t.stored().unwrap());
+            assert_eq!(case.facts().tags(), counts, "{case:#?}");
+            let sets = rules.iter().map(|r| (everybody(), vec![*r]));
+            RULED.ask_of(case, &states(asked, 0, 0), sets, &mut compared);
+        }
+    }
+    compared.end(145_112, 55_024);
+}
+
+/// Asks in each of these cases, about `asked`, of each caller whether they may give each role there.
 fn ask_giving(
     asked: Place,
     callers: &[Caller],
-    sets: impl Iterator<Item = Vec<Grant>>,
+    cases: impl Iterator<Item = Case>,
     compared: &mut Compared,
 ) {
     let on_platform = asked == Platform;
@@ -794,8 +1191,7 @@ fn ask_giving(
         let of_it = Permission::ALL.iter().filter(of_it).copied();
         (r, of_it.collect::<Vec<_>>())
     });
-    for grants in sets {
-        let mut case = Case::new(asked, grants);
+    for mut case in cases {
         let facts = case.facts();
         for caller in callers {
             case.caller = *caller;
@@ -813,7 +1209,8 @@ fn ask_giving(
                 let agrees = match &got {
                     Ok(Give::Yes) => expected,
                     Ok(Give::NoSuchRole) => !of_this_side,
-                    Ok(Give::NotHeld(Some(p))) => lacks.contains(&p),
+                    Ok(Give::NotHeld(Some(p))) => lacks.contains(&p) && !case.stops(),
+                    Err(Undecided::UnreadableDenyRule) => of_this_side && case.stops(),
                     _ => false,
                 };
                 compared.one(case.size(), agrees, expected, || {
@@ -829,7 +1226,8 @@ fn ask_giving(
 fn a_role_is_given_by_who_holds_all_of_it() {
     let mut compared = Compared::default();
     for asked in [Platform, Web] {
-        let one = ONE.grants(above(asked)).into_iter().map(|g| vec![g]);
+        let one = ONE.grants(above(asked)).into_iter();
+        let one = one.map(|g| Case::new(asked, vec![g]));
         ask_giving(asked, ONE.callers, one, &mut compared);
     }
     compared.end(134_862, 6_535);
@@ -853,9 +1251,24 @@ fn a_role_is_given_by_who_holds_all_of_it_by_two_grants() {
     for asked in [Acme, Web] {
         let mut grants = of.grants(above(asked));
         grants.retain(|g| !g.before);
-        ask_giving(asked, of.callers, twos(&grants), &mut compared);
+        let cases = twos(&grants).map(|g| Case::new(asked, g));
+        ask_giving(asked, of.callers, cases, &mut compared);
     }
     compared.end(75_000, 11_100);
+}
+
+/// I10 with I15: what a rule refuses someone, they do not give to another.
+#[test]
+fn a_role_is_not_given_by_who_a_rule_refuses_some_of_it() {
+    let abouts = [Whom::All, Whom::Users, Whom::Accounts, STAFF, ACME_S_APP];
+    let rules = rules(&[Acme, Web], &abouts, &[None, Some(ANN), Some(STAFF)]);
+    let cases = rules.iter().map(|r| Case {
+        rules: vec![*r],
+        ..Case::new(Web, everybody())
+    });
+    let mut compared = Compared::default();
+    ask_giving(Web, RULED.callers, cases, &mut compared);
+    compared.end(7_986, 1_974);
 }
 
 /// I12: a node has at most 256 grants. One more on any node of the chain, not only on the last, and
@@ -1001,6 +1414,7 @@ fn every_chain_is_whole_or_an_error() {
                 uid: uid(10),
                 disabled: false,
             }],
+            rules: Some(Vec::new()),
             now: None,
         };
         for asked in [&nodes[0], &nodes[1], &nodes[2], &nodes[4]] {

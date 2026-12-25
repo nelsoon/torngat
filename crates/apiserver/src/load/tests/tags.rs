@@ -741,6 +741,7 @@ async fn a_value_is_replaced_by_who_may_take_it_off() {
             if permission == Permission::IamTagBindingsDelete {
                 return Ok(Outcome::Deny {
                     held_by: Vec::new(),
+                    rules: Vec::new(),
                 });
             }
             self.0.decide(facts, who, permission, scope)
@@ -856,18 +857,19 @@ async fn tags_that_cannot_be_read_are_the_key_s_to_take_off() {
 }
 
 /// What a decision is made from has the tags of each node, as they are now. The platform has none,
-/// and the administrator's key is decided without any.
+/// and the administrator's key is decided without any. The organization's deny rules are beside them,
+/// for a permission that one can deny.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_decision_is_handed_the_tags() {
     let e = Env::new().await;
     let env = e.does("POST", KEYS, env_key()).await;
     let of = |value: usize| Tags::from([(id(&env), id(&env["values"][value]))]);
-    let read = async |who: Who, on: &Scope| {
-        let read = e.st.loads.read(&e.st.seam, &who, on, None, false).await;
-        let read = read.unwrap();
-        let tags = read.facts.chain.iter().map(|on| on.tags.clone());
-        tags.collect::<Vec<_>>()
+    let facts = async |who: Who, on: &Scope, asked| {
+        let read = e.st.loads.read(&e.st.seam, &who, on, None, false, asked);
+        read.await.unwrap().facts
     };
+    let tags = |facts: &Facts| -> Vec<_> { facts.chain.iter().map(|on| on.tags.clone()).collect() };
+    let read = async |who, on: &Scope| tags(&facts(who, on, None).await);
     let ada = || Who::User(e.user("ada").0);
     let none = || Some(Tags::new());
     assert_eq!(read(ada(), &web()).await, [none(), none()]);
@@ -876,6 +878,13 @@ async fn a_decision_is_handed_the_tags() {
     e.does("POST", WEB_TAGS, tag("env", "dev")).await;
     assert_eq!(read(ada(), &web()).await, [Some(of(0)), Some(of(1))]);
     assert_eq!(read(ada(), &org()).await, [Some(of(0))]);
+    e.rule(&web(), "freeze").await;
+    let asked = Some(Permission::NetworkNetworksCreate);
+    let both = facts(ada(), &web(), asked).await;
+    assert_eq!(tags(&both), [Some(of(0)), Some(of(1))]);
+    let rules = both.rules.unwrap();
+    assert_eq!(rules.len(), 1);
+    assert!(rules[0].rule.is_ok(), "{rules:?}");
     e.tagged(&web(), &env, "prod", Some(Uuid::from_u128(80)))
         .await;
     assert_eq!(read(ada(), &web()).await, [Some(of(0)), none()]);

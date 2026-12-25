@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use torngat_api::compute::Instance;
+use torngat_api::deny::DenyPrincipal;
 use torngat_api::iam::{Node, RoleBinding, RoleName};
 use torngat_api::identity::IdentityProvider;
 use torngat_api::image::{Checksum, Image, ImagePhase};
@@ -22,7 +23,8 @@ use torngat_api::tenancy::{Organization, Project, State, StateKey};
 use torngat_api::view::samples::{self, MARKERS, paths};
 use torngat_api::{Name, Object, Operation};
 use torngat_iam::{
-    BindingRecord, Format, StoredRole, StoredTagKey, StoredTagValue, Tags, encode_tags,
+    BindingRecord, DenyRuleRecord, Format, StoredRole, StoredTagKey, StoredTagValue, Tags,
+    encode_tags,
 };
 use torngat_store::{Key, Precondition, Prefix, Store};
 use tower::ServiceExt as _;
@@ -44,7 +46,7 @@ const GUEST: &[u8] = b"login: ";
 /// The part that is uploaded.
 const PART: &str = "hello";
 /// In each parameter of a path: the names of the samples.
-const NAMES: [(&str, &str); 14] = [
+const NAMES: [(&str, &str); 15] = [
     ("{org}", "acme"),
     ("{project}", "web"),
     ("{provider}", "corp"),
@@ -56,6 +58,7 @@ const NAMES: [(&str, &str); 14] = [
     ("{part}", "1"),
     ("{binding}", BINDING),
     ("{role}", "viewer"),
+    ("{rule}", "freeze"),
     ("{key}", "env"),
     ("{value}", "prod"),
     // `Operation::sample`'s.
@@ -263,6 +266,22 @@ impl Stored {
         };
         let role = role.encode().unwrap().unwrap();
         put("iam", &["orgs", "acme", "roles", "viewer"], role);
+        // Of its people who may be named, only in an exception: the provider can be deleted.
+        let rule = samples::deny_rule();
+        let mut spec = rule.spec.unwrap();
+        spec.principals = vec![DenyPrincipal::Users {}];
+        let rule = DenyRuleRecord {
+            v: Format,
+            uid: rule.metadata.uid.unwrap(),
+            name: Name::new("freeze").unwrap(),
+            node: rule.metadata.node.unwrap(),
+            node_uid: self.project.metadata.uid,
+            spec,
+            create_time: time,
+            created_by: MARKERS[0].to_owned(),
+        };
+        let rule = rule.encode().unwrap();
+        put("iam", &["orgs", "acme", "denyrules", "freeze"], rule);
         let tag = samples::tag_key();
         let value = |v: TagValue| StoredTagValue {
             uid: v.uid,
@@ -600,6 +619,31 @@ fn row(route: &Route) -> Option<Row> {
             Verb::Patch => row(ask(live(), "", &asked))
                 .refuses(400, ask(live(), "", "{"))
                 .refuses(409, ask(live(), "", stale_too)),
+            Verb::Delete => nothing(ask(live(), "", "")).refuses(409, ask(live(), &stale, "")),
+            _ => return None,
+        });
+    }
+
+    if route.path.starts_with("/v1/orgs/{org}/denyRules") {
+        let row = |ok| Row::new(&[samples::DENY_RULE_SHOWN], ok);
+        let asked = json!({
+            "node": {"kind": "organization", "org": "acme"},
+            "spec": {"principals": [{"kind": "all"}], "sets": ["changes"]},
+        });
+        return Some(match route.verb {
+            Verb::Get => {
+                // The stored one is about every user.
+                let mut all = set(samples::DENY_RULE_SHOWN);
+                let about = |p: &String| p.starts_with("spec.principals[].");
+                all.retain(|p| !about(p) || p.ends_with("[].kind"));
+                Row {
+                    all: Some(all),
+                    ..row(ask(live(), "", ""))
+                }
+            }
+            Verb::Post => row(ask(live(), "deny_rule_id=new", &asked))
+                .refuses(400, ask(live(), "deny_rule_id=new", "{"))
+                .refuses(409, ask(live(), "deny_rule_id=freeze", &asked)),
             Verb::Delete => nothing(ask(live(), "", "")).refuses(409, ask(live(), &stale, "")),
             _ => return None,
         });

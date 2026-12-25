@@ -369,6 +369,7 @@ impl Evaluator for Faulty {
             Self::Panics => panic!("made to panic by the test"),
             Self::Denies => Ok(Outcome::Deny {
                 held_by: Vec::new(),
+                rules: Vec::new(),
             }),
         }
     }

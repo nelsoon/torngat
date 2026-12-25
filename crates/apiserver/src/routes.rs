@@ -577,8 +577,8 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         removals, settings, volume_types,
     };
     use crate::{
-        catalog, console, custom_roles, identity_providers, images, networks, role_bindings, roles,
-        storage, tag_bindings, tags, tenancy,
+        catalog, console, custom_roles, deny_rules, identity_providers, images, networks,
+        role_bindings, roles, storage, tag_bindings, tags, tenancy,
     };
     use Group::*;
     use Verb::*;
@@ -631,6 +631,8 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const PROJECT_BINDING: &str = "/v1/orgs/{org}/projects/{project}/roleBindings/{binding}";
     const CUSTOM_ROLES: &str = "/v1/orgs/{org}/roles";
     const CUSTOM_ROLE: &str = "/v1/orgs/{org}/roles/{role}";
+    const DENY_RULES: &str = "/v1/orgs/{org}/denyRules";
+    const DENY_RULE: &str = "/v1/orgs/{org}/denyRules/{rule}";
     const TAG_KEYS: &str = "/v1/orgs/{org}/tagKeys";
     const TAG_KEY: &str = "/v1/orgs/{org}/tagKeys/{key}";
     const TAG_VALUES: &str = "/v1/orgs/{org}/tagKeys/{key}/values";
@@ -1434,6 +1436,34 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
+        DENY_RULES,
+        Reads,
+        organization(IamDenyRulesList),
+        deny_rules::list_deny_rules,
+    )
+    .add(
+        Post,
+        DENY_RULES,
+        Writes,
+        organization(IamDenyRulesCreate),
+        deny_rules::create_deny_rule,
+    )
+    .add(
+        Get,
+        DENY_RULE,
+        Reads,
+        organization(IamDenyRulesGet),
+        deny_rules::get_deny_rule,
+    )
+    .add(
+        Delete,
+        DENY_RULE,
+        Writes,
+        organization(IamDenyRulesDelete),
+        deny_rules::delete_deny_rule,
+    )
+    .add(
+        Get,
         TAG_KEYS,
         Reads,
         organization(IamTagKeysList),
@@ -1933,6 +1963,8 @@ mod tests {
                 || r.path == "/v1/orgs/{org}/roleBindings/{binding}"
                 || r.path == "/v1/orgs/{org}/roles"
                 || r.path == "/v1/orgs/{org}/roles/{role}"
+                || r.path == "/v1/orgs/{org}/denyRules"
+                || r.path == "/v1/orgs/{org}/denyRules/{rule}"
                 || r.path.starts_with("/v1/orgs/{org}/tagKeys")
                 || r.path.starts_with("/v1/orgs/{org}/catalog/")
                 || r.path.starts_with("/v1/orgs/{org}/tagBindings")
@@ -1941,8 +1973,8 @@ mod tests {
                 || r.path.contains("/tagBindings") && r.verb != Verb::Get
             {
                 // The organization itself, the collection of its projects, its identity providers,
-                // its own roles and tag keys, the role bindings on it, the catalog as it is read in
-                // it.
+                // its own roles, its deny rules and tag keys, the role bindings on it, the catalog as
+                // it is read in it.
                 Scope::Organization { org: "a-org" }
             } else if r.path == "/v1/orgs/{org}/projects/{project}"
                 || r.path.starts_with("/v1/orgs/{org}/projects/{project}/")
@@ -2104,6 +2136,8 @@ mod tests {
 /v1/orgs/{org}/roleBindings/{binding}
 /v1/orgs/{org}/roles
 /v1/orgs/{org}/roles/{role}
+/v1/orgs/{org}/denyRules
+/v1/orgs/{org}/denyRules/{rule}
 /v1/orgs/{org}/tagKeys
 /v1/orgs/{org}/tagKeys/{key}
 /v1/orgs/{org}/tagKeys/{key}/values
@@ -2323,6 +2357,10 @@ POST /v1/orgs/{org}/roles iam.roles.create
 GET /v1/orgs/{org}/roles/{role} signed-in
 PATCH /v1/orgs/{org}/roles/{role} iam.roles.update
 DELETE /v1/orgs/{org}/roles/{role} iam.roles.delete
+GET /v1/orgs/{org}/denyRules iam.denyRules.list
+POST /v1/orgs/{org}/denyRules iam.denyRules.create
+GET /v1/orgs/{org}/denyRules/{rule} iam.denyRules.get
+DELETE /v1/orgs/{org}/denyRules/{rule} iam.denyRules.delete
 GET /v1/orgs/{org}/tagKeys iam.tagKeys.list
 POST /v1/orgs/{org}/tagKeys iam.tagKeys.create
 GET /v1/orgs/{org}/tagKeys/{key} iam.tagKeys.list
@@ -2521,6 +2559,7 @@ GET /v1/orgs/{org}/catalog/networks/{network} tenancy.organizations.get
             Facts {
                 chain,
                 providers,
+                rules: Some(Vec::new()),
                 now: None,
             }
         };
@@ -2531,7 +2570,7 @@ GET /v1/orgs/{org}/catalog/networks/{network} tenancy.organizations.get
             },
             provider_uid: own,
             id: "ann".to_owned(),
-            groups: Vec::new(),
+            groups: torngat_api::identity::Groups::NotStated,
         });
         let catalogue = Catalogue::predefined();
         let mut may = Vec::new();
@@ -2584,6 +2623,10 @@ POST /v1/orgs/{org}/roles: admin
 GET /v1/orgs/{org}/roles/{role}: who belongs
 PATCH /v1/orgs/{org}/roles/{role}: admin
 DELETE /v1/orgs/{org}/roles/{role}: admin
+GET /v1/orgs/{org}/denyRules: admin, auditor
+POST /v1/orgs/{org}/denyRules: admin
+GET /v1/orgs/{org}/denyRules/{rule}: admin, auditor
+DELETE /v1/orgs/{org}/denyRules/{rule}: admin
 GET /v1/orgs/{org}/tagKeys: viewer, editor, admin, auditor
 POST /v1/orgs/{org}/tagKeys: admin
 GET /v1/orgs/{org}/tagKeys/{key}: viewer, editor, admin, auditor

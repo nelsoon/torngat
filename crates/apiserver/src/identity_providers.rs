@@ -38,6 +38,7 @@ use crate::auth::proof::one_failed;
 use crate::crud::{
     At, CAS_RETRIES, Input, NewStatus, Params, invalid, new_object, retry_wait, update_object,
 };
+use crate::custom_roles::as_read;
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, body, in_own_task, last_segment, name, now, page, query,
     resource_path, store_key,
@@ -367,6 +368,42 @@ pub(crate) fn whole_record(of: &Scope, name: &str, value: &[u8]) -> Option<Ident
     let its_own = m.scope == *of && m.name.as_str() == name && !m.uid.is_nil();
     let can_be = read.status.keys_generation < u64::MAX && read.spec.validate().is_ok();
     (its_own && can_be).then_some(read)
+}
+
+/// The uid of the provider `name`, for something new to name it, read as `record` (`None`: it cannot be
+/// read). One that is disabled is refused: nothing new comes to depend on it, so that it can be
+/// deleted.
+pub(crate) fn uid_to_name(
+    name: &Name,
+    record: Option<&IdentityProvider>,
+) -> Result<Uuid, ApiError> {
+    let why = match record {
+        None => "has a record that cannot be read",
+        Some(p) if p.spec.disabled => "is disabled",
+        Some(p) => return Ok(p.metadata.uid),
+    };
+    let why = format!("identity provider {name} {why}");
+    Err(ApiError::FailedPrecondition(why))
+}
+
+pub(crate) fn no_such_provider(name: &Name) -> ApiError {
+    invalid(format!("there is no identity provider {name}"))
+}
+
+/// [`uid_to_name`] of the provider `name` of `org` as it is now, and the condition that its record is
+/// still the same.
+pub(crate) async fn nameable(
+    st: &AppState,
+    org: &Name,
+    name: &Name,
+) -> Result<(Uuid, Condition), ApiError> {
+    let p = organization(org, keys(org)?).provider(name.as_str())?;
+    let key = p.key()?;
+    let found = st.seam.get(&key).await?;
+    let found = found.ok_or_else(|| no_such_provider(name))?;
+    let record = whole_record(&p.owner.scope, name.as_str(), &found.value);
+    let uid = uid_to_name(name, record.as_ref())?;
+    Ok((uid, as_read(key, found.revision)))
 }
 
 /// The provider of `owner` whose record is at `key`.
@@ -787,10 +824,12 @@ struct Found {
 
 /// Reads the provider `p` to delete. Only a disabled one is deleted: nobody signs in with it any
 /// more, and nothing new can come to depend on it; and only once no role binding names it
-/// ([`none_names`]). One whose record cannot be read is deleted when the request names that very
-/// record by its etag, which the refusal of one without gives: nothing else shows it. Role bindings
-/// do not hold that back, as such a record keeps every user of its owner out; they give nothing
-/// after it.
+/// ([`none_names`]) and no deny rule is about somebody of it ([`crate::deny_rules::none_names`]).
+/// One whose record cannot be read is deleted when the request names that very record by its etag,
+/// which the refusal of one without gives: nothing else shows it. Role bindings do not hold that
+/// back, as such a record keeps every user of its owner out; they give nothing after it. A
+/// deny rule does: after the delete it would be about nobody. As only an administrator's key acts
+/// there then, that key deletes the rule first, and it is made again for the next provider.
 async fn to_delete(
     st: &AppState,
     within: &Within,
@@ -817,6 +856,10 @@ async fn to_delete(
         }
     };
     let turn = turn(st, within, &p.owner).await?;
+    // The platform has no deny rules, and an organization's are about its own providers alone.
+    if let Scope::Organization { org } = &p.owner.scope {
+        crate::deny_rules::none_names(st, org, &p.name, &p.path()).await?;
+    }
     if let Some(uid) = uid {
         none_names(st, &p.owner.scope, uid, &p.path()).await?;
     }
