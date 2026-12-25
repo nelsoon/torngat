@@ -60,7 +60,7 @@ impl NewTagValue {
     }
 }
 
-/// Body of a request that makes a tag key.
+/// The body that makes a tag key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -138,7 +138,8 @@ pub struct TagBinding {
     pub value_uid: Uuid,
 }
 
-/// Body of a request that attaches a value to a node, in place of the one it has of that key.
+/// The body that attaches a value to an organization or a project, in place of the one it has of
+/// that key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]

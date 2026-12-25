@@ -164,7 +164,7 @@ pub struct CatalogNetworkSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CatalogPool {
-    /// Whether its addresses reach outside the operator's networks.
+    /// Whether its addresses reach outside the platform's networks.
     pub scope: PoolScope,
 }
 

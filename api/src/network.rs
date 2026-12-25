@@ -178,8 +178,8 @@ pub struct HostNetworkStatus {
     /// it is on the node of that name only while that one has this id.
     ///
     /// The unique id of the node `spec.node` names (#181), server-set: copied from that node's
-    /// record when the host network is created, kept by every later write of the status, stripped
-    /// from what a client sends. The host network is on that node only while the node's record
+    /// record when the host network is created, kept by every later write of the status, never
+    /// taken from a client. The host network is on that node only while the node's record
     /// under that name holds this id: without it, or with another, it is on no node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_uid: Option<uuid::Uuid>,

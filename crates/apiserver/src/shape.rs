@@ -388,9 +388,15 @@ mod tests {
         }
         assert!(defined > 200, "{defined}: the types are not found");
         found.sort();
-        // `Stored` reads a stored node registration, and refuses the fields it so finds. The others
-        // check values against the schemas, for tests: `validate.rs` and `schema/tests.rs` of `api/`.
-        let known = ["Check", "Described", "Invalid", "NodeUpdateBody", "Stored"];
+        // `Stored` reads a stored node registration, and refuses the fields it so finds.
+        // `Distinct`, `Error`, `Known` and `Value` are of the reader of a change. `Flat` is a change
+        // too, whose free part is what the server sets, compared with the object. `Gone` holds none:
+        // it is a tag that was deleted, and `Value` one of its kinds.
+        // `Check` and `Invalid` are of the checker of values against schemas, for tests only.
+        let known = [
+            "Check", "Distinct", "Error", "Flat", "Gone", "Invalid", "Known", "Sent", "Stored",
+            "Value",
+        ];
         assert_eq!(found, known);
     }
 

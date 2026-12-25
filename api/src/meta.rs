@@ -41,11 +41,8 @@ impl Cell {
     }
 }
 
-/// Every object's metadata. What is *server-set* is ignored in a request, and filled by the
-/// platform.
-///
-/// Metadata common to all objects. Fields marked *server-set* are ignored on create/update and
-/// filled by the platform.
+/// Every object's metadata. What is *server-set* is filled by the platform: it is refused at a create,
+/// and at an update when it is not what the object has.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ObjectMeta {

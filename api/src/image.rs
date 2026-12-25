@@ -257,7 +257,7 @@ pub struct ImageStatus {
     /// the node of that name only while that one has this id.
     ///
     /// The unique id of the node `node` names (#181), server-set: copied from that node's record
-    /// when the import is given to it, stripped from what a client sends, cleared with `node`. A
+    /// when the import is given to it, never taken from a client, cleared with `node`. A
     /// reference is to the node only while its record under that name holds this id: without it, or
     /// with another, the import is on no node.
     #[serde(default, skip_serializing_if = "Option::is_none")]

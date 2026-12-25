@@ -42,6 +42,7 @@ pub const LOCATION: &str = "Where to send the same request.";
 
 /// What a parameter is, by its name; one name says the same in every path and query.
 pub const PARAMETERS: &[(&str, &str)] = &[
+    ("binding", "The role binding's id: its `metadata.uid`."),
     (
         "bytes",
         "How much of the output's end is answered, in bytes: 1 to 1048576, 65536 if absent.",
@@ -95,6 +96,10 @@ pub const PARAMETERS: &[(&str, &str)] = &[
         "The `next_page_token` of the page before; absent for the first page.",
     ),
     ("part", "The part's number."),
+    (
+        "permission",
+        "A permission's name: only the roles that give it are listed.",
+    ),
     ("pool", "The storage pool's name."),
     ("project", "The project's name."),
     ("project_id", "The name of the new project."),
@@ -107,6 +112,15 @@ pub const PARAMETERS: &[(&str, &str)] = &[
         "request_id",
         "A UUID of the client's own for this create: sent again with the same one, the create is \
          not done twice.",
+    ),
+    (
+        "role",
+        "The role's name. For a list of role bindings: only those that give this role are listed.",
+    ),
+    ("role_id", "The name of the new role."),
+    (
+        "role_owner",
+        "With `role`, whose role is meant: if absent, the predefined one of that name.",
     ),
     (
         "state",

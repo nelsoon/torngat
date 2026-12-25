@@ -56,10 +56,21 @@ described! {
     crate::admin: AdminKeyEntry, AdminKeyList, RemoveAdminKey;
     crate::compute: Capability, PowerState, BootDisk, ImageRef, DiskRef, InstanceSpec,
         InstancePhase, Runtime, InstanceStatus, Instance;
+    crate::constraints: ConstraintsSpec, ComputeConstraints, ProjectImages, MaxInstance,
+        StorageConstraints, NetworkConstraints, Constraints, PutConstraintsRequest,
+        ConstraintViolated, Violation;
+    crate::custom_limit: LimitedKind, LimitedMethod, CustomLimit, ConstraintFailed, Failure;
+    crate::deny: DenyPrincipal, PermissionSet, NewDenyRuleSpec, CreateDenyRuleRequest,
+        DenyRuleMeta, DenyRuleState, DenyRuleStatus, DenyRule;
     crate::error: ErrorBody, ErrorInfo, Status, ErrorDetail;
-    crate::iam: Node, NodeKind, PrincipalKind, Principal, RoleBindingSpec, RoleName,
-        CreateRoleBindingRequest, Origin, RoleBindingMeta, NotApplied, RoleBindingStatus,
-        RoleBinding, Policy, Role, PermissionDenied;
+    crate::freeze: FreezeLevel, FreezeDeletes, NewFreeze, ChangeFreeze, LiftFreeze, LiftFreezeOf,
+        Freeze, FreezeChange, FreezeTerms, Lifted, FrozenInstances;
+    crate::iam: Node, NodeKind, Principal, Identity, AccountRef, AccountOwner, RoleBindingSpec,
+        NewRoleBindingSpec, RoleName, RoleOwner, CreateRoleBindingRequest, Origin,
+        RoleBindingMeta, NotApplied, RoleBindingStatus, RoleBinding, Policy, Role,
+        CreateRoleRequest, UpdateRoleRequest, PermissionDenied, ServiceAccountMeta,
+        ServiceAccountSpec, ServiceAccountKey, ServiceAccountStatus, ServiceAccount,
+        CreateServiceAccountRequest, CreateServiceAccountKeyRequest;
     crate::identity: SubjectClaim, TokenAlgorithm, IdentityProviderSpec, IdentityProviderStatus,
         IdentityProvider, DisableIdentityProvider, EnableIdentityProvider, Groups;
     crate::image: Checksum, ImageSource, ImageSpec, ImagePhase, ImageFormat, ImageStatus, Image;
@@ -605,13 +616,31 @@ impl<'de> Deserialize<'de> for Own {";
 /// The enums that read a value they do not know, and the values of today. One added to an enum is
 /// added here: the description has it. `unknown`, which stands for such a value,
 /// is not one to expect.
-const OPEN: [(&str, &[&str]); 6] = [
+const OPEN: [(&str, &[&str]); 10] = [
     ("ComputeState", &["active", "held", "off"]),
+    ("DenyRuleState", &["active", "node_gone", "unreadable"]),
     (
         "HealthState",
         &["starting", "ready", "error", "removing", "off"],
     ),
+    ("HoldLevel", &["stopped"]),
     ("ListedKind", &["controller"]),
+    (
+        "NotApplied",
+        &[
+            "provider_disabled",
+            "unreadable",
+            "another_incarnation",
+            "unknown_role",
+            "role_replaced",
+            "role_unreadable",
+            "misplaced_role",
+            "misplaced_account",
+            "account_gone",
+            "provider_gone",
+        ],
+    ),
+    ("Origin", &["direct", "setup", "setup_code", "recovery"]),
     ("PlacementFrom", &["node", "role", "health"]),
     ("ReachabilityState", &["online", "offline"]),
     ("SchedulerRunState", &["placing", "paused"]),

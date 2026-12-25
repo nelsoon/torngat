@@ -25,7 +25,7 @@ pub enum WhoAmI {
         provider: Name,
         provider_uid: Uuid,
         /// The person's identifier at the provider, exactly as it gives it: what a grant to them
-        /// has as its `id` ([`crate::iam::Identity::id`]).
+        /// has as its `id`.
         subject: String,
         groups: Groups,
         /// Whether the provider names groups by a name that another group can have later, not by an
