@@ -208,6 +208,15 @@ async fn a_session_makes_no_session() {
             .await;
         assert_eq!(told.0, 400, "{}", told.2);
     }
+    // Its body is strict as every create's is, and what was sent is not repeated.
+    let known = r#""grant": "provider_token", "client": "cli""#;
+    for more in ["uid", "etag", "metadata", "status", "client", "s3cret"] {
+        let mut asked = exchange(&s.token("ann"));
+        *asked.body_mut() = format!(r#"{{{known}, "{more}": "s3cret"}}"#).into();
+        let (status, _, v) = s.send(asked).await;
+        assert_eq!(status, 400, "{more}: {v}");
+        assert!(!v.to_string().contains("s3cret"), "{v}");
+    }
     assert_eq!(s.exact().await, 1);
     s.end().await;
 }
@@ -314,6 +323,42 @@ async fn strangers_cannot_fill_the_administrators_places() {
     s.session("eve").await;
     full("eve").await;
     assert_eq!(s.count().await, Some(4096));
+    s.end().await;
+}
+
+/// N7: a role that the organization made for itself keeps a place as a predefined one does, when it
+/// reads the organization.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_organization_s_own_role_keeps_a_place_too() {
+    let s = SignedIn::new().await;
+    s.e.role("reader", 1, &["tenancy.organizations.get"]).await;
+    s.e.role("nets", 2, &["network.networks.list"]).await;
+    s.e.give_own(ACME, "reader", "bob").await;
+    s.e.give_own(ACME, "nets", "cora").await;
+    s.set_count(3840).await;
+    let (status, _, v) = s.exchange(&s.token("cora")).await;
+    assert_eq!(status, 429, "{v}");
+    s.session("bob").await;
+    assert_eq!(s.count().await, Some(3841));
+    s.end().await;
+}
+
+/// N7: a deny rule takes no kept place from who has a role, though it takes the reading that shows the
+/// role; and one that cannot be read does not keep out the administrator who deletes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deny_rule_takes_no_kept_place() {
+    let s = SignedIn::new().await;
+    s.e.grant(&org(), "admin", "ada").await;
+    s.set_count(3840).await;
+    let mut rule = s.e.rule_on(&org(), "reads").await;
+    rule["spec"]["principals"] = json!([{"kind": "users"}]);
+    rule["spec"]["permissions"] = json!(["tenancy.organizations.get"]);
+    s.e.put_rule("reads", rule.to_string().into_bytes()).await;
+    s.session("ada").await;
+    s.e.put_rule("damaged", b"x".to_vec()).await;
+    s.session("ada").await;
+    assert_eq!(s.exchange(&s.token("bob")).await.0, 429);
+    assert_eq!(s.count().await, Some(3842));
     s.end().await;
 }
 
@@ -501,7 +546,7 @@ impl SignedIn {
         let held = Held::new(&self.e.store);
         let after = Arc::new(AfterRead(held.clone()));
         self.e.st.seam = self.e.st.seam.clone().with_read_index(after);
-        self.app = crate::customers_router(self.e.st.clone(), self.keys.clone());
+        self.app = customers(&self.e.st, &self.keys);
         held
     }
 }
@@ -914,7 +959,7 @@ async fn off_the_leader_a_bearer_is_told_to_come_again() {
         );
         st.current = Current::new(Sees(sees));
         assert!(st.current.read_from(Arc::new(Applied)));
-        let app = crate::customers_router(st, s.keys.clone());
+        let app = customers(&st, &s.keys);
         let limited = Limited {
             limit: RefusalLimit::default(),
             source: Source::of([192, 0, 2, 1].into()),
@@ -968,7 +1013,7 @@ async fn an_exchange_that_cannot_read_is_told_to_come_again() {
     }
     let none = Arc::new(NoCount(s.e.store.clone()));
     s.e.st.seam = s.e.st.seam.clone().with_read_index(none);
-    s.app = crate::customers_router(s.e.st.clone(), s.keys.clone());
+    s.app = customers(&s.e.st, &s.keys);
     let (status, head, v) = s.exchange(&s.token("ann")).await;
     assert_eq!(status, 503, "{v}");
     assert_eq!(head["retry-after"], "1");

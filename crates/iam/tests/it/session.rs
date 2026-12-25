@@ -4,8 +4,8 @@ use time::{Duration, OffsetDateTime};
 use torngat_api::Name;
 use torngat_api::identity::Groups;
 use torngat_iam::{
-    MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN, NewSessionError, Owner, Person, SessionDamage,
-    SignIn, StoredSession, Subject,
+    MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN, NewSessionError, Owner, Person, PersonOwner,
+    SessionCount, SessionDamage, SignIn, StoredSession, Subject,
 };
 use torngat_pki::{SessionId, SessionToken};
 use uuid::Uuid;
@@ -68,12 +68,15 @@ fn at(seconds: i64) -> OffsetDateTime {
 
 fn ann(groups: Groups) -> Person {
     Person {
-        organization: Name::new("acme").unwrap(),
-        organization_uid: Uuid::from_u128(1),
+        owner: PersonOwner::Organization {
+            name: Name::new("acme").unwrap(),
+            uid: Uuid::from_u128(1),
+        },
         provider: Name::new("corp").unwrap(),
         provider_uid: Uuid::from_u128(7),
         subject: Subject::new("ann").unwrap(),
         groups,
+        groups_are_names: true,
         until: at(3600),
     }
 }
@@ -85,7 +88,6 @@ fn make(person: &Person, now: OffsetDateTime) -> Made {
         person,
         token_iat: at(0),
         provider_generation: 3,
-        groups_are_names: true,
     };
     StoredSession::make(&from, Name::new("cli").unwrap(), now)
 }
@@ -111,13 +113,15 @@ fn the_session_record_known_answer() {
     let value = String::from_utf8(value).unwrap();
     assert_eq!(value.replace(&token.secret_sha256(), SECRET_SHA256), STORED);
 
-    let count = SessionCount {
-        v: Format,
-        sessions: 4096,
-    };
-    let known = br#"{"v":1,"sessions":4096}"#;
-    assert_eq!(count.encode().unwrap(), known);
-    assert_eq!(SessionCount::decode(known), Ok(count));
+    for (count, known) in [
+        (4096, r#"{"v":1,"sessions":4096}"#),
+        // Above today's limit of an organization: it is still the count.
+        (u32::MAX, r#"{"v":1,"sessions":4294967295}"#),
+    ] {
+        assert_eq!(SessionCount(count).encode().unwrap(), known.as_bytes());
+        let read = SessionCount::decode(known.as_bytes());
+        assert_eq!(read, Ok(SessionCount(count)));
+    }
 }
 
 /// The caller of a session is the person who signed in, until its end.
@@ -126,13 +130,20 @@ fn a_session_gives_back_its_person() {
     for groups in [Groups::NotStated, Groups::Stated(vec!["dev".into()])] {
         let (_, session) = make(&ann(groups.clone()), at(5)).unwrap();
         assert!(session.person() == Some(ann(groups)));
-        assert!(session.groups_are_names());
         assert_eq!(session.provider_generation(), 3);
         assert_eq!((session.token_iat(), session.create_time()), (at(0), at(5)));
         assert_eq!(session.client().as_str(), "cli");
     }
     let operator = decode_at(Owner::Platform, &operator()).unwrap();
-    assert!(operator.person().is_none());
+    let ann = Person {
+        owner: PersonOwner::Platform,
+        ..ann(Groups::Stated(vec!["dev".into()]))
+    };
+    assert!(operator.person() == Some(ann.clone()));
+    let (token, made) = make(&ann, at(5)).unwrap();
+    let value = made.encode().unwrap().unwrap();
+    let read = StoredSession::decode(Owner::Platform, token.id(), &value);
+    assert_eq!(read, Ok(made));
 }
 
 /// It ends when the token did, to the moment, and none is made after that, or for longer than any
@@ -285,16 +296,17 @@ fn a_session_is_written_only_as_long_as_it_is_read() {
 /// V26, as far as the type goes: a damaged count is not a small one.
 #[test]
 fn a_damaged_session_count_is_not_read() {
-    use SessionDamage::{TooMany, Unreadable};
-    for (value, why) in [
-        ("", Unreadable),
-        ("[1,2]", Unreadable),
-        (r#"{"v":2,"sessions":2}"#, Unreadable),
-        (r#"{"v":1}"#, Unreadable),
-        (r#"{"v":1,"sessions":-1}"#, Unreadable),
-        (r#"{"v":1,"live":2}"#, Unreadable),
-        (r#"{"v":1,"sessions":4097}"#, TooMany),
+    for value in [
+        "",
+        "[1,2]",
+        r#"{"v":2,"sessions":2}"#,
+        r#"{"sessions":2}"#,
+        r#"{"v":1}"#,
+        r#"{"v":1,"sessions":-1}"#,
+        r#"{"v":1,"sessions":4294967296}"#,
+        r#"{"v":1,"live":2}"#,
     ] {
-        assert_eq!(SessionCount::decode(value.as_bytes()), Err(why), "{value}");
+        let read = SessionCount::decode(value.as_bytes());
+        assert_eq!(read, Err(SessionDamage::Unreadable), "{value}");
     }
 }

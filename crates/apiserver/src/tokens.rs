@@ -37,6 +37,7 @@ use zeroize::Zeroizing;
 
 use crate::ApiError;
 use crate::answer::Show;
+use crate::auth::Authorized;
 use crate::auth::exchange::Exchanges;
 use crate::handlers::{last_segment, now};
 use crate::identity_providers::whole_record;
@@ -204,6 +205,8 @@ impl Presented {
         })
     }
 
+    /// [`ApiError::TokenRefused`] whenever the signature was checked, also when its sender is not to
+    /// be told why.
     fn check_against(&self, known: &Known, token: &Unverified<'_>) -> Result<Checked, ApiError> {
         let org = &self.organization;
         let (organization, providers) = match &*known.providers {
@@ -465,8 +468,11 @@ pub(crate) fn checks(record: &IdentityProvider) -> torngat_oidc::Provider {
 
 /// `GET /v1/orgs/{org}/whoami`: who the request is made as. It needs no role; `404` for an
 /// administrator's key where there is no such organization.
-pub(crate) async fn whoami(Extension(by): Extension<Principal>) -> Show<WhoAmI> {
-    Show(who(by))
+pub(crate) async fn whoami(
+    Extension(authorized): Extension<Authorized>,
+) -> Result<Show<WhoAmI>, ApiError> {
+    authorized.there()?;
+    Ok(Show(who(authorized.principal().clone())))
 }
 
 /// What a caller is told of itself.

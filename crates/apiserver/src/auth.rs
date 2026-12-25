@@ -29,8 +29,8 @@ use torngat_api::iam::{RoleName, RoleOwner};
 use torngat_api::tenancy::State as Life;
 use torngat_api::{Name, Scope};
 use torngat_iam::{
-    By, Evaluator, Facts, Frozen, Give, Outcome, Permission, Principal, StoredRoles, Undecided,
-    UnderFreeze, Who,
+    By, CatalogueError, Evaluator, Facts, Frozen, Give, Outcome, Permission, Principal,
+    StoredRoles, Undecided, UnderFreeze, Who,
 };
 use torngat_members::leader::{Follow, Leading};
 use torngat_pki::admin::AdminFingerprint;
@@ -43,7 +43,7 @@ use crate::role_bindings::role_as;
 use crate::routes::{self, Access, Place, Side};
 use crate::tenancy::path;
 use crate::tokens::{self, Presented, Vouched};
-use crate::{ApiError, AppState, Gate, Listener, body_time, places};
+use crate::{ApiError, AppState, Gate, Listener, body_time, places, query};
 
 pub mod exchange;
 pub(crate) mod proof;
@@ -721,11 +721,10 @@ enum Asked {
     /// Nothing more than to be authenticated; or it matched no route: no handler is there, and it
     /// is answered `404` or `405`.
     Nothing,
-    For(Permission, On),
+    /// A permission, or with none only to belong there ([`Access::SignedIn`]).
+    For(Option<Permission>, On),
     /// To have come with a provider's token, for a session.
     Exchange,
-    /// To be somebody there, with no permission to hold.
-    Belonging(On),
     /// A path parameter does not decode, so on what cannot be told: nothing is decided, and this
     /// answer (the one every handler's own reading of it gives) stands in for the handler's.
     Undecoded(Response),
@@ -734,7 +733,9 @@ enum Asked {
 /// The permission that `route` asks for `req`, and on what ([`Access`]).
 async fn needs_of(route: Option<&routes::Route>, req: &mut Request) -> Result<Asked, ApiError> {
     let access = match route.map(|r| r.access) {
-        None | Some(Access::AnyCaller) => return Ok(Asked::Nothing),
+        None | Some(Access::AnyCaller | Access::SignedIn { scope: None }) => {
+            return Ok(Asked::Nothing);
+        }
         Some(Access::Exchange) => return Ok(Asked::Exchange),
         Some(access) => access,
     };
@@ -742,18 +743,37 @@ async fn needs_of(route: Option<&routes::Route>, req: &mut Request) -> Result<As
         Ok(Path(params)) => params,
         Err(e) => return Ok(Asked::Undecoded(e.into_response())),
     };
-    let no_scope = || ApiError::Internal(format!("{access:?}: no scope in its path"));
-    Ok(match access {
-        Access::AnyCaller => Asked::Nothing,
-        Access::Exchange => Asked::Exchange,
-        Access::SignedIn { scope } => {
-            Asked::Belonging(On::new(scope.named_in(&params).ok_or_else(no_scope)?)?)
-        }
-        Access::Needs(needs) => {
-            let (permission, scope) = needs.of(&params).ok_or_else(no_scope)?;
-            Asked::For(permission, On::new(scope)?)
-        }
-    })
+    let asked = match access {
+        Access::Needs(needs) => needs.of(&params).map(|(p, scope)| (Some(p), scope)),
+        Access::SignedIn { scope } => scope.and_then(|from| {
+            let param = |name: &str| Some(params.iter().find(|(n, _)| n == name)?.1.as_str());
+            Some((None, from.of(param)?))
+        }),
+        Access::AnyCaller | Access::Exchange => None,
+    };
+    let (permission, scope) =
+        asked.ok_or_else(|| ApiError::Internal(format!("{access:?}: no scope in its path")))?;
+    let past_a_freeze = matches!(access, Access::Needs(needs) if needs.passes_a_freeze(&params));
+    let on = match On::new(scope)? {
+        On::Node(on) if past_a_freeze => On::PastAFreeze(on),
+        on => on,
+    };
+    Ok(Asked::For(permission, on))
+}
+
+/// Whether the path of `req` is of an organization that the operators' side does not serve (#553):
+/// any but the platform's own, also where its name does not decode.
+async fn is_a_customer_s(req: &mut Request) -> bool {
+    let matched = req.extensions().get::<MatchedPath>();
+    if !matched.is_some_and(|p| p.as_str().starts_with("/v1/orgs/")) {
+        return false;
+    }
+    let params = req.extract_parts::<Path<Vec<(String, String)>>>().await;
+    let params = params.map_or_else(|_| Vec::new(), |Path(params)| params);
+    let org = params.iter().find(|(name, _)| name == "org");
+    // A custom method's suffix is no part of the name, which has no `:`.
+    let org = org.and_then(|(_, org)| org.split(':').next());
+    org.is_none_or(|org| Side::of_organization(org) != Side::Platform)
 }
 
 /// The gate's third step ([`gate`]): `caller`, once they have what `route` asks for `req`
@@ -788,10 +808,6 @@ async fn permit(
             let source = req.extensions().get::<Limited>().map(|l| l.source);
             let exchange = Exchange::new(gate, caller.clone(), again, source)?;
             req.extensions_mut().insert(exchange);
-            Ok((caller, None))
-        }
-        Asked::Belonging(on) => {
-            let caller = belonging(&gate.state, caller, || again.check(), &on).await?;
             Ok((caller, None))
         }
         Asked::For(permission, on) => {
@@ -967,11 +983,7 @@ async fn decide(
         }
         e => unchecked(&e),
     };
-    let with = |stored: StoredRoles| {
-        state.loads.log_damaged_roles(&stored);
-        let with = evaluator.with_stored(stored).map_err(|e| unchecked(&e))?;
-        Ok::<_, ApiError>(with.unwrap_or_else(|| evaluator.clone()))
-    };
+    let with = |stored| with_custom(state, evaluator, stored).map_err(|e| unchecked(&e));
     let would_do = |lacks, predefined, rules: Vec<Name>| {
         // No role would do then: none is read, and none named.
         if let (Some(root), false) = (read.facts.chain.first(), rules.is_empty()) {
@@ -1083,6 +1095,17 @@ async fn decide(
         }
         Err(e) => Err(undecided(e)),
     }
+}
+
+/// `evaluator` with the custom roles `stored`, read for one decision.
+fn with_custom(
+    state: &AppState,
+    evaluator: &Arc<dyn Evaluator>,
+    stored: StoredRoles,
+) -> Result<Arc<dyn Evaluator>, CatalogueError> {
+    state.loads.log_damaged_roles(&stored);
+    let with = evaluator.with_stored(stored)?;
+    Ok(with.unwrap_or_else(|| evaluator.clone()))
 }
 
 /// What allowed a request, for the log.
@@ -2504,9 +2527,11 @@ mod tests {
                     // What asks for no permission has nothing for an evaluator to refuse.
                     if r.access == Access::AnyCaller {
                         assert_eq!(answer.0.status(), StatusCode::OK, "{r:?}");
-                    } else if matches!(r.access, Access::SignedIn { .. }) {
-                        // There is no organization `org`.
-                        assert_eq!(answer.0.status(), StatusCode::NOT_FOUND, "{r:?}");
+                    } else if let Access::SignedIn { scope } = r.access {
+                        // There is no organization `org`, and no role `role`.
+                        let one = scope.is_some() || r.path.ends_with("/{role}");
+                        let want = if one { 404 } else { 200 };
+                        assert_eq!(answer.0.status(), want, "{r:?}");
                     } else if r.access == Access::Exchange {
                         // An administrator's key needs no session.
                         assert_eq!(answer.0.status(), StatusCode::BAD_REQUEST, "{r:?}");
@@ -2707,6 +2732,7 @@ mod tests {
                 let caller = Caller {
                     principal,
                     checked: None,
+                    vouched: None,
                 };
                 let on = On::Node(Scope::Organization {
                     org: torngat_api::Name::new(org).unwrap(),

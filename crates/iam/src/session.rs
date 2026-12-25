@@ -15,7 +15,7 @@ use torngat_api::identity::{Groups, TOKEN_AGE_SECONDS};
 use torngat_pki::{Holder, PkiError, SessionId, SessionToken};
 use uuid::Uuid;
 
-use crate::{Format, Owner, Person, Subject};
+use crate::{Format, Owner, Person, PersonOwner, Subject};
 
 /// Longest session as the server stores it, in bytes: its groups are those of a token, which has at
 /// most 16 KiB.
@@ -25,6 +25,27 @@ pub const MAX_SESSION_RECORD_LEN: usize = 20 << 10;
 pub const MAX_SESSION_LIFE: Duration = Duration::seconds(*TOKEN_AGE_SECONDS.end() as i64);
 /// How far a provider's clock can be ahead: as much as when its token was checked.
 const TOKEN_LEEWAY: Duration = Duration::seconds(60);
+
+/// Where an organization's session is stored, from the keyspace on:
+/// `iam/orgs/<org>/sessions/<2 digits>/<62 digits>/<id>`, the digits being its holder's.
+pub fn session_path<'a>(org: &'a Name, session: &'a SessionId) -> (&'static str, [&'a str; 6]) {
+    let ((part, rest), id) = (session.holder().parts(), session.id());
+    ("iam", ["orgs", org.as_str(), "sessions", part, rest, id])
+}
+
+/// [`session_path`] of an operator's session, which belongs to the platform.
+pub fn platform_session_path(session: &SessionId) -> (&'static str, [&str; 5]) {
+    let ((part, rest), id) = (session.holder().parts(), session.id());
+    ("iam", ["platform", "sessions", part, rest, id])
+}
+
+/// Where the [`SessionCount`] of an organization is stored.
+pub fn session_count_path(org: &Name) -> (&'static str, [&str; 3]) {
+    ("iam", ["orgs", org.as_str(), "sessioncount"])
+}
+
+/// Where the platform's is.
+pub const PLATFORM_SESSION_COUNT_PATH: (&str, [&str; 2]) = ("iam", ["platform", "sessioncount"]);
 
 /// A session that was made or read here, so one that holds together. Nothing changes one: its
 /// end is set when it is made.
@@ -113,8 +134,6 @@ pub enum SessionDamage {
     BadTimes,
     #[error("its {0} is not enforced yet")]
     NotEnforced(&'static str),
-    #[error("it counts more than {MAX_SESSIONS_PER_ORGANIZATION} sessions")]
-    TooMany,
 }
 
 /// Why no session was made.
@@ -136,12 +155,10 @@ pub struct SignIn<'a> {
     pub token_iat: OffsetDateTime,
     /// The `metadata.generation` of the provider's record.
     pub provider_generation: u64,
-    /// The record's `groups_are_names`.
-    pub groups_are_names: bool,
 }
 
 impl StoredSession {
-    /// A new session of a person at their own organization, and its token. It ends when what they
+    /// A new session of a person at whose provider vouched for them, and its token. It ends when what they
     /// signed in with does ([`Person::until`]), and nothing moves that end.
     pub fn make(
         from: &SignIn<'_>,
@@ -154,22 +171,30 @@ impl StoredSession {
         }
         let holder = Holder::person(person.provider_uid, person.subject.as_str());
         let token = SessionToken::generate(holder)?;
+        let (at, owner) = match &person.owner {
+            PersonOwner::Platform => (Owner::Platform, ProviderOwner::Platform {}),
+            PersonOwner::Organization { name, uid } => {
+                let org = name.clone();
+                let owner = ProviderOwner::Organization { org, uid: *uid };
+                (Owner::Organization(*uid), owner)
+            }
+        };
         let record = Record {
             v: Format,
             secret_sha256: token.secret_sha256(),
-            owner_uid: Some(person.organization_uid),
+            owner_uid: match at {
+                Owner::Platform => None,
+                Owner::Organization(uid) => Some(uid),
+            },
             principal: SessionPrincipal::User(SessionUser {
-                owner: ProviderOwner::Organization {
-                    org: person.organization.clone(),
-                    uid: person.organization_uid,
-                },
+                owner,
                 provider: person.provider.clone(),
                 provider_uid: person.provider_uid,
                 provider_generation: from.provider_generation,
                 token_iat: from.token_iat,
                 subject: person.subject.as_str().to_owned(),
                 groups: person.groups.clone(),
-                groups_are_names: from.groups_are_names,
+                groups_are_names: person.groups_are_names,
             }),
             create_time: now,
             expire_time: person.until,
@@ -178,23 +203,14 @@ impl StoredSession {
             ceiling: "none".into(),
             acting_for: Value::Null,
         };
-        let owner = Owner::Organization(person.organization_uid);
-        let session = Self::checked(record, owner, token.id())?;
+        let session = Self::checked(record, at, token.id())?;
         Ok((token, session))
     }
 
     /// The session stored under `id` of `owner`: the organization there is now, by its uid, or the
     /// platform.
     pub fn decode(owner: Owner, id: &SessionId, value: &[u8]) -> Result<Self, SessionDamage> {
-        if value.len() > MAX_SESSION_RECORD_LEN {
-            return Err(SessionDamage::TooLong);
-        }
-        // serde would read an array too, as the fields in their order.
-        if !value.starts_with(b"{") {
-            return Err(SessionDamage::Unreadable);
-        }
-        let record = serde_json::from_slice(value).map_err(|_| SessionDamage::Unreadable)?;
-        Self::checked(record, owner, id)
+        Self::checked(read(value)?, owner, id)
     }
 
     /// As stored; `None` when that would be longer than a session is read.
@@ -267,19 +283,23 @@ impl StoredSession {
         now >= self.0.expire_time
     }
 
-    /// The caller it makes, who ends with it. `None` for an operator, whom no [`Person`] is yet.
+    /// The caller it makes, who ends with it. `None`: its subject is none, which [`Self::checked`]
+    /// lets no session have.
     pub fn person(&self) -> Option<Person> {
         let user = self.user();
-        let ProviderOwner::Organization { org, uid } = &user.owner else {
-            return None;
-        };
         Some(Person {
-            organization: org.clone(),
-            organization_uid: *uid,
+            owner: match &user.owner {
+                ProviderOwner::Platform {} => PersonOwner::Platform,
+                ProviderOwner::Organization { org, uid } => PersonOwner::Organization {
+                    name: org.clone(),
+                    uid: *uid,
+                },
+            },
             provider: user.provider.clone(),
             provider_uid: user.provider_uid,
             subject: Subject::new(&user.subject).ok()?,
             groups: user.groups.clone(),
+            groups_are_names: user.groups_are_names,
             until: self.0.expire_time,
         })
     }
@@ -288,10 +308,6 @@ impl StoredSession {
     /// no longer those that the person signed in under.
     pub fn provider_generation(&self) -> u64 {
         self.user().provider_generation
-    }
-
-    pub fn groups_are_names(&self) -> bool {
-        self.user().groups_are_names
     }
 
     pub fn token_iat(&self) -> OffsetDateTime {
@@ -332,25 +348,27 @@ fn read<'a, T: Deserialize<'a>>(value: &'a [u8]) -> Result<T, SessionDamage> {
     serde_json::from_slice(value).map_err(|_| SessionDamage::Unreadable)
 }
 
-/// How many sessions an organization has in the store, as stored: at-rest format version 1. One
-/// that is damaged is never read as none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// How many sessions an organization has in the store, those that ended and are not yet removed too.
+/// How many it may have is not this type's to say: a count above a limit is still the count.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionCount(pub u32);
+
+/// A count as stored: at-rest format version 1.
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct SessionCount {
-    pub v: Format,
-    pub sessions: u32,
+struct CountRecord {
+    v: Format,
+    sessions: u32,
 }
 
 impl SessionCount {
+    /// One that is damaged is never read as none.
     pub fn decode(value: &[u8]) -> Result<Self, SessionDamage> {
-        let count: Self = read(value)?;
-        if count.sessions > MAX_SESSIONS_PER_ORGANIZATION {
-            return Err(SessionDamage::TooMany);
-        }
-        Ok(count)
+        read(value).map(|CountRecord { sessions, .. }| Self(sessions))
     }
 
-    pub fn encode(&self) -> Result<Vec<u8>, serde_json::Error> {
-        serde_json::to_vec(self)
+    pub fn encode(self) -> Result<Vec<u8>, serde_json::Error> {
+        let (v, sessions) = (Format, self.0);
+        serde_json::to_vec(&CountRecord { v, sessions })
     }
 }

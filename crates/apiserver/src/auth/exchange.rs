@@ -50,6 +50,7 @@ use crate::answer::{Answer, Answered, Show};
 use crate::crud::retry_wait;
 use crate::handlers::{body, now, store_key};
 use crate::load::LOAD_WITHIN;
+use crate::merge::Tagged;
 use crate::tenancy::{Body, read_state, state_key};
 
 /// Exchanges at once in one organization. They end one after another on its count in any case: a few
@@ -413,9 +414,11 @@ impl Exchange {
         Ok(Vec::new())
     }
 
-    /// Whether the person has a role on the organization itself: one that reads it, as every
-    /// predefined one does. `None`: what they were checked against, or the organization, changed since
-    /// `found`. It refuses nobody a request, so it is neither counted nor logged as that.
+    /// Whether the person has a role on the organization itself, a custom one too: one that reads it,
+    /// as every predefined one does. The deny rules are left out: one takes a permission away and not the
+    /// role, and one that cannot be read must not keep out who deletes it. `None`: what they were checked
+    /// against, or the organization, changed since `found`. It refuses nobody a request, so it is neither
+    /// counted nor logged as that.
     async fn has_a_role(
         &self,
         caller: &Caller,
@@ -426,19 +429,23 @@ impl Exchange {
         let who = evaluator.who(&caller.principal);
         let (on, checked) = (organization(by.org), caller.checked.as_ref());
         let loads = &state.loads;
-        let read = loads.read(&state.seam, &who, &on, checked, true).await?;
+        let read = loads.read(&state.seam, &who, &on, checked, true, None);
+        let mut read = read.await?;
+        read.facts.rules = Some(Vec::new());
         let now = read.nodes.first().and_then(|n| n.stamp.revision);
         if read.checked.as_ref() != checked || now != found.state.as_ref().map(|v| v.revision) {
             return Ok(None);
         }
         let (reads, on) = (Permission::TenancyOrganizationsGet, On::Node(on));
-        match evaluator.decide(&read.facts, &who, reads, on.scope()) {
-            Ok(outcome) => Ok(Some(matches!(outcome, Outcome::Allow { .. }))),
-            Err(e) => {
-                tracing::error!(org = %by.org, error = %e, "a role could not be checked");
-                Err(ApiError::PermissionUnchecked)
-            }
-        }
+        let unchecked = |e: &dyn std::fmt::Display| {
+            tracing::error!(org = %by.org, error = %e, "a role could not be checked");
+            ApiError::PermissionUnchecked
+        };
+        let custom = read.roles(|name| read.binds(name));
+        let evaluator = with_custom(state, evaluator, custom).map_err(|e| unchecked(&e))?;
+        let outcome = evaluator.decide(&read.facts, &who, reads, on.scope());
+        let outcome = outcome.map_err(|e| unchecked(&e))?;
+        Ok(Some(matches!(outcome, Outcome::Allow { .. })))
     }
 
     /// Makes the count from the sessions there are, while the one that `found` holds cannot be used.
@@ -605,9 +612,9 @@ impl Answered for NewSession {
 /// It needs no role.
 pub(crate) async fn create_session(
     Extension(exchange): Extension<Exchange>,
-    asked: Body<CreateSessionRequest>,
+    asked: Body<Tagged<CreateSessionRequest>>,
 ) -> Result<NewSession, ApiError> {
-    let CreateSessionRequest::ProviderToken { client } = body(asked)?;
+    let Tagged(CreateSessionRequest::ProviderToken { client }) = body(asked)?;
     exchange.make(client).await
 }
 
