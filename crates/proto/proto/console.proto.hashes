@@ -1,0 +1,5 @@
+# SHA-256 of console.proto, one line per change of that file, newest last:
+#   <console protocol number> <sha256 of the file> number raised: <reason>
+# Every change raises the number: only one number is ever accepted (header of console.proto).
+# Checked by crates/proto/tests/console_protocol.rs.
+1 fdd6e9cb6410b714beea03bb8b25bb9411511ccc3e20235fab75694c66bec5ba number raised: the number introduced: consoles and finished uploads between two programs (#571 AS-4)

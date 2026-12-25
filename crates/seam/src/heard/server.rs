@@ -8,22 +8,13 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status, Streaming};
-use torngat_proto::heard::{
-    HEARD_PROTOCOL, HEARD_PROTOCOL_HEADER, HEARD_RELEASE_HEADER, MAX_NODES, REPLACED, v1,
-};
-use torngat_proto::http2::{
-    KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, MAX_HEADER_LIST_BYTES, MAX_LOCAL_ERROR_RESETS,
-    MAX_PENDING_ACCEPT_RESETS,
-};
+use torngat_proto::heard::{MAX_NODES, REPLACED, v1};
 use uuid::Uuid;
 
 use super::{MAX_STATES_A_SECOND, TIMING, Table, Timing, checked, stamp};
 use crate::SchedulerStatusHandle;
+use crate::local::{self, warns};
 use crate::server::{RELEASE, Socket};
-
-/// The least time between two warnings of states that failed their checks, and of calls ended for
-/// heartbeats that may be missed.
-const WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// What a server knows of its calls ([`Server::calls`], #144 S2-8c): whether a scheduling program
 /// is there, apart from whether it is given the table.
@@ -98,41 +89,9 @@ pub struct Server {
     warned_gap: Mutex<Option<Instant>>,
 }
 
-/// Whether to warn again, at most every [`WARN_EVERY`], of what `last` says when it was last warned
-/// of.
-fn warns(last: &Mutex<Option<Instant>>) -> bool {
-    let mut last = last.lock().unwrap_or_else(PoisonError::into_inner);
-    let due = last.is_none_or(|w| w.elapsed() >= WARN_EVERY);
-    if due {
-        *last = Some(Instant::now());
-    }
-    due
-}
-
 impl std::fmt::Debug for Server {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Server").finish_non_exhaustive()
-    }
-}
-
-/// Checks the protocol number and the release a call names, before its body is decoded.
-#[derive(Clone, Copy)]
-struct Gate {
-    release: &'static str,
-}
-
-impl tonic::service::Interceptor for Gate {
-    fn call(&mut self, request: Request<()>) -> Result<Request<()>, Status> {
-        let header = |name| request.metadata().get(name).and_then(|v| v.to_str().ok());
-        if header(HEARD_PROTOCOL_HEADER) != Some(HEARD_PROTOCOL.to_string().as_str())
-            || header(HEARD_RELEASE_HEADER) != Some(self.release)
-        {
-            return Err(Status::failed_precondition(format!(
-                "this liveness server speaks protocol {HEARD_PROTOCOL} of release {} only",
-                self.release
-            )));
-        }
-        Ok(request)
     }
 }
 
@@ -179,48 +138,15 @@ impl Server {
         socket: Socket,
         stop: impl Future<Output = ()> + Send + 'static,
     ) -> Result<(), tonic::transport::Error> {
-        let bound = socket.bound();
-        let shared = Arc::new(self);
-        let stopping = shared.clone();
-        let gate = Gate {
-            release: shared.release,
+        let stopping = self.stopping.clone();
+        let gate = local::Gate {
+            names: super::NAMES,
+            release: self.release,
         };
-        let mut stopped = shared.stopping.subscribe();
-        let service = v1::heard_server::HeardServer::with_interceptor(Listens(shared), gate);
-        let cuts = Cuts::default();
-        let incoming = socket.admit(cuts.clone().keep());
-        let serve = tonic::transport::Server::builder()
-            .http2_max_header_list_size(MAX_HEADER_LIST_BYTES)
-            .http2_max_local_error_reset_streams(Some(MAX_LOCAL_ERROR_RESETS))
-            .http2_max_pending_accept_reset_streams(Some(MAX_PENDING_ACCEPT_RESETS))
-            .http2_keepalive_interval(Some(KEEPALIVE_INTERVAL))
-            .http2_keepalive_timeout(Some(KEEPALIVE_TIMEOUT))
-            .max_concurrent_streams(4)
-            .add_service(service)
-            .serve_with_incoming_shutdown(ReceiverStream::new(incoming), async move {
-                stop.await;
-                stopping.stopping.send_replace(true);
-            });
-        tokio::pin!(serve);
-        // Its call ends at once once stopped; a connection still open after a second is cut.
-        let ended = tokio::select! {
-            r = &mut serve => Some(r),
-            _ = stopped.wait_for(|s| *s) => None,
-        };
-        let served = match ended {
-            Some(r) => r,
-            None => match tokio::time::timeout(std::time::Duration::from_secs(1), &mut serve).await
-            {
-                Ok(r) => r,
-                Err(_) => {
-                    cuts.cut_all();
-                    serve.await
-                }
-            },
-        };
-        cuts.cut_all();
-        bound.remove();
-        served
+        let service =
+            v1::heard_server::HeardServer::with_interceptor(Listens(Arc::new(self)), gate);
+        let router = local::builder(4).add_service(service);
+        local::serve(socket, router, stopping, stop).await
     }
 
     /// A new call, in place of the one open: its number. Nothing is shown until it says a state:
@@ -291,40 +217,6 @@ impl Server {
 
 /// The `Heard` service.
 struct Listens(Arc<Server>);
-
-/// A second handle on each connection's socket, to cut those still open when the server stops.
-#[derive(Clone, Default)]
-struct Cuts(Arc<Mutex<Vec<std::sync::Weak<std::os::unix::net::UnixStream>>>>);
-
-impl Cuts {
-    /// What the accept loop keeps of a connection admitted: its stream, and a handle on it held
-    /// as long as the connection, listed here.
-    fn keep(
-        self,
-    ) -> impl FnMut(
-        tokio::net::UnixStream,
-    )
-        -> std::io::Result<(tokio::net::UnixStream, Arc<std::os::unix::net::UnixStream>)>
-    + Send
-    + 'static {
-        move |stream| {
-            let stream = stream.into_std()?;
-            let handle = Arc::new(stream.try_clone()?);
-            let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            all.retain(|c| c.strong_count() > 0);
-            all.extend([Arc::downgrade(&handle)]);
-            Ok((tokio::net::UnixStream::from_std(stream)?, handle))
-        }
-    }
-
-    /// Cuts every connection still open.
-    fn cut_all(&self) {
-        let all = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
-        for c in all.iter().filter_map(std::sync::Weak::upgrade) {
-            let _ = c.shutdown(std::net::Shutdown::Both);
-        }
-    }
-}
 
 /// The batch of `nodes` (at most [`MAX_NODES`]), stamped now.
 fn batch(nodes: &[(Uuid, Instant)]) -> v1::Hears {

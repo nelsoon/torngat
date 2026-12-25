@@ -28,6 +28,7 @@ pub mod keys;
 pub mod leader;
 pub mod level;
 pub mod links;
+pub mod local_channel;
 pub mod member_certs;
 pub mod membership;
 mod node_index;

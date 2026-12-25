@@ -2230,6 +2230,20 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   (`CONFIRM_GRACE`) and was answered within 3 s (`CONFIRMED_FOR`), and once the run of such
   confirmations is a later one (`Current::unbroken_since`): that socket's calls fail or wait then,
   the scheduling socket's may not. The client calls again, so its opening is after the gap.
+- **The local channel for consoles and finished uploads** (#571 AS-4) is built and nothing runs it
+  yet: the customers' API is to become a program of its own, and today the serving program still
+  serves consoles and uploads in its own process. Its contract is `console.proto` (its own
+  protocol number 1, the release matched), its code `torngat_seam::channel`, over two sockets
+  bound with the seam's code:
+  - *Consoles*, served by the node-facing program (`console.sock`) to the customers' program:
+    `Output` and `Session`. The caller names an instance; the server reads the instance and its
+    node's record itself and asks the link of the node that holds the instance's `node_uid`
+    (`crates/controller/src/local_channel.rs`), once, when it opens; a caller that knows the
+    instance's id says it, and another of the same names is not found. At most 64 sessions and 16
+    outputs at once, one more refused; pieces of 4 KiB, each taken within 60 s; a session ends on
+    both sides when either ends or stops.
+  - *Finished uploads*, served by an API program to the node-facing one: in the contract, their
+    code comes next.
 - **Leadership.** The leader's controller program hands leadership to a caught-up voter after
   10 s without its serving program, at most once a minute (Q287 a). It does not for its
   scheduling program: systemd restarts it, and the node's status and the log show the fault

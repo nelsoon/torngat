@@ -216,6 +216,8 @@ const SIDES: &[(&str, &[Side])] = &[
     // handle.
     ("crates/controller/src/join_service.rs", &[Serving]),
     ("crates/controller/src/level.rs", &[Controller]),
+    // The local channel (#571 AS-4): the node-facing program looks up a console's node itself.
+    ("crates/controller/src/local_channel.rs", &[Serving]),
     ("crates/controller/src/member_certs.rs", &[Controller]),
     ("crates/controller/src/membership.rs", &[Controller]),
     ("crates/controller/src/node_index", &[Serving]),

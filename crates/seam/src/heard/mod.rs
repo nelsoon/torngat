@@ -51,6 +51,14 @@ pub use server::{Calls, Server};
 /// serving program's unit).
 pub const SOCKET_NAME: &str = "heard.sock";
 
+/// What a call names, and how its server says what it speaks.
+const NAMES: crate::local::Names = crate::local::Names {
+    protocol: torngat_proto::heard::HEARD_PROTOCOL,
+    protocol_header: torngat_proto::heard::HEARD_PROTOCOL_HEADER,
+    release_header: torngat_proto::heard::HEARD_RELEASE_HEADER,
+    server: "liveness",
+};
+
 /// The nodes the serving program heard: what the stream's server sends.
 pub trait Table: Send + Sync + std::fmt::Debug {
     /// Every node counted after the count `mark` (0: every node), with when it was last heard,
