@@ -810,7 +810,10 @@ Only the API writes a type's record; the controller's passes read it, whether it
      identity providers of the organization in the path. A `ServiceAccount` (#558) is a program:
      `auth/account.rs` makes one of the key that the connection proved, when it is no administrator's,
      by its record in the organization in the path. Only a gate that was given the keys to check a
-     token with does any of this (`customers_router`), and no program makes one yet.
+     token with does any of this (`customers_router`), and no program makes one yet. What one address can make it
+     read for these credentials is bounded by two rules (`auth/bounds.rs`): a share of the places of such reads,
+     past which it is told to come again (`503`), and a refused credential that comes back is not counted
+     again, and is held back alone after 120 refusals in a minute (`429`). A controller that does not lead looks at no session: `503`.
      Handlers read the principal; the raw key and the bearer are taken off the request.
   3. *Authorization* (`authorize`): what the route asks of its caller, declared with it in the
      table (`routes::Access`, an argument of `Routes::add`): a permission and where its scope is
@@ -995,7 +998,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   provider's token, which they exchange for it once; it ends when that token would have. The gate
   takes a provider's token at the exchange alone, and a session everywhere else
   (`crates/apiserver/src/auth/session.rs`): it reads the session's record with its organization's
-  state, 64 such reads at once, and compares the secret before anything is read for a decision. The
+  state, 64 such reads at once and 8 for one address, and compares the secret before anything is read for a decision. The
   decision then reads the provider's record, whose `metadata.generation` must be the one in the
   session, so any change of a provider's settings ends its sessions, and undoing it brings none back.
   The session's record is a condition of the request's first write.
