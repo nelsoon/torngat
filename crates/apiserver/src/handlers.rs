@@ -21,7 +21,7 @@ use uuid::Uuid;
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::creates::{NotMade, RequestId, create_in};
-use crate::crud::{CAS_RETRIES, Input, Kind, new_object, retry_wait, update_object};
+use crate::crud::{CAS_RETRIES, Input, Kind, invalid, new_object, retry_wait, update_object};
 use crate::merge::{Update, server_set_in};
 use crate::revision::{check_etag, etag};
 use crate::tenancy::delete::is_under_a_freeze;
@@ -303,10 +303,17 @@ pub async fn get_instance(
     Path((org, project, instance)): Path<(String, String, String)>,
 ) -> Result<Show<InstanceView>, ApiError> {
     let i = load_instance(&st, &org, &project, &instance).await?;
+    read_as(&st, &project_scope(&org, &project)?, i)
+        .await
+        .map(Show)
+}
+
+/// An instance of the project `of` as a `GET` answers it, which is what an update compares with.
+async fn read_as(st: &AppState, of: &Scope, i: Instance) -> Result<InstanceView, ApiError> {
     let mut i = [shown(i)];
-    say_frozen(&st, &project_scope(&org, &project)?, &mut i).await?;
+    say_frozen(st, of, &mut i).await?;
     let [i] = i;
-    Ok(Show(i.into()))
+    Ok(i.into())
 }
 
 /// What an instance that is on no node says while a freeze keeps it from starting. One on a node
@@ -479,7 +486,7 @@ async fn update_then(
         Ok(by.put(key, value, Precondition::Revision(rev)).await)
     };
     let read = |v| decode(st, v);
-    let show = async |vm: Instance| Ok(InstanceView::from(vm));
+    let show = |vm| read_as(st, scope, vm);
     let at = INSTANCES.at(scope, n)?;
     update_object(st, at, upd, (&by, show), read, check, write).await
 }

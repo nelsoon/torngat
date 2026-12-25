@@ -600,21 +600,7 @@ fn each_changed_object_has_a_permission_to_read_it() {
     }
 }
 
-/// The organization's own role `billing`, as the store holds it: no request makes one yet.
-async fn put_own_role(store: &Store) {
-    let time = "2026-12-23T00:00:00Z";
-    let role = json!({
-        "v": 1, "uid": "00000000-0000-4000-8000-000000000002", "name": "billing", "title": "",
-        "description": "", "permissions": ["compute.instances.list"],
-        "create_time": time, "created_by": "test", "update_time": time, "updated_by": "test",
-    });
-    let key = Key::new("iam", ["orgs", "acme", "roles", "billing"]).unwrap();
-    let role = serde_json::to_vec(&role).unwrap();
-    store.put(key, role, Precondition::Absent).await.unwrap();
-}
-
-/// Every create that takes a body, each after what it names: its address, and a body it takes. One
-/// names the role of [`put_own_role`].
+/// Every create that takes a body, each after what it names: its address, and a body it takes.
 fn creates() -> Vec<(String, Value)> {
     let key = format!("torngatk1-sha256:{}", "a".repeat(64));
     let without_a_spec = [
