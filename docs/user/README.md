@@ -266,7 +266,8 @@ ended, or you may no longer use the console.
 - A session closes with code 1008 when you may no longer use it: "your session has ended, or your key was removed: sign
   in again", or "you may no longer use this console: open it again to see why" (the answer to the new request says it).
   It closes with code 1013 when that could not be checked for 2 minutes: open it again later.
-- `409 ABORTED`: another session types, or 8 sessions are open. `400 FAILED_PRECONDITION`: the instance is not on a
+- `409 ABORTED`: another session types, or too many sessions are open (8 on the instance or of the
+  project on its node, or too many on that node): try again later. `400 FAILED_PRECONDITION`: the instance is not on a
   node yet, or has no interactive console.
 - Instances started before this version have no interactive console until they are stopped and started again
   (`400 FAILED_PRECONDITION`).
