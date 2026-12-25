@@ -37,9 +37,10 @@ use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::handlers::{
     DEFAULT_PAGE, ListResponse, MAX_PAGE, body, in_own_task, last_segment, now, query, store_key,
 };
-use crate::identity_providers::whole_record;
-use crate::load::{NodeRead, decoded, given_on, node};
+use crate::identity_providers::{no_such_provider, uid_to_name, whole_record};
+use crate::load::{NodeRead, SearchTurn, custom_roles, decoded, given_on, node};
 use crate::merge::Tagged;
+use crate::revision::etag;
 use crate::tenancy::delete::state_as;
 use crate::tenancy::{Body, changed, log_change, path, resolved, state_now, unreadable, write_at};
 use crate::{ApiError, AppState};

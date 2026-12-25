@@ -33,6 +33,7 @@ use crate::handlers::{
     name, now, query, store_key,
 };
 use crate::load::NodeRead;
+use crate::merge::Only;
 use crate::revision::{check_etag, etag};
 use crate::role_bindings::{NAMED, SEARCH, named_to, still_there, turn, write_on};
 use crate::tenancy::{Body, changed, log_change, path, resolved, state_now};
@@ -228,9 +229,9 @@ pub async fn create_tag_key(
     Extension(by): Extension<Principal>,
     Extension(authorized): Extension<Authorized>,
     Path(org): Path<String>,
-    b: Body<CreateTagKeyRequest>,
+    b: Body<Only<CreateTagKeyRequest>>,
 ) -> Result<Show<TagKey>, ApiError> {
-    let asked = body(b)?;
+    let Only(asked) = body(b)?;
     asked.validate()?;
     let named = Named::parse(&org, asked.name.as_str())?;
     let on = authorized.node()?.clone();
@@ -300,10 +301,10 @@ pub async fn create_tag_value(
     Extension(by): Extension<Principal>,
     Extension(authorized): Extension<Authorized>,
     Path((org, key)): Path<(String, String)>,
-    b: Body<NewTagValue>,
+    b: Body<Only<NewTagValue>>,
 ) -> Result<Show<TagKey>, ApiError> {
     let named = Named::parse(&org, &key)?;
-    let asked = body(b)?;
+    let Only(asked) = body(b)?;
     asked.validate()?;
     let key = named.key.clone();
     let made = change(&st, by, &authorized, named, None, Some(Edit::Add(asked))).await?;

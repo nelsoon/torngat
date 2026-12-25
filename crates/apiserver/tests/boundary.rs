@@ -430,13 +430,34 @@ fn creates() -> Vec<(String, Value)> {
     let role = json!({
         "title": "Billing", "description": "", "permissions": ["compute.instances.list"],
     });
+    let prod = json!({"name": "prod", "description": ""});
+    let key = json!({"name": "env", "description": "", "values": [prod]});
+    let tag = json!({"key": "env", "value": "prod"});
+    let project = json!({"kind": "project", "org": "acme", "project": "web"});
+    let rule = json!({"node": project, "spec": {
+        "principals": [ann, {"kind": "users"}], "except": [{"kind": "service_accounts"}],
+        "permissions": ["storage.volumes.delete"], "sets": ["changes"],
+    }});
+    let freeze = json!({
+        "organization": "acme", "project": "web", "level": "stopped", "deletes": "refused",
+        "reason": "unpaid", "note": "ticket 1",
+    });
     let access = [
+        ("/v1/orgs/acme/denyRules?deny_rule_id=new".into(), rule),
         ("/v1/orgs/acme/roles?role_id=billing".into(), role),
+        ("/v1/orgs/acme/tagKeys".into(), key),
+        (
+            "/v1/orgs/acme/tagKeys/env/values".into(),
+            json!({"name": "test", "description": ""}),
+        ),
+        ("/v1/orgs/acme/tagBindings".into(), tag.clone()),
+        (format!("{PROJECT}/tagBindings"), tag),
         (
             "/v1/orgs/acme/roleBindings".into(),
             json!({"spec": {"role": "viewer", "principal": ann}}),
         ),
         (format!("{PROJECT}/roleBindings"), own),
+        ("/v1/platform/freezes".into(), freeze),
     ];
     let without_a_spec = without_a_spec.map(|(uri, body)| (uri.to_owned(), body));
     let others = without_a_spec.into_iter().chain(with_a_spec);
@@ -478,8 +499,9 @@ const IN_METADATA: [&str; 5] = [
 ];
 
 /// A create with a field that the kind does not have, or with a name twice, in any object of its
-/// body, or with what only the server sets, is refused with a fixed message, for every kind, and makes nothing: its collection
-/// reads the same after. The same request without it makes the object, which the collection shows.
+/// body, or with what only the server sets, is refused with a fixed message, for every kind, and
+/// makes nothing: its collection reads the same after. The same request without it makes the
+/// object, which the collection shows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_create_with_an_unknown_field_or_a_name_twice_makes_nothing() {
     const SAID: &str = "invalid request body: it is not the JSON this request takes (what was \
@@ -487,6 +509,8 @@ async fn a_create_with_an_unknown_field_or_a_name_twice_makes_nothing() {
     let e = env().await;
     for (uri, good) in creates() {
         let collection = uri.split('?').next().unwrap();
+        // A tag key's values are read with it.
+        let collection = collection.strip_suffix("/values").unwrap_or(collection);
         let list = async || {
             let (s, v) = call(&e.app, Method::GET, collection, None).await;
             assert_eq!(s, StatusCode::OK, "{collection}: {v}");

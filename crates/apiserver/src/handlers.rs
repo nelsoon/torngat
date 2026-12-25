@@ -21,7 +21,7 @@ use uuid::Uuid;
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::creates::{NotMade, RequestId, create_in};
-use crate::crud::{CAS_RETRIES, Input, Kind, new_object, retry_wait};
+use crate::crud::{CAS_RETRIES, Input, Kind, invalid, new_object, retry_wait};
 use crate::merge::{Update, server_set_in};
 use crate::revision::{check_etag, etag};
 use crate::tenancy::delete::is_under_a_freeze;

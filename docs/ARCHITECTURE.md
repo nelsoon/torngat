@@ -41,12 +41,14 @@ stored; the result is what `validate()` and the kind's own rules check. The type
 are, at every depth, and which can be cleared: there is no list beside it. Without an etag, when the
 compare-and-swap loses to another write, the platform's or a client's, the object is read again and the patch applied
 and checked again on it, a bounded number of times (`CAS_RETRIES`); an object made again under the name is refused
-(`409`). It is a rule of the API that nothing sent in a body is ignored without a word: a field that the type does not
-have, at any depth, and a name sent twice are refused, at a create and at an update alike. (A parameter of the query that
-the request does not have is still ignored.) A create of an object
-takes its `labels` and its `spec`: there is no object yet that a `metadata`, a `status`, a `uid` or an `etag` could
-match, so one is refused, by its name. Every create is read through `merge.rs`: `Input` for those, `Only` for a body of
-another form, `Tagged` where a part of it is tagged.
+(`409`). An update that changes nothing writes nothing, for every kind: the answer is the stored object, with its etag
+and times as they are. It is a rule of the API that nothing sent in a body is ignored without a word: a field that the
+type does not have, at any depth, and a name sent twice are refused, at a create and at an update alike. (A parameter of
+the query that the request does not have is still ignored.) A create of an object takes its `labels` and its `spec`:
+there is no object yet that a `metadata`, a `status`, a `uid` or an `etag` could match, so one is refused, by its name.
+Every create is read through `merge.rs`: `Input` for those, `Only` for a body of another form (a custom role has no
+`spec`), `Tagged` where a part of it is tagged. A custom role's `PATCH` names its fields themselves too
+(`UpdateRoleRequest`), by the same rules, and none of them can be cleared.
 
 What a tenant may read of an instance, a volume, an image or a network, and of its organization,
 folders, projects and identity providers, is a type of its own, a view (`api/src/view.rs`): it lists the fields shown,
