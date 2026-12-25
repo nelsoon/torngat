@@ -3983,6 +3983,12 @@ const RESERVED_WORDS: &[(&str, &str, usize, &str)] = &[
         "the node a role is on, in its text; the kind of a custom role's owner",
     ),
     ("api/src/name.rs", "platform", 1, "the platform's path"),
+    (
+        "api/src/schema.rs",
+        "default",
+        1,
+        "a keyword of a schema, which is not told",
+    ),
     ("api/src/tenancy.rs", "platform", 1, "the list itself"),
     ("api/src/tenancy.rs", "torngat", 1, "the list itself"),
     ("api/src/tenancy.rs", "default", 1, "the list itself"),
