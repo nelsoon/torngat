@@ -616,6 +616,28 @@ torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme
 
 See [who may do what](../user/access.md) for the roles and the rules.
 
+## Deny rules
+
+```sh
+torngat deny-rule create acme/no-prod-deletes --project acme/prod --for all \
+  --except group:corp/3f0c9a4e-6d1b-4c55-9f1e-2f6a1b7c8d90 --permission storage.volumes.delete
+torngat deny-rule create acme/no-changes --whole-org --for all --changes
+torngat deny-rule list --org acme
+torngat deny-rule show acme/no-changes
+torngat deny-rule delete acme/no-changes
+```
+
+- A rule is written `ORG/RULE`, one on a project too. `list` shows them all, in **ON** where each counts.
+- `create` needs one of `--project ORG/PROJECT` and `--whole-org`, the organization with all of its projects. `TORNGAT_PROJECT` is never
+  used here.
+- The rule `no-changes` stops everybody of the organization, whoever made it too: they can still delete it. `create` prints the command that takes
+  the rule back.
+- `create` warns when an exception is a group of a provider marked with `--groups-are-names true`.
+- `list` warns when a rule is `unreadable`, with the commands that delete the first five, and when there are more than 32.
+- No rule holds an administrator's key back.
+
+See [deny rules](../user/access.md#deny-rules-what-nobody-may-do-whatever-their-roles).
+
 ## Tags
 
 ```sh

@@ -124,7 +124,7 @@ torngat provider disable --platform ops
 
 1. **Disable the provider in every organization that uses it**: `torngat provider disable acme/corp`. Each organization
    has its own record, and `disable` stops that one only. Look for the same issuer with `torngat provider list --org`
-   for each organization. With an administrator's key this always goes through. An `admin` of the organization can be
+   for each organization. No deny rule holds an administrator's key back. An `admin` of the organization can be
    refused by a [deny rule](../user/access.md#deny-rules-what-nobody-may-do-whatever-their-roles): they delete the rule
    first, or ask you.
    If the platform uses it too (`torngat provider list --platform`), disable it there:

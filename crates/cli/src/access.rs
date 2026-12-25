@@ -58,7 +58,7 @@ impl On {
 
 /// `user:PROVIDER/ID` or `group:PROVIDER/ID`. The identifier is all that follows the first `/`: it
 /// can hold anything.
-fn parse_principal(s: &str) -> Result<Principal, &'static str> {
+pub(crate) fn parse_principal(s: &str) -> Result<Principal, &'static str> {
     const FORM: &str = "user:PROVIDER/ID or group:PROVIDER/ID";
     let (kind, who) = s.split_once(':').ok_or(FORM)?;
     let (provider, id) = who.split_once('/').ok_or(FORM)?;
@@ -98,7 +98,7 @@ fn parse_any_role(s: &str) -> Result<String, String> {
 
 /// A text of the shape of a permission's name; the server says whether there is one. So a line of a
 /// key pasted here is refused, and not sent.
-fn parse_permission(s: &str) -> Result<String, &'static str> {
+pub(crate) fn parse_permission(s: &str) -> Result<String, &'static str> {
     let part = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric());
     if s.len() > 100 || !s.contains('.') || !s.split('.').all(part) {
         return Err("a permission, such as compute.instances.get");
@@ -314,6 +314,24 @@ fn note_of_owner(nobody: bool) {
     }
 }
 
+/// Whether the provider `provider` of `org` names groups by a name, that another group can have
+/// later. No, with a note, for who may not see it.
+pub(crate) async fn names_groups_by_name(
+    c: &Client,
+    org: &str,
+    provider: &Name,
+) -> Result<bool, String> {
+    let path = format!("/v1/orgs/{org}/identityProviders/{provider}");
+    match c.request("GET", &path, None).await {
+        Ok(found) => Ok(parse(&found)?["spec"]["groups_are_names"] == true),
+        Err(e) if e.status == 403 => {
+            eprintln!("note: you may not see whether this provider names groups by a name");
+            Ok(false)
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
 /// Asks before a role is given to a group that its provider names by a name.
 async fn ask_of_group(
     c: &Client,
@@ -322,16 +340,7 @@ async fn ask_of_group(
     confirmed: Option<&Name>,
 ) -> Result<(), String> {
     let org = path.split('/').nth(3).unwrap_or_default();
-    let provider = format!("/v1/orgs/{org}/identityProviders/{}", who.provider);
-    let provider = match c.request("GET", &provider, None).await {
-        Ok(found) => parse(&found)?,
-        Err(e) if e.status == 403 => {
-            eprintln!("note: you may not see whether this provider names groups by a name");
-            return Ok(());
-        }
-        Err(e) => return Err(e.into()),
-    };
-    if provider["spec"]["groups_are_names"] != true {
+    if !names_groups_by_name(c, org, &who.provider).await? {
         return Ok(());
     }
     eprintln!(
