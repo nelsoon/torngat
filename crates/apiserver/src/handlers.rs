@@ -449,9 +449,16 @@ pub async fn update_instance(
 ) -> Result<Show<InstanceView>, ApiError> {
     let scope = project_scope(&org, &project)?;
     let n = name("instance", &instance)?;
-    update_then(&st, &by, &scope, &n, body(b)?, async || {})
-        .await
-        .map(Into::into)
+    let Json(changed) = update_then(&st, &by, &scope, &n, body(b)?, async || {}).await?;
+    let mut changed = [shown(changed)];
+    // The change is made: a freeze that cannot be read now is no error of it. Then nothing is said of
+    // why the instance waits, as what is stored may be older than the freeze.
+    if let Err(e) = say_frozen(&st, &scope, &mut changed).await {
+        tracing::warn!(error = %e, "whether a changed instance waits under a freeze is not known");
+        changed[0].status.message = None;
+    }
+    let [changed] = changed;
+    Ok(Show(changed.into()))
 }
 
 /// [`update_instance`] of the instance `n` in `scope`, with `between` run in each attempt after its
