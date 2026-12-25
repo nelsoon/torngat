@@ -10,7 +10,9 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use torngat_api::tenancy::{SYSTEM_ORGANIZATION, State, StateKey};
 use torngat_pki::ServerRole;
-use torngat_store::{Condition, Operation, Precondition, Store, StoreError, Transaction};
+use torngat_store::{
+    Condition, Operation, Precondition, ReadSet, Store, StoreError, Transaction, Versioned,
+};
 
 use super::scheduling::{Counted, every_operation, put_txn, under};
 use super::{key, n, open, prefix, refused};
