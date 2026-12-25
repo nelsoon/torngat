@@ -4,6 +4,7 @@ use time::OffsetDateTime;
 use torngat_api::iam::{
     AccountOwner, AccountRef, MAX_ROLE_BINDINGS_PER_NODE, Node, NotApplied, Principal, RoleOwner,
 };
+use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
     Account, Catalogue, Custom, CustomOwner, Give, KEY_ONLY, Outcome, Owner, Permission, Provider,
@@ -37,6 +38,7 @@ fn world() -> World {
         ],
         bindings: Vec::new(),
         providers: vec![(org("acme"), corp)],
+        rules: Vec::new(),
     }
 }
 
@@ -80,7 +82,7 @@ fn ann() -> Who {
         owner: Owner::Organization(uid(1)),
         provider_uid: uid(CORP),
         id: "ann".to_owned(),
-        groups: Vec::new(),
+        groups: Groups::NotStated,
     })
 }
 
@@ -156,7 +158,7 @@ fn an_account_holds_nothing_where_its_organization_is_not_there() {
         owner: corp,
         provider_uid: uid(CORP),
         id: "ann".to_owned(),
-        groups: Vec::new(),
+        groups: Groups::NotStated,
     });
     let mut w = world();
     w.grant(100, &dev, "viewer", to(&app));

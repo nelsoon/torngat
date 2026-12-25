@@ -807,7 +807,7 @@ async fn decide(
             let not_held = |lacks| {
                 state.places.denied(&caller.principal);
                 match evaluator.decide(&read.facts, &who, lacks, scope) {
-                    Ok(Outcome::Deny { held_by }) => would_do(lacks, held_by),
+                    Ok(Outcome::Deny { held_by, .. }) => would_do(lacks, held_by),
                     _ => Err(ApiError::PermissionUnchecked),
                 }
             };
@@ -868,7 +868,8 @@ async fn decide(
                 nodes: read.nodes,
             }))
         }
-        Ok(Outcome::Deny { held_by }) => Err(denied(would_do(permission, held_by)?)),
+        // No rule refuses here yet: the change that reads them tells of them (#560).
+        Ok(Outcome::Deny { held_by, .. }) => Err(denied(would_do(permission, held_by)?)),
         Err(e) => Err(unchecked(&e)),
     }
 }
@@ -2139,6 +2140,7 @@ mod tests {
                 match self {
                     Self::Denies => Ok(Outcome::Deny {
                         held_by: vec![RoleName::new("a-role").unwrap()],
+                        rules: Vec::new(),
                     }),
                     Self::Fails => Err(Undecided::BrokenChain),
                 }

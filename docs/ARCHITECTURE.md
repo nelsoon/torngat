@@ -756,9 +756,20 @@ Only the API writes a type's record; the controller's passes read it, whether it
   roles would have, for the caller; or that it cannot decide, which is never an allow. A stored
   binding that is damaged, or names a role not known, gives nothing and is passed over (`damaged`
   names it for the log), as a binding only ever gives. The order is
-  fixed: deny rules and the credential's own ceiling (both empty for now), the administrator's
-  key, grants, else refused. `may_give` says whether someone holds all of a role they want to
+  fixed: what refuses everyone, the organization's deny rules, the credential's own ceiling (the
+  first and the third empty for now), the administrator's key, grants, else refused. `may_give` says whether someone holds all of a role they want to
   give, and `standing` why a stored grant gives nothing.
+
+  A **deny rule** (`api/src/deny.rs`, `crates/iam/src/deny.rs`; #560, being built: no route makes one and the gate reads
+  none yet) says what an organization's callers may not do in it, whatever their roles give. It is on the organization or
+  on one of its projects and reaches all that is below; it names up to 4 principals (all, every user, every service
+  account, or one user, group or account), up to 4 it lets through, and up to 16 permissions, or the set `changes` (each
+  that is not a `get` or a `list`). An organization has 32 at most. As stored (`DenyRuleRecord`, version 1, at most 8 KiB)
+  it is read whole or not at all. `decide` is given every rule of the organization (`Facts::rules`): it keeps those on
+  the nodes of the chain that are about the caller, once for all the permissions of a request. One that cannot be read is
+  an error for every caller of the organization, unlike a damaged role binding, which gives nothing. A caller whom a grant
+  would have allowed is told the rules by name; any other gets the refusal they would get without them. No rule is about
+  an administrator's key.
 
   The **role bindings of an organization and of a project** (`crates/apiserver/src/role_bindings.rs`) are
   created, listed, read and deleted at `/v1/orgs/{org}/roleBindings` and

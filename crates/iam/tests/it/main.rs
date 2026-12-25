@@ -4,6 +4,7 @@
 mod accounts;
 mod custom;
 mod decisions;
+mod deny;
 mod grants;
 mod model;
 mod roles;

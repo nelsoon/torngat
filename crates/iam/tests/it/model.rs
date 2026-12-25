@@ -2,6 +2,7 @@
 //! catalogue, only a plan of who was given what where, and what the roles mean in words.
 
 mod custom;
+mod deny;
 
 use torngat_api::iam::Node;
 use torngat_api::identity::Groups;
@@ -400,7 +401,8 @@ fn the_evaluator_agrees_with_an_independent_model() {
                 to_operators += usize::from(spot == Spot::Platform);
             }
             Outcome::Allow { by } => panic!("a user allowed by {by:?}"),
-            Outcome::Deny { held_by } => {
+            Outcome::Deny { held_by, rules } => {
+                assert!(rules.is_empty());
                 assert!(gives.is_empty(), "{p} on {node}: {plan:?}");
                 let on_platform = spot == Spot::Platform;
                 let holds = |r: &&str| means(r, p.name(), on_platform);

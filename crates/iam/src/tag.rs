@@ -7,14 +7,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 use time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_api::tag::{MAX_TAGS_PER_NODE, TagError, validate_tag_description, validate_tag_key};
 use uuid::Uuid;
 
+use crate::record::{Misread, exactly, written};
 use crate::{Facts, Format, Undecided};
 
 /// Longest record of a tag key as stored, in bytes: every key that a request can ask for fits.
@@ -46,10 +45,8 @@ impl Facts {
 /// Why what is stored of tags is not read. For the log: it repeats nothing of what is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum TagDamage {
-    #[error("it is longer than its bound")]
-    TooLong,
-    #[error("it is of another version, or not the JSON value that is written")]
-    Unreadable,
+    #[error(transparent)]
+    Misread(#[from] Misread),
     #[error("a uid is missing, or is there twice")]
     Uid,
     #[error("it states another name than its key's")]
@@ -105,7 +102,7 @@ impl StoredTagKey {
     /// As stored; an error when it would not be read again.
     pub fn encode(&self) -> Result<Vec<u8>, TagDamage> {
         self.check()?;
-        written(self, MAX_TAG_KEY_RECORD_LEN)
+        Ok(written(self, MAX_TAG_KEY_RECORD_LEN)?)
     }
 
     fn check(&self) -> Result<(), TagDamage> {
@@ -172,7 +169,7 @@ pub fn encode_tags(
         update_time: at,
         updated_by: by.to_owned(),
     };
-    written(&stored, MAX_NODE_TAGS_RECORD_LEN)
+    Ok(written(&stored, MAX_NODE_TAGS_RECORD_LEN)?)
 }
 
 /// A key that is there twice would have two values, and the order of the record would say which
@@ -197,26 +194,4 @@ fn one_of_each(uids: impl Iterator<Item = Uuid>) -> Result<(), TagDamage> {
         }
     }
     Ok(())
-}
-
-/// The record in `value`, of at most `max` bytes, if it is the JSON value that is written for it:
-/// serde alone takes other forms too, such as an array of the fields in their order.
-fn exactly<T: Serialize + DeserializeOwned>(value: &[u8], max: usize) -> Result<T, TagDamage> {
-    if value.len() > max {
-        return Err(TagDamage::TooLong);
-    }
-    let read = || {
-        let record: T = serde_json::from_slice(value).ok()?;
-        let stored: Value = serde_json::from_slice(value).ok()?;
-        (serde_json::to_value(&record).ok()? == stored).then_some(record)
-    };
-    read().ok_or(TagDamage::Unreadable)
-}
-
-fn written(record: &impl Serialize, max: usize) -> Result<Vec<u8>, TagDamage> {
-    let value = serde_json::to_vec(record).map_err(|_| TagDamage::Unreadable)?;
-    if value.len() > max {
-        return Err(TagDamage::TooLong);
-    }
-    Ok(value)
 }

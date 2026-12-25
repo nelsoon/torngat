@@ -458,6 +458,8 @@ impl Plan {
             found.facts.providers.push(Provider { uid, disabled });
         }
         found.roles = rows.next().unwrap_or_default();
+        // There is none: no route makes a deny rule. The change that adds one reads them here (#560).
+        found.facts.rules = Some(Vec::new());
         Ok(found)
     }
 }
