@@ -760,10 +760,12 @@ Only the API writes a type's record; the controller's passes read it, whether it
      Handlers read the principal; the raw key and the token are taken off the request.
   3. *Authorization* (`authorize`): what the route asks of its caller, declared with it in the
      table (`routes::Access`, an argument of `Routes::add`): a permission and where its scope is
-     in the path, or any authenticated caller (`GET /v1/version`), or whoever is signed in there
-     (`SignedIn`: `GET /v1/orgs/{org}/whoami`). A person calls the routes of an organization and of
-     what is in it, and no other. The gate reads what the
-     decision needs (`load.rs`, below) and the evaluator (`torngat_iam::Evaluator`) decides; only
+     in the path, or any authenticated caller (`GET /v1/version`), or whoever is signed in
+     (`SignedIn`; for reads alone): at all (`GET /v1/roles`), or to the organization in the path
+     (`torngat_iam::belongs`: its own users through a provider that is not disabled, and the
+     administrator's key; `GET /v1/orgs/{org}/whoami`, and its custom roles). A person calls the
+     routes of an organization and of what is in it, and no other, so not `GET /v1/roles`. The gate
+     reads what the decision needs (`load.rs`, below) and the evaluator (`torngat_iam::Evaluator`) decides; only
      an allow goes on, a denial is `403`, a read or an evaluation that fails `503`. Then the request is served here or sent to the leader. (A path that does
      not decode gives no scope and no decision: `400` where it is served, else sent on.)
 
@@ -773,7 +775,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   administrator's key everything. A custom method that shares a
   path (`POST {node}:<method>`) has a permission of its own; a suffix the route lists is not part of the scope.
 
-  **Roles** are in the same crate. No user can sign in yet, so in this version they decide for the
+  **Roles** are in the same crate. No program lets a person sign in yet, so in this version they decide for the
   administrator's key alone. A role is a named list of
   permissions; the roles there are (`Catalogue`: `viewer`, `editor`, `admin`, `auditor` on an
   organization, a folder or a project; `platform.viewer`, `platform.admin` on the platform) are a
@@ -915,7 +917,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   that is so only for a user who belongs to it: anyone else is refused `403` whatever is there. At
   most 32 run at once in one program for users and 32 for the administrator's keys, each with 3 s
   from the wait for its turn on. The set has in it the key that the caller's check rested on (for an
-  administrator's key, the list of them); when that is at another revision, the caller is checked
+  administrator's key, the list of them; a person's provider is among those of the organization, and is read once); when that is at another revision, the caller is checked
   again first. For the administrator's key on the platform the gate reads nothing.
   The handler gets an `Authorized`: the caller, and the nodes of the path with their state and the
   revision (or absence) of each state key. A create takes the project it writes in from there
@@ -1167,7 +1169,8 @@ instance's link cleared (one transaction).
   the key sets (`ProviderKeys`): in memory, in the background, each program for itself. A token goes through
   types: `Unverified` (its form), `Signed` (its provider's record and signature), `Identity` (its times,
   subject and groups; `torngat_api::identity::Groups` tells "not stated" from "none"). `Algorithm` is a closed table with a row per algorithm (its name, its keys' type,
-  how such a key is read): ES256, RS256 and ML-DSA-44, 65 and 87. The API's gate makes a
+  how such a key is read): ES256, RS256 and ML-DSA-44, 65 and 87. The CLI uses its form check on a renewed
+  token. The API's gate makes a
   `torngat_iam::Person` of an `Identity` (`crates/apiserver/src/tokens.rs`; no program has it do so
   yet), and `api/src/whoami.rs` is what a caller is told of itself.
   The providers of an organization are read once a second at most before a token's signature is checked

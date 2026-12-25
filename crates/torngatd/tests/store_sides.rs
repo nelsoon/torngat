@@ -3134,6 +3134,13 @@ const API_OFF_LIST: &[(&str, &str, &str, &str, &str)] = &[
         "by the function that names any scope's: the platform is refused before it",
     ),
     (
+        "crates/apiserver/src/tokens.rs",
+        "read",
+        "Tenant",
+        "iam/platform",
+        "by the function that names any scope's: only the providers of the organization in the path are read",
+    ),
+    (
         "crates/apiserver/src/tenancy/delete.rs",
         "clear",
         "Tenant",

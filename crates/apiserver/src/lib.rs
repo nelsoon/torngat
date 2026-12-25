@@ -189,6 +189,9 @@ pub(crate) fn router_for(
     mut state: AppState,
     evaluator: Arc<dyn Evaluator>,
 ) -> Router {
+    if only == Some(routes::Side::Platform) {
+        state.leader = state.leader.for_platform();
+    }
     gated(only, state, evaluator, None)
 }
 
@@ -205,6 +208,7 @@ fn gated(
         table: Arc::new(table),
         evaluator,
         tokens,
+        only,
     };
     routes
         // Unknown paths go through authentication too, so they cannot be used to probe the API.
@@ -222,6 +226,8 @@ pub struct Gate {
     evaluator: Arc<dyn Evaluator>,
     /// `None`: no token is a credential.
     tokens: Option<tokens::SignIn>,
+    /// The side it is the gate of (`None`: of both, in tests), whose organizations alone it lets in.
+    only: Option<routes::Side>,
 }
 
 #[derive(Debug, thiserror::Error)]

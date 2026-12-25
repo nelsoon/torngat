@@ -1045,7 +1045,7 @@ async fn no_tenant_route_shows_an_operator_field() {
     let mut walked = 0;
     for route in table.routes().iter().filter(|r| !platform(r)) {
         let what = format!("{:?} {}", route.verb, route.path);
-        if matches!(route.access, Access::SignedIn { scope: Some(_) }) {
+        if route.path.ends_with("/whoami") {
             // It asks for no permission and reads no object.
             let of_acme = ask(Stored::live(), "", "");
             let at = uri(route.path, &names);
@@ -1104,12 +1104,15 @@ async fn no_tenant_route_shows_an_operator_field() {
             ask.query = query;
         }
         let mut params = route.path.split(['/', ':']).filter(|s| s.starts_with('{'));
-        let last = params.rfind(|p| *p != "{part}").unwrap();
-        let mut elsewhere = names.clone();
-        let nil = Uuid::nil().to_string();
-        elsewhere.insert(last, if last == "{id}" { &nil } else { "none" });
-        let nowhere = uri(route.path, &elsewhere) + method;
-        is_refused(&what, 404, e.send(route, &nowhere, &ask, false).await);
+        if let Some(last) = params.rfind(|p| *p != "{part}") {
+            let mut elsewhere = names.clone();
+            let nil = Uuid::nil().to_string();
+            elsewhere.insert(last, if last == "{id}" { &nil } else { "none" });
+            let nowhere = uri(route.path, &elsewhere) + method;
+            is_refused(&what, 404, e.send(route, &nowhere, &ask, false).await);
+        } else {
+            assert_eq!(route.path, "/v1/roles");
+        }
 
         // What it answers, page by page.
         let first = ask.query.clone();

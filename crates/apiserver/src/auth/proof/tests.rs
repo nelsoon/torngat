@@ -103,7 +103,7 @@ const KNOWN: &[&str] = &[
     // Reads by a function of its own: the caller's key, the state for a decision, the list of keys,
     // the level, the members, whether something is on a node.
     "auth.rs authenticate: to ",
-    "auth.rs belonging: to read",
+    "auth.rs belongs: to read",
     "auth.rs decide: to read",
     "auth.rs signed_in: to check",
     "platform/admin_keys.rs add_key: to read",
@@ -470,12 +470,13 @@ mod stored {
             let put = store.put(state.clone(), now.value, Precondition::None);
             put.await.unwrap();
         };
-        let refusals: [fn() -> ApiError; 5] = [
+        let refusals: [fn() -> ApiError; 6] = [
             || ApiError::Unauthenticated,
             || ApiError::TokenRefused(torngat_oidc::Refusal::SignedOut),
             || ApiError::KeyUnchecked,
             || ApiError::SignInUnchecked,
             || ApiError::PermissionUnchecked,
+            || ApiError::DenyRulesUnreadable,
         ];
         let key = Key::new("platform", ["settings", "images"]).unwrap();
         let stored = async || store.get(&key).await.unwrap();

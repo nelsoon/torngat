@@ -17,7 +17,6 @@
 use std::fmt;
 use std::sync::OnceLock;
 
-use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Extension, FromRequest, Path, Request, State};
 use serde::{Deserialize, Serialize};
@@ -165,13 +164,16 @@ impl Within {
     }
 }
 
-// The keys, each written out from the keyspace on: the scan of what a program may touch
-// (`crates/torngatd/tests/store_sides.rs`) reads them here, and takes one it cannot read for the
-// whole keyspace.
-
-pub(crate) fn providers(org: &Name) -> Result<Prefix, ApiError> {
-    Prefix::new("iam", ["orgs", org.as_str(), "providers"])
-        .map_err(|e| ApiError::Internal(e.to_string()))
+/// Writes `operations` on `conditions`, in what `within` says ([`transact_within`]).
+async fn write_in(
+    within: &Within,
+    conditions: Vec<Condition>,
+    operations: Vec<Operation>,
+) -> Result<Result<u64, StoreError>, ApiError> {
+    match within {
+        Within::Organization(within) => transact_within(within, conditions, operations).await,
+        Within::Platform { by, stops } => state::write(by, *stops, conditions, operations).await,
+    }
 }
 
 /// Writes `value` over what `key` held at `revision`, as [`write_in`] does.
@@ -715,7 +717,7 @@ pub(crate) async fn action(
         } = stop_body(st, req).await?;
         Ok((owner.provider(provider)?, None))
     } else if let Some(provider) = path.strip_suffix(ENABLE) {
-        let sent: EnableIdentityProvider = body(Json::from_request(req, st).await)?;
+        let sent: EnableIdentityProvider = body(axum::Json::from_request(req, st).await)?;
         let etag = sent.etag.ok_or_else(|| {
             ApiError::FailedPrecondition(format!(
                 "{owner}/identityProviders/{path} needs the metadata.etag that the provider was \
@@ -735,11 +737,11 @@ async fn stop_body(st: &AppState, req: Request) -> Result<DisableIdentityProvide
     let mut whole = Request::new(sent);
     *whole.extensions_mut() = head.extensions.clone();
     let sent = Bytes::from_request(whole, st).await;
-    let sent = body(sent.map(Json).map_err(Into::into))?;
+    let sent = body(sent.map(axum::Json).map_err(Into::into))?;
     if sent.is_empty() {
         return Ok(DisableIdentityProvider::default());
     }
-    body(Json::from_request(Request::from_parts(head, sent.into()), st).await)
+    body(axum::Json::from_request(Request::from_parts(head, sent.into()), st).await)
 }
 
 /// Changes `disabled` of the provider `p` and nothing else: enabled if it is still as `start` names

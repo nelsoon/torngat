@@ -260,6 +260,7 @@ impl ApiError {
                 | ApiError::SignInUnchecked
                 | ApiError::SignInRefusedForNow
                 | ApiError::PermissionUnchecked
+                | ApiError::DenyRulesUnreadable
                 | ApiError::NotCleared(_)
                 | ApiError::TooManyInFlight
                 | ApiError::PrincipalInFlight
@@ -275,12 +276,21 @@ impl ApiError {
 
     /// The one entry of the AIP-193 `details`: which bound on the requests served at once
     /// ([`crate::places`]) refused the request, or why the caller's token was, as the `reason` of an
-    /// `ErrorInfo`; or the permission it lacks and the roles that would do ([`torngat_api::iam::PermissionDenied`]).
+    /// `ErrorInfo`, or which role binding gives the same, or that the limits cannot be read; or the
+    /// permission it lacks and the roles that would do ([`torngat_api::iam::PermissionDenied`]); or the
+    /// limits it goes over ([`torngat_api::constraints::ConstraintViolated`]).
     fn detail(&self) -> Option<Value> {
+        let of_request = json!({"place": "request"});
         let (reason, metadata) = match self {
-            ApiError::PrincipalInFlight => ("PRINCIPAL_IN_FLIGHT", json!({"place": "request"})),
-            ApiError::ApiBusy => ("API_BUSY", json!({"place": "request"})),
+            ApiError::PrincipalInFlight => ("PRINCIPAL_IN_FLIGHT", of_request),
+            ApiError::ApiBusy => ("API_BUSY", of_request),
             ApiError::TokenRefused(refusal) => (refusal.public_reason()?, json!({})),
+            ApiError::AlreadyGiven { id: Some(id), .. } => {
+                ("ROLE_ALREADY_GIVEN", json!({"role_binding": id}))
+            }
+            ApiError::AlreadyGiven { id: None, .. } => ("ROLE_ALREADY_GIVEN", json!({})),
+            ApiError::DenyRulesUnreadable => ("DENY_RULES_UNREADABLE", json!({})),
+            ApiError::LimitsUnreadable(_) => ("LIMITS_UNREADABLE", json!({})),
             ApiError::PermissionDenied {
                 permission,
                 resource,

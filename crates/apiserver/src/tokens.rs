@@ -36,9 +36,10 @@ use zeroize::Zeroizing;
 
 use crate::ApiError;
 use crate::answer::Show;
+use crate::auth::Authorized;
 use crate::handlers::{last_segment, now};
-use crate::identity_providers::{providers, whole_record};
-use crate::load::{LOAD_WITHIN, Stamp};
+use crate::identity_providers::whole_record;
+use crate::load::{LOAD_WITHIN, Stamp, given_on};
 use crate::tenancy::{read_state, state_key};
 
 /// Reads of an organization's providers at once in one program, one for each organization. Apart from
@@ -358,7 +359,7 @@ impl SignIn {
 /// The providers of `org` and its state, in one view of the store.
 async fn read(seam: &Seam, org: &Name) -> Result<Providers, ApiError> {
     let of = Scope::Organization { org: org.clone() };
-    let set = ReadSet::new(vec![state_key(&of)?], vec![providers(org)?])?;
+    let set = ReadSet::new(vec![state_key(&of)?], vec![given_on(&of, "providers")?])?;
     let read = seam.read_set(set, Instant::now() + LOAD_WITHIN).await;
     let read = read.map_err(|e| not_read(org, e))?;
     Ok(found(&of, read).unwrap_or_else(|| {
@@ -439,8 +440,11 @@ pub(crate) fn checks(record: &IdentityProvider) -> torngat_oidc::Provider {
 
 /// `GET /v1/orgs/{org}/whoami`: who the request is made as. It needs no role; `404` for an
 /// administrator's key where there is no such organization.
-pub(crate) async fn whoami(Extension(by): Extension<Principal>) -> Show<WhoAmI> {
-    Show(match by {
+pub(crate) async fn whoami(
+    Extension(authorized): Extension<Authorized>,
+) -> Result<Show<WhoAmI>, ApiError> {
+    authorized.there()?;
+    Ok(Show(match authorized.principal().clone() {
         Principal::AdminKey { name, .. } => WhoAmI::AdminKey { name },
         Principal::ServiceAccount { account, .. } => WhoAmI::ServiceAccount {
             name: account.owner.full_name(&account.name),
@@ -458,5 +462,5 @@ pub(crate) async fn whoami(Extension(by): Extension<Principal>) -> Show<WhoAmI> 
             groups_are_names: person.groups_are_names,
             until: person.until,
         },
-    })
+    }))
 }

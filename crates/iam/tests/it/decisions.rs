@@ -5,8 +5,7 @@ use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
     By, Catalogue, Evaluator, Facts, Give, Outcome, Owner, Permission, PersonOwner, Principal,
-    Provider, Roles, Scope, Undecided, User, Who, damaged, decide, is_signed_in, may_give,
-    standing,
+    Provider, Roles, Scope, Undecided, User, Who, belongs, damaged, decide, may_give, standing,
 };
 use torngat_pki::admin::AdminFingerprint;
 
@@ -325,10 +324,8 @@ fn a_platform_person_is_not_an_organization_s() {
 /// is granted has no part in it.
 #[test]
 fn a_person_is_signed_in_only_where_their_provider_is() {
-    let signed_in = |w: &World, who: &Who, on: &Node| {
-        let Who::User(user) = who else { unreachable!() };
-        is_signed_in(&w.facts(on), user)
-    };
+    let signed_in =
+        |w: &World, who: &Who, on: &Node| belongs(&w.facts(on), who, scope(on)).unwrap();
     let customer = ann_of(of_org("acme", 1), CORP);
     let operator = ann_of(PersonOwner::Platform, OPERATORS);
     let w = world();

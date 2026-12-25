@@ -5,8 +5,10 @@ use torngat_oidc::testing::{Answer as Sends, DISCOVERY, Double};
 use torngat_oidc::{ProviderKeys, Record, Unverified};
 use torngat_store::Operation;
 
-use super::custom::give_own;
+use super::custom::{READS as ROLE_READS, give_own};
+use super::custom_routes::{NEW_OPS, OPS, OPS_KEY, ROLES};
 use super::grants::ACME;
+use super::rules::{denied_by, rule_key};
 use super::*;
 use crate::Listener;
 use crate::auth::{Limited, RefusalLimit, Source};
@@ -40,7 +42,7 @@ impl SignedIn {
         let e = Env::new().await;
         let idp = Double::start().await;
         let keys = ProviderKeys::for_tests(idp.names());
-        let app = crate::customers_router(e.st.clone(), keys.clone());
+        let app = customers(&e, &keys);
         let s = Self { e, idp, keys, app };
         s.e.put(IDP_KEY, s.record(&org(), IDP)).await;
         s
@@ -101,9 +103,20 @@ impl SignedIn {
     /// The answer to `token`'s change of the network `n1`, with `meanwhile` between its decision and its
     /// write.
     async fn patch(&self, token: &str, meanwhile: impl AsyncFnOnce()) -> (u16, Value) {
-        let (reached, go) = self.e.store.pause_next_get(at(NETWORK_KEY));
         let body = json!({"labels": {"at": Uuid::now_v7()}});
-        let mut sent = std::pin::pin!(self.send(request("PATCH", NETWORK, token, body)));
+        let req = request("PATCH", NETWORK, token, body);
+        self.write(req, NETWORK_KEY, meanwhile).await
+    }
+
+    /// The answer to `req`, which writes `key`, with `meanwhile` between its decision and its write.
+    async fn write(
+        &self,
+        req: Request<Body>,
+        key: &str,
+        meanwhile: impl AsyncFnOnce(),
+    ) -> (u16, Value) {
+        let (reached, go) = self.e.store.pause_next_get(at(key));
+        let mut sent = std::pin::pin!(self.send(req));
         tokio::select! {
             (status, _, v) = &mut sent => panic!("answered before its write: {status} {v}"),
             reached = reached => reached.unwrap(),
@@ -117,6 +130,13 @@ impl SignedIn {
     async fn end(self) {
         self.e.store.shutdown().await.unwrap();
     }
+}
+
+/// The customers' API of `e`, on the handle that it is to have as a program (#571): whatever it reads
+/// and writes for a person is on its own lists.
+fn customers(e: &Env, keys: &ProviderKeys) -> axum::Router {
+    let state = testing::given_to(crate::routes::Side::Tenant, e.st.clone());
+    crate::customers_router(state, keys.clone())
 }
 
 /// A request from the network, of a connection that proved no key.
@@ -550,6 +570,55 @@ async fn only_the_customers_network_listener_reads_a_token() {
         let answer = app.oneshot(read(Some(Listener::Network))).await.unwrap();
         assert_eq!(answer.status(), 401);
     }
+    s.end().await;
+}
+
+/// #553: a side reads no token for an organization that the other serves, whatever is recorded there:
+/// it answers as to a caller without a credential, and as of a name nobody made, reads no provider
+/// and fetches no keys. The operators' side has nothing to check a token with today; it is held to the
+/// same when given it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_side_reads_no_token_for_an_organization_of_the_other() {
+    use crate::routes::Side;
+    let s = SignedIn::without_keys().await;
+    let system = Name::new("system").unwrap();
+    let system = Scope::Organization { org: system };
+    let record = s.record(&system, IDP);
+    s.e.put("iam/orgs/system/providers/idp", record).await;
+    let ann = s.token("ann");
+    let of = |side, tokens| {
+        let state = testing::given_to(side, s.e.st.clone());
+        crate::gated(Some(side), state, Arc::new(Roles::default()), tokens)
+    };
+    let ask = async |app: &axum::Router, org: &str, token: bool| {
+        let mut req = request("GET", &format!("/v1/orgs/{org}/whoami"), &ann, json!(null));
+        if !token {
+            req.headers_mut().remove(header::AUTHORIZATION);
+        }
+        let (head, body) = app.clone().oneshot(req).await.unwrap().into_parts();
+        let body = to_bytes(body, usize::MAX).await.unwrap();
+        (head.status.as_u16(), format!("{:?}", head.headers), body)
+    };
+    for (side, other_s) in [(Side::Tenant, "system"), (Side::Platform, "acme")] {
+        let tokens = SignIn::new(s.keys.clone());
+        let app = of(side, Some(tokens.clone()));
+        let answer = ask(&app, other_s, true).await;
+        assert_eq!(answer.0, 401, "{side:?}");
+        assert_eq!(answer, ask(&app, other_s, false).await, "{side:?}");
+        assert_eq!(
+            tokens.kept(),
+            0,
+            "{side:?}: the providers of {other_s} were read"
+        );
+        assert_eq!(answer, ask(&app, "none", true).await, "{side:?}");
+    }
+    // As the operators' listeners are today, in the organization that they serve.
+    let app = of(Side::Platform, None);
+    let answer = ask(&app, "system", true).await;
+    assert_eq!(answer.0, 401);
+    assert_eq!(answer, ask(&app, "system", false).await);
+    s.keys.settled().await;
+    assert_eq!(s.idp.requests(), Vec::<String>::new());
     s.end().await;
 }
 
@@ -1195,10 +1264,11 @@ async fn a_person_without_a_role_is_denied_on_every_route_of_an_organization() {
         let uri = named.replace(['{', '}'], "");
         let method = format!("{:?}", route.verb).to_uppercase();
         let (status, _, v) = s.send(request(&method, &uri, &ann, json!({}))).await;
-        let want = if route.path.ends_with("/whoami") {
-            200
-        } else {
-            403
+        let want = match (route.access, route.path.ends_with("/{role}")) {
+            // The organization has no role `role`.
+            (crate::routes::Access::SignedIn { .. }, true) => 404,
+            (crate::routes::Access::SignedIn { .. }, false) => 200,
+            _ => 403,
         };
         assert_eq!(status, want, "{method} {uri}: {v}");
         denied += usize::from(want == 403);

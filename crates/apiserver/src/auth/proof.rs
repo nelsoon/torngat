@@ -324,11 +324,10 @@ impl Authorized {
         self.proof.now().refused
     }
 
-    /// Decides the request again, from the check of its caller on. Any answer but "it may" is the
-    /// request's, and leaves the proof as it was: it fails again.
+    /// Decides the request again, from the check of its caller on, at most [`CAS_RETRIES`] times in
+    /// all. Any answer but "it may" is the request's, and leaves the proof as it was: it fails again.
     pub(crate) async fn decide_again(&self) -> Result<(), ApiError> {
-        let Proof { again, asked, .. } = &self.proof;
-        let (asked_too, gives) = {
+        {
             let mut now = self.proof.now();
             if now.times >= CAS_RETRIES {
                 return Err(ApiError::Aborted(
@@ -337,7 +336,7 @@ impl Authorized {
             }
             now.times += 1;
         }
-        self.afresh().await
+        self.decide_now().await.map_err(|e| self.as_answer(e))
     }
 
     /// Refuses a write by somebody whose token has ended since it was checked.
@@ -360,16 +359,12 @@ impl Authorized {
         e
     }
 
-    /// Decides the request again, from the check of its caller on. Any answer but "it may" is the
-    /// request's, and leaves the proof as it was: it fails again. For who tries a write again, a
-    /// bounded number of times, before what it reads for that.
-    pub(crate) async fn afresh(&self) -> Result<(), ApiError> {
-        self.decide_now().await.map_err(|e| self.as_answer(e))
-    }
-
     async fn decide_now(&self) -> Result<(), ApiError> {
         let Proof { again, asked, .. } = &self.proof;
-        let asked_too = self.proof.now().also.clone();
+        let (asked_too, gives) = {
+            let now = self.proof.now();
+            (now.also.clone(), now.gives.clone())
+        };
         let caller = again.check().await?;
         let check = || again.check();
         let decided =
@@ -563,6 +558,7 @@ pub(super) fn test_gate(st: &AppState) -> Gate {
         state: st.clone(),
         table: Arc::default(),
         evaluator: Arc::new(torngat_iam::Roles::default()),
+        tokens: None,
         only: None,
     }
 }
@@ -594,12 +590,7 @@ impl Authorized {
 /// behind the gate.
 #[cfg(feature = "test-util")]
 pub(crate) async fn let_in(st: &AppState, on: &Scope) -> Result<Authorized, ApiError> {
-    let gate = Gate {
-        state: st.clone(),
-        table: Arc::default(),
-        evaluator: Arc::new(torngat_iam::Roles::default()),
-        tokens: None,
-    };
+    let gate = test_gate(st);
     let key = Some(crate::testing::admin_key().1);
     let again = Again::by(st.clone(), key, KeyCheck::Current);
     let asked = (
@@ -621,23 +612,23 @@ pub(crate) async fn let_in(st: &AppState, on: &Scope) -> Result<Authorized, ApiE
 }
 
 #[cfg(test)]
-pub(crate) fn of(st: &AppState, principal: Principal) -> Authorized {
-    let gate = Gate {
-        state: st.clone(),
-        table: Arc::default(),
-        evaluator: Arc::new(torngat_iam::Roles::default()),
-        tokens: None,
-    };
-    let caller = Caller {
-        principal,
-        checked: None,
-    };
-    let decided = Decided {
-        caller,
-        nodes: Vec::new(),
-    };
-    let asked = (Permission::PlatformNodesUpdate, On::Node(Scope::Platform));
-    Authorized::new(gate, Again::never(), asked, decided)
+impl Authorized {
+    /// The same request, during which `change` happens when it is decided again for the first time:
+    /// after its handler read what its write is conditioned on, and before the write.
+    pub(crate) fn meanwhile(mut self, change: impl Future<Output = ()> + Send + 'static) -> Self {
+        let again = self.proof.again.clone();
+        let change = Arc::new(tokio::sync::Mutex::new(Some(Box::pin(change))));
+        self.proof.again = Again(Arc::new(move || {
+            let (again, change) = (again.clone(), change.clone());
+            Box::pin(async move {
+                if let Some(change) = change.lock().await.take() {
+                    change.await;
+                }
+                again.check().await
+            })
+        }));
+        self
+    }
 }
 
 #[cfg(test)]

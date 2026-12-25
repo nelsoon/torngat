@@ -196,7 +196,7 @@ impl Env {
         let mut create = std::pin::pin!(self.create(kind, within));
         // A create that ends before (the store did not answer in time) never gets there (#139).
         tokio::select! {
-            made = &mut create => panic!("{kind}: ended before its second read: {}", said(made)),
+            made = &mut create => panic!("{kind}: ended before it was decided again: {}", said(made)),
             r = tokio::time::timeout(REACHED_WITHIN, reached) => {
                 r.expect("the second read of the keys").unwrap();
             }
