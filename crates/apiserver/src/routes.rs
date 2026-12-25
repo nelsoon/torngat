@@ -1936,6 +1936,8 @@ mod tests {
                 answer: Answer::Shown,
                 query: &[],
                 handler: "",
+                refuses_others: false,
+                output: "",
             })
         };
         let organization = Access::needs(ScopeFrom::Organization, MOVE);
@@ -1975,6 +1977,8 @@ mod tests {
                 answer: Answer::Shown,
                 query: &[],
                 handler: "",
+                refuses_others: false,
+                output: "",
             };
             assert_eq!(route.credential(), want, "{scope:?}");
         }

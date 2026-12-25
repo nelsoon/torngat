@@ -1196,6 +1196,8 @@ mod tests {
             group,
             access: Access::AnyCaller,
             handler: "",
+            refuses_others: false,
+            output: "",
             answer: crate::routes::Answer::Shown,
             query: &[],
         };
@@ -2450,6 +2452,8 @@ mod tests {
                 answer: routes::Answer::Shown,
                 query: &[],
                 handler: "",
+                refuses_others: false,
+                output: "",
             };
             let credential = whoami.credential();
             assert_eq!(credential, routes::Credential::TenantOrAdministrator);
