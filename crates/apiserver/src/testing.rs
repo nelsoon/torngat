@@ -360,23 +360,31 @@ pub fn hold_network_places(places: &crate::places::Places) -> Vec<crate::places:
 
 /// [`state`], its handle the second form (#144 S2-5d): the seam's client of a server, on a socket
 /// in a temporary directory, of the first form's handle on `store` (no operation of its own). The
-/// server stops when the [`torngat_seam::testing::OverSocket`] is dropped.
+/// server stops when the [`torngat_seam::testing::OverSocket`] is dropped. That handle is of
+/// `side`'s caller, so only the routes of `side` work on the state.
 pub async fn state_over_socket(
+    side: Side,
     store: &Store,
     dir: &Path,
 ) -> (AppState, torngat_seam::testing::OverSocket) {
-    state_over_socket_of(store, dir, torngat_seam::Seam::serving(store.clone(), None)).await
+    state_over_socket_of(
+        side,
+        store,
+        dir,
+        torngat_seam::Seam::serving(store.clone(), None),
+    )
+    .await
 }
 
-/// [`state_over_socket`], the server's handle `here` (one on `store`), as the operators' caller's:
-/// the tests that use it are of the operators' routes.
+/// [`state_over_socket`], the server's handle `here` (one on `store`), as `side`'s caller's.
 pub async fn state_over_socket_of(
+    side: Side,
     store: &Store,
     dir: &Path,
     here: torngat_seam::Seam,
 ) -> (AppState, torngat_seam::testing::OverSocket) {
     let over = torngat_seam::testing::over_socket(
-        here.of_caller(Caller::Platform),
+        here.of_caller(caller_of(side)),
         Arc::new(torngat_seam::testing::LeaderReads(store.clone())),
         Arc::new(|_| None),
         cluster(),

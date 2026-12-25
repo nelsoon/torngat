@@ -1965,7 +1965,8 @@ mod tests {
         over: bool,
     ) -> (AppState, Option<torngat_seam::testing::OverSocket>) {
         if over {
-            let (st, s) = crate::testing::state_over_socket(store, dir).await;
+            let (st, s) =
+                crate::testing::state_over_socket(crate::routes::Side::Platform, store, dir).await;
             (st, Some(s))
         } else {
             (
@@ -2115,7 +2116,13 @@ mod tests {
         if let Some(go) = held {
             here = here.with_held_make_controller(go);
         }
-        let (st, over) = crate::testing::state_over_socket_of(&store, dir.path(), here).await;
+        let (st, over) = crate::testing::state_over_socket_of(
+            crate::routes::Side::Platform,
+            &store,
+            dir.path(),
+            here,
+        )
+        .await;
         let n1 = Name::new("n1").unwrap();
         let now = OffsetDateTime::now_utc();
         let id = torngat_members::create(
@@ -2260,7 +2267,9 @@ mod tests {
     async fn a_lost_answer_of_another_member_operation_is_unavailable_at_once() {
         let dir = tempfile::TempDir::new().unwrap();
         let store = race_env(dir.path(), serde_json::json!(["standby-controller"])).await;
-        let (st, over) = crate::testing::state_over_socket(&store, dir.path()).await;
+        let (st, over) =
+            crate::testing::state_over_socket(crate::routes::Side::Platform, &store, dir.path())
+                .await;
         over.seam.client().unwrap().lose_answers(1);
         let answer = follow_roles(&st, &Name::new("n1").unwrap(), None).await;
         assert!(

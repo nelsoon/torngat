@@ -10,6 +10,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use torngat_apiserver::routes::Side;
 use torngat_apiserver::testing;
 use torngat_store::{Key, Precondition, Store};
 use tower::ServiceExt;
@@ -283,7 +284,7 @@ async fn a_page_shows_each_node_as_its_own_read_does() {
     let all = nodes.map(|(n, _)| n);
     same_as_alone(&e.app, &all).await;
     let dir = TempDir::new().unwrap();
-    let (st, over) = testing::state_over_socket(&e.store, dir.path()).await;
+    let (st, over) = testing::state_over_socket(Side::Platform, &e.store, dir.path()).await;
     same_as_alone(&testing::both_sides(st), &all).await;
     drop(over);
     e.store.shutdown().await.unwrap();
