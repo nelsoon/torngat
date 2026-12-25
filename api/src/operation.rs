@@ -13,6 +13,7 @@ use crate::Scope;
 /// built again, so that no field of it is lost (`non_exhaustive`: no other crate can write it as a
 /// literal).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct Operation {
     /// Server-set. A UUID version 7: ids sort by the time they were made.
@@ -35,6 +36,7 @@ pub struct Operation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_uid: Option<Uuid>,
     /// Server-set. When it was first recorded.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -42,6 +44,7 @@ pub struct Operation {
     )]
     pub create_time: Option<OffsetDateTime>,
     /// Server-set. When it became done.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -54,6 +57,7 @@ pub struct Operation {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OperationError {
     pub code: String,
     pub message: String,

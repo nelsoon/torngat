@@ -9,6 +9,7 @@ use crate::node::Role;
 
 /// Body of `GET` and `PUT /v1/platform/settings/tpm`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct TpmSettings {
     /// Only attested TPM-held node keys may join.
@@ -17,6 +18,7 @@ pub struct TpmSettings {
 
 /// Answer of `GET /v1/platform/settings/level` (and of the `PUT`): the cluster level.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct LevelSettings {
     /// The release every member of the store's Raft group runs, `year.release` (for example
@@ -28,6 +30,7 @@ pub struct LevelSettings {
 
 /// Body of `PUT /v1/platform/settings/level`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct LevelHold {
     /// Keep the level from rising (`true`), or let it rise again (`false`).
@@ -41,6 +44,7 @@ pub const MAX_BOOT_SIGNERS: usize = 64;
 /// and the Secure Boot certificates accepted, each as the SHA-256 of its DER encoding (64
 /// lowercase hex digits).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct BootSettings {
     /// A node must prove, at join, that it booted with Secure Boot on through components accepted
@@ -126,6 +130,7 @@ impl BootSettings {
 /// `{"version":1,"streams":"leader"}` or `"voters"`. Absent, `leader`. A value of another
 /// version or shape is refused ([`NodeStreams::decode`]), never read as something else.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct NodeStreams {
     /// [`NodeStreams::VERSION`].
@@ -135,6 +140,7 @@ pub struct NodeStreams {
 
 /// Which controllers serve nodes their `Sync` stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum StreamsFrom {
     /// The leader only, as before 7d.
@@ -170,6 +176,7 @@ impl NodeStreams {
 /// Body of `GET` and `PUT /v1/platform/settings/nodestreams` (#144 7d): where nodes take their
 /// `Sync` stream. What is stored is [`NodeStreams`]; its format version is not part of this body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct NodeStreamsSettings {
     pub streams: StreamsFrom,
@@ -212,6 +219,7 @@ pub struct NodeWrites {
 /// What the node write budget does with a node that has no write left (#158). Read from a string
 /// only (`"count"`, `"enforce"`): the derive would also read `{"count":null}`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BudgetMode {
     /// Serves it and counts it.
@@ -381,6 +389,7 @@ fn not_null<'de, T: Deserialize<'de>, D: serde::Deserializer<'de>>(
 /// effect, each value the stored one or the default, and `defaults`, the names of those that are
 /// the default (left out of the setting, so that they follow the release's).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct NodeWritesSettings {
     pub writes_per_second: u32,
@@ -411,12 +420,17 @@ impl NodeWritesSettings {
 /// left out is the default (and follows the release's); `null` is refused, as is `defaults` or
 /// the format version (the server's). Read from a JSON object only, each field once.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(deny_unknown_fields))]
 pub struct NodeWritesChange {
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "u32", default))]
     pub writes_per_second: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "u32", default))]
     pub burst: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(feature = "schema", schemars(with = "BudgetMode", default))]
     pub mode: Option<BudgetMode>,
     /// The setting's version, as `GET` gives it. Sent, the change is made only if the setting has
     /// not changed since (`409` otherwise); left out, it is made whatever.
@@ -525,6 +539,7 @@ pub fn new_node_roles(roles: &BTreeSet<Role>) -> Result<(), String> {
 /// Body of `GET` and `PUT /v1/platform/settings/newnodes` (#167): the roles a new node receives
 /// at its join. What is stored is [`NewNodes`]; its format version is not part of this body.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct NewNodesSettings {
     pub roles: BTreeSet<Role>,
@@ -548,6 +563,7 @@ fn default_max_image_gib() -> u64 {
 
 /// Body of `GET` and `PUT /v1/platform/settings/images`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ImageSettings {
     /// Largest download, and largest disk, of an image.

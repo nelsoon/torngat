@@ -58,6 +58,7 @@ pub enum DenyRuleError {
 /// Of a user or a group the provider's uid and the identifier count, of a service account its uid:
 /// one deleted and made again under its name is another, which the rule does not name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DenyPrincipal {
     /// Braces, as serde lets a variant without them take any field.
@@ -74,6 +75,7 @@ pub enum DenyPrincipal {
 
 /// Permissions by one name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionSet {
     /// Whatever does more than get or list, a console among them; but for deleting a deny rule, which no
@@ -83,6 +85,8 @@ pub enum PermissionSet {
 
 /// What a request asks of a deny rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "DenyRuleSpec"))]
 #[serde(deny_unknown_fields)]
 pub struct NewDenyRuleSpec {
     pub principals: Vec<DenyPrincipal>,
@@ -98,6 +102,7 @@ pub struct NewDenyRuleSpec {
 
 /// Body of a `POST` on an organization's `denyRules`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CreateDenyRuleRequest {
     /// The organization itself, or a project of it.
@@ -166,6 +171,7 @@ impl NewDenyRuleSpec {
 /// What the server says of a deny rule beside what was asked. Of one that cannot be used
 /// ([`DenyRuleState::Unreadable`]) only the name and the etag are there.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DenyRuleMeta {
     /// In paths too, and in the refusals it makes. Not always a [`crate::Name`], when it is no rule
     /// that this server made.
@@ -180,6 +186,7 @@ pub struct DenyRuleMeta {
     /// The uid the node had when the rule was made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_uid: Option<Uuid>,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -193,6 +200,8 @@ pub struct DenyRuleMeta {
 
 /// Whether a deny rule holds anything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(transform = crate::schema::open))]
 #[serde(rename_all = "snake_case")]
 pub enum DenyRuleState {
     Active,
@@ -203,12 +212,14 @@ pub enum DenyRuleState {
     /// organization is refused all that a rule can deny.
     Unreadable,
     /// Any word this version does not know, one of a later release: in an answer alone.
+    #[cfg_attr(feature = "schema", schemars(skip))]
     #[serde(other)]
     Other,
 }
 
 /// Computed when a rule is read, never stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DenyRuleStatus {
     /// Absent while what it is on cannot be read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -217,6 +228,7 @@ pub struct DenyRuleStatus {
 
 /// A deny rule as an answer shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DenyRule {
     pub metadata: DenyRuleMeta,
     /// With the uids that the server set.

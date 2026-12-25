@@ -184,6 +184,8 @@ impl<T: Shown> Shown for List<T> {}
 
 /// One page of a list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "{T}List"))]
 pub struct List<T> {
     pub items: Vec<T>,
     /// Given back as `page_token`, it asks for the next page. Absent on the last one.
@@ -193,6 +195,7 @@ pub struct List<T> {
 
 /// What has arrived of an image that is uploaded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Upload {
     pub parts: Vec<UploadPart>,
     /// The upload is complete and matches its checksum.
@@ -201,6 +204,7 @@ pub struct Upload {
 
 /// A part of an upload, as it arrived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct UploadPart {
     pub part: u32,
     pub bytes: u64,
@@ -209,6 +213,7 @@ pub struct UploadPart {
 /// The answer of a delete that also removes what the object leaves behind: `{}` once nothing is
 /// left of it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Deleted {
     /// The object is deleted, but what it left is not all removed yet: what to do about it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -218,6 +223,7 @@ pub struct Deleted {
 /// A freeze on an organization or a project, as the customer reads it: with its reason, without who
 /// made it nor the operator's note.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FreezeView {
     pub organization: Name,
     /// Absent when the whole organization is frozen.
@@ -233,6 +239,7 @@ pub struct FreezeView {
     pub deletes: FreezeDeletes,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         with = "time::serde::rfc3339::option",
@@ -280,6 +287,7 @@ impl From<Freeze> for FreezeView {
 
 /// The answer of a call that has nothing to say: `{}`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Empty {}
 
 /// An object as a tenant reads it. Only the views named below are [`Shown`], not every `St`.
@@ -318,6 +326,7 @@ impl<S, St, V: From<St>> From<Object<S, St>> for View<S, V> {
 
 /// [`ObjectMeta`] without the cell, which is how the platform is divided.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ViewMeta {
     pub name: Name,
     pub scope: Scope,
@@ -330,12 +339,14 @@ pub struct ViewMeta {
     pub generation: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<Etag>,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         with = "time::serde::rfc3339::option"
     )]
     pub create_time: Option<OffsetDateTime>,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -343,6 +354,7 @@ pub struct ViewMeta {
     )]
     pub update_time: Option<OffsetDateTime>,
     /// Present while a delete is in progress.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -380,6 +392,7 @@ impl From<ObjectMeta> for ViewMeta {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InstanceStatusView {
     #[serde(default)]
     pub phase: InstancePhase,
@@ -421,6 +434,7 @@ impl From<InstanceStatus> for InstanceStatusView {
 
 /// What an interface got.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InterfaceStatusView {
     pub network: Name,
     /// The network's uid: a network made again with the same name is another one.
@@ -448,6 +462,7 @@ impl From<InterfaceStatus> for InterfaceStatusView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct VolumeStatusView {
     #[serde(default)]
     pub phase: VolumePhase,
@@ -500,6 +515,7 @@ impl From<VolumeStatus> for VolumeStatusView {
 
 /// What a volume was made for, by the platform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 pub enum VolumeOwnerView {
     /// An instance's boot disk.
@@ -533,6 +549,7 @@ impl From<VolumeOwner> for VolumeOwnerView {
 
 /// The image that a volume is filled from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FillView {
     /// The image's uid.
     pub image: Uuid,
@@ -550,6 +567,7 @@ impl From<Fill> for FillView {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ImageStatusView {
     #[serde(default)]
     pub phase: ImagePhase,
@@ -567,6 +585,7 @@ pub struct ImageStatusView {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub uploaded: bool,
     /// When the import last moved on.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -601,6 +620,7 @@ impl From<ImageStatus> for ImageStatusView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct NetworkStatusView {
     /// Addresses given out, to an instance's uid. Of a private network only: a provider network's
     /// are not in the status of the projects' networks on it.
@@ -620,6 +640,7 @@ impl From<NetworkStatus> for NetworkStatusView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OrganizationStatusView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<TenancyPhase>,
@@ -633,6 +654,7 @@ impl From<OrganizationStatus> for OrganizationStatusView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FolderStatusView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<TenancyPhase>,
@@ -650,6 +672,7 @@ impl From<FolderStatus> for FolderStatusView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ProjectStatusView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<TenancyPhase>,
@@ -667,11 +690,13 @@ impl From<ProjectStatus> for ProjectStatusView {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IdentityProviderStatusView {
     /// Goes up by one each time the keys held of the provider are thrown away.
     #[serde(default)]
     pub keys_generation: u64,
     /// When it last went up.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub keys_time: Option<OffsetDateTime>,
 }

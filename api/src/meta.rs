@@ -14,6 +14,7 @@ use crate::name::{Name, Scope};
 /// token of the cluster, in quotes. An etag of another cluster (one restored since), and the
 /// plain number etags were before the token, are refused as stale.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(transparent)]
 pub struct Etag(pub String);
 
@@ -21,6 +22,7 @@ pub struct Etag(pub String);
 /// can be introduced later without rewriting resource identity; a region with a single cell uses
 /// [`Cell::DEFAULT`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(transparent)]
 pub struct Cell(pub Name);
 
@@ -40,6 +42,7 @@ impl Cell {
 /// Metadata common to all objects. Fields marked *server-set* are filled by the platform:
 /// they are refused at a create, and at an update when they are not what the object has.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ObjectMeta {
     pub name: Name,
     pub scope: Scope,
@@ -59,6 +62,7 @@ pub struct ObjectMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<Etag>,
     /// Server-set.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -66,6 +70,7 @@ pub struct ObjectMeta {
     )]
     pub create_time: Option<OffsetDateTime>,
     /// Server-set.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -73,6 +78,7 @@ pub struct ObjectMeta {
     )]
     pub update_time: Option<OffsetDateTime>,
     /// Server-set. Present while a delete is in progress (finalizers pending).
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

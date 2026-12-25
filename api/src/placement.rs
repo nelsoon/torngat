@@ -15,6 +15,7 @@ use crate::storage::{PoolRef, Volume, VolumePhase};
 use crate::{Name, ObjectMeta, Scope};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PlacedKind {
     Instance,
@@ -24,6 +25,8 @@ pub enum PlacedKind {
 
 /// An object, by where it is. What its kind does not have, or it does not have yet, is left out.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "Placed{P}"))]
 pub struct Placed<P> {
     pub kind: PlacedKind,
     /// Absent on what is the platform's, as `project`.

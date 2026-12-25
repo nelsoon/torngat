@@ -134,6 +134,8 @@ impl fmt::Display for RoleName {
 
 /// Who a custom role belongs to. A predefined role has no owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(transform = crate::schema::open))]
 #[serde(rename_all = "snake_case")]
 pub enum RoleOwner {
     /// The organization of the node the role is granted on, never another.
@@ -145,6 +147,7 @@ pub enum RoleOwner {
     ///
     /// The word itself is not kept: written again it would be `other`. So a record that holds it
     /// is never written again.
+    #[cfg_attr(feature = "schema", schemars(skip))]
     Other,
 }
 
@@ -184,6 +187,8 @@ pub fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
 /// Where a role is granted. Not a [`crate::Scope`], which says where a resource lives: nothing
 /// lives in a folder, but a role can be granted on one.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "GrantNode"))]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Node {
     /// Braces, as serde lets a variant without them take any field.
@@ -203,6 +208,7 @@ pub enum Node {
 
 /// The kind of a [`Node`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum NodeKind {
     Platform,
@@ -247,6 +253,7 @@ impl fmt::Display for Node {
 /// Who a role is granted to. A kind that is not known is refused: a stored binding with one does not
 /// decode, and gives nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Principal {
     User(Identity),
@@ -257,12 +264,14 @@ pub enum Principal {
 
 /// A user or a group of an identity provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Identity {
     /// The provider's name when the role was granted. Shown, and never used to decide.
     pub provider: Name,
     /// Server-set, and refused in a request: the uid of the provider's record. A provider deleted
     /// and made again under its name is another one, and gets none of the first one's roles.
+    #[cfg_attr(feature = "schema", schemars(with = "Uuid"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -276,6 +285,7 @@ pub struct Identity {
 
 /// A service account, as a role binding names it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AccountRef {
     /// Whose account it is. Never left out: a name alone could be the organization's account or a
@@ -285,6 +295,7 @@ pub struct AccountRef {
     pub account: Name,
     /// Server-set, and refused in a request: the account's uid. An account deleted and made again
     /// under its name is another one, and gets none of the first one's roles.
+    #[cfg_attr(feature = "schema", schemars(with = "Uuid"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -296,6 +307,7 @@ pub struct AccountRef {
 /// Who a service account belongs to. It names the organization in full, so that it means the same
 /// wherever it is read.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AccountOwner {
     /// Braces, as serde lets a variant without them take any field.
@@ -347,9 +359,11 @@ impl AccountOwner {
 /// What a role binding says, in an answer. In a request it is [`NewRoleBindingSpec`], which has the
 /// same fields and takes no other.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RoleBindingSpec {
     pub role: RoleName,
     /// Whose role it is; absent for a predefined role.
+    #[cfg_attr(feature = "schema", schemars(with = "RoleOwner"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -357,6 +371,7 @@ pub struct RoleBindingSpec {
     )]
     pub role_owner: Option<RoleOwner>,
     /// The uid of a custom role; absent for a predefined one.
+    #[cfg_attr(feature = "schema", schemars(with = "Uuid"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -370,10 +385,12 @@ pub struct RoleBindingSpec {
 /// misspelt `role_owner` would ask for the predefined role of the name, and one of a later release
 /// could narrow what the binding gives.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct NewRoleBindingSpec {
     pub role: RoleName,
     /// Whose role it is. Left out for a predefined role, and then no other role is meant.
+    #[cfg_attr(feature = "schema", schemars(with = "RoleOwner"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -383,6 +400,7 @@ pub struct NewRoleBindingSpec {
     /// Server-set, and refused in a request: the uid of a custom role, absent for a predefined one.
     /// A role deleted and made again under its name is another one, and gets none of the first
     /// one's bindings.
+    #[cfg_attr(feature = "schema", schemars(with = "Uuid"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -400,6 +418,7 @@ pub fn valid_principal_id(id: &str) -> bool {
 
 /// Body of a `POST` on a node's `roleBindings`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CreateRoleBindingRequest {
     pub spec: NewRoleBindingSpec,
@@ -445,6 +464,8 @@ impl CreateRoleBindingRequest {
 
 /// How a role binding was made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(transform = crate::schema::open))]
 #[serde(rename_all = "snake_case")]
 pub enum Origin {
     /// By someone who holds the role there.
@@ -457,12 +478,14 @@ pub enum Origin {
     Recovery,
     /// Any word this version does not know, one of a later release: in an answer alone.
     #[serde(other)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
     Other,
 }
 
 /// What the server says of a role binding. All of it is server-set. Of one that cannot be read
 /// ([`NotApplied::Unreadable`]) there is only the id, which revokes it, and the node it is on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RoleBindingMeta {
     /// The binding's id, in paths too. Never used again. A UUID in every binding that the server
     /// makes; of one that cannot be read, whatever is in its place, which revokes it all the same.
@@ -472,6 +495,7 @@ pub struct RoleBindingMeta {
     /// name is another one, where the binding gives nothing. Absent on the platform.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_uid: Option<Uuid>,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -488,6 +512,8 @@ pub struct RoleBindingMeta {
 
 /// Why a role binding gives nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(transform = crate::schema::open))]
 #[serde(rename_all = "snake_case")]
 pub enum NotApplied {
     /// What is stored is not a role binding that this server writes.
@@ -511,11 +537,13 @@ pub enum NotApplied {
     ProviderDisabled,
     /// Any word this version does not know, one of a later release: in an answer alone.
     #[serde(other)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
     Other,
 }
 
 /// Computed when a role binding is read, never stored.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RoleBindingStatus {
     /// Whether the binding gives its role now; absent where it was not computed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -533,6 +561,7 @@ pub struct RoleBindingStatus {
 /// read gives nothing, and is shown without its `spec`, to be revoked by its id. What denies is
 /// never a field of this type.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RoleBinding {
     pub metadata: RoleBindingMeta,
     /// Absent when what is stored cannot be read; the status then says so.
@@ -544,6 +573,7 @@ pub struct RoleBinding {
 
 /// Answer to `GET .../policy`: the role bindings that count on a node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Policy {
     pub node: Node,
     /// Changes with every change of the node's own bindings, and not with what `status` says of them:
@@ -574,6 +604,7 @@ pub enum RoleError {
 
 /// Body of a `POST` that makes a custom role. Its name and its owner are in the address.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CreateRoleRequest {
     #[serde(default)]
@@ -596,14 +627,17 @@ impl CreateRoleRequest {
 /// is taken neither for that nor for an empty value. The other fields of a [`Role`] may be sent as
 /// the role has them: they change nothing, and refuse the change if they are not.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct UpdateRoleRequest {
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "present"
     )]
     pub title: Option<String>,
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -611,6 +645,7 @@ pub struct UpdateRoleRequest {
     )]
     pub description: Option<String>,
     /// The whole new list: a permission that is not in it is taken out.
+    #[cfg_attr(feature = "schema", schemars(with = "Vec<String>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -618,6 +653,7 @@ pub struct UpdateRoleRequest {
     )]
     pub permissions: Option<Vec<String>>,
     /// Refuses the change when the role is no longer the one this etag was read with.
+    #[cfg_attr(feature = "schema", schemars(with = "Etag"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -670,6 +706,8 @@ pub fn validate_role_permissions<'a>(
 
 /// A role, predefined or custom.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "IamRole"))]
 pub struct Role {
     pub name: RoleName,
     /// Absent for a predefined role, as is all that says who made it and when.
@@ -691,6 +729,7 @@ pub struct Role {
     /// those are refused when a role is made or changed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inactive_permissions: Vec<String>,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -699,6 +738,7 @@ pub struct Role {
     pub create_time: Option<OffsetDateTime>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -719,6 +759,7 @@ pub struct Role {
 /// The `details` of a `403 PERMISSION_DENIED`: what was refused, and which roles would do. It says
 /// nothing of whether the resource exists, and names no binding and no other principal.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PermissionDenied {
     /// The custom roles that do, of the organization or the platform the node is in, at most
     /// [`MAX_CUSTOM_ROLES_NAMED`]. Left out for a caller who does not belong to it.
@@ -749,6 +790,7 @@ pub const MAX_DENY_RULES_NAMED: usize = 4;
 
 /// What the server says of a service account. All of it is server-set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ServiceAccountMeta {
     pub name: Name,
     pub owner: AccountOwner,
@@ -759,6 +801,7 @@ pub struct ServiceAccountMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<Uuid>,
     pub etag: Etag,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -771,6 +814,7 @@ pub struct ServiceAccountMeta {
 
 /// What a client says of a service account.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ServiceAccountSpec {
     /// None of its keys works while it is set.
@@ -781,20 +825,24 @@ pub struct ServiceAccountSpec {
 /// A key of a service account: its holder is the account. Torngat has the fingerprint of the public
 /// key and nothing else of it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ServiceAccountKey {
     /// The key's name, unique among the account's.
     pub name: Name,
     /// As [`crate::admin::AdminKeyEntry::fingerprint`].
     pub fingerprint: String,
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
     #[serde(with = "time::serde::rfc3339")]
     pub create_time: OffsetDateTime,
     /// It works until then, and every key has an end.
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
     #[serde(with = "time::serde::rfc3339")]
     pub expire_time: OffsetDateTime,
     pub created_by: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ServiceAccountStatus {
     /// At most [`MAX_ACCOUNT_KEYS`].
     #[serde(default)]
@@ -808,6 +856,7 @@ pub struct ServiceAccountStatus {
 /// An identity for a program, granted roles as a person is. Not an [`crate::Object`]: it can belong
 /// to an organization or to the platform.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ServiceAccount {
     pub metadata: ServiceAccountMeta,
     /// Absent when what is stored cannot be read.
@@ -819,6 +868,7 @@ pub struct ServiceAccount {
 
 /// Body of a `POST` that makes a service account.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CreateServiceAccountRequest {
     #[serde(default)]
@@ -828,12 +878,14 @@ pub struct CreateServiceAccountRequest {
 /// Body of a `POST` that adds a key to a service account. The key is made where it is used: no
 /// certificate and no private key is ever sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CreateServiceAccountKeyRequest {
     pub name: Name,
     /// As [`crate::admin::AdminKeyEntry::fingerprint`]; the server checks its form.
     pub fingerprint: String,
     /// Left out: [`DEFAULT_ACCOUNT_KEY_LIFETIME`] from now.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

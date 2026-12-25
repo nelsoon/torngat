@@ -65,6 +65,7 @@ pub type IdentityProvider = Object<IdentityProviderSpec, IdentityProviderStatus>
 
 /// The claim of a token that names a person. Two, and neither is one a person can edit.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum SubjectClaim {
     #[default]
@@ -76,6 +77,7 @@ pub enum SubjectClaim {
 
 /// A signature algorithm of tokens, by its name in a token's `alg`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub enum TokenAlgorithm {
     #[serde(rename = "ES256")]
     Es256,
@@ -91,6 +93,7 @@ pub enum TokenAlgorithm {
 
 /// It holds no secret: Torngat has none of its own at any provider.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IdentityProviderSpec {
     /// The provider's address, compared with a token's `iss` byte for byte. Never changes.
     pub issuer: String,
@@ -119,6 +122,7 @@ pub struct IdentityProviderSpec {
     pub max_token_age_seconds: u32,
     /// Tokens issued before it, by the provider's clock, are refused: everybody signs in again. The
     /// server refuses to set it more than 120 seconds ahead of its own clock.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub tokens_not_before: Option<OffsetDateTime>,
     /// Every token of the provider is refused, and nothing is fetched. Each change of it throws
@@ -241,6 +245,7 @@ impl IdentityProviderSpec {
 /// `ABORTED`. While no controller leads, or the store does not answer, it is not made, or not known to
 /// be: send it again.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DisableIdentityProvider {
     /// The caller knows that they may lock themselves out. Taken and not asked for yet, as nobody
@@ -251,6 +256,7 @@ pub struct DisableIdentityProvider {
 
 /// The body of `POST .../identityProviders/{provider}:enable`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct EnableIdentityProvider {
     /// `metadata.etag` as the provider was read. Without it the request is refused: one that comes
@@ -261,6 +267,7 @@ pub struct EnableIdentityProvider {
 
 /// Server-set.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IdentityProviderStatus {
     /// Goes up by one each time the keys held are thrown away: a change of `ca`, of `disabled` or
     /// of the spec's `keys_generation`. Keys are used only under the number they were fetched for.
@@ -268,6 +275,7 @@ pub struct IdentityProviderStatus {
     pub keys_generation: u64,
     /// When it last went up. It does at most once a minute, but for a change that leaves the
     /// provider disabled.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub keys_time: Option<OffsetDateTime>,
 }
@@ -276,6 +284,7 @@ pub struct IdentityProviderStatus {
 /// never the same as none: a rule about a group cannot tell whether the person is in it. In JSON
 /// `null`, or the list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 pub enum Groups {
     /// The provider's record names no claim to read them from, or the token has no such claim.

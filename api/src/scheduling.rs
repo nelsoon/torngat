@@ -13,6 +13,7 @@ use crate::node::DeviceKind;
 pub type ResourceClaim = Object<ResourceClaimSpec, ResourceClaimStatus>;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ResourceClaimSpec {
     pub requests: Vec<DeviceRequest>,
     /// Topology constraints across requests.
@@ -21,6 +22,7 @@ pub struct ResourceClaimSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DeviceRequest {
     /// Name of this request within the claim, referenced by constraints.
     pub name: crate::Name,
@@ -32,6 +34,7 @@ pub struct DeviceRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Constraint {
     /// All listed requests must be satisfied from the same NUMA node.
@@ -96,15 +99,18 @@ impl ResourceClaimSpec {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ResourceClaimStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allocation: Option<Allocation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Allocation {
     pub node: crate::Name,
     /// (request name, device id) pairs.
+    #[cfg_attr(feature = "schema", schemars(with = "Vec<crate::schema::NameAndId>"))]
     pub devices: Vec<(crate::Name, String)>,
 }
 

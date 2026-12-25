@@ -392,8 +392,10 @@ mod tests {
         // `Distinct`, `Error`, `Known` and `Value` are of the reader of a change. `Flat` is a change
         // too, whose free part is what the server sets, compared with the object. `Gone` holds none:
         // it is a tag that was deleted, and `Value` one of its kinds.
+        // `Check` and `Invalid` are of the checker of values against schemas, for tests only.
         let known = [
-            "Distinct", "Error", "Flat", "Gone", "Known", "Sent", "Stored", "Value",
+            "Check", "Distinct", "Error", "Flat", "Gone", "Invalid", "Known", "Sent", "Stored",
+            "Value",
         ];
         assert_eq!(found, known);
     }

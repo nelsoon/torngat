@@ -8,6 +8,7 @@ use crate::Name;
 /// One administrator key. Body of `POST /v1/platform/adminKeys`, and an entry of
 /// [`AdminKeyList`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AdminKeyEntry {
     /// The key's name, unique among the keys.
@@ -20,6 +21,7 @@ pub struct AdminKeyEntry {
 /// Answer of `GET`, `POST` and `DELETE` on the administrator keys: every key kept after the
 /// request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct AdminKeyList {
     pub keys: Vec<AdminKeyEntry>,
@@ -28,6 +30,7 @@ pub struct AdminKeyList {
 /// Query of `DELETE /v1/platform/adminKeys/{name}`. The server refuses what is in the query beside this
 /// and the parameters that every request may have.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RemoveAdminKey {
     /// When given, the key is removed only if the one under that name has this fingerprint
     /// (`409` otherwise): another key put under the same name since it was read stays.

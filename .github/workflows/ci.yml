@@ -109,6 +109,8 @@ jobs:
       - run: scripts/ci-mtimes.sh restore
       - run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
       - run: cargo clippy -p torngatd --no-default-features --locked -- -D warnings
+      # After a build: it asks cargo about crates that must be on the machine.
+      - run: scripts/test-no-schemas.sh
       - run: cargo test --workspace --all-features --locked --doc
   # Compiles the test programs once, for every partition. Same setup and cache entry as `lint` and
   # `save` (same prefix); it restores the cache and writes none. The archive goes to the run's

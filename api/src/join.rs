@@ -15,6 +15,7 @@ pub const MAX_DESCRIPTION: usize = 256;
 
 /// Body of `POST /v1/platform/joinTokens`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CreateJoinTokenRequest {
     /// Only a node with this name may use the token.
@@ -74,6 +75,7 @@ fn ttl(ttl_seconds: Option<u64>) -> time::Duration {
 /// a certificate for the key it is enrolled with, also once its certificate has expired. Its
 /// lifetime is a join token's (same default and bounds).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CreateRenewalTokenRequest {
     /// Lifetime; defaults to [`DEFAULT_TTL_SECONDS`].
@@ -94,10 +96,13 @@ impl CreateRenewalTokenRequest {
 /// The answer to `POST /v1/platform/nodes/{node}:renewalToken`. Only the token's hash is stored:
 /// it is shown this once. A node has at most one: making another replaces it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RenewalTokenInfo {
     pub node: Name,
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
     #[serde(with = "time::serde::rfc3339")]
     pub create_time: OffsetDateTime,
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
     #[serde(with = "time::serde::rfc3339")]
     pub expire_time: OffsetDateTime,
     /// The full token text to pass to `torngatd renew` (in a file).
@@ -107,13 +112,16 @@ pub struct RenewalTokenInfo {
 /// A join token as the API shows it. The secret is never stored, so `token` is only present in
 /// the response to the create call.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct JoinTokenInfo {
     /// Token id (16 hex digits); the resource is `platform/joinTokens/{name}`.
     pub name: String,
     pub node: Option<Name>,
     pub description: String,
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
     #[serde(with = "time::serde::rfc3339")]
     pub create_time: OffsetDateTime,
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
     #[serde(with = "time::serde::rfc3339")]
     pub expire_time: OffsetDateTime,
     #[serde(default, skip_serializing_if = "Option::is_none")]

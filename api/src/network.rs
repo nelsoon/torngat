@@ -11,6 +11,7 @@ use crate::meta::Object;
 pub type NetworkInterface = Object<NetworkInterfaceSpec, NetworkInterfaceStatus>;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Binding {
     /// Overlay (OVN), full features.
@@ -41,6 +42,7 @@ impl Binding {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct NetworkInterfaceSpec {
     pub network: crate::Name,
     #[serde(default)]
@@ -50,6 +52,7 @@ pub struct NetworkInterfaceSpec {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct NetworkInterfaceStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mac_address: Option<String>,
@@ -98,6 +101,7 @@ pub enum NetworkError {
 
 /// What a host network carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum TrafficRole {
     /// Nodes and controllers among themselves.
@@ -113,6 +117,7 @@ pub type HostNetwork = Object<HostNetworkSpec, HostNetworkStatus>;
 
 /// A node's uplink and what goes over it. Made by the operator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct HostNetworkSpec {
     pub node: crate::Name,
     /// The interface (NIC or bond) on the node.
@@ -167,6 +172,7 @@ impl HostNetworkSpec {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct HostNetworkStatus {
     /// The unique id of the node `spec.node` names (#181), server-set: copied from that node's
     /// record when the host network is created, kept by every later write of the status, never
@@ -281,6 +287,7 @@ impl<'de> Deserialize<'de> for Cidr {
 /// Whether an address pool reaches outside the operator's networks. Not inferred from the range:
 /// an edge site's external pool may be private addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PoolScope {
     External,
@@ -289,6 +296,7 @@ pub enum PoolScope {
 
 /// Addresses that instances (and the node's NAT) get on a provider network.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IpPool {
     pub scope: PoolScope,
     pub cidr: Cidr,
@@ -321,6 +329,7 @@ pub type ProviderNetwork = Object<ProviderNetworkSpec, NetworkStatus>;
 /// A network outside the platform, reached on a physnet: instances get an address of it directly.
 /// Made by the operator.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ProviderNetworkSpec {
     pub physnet: crate::Name,
     /// On the host networks of the physnet; none: untagged.
@@ -341,6 +350,7 @@ pub struct ProviderNetworkSpec {
 
 /// A node's address on the egress provider network: private networks' traffic leaves from it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct NodeEgress {
     pub network: crate::Name,
     pub ip: Ipv4Addr,
@@ -373,6 +383,7 @@ impl ProviderNetworkSpec {
 /// What a node is told of networks: its host networks, and the networks and provider networks
 /// its instances are on, with the egress provider networks.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct NodeNetworks {
     #[serde(default)]
     pub host_networks: Vec<HostNetwork>,
@@ -389,6 +400,7 @@ pub type Network = Object<NetworkSpec, NetworkStatus>;
 
 /// A project's network.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum NetworkSpec {
     /// Its own addresses, on the node only; out through the node's NAT, nothing comes in.
@@ -415,6 +427,7 @@ impl NetworkSpec {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct NetworkStatus {
     /// Addresses given out, to an instance's uid (a provider network's also to a node, for its NAT).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -425,12 +438,14 @@ pub struct NetworkStatus {
 
 /// An instance's interface: on a network of its project.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InterfaceRef {
     pub network: crate::Name,
 }
 
 /// What an interface got.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InterfaceStatus {
     pub network: crate::Name,
     /// The network's uid: a network made again with the same name is another one.

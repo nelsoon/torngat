@@ -260,6 +260,22 @@ than the protocol number's (`no_operation_answers_failed_precondition_as_a_statu
 The store's write-budget measurement (writes/s of a single fsyncing replica) is an example, not a
 test: `cargo run -p torngat-store --example write_budget --release` (optional `STORM_WRITES=n`).
 
+## Schemas of the API's types
+
+Every type of `api/` that is read or written as JSON has a schema, with the feature `schema`
+(`cargo test -p torngat-api --all-features schema`). The tests are `api/src/schema/tests.rs`:
+values made from each schema are read by the type and written back, then changed at one place at a
+time (a field more or less, `null`, another type, a number past its bound), and the reader and the
+schema must agree on each. Where they may differ is one function there, `may_differ`.
+
+A new type: derive `schemars::JsonSchema` beside `serde`'s and add its name to `described!`, or to
+`NOT_DESCRIBED` when no client sends or reads it; `every_type_is_described` names one that is in
+neither. A time takes `schemars(with = "crate::schema::Time")`, an enum with `#[serde(other)]`
+takes `schemars(transform = crate::schema::open)`, and a type with a `Deserialize` of its own needs
+a schema by hand and its values in `what_a_name_s_reader_refuses_its_schema_refuses`.
+`crate::validate` checks a value against a schema with the keywords the description uses, and
+fails on any other.
+
 ## Tests cited by docs/SECURITY-NOTES.md
 
 Each sub-point (the leaf bullet) of `docs/SECURITY-NOTES.md` names the test that enforces it after
