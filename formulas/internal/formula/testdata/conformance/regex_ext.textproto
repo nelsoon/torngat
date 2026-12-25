@@ -1,0 +1,340 @@
+# proto-file: ../../../proto/cel/expr/conformance/test/simple.proto
+# proto-message: cel.expr.conformance.test.SimpleTestFile
+
+name: "regex_ext"
+description: "Tests for the regex extension library."
+
+# regex.extract(string, string) -> optional_type(string)
+# Returns the first match (or first capturing group if present) wrapped in
+# optional.of(...), or optional.none() when no match is found.
+section: {
+  name: "extract"
+  description: "regex.extract: since version 0"
+  test: {
+    name: "full_match"
+    expr: "regex.extract('hello world', 'hello .*') == optional.of('hello world')"
+  }
+  test: {
+    name: "capture_group"
+    expr: "regex.extract('hello world', 'hello (.*)') == optional.of('world')"
+  }
+  test: {
+    name: "named_capture_group"
+    expr: "regex.extract('id:12345', r'id:(?P<id>\\d+)') == optional.of('12345')"
+  }
+  test: {
+    name: "non_capturing_group"
+    expr: "regex.extract('item:a1', r'(?:item:|topic:)([a-z]\\d)') == optional.of('a1')"
+  }
+  test: {
+    name: "no_match"
+    expr: "regex.extract('hello world', 'goodbye (.*)') == optional.none()"
+  }
+  test: {
+    name: "multiple_capturing_groups_error"
+    expr: "regex.extract('abc', '(a)(b)')"
+    eval_error: {
+      errors: {
+        message: "regular expression has more than one capturing group"
+      }
+    }
+  }
+  test: {
+    name: "invalid_regex_error"
+    expr: "regex.extract('foo', 'fo(o+)(abc')"
+    eval_error: {
+      errors: {
+        message: "invalid regular expression"
+      }
+    }
+  }
+}
+
+# regex.extractAll(string, string) -> list(string)
+# Returns all non-overlapping matches (or first capturing group if present).
+section: {
+  name: "extractAll"
+  description: "regex.extractAll: since version 0"
+  test: {
+    name: "no_match"
+    expr: "regex.extractAll('id:123, id:456', 'xyz') == []"
+  }
+  test: {
+    name: "full_match"
+    expr: "regex.extractAll('id:123, id:456', r'id:\\d+') == ['id:123', 'id:456']"
+  }
+  test: {
+    name: "capture_group"
+    expr: "regex.extractAll('Files: f_1.txt, f_2.csv', r'f_(\\d+)') == ['1', '2']"
+  }
+  test: {
+    name: "non_overlapping"
+    expr: "regex.extractAll('banananana', '(ana)') == ['ana', 'ana']"
+  }
+  test: {
+    name: "empty_capture_group_skipped"
+    expr: "regex.extractAll('val=a, val=, val=c', 'val=([^,]*)') == ['a', 'c']"
+  }
+  test: {
+    name: "start_anchor"
+    expr: "regex.extractAll('aa', '^a') == ['a']"
+  }
+  test: {
+    name: "word_boundary_anchor"
+    expr: "regex.extractAll('hello', r'\\b\\w') == ['h']"
+  }
+  test: {
+    name: "utf8_zero_length_capture"
+    expr: "regex.extractAll('a😀b', '(b*)') == ['b']"
+  }
+  test: {
+    name: "end_anchor_zero_length_capture"
+    expr: "regex.extractAll('abc', '($)') == []"
+  }
+  test: {
+    name: "multiple_capturing_groups_error"
+    expr: "regex.extractAll('abc', '(a)(b)')"
+    eval_error: {
+      errors: {
+        message: "regular expression has more than one capturing group"
+      }
+    }
+  }
+  test: {
+    name: "invalid_regex_error"
+    expr: "regex.extractAll('foo bar', '[a-z')"
+    eval_error: {
+      errors: {
+        message: "invalid regular expression"
+      }
+    }
+  }
+}
+
+# regex.replace(string, string, string) -> string
+# Replaces all non-overlapping matches of the regex in the target string.
+section: {
+  name: "replace"
+  description: "regex.replace (3-arg): since version 0"
+  test: {
+    name: "basic"
+    expr: "regex.replace('hello world hello', 'hello', 'hi')"
+    value: { string_value: "hi world hi" }
+  }
+  test: {
+    name: "no_match"
+    expr: "regex.replace('hello world', 'xyz', 'hi')"
+    value: { string_value: "hello world" }
+  }
+  test: {
+    name: "non_overlapping"
+    expr: "regex.replace('banana', 'ana', 'x')"
+    value: { string_value: "bxna" }
+  }
+  test: {
+    name: "capture_groups"
+    expr: "regex.replace('foo bar', '(fo)o (ba)r', r'\\2 \\1')"
+    value: { string_value: "ba fo" }
+  }
+  test: {
+    name: "whole_match_backreference"
+    expr: "regex.replace('foo bar baz', r'\\w+', r'(\\0)')"
+    value: { string_value: "(foo) (bar) (baz)" }
+  }
+  test: {
+    name: "named_capture_groups_by_number"
+    expr: "regex.replace('User: Alice, Age: 30', r'User: (?P<name>\\w+), Age: (?P<age>\\d+)', r'\\1 (\\2)')"
+    value: { string_value: "Alice (30)" }
+  }
+  test: {
+    name: "literal_dollar_not_interpolated"
+    expr: "regex.replace('User: Alice, Age: 30', r'User: (?P<name>\\w+), Age: (?P<age>\\d+)', '${name} is ${age} years old')"
+    value: { string_value: "${name} is ${age} years old" }
+  }
+  test: {
+    name: "escaped_backslash"
+    expr: "regex.replace('abc def', '(abc)', r'\\\\2')"
+    value: { string_value: "\\2 def" }
+  }
+  test: {
+    name: "unmatched_optional_capture_group"
+    expr: "regex.replace('ac', 'a(b)?c', r'[\\1]')"
+    value: { string_value: "[]" }
+  }
+  test: {
+    name: "empty_target"
+    expr: "regex.replace('', 'a', 'b')"
+    value: { string_value: "" }
+  }
+  test: {
+    name: "start_anchor"
+    expr: "regex.replace('abc', '^', 'start_')"
+    value: { string_value: "start_abc" }
+  }
+  test: {
+    name: "end_anchor"
+    expr: "regex.replace('abc', '$', '_end')"
+    value: { string_value: "abc_end" }
+  }
+  test: {
+    name: "word_boundary"
+    expr: "regex.replace('a-b', r'\\b', '|')"
+    value: { string_value: "|a|-|b|" }
+  }
+  test: {
+    name: "unicode"
+    expr: "regex.replace('hello ☃', '☃', '❄')"
+    value: { string_value: "hello ❄" }
+  }
+  test: {
+    name: "invalid_regex_error"
+    expr: "regex.replace('foo bar', '[a-z', 'a')"
+    eval_error: {
+      errors: {
+        message: "invalid regular expression"
+      }
+    }
+  }
+  test: {
+    name: "invalid_replacement_group_error"
+    expr: "regex.replace('test', '(t)', r'\\2')"
+    eval_error: {
+      errors: {
+        message: "invalid replacement string"
+      }
+    }
+  }
+  test: {
+    name: "invalid_replacement_escape_error"
+    expr: "regex.replace('test', '(t)', r'\\a')"
+    eval_error: {
+      errors: {
+        message: "invalid replacement string"
+      }
+    }
+  }
+  test: {
+    name: "invalid_replacement_trailing_backslash_error"
+    expr: "regex.replace('test', '(t)', '\\\\')"
+    eval_error: {
+      errors: {
+        message: "invalid replacement string"
+      }
+    }
+  }
+}
+
+# regex.replace(string, string, string, int) -> string
+# Replaces up to count non-overlapping matches (all matches when count < 0).
+section: {
+  name: "replace_count"
+  description: "regex.replace (4-arg): since version 0"
+  test: {
+    name: "count_zero"
+    expr: "regex.replace('banana', 'a', 'x', 0)"
+    value: { string_value: "banana" }
+  }
+  test: {
+    name: "count_two"
+    expr: "regex.replace('banana', 'a', 'x', 2)"
+    value: { string_value: "bxnxna" }
+  }
+  test: {
+    name: "count_negative_one"
+    expr: "regex.replace('banana', 'a', 'x', -1)"
+    value: { string_value: "bxnxnx" }
+  }
+  test: {
+    name: "count_max_int64"
+    expr: "regex.replace('foofoo', 'foo', 'bar', 9223372036854775807)"
+    value: { string_value: "barbar" }
+  }
+  test: {
+    name: "capture_groups_count_one"
+    expr: "regex.replace('cat-dog dog-cat cat-dog', '(cat)-(dog)', r'\\2-\\1', 1)"
+    value: { string_value: "dog-cat dog-cat cat-dog" }
+  }
+  test: {
+    name: "more_than_nine_capture_groups"
+    expr: "regex.replace('1234567890', '(1)(2)(3)(4)(5)(6)(7)(8)(9)(0)', r'\\1-\\9-X', 1)"
+    value: { string_value: "1-9-X" }
+  }
+  test: {
+    name: "zero_length_count_two"
+    expr: "regex.replace('abc', 'x*', 'Z', 2)"
+    value: { string_value: "ZaZbc" }
+  }
+  test: {
+    name: "zero_length_count_max_int64"
+    expr: "regex.replace('abc', 'x*', 'Z', 9223372036854775807)"
+    value: { string_value: "ZaZbZcZ" }
+  }
+  test: {
+    name: "zero_length_count_min_int64"
+    expr: "regex.replace('abc', 'x*', 'Z', -9223372036854775808)"
+    value: { string_value: "ZaZbZcZ" }
+  }
+  test: {
+    name: "zero_length_empty_target_max_int64"
+    expr: "regex.replace('', 'x*', 'Z', 9223372036854775807)"
+    value: { string_value: "Z" }
+  }
+  test: {
+    name: "non_empty_then_empty_match_middle"
+    expr: "regex.replace('abc', 'b*', 'Z', 10)"
+    value: { string_value: "ZaZcZ" }
+  }
+  test: {
+    name: "non_empty_then_empty_match_end"
+    expr: "regex.replace('abc', 'c?$', 'Z', 10)"
+    value: { string_value: "abZ" }
+  }
+  test: {
+    name: "start_anchor_non_empty"
+    expr: "regex.replace('aa', '^a', 'X', 10)"
+    value: { string_value: "Xa" }
+  }
+  test: {
+    name: "end_anchor"
+    expr: "regex.replace('abc', '$', '_end', 2)"
+    value: { string_value: "abc_end" }
+  }
+  test: {
+    name: "word_boundary_limited"
+    expr: "regex.replace('a-b', r'\\b', '|', 2)"
+    value: { string_value: "|a|-b" }
+  }
+  test: {
+    name: "word_boundary_non_empty"
+    expr: "regex.replace('hello', r'\\b\\w', 'X', 10)"
+    value: { string_value: "Xello" }
+  }
+  test: {
+    name: "utf8_emoji_zero_length_max_int64"
+    expr: "regex.replace('a😀b', 'x*', 'Z', 9223372036854775807)"
+    value: { string_value: "ZaZ😀ZbZ" }
+  }
+  test: {
+    name: "utf8_accented_zero_length_limited"
+    expr: "regex.replace('héllo', 'x*', '-', 3)"
+    value: { string_value: "-h-é-llo" }
+  }
+  test: {
+    name: "invalid_regex_error"
+    expr: "regex.replace('foo bar', '[a-z', 'a', 1)"
+    eval_error: {
+      errors: {
+        message: "invalid regular expression"
+      }
+    }
+  }
+  test: {
+    name: "invalid_replacement_error"
+    expr: "regex.replace('test', '(t)', r'\\2', 1)"
+    eval_error: {
+      errors: {
+        message: "invalid replacement string"
+      }
+    }
+  }
+}

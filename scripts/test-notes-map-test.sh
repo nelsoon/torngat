@@ -30,6 +30,16 @@ mod tests {
 }
 EOF
 : >"$t/scripts/test-good.sh"
+mkdir -p "$t/formulas/internal/x" "$t/formulas/vendor/y"
+printf 'package x\n\nfunc TestGood(t *testing.T) {\n}\n\n// func TestCommented(t *testing.T) {\n\nfunc FuzzGood(f *testing.F) {\n}\n' \
+  >"$t/formulas/internal/x/x_test.go"
+printf 'package y\n\nfunc TestVendored(t *testing.T) {\n}\n' >"$t/formulas/vendor/y/y_test.go"
+for d in _off .off testdata; do
+  mkdir -p "$t/formulas/internal/$d"
+  printf 'package z\n\nfunc TestLeftOut(t *testing.T) {\n}\n' >"$t/formulas/internal/$d/z_test.go"
+done
+printf 'package x\n\nfunc TestLeftOut(t *testing.T) {\n}\n' >"$t/formulas/internal/x/_y_test.go"
+echo 'module m' >"$t/formulas/go.mod"
 
 pass=0 fail=0
 # check EXPECT_RC LABEL OUTPUT_PATTERN NOTES_TEXT [FLAG]
@@ -53,6 +63,26 @@ check 1 'a cited test that does not exist fails and is named' 'MISSING +line 2: 
 check 1 'a cited path that does not exist fails' 'MISSING +line 2: `scripts/gone.sh`' \
   '- **e**
   - Rule. Tested by `scripts/gone.sh`.'
+check 0 'cited Go tests that exist pass' '2 names checked, 0 missing' \
+  '- **e**
+  - Rule. Tests: `TestGood`, `FuzzGood`.'
+check 1 'a cited Go test that does not exist fails' 'MISSING +line 2: `TestGone`' \
+  '- **e**
+  - Rule. Tests: `TestGood`, `TestGone`.'
+check 1 'a commented-out Go test is none' 'MISSING +line 2: `TestCommented`' \
+  '- **e**
+  - Rule. Test: `TestCommented`.'
+check 1 'a Go test of a vendored module is none' 'MISSING +line 2: `TestVendored`' \
+  '- **e**
+  - Rule. Test: `TestVendored`.'
+check 1 'a Go test where Go does not look is none' 'MISSING +line 2: `TestLeftOut`' \
+  '- **e**
+  - Rule. Test: `TestLeftOut`.'
+echo 'module n' >"$t/formulas/internal/x/go.mod"
+check 1 'a module inside formulas/ fails' 'a module inside formulas/.*internal/x/go\.mod' \
+  '- **e**
+  - Rule. Test: `TestGood`.'
+rm "$t/formulas/internal/x/go.mod"
 check 1 'an unmarked sub-point fails' 'UNMARKED +line 3: +- Rule two' \
   '- **e**
   - Rule one. Test: `a_good_test`.

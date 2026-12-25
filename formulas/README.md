@@ -1,0 +1,38 @@
+# Formula program
+
+`torngat-formulas` checks and runs the formulas in CEL that customers write (#561), for the API and
+over a local socket (AGPL-3.0-or-later; `vendor/` has its own licences). docs/ARCHITECTURE.md says
+where it stands, docs/SECURITY-NOTES.md what it must hold.
+
+- `views/`: what a formula can read, made by a test of `api/`. Not edited by hand.
+- `internal/formula`: the allowed part of the language, its bounds, the check and the run.
+- `internal/wire`: the program's side of the protocol of `crates/formula-client`.
+- `internal/serve`: connections, turns and time.
+- `cmd/torngat-formulas`: the program.
+
+## Work on it
+
+Go is the version in `go.mod`. Nothing is fetched: every module is in `vendor/`.
+
+    cd formulas
+    export GOTOOLCHAIN=local GOPROXY=off GOFLAGS=-mod=vendor CGO_ENABLED=0
+    go test ./...
+    go build -trimpath -buildvcs=false ./cmd/torngat-formulas
+
+    TORNGAT_FORMULAS=100000 go test ./internal/formula -run TwoEvaluators -v   # more formulas
+    TORNGAT_SEED=1 go test ./internal/formula -run TwoEvaluators -v            # the same again
+    go test ./internal/formula -run '^$' -fuzz FuzzFormula -fuzztime 1m
+    go test ./internal/serve -run '^$' -fuzz FuzzFrame -fuzztime 1m
+    CGO_ENABLED=1 go test -race ./internal/serve                               # needs a C compiler
+
+## Rules
+
+- **The language** is the list in `internal/formula/language.go`. It is a contract: a part is only
+  ever added, it is standard CEL, and it comes with vectors. cel-go's own extensions stay out.
+- **Vectors** (`internal/formula/testdata/vectors/`) are only added, in a new file, and name no
+  implementation. A case that the fuzzer finds becomes one.
+- **Another version of cel-go** has a pull request of its own: `go.mod`, `vendor/` and the name in
+  `internal/formula/formula.go`. It changes no vector and no number in `conformance-answered.json`. If
+  one would change, the owner decides: stored formulas would mean something else.
+- **What cel-go does and the language does not say:** the smallest whole number `% -1` is an
+  overflow; `[1, 2,]` is a list; an index past the end of a list fails as `other`, not `missing_key`.
