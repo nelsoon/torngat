@@ -312,6 +312,8 @@ of its reads, lists, creates and changes:
 - `torngat` now waits and tries once more when every controller answered such a `429`.
 - A request must send its data within 30 seconds; a part of an image may take longer, but not stop for 30 seconds.
   Otherwise it is ended with `408 DEADLINE_EXCEEDED`, and nothing was done. Before, there was no limit.
+- At most 25 creates of one key, account or person wait for their turn at once; one more is answered `503 UNAVAILABLE`
+  with `Retry-After: 1`, and nothing was done.
 - **Scripts that send more than 128 requests at once with one key** must send fewer, or try again after a `429`.
 
 ## A volume type that an instance waits for is not deleted

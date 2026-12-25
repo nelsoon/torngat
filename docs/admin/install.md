@@ -222,6 +222,9 @@ again after a second. The message says which limit it was, and a program can rea
 - A place kept for you means that your request is taken, not that it is fast: the member list, the removal of a node or
   a role, and reads of a project can still wait behind other requests.
 - `torngat version` is always answered, so it still tells you that a controller is up.
+- New instances, volumes, images and networks of all customers may have to wait a moment for their turn. At most 25
+  creates of one key, account or person wait at once. One more is answered `503 UNAVAILABLE` with `Retry-After: 1`,
+  `nothing new can be made at this moment: this request did nothing, retry`: send it again after a second.
 - A create or a node removal whose client went away goes on to its end, and counts until then.
 - A request whose data stops coming for 30 seconds is ended with `408 DEADLINE_EXCEEDED`, and so is one, other than a
   part of an image, whose data takes more than 30 seconds in all. Nothing was done; its connection is closed.
@@ -230,8 +233,8 @@ again after a second. The message says which limit it was, and a program can rea
 - The limits are per controller and cannot be changed. The controller that leads serves nearly all requests.
 - When requests were refused, or more than half of a limit was in use, the controller's log says so once a minute, in a
   line `API requests at once` for each API (`side`): the most requests at once in all (`peak`) and of one key
-  (`peak_of_one_key`), how many were refused (`refused_busy`, `refused_one_key`), and the three keys refused most,
-  with their fingerprints.
+  (`peak_of_one_key`), how many were refused (`refused_busy`, `refused_one_key`, and `refused_wait_for_uid` for creates
+  past the 25 that may wait), and the three keys refused most, with their fingerprints.
 
 ### Connections from one address
 

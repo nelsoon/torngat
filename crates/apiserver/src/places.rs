@@ -16,6 +16,9 @@
 //! every caller is one, an administrator key); the rest, shared. A principal has at most
 //! [`MAX_PER_PRINCIPAL`] from the network; on the loopback listener it has no bound of its own.
 //!
+//! Of the creates that have a place, at most [`MAX_WAIT_FOR_UID`] of one principal wait for a uid at
+//! once ([`Places::wait_for_uid`], #571): all customers wait for one in the same line.
+//!
 //! Each program counts for itself, in memory: the two listeners of a side share one [`Places`]
 //! through [`crate::AppState`], the operators' side has its own ([`Places::operators`]), nothing is
 //! stored, a new leader starts at zero.
@@ -53,6 +56,11 @@ pub const MAX_PER_PRINCIPAL: u32 = 128;
 pub const OPERATORS_MAX_REQUESTS: u32 = 128;
 pub const OPERATORS_LOOPBACK_RESERVE: u32 = 32;
 pub const OPERATORS_MAX_PER_PRINCIPAL: u32 = 64;
+/// Creates of one principal that wait for a uid at once, from both listeners of the customers' side
+/// together: half a second of the line that all customers' creates wait in
+/// ([`torngat_seam::bounds::UIDS_A_SECOND`]), so one principal delays the others by no more. A
+/// starting judgement, as the others.
+pub const MAX_WAIT_FOR_UID: u32 = 25;
 /// How often what was held back is logged, at most ([`Places::log_every_minute`]).
 pub const LOG_EVERY: Duration = Duration::from_secs(60);
 
@@ -68,6 +76,8 @@ struct Bounds {
     /// Of the platform's reserve.
     key_reserve: u32,
     per_principal: u32,
+    /// Creates of one principal that wait for a uid.
+    wait_for_uid: u32,
 }
 
 impl Default for Bounds {
@@ -79,6 +89,7 @@ impl Default for Bounds {
             platform_reserve: PLATFORM_RESERVE,
             key_reserve: KEY_RESERVE,
             per_principal: MAX_PER_PRINCIPAL,
+            wait_for_uid: MAX_WAIT_FOR_UID,
         }
     }
 }
@@ -93,6 +104,8 @@ impl Bounds {
             platform_reserve: KEY_RESERVE,
             key_reserve: KEY_RESERVE,
             per_principal: OPERATORS_MAX_PER_PRINCIPAL,
+            // None is refused: this side makes its uids itself and waits in no line.
+            wait_for_uid: OPERATORS_MAX_REQUESTS,
         }
     }
 }
@@ -156,6 +169,9 @@ struct State {
     /// Requests from the network being served, per principal: none at zero, so never more entries
     /// than places.
     by_key: HashMap<Caller, u32>,
+    /// Creates that wait for a uid, per principal: none at zero, and each has a place, so never more
+    /// entries than places.
+    for_uid: HashMap<Caller, u32>,
     minute: Minute,
     /// The requests refused since the last line for want of a permission: not one line each.
     denied: Refused,
@@ -177,6 +193,16 @@ impl State {
     }
 }
 
+/// One less for `key`: none is kept at zero.
+fn one_less(counts: &mut HashMap<Caller, u32>, key: &Caller) {
+    if let Some(n) = counts.get_mut(key) {
+        *n -= 1;
+        if *n == 0 {
+            counts.remove(key);
+        }
+    }
+}
+
 /// What happened since the last [`Summary`].
 #[derive(Debug, Default)]
 struct Minute {
@@ -186,6 +212,7 @@ struct Minute {
     /// Requests refused, by reason.
     busy: u64,
     over_own: u64,
+    over_uids: u64,
     refused: Refused,
 }
 
@@ -235,6 +262,7 @@ struct Summary {
     peak_of_one: u32,
     busy: u64,
     over_own: u64,
+    over_uids: u64,
     /// The three principals refused most, the most first: label, who, refusals.
     most_refused: Vec<(String, Caller, u64)>,
 }
@@ -272,6 +300,7 @@ impl Places {
                 shared: bounds.total.saturating_sub(reserved),
                 platform: bounds.platform_reserve,
                 by_key: HashMap::new(),
+                for_uid: HashMap::new(),
                 minute: Minute::default(),
                 denied: Refused::default(),
             }),
@@ -339,6 +368,27 @@ impl Places {
         })
     }
 
+    /// Counts a create of `principal` as waiting for a uid until what this returns is dropped; or
+    /// `503`, as when no uid is given, and nothing counted. Asked with the request's place held, and
+    /// it waits for nothing itself, so no two requests wait for each other.
+    pub(crate) fn wait_for_uid(&self, principal: &Principal) -> Result<WaitsForUid, ApiError> {
+        let key = Caller::from(principal);
+        let bounds = &self.0.bounds;
+        let mut st = self.lock();
+        let own = st.for_uid.get(&key).copied().unwrap_or(0);
+        if own >= bounds.wait_for_uid {
+            st.minute.over_uids += 1;
+            st.minute.refused.add(bounds, principal);
+            return Err(ApiError::NoUid);
+        }
+        st.for_uid.insert(key.clone(), own + 1);
+        drop(st);
+        Ok(WaitsForUid {
+            places: self.clone(),
+            key,
+        })
+    }
+
     /// The places taken: by requests being served, and by tasks that outlived theirs.
     #[cfg(test)]
     fn in_flight(&self) -> u32 {
@@ -358,7 +408,7 @@ impl Places {
             };
             std::mem::replace(&mut st.minute, from_now)
         };
-        let worth = last.busy + last.over_own > 0
+        let worth = last.busy + last.over_own + last.over_uids > 0
             || last.peak > bounds.total / 2
             || last.peak_of_one > bounds.per_principal / 2;
         worth.then(|| Summary {
@@ -366,6 +416,7 @@ impl Places {
             peak_of_one: last.peak_of_one,
             busy: last.busy,
             over_own: last.over_own,
+            over_uids: last.over_uids,
             most_refused: last.refused.most(),
         })
     }
@@ -409,6 +460,7 @@ impl Places {
                     of_one_key = self.0.bounds.per_principal,
                     refused_busy = s.busy,
                     refused_one_key = s.over_own,
+                    refused_wait_for_uid = s.over_uids,
                     most_refused = in_words(&s.most_refused),
                     "API requests at once"
                 );
@@ -431,14 +483,24 @@ impl Drop for Held {
     fn drop(&mut self) {
         let mut st = self.places.lock();
         *st.free(self.part) += 1;
-        if let Some(key) = &self.counted
-            && let Some(n) = st.by_key.get_mut(key)
-        {
-            *n -= 1;
-            if *n == 0 {
-                st.by_key.remove(key);
-            }
+        if let Some(key) = &self.counted {
+            one_less(&mut st.by_key, key);
         }
+    }
+}
+
+/// A create that waits for a uid ([`Places::wait_for_uid`]), no longer counted when this is dropped:
+/// it got one, or none, or was cut.
+#[derive(Debug)]
+#[must_use]
+pub(crate) struct WaitsForUid {
+    places: Places,
+    key: Caller,
+}
+
+impl Drop for WaitsForUid {
+    fn drop(&mut self) {
+        one_less(&mut self.places.lock().for_uid, &self.key);
     }
 }
 

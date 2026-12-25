@@ -15,6 +15,7 @@ const SMALL: Bounds = Bounds {
     platform_reserve: 1,
     key_reserve: 0,
     per_principal: 2,
+    wait_for_uid: 1,
 };
 /// [`free`] of [`SMALL`] with nothing taken.
 const ALL_FREE: (u32, u32, u32, usize) = (1, 4, 1, 0);
@@ -52,6 +53,7 @@ fn the_bounds_are_pinned() {
             platform_reserve: 32,
             key_reserve: 16,
             per_principal: 128,
+            wait_for_uid: 25,
         }
     );
     assert_eq!(
@@ -63,6 +65,7 @@ fn the_bounds_are_pinned() {
             platform_reserve: 16,
             key_reserve: 16,
             per_principal: 64,
+            wait_for_uid: 128,
         }
     );
     let both = MAX_REQUESTS + OPERATORS_MAX_REQUESTS;
@@ -257,6 +260,7 @@ fn the_minute_s_summary_says_what_was_held_back_and_only_then() {
             peak_of_one: 2,
             busy: 6,
             over_own: 4,
+            over_uids: 0,
             most_refused: vec![said(4, 4), said(1, 3), said(3, 2)],
         }
     );
@@ -505,3 +509,5 @@ async fn a_minute_with_denials_is_logged_once() {
 }
 #[cfg(feature = "test-util")]
 mod gate;
+#[cfg(feature = "test-util")]
+mod uids;

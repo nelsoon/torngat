@@ -180,7 +180,7 @@ pub(crate) async fn create_requested(
     request: RequestId,
 ) -> Result<Volume, ApiError> {
     let make = |uid| create_or_find(&st, &within, &n, &input, request.clone(), uid);
-    with_new_uid(&st, make).await
+    with_new_uid(&st, within.by.principal(), make).await
 }
 
 /// [`create_requested`], the volume made with `uid` if this attempt makes it.

@@ -253,7 +253,7 @@ impl Kind {
         S: Serialize + Asks + Clone,
         So: Serialize + Default,
     {
-        with_new_uid(st, |uid| {
+        with_new_uid(st, by.principal(), |uid| {
             let (object, input) = ((n.clone(), uid.uid()), input.clone());
             async move {
                 let made = self.create_then(st, by, object, input, async || {});

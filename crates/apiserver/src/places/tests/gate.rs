@@ -211,6 +211,52 @@ async fn a_held_back_request_does_nothing() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A create of each kind past its principal's share of the line for uids (#571), from either listener,
+/// is a `503` to send again after a second, and did nothing; another principal's share is not its
+/// own.
+#[tokio::test]
+async fn a_create_past_the_share_of_the_uid_line_does_nothing() {
+    let e = Env::new(Bounds::default()).await;
+    let app = e.app();
+    let all_of = |who: &Principal| -> Vec<_> {
+        std::iter::from_fn(|| e.places().wait_for_uid(who).ok()).collect()
+    };
+    let _another = all_of(&testing::person(1, "ann"));
+    let own = all_of(&testing::principal());
+    assert_eq!(own.len(), MAX_WAIT_FOR_UID as usize);
+    let volume = json!({"volume_type": "fast", "size_gib": 1});
+    let by_id = format!("volumes?request_id={}&volume_id", Uuid::now_v7());
+    let source = json!({"checksum": {"sha256": "0".repeat(64)}});
+    let image = json!({"source": source, "volume_type": "fast"});
+    let network = json!({"private": {"cidr": "10.0.0.0/24"}});
+    let (_, writes) = e.store.op_counts();
+    for (asked, spec) in [
+        (
+            "instances?instance_id",
+            json!({"vcpus": 1, "memory_mib": 2048}),
+        ),
+        ("volumes?volume_id", volume.clone()),
+        (&by_id, volume),
+        ("images?image_id", image),
+        ("networks?network_id", network),
+    ] {
+        for from in [Listener::Network, Listener::Loopback] {
+            let uri = format!("/v1/orgs/acme/projects/web/{asked}=new");
+            let body = json!({ "spec": spec }).to_string();
+            let r = request("POST", &uri, admin(), from).map(|_| Body::from(body));
+            let (status, headers, v) = send(&app, r).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}: {v}");
+            assert_eq!(headers[header::RETRY_AFTER], "1", "{uri}");
+            let why = ApiError::NoUid.to_string();
+            assert_eq!(v["error"]["message"], why, "{uri}");
+        }
+    }
+    assert_eq!(e.store.op_counts().1, writes, "nothing written");
+    drop(own);
+    assert_eq!(status(&app, create("vm-1")).await, 200);
+    e.store.shutdown().await.unwrap();
+}
+
 /// Case 7: a caller with no key, or one the store does not hold, takes no place, from either
 /// listener; it is told the same, to the byte, whether places are free or all taken, and the
 /// counts do not move.

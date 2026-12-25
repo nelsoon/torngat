@@ -159,7 +159,9 @@ platform and of its own organization before they write a first key record under 
 **What is made in a project** (`crates/apiserver/src/creates.rs`). Every create of an instance, a volume, an image or a
 network in a project goes through one function, `creates::create_in`, and is one transaction: the object, on the
 condition that none has its name; its operation, if it has one; the record of its request id, if it has one; and the
-condition of `transact_within` on the project. Its uid comes from the controller program (`creates::with_new_uid`).
+condition of `transact_within` on the project. Its uid comes from the controller program (`creates::with_new_uid`),
+which gives 50 a second to all customers together; at most 25 creates of one principal wait for one at once
+(`Places::wait_for_uid`), one more is answered `503` with `Retry-After`.
 So nothing is made in a project that does not exist, is being deleted, or
 is another one with the same name than the request saw. The record of a request id (`ops/requests/<project's path>/<id>`
 for instances, `ops/volumerequests/...` for volumes; format version 1) says what was asked, and a create that asks for
