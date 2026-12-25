@@ -52,7 +52,7 @@ a `GET` answers this caller, on every attempt, and one that differs refuses the 
 through `merge.rs`: `Input` for those, `Only` for a body of another form (a custom role has no `spec`), `Tagged` where a
 part of it is tagged. A custom role's `PATCH` names its fields themselves too (`UpdateRoleRequest`), by the same rules,
 and none of them can be cleared. It is read as a `Flat`: a field of the role as read that the request's type does not
-have is the platform's, and is compared as `metadata` is.
+have is the platform's, and is compared as `metadata` is. So is the `PUT` of an organization's limits.
 
 What a tenant may read of an instance, a volume, an image or a network, and of its organization,
 folders, projects and identity providers, is a type of its own, a view (`api/src/view.rs`): it lists the fields shown,
@@ -816,6 +816,14 @@ Only the API writes a type's record; the controller's passes read it, whether it
   and, for who may list those of the organization, the organization's, each with the node it is on.
   Otherwise `inherited_hidden` is `true`. Its etag is of the node's state key, so it changes with the node's
   own role bindings and not with those above.
+
+  The **limits of an organization** (`crates/apiserver/src/constraints.rs`, #561) are one record,
+  `iam/orgs/<org>/constraints` (`api/src/constraints.rs`, version 1), read and replaced whole at
+  `/v1/orgs/{org}/constraints`; no record is no limit. Each kind made in a project says what it asks that a
+  limit may be on (`Asks`), all of it at its create and what rises at a change. `creates::make` and
+  `put_held` check that on every attempt and write on the condition that the record is as read, or still
+  absent: when only that fails they read and check again. The gate does not read the record, and a change of
+  it leaves the organization's state key as it is. What the controllers write is not asked.
 
   `GET /v1/roles` and `GET /v1/roles/{role}` (`crates/apiserver/src/roles.rs`) answer the predefined roles from
   the catalogue, the same for every caller; nothing is read.

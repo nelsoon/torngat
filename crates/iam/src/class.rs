@@ -8,11 +8,12 @@ pub enum Class {
     /// In no role: the administrator's key alone has it ([`crate::KEY_ONLY`]).
     KeyOnly,
     /// In predefined roles, and in no custom one: who holds it can become somebody else, let
-    /// somebody else in with more than they hold themselves, or change how what comes in is
-    /// checked. Who writes an identity provider signs in as any of its users. Who adds a platform
-    /// image, or changes where images may come from, gets into the instances that customers start
-    /// from platform images. Who deletes a deny rule lifts it, and who makes one takes away what
-    /// others hold. Who defines, attaches or removes a tag can lift a rule that reads it. That
+    /// somebody else in with more than they hold themselves, change how what comes in is checked, or
+    /// lift the limits that hold for everybody in the organization, themselves included. Who writes
+    /// an identity provider signs in as any of its users. Who adds a platform image, or changes
+    /// where images may come from, gets into the instances that customers start from platform
+    /// images. Who deletes a deny rule lifts it, and who makes one takes away what others hold.
+    /// Who defines, attaches or removes a tag can lift a rule that reads it. That
     /// nobody gives more than they hold does not catch any of these.
     PredefinedOnly,
     /// In any role.
@@ -30,7 +31,8 @@ impl Permission {
             | Self::PlatformAdminKeysDelete
             | Self::PlatformBackupDownload
             | Self::PlatformNodesMakeController => Class::KeyOnly,
-            Self::IamProvidersCreate
+            Self::TenancyConstraintsUpdate
+            | Self::IamProvidersCreate
             | Self::IamProvidersUpdate
             | Self::IamProvidersDelete
             | Self::IamDenyRulesCreate
@@ -81,6 +83,7 @@ impl Permission {
             | Self::TenancyProjectsGet
             | Self::TenancyProjectsUpdate
             | Self::TenancyProjectsDelete
+            | Self::TenancyConstraintsGet
             | Self::TenancyFreezesList
             | Self::IamProvidersList
             | Self::IamProvidersGet
@@ -201,6 +204,8 @@ tenancy.projects.create: Open
 tenancy.projects.get: Open
 tenancy.projects.update: Open
 tenancy.projects.delete: Open
+tenancy.constraints.get: Open
+tenancy.constraints.update: PredefinedOnly
 tenancy.freezes.list: Open
 iam.providers.list: Open
 iam.providers.create: PredefinedOnly

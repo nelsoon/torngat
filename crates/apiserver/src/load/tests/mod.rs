@@ -1482,6 +1482,7 @@ fn no_decision_is_kept_between_requests() {
     }
 }
 
+mod constraints;
 mod custom;
 mod custom_routes;
 mod grants;

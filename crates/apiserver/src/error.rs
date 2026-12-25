@@ -1,11 +1,13 @@
 //! Errors in the AIP-193 shape: `{"error": {"code", "status", "message"}}`, with `details` where a
 //! client may want the reason apart from the text ([`ApiError::PrincipalInFlight`],
-//! [`ApiError::ApiBusy`], [`ApiError::PermissionDenied`]).
+//! [`ApiError::ApiBusy`], [`ApiError::PermissionDenied`], [`ApiError::ConstraintViolated`],
+//! [`ApiError::LimitsUnreadable`]).
 
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
+use torngat_api::constraints::Violation;
 use torngat_api::iam::{
     DENIED_BY_RULE, MAX_CUSTOM_ROLES_NAMED, MAX_DENY_RULES_NAMED, PermissionDenied, RoleName,
 };
@@ -100,6 +102,17 @@ pub enum ApiError {
     Aborted(String),
     #[error("{0}")]
     FailedPrecondition(String),
+    /// The request goes over limits of its organization (#561): all of them, with a text for each.
+    #[error("{}", .0.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>().join("; "))]
+    ConstraintViolated(Vec<(String, Violation)>),
+    /// The limits of the organization, which the request must be checked against, cannot be read:
+    /// `503` without `Retry-After`, as it stays so until they are set again. Its reason is what
+    /// tells a client that nothing was done, which a `503` like that does not say otherwise.
+    #[error(
+        "the limits of orgs/{0} cannot be read, so nothing was made or changed: its administrator \
+         sets them again"
+    )]
+    LimitsUnreadable(torngat_api::Name),
     #[error("service unavailable, retry")]
     Unavailable,
     /// No controller is known to lead now (an election, or a controller cut off from the others):
@@ -206,7 +219,9 @@ impl ApiError {
             ApiError::WouldLockOut(_) => (StatusCode::CONFLICT, "WOULD_LOCK_OUT"),
             ApiError::Aborted(_) => (StatusCode::CONFLICT, "ABORTED"),
             ApiError::FailedPrecondition(_) => (StatusCode::BAD_REQUEST, "FAILED_PRECONDITION"),
+            ApiError::ConstraintViolated(_) => (StatusCode::BAD_REQUEST, "CONSTRAINT_VIOLATED"),
             ApiError::Unavailable
+            | ApiError::LimitsUnreadable(_)
             | ApiError::NoLeader
             | ApiError::NotCaughtUp
             | ApiError::KeyUnchecked
@@ -219,8 +234,9 @@ impl ApiError {
 
     /// The one entry of the AIP-193 `details`: which bound on the requests served at once
     /// ([`crate::places`]) refused the request, as the `reason` of an `ErrorInfo`, or which role binding
-    /// gives the same; or the permission it lacks and the roles that would do
-    /// ([`torngat_api::iam::PermissionDenied`]).
+    /// gives the same, or that the limits cannot be read; or the permission it lacks and the roles
+    /// that would do ([`torngat_api::iam::PermissionDenied`]); or the limits it goes over
+    /// ([`torngat_api::constraints::ConstraintViolated`]).
     fn detail(&self) -> Option<Value> {
         let of_request = json!({"place": "request"});
         let (reason, metadata) = match self {
@@ -231,6 +247,7 @@ impl ApiError {
             }
             ApiError::AlreadyGiven { id: None, .. } => ("ROLE_ALREADY_GIVEN", json!({})),
             ApiError::DenyRulesUnreadable => ("DENY_RULES_UNREADABLE", json!({})),
+            ApiError::LimitsUnreadable(_) => ("LIMITS_UNREADABLE", json!({})),
             ApiError::PermissionDenied {
                 permission,
                 resource,
@@ -260,6 +277,13 @@ impl ApiError {
                 });
                 detail["@type"] = json!(format!("{}/PermissionDenied", torngat_pki::API_NAME));
                 return Some(detail);
+            }
+            ApiError::ConstraintViolated(over) => {
+                let violations: Vec<&Violation> = over.iter().map(|(_, v)| v).collect();
+                return Some(json!({
+                    "@type": format!("{}/ConstraintViolated", torngat_pki::API_NAME),
+                    "violations": violations,
+                }));
             }
             _ => return None,
         };

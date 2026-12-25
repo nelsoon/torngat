@@ -34,6 +34,7 @@ pub mod auth;
 pub mod body_time;
 mod catalog;
 mod console;
+mod constraints;
 mod creates;
 mod crud;
 mod custom_roles;

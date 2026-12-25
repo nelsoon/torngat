@@ -12,6 +12,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use torngat_api::compute::Instance;
+use torngat_api::constraints::{Constraints, ConstraintsRecord, ConstraintsSpec};
 use torngat_api::deny::DenyPrincipal;
 use torngat_api::iam::{Node, RoleBinding, RoleName};
 use torngat_api::identity::IdentityProvider;
@@ -67,8 +68,8 @@ const NAMES: [(&str, &str); 15] = [
 ];
 
 /// What an error says, its `details` too: the permission that is lacking, the bound that held the
-/// request back, or the role binding that gives the same.
-const ERROR_SHOWN: [&str; 12] = [
+/// request back, the role binding that gives the same, or the limits it goes over.
+const ERROR_SHOWN: [&str; 17] = [
     "error.code",
     "error.details[].@type",
     "error.details[].decided_by",
@@ -79,6 +80,11 @@ const ERROR_SHOWN: [&str; 12] = [
     "error.details[].reason",
     "error.details[].resource",
     "error.details[].roles[]",
+    "error.details[].violations[].constraint",
+    "error.details[].violations[].field",
+    "error.details[].violations[].limit",
+    "error.details[].violations[].message",
+    "error.details[].violations[].set_on",
     "error.message",
     "error.status",
 ];
@@ -101,6 +107,8 @@ struct Stored {
     freeze: Option<Hold>,
     /// Whether there are role bindings, which name the provider, and tags, which name the tag key.
     bindings: bool,
+    /// The limits of the organization, if some are set.
+    limits: Option<ConstraintsSpec>,
 }
 
 /// The freeze that [`samples::freeze`] shows whole.
@@ -174,7 +182,13 @@ impl Stored {
             }),
             freeze: None,
             bindings: true,
+            limits: None,
         }
+    }
+
+    /// [`Stored::live`], with limits that its objects are over.
+    fn limited() -> Self {
+        Self::with(|s| s.limits = samples::constraints().spec)
     }
 
     /// The first of each, not being deleted, so that it can be changed.
@@ -306,6 +320,18 @@ impl Stored {
         };
         let rule = rule.encode().unwrap();
         put("iam", &["orgs", "acme", "denyrules", "freeze"], rule);
+        if let Some(limits) = self.limits.clone() {
+            let Constraints {
+                update_time: Some(at),
+                ..
+            } = samples::constraints()
+            else {
+                panic!("the sample has every field")
+            };
+            let record = ConstraintsRecord::new(limits, at, "test".to_owned());
+            let value = record.encode().unwrap();
+            put("iam", &["orgs", "acme", "constraints"], value);
+        }
         let tag = samples::tag_key();
         let value = |v: TagValue| StoredTagValue {
             uid: v.uid,
@@ -539,9 +565,14 @@ fn row(route: &Route) -> Option<Row> {
         }
         // Below what it was given, which is not said.
         let smaller = json!({"spec": {"volume_type": "fast", "size_gib": 11}});
+        let more = json!({"spec": {"volume_type": "fast", "size_gib": 200}});
         let row = alike(route.verb, single, shown, &whole.volumes, new)?;
         return Some(match route.verb {
             Verb::Patch => row.refuses(400, ask(live(), "", smaller)),
+            Verb::Post => {
+                let over = ask(Stored::limited(), "volume_id=new", more);
+                row.refuses(400, over)
+            }
             _ => row,
         });
     }
@@ -736,6 +767,25 @@ fn row(route: &Route) -> Option<Row> {
         ];
         row.all = Some(set(&has));
         return (route.verb == Verb::Get).then_some(row);
+    }
+
+    if route.path == "/v1/orgs/{org}/constraints" {
+        let row = |ok| Row::new(&[samples::CONSTRAINTS_SHOWN], ok);
+        let etag = |revision| crate::revision::etag(testing::cluster(), revision);
+        let sent = |etag| json!({"spec": {}, "etag": etag});
+        return Some(match route.verb {
+            Verb::Get => {
+                let mut row = row(ask(Stored::limited(), "", ""));
+                let mut all = row.shown.clone();
+                all.remove("unreadable");
+                row.all = Some(all);
+                row
+            }
+            Verb::Put => row(ask(live(), "", sent(etag(0))))
+                .refuses(400, ask(live(), "", json!({"spec": {}})))
+                .refuses(409, ask(Stored::limited(), "", sent(etag(1)))),
+            _ => return None,
+        });
     }
 
     if route.path.ends_with("/policy") {

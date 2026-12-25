@@ -14,14 +14,16 @@ use torngat_api::operation::Operation;
 use torngat_api::view::InstanceView;
 use torngat_api::{Etag, Name, Object, Scope};
 use torngat_store::{
-    Condition, Key, Operation as Write, Precondition, Prefix, StoreError, Transaction, Versioned,
+    Condition, Key, Operation as Write, Prefix, StoreError, Transaction, Versioned,
 };
 use uuid::Uuid;
 
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::creates::{NotMade, RequestId, create_in};
-use crate::crud::{CAS_RETRIES, Input, Kind, invalid, new_object, retry_wait, update_object};
+use crate::crud::{
+    CAS_RETRIES, Change, Input, Kind, invalid, new_object, put_held, retry_wait, update_object,
+};
 use crate::merge::{Update, server_set_in};
 use crate::revision::{check_etag, etag};
 use crate::routes::Side;
@@ -224,7 +226,6 @@ pub(crate) async fn create(
         (RequestId::new("requests", &within, request), asked)
     });
     let obj: Instance = new_object((scope.clone(), n, Uuid::now_v7()), input, status)?;
-    let volume_type = obj.spec.boot_disk.as_ref().map(|b| &b.volume_type);
     // The instance, its operation and the record of the request id in one write (#157, owner's
     // decision Q297 a+; #555): concurrent and repeated creates with one id (AIP-155) all answer
     // the operation of the one that made the instance.
@@ -237,7 +238,7 @@ pub(crate) async fn create(
         let claim = request.as_ref().map(|(r, asked)| r.claim(asked));
         let claim = claim.transpose()?;
         let (object, operation) = (object.clone(), Some(operation.clone()));
-        match create_in(&st, &within, object, operation, claim, volume_type).await? {
+        match create_in(&st, &within, object, operation, claim, &obj.spec).await? {
             Ok(_) => return Ok(op),
             Err(NotMade::NameTaken) => return Err(ApiError::AlreadyExists(target)),
             Err(NotMade::IdUsed) => {}
@@ -482,9 +483,9 @@ async fn update_then(
     let by = by.changing()?;
     let check =
         async |old: Instance, new: InstanceSpec| Ok(old.spec.validate_update(&old.status, &new)?);
-    let write = async |key: Key, value: Vec<u8>, rev: u64| {
+    let write = async |change: Change<InstanceSpec>| {
         between().await;
-        Ok(by.put(key, value, Precondition::Revision(rev)).await)
+        put_held(st, &by, scope, change).await
     };
     let read = |v| decode(st, v);
     let show = |vm| read_as(st, scope, vm);

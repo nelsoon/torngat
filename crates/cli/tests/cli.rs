@@ -501,6 +501,128 @@ async fn cli_against_the_api() {
     }
 }
 
+/// The limits of an organization are shown and changed: those not given are kept, or taken away with
+/// `--replace`, which also sets them again when what is stored cannot be read.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_limits_of_an_organization_against_the_api() {
+    let e = Env::new().await;
+    testing::write_project(&e.store, "acme", "web").await;
+    let set = |more: &[&'static str]| [&["org", "constraints", "set", "acme"], more].concat();
+    let show = ["org", "constraints", "show", "acme"];
+    let limits = |vcpus, gib, images, external| {
+        json!({
+            "compute": {
+                "project_images": images,
+                "max_instance": {"vcpus": vcpus, "memory_mib": null},
+            },
+            "storage": {"max_volume_gib": gib},
+            "network": {"external_networks": external},
+        })
+    };
+    let none = limits(json!(null), json!(null), "any", true);
+    assert_eq!(e.ok(&show).await.json()["spec"], none);
+    for (given, want) in [
+        (
+            &["--max-vcpus", "8", "--external-networks", "false"][..],
+            limits(json!(8), json!(null), "any", false),
+        ),
+        (
+            &[
+                "--max-volume-gib",
+                "100",
+                "--project-images",
+                "uploads_only",
+            ],
+            limits(json!(8), json!(100), "uploads_only", false),
+        ),
+        (
+            &["--max-vcpus", "none"],
+            limits(json!(null), json!(100), "uploads_only", false),
+        ),
+        (
+            &["--max-volume-gib", "5", "--replace"],
+            limits(json!(null), json!(5), "any", true),
+        ),
+    ] {
+        assert_eq!(e.ok(&set(given)).await.json()["spec"], want, "{given:?}");
+        assert_eq!(e.ok(&show).await.json()["spec"], want, "{given:?}");
+    }
+    for bad in [
+        &[][..],
+        &["--max-vcpus", "many"],
+        &["--max-vcpus", "-1"],
+        &["--project-images", "mine"],
+        &["--external-networks"],
+    ] {
+        assert_eq!(e.run(&set(bad)).await.code, 2, "{bad:?}");
+    }
+    let o = e.run(&set(&["--max-vcpus", "0"])).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("INVALID_ARGUMENT"), "{}", o.stderr);
+    let key = Key::new("iam", ["orgs", "acme", "constraints"]).unwrap();
+    let damaged = e.store.put(key, b"{}".to_vec(), Precondition::None);
+    damaged.await.unwrap();
+    assert_eq!(e.ok(&show).await.json()["unreadable"], true);
+    let o = e.run(&set(&["--max-vcpus", "8"])).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("--replace"), "{}", o.stderr);
+    // Nothing was made: it is not said that it may have been.
+    let create = "--project acme/web instance create vm --vcpus 1 --memory-mib 64";
+    let o = e.run(&create.split(' ').collect::<Vec<_>>()).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("UNAVAILABLE"), "{}", o.stderr);
+    assert!(o.stderr.contains("nothing was made"), "{}", o.stderr);
+    assert!(!o.stderr.contains("may have been made"), "{}", o.stderr);
+    let o = e.ok(&set(&["--max-vcpus", "8", "--replace"])).await;
+    assert_eq!(o.json()["spec"], limits(json!(8), json!(null), "any", true));
+    let create = "--project acme/web instance create vm --vcpus 9 --memory-mib 64";
+    let o = e.run(&create.split(' ').collect::<Vec<_>>()).await;
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    let why = "CONSTRAINT_VIOLATED: spec.vcpus is 9: orgs/acme allows at most 8";
+    assert!(o.stderr.contains(why), "{}", o.stderr);
+}
+
+/// Limits that somebody else changed after they were read are not written over: the answer is the
+/// `409`, and the change is not sent again.
+#[tokio::test(flavor = "multi_thread")]
+async fn limits_changed_meanwhile_are_not_written_over() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let e = Env::new().await;
+    testing::write_project(&e.store, "acme", "web").await;
+    let set = ["org", "constraints", "set", "acme", "--max-vcpus"];
+    e.ok(&[&set[..], &["8"]].concat()).await;
+    let puts = std::sync::Arc::new(AtomicUsize::new(0));
+    let (store, sent) = (e.store.clone(), puts.clone());
+    let app = torngat_apiserver::router(testing::state(&e.store, e.dir.path())).layer(
+        axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let (store, sent) = (store.clone(), sent.clone());
+                async move {
+                    if req.method() == "PUT" {
+                        sent.fetch_add(1, Ordering::SeqCst);
+                        // The same limits, set again: a new etag.
+                        let key = Key::new("iam", ["orgs", "acme", "constraints"]).unwrap();
+                        let now = store.get(&key).await.unwrap().unwrap();
+                        let again = store.put(key, now.value.clone(), Precondition::None);
+                        again.await.unwrap();
+                    }
+                    next.run(req).await
+                }
+            },
+        ),
+    );
+    let (chain, key) = (e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes());
+    let api = serve_app(app, Listener::Loopback, chain, key).await;
+    // Another address is there to go on to.
+    let both = format!("{api},{}", e.api);
+    let o = e.exec(&[&set[..], &["9"]].concat(), "key", &both).await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(o.stderr.contains("ABORTED"), "{}", o.stderr);
+    assert_eq!(puts.load(Ordering::SeqCst), 1, "sent once");
+    let kept = e.ok(&["org", "constraints", "show", "acme"]).await.json();
+    assert_eq!(kept["spec"]["compute"]["max_instance"]["vcpus"], 8);
+}
+
 /// Organizations and projects are made, listed, shown and changed; a create sent again with its
 /// request id answers the same organization, and a change keeps the text that was not given.
 #[tokio::test(flavor = "multi_thread")]
@@ -1264,6 +1386,169 @@ async fn a_role_made_again_meanwhile_is_not_changed() {
     assert_eq!(*sent.lock().unwrap(), ["GET", "PATCH", "GET"]);
     assert_eq!(o.code, 1, "{}", o.stdout);
     assert!(o.stderr.contains("made again"), "{}", o.stderr);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Deny rules are made, listed and deleted. Neither the organization nor the project of one is ever
+/// taken from the variable, and a damaged one is seen and deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn deny_rules_are_made_listed_and_deleted() {
+    let e = Env::new().await;
+    let split = |args: &str| args.split(' ').map(str::to_owned).collect::<Vec<_>>();
+    let run = async |args: &str| e.run(&args.split(' ').collect::<Vec<_>>()).await;
+    let ok = async |args: &str| {
+        let o = run(args).await;
+        assert_eq!(o.code, 0, "{args}: {}", o.stderr);
+        o
+    };
+    let refused = async |args: &str, code: i32, why: &str| {
+        let o = run(args).await;
+        assert_eq!(o.code, code, "{args}: {}", o.stderr);
+        assert!(o.stderr.contains(why), "{args}: {}", o.stderr);
+    };
+    ok("org create acme").await;
+    ok("project create acme/prod").await;
+    ok("provider create acme/corp --issuer https://idp.example --client-id=t").await;
+
+    let made = "deny-rule create acme/no-deletes --project acme/prod --for all \
+                --except group:corp/ops --permission storage.volumes.delete \
+                --permission compute.instances.delete";
+    let o = ok(made).await;
+    let take_back = |rule: &str| format!("to take it back: torngat deny-rule delete acme/{rule}\n");
+    assert_eq!(o.stderr, take_back("no-deletes"));
+    let rule = o.json();
+    let node = json!({"kind": "project", "org": "acme", "project": "prod"});
+    assert_eq!(rule["metadata"]["node"], node);
+    assert_eq!(ok("deny-rule show acme/no-deletes").await.json(), rule);
+    refused(made, 1, "ALREADY_EXISTS").await;
+
+    // What the rule is on is said on the command line; the variable changes nothing.
+    let in_prod = async |args: &str| {
+        let var = Some(("TORNGAT_PROJECT", "acme/prod"));
+        exec_with(&e, &e.api, &split(args), var, b"").await
+    };
+    let freeze = "deny-rule create acme/freeze --for users --for service_accounts --changes";
+    for o in [run(freeze).await, in_prod(freeze).await] {
+        assert_eq!(o.code, 1, "{}", o.stdout);
+        for named in ["--project ORG/PROJECT", "--whole-org", "nothing was done"] {
+            assert!(o.stderr.contains(named), "{named}: {}", o.stderr);
+        }
+    }
+    let both = format!("{freeze} --whole-org --project acme/prod");
+    refused(&both, 1, "not both").await;
+    let rules = ok("deny-rule list --org acme -o json").await.json();
+    assert_eq!(rules.as_array().unwrap().len(), 1);
+    let o = in_prod(&format!("{freeze} --whole-org")).await;
+    assert_eq!(o.stderr, take_back("freeze"));
+    assert_eq!(o.json()["metadata"]["node"]["kind"], "organization");
+
+    let listed = ok("deny-rule list --org acme").await;
+    assert_eq!(listed.stderr, "");
+    let rows = listed.stdout.lines();
+    let rows: Vec<_> = rows
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "NAME ON FOR EXCEPT DENIES STATE",
+            "freeze orgs/acme users,service_accounts - changes active",
+            "no-deletes orgs/acme/projects/prod all group:corp/ops \
+             storage.volumes.delete,compute.instances.delete active",
+        ]
+    );
+
+    // Not sent, or refused by the API.
+    let new = "deny-rule create acme/x";
+    for (args, code, why) in [
+        (format!("{new} --changes"), 2, "--for"),
+        (format!("{new} --for all"), 2, "--permission"),
+        (format!("{new} --for ann --changes"), 2, "PROVIDER/ID"),
+        (
+            format!("{new} --whole-org --for users --except all --changes"),
+            1,
+            "let everyone through",
+        ),
+        (
+            format!("{new} --for all --changes --project umbrella/prod"),
+            1,
+            "not of the organization",
+        ),
+        (
+            format!("{new} --whole-org --for all --permission no.such.one"),
+            1,
+            "no such permission",
+        ),
+        (
+            format!("{new} --for all --permission volumes"),
+            2,
+            "a permission, such as",
+        ),
+        ("deny-rule delete freeze".into(), 2, "ORG/RULE"),
+        ("deny-rule list".into(), 2, "--org"),
+        (
+            "deny-rule list --org acme --project acme/prod".into(),
+            1,
+            "for create only",
+        ),
+        (
+            "deny-rule delete acme/freeze --project acme/prod".into(),
+            1,
+            "for create only",
+        ),
+    ] {
+        refused(&args, code, why).await;
+    }
+    // The variable gives a delete no organization either.
+    let o = in_prod("deny-rule delete freeze").await;
+    assert_eq!(o.code, 2, "{}", o.stdout);
+    let rules = ok("deny-rule list --org acme -o json").await.json();
+    assert_eq!(rules.as_array().unwrap().len(), 2);
+
+    // Damaged: listed with what to do, and deleted by its name.
+    let at = Key::new("iam", ["orgs", "acme", "denyrules", "bad_one"]).unwrap();
+    let put = e.store.put(at, b"{}".to_vec(), Precondition::Absent);
+    put.await.unwrap();
+    let o = ok("deny-rule list --org acme").await;
+    let row = o.stdout.lines().find(|l| l.starts_with("bad_one")).unwrap();
+    assert!(row.ends_with("unreadable"), "{row}");
+    let how = "torngat deny-rule delete acme/bad_one\n";
+    assert!(o.stderr.contains(how), "{}", o.stderr);
+    for rule in ["bad_one", "freeze", "no-deletes"] {
+        let gone = ok(&format!("deny-rule delete acme/{rule}")).await;
+        assert_eq!(gone.json(), json!({}));
+    }
+    refused("deny-rule show acme/freeze", 1, "NOT_FOUND").await;
+
+    // A group known by its name alone, as an exception: said, and the rule is made.
+    ok("provider update acme/corp --groups-are-names=true").await;
+    let by_name = "a group deleted and made again";
+    let new = "deny-rule create acme/by-name --whole-org --changes";
+    let o = ok(&format!("{new} --for all --except group:corp/ops")).await;
+    assert_eq!(o.stderr.matches(by_name).count(), 1, "{}", o.stderr);
+    // First: the reads of the providers after it can take their time.
+    assert!(o.stderr.starts_with(&take_back("by-name")), "{}", o.stderr);
+    ok("deny-rule delete acme/by-name").await;
+    let o = ok(&format!(
+        "{new} --for group:corp/ops --except user:corp/ann"
+    ))
+    .await;
+    assert_eq!(o.stderr, take_back("by-name"));
+
+    // An identifier that could be taken for two of the list.
+    let odd = [
+        "deny-rule",
+        "create",
+        "acme/odd",
+        "--whole-org",
+        "--changes",
+    ];
+    let odd = [&odd[..], &["--for=user:corp/a, b", "--for=user:corp/c"]].concat();
+    e.ok(&odd).await;
+    let listed = ok("deny-rule list --org acme").await.stdout;
+    let who = "\"user:corp/a, b\",user:corp/c ";
+    assert!(listed.contains(who), "{listed}");
+    refused("deny-rule delete acme/freeze", 1, "NOT_FOUND").await;
     e.store.shutdown().await.unwrap();
 }
 
@@ -4389,6 +4674,15 @@ async fn key_armour_is_refused_in_every_free_text_input() {
         vec!["role", "delete", "@"],
         vec!["role", "list", "--org=acme", "--permission=@"],
         vec!["access", "list", "--org=acme", "--role=@"],
+        vec!["deny-rule", "delete", "@"],
+        vec!["deny-rule", "create", "acme/x", "--for=@", "--changes"],
+        vec![
+            "deny-rule",
+            "create",
+            "acme/x",
+            "--for=all",
+            "--permission=@",
+        ],
         vec!["tag", "key", "create", "acme/env", "--description=@"],
         vec!["tag", "value", "create", "acme/env", "@"],
         vec!["tag", "attach", "@", "--org=acme"],
@@ -4519,6 +4813,7 @@ async fn a_delete_in_the_project_of_the_variable_is_careful() {
     // Not in the project of the variable. An organization can be called `projects`.
     for delete in [
         "image --platform delete mine",
+        "image delete mine --platform",
         "node delete n9",
         "tag detach env --org acme",
         "tag detach env --org projects",

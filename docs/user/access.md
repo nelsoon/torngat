@@ -11,7 +11,7 @@ such a key can do everything. Roles can be given already: they count from the da
 |---|---|
 | `viewer` | read the projects and what is in them; no console, and no console output |
 | `editor` | all of that, and create projects; create, change and delete what is in them; use consoles |
-| `admin` | all that an editor can do, and change and delete projects, manage the identity providers and the [tag](tags.md) keys, attach tags and take them off, give and take back roles, and make and delete deny rules. An `admin` of one project alone can neither make tag keys nor attach tags |
+| `admin` | all that an editor can do, and change and delete projects, manage the identity providers and the [tag](tags.md) keys, attach tags and take them off, set the [limits](projects.md#limits-of-the-organization) of the organization, give and take back roles, and make and delete deny rules. An `admin` of one project alone can neither make tag keys nor attach tags |
 | `auditor` | read the projects' settings, the identity providers, who has which role and the deny rules; not what is in the projects |
 
 Every one of these roles, on the organization, also reads its tag keys and their descriptions; on a project, the tags that
@@ -70,7 +70,8 @@ torngat role delete acme/night-shift
 ```
 
 - `torngat role show acme/admin` lists the names of the permissions. A few of them are only in the roles above, as they
-  would let a person take over others' access: managing the identity providers is one. The answer names the one that is.
+  would let a person take over others' access, or lift what holds for everybody: managing the identity providers is one, and
+  setting the limits of the organization another. The answer names the one that is.
 - **`--role-owner organization` says that the role is one of yours.** Without it, `grant` gives the role above of that name,
   or is refused when there is none.
 - A change counts at once for everyone who has the role, wherever it was given to them. Nobody is told.
@@ -106,25 +107,31 @@ torngat role delete acme/night-shift
 ## Deny rules: what nobody may do, whatever their roles
 
 A role only ever gives. To keep something from people who have a role that allows it, an `admin` of the organization makes a **deny
-rule**. It wins over every role, `admin` too. There is no command for it yet: use the API.
+rule**. It wins over every role, `admin` too.
 
-```json
-{
-  "node": {"kind": "project", "org": "acme", "project": "prod"},
-  "spec": {
-    "principals": [{"kind": "all"}],
-    "except": [{"kind": "group", "provider": "corp", "id": "3f0c9a4e-6d1b-4c55-9f1e-2f6a1b7c8d90"}],
-    "permissions": ["storage.volumes.delete", "compute.instances.delete"]
-  }
-}
+Say that only the group of your operations team may delete disks and instances in the project `prod`:
+
+```sh
+torngat deny-rule create acme/no-prod-deletes --project acme/prod --for all \
+  --except group:corp/3f0c9a4e-6d1b-4c55-9f1e-2f6a1b7c8d90 \
+  --permission storage.volumes.delete --permission compute.instances.delete
+torngat deny-rule list --org acme
 ```
 
-Sent to `POST /v1/orgs/acme/denyRules?deny_rule_id=no-prod-deletes`, this lets only that group delete disks and instances in `prod`.
+Everybody else in your organization is refused from the next request on, an `admin` too. The group still needs a role that
+allows it: the rule only lets them through. When you no longer want it:
 
-- **Where**: on the organization, and it counts in all of its projects; or on one project. Nothing in a project lifts it.
-- **Who** (`principals`, 1 to 4): `all`, `users`, `service_accounts`, or one `user` or `group`, written as in a role. `except` lets up to
-  4 of them through.
-- **What**: up to 16 `permissions` by name, or `"sets": ["changes"]`: everything that is more than reading, consoles too.
+```sh
+torngat deny-rule delete acme/no-prod-deletes
+```
+
+`show` it first and keep the output if you may want it again.
+
+- **Where**: `--project ORG/PROJECT`, on that project; or `--whole-org`, on the organization, and it counts in all of its projects. One of
+  the two is needed: the project is never taken from `TORNGAT_PROJECT`. Nothing in a project lifts a rule.
+- **Who** (`--for`, 1 to 4 times): `all`, `users`, `service_accounts`, or one `user:PROVIDER/ID` or `group:PROVIDER/ID`, written as in a role.
+  `--except` lets up to 4 of them through.
+- **What**: `--permission`, up to 16 by name, or `--changes`: everything that is more than reading, consoles too.
 - **An administrator's key passes every rule**: `all` is everybody of your organization, people and service accounts, not the platform's
   operator. Do not try a rule with such a key: the disk is deleted.
 - A rule counts from the next request on. An organization can have 32, those of deleted projects (`node_gone`) included.
@@ -137,6 +144,8 @@ Sent to `POST /v1/orgs/acme/denyRules?deny_rule_id=no-prod-deletes`, this lets o
   nor stops the operator from doing it.
 - **Who is refused by a rule sees its name**: do not put anything secret in it.
 - **What a rule keeps from you, you cannot give**: a role that allows it, there, is refused.
+- Some providers name a group by a name, not by an id: a group deleted and made again under the name of an exception is let through too.
+  `create` warns of it, if you may read the identity providers.
 - When your provider does not say which groups a person is in, a rule about a group of that provider is about them, and an exception for a
   group does not let them through.
 - A rule names a person as one identity provider knows them. The same person signed in through another provider is not named by it, nor is a
@@ -147,17 +156,17 @@ Sent to `POST /v1/orgs/acme/denyRules?deny_rule_id=no-prod-deletes`, this lets o
 - To keep something from everyone in a project, name `all` there. A person whom a rule on one project stops can still give a role on the
   whole organization, if they hold it there, to somebody else.
 
-`GET /v1/orgs/{org}/denyRules` lists the rules, for an `admin` and an `auditor` of the organization. `status.state` says what each does:
+`torngat deny-rule list` is for an `admin` and an `auditor` of the organization. **STATE** (`status.state` in the API) says what each does:
 
-| `state` | It means |
+| State | It means |
 |---|---|
 | `active` | it counts |
 | `node_gone` | its project was deleted. It stops nobody, also in a new project of that name: delete it |
 | `unreadable` | what is stored is damaged. **Nobody in the organization can do anything until it is deleted**, but list and delete rules |
-| not there | what the project's state is cannot be read now: ask again |
+| `unknown` (in the API: not there) | what the project's state is cannot be read now: ask again |
 
 A request that is refused for such a damaged rule answers `503` with the reason `DENY_RULES_UNREADABLE`. An `admin` deletes the one that is
-`unreadable`, by its name, and makes it again. Nothing of what it said is shown: keep a copy of your rules. The same answer comes when there are more than 32: delete some.
+`unreadable`, by its name (`torngat deny-rule delete`), and makes it again. Nothing of what it said is shown: keep a copy of your rules. The same answer comes when there are more than 32: delete some.
 
 ## The API
 
@@ -191,6 +200,19 @@ role back as you read it: its other fields are ignored when they are what the ro
 `400` when they are not. In an answer, a role with no
 `owner` is one of the four above. When two have one name, `GET` of that name answers yours, and the list has both.
 
-`kind` is `user` or `group`. A grant is never changed: take it back and give another. A `403 PERMISSION_DENIED` names, in
+The deny rule above, as the API takes it (`--changes` is `"sets": ["changes"]`):
+
+```json
+{
+  "node": {"kind": "project", "org": "acme", "project": "prod"},
+  "spec": {
+    "principals": [{"kind": "all"}],
+    "except": [{"kind": "group", "provider": "corp", "id": "3f0c9a4e-6d1b-4c55-9f1e-2f6a1b7c8d90"}],
+    "permissions": ["storage.volumes.delete", "compute.instances.delete"]
+  }
+}
+```
+
+In a role, `kind` is `user` or `group`. A grant is never changed: take it back and give another. A `403 PERMISSION_DENIED` names, in
 `error.details`, the permission that was missing, where, and the roles that hold it. When a deny rule refused it, `reason` is
 `DENIED_BY_RULE` and `decided_by` names the rules, four at most: no role would do.

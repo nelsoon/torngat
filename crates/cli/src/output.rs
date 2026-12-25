@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use torngat_api::deny::DenyPrincipal;
 use torngat_api::iam::{Node, Principal};
 
 /// A file as a message names it. One the user gave is named by the option it was given to, never
@@ -912,6 +913,66 @@ pub const ROLE_BINDINGS: Columns = Columns {
             who.map_or_else(|_| "-".into(), given_to),
             node.map_or_else(|_| "-".into(), |n: Node| n.to_string()),
             counts,
+        ]
+    },
+};
+
+/// Who a deny rule is about, as `torngat deny-rule create` takes it.
+fn denied(who: DenyPrincipal) -> String {
+    match who {
+        DenyPrincipal::All {} => "all".into(),
+        DenyPrincipal::Users {} => "users".into(),
+        DenyPrincipal::ServiceAccounts {} => "service_accounts".into(),
+        DenyPrincipal::User(who) => given_to(Principal::User(who)),
+        DenyPrincipal::Group(who) => given_to(Principal::Group(who)),
+        DenyPrincipal::ServiceAccount(a) => given_to(Principal::ServiceAccount(a)),
+    }
+}
+
+/// `s`, as JSON writes it when it could be taken for more than one of a list.
+fn quoted(s: String) -> String {
+    let apart = |c: char| c == ',' || c == '"' || c.is_whitespace();
+    if s.contains(apart) {
+        Value::String(s).to_string()
+    } else {
+        s
+    }
+}
+
+/// Those of an array field, joined by commas; one that this version does not know is `unknown`.
+fn denied_list(v: &Value, pointer: &str) -> String {
+    let who = v.pointer(pointer).and_then(Value::as_array);
+    let who = who
+        .into_iter()
+        .flatten()
+        .map(|w| serde_json::from_value(w.clone()).map_or_else(|_| "unknown".into(), denied))
+        .map(quoted);
+    joined(who.collect())
+}
+
+/// `-` when there is none.
+fn joined(items: Vec<String>) -> String {
+    if items.is_empty() {
+        "-".into()
+    } else {
+        items.join(",")
+    }
+}
+
+pub const DENY_RULES: Columns = Columns {
+    headers: &["NAME", "ON", "FOR", "EXCEPT", "DENIES", "STATE"],
+    row: |v| {
+        let node = serde_json::from_value(v["metadata"]["node"].clone());
+        let mut denies = vec![list(v, "/spec/sets"), list(v, "/spec/permissions")];
+        denies.retain(|d| !d.is_empty());
+        vec![
+            field(v, "/metadata/name"),
+            node.map_or_else(|_| "-".into(), |n: Node| n.to_string()),
+            denied_list(v, "/spec/principals"),
+            denied_list(v, "/spec/except"),
+            joined(denies),
+            // Not said while the project it is on cannot be read.
+            v["status"]["state"].as_str().unwrap_or("unknown").into(),
         ]
     },
 };

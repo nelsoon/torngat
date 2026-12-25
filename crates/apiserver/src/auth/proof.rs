@@ -559,4 +559,24 @@ pub(crate) async fn let_in(st: &AppState, on: &Scope) -> Result<Authorized, ApiE
 }
 
 #[cfg(test)]
+impl Authorized {
+    /// The same request, during which `change` happens when it is decided again for the first time:
+    /// after its handler read what its write is conditioned on, and before the write.
+    pub(crate) fn meanwhile(mut self, change: impl Future<Output = ()> + Send + 'static) -> Self {
+        let again = self.proof.again.clone();
+        let change = Arc::new(tokio::sync::Mutex::new(Some(Box::pin(change))));
+        self.proof.again = Again(Arc::new(move || {
+            let (again, change) = (again.clone(), change.clone());
+            Box::pin(async move {
+                if let Some(change) = change.lock().await.take() {
+                    change.await;
+                }
+                again.check().await
+            })
+        }));
+        self
+    }
+}
+
+#[cfg(test)]
 mod tests;

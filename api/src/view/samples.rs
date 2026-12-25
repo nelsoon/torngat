@@ -18,6 +18,10 @@ use crate::compute::{
     BootDisk, Capability, DiskRef, ImageRef, Instance, InstancePhase, InstanceSpec, InstanceStatus,
     PowerState, Runtime,
 };
+use crate::constraints::{
+    ComputeConstraints, Constraints, ConstraintsSpec, MaxInstance, NetworkConstraints,
+    ProjectImages, StorageConstraints,
+};
 use crate::deny::{
     DenyPrincipal, DenyRule, DenyRuleMeta, DenyRuleState, DenyRuleStatus, NewDenyRuleSpec,
     PermissionSet,
@@ -289,6 +293,18 @@ pub const DENY_RULE_SHOWN: &[&str] = &[
     "spec.principals[].provider_uid",
     "spec.sets[]",
     "status.state",
+];
+
+/// The fields of the limits of an organization ([`constraints`]), all shown.
+pub const CONSTRAINTS_SHOWN: &[&str] = &[
+    "etag",
+    "spec.compute.max_instance.memory_mib",
+    "spec.compute.max_instance.vcpus",
+    "spec.compute.project_images",
+    "spec.network.external_networks",
+    "spec.storage.max_volume_gib",
+    "unreadable",
+    "update_time",
 ];
 
 /// The fields of a tag key ([`tag_key`]), all shown.
@@ -1019,6 +1035,31 @@ pub fn deny_rule() -> DenyRule {
         status: DenyRuleStatus {
             state: Some(DenyRuleState::Active),
         },
+    }
+}
+
+/// The limits of an organization with every field; no answer has both the limits and that they
+/// cannot be read.
+pub fn constraints() -> Constraints {
+    Constraints {
+        spec: Some(ConstraintsSpec {
+            compute: ComputeConstraints {
+                project_images: ProjectImages::UploadsOnly,
+                max_instance: MaxInstance {
+                    vcpus: Some(8),
+                    memory_mib: Some(16384),
+                },
+            },
+            storage: StorageConstraints {
+                max_volume_gib: Some(100),
+            },
+            network: NetworkConstraints {
+                external_networks: true,
+            },
+        }),
+        etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),
+        update_time: Some(time(1)),
+        unreadable: true,
     }
 }
 
