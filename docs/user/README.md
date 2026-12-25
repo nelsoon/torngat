@@ -120,6 +120,7 @@ A change is a `PATCH` that holds only what you change (a JSON merge patch, RFC 7
 Instances, volumes, images and networks are in a project of your organization: `/v1/orgs/{org}/projects/{project}/...`.
 Make the project first: a create in a project that does not exist answers `404 NOT_FOUND`. See
 [Projects](projects.md) to create, list and change projects, and [Who may do what](access.md) to give people roles in them.
+[Tags](tags.md) are keys and values that an organization attaches to itself and to its projects.
 
 ## Instances
 
@@ -169,7 +170,8 @@ To stop it, send a `PATCH`:
 
 ### Deleting an instance
 
-`DELETE .../instances/{name}` (or `torngat instance delete {name}`) answers an operation.
+`DELETE .../instances/{name}` (or `torngat instance delete {name} --project ORG/PROJECT`) answers an operation.
+The command wants the project typed; the one of `TORNGAT_PROJECT` is not taken for it.
 
 - An instance that runs on a node is not removed at once. It stays, with `status.phase` `deleting`, until its node has
   stopped it. Then it disappears and its operation is done. Until then the operation is not done and its `message`
@@ -322,6 +324,8 @@ POST /v1/orgs/acme/projects/web/volumes?volume_id=data
 - A `PATCH` that does not name `delete_protection` leaves it as it is.
 - It is placed on a node at its first use by an instance, and stays on that node.
 - A volume in an instance's `disks` cannot be deleted. Remove it from the instance (stopped) first.
+- A deleted volume cannot be brought back. `torngat volume delete NAME` therefore wants `--project ORG/PROJECT` typed; the
+  project of `TORNGAT_PROJECT` is not taken for it.
 - To make a deleted volume again, empty, use a new `request_id`: with the old one the create answers `404 NOT_FOUND`.
 
 ## Images
@@ -346,10 +350,12 @@ POST /v1/orgs/acme/projects/web/images?image_id=debian-13
   the size of the disk it holds (for a raw image, its length rounded up to 512 bytes), and `status.format` what was found.
 - The image's volumes are listed with the project's volumes, with `status.owner.image`. They cannot be changed, deleted or
   used in `disks`: deleting the image deletes them.
+- A deleted image cannot be brought back: an uploaded one is gone unless you still have the file. `torngat image delete NAME`
+  therefore wants `--project ORG/PROJECT` typed; the project of `TORNGAT_PROJECT` is not taken for it.
 - The operator publishes platform images for every project: see [what the platform offers](#what-the-platform-offers).
 - With the [command-line client](../admin/cli.md#images):
   `torngat --project acme/web image import debian-13 --url https://cloud.example/debian-13-genericcloud-amd64.qcow2 --sha512 <128 hex digits> --type fast`,
-  then `image list`, `image show debian-13` and `image delete debian-13`. Images that are uploaded, not downloaded, are not in the client yet.
+  then `image list`, `image show debian-13` and `image delete debian-13 --project acme/web`. Images that are uploaded, not downloaded, are not in the client yet.
 - Without `source.url`, the image is uploaded instead, in parts (resumable):
 
   ```

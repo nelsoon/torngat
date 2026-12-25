@@ -81,6 +81,8 @@ iam.roles.delete: admin
 iam.tagKeys.list: viewer, editor, admin, auditor
 iam.tagKeys.create: admin
 iam.tagKeys.delete: admin
+iam.tagBindings.create: admin
+iam.tagBindings.delete: admin
 platform.organizations.list: platform.viewer, platform.admin
 platform.organizations.create: platform.admin
 platform.organizations.get: platform.viewer, platform.admin

@@ -326,6 +326,15 @@ fn tag_key_shown_fields() {
     assert!(seen.iter().eq(samples::TAG_KEY_SHOWN), "{seen:?}");
 }
 
+#[test]
+fn tag_binding_shown_fields() {
+    fn is_shown(_: &impl Shown) {}
+    let tag = samples::tag_binding();
+    is_shown(&tag);
+    let seen = paths(&to_json(&tag));
+    assert!(seen.iter().eq(samples::TAG_BINDING_SHOWN), "{seen:?}");
+}
+
 /// The answers of an upload and of a delete are made for their readers, with no stored object
 /// behind them.
 #[test]

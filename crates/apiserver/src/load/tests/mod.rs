@@ -15,7 +15,8 @@ use torngat_api::iam::{
 };
 use torngat_api::tenancy::MAX_FOLDER_DEPTH;
 use torngat_iam::{
-    CatalogueError, Evaluator, Outcome, Permission, Principal, Roles, Undecided, User,
+    CatalogueError, Evaluator, MAX_NODE_TAGS_RECORD_LEN, Outcome, Permission, Principal, Roles,
+    Undecided, User,
 };
 use torngat_members::leader::{Answer, ReadIndexed};
 use torngat_store::{MAX_SET_BYTES, MAX_SET_ROWS, Precondition, Store};
@@ -947,7 +948,9 @@ fn the_load_s_worst_case_fits_its_bound() {
     // The custom roles of the organization (#559).
     let role = format!("iam/orgs/{long}/roles/{long}").len() + MAX_ROLE_RECORD_LEN;
     let roles = MAX_CUSTOM_ROLES_PER_OWNER * role;
-    let worst = nodes * (STATE + rows * row) + RECORD + providers + roles;
+    let tags = MAX_NODE_TAGS_RECORD_LEN;
+    assert_eq!(plan.tags.len(), nodes);
+    let worst = nodes * (STATE + rows * row + tags) + RECORD + providers + roles;
     assert!(worst <= MAX_SET_BYTES, "{worst}");
 }
 

@@ -75,6 +75,15 @@ accepted before and did nothing. An instance that was stored with claims keeps r
 taken while they are in it: `torngat instance stop` and `start` fail too. Remove the claims first, with a `PATCH` of the
 API that sends `{"spec": {"claims": []}}`. It can be deleted as it is.
 
+## `torngat volume delete`, `torngat instance delete` and `torngat image delete` need `--project` (breaking)
+
+- A delete that loses data wants the project typed: `torngat volume delete`, `torngat instance delete` and
+  `torngat image delete` no longer take it from `TORNGAT_PROJECT`. Give
+  `--project ORG/PROJECT`, also for an instance whose boot disk stays (`keep`). `torngat image --platform delete` is as before: a
+  platform image is in no project. Without `--project`, nothing is sent and the exit code is 2. Change the scripts that set only the variable.
+- The other deletes in the project of `TORNGAT_PROJECT` work as before, and first print on standard error what goes, with
+  its organization and project. With `--project` nothing more is printed.
+
 ## Projects and organizations can be deleted
 
 - `torngat project delete ORG/PROJECT` and `torngat org delete ORG`, and `DELETE` in the API, delete a project or an
@@ -335,7 +344,18 @@ of its reads, lists, creates and changes:
   `&role_owner=organization` for a role of your own. Without `role_owner` it is the predefined role of that name.
 - An organization's `admin` can define tag keys, up to 16, each with up to 16 values: `POST /v1/orgs/{org}/tagKeys` with
   a `name`, a `description` and `values`; `POST .../tagKeys/{key}/values` adds one, `DELETE` removes a value or a key.
-  Everyone with a role on the organization can read them. Nothing can be tagged with them yet.
+  Everyone with a role on the organization can read them.
+- An organization's `admin` can attach a tag, a key with one of its values, to the organization or to a project, up to 16
+  each: `POST /v1/orgs/{org}/tagBindings`, or `/v1/orgs/{org}/projects/{project}/tagBindings`, with
+  `{"key": "env", "value": "prod"}`. A project has its organization's tags too; its own value comes first. `GET` lists
+  them, `DELETE .../tagBindings/{key}` takes one off. Who is `admin` of the project only can read
+  them, not change them. Nothing depends on a tag yet.
+- A tag key or a value that is attached cannot be deleted: take it off first. The answer names the first ten places.
+- A tag key that cannot be read cannot be deleted either while something may have it. `GET .../tagBindings` shows such a
+  tag with a `key_uid` and no `key`: take it off with `DELETE .../tagBindings?key_uid=<uid>`, then delete the key.
+- A project's tags go with it: one that is deleted and made again under its name has none of its own.
+- When the tags of an organization or a project cannot be read, everyone but an administrator's key is refused there with
+  `503`. With such a key, `DELETE .../tagBindings?all=true` takes all of them off; then attach them again.
 - A role of your own that is given to someone cannot be deleted: remove its role bindings first. One that is shown as
   `unreadable` gives nothing: remove the role bindings that name it, delete it, make it again and give it again.
 - A permission of your own role that this version does not let such a role hold is in `inactive_permissions` and gives

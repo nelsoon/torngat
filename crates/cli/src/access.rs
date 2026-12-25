@@ -9,7 +9,7 @@ use torngat_api::iam::{Identity, Principal, RoleBindingError, RoleName};
 use crate::Cli;
 use crate::common::{
     RMW_TRIES, answer, encode, list_all, org_and_project, parse, parse_name, print_json,
-    project_path, show_items, show_list,
+    project_path, say_of_variable, show_items, show_list,
 };
 use crate::http::Client;
 use crate::members::confirm;
@@ -26,7 +26,7 @@ pub(crate) struct On {
 impl On {
     /// The path of the organization or the project. Both on the command line are refused; a project
     /// of the environment gives way.
-    fn path(&self, cli: &Cli) -> Result<String, String> {
+    pub(crate) fn path(&self, cli: &Cli) -> Result<String, String> {
         let Some(org) = &self.org else {
             return project_path(cli.project.as_deref())
                 .map_err(|e| format!("{e}, or --org ORG for the organization itself"));
@@ -35,6 +35,24 @@ impl On {
             return Err("give --org or --project, not both".into());
         }
         Ok(format!("/v1/orgs/{org}"))
+    }
+
+    /// Whether the place is the project of the environment, which the command line does not show.
+    pub(crate) fn of_variable(&self, cli: &Cli) -> bool {
+        self.org.is_none() && !cli.project_typed
+    }
+
+    /// [`On::path`], for what empties the place: refused when it is not on the command line. The
+    /// project of the environment may be another than the one that is meant.
+    pub(crate) fn typed_path(&self, cli: &Cli) -> Result<String, String> {
+        if self.of_variable(cli) {
+            return Err(
+                "give --org ORG or --project ORG/PROJECT on the command line (TORNGAT_PROJECT is \
+                 not enough for this): nothing was done"
+                    .into(),
+            );
+        }
+        self.path(cli)
     }
 }
 
@@ -393,6 +411,9 @@ pub(crate) async fn access(c: &Client, cli: &Cli, cmd: &AccessCmd) -> Result<(),
         AccessCmd::Revoke { id, on } => {
             let roles = format!("{}/roleBindings", on.path(cli)?);
             let path = format!("{roles}/{}", encode(id));
+            if on.of_variable(cli) {
+                say_of_variable("deleting", &path);
+            }
             answer(&c.request("DELETE", &path, None).await?);
             warn_of_few(c, on, &roles).await;
             Ok(())
