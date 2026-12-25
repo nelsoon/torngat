@@ -46,7 +46,11 @@ refused with `400 INVALID_ARGUMENT`.
 A request body that is not JSON, or not of the form the request takes (a value of the wrong type, an unknown field or
 value), is refused with `400 INVALID_ARGUMENT` and one fixed message, `invalid request body: it is not the JSON this
 request takes (what was sent is not repeated)`: the answer repeats nothing you sent. Check the body against the
-request's form.
+request's form. The create of an object takes its `labels` and its `spec`: `metadata`, `status`, `etag` and `uid`, which
+the platform sets, are refused by name. To make an object from one you read, send its `spec`, and its `metadata.labels`
+as `labels`; for a role binding, leave out the `provider_uid` of its `principal` and its `role_uid`, which the platform
+sets too; for a [deny rule](access.md#deny-rules-what-nobody-may-do-whatever-their-roles), send its `metadata.node` as `node`,
+and leave out the `provider_uid` and `account_uid` of its principals.
 
 To read something at least as new as a change you made, give `min_revision` with the `etag` the change answered,
 without its quotes: the answer then holds that change and everything before it. The `etag` is opaque: copy it as you

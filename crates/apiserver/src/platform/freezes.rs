@@ -31,6 +31,7 @@ use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::freezes::{find_row, page, read, shown};
 use crate::handlers::{ListResponse, body, in_own_task, name, now, query};
+use crate::merge::Only;
 use crate::platform::node_records::read_together;
 use crate::tenancy::delete::{freeze_key, state_as};
 use crate::tenancy::{
@@ -223,9 +224,9 @@ async fn instances_of(st: &AppState, of: &Scope) -> Result<FrozenInstances, ApiE
 pub async fn create_freeze(
     State(st): State<AppState>,
     Extension(by): Extension<Authorized>,
-    b: Body<NewFreeze>,
+    b: Body<Only<NewFreeze>>,
 ) -> Result<Json<Freeze>, ApiError> {
-    let asked = body(b)?;
+    let Only(asked) = body(b)?;
     asked.validate()?;
     in_own_task(async move { create(&st, &by, asked, LAND_WITHIN).await })
         .await
@@ -382,12 +383,12 @@ pub async fn lift_freeze(
     State(st): State<AppState>,
     Extension(by): Extension<Authorized>,
     Path(id): Path<String>,
-    b: Body<LiftFreeze>,
+    b: Body<Only<LiftFreeze>>,
 ) -> Result<Json<Freeze>, ApiError> {
     let Some(id) = id.strip_suffix(LIFT) else {
         return Err(ApiError::NotFound(format!("platform/freezes/{id}")));
     };
-    let asked = body(b)?;
+    let Only(asked) = body(b)?;
     asked.validate()?;
     let (of, hold) = by_id(&st, id).await?;
     in_own_task(async move { lift(&st, &by, of, Some(hold.uid), asked.reason).await })
@@ -398,9 +399,9 @@ pub async fn lift_freeze(
 pub async fn lift_freeze_of(
     State(st): State<AppState>,
     Extension(by): Extension<Authorized>,
-    b: Body<LiftFreezeOf>,
+    b: Body<Only<LiftFreezeOf>>,
 ) -> Result<Json<Freeze>, ApiError> {
-    let asked = body(b)?;
+    let Only(asked) = body(b)?;
     asked.validate()?;
     let of = scope(asked.organization, asked.project);
     in_own_task(async move { lift(&st, &by, of, None, asked.reason).await })

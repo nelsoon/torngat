@@ -1,13 +1,17 @@
-//! The body of a `PATCH`: a JSON merge patch (RFC 7396) of an object's `labels` and `spec`, with the
-//! `etag` it is conditioned on.
+//! The bodies that clients write: of a `PATCH` ([`Update`]) and of a create ([`Input`], [`Only`],
+//! [`Tagged`]).
+//!
+//! In both, a field that the type does not have is refused at every depth, by the decoding itself
+//! ([`Known`]): there is no list of fields to keep in step. A type that looks for its fields itself
+//! (tagged, untagged, with a flattened part) would hide an unknown one: a body with such a part is
+//! refused, but for a flattened part of texts alone, which only the test of every kind finds. A
+//! name sent twice in one object is refused, and so is, at a create, what only the server sets.
+//!
+//! A `PATCH` is a JSON merge patch (RFC 7396) of an object's `labels` and `spec`, with the `etag` it
+//! is conditioned on.
 //!
 //! What is sent changes, the rest stays. An object is merged field by field, a list replaced whole.
-//! `null` clears a field that can be without a value, and is refused on any other. A field that the
-//! stored type does not have is refused at every depth, by the decoding itself ([`Known`]): there is
-//! no list of fields to keep in step. A type that looks for its fields itself (tagged, untagged, with
-//! a flattened part) would hide an unknown one: a spec with such a part is refused, but for a
-//! flattened part of texts alone, which only the test of every kind finds. A name sent twice in one
-//! object is refused.
+//! `null` clears a field that can be without a value, and is refused on any other.
 //!
 //! [`crate::crud::update_object`] applies it, for every kind, to the object as read for that write.
 
@@ -24,6 +28,79 @@ use torngat_api::Etag;
 
 use crate::ApiError;
 use crate::handlers::UNREADABLE_BODY;
+
+/// What only the server sets, by the names it has in an object as read.
+const SERVER_SET: [&str; 4] = ["metadata", "status", "etag", "uid"];
+
+/// Said of a create with `name`, one of [`SERVER_SET`], in its body, `null` too. There is no object
+/// yet that it could be compared with. Not ignored: whoever sends an object as read to make another
+/// would lose its labels, which are in `metadata`, and not know.
+fn set_by_the_platform(name: &str) -> String {
+    format!(
+        "{name} is set by the platform: remove it from what you send (an object's labels go in \
+         labels, at the top level)"
+    )
+}
+
+/// The [`set_by_the_platform`] that the parser's error `text` holds. The answer is made here again,
+/// so that nothing else of the text is in it.
+pub(crate) fn server_set_in(text: &str) -> Option<String> {
+    let mut said = SERVER_SET.iter().map(|name| set_by_the_platform(name));
+    said.find(|said| text.contains(said.as_str()))
+}
+
+/// The body of a create as sent: no name twice in an object, and nothing that only the server sets.
+fn sent<'de, D: Deserializer<'de>>(d: D) -> Result<Value, D::Error> {
+    let Distinct(value) = Distinct::deserialize(d)?;
+    match SERVER_SET.iter().find(|name| value.get(name).is_some()) {
+        Some(name) => Err(D::Error::custom(set_by_the_platform(name))),
+        None => Ok(value),
+    }
+}
+
+/// The body of a create, read as a `T`.
+#[derive(Debug)]
+pub struct Only<T>(pub(crate) T);
+
+impl<'de, T: DeserializeOwned> Deserialize<'de> for Only<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let read = known(sent(d)?).map(Self);
+        read.ok_or_else(|| D::Error::custom("not the body of this create"))
+    }
+}
+
+/// [`Only`] for a `T` with a tagged part, which [`Known`] refuses: each part of `T` must refuse an
+/// unknown field itself (`deny_unknown_fields`). It takes a list for a structure, as serde does.
+#[derive(Debug)]
+pub struct Tagged<T>(pub(crate) T);
+
+impl<'de, T: DeserializeOwned> Deserialize<'de> for Tagged<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        T::deserialize(sent(d)?).map(Self).map_err(D::Error::custom)
+    }
+}
+
+/// What a client sends to make an object whose spec is `S`: this and nothing else.
+#[derive(Debug, Deserialize)]
+#[serde(from = "Only<New<S>>", bound = "S: DeserializeOwned")]
+pub struct Input<S> {
+    pub(crate) labels: BTreeMap<String, String>,
+    pub(crate) spec: S,
+}
+
+/// [`Input`] as [`Only`] reads it.
+#[derive(Deserialize)]
+struct New<S> {
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+    spec: S,
+}
+
+impl<S> From<Only<New<S>>> for Input<S> {
+    fn from(Only(New { labels, spec }): Only<New<S>>) -> Self {
+        Self { labels, spec }
+    }
+}
 
 /// A change of an object whose spec is `S`. `etag`, if given, must match (AIP-154).
 #[derive(Debug, Deserialize)]

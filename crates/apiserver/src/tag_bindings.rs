@@ -25,6 +25,7 @@ use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::handlers::{ListResponse, body, in_own_task, last_segment, name, now, query};
 use crate::load::node;
+use crate::merge::Only;
 use crate::role_bindings::{still_there, write_on};
 use crate::tags::{Named, keys_of, tags_at};
 use crate::tenancy::{Body, changed, log_change, path, resolved, state_key, state_now, unreadable};
@@ -107,10 +108,10 @@ pub async fn create_tag_binding(
     Extension(by): Extension<Principal>,
     Extension(authorized): Extension<Authorized>,
     params: PathOf,
-    b: Body<CreateTagBindingRequest>,
+    b: Body<Only<CreateTagBindingRequest>>,
 ) -> Result<Show<TagBinding>, ApiError> {
     let of = target(&params)?;
-    let asked = body(b)?;
+    let Only(asked) = body(b)?;
     asked.validate_on(&node(&of))?;
     let (key, value, on) = (asked.key.clone(), asked.value.clone(), node(&of));
     let done = change(st, by, &authorized, of, Some(Edit::Attach(asked))).await?;

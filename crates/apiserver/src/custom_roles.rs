@@ -35,6 +35,7 @@ use crate::handlers::{
     query, store_key,
 };
 use crate::load::NodeRead;
+use crate::merge::Only;
 use crate::revision::{check_etag, etag};
 use crate::role_bindings::{none_gives, still_there, write_on};
 use crate::tenancy::{Body, changed, log_change, path, resolved};
@@ -305,11 +306,11 @@ pub async fn create_custom_role(
     Extension(authorized): Extension<Authorized>,
     Path(org): Path<String>,
     q: Params<CreateRoleQuery>,
-    b: Body<CreateRoleRequest>,
+    b: Body<Only<CreateRoleRequest>>,
 ) -> Result<Show<Role>, ApiError> {
     let id = name("role", &query(q)?.role_id)?;
     let named = Named::parse(&org, id.to_string())?;
-    let asked = body(b)?;
+    let Only(asked) = body(b)?;
     asked.validate()?;
     let holds = holdable(&named, &asked.permissions)?;
     if is_predefined(&id) {

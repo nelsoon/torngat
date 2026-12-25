@@ -17,6 +17,7 @@ use torngat_store::{Condition, Key, Operation, Precondition, Prefix, StoreError,
 use super::nodes::identity_key;
 use crate::auth::Authorized;
 use crate::handlers::{ListQuery, ListResponse, body, name, node_key, query};
+use crate::merge::Only;
 use crate::{ApiError, AppState};
 
 /// Same layout as the controller's `keys::node_registration`, which the join reads.
@@ -47,10 +48,11 @@ const NODE_CONDITION: usize = 1;
 pub async fn create_node_registration(
     Extension(by): Extension<Authorized>,
     q: Result<Query<CreateQuery>, QueryRejection>,
-    b: Result<Json<CreateNodeRegistrationRequest>, JsonRejection>,
+    b: Result<Json<Only<CreateNodeRegistrationRequest>>, JsonRejection>,
 ) -> Result<Json<NodeRegistrationInfo>, ApiError> {
     let n = name("node", &query(q)?.node_registration_id)?;
     let r = body(b)?
+        .0
         .registration(OffsetDateTime::now_utc())
         .map_err(ApiError::InvalidArgument)?;
     let rkey = key(&n)?;

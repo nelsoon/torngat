@@ -353,6 +353,13 @@ async fn a_custom_role_is_made_only_of_what_one_may_hold() {
         (with("uid", json!(IDP)), "invalid request body"),
     ] {
         for (method, uri) in [("POST", "/v1/orgs/acme/roles?role_id=new"), ("PATCH", OPS)] {
+            // A create says of what the platform sets that it does.
+            let of_the_platform = method == "POST" && body.get("uid").is_some();
+            let why = if of_the_platform {
+                "uid is set by the platform"
+            } else {
+                why
+            };
             let got = e.says(Roles::default(), (method, uri, body.clone())).await;
             assert!(!got.1.to_string().contains("compute.instance.get"));
             refused(got, 400, why);

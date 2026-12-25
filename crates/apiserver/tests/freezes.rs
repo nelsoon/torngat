@@ -68,12 +68,17 @@ impl Env {
     }
 
     async fn call(&self, method: &str, uri: &str, body: Option<Value>) -> (u16, Value) {
+        let body = body.map_or_else(Body::empty, |b| Body::from(b.to_string()));
+        self.send(method, uri, body).await
+    }
+
+    async fn send(&self, method: &str, uri: &str, body: Body) -> (u16, Value) {
         let req = Request::builder()
             .method(method)
             .uri(uri)
             .extension(testing::admin())
             .header("content-type", "application/json")
-            .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+            .body(body)
             .unwrap();
         let resp = self.app.clone().oneshot(req).await.unwrap();
         let status = resp.status().as_u16();
@@ -219,6 +224,26 @@ async fn a_gone_or_missing_node_is_not_frozen() {
     for uri in [format!("{id}"), format!("{id}:thaw"), "x:lift".into()] {
         let uri = format!("{FREEZES}/{uri}");
         assert_eq!(e.refused(&uri, why.clone()).await.0, 404, "{uri}");
+    }
+    // What only the platform sets is refused by its name in a lift too, as in every create.
+    let of = json!({"organization": "acme", "reason": "x"});
+    for (uri, good) in [(format!("{FREEZES}/{id}:lift"), why), (LIFT.into(), of)] {
+        for (field, name_it) in [
+            ("metadata", true),
+            ("status", true),
+            ("etag", true),
+            ("uid", true),
+            ("folder", false),
+        ] {
+            let mut body = good.clone();
+            body[field] = json!("x");
+            let (s, said) = e.refused(&uri, body).await;
+            let named = said.contains(&format!("{field} is set by the platform"));
+            assert_eq!((s, named), (400, name_it), "{uri} {field}: {said}");
+        }
+        let twice = good.to_string().replacen('{', r#"{"reason":"y","#, 1);
+        let (s, v) = e.send("POST", &uri, Body::from(twice)).await;
+        assert_eq!(s, 400, "{uri}: {v}");
     }
 
     let web = e.ok("GET", WEB, None).await;

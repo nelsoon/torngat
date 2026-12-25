@@ -1,5 +1,5 @@
 //! The API boundary (`docs/SECURITY-NOTES.md`, **apiserver**): what a client may not set is
-//! ignored at the create and refused at the update, and every `validate()` runs, for every kind of object with a spec that a client creates
+//! refused at the create and at the update, and every `validate()` runs, for every kind of object with a spec that a client creates
 //! or changes; and for the requests that carry no such object.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
@@ -63,12 +63,18 @@ async fn call(
     uri: &str,
     body: Option<&Value>,
 ) -> (StatusCode, Value) {
+    let body = body.map_or_else(Body::empty, |v| Body::from(v.to_string()));
+    send(app, method, uri, body).await
+}
+
+/// [`call`], with its body as it is sent.
+async fn send(app: &Router, method: Method, uri: &str, body: Body) -> (StatusCode, Value) {
     let req = Request::builder()
         .method(method)
         .uri(uri)
         .extension(testing::admin())
         .header("content-type", "application/json")
-        .body(body.map_or_else(Body::empty, |v| Body::from(v.to_string())))
+        .body(body)
         .unwrap();
     let resp = app.clone().oneshot(req).await.unwrap();
     let status = resp.status();
@@ -309,7 +315,7 @@ async fn stored(e: &Env, one: &str) -> Option<Value> {
 }
 
 /// Every object as read back after its create and after an update, each body passed through
-/// `send` first; a tenant's also as it is stored. An update whose body `send` changed is refused,
+/// `send` first; a tenant's also as it is stored. A write whose body `send` changed is refused,
 /// and changes nothing; then it is made as it was.
 async fn made(send: fn(Value) -> Value) -> Vec<Value> {
     let e = env().await;
@@ -323,16 +329,16 @@ async fn made(send: fn(Value) -> Value) -> Vec<Value> {
         }
         for (method, uri, mut body) in writes {
             let honest = json!({"spec": body["spec"], "labels": body["labels"]});
-            if method == Method::PATCH && body != honest {
+            if body != honest {
                 let before = call(&e.app, Method::GET, &k.one, None).await;
                 for part in body.as_object().unwrap().keys() {
                     if honest.get(part).is_none() {
                         let mut one = honest.clone();
                         one[part] = body[part].clone();
-                        refused(&uri, &call(&e.app, Method::PATCH, &uri, Some(&one)).await);
+                        refused(&uri, &call(&e.app, method.clone(), &uri, Some(&one)).await);
                     }
                 }
-                refused(&uri, &call(&e.app, Method::PATCH, &uri, Some(&body)).await);
+                refused(&uri, &call(&e.app, method.clone(), &uri, Some(&body)).await);
                 assert_eq!(call(&e.app, Method::GET, &k.one, None).await, before);
                 body = honest;
             }
@@ -349,8 +355,8 @@ async fn made(send: fn(Value) -> Value) -> Vec<Value> {
 }
 
 /// A client sets an object's labels and spec, nothing else: with the metadata and the status of
-/// its own making in the body (and their fields beside them), a create makes the object that the same
-/// request without them makes, and an update is refused, for every kind.
+/// its own making in the body (and their fields beside them), a create and an update are refused,
+/// for every kind, and what is made after is as if they had not been sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_the_server_sets_is_never_taken_from_a_client() {
     let (honest, forged) = (made(|b| b).await, made(forge).await);
@@ -374,6 +380,185 @@ async fn what_the_server_sets_is_never_taken_from_a_client() {
         }
         assert_eq!(f, h);
     }
+}
+
+/// Whether the request address `uri` is on the route `path`.
+fn is_at(uri: &str, path: &str) -> bool {
+    let uri = uri.split('?').next().unwrap();
+    let (uri, path) = (uri.split('/'), path.split('/'));
+    uri.clone().count() == path.clone().count()
+        && uri.zip(path).all(|(u, p)| u == p || p.starts_with('{'))
+}
+
+/// Where each object in `v` is, as JSON pointers.
+fn objects(v: &Value, at: &str) -> Vec<String> {
+    let below: Vec<_> = match v {
+        Value::Object(fields) => fields.iter().map(|(k, v)| (k.clone(), v)).collect(),
+        Value::Array(items) => {
+            let items = items.iter().enumerate();
+            items.map(|(i, v)| (i.to_string(), v)).collect()
+        }
+        _ => Vec::new(),
+    };
+    let own = v.is_object().then(|| at.to_owned());
+    let below = below.into_iter();
+    let below = below.flat_map(|(k, v)| objects(v, &format!("{at}/{k}")));
+    own.into_iter().chain(below).collect()
+}
+
+/// Every create that takes a body, each after what it names: its address, and a body it takes.
+fn creates() -> Vec<(String, Value)> {
+    let key = format!("torngatk1-sha256:{}", "a".repeat(64));
+    let without_a_spec = [
+        (
+            "/v1/platform/nodeRegistrations?node_registration_id=n9",
+            json!({"roles": ["compute"], "labels": {"a": "1"}}),
+        ),
+        ("/v1/platform/joinTokens", json!({"node": "n9"})),
+        (
+            "/v1/platform/adminKeys",
+            json!({"name": "new", "fingerprint": key}),
+        ),
+    ];
+    let with_a_spec = kinds().into_iter().filter_map(|k| {
+        let (collection, id) = k.create?;
+        let uri = format!("{collection}?{id}={}", k.name);
+        Some((uri, json!({"spec": k.spec, "labels": {"a": "1"}})))
+    });
+    let ann = json!({"kind": "user", "provider": "corp", "id": "ann"});
+    let own = json!({"spec": {"role": "billing", "role_owner": "organization", "principal": ann}});
+    let role = json!({
+        "title": "Billing", "description": "", "permissions": ["compute.instances.list"],
+    });
+    let prod = json!({"name": "prod", "description": ""});
+    let key = json!({"name": "env", "description": "", "values": [prod]});
+    let tag = json!({"key": "env", "value": "prod"});
+    let project = json!({"kind": "project", "org": "acme", "project": "web"});
+    let rule = json!({"node": project, "spec": {
+        "principals": [ann, {"kind": "users"}], "except": [{"kind": "service_accounts"}],
+        "permissions": ["storage.volumes.delete"], "sets": ["changes"],
+    }});
+    let freeze = json!({
+        "organization": "acme", "project": "web", "level": "stopped", "deletes": "refused",
+        "reason": "unpaid", "note": "ticket 1",
+    });
+    let access = [
+        ("/v1/orgs/acme/denyRules?deny_rule_id=new".into(), rule),
+        ("/v1/orgs/acme/roles?role_id=billing".into(), role),
+        ("/v1/orgs/acme/tagKeys".into(), key),
+        (
+            "/v1/orgs/acme/tagKeys/env/values".into(),
+            json!({"name": "test", "description": ""}),
+        ),
+        ("/v1/orgs/acme/tagBindings".into(), tag.clone()),
+        (format!("{PROJECT}/tagBindings"), tag),
+        (
+            "/v1/orgs/acme/roleBindings".into(),
+            json!({"spec": {"role": "viewer", "principal": ann}}),
+        ),
+        (format!("{PROJECT}/roleBindings"), own),
+        ("/v1/platform/freezes".into(), freeze),
+    ];
+    let without_a_spec = without_a_spec.map(|(uri, body)| (uri.to_owned(), body));
+    let others = without_a_spec.into_iter().chain(with_a_spec);
+    others.chain(access).collect()
+}
+
+/// A route that makes an object asks for a permission to create: each is in [`creates`].
+#[test]
+fn the_creates_checked_are_every_create() {
+    let table = routes::table();
+    let creates = creates();
+    let mut found = 0;
+    for r in table.routes() {
+        let routes::Access::Needs(needs) = r.access else {
+            continue;
+        };
+        if r.verb == routes::Verb::Post && needs.permission.name().ends_with(".create") {
+            let checked = creates.iter().any(|(uri, _)| is_at(uri, r.path));
+            assert!(
+                checked,
+                "{} makes an object and is not in `creates`",
+                r.path
+            );
+            found += 1;
+        }
+    }
+    assert_eq!(found, creates.len());
+}
+
+/// What only the server sets, by the names it has in an object as read: refused by name.
+const SERVER_SET: [&str; 4] = ["metadata", "status", "etag", "uid"];
+/// What it sets in an object's metadata: no field at the top of a body.
+const IN_METADATA: [&str; 5] = [
+    "cell",
+    "generation",
+    "create_time",
+    "update_time",
+    "delete_time",
+];
+
+/// A create with a field that the kind does not have, or with a name twice, in any object of its
+/// body, or with what only the server sets, is refused with a fixed message, for every kind, and
+/// makes nothing: its collection reads the same after. The same request without it makes the
+/// object, which the collection shows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_create_with_an_unknown_field_or_a_name_twice_makes_nothing() {
+    const SAID: &str = "invalid request body: it is not the JSON this request takes (what was \
+                        sent is not repeated)";
+    let e = env().await;
+    for (uri, good) in creates() {
+        let collection = uri.split('?').next().unwrap();
+        // A tag key's values are read with it.
+        let collection = collection.strip_suffix("/values").unwrap_or(collection);
+        let list = async || {
+            let (s, v) = call(&e.app, Method::GET, collection, None).await;
+            assert_eq!(s, StatusCode::OK, "{collection}: {v}");
+            v
+        };
+        let before = list().await;
+        let text = good.to_string();
+        let mut bad = Vec::new();
+        for at in objects(&good, "") {
+            let object = good.pointer(&at).unwrap();
+            let part = object.to_string();
+            for (field, v) in object.as_object().unwrap() {
+                let twice = format!(r#"{{"{field}":{v},{}"#, &part[1..]);
+                bad.push(text.replacen(&part, &twice, 1));
+            }
+            // Any name is a label's.
+            if at != "/labels" {
+                let mut body = good.clone();
+                body.pointer_mut(&at).unwrap()["unheard_of"] = json!(1);
+                bad.push(body.to_string());
+            }
+        }
+        for body in bad {
+            let answer = send(&e.app, Method::POST, &uri, Body::from(body.clone())).await;
+            assert_eq!(refused(&body, &answer), SAID, "{uri}: {body}");
+        }
+        for name in SERVER_SET.into_iter().chain(IN_METADATA) {
+            let said = if SERVER_SET.contains(&name) {
+                format!(
+                    "{name} is set by the platform: remove it from what you send (an object's \
+                     labels go in labels, at the top level)"
+                )
+            } else {
+                SAID.into()
+            };
+            for value in [json!(FORGED_ID), json!({"labels": {"a": "1"}}), Value::Null] {
+                let mut body = good.clone();
+                body[name] = value;
+                let answer = call(&e.app, Method::POST, &uri, Some(&body)).await;
+                assert_eq!(refused(name, &answer), said, "{uri}: {body}");
+            }
+        }
+        assert_eq!(list().await, before, "{uri}");
+        let (s, v) = call(&e.app, Method::POST, &uri, Some(&good)).await;
+        assert_eq!(s, StatusCode::OK, "{uri}: {v}");
+        assert_ne!(list().await, before, "{uri}");
+    }
+    e.store.shutdown().await.unwrap();
 }
 
 /// The message of a request refused as invalid.
@@ -561,11 +746,7 @@ async fn every_validate_runs_on_the_other_requests() {
 fn the_kinds_checked_are_every_kind_a_client_writes() {
     let kinds = kinds();
     let checked = |path: &str| {
-        let is = |uri: &str| {
-            let (uri, path) = (uri.split('/'), path.split('/'));
-            uri.clone().count() == path.clone().count()
-                && uri.zip(path).all(|(u, p)| u == p || p.starts_with('{'))
-        };
+        let is = |uri: &str| is_at(uri, path);
         kinds
             .iter()
             .any(|k| is(&k.one) || k.create.as_ref().is_some_and(|(c, _)| is(c)))

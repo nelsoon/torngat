@@ -22,7 +22,7 @@ use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::creates::{NotMade, RequestId, create_in};
 use crate::crud::{CAS_RETRIES, Input, Kind, invalid, new_object, retry_wait};
-use crate::merge::Update;
+use crate::merge::{Update, server_set_in};
 use crate::revision::{check_etag, etag};
 use crate::tenancy::delete::is_under_a_freeze;
 use crate::tenancy::{Resolved, uid_now};
@@ -42,12 +42,19 @@ pub(crate) const UNREADABLE_BODY: &str =
 
 /// The body of a request, or [`UNREADABLE_BODY`]. A refusal that is not about what the body holds
 /// (no JSON content type, a body over the size limit) keeps axum's own text, which names none of it.
+///
+/// A create with what the server sets is told so. Its reader can say it only in the parser's error,
+/// whose text is looked at here and never shown ([`server_set_in`]).
 pub(crate) fn body<T>(b: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
     b.map(|Json(t)| t).map_err(|e| match e {
         JsonRejection::MissingJsonContentType(_) | JsonRejection::BytesRejection(_) => {
             ApiError::InvalidArgument(format!("invalid request body: {}", e.body_text()))
         }
-        _ => ApiError::InvalidArgument(UNREADABLE_BODY.into()),
+        e => {
+            let said = server_set_in(&e.body_text());
+            let said = said.unwrap_or_else(|| UNREADABLE_BODY.into());
+            ApiError::InvalidArgument(said)
+        }
     })
 }
 
@@ -121,14 +128,6 @@ pub(crate) async fn in_own_task<T: Send + 'static>(
 
 // ---------- instances ----------
 
-/// Client-writable part of an instance: everything else is server-set and ignored if sent.
-#[derive(Debug, Deserialize)]
-pub struct InstanceInput {
-    #[serde(default)]
-    labels: BTreeMap<String, String>,
-    spec: InstanceSpec,
-}
-
 #[derive(Debug, Deserialize)]
 pub struct CreateQuery {
     instance_id: String,
@@ -152,7 +151,7 @@ pub(crate) struct RequestRecord {
 }
 
 impl RequestRecord {
-    pub(crate) fn new(target: String, operation: Uuid, input: &InstanceInput) -> Self {
+    pub(crate) fn new(target: String, operation: Uuid, input: &Input<InstanceSpec>) -> Self {
         let mut spec = input.spec.clone();
         let user_data = spec.user_data.take();
         Self {
@@ -186,7 +185,7 @@ pub async fn create_instance(
     State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
     q: Result<Query<CreateQuery>, QueryRejection>,
-    b: Result<Json<InstanceInput>, JsonRejection>,
+    b: Result<Json<Input<InstanceSpec>>, JsonRejection>,
 ) -> Result<Show<Operation>, ApiError> {
     let q = query(q)?;
     let input = body(b)?;
@@ -206,7 +205,7 @@ pub(crate) async fn create(
     st: AppState,
     within: Resolved,
     n: Name,
-    input: InstanceInput,
+    input: Input<InstanceSpec>,
     request_id: Option<Uuid>,
 ) -> Result<Operation, ApiError> {
     let scope = &within.of;
@@ -223,10 +222,6 @@ pub(crate) async fn create(
         let asked = RequestRecord::new(target.clone(), id, &input);
         (RequestId::new("requests", &within, request), asked)
     });
-    let input = Input {
-        labels: input.labels,
-        spec: input.spec,
-    };
     let obj: Instance = new_object((scope.clone(), n, Uuid::now_v7()), input, status)?;
     let volume_type = obj.spec.boot_disk.as_ref().map(|b| &b.volume_type);
     // The instance, its operation and the record of the request id in one write (#157, owner's

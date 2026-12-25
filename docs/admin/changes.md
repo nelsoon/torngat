@@ -62,6 +62,20 @@ Going back to the previous version: go back to its `torngat` too.
 An earlier `torngat` with this version does not remove labels with `node set-labels`, nor reopen a node with
 `node eligible`: its command answers as if it had.
 
+## A create takes only what you can set (breaking)
+
+The create of an object takes its `labels` and its `spec`, and nothing else: any other field, anywhere in the body, is
+now refused (`400`), as a change refuses it, and so is a name sent twice in one object. (An organization's own role
+has no `spec`: its create names `title`, `description` and `permissions` directly.) Before:
+
+- `metadata`, `status`, `etag` and `uid`, which the platform sets, were ignored: remove them. **To make an object from one
+  you read, send its `spec`, and its `metadata.labels` as `labels`.**
+- A misspelt field below the top of the `spec`, any misspelt field of an instance, and a misspelt `labels` were ignored,
+  so that a misspelt `keep` of a boot disk was lost without a word.
+
+After a `400` on a create sent again with its `request_id` across this update, read the object: the first attempt may
+have made it.
+
 ## An organization of your own
 
 Every cluster has the organization `system`, for the operators' own machines. A cluster that exists gets it, empty, a few
@@ -645,7 +659,7 @@ wait up to about 950 ms before it is answered or refused with `409`.
 
 - Each node has a unique id, made when it joins, which its record (`metadata.uid`) and its identity hold. An instance,
   an image being imported, a storage pool and a host network show their node's id in `status.node_uid`, beside the
-  node's name. The id is set by the controller; a `node_uid` you send is ignored.
+  node's name. The id is set by the controller; a `node_uid` you send is refused.
 - A node removed and joined again under the same name is a new node with a new id: it gets nothing of the old one.
   An object of the old node (a pool, a host network, an instance, an import) is on no node: nothing is sent to the new
   node for it, and the status of an instance, an image or a pool says "placed on a node that no longer exists: delete

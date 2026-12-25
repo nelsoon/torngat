@@ -39,6 +39,7 @@ use crate::handlers::{
 };
 use crate::identity_providers::{no_such_provider, uid_to_name, whole_record};
 use crate::load::{NodeRead, SearchTurn, custom_roles, decoded, given_on, node};
+use crate::merge::Tagged;
 use crate::revision::etag;
 use crate::tenancy::delete::state_as;
 use crate::tenancy::{Body, changed, log_change, path, resolved, state_now, unreadable, write_at};
@@ -729,9 +730,9 @@ pub async fn create_role_binding(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
     Extension(authorized): Extension<Authorized>,
-    b: Body<CreateRoleBindingRequest>,
+    b: Body<Tagged<CreateRoleBindingRequest>>,
 ) -> Result<Show<RoleBinding>, ApiError> {
-    let asked = body(b)?;
+    let Tagged(asked) = body(b)?;
     let on = authorized.node()?.clone();
     asked.validate_on(&node(&on.of))?;
     let within = authorized.within()?;

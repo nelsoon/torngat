@@ -1,7 +1,9 @@
 use serde_json::json;
 use torngat_api::compute::InstanceSpec;
+use torngat_api::iam::CreateRoleBindingRequest;
 use torngat_api::identity::IdentityProviderSpec;
 use torngat_api::image::ImageSpec;
+use torngat_api::join::CreateJoinTokenRequest;
 use torngat_api::network::{HostNetworkSpec, NetworkSpec, ProviderNetworkSpec};
 use torngat_api::node::NodeSpec;
 use torngat_api::storage::{StoragePoolSpec, VolumeSpec, VolumeTypeSpec};
@@ -25,74 +27,87 @@ fn patched<S: Serialize + DeserializeOwned>(stored: &Value, patch: &Value) -> Op
 
 type Patched = fn(&Value, &Value) -> Option<Value>;
 
-/// Every kind that a client changes, with a spec that has an object or a list where it can.
-fn kinds() -> Vec<(&'static str, Patched, Value)> {
+/// The spec of a create's `body`, as JSON; `None`: refused.
+fn created<S: Serialize + DeserializeOwned>(body: &Value) -> Option<Value> {
+    let input: Input<S> = serde_json::from_str(&body.to_string()).ok()?;
+    Some(serde_json::to_value(input.spec).unwrap())
+}
+
+type Created = fn(&Value) -> Option<Value>;
+
+/// What reads a change of a kind, and what reads a new object of it.
+fn reads<S: Serialize + DeserializeOwned>() -> (Patched, Created) {
+    (patched::<S>, created::<S>)
+}
+
+/// Every kind that a client writes, with a spec that has an object or a list where it can.
+fn kinds() -> Vec<(&'static str, (Patched, Created), Value)> {
     let disk = json!({"volume_type": "fast", "size_gib": 10, "image": {"name": "debian"}});
     let pool = json!({"scope": "external", "cidr": "203.0.113.0/24", "gateway": "203.0.113.1",
         "first": "203.0.113.10", "last": "203.0.113.20"});
     vec![
         (
             "instance",
-            patched::<InstanceSpec>,
+            reads::<InstanceSpec>(),
             json!({"vcpus": 2, "memory_mib": 64, "boot_disk": disk, "user_data": "x",
                 "disks": [{"volume": "a"}], "interfaces": [{"network": "lan"}]}),
         ),
         (
             "volume",
-            patched::<VolumeSpec>,
+            reads::<VolumeSpec>(),
             json!({"volume_type": "fast", "size_gib": 1}),
         ),
         (
             "volume type",
-            patched::<VolumeTypeSpec>,
+            reads::<VolumeTypeSpec>(),
             json!({"pools": ["a"], "limits": {"iops": {"per_gib": 3, "min": 100},
                 "burst": {"factor": 2, "seconds": 5}}}),
         ),
         (
             "storage pool",
-            patched::<StoragePoolSpec>,
+            reads::<StoragePoolSpec>(),
             json!({"node": "n1", "driver": "lvm", "source": "data"}),
         ),
         (
             "image",
-            patched::<ImageSpec>,
+            reads::<ImageSpec>(),
             json!({"volume_type": "fast",
                 "source": {"url": "https://h/x", "checksum": {"sha256": "ab"}}}),
         ),
         (
             "network",
-            patched::<NetworkSpec>,
+            reads::<NetworkSpec>(),
             json!({"private": {"cidr": "10.0.0.0/24"}}),
         ),
         (
             "host network",
-            patched::<HostNetworkSpec>,
+            reads::<HostNetworkSpec>(),
             json!({"node": "n1", "uplink": "eno1", "vlan": 5, "roles": ["provider"],
                 "physnet": "p"}),
         ),
         (
             "provider network",
-            patched::<ProviderNetworkSpec>,
+            reads::<ProviderNetworkSpec>(),
             json!({"physnet": "p", "pool": pool}),
         ),
         (
             "node",
-            patched::<NodeSpec>,
+            reads::<NodeSpec>(),
             json!({"roles": ["compute"], "role_placement": {"compute": "ineligible"}}),
         ),
         (
             "identity provider",
-            patched::<IdentityProviderSpec>,
+            reads::<IdentityProviderSpec>(),
             json!({"issuer": "https://idp.example", "audiences": ["torngat"]}),
         ),
         (
             "organization",
-            patched::<OrganizationSpec>,
+            reads::<OrganizationSpec>(),
             json!({"display_name": "Acme"}),
         ),
         (
             "project",
-            patched::<ProjectSpec>,
+            reads::<ProjectSpec>(),
             json!({"display_name": "Web"}),
         ),
     ]
@@ -127,7 +142,7 @@ fn with_field_in_each(value: &Value, field: &Value) -> Vec<Value> {
 #[test]
 fn a_patch_with_an_unknown_nested_field_is_refused() {
     let mut most = 0;
-    for (kind, patched, stored) in kinds() {
+    for (kind, (patched, _), stored) in kinds() {
         let whole = patched(&stored, &json!({})).unwrap();
         assert_eq!(patched(&stored, &whole).as_ref(), Some(&whole), "{kind}");
         for field in [json!(1), json!("x"), json!(null), json!({"a": [null]})] {
@@ -141,6 +156,31 @@ fn a_patch_with_an_unknown_nested_field_is_refused() {
     assert!(most >= 5, "{most}: the instance has five objects");
 }
 
+/// The same at a create: a field added in any object of the body, the body itself among them.
+#[test]
+fn a_create_with_an_unknown_field_is_refused() {
+    let mut most = 0;
+    for (kind, (_, created), spec) in kinds() {
+        let whole = created(&json!({ "spec": spec })).unwrap();
+        let body = json!({"labels": {"a": "b"}, "spec": whole});
+        assert_eq!(created(&body).as_ref(), Some(&whole), "{kind}");
+        for field in [json!(1), json!("x"), json!(null), json!({"a": [null]})] {
+            // Not in the labels, where any name is one.
+            let added = with_field_in_each(&json!({ "spec": whole }), &field);
+            most = most.max(added.len());
+            for added in added {
+                let mut body = body.clone();
+                merge(&mut body, &added);
+                assert_eq!(created(&body), None, "{kind}: {body}");
+            }
+        }
+    }
+    assert!(
+        most >= 6,
+        "{most}: the instance has five objects, and the body"
+    );
+}
+
 /// `null` clears each field that can be without a value, and only those.
 #[test]
 fn a_null_clears_an_optional_field_or_is_refused() {
@@ -151,7 +191,7 @@ fn a_null_clears_an_optional_field_or_is_refused() {
         ("host network", "physnet"),
     ];
     let mut seen = 0;
-    for (kind, patched, stored) in kinds() {
+    for (kind, (patched, _), stored) in kinds() {
         let whole = patched(&stored, &json!({})).unwrap();
         for (field, value) in whole.as_object().unwrap() {
             let after = patched(&stored, &json!({ field: null }));
@@ -173,10 +213,62 @@ fn a_null_clears_an_optional_field_or_is_refused() {
     assert_eq!(seen, optional.len());
 }
 
+/// At a create too, `null` is no value: the same as the field left out where it can be, refused
+/// where not, also for a field whose default it could be taken for.
+#[test]
+fn a_null_at_a_create_is_a_field_left_out_or_is_refused() {
+    let new = |kind: &str, null: Option<&str>| {
+        let (_, (_, created), mut spec) = kinds().into_iter().find(|k| k.0 == kind).unwrap();
+        if let Some(field) = null {
+            spec[field] = Value::Null;
+        }
+        created(&json!({ "spec": spec }))
+    };
+    let mut without = new("host network", None).unwrap();
+    without.as_object_mut().unwrap().remove("vlan");
+    let mut null = new("host network", Some("vlan")).unwrap();
+    assert!(null["vlan"].is_null());
+    null.as_object_mut().unwrap().remove("vlan");
+    assert_eq!(null, without);
+    for (kind, field) in [
+        ("volume", "delete_protection"),
+        ("identity provider", "disabled"),
+    ] {
+        assert!(new(kind, None).is_some());
+        assert_eq!(new(kind, Some(field)), None, "{kind}: {field}");
+    }
+}
+
+/// serde takes a list for a structure, as its fields in their order: a create does not.
+#[test]
+fn a_create_takes_no_list_for_an_object() {
+    let spec = r#"["fast", 10]"#;
+    assert!(serde_json::from_str::<VolumeSpec>(spec).is_ok());
+    let body = format!(r#"{{"spec": {spec}}}"#);
+    assert!(serde_json::from_str::<Input<VolumeSpec>>(&body).is_err());
+    assert!(serde_json::from_str::<Input<VolumeSpec>>(&format!("[{{}}, {spec}]")).is_err());
+
+    let token = r#"["n9", 600, "", null]"#;
+    assert!(serde_json::from_str::<CreateJoinTokenRequest>(token).is_ok());
+    assert!(serde_json::from_str::<Only<CreateJoinTokenRequest>>(token).is_err());
+
+    // Stated limit: a role binding's create is not read so, as a part of it is tagged and `Only`
+    // would refuse every body. `Tagged` takes a list.
+    let binding = r#"{"spec": {"role": "viewer",
+        "principal": {"kind": "user", "provider": "corp", "id": "ann"}}}"#;
+    assert!(serde_json::from_str::<Only<CreateRoleBindingRequest>>(binding).is_err());
+    let read = |body: &str| serde_json::from_str::<Tagged<CreateRoleBindingRequest>>(body);
+    let Tagged(asked) = read(binding).unwrap();
+    let list =
+        r#"[{"role": "viewer", "principal": {"kind": "user", "provider": "corp", "id": "ann"}}]"#;
+    let Tagged(listed) = read(list).unwrap();
+    assert_eq!(listed, asked);
+}
+
 /// Objects are merged field by field, lists replaced whole, and nothing else changes.
 #[test]
 fn a_patch_changes_what_it_names() {
-    let (_, patched, stored) = kinds().swap_remove(0);
+    let (_, (patched, _), stored) = kinds().swap_remove(0);
     let mut want = patched(&stored, &json!({})).unwrap();
     let patch = json!({"power_state": "stopped", "boot_disk": {"size_gib": 20},
         "disks": [{"volume": "b"}, {"volume": "c"}]});
@@ -227,6 +319,18 @@ fn a_name_sent_twice_is_refused() {
         r#"{"spec": {}, "spec": {}}"#,
     ] {
         assert!(read(twice).is_err(), "{twice}");
+    }
+    let new = |body: &str| serde_json::from_str::<Input<VolumeSpec>>(body);
+    let spec = r#""spec": {"volume_type": "fast", "size_gib": 1}"#;
+    assert!(new(&format!("{{{spec}}}")).is_ok());
+    for twice in [
+        r#"{"spec": {"volume_type": "fast", "size_gib": 1, "size_gib": 1}}"#.into(),
+        format!("{{{spec}, {spec}}}"),
+        format!(r#"{{"labels": {{"a": "1", "a": "2"}}, {spec}}}"#),
+        format!(r#"{{"status": {{"a": [{{"b": 1, "b": 1}}]}}, {spec}}}"#),
+        format!(r#"{{"status": 1, "status": 1, {spec}}}"#),
+    ] {
+        assert!(new(&twice).is_err(), "{twice}");
     }
     let once = r#"{"labels": {"a": "1"}, "spec": {"a": 1, "b": [{"a": -1.5}, {"a": true}]}}"#;
     let spec = read(once).unwrap().sent.spec;
