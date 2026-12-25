@@ -84,8 +84,9 @@ fn uses_of_the_store() -> BTreeSet<String> {
 
 /// I8: every handler writes with its request's [`Authorized`], whose first commit is proved. What is
 /// written past it is named here: what puts back or follows a commit that the request made, and the
-/// named operations of the controller program, which take no condition of their caller's (a limit
-/// stated in docs/SECURITY-NOTES.md). A new line here is a write that a role taken away does not
+/// named operations of the controller program. Most of these are given the request's proof, some
+/// only until the request made a commit, and the ends of a project and of a node's removal none, as
+/// each line says (docs/SECURITY-NOTES.md). A new line here is a write that a role taken away may not
 /// stop: say why. A second write of the same kind in a function named here is not seen, nor is a handle
 /// that a function is given under another name.
 #[test]
