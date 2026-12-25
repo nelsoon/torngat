@@ -438,7 +438,8 @@ pub struct RoleRemovalList {
 /// Body of `POST /v1/platform/nodes/{node}:forceRemoveRole` (operator API): ends the wait for the
 /// removal the caller saw. For a member role (`controller`, `standby-controller`), `member` names
 /// its member record (one id per call); for `compute`, `number` names its removal. A stale view
-/// never forces another removal: an id or a number that is not one that waits is refused.
+/// never forces another removal: an id or a number that is not one that waits is refused. A service
+/// account is refused, whatever its roles.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]

@@ -822,7 +822,7 @@ pub struct ServiceAccountSpec {
 }
 
 /// A key of a service account: its holder is the account. Torngat has the fingerprint of the public
-/// key and nothing else of it.
+/// key and nothing else of it. Not in use yet: no server takes such a key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ServiceAccountKey {
@@ -874,8 +874,8 @@ pub struct CreateServiceAccountRequest {
     pub spec: ServiceAccountSpec,
 }
 
-/// Body of a `POST` that adds a key to a service account. The key is made where it is used: no
-/// certificate and no private key is ever sent.
+/// The body that adds a key to a service account. The key is made where it is used: no
+/// certificate and no private key is ever sent. Not in use yet: no server takes such a key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
