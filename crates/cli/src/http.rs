@@ -933,9 +933,10 @@ pub fn error_text(http_status: u16, body: &[u8]) -> String {
     }
 }
 
-/// What a refusal for want of a permission adds to its message: the roles that would do; nothing
-/// when a deny rule refuses, which the message names. Where the message says more than the lack
-/// itself, a role was given by who does not hold all of it, and one of those roles would not do.
+/// What a refusal for want of a permission adds to its message: the roles that would do, those that
+/// the organization made itself apart; nothing when a deny rule refuses, which the message names.
+/// Where the message says more than the lack itself, a role was given, made or widened by who does
+/// not hold all of it, and one of those roles would not do.
 fn what_would_do(message: &str, detail: &Value) -> String {
     let text = |field: &str| detail[field].as_str().unwrap_or_default();
     let (permission, on) = (text("permission"), text("resource"));
@@ -1256,6 +1257,25 @@ mod tests {
             "PERMISSION_DENIED: {why}. Ask somebody who holds all of that role on orgs/acme to give it"
         );
         assert_eq!(error_text(403, given.to_string().as_bytes()), want);
+        // So does who makes a role.
+        let why = "a role is made only of what its maker holds: x is not granted on orgs/acme";
+        given["error"]["message"] = why.into();
+        let want =
+            format!("PERMISSION_DENIED: {why}. Ask somebody who holds x on orgs/acme to do it");
+        assert_eq!(error_text(403, given.to_string().as_bytes()), want);
+        // The organization's own roles, apart.
+        let mut own: Value = serde_json::from_slice(lacks).unwrap();
+        own["error"]["details"][0]["custom_roles"] = serde_json::json!(["editor", "ops"]);
+        let said = error_text(403, own.to_string().as_bytes());
+        let of_own = "would do: editor, admin. \
+                      Of your organization's own roles, one of these would do: editor, ops";
+        assert!(said.ends_with(of_own), "{said}");
+        own["error"]["details"][0]["more_roles"] = true.into();
+        own["error"]["details"][0]["roles"] = serde_json::json!([]);
+        let said = error_text(403, own.to_string().as_bytes());
+        let of_own = "on orgs/acme. Of your organization's own roles, one of these would do: \
+                      editor, ops, and more";
+        assert!(said.ends_with(of_own), "{said}");
         // No role would do against a deny rule: it is the message that names it.
         let why = "x is denied on orgs/acme by orgs/acme/denyRules/freeze";
         given["error"]["message"] = why.into();

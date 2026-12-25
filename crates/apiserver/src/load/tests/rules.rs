@@ -36,7 +36,7 @@ impl Env {
             .await;
     }
 
-    async fn rule(&self, on: &Scope, name: &str) {
+    pub(super) async fn rule(&self, on: &Scope, name: &str) {
         let rule = self.rule_on(on, name).await.to_string();
         self.put_rule(name, rule.into_bytes()).await;
     }
@@ -228,8 +228,8 @@ async fn a_stored_rule_hides_what_it_refuses_to_list() {
     e.store.shutdown().await.unwrap();
 }
 
-/// The same for what decides others' requests: a role given, one made or changed, and the change and
-/// the stop of an identity provider. A rule made between the decision and the commit refuses each, and nothing is written.
+/// The same for what decides others' requests: a role given, one made or changed, a tag key made or
+/// deleted, a tag attached, and the change and the stop of an identity provider. A rule made between the decision and the commit refuses each, and nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_of_who_may_what_is_refused_by_a_rule_made_meanwhile() {
     const ORG_STATE: &str = "tenancy/state/organizations/acme";
@@ -238,6 +238,13 @@ async fn a_change_of_who_may_what_is_refused_by_a_rule_made_meanwhile() {
     let role = json!({"permissions": ["network.networks.get"]});
     let stop = "/v1/orgs/acme/identityProviders/idp:disable";
     let new_role = "/v1/orgs/acme/roles?role_id=ops";
+    let keys = "/v1/orgs/acme/tagKeys";
+    let env = json!({"name": "env", "values": [{"name": "prod"}]});
+    let (of_acme, of_web) = (
+        "/v1/orgs/acme/tagBindings",
+        "/v1/orgs/acme/projects/web/tagBindings",
+    );
+    let prod = json!({"key": "env", "value": "prod"});
     for asked in [
         ("POST", ACME, give("viewer", "user", "vic"), ORG_STATE),
         ("POST", WEB, give("viewer", "user", "vic"), WEB_STATE),
@@ -245,12 +252,18 @@ async fn a_change_of_who_may_what_is_refused_by_a_rule_made_meanwhile() {
         ("PATCH", HELD, json!({"title": "Held"}), ORG_STATE),
         ("PATCH", PROVIDER, labels, IDP_KEY),
         ("POST", stop, json!({}), IDP_KEY),
+        ("POST", keys, json!({"name": "tier"}), ORG_STATE),
+        ("DELETE", "/v1/orgs/acme/tagKeys/env", json!({}), ORG_STATE),
+        ("POST", of_acme, prod.clone(), ORG_STATE),
+        ("POST", of_web, prod, ORG_STATE),
     ] {
         let what = format!("{} {}", asked.0, asked.1);
         let e = Env::new().await;
         e.grant(&org(), "admin", "ada").await;
         let held = "/v1/orgs/acme/roles?role_id=held";
         let made = e.call(Roles::default(), "POST", held, role.clone()).await;
+        assert_eq!(made.0, StatusCode::OK, "{}", made.2);
+        let made = e.call(Roles::default(), "POST", keys, env.clone()).await;
         assert_eq!(made.0, StatusCode::OK, "{}", made.2);
         let stored = async || {
             let all = Prefix::new("iam", ["orgs", "acme"]).unwrap();

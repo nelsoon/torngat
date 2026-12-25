@@ -15,8 +15,8 @@ use torngat_api::iam::{
 };
 use torngat_api::tenancy::MAX_FOLDER_DEPTH;
 use torngat_iam::{
-    CatalogueError, Evaluator, MAX_DENY_RULE_RECORD_LEN, Outcome, Permission, Principal, Roles,
-    Undecided, User,
+    CatalogueError, Evaluator, MAX_DENY_RULE_RECORD_LEN, MAX_NODE_TAGS_RECORD_LEN, Outcome,
+    Permission, Principal, Roles, Undecided, User,
 };
 use torngat_members::leader::{Answer, ReadIndexed};
 use torngat_store::{MAX_SET_BYTES, MAX_SET_ROWS, Precondition, Store};
@@ -955,7 +955,9 @@ fn the_load_s_worst_case_fits_its_bound() {
     // Its deny rules (#560).
     let rule = format!("iam/orgs/{long}/denyrules/{long}").len() + MAX_DENY_RULE_RECORD_LEN;
     let rules = MAX_DENY_RULES_PER_ORGANIZATION * rule;
-    let worst = nodes * (STATE + rows * row) + RECORD + providers + roles + rules;
+    let tags = MAX_NODE_TAGS_RECORD_LEN;
+    assert_eq!(plan.tags.len(), nodes);
+    let worst = nodes * (STATE + rows * row + tags) + RECORD + providers + roles + rules;
     assert!(worst <= MAX_SET_BYTES, "{worst}");
 }
 
@@ -1407,3 +1409,4 @@ mod custom_routes;
 mod grants;
 mod proof;
 mod rules;
+mod tags;

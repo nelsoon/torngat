@@ -1,7 +1,7 @@
 //! What the gate reads for a decision ([`crate::auth`]): the state keys of the nodes in the
-//! request's path and, for a user, the role bindings on them, and the identity providers and custom
-//! roles of their organization (or of the platform), and the organization's deny rules, all in one
-//! view of the store ([`torngat_store::ReadSet`]).
+//! request's path and, for a user, the role bindings on them and the tags of those nodes, the
+//! identity providers and custom roles of their organization (or of the platform), and the
+//! organization's deny rules, all in one view of the store ([`torngat_store::ReadSet`]).
 //! For the administrator's key, whose rule needs no fact, the state keys alone, and nothing on the
 //! platform. With them, what the check of the caller rested on (for the administrator's key the
 //! list of the keys), so that the caller and the facts are of one moment.
@@ -30,7 +30,7 @@ use torngat_api::tenancy::{Project, StateKey};
 use torngat_api::{Name, Scope};
 use torngat_iam::{
     CustomOwner, Facts, NodeFacts, Owner, Permission, Provider, StoredBinding, StoredDenyRule,
-    StoredRoles, Undecided, Who, decode_roles, unusable_rules,
+    StoredRoles, Tags, Undecided, Who, decode_node_tags, decode_roles, unusable_rules,
 };
 use torngat_seam::Seam;
 use torngat_store::{Key, Prefix, ReadSet, Rows, SetRead, StoreError, Versioned};

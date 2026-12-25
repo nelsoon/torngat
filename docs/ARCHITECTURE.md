@@ -841,8 +841,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   **What a decision reads** (`crates/apiserver/src/load.rs`) is one `Store.ReadSet` for the request,
   and nothing of it is kept for another: for the administrator's key the state keys of the
   organization and the project in the path; for a user also the role
-  bindings on each, the organization's identity providers, custom roles and deny rules and the project's record, or the
-  platform's state key, bindings, providers and custom roles. A state, record or provider that cannot be read
+  bindings on each and its tags, the organization's identity providers, custom roles and deny rules and the project's record, or the
+  platform's state key, bindings, providers and custom roles. A state, record, provider or record of tags that cannot be read
   refuses (`503`), and so do more than 64 custom roles or 32 deny rules, and a project in a folder, whose bindings
   nothing reads yet. Below the root,
   that is so only for a user who belongs to it: anyone else is refused `403` whatever is there. At
