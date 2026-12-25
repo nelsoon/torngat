@@ -457,7 +457,9 @@ impl Authorized {
                     Err(StoreError::ConditionFailed { failed })
                         if (failed.iter()).any(|f| *shared.get(f.position).unwrap_or(&true)) => {}
                     not_made @ Err(
-                        StoreError::ConditionFailed { .. } | StoreError::TransactionTooLarge,
+                        StoreError::ConditionFailed { .. }
+                        | StoreError::TransactionTooLarge
+                        | StoreError::UidNotIssued,
                     ) => return not_made,
                     done => {
                         self.proof.now().wrote = true;
