@@ -1376,7 +1376,7 @@ impl Store {
 
     /// Raft stopped under a call: [`StoreError::Closed`] after our own stop, a Raft error for a
     /// fault.
-    fn stopped(&self, e: &dyn std::fmt::Display) -> StoreError {
+    pub fn stopped(&self, e: &dyn std::fmt::Display) -> StoreError {
         self.check_open()
             .err()
             .unwrap_or_else(|| StoreError::Raft(e.to_string()))

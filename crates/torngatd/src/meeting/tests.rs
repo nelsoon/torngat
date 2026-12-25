@@ -1594,6 +1594,77 @@ async fn a_member_never_seen_in_the_membership_has_no_evidence_from_being_out() 
     m.stop().await;
 }
 
+/// #139: a member that comes into the committed membership between the guard's two reads (what was
+/// seen, the membership now) gives no evidence: a voter of a store just opened, whose metrics are
+/// empty until Raft first reports, and a learner just added. One that goes out between them does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_member_that_comes_in_between_the_guard_s_reads_is_not_out() {
+    let ca = Arc::new(Ca::generate().unwrap());
+    let uid = ClusterUid::from_bytes([7; 16]);
+    let mut m = Member::new(uid, 1).await;
+    m.start(&ca, uid, None).await;
+    let s = m.store().clone();
+    let guard = m.run.as_ref().unwrap().guard.clone();
+    let watch = guard.replica.lock().unwrap().clone().unwrap();
+    // Waits until the membership holds (or no longer holds) `id`, and notes it as the watch does.
+    let noted = async |id: NodeId, held: bool| {
+        s.raft()
+            .wait(Some(Duration::from_secs(10)))
+            .metrics(
+                |m| {
+                    let committed = m.committed_membership_config.membership();
+                    committed.get_node(&id).is_some() == held
+                },
+                "the membership",
+            )
+            .await
+            .unwrap();
+        watch.see_membership(&watch.committed());
+        assert!(watch.seen.lock().unwrap().members.contains(&id));
+    };
+    let run = tokio::runtime::Handle::current();
+    let confirms = |id, votes, between: &mut dyn FnMut()| {
+        tokio::task::block_in_place(|| confirms_around(&watch, id, votes, between))
+    };
+
+    assert_eq!(watch.committed(), (vec![], vec![]), "a store just opened");
+    let why = confirms(1, true, &mut || {
+        run.block_on(async {
+            s.initialize(BTreeMap::from([(1, Node::default())]))
+                .await
+                .unwrap();
+            noted(1, true).await;
+        });
+    });
+    assert_eq!(why, None, "a voter that came in");
+
+    leader_of(&[&s], None).await;
+    // A membership change waits for an entry of the lead committed (`UncommittedLeaderLog`).
+    put(&[&s], "settled").await;
+    let why = confirms(3, false, &mut || {
+        run.block_on(async {
+            s.raft()
+                .add_learner(3, Node::default(), false)
+                .await
+                .unwrap();
+            noted(3, true).await;
+        });
+    });
+    assert_eq!(why, None, "a learner that came in");
+    let why = confirms(3, false, &mut || {
+        run.block_on(async {
+            let out = openraft::ChangeMembers::RemoveNodes(BTreeSet::from([3]));
+            s.raft().change_membership(out, false).await.unwrap();
+            noted(3, false).await;
+        });
+    });
+    assert_eq!(why, Some(Evidence::Records), "a learner taken out");
+    // Nobody is out of an empty membership, whatever was seen before.
+    assert!(!is_out(1, true, &(vec![], vec![])) && !is_out(1, false, &(vec![], vec![])));
+    assert!(is_out(1, true, &(vec![2], vec![1, 2])) && !is_out(1, false, &(vec![2], vec![1, 2])));
+    m.stop().await;
+}
+
 /// S1-6b fix round 3 (B3): the guard never holds Raft's metrics borrowed while it waits for its
 /// own lock of the members seen. With that lock held elsewhere (here by another thread, until the
 /// writes were seen applied, however long the disk takes for them),

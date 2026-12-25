@@ -15,6 +15,8 @@
 #![forbid(unsafe_code)]
 
 #[cfg(test)]
+mod agent_ended;
+#[cfg(test)]
 mod agent_holds;
 #[cfg(test)]
 mod agent_unlisted;
