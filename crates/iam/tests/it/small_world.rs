@@ -536,6 +536,7 @@ impl Case {
             chain: self.path().iter().copied().map(node).collect(),
             providers: providers.collect(),
             rules: Some((0..).zip(&self.rules).map(|(n, r)| r.stored(n)).collect()),
+            frozen: false,
             now: None,
             answers: Default::default(),
         };
@@ -1043,8 +1044,9 @@ impl Case {
                         rules.is_empty() && told.eq(known.iter().copied())
                     }
             }
-            Err(Undecided::UnreadableDenyRule) => self.stops(),
-            Err(e) => !self.stops() && self.is_open() && *e == Undecided::NoAnswer,
+            // Nothing is frozen here.
+            Ok(Outcome::Frozen) => false,
+            Err(e) => self.stops() && *e == Undecided::UnreadableDenyRule,
         }
     }
 }
@@ -1642,6 +1644,7 @@ fn every_chain_is_whole_or_an_error() {
                 disabled: false,
             }],
             rules: Some(Vec::new()),
+            frozen: false,
             now: None,
             answers: Default::default(),
         };
@@ -1654,6 +1657,8 @@ fn every_chain_is_whole_or_an_error() {
             let agrees = match &got {
                 Ok(Outcome::Allow { .. }) => whole && in_acme,
                 Ok(Outcome::Deny { .. }) => whole && !in_acme,
+                // Nothing is frozen here.
+                Ok(Outcome::Frozen) => false,
                 Err(e) => !whole && *e == Undecided::BrokenChain,
             };
             compared.one(facts.chain.len(), agrees, whole, || {

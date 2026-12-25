@@ -1010,6 +1010,7 @@ mod tests {
                 disabled: false,
             }],
             rules: None,
+            frozen: false,
             now: None,
             answers: BTreeMap::new(),
         };
@@ -1032,6 +1033,8 @@ mod tests {
             Ok(match outcome {
                 Outcome::Allow { .. } => None,
                 Outcome::Deny { rules, .. } => Some(rules.len()),
+                // Nothing is frozen here, so no check below expects it.
+                Outcome::Frozen => Some(usize::MAX),
             })
         };
         let (none, freeze) = (Ok(Vec::new()), Ok(vec![rule.rule.as_ref().unwrap()]));

@@ -465,7 +465,7 @@ fn a_freeze_holds_for_every_caller() {
             owner: Owner::Organization(uid(home)),
             provider_uid: uid(CORP),
             id: id.to_owned(),
-            groups: Vec::new(),
+            groups: Groups::Stated(Vec::new()),
         })
     };
     // Of `umbrella`, with the identifier that `acme` has as its administrator.
