@@ -536,7 +536,7 @@ impl Case {
             chain: self.path().iter().copied().map(node).collect(),
             providers: providers.collect(),
             rules: Some((0..).zip(&self.rules).map(|(n, r)| r.stored(n)).collect()),
-            frozen: false,
+            frozen: torngat_iam::Frozen::No,
             now: None,
             answers: Default::default(),
         };
@@ -1645,7 +1645,7 @@ fn every_chain_is_whole_or_an_error() {
                 disabled: false,
             }],
             rules: Some(Vec::new()),
-            frozen: false,
+            frozen: torngat_iam::Frozen::No,
             now: None,
             answers: Default::default(),
         };

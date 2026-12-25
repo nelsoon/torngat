@@ -43,9 +43,12 @@ pub use custom::{
     Custom, CustomOwner, DamagedRole, Format, RoleDamage, StoredRole, StoredRoles, decode_roles,
 };
 pub use decide::{
-    By, Facts, Frozen, Give, NodeFacts, Outcome, Owner, Provider, StoredBinding, Undecided, User,
-    Who, custom_roles_for, damaged, decide, first_lacking, is_last_administrator, may_give,
-    may_give_role, standing,
+    By, Facts, Frozen, Give, NodeFacts, Outcome, Owner, Provider, Undecided, User, Who, belongs,
+    custom_roles_for, damaged, decide, decide_for_giving, first_lacking, formulas_asked,
+    is_last_administrator, may_give, may_give_role, standing, unusable_rules,
+};
+pub use deny::{
+    DenyRule, DenyRuleDamage, DenyRuleRecord, MAX_DENY_RULE_RECORD_LEN, StoredDenyRule,
 };
 pub use freeze::UnderFreeze;
 pub use grant::{BindingRecord, StoredBinding};
@@ -428,8 +431,7 @@ mod tests {
         };
         let no_grant = Facts {
             chain: vec![platform],
-            providers: Vec::new(),
-            frozen: Frozen::No,
+            ..Facts::default()
         };
         let who = roles.who(&account(AccountOwner::Platform {}, 1));
         for p in Permission::ALL {

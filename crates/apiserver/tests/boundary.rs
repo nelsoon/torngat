@@ -4,6 +4,8 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::collections::BTreeMap;
+
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Method, Request, StatusCode};
@@ -615,14 +617,48 @@ fn each_changed_object_has_a_permission_to_read_it() {
     assert!(found > 10, "{found}");
 }
 
-/// The objects that have no metadata and no spec, whose fields are all at the top: where each is
-/// made, as what, and where it is.
-fn flat() -> [(&'static str, Value, &'static str); 1] {
-    [(
-        "/v1/orgs/acme/roles?role_id=ops",
-        json!({"title": "Ops", "description": "Nights", "permissions": ["compute.instances.list"]}),
-        "/v1/orgs/acme/roles/ops",
-    )]
+/// An object that has no metadata and no spec, whose fields are all at the top.
+struct Top {
+    /// Where it is made, and as what.
+    made: (&'static str, Value),
+    /// Where it is, `{uid}` for the uid that it got.
+    one: &'static str,
+    /// What every change of it has.
+    with: Value,
+    /// Names of fields that only the platform sets.
+    read_only: &'static [&'static str],
+    /// Names that mean something else in a change than in the object.
+    of_the_change: &'static [&'static str],
+}
+
+fn flat() -> [Top; 2] {
+    let role = json!({
+        "title": "Ops", "description": "Nights", "permissions": ["compute.instances.list"],
+    });
+    let freeze = json!({"organization": "beta", "level": "stopped", "reason": "unpaid"});
+    [
+        Top {
+            made: ("/v1/orgs/acme/roles?role_id=ops", role),
+            one: "/v1/orgs/acme/roles/ops",
+            with: json!({}),
+            read_only: &["name", "uid", "create_time", "update_time"],
+            of_the_change: &[],
+        },
+        Top {
+            made: ("/v1/platform/freezes", freeze),
+            one: "/v1/platform/freezes/{uid}",
+            with: json!({"deletes": "refused", "reason": "x"}),
+            read_only: &[
+                "organization",
+                "uid",
+                "object_uid",
+                "by",
+                "time",
+                "instances",
+            ],
+            of_the_change: &["reason"],
+        },
+    ]
 }
 
 /// Every update route of the table, whatever form its object has: the object as read is taken, and
@@ -631,13 +667,20 @@ fn flat() -> [(&'static str, Value, &'static str); 1] {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_update_takes_the_object_as_it_was_read() {
     let (e, kinds) = filled().await;
-    for (uri, body, _) in flat() {
-        let (s, v) = call(&e.app, Method::POST, uri, Some(&body)).await;
+    // Of its own, so that the freeze is on nothing else here.
+    let beta = "/v1/platform/organizations?organization_id=beta";
+    let (s, v) = call(&e.app, Method::POST, beta, Some(&json!({"spec": {}}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let mut tops = BTreeMap::new();
+    for top in flat() {
+        let (uri, body) = &top.made;
+        let (s, v) = call(&e.app, Method::POST, uri, Some(body)).await;
         assert_eq!(s, StatusCode::OK, "{uri}: {v}");
+        let uid = v["uid"].as_str().unwrap();
+        tops.insert(top.one.replace("{uid}", uid), top);
     }
-    let flat: Vec<_> = flat().into_iter().map(|(_, _, one)| one).collect();
     let mut all: Vec<_> = kinds.iter().map(|k| k.one.as_str()).collect();
-    all.extend(&flat);
+    all.extend(tops.keys().map(String::as_str));
     let table = routes::table();
     for r in table
         .routes()
@@ -656,16 +699,21 @@ async fn every_update_takes_the_object_as_it_was_read() {
         let (s, v) = call(&e.app, Method::PATCH, one, Some(&read)).await;
         assert_eq!(s, StatusCode::OK, "{one}: {v}");
         assert_eq!(get().await, read, "{one}: nothing was asked for");
-        if !flat.contains(&one) {
+        let Some(top) = tops.get(one) else {
             continue;
-        }
+        };
         let mut read_only = Vec::new();
         for (field, value) in read.as_object().unwrap() {
             let before = get().await;
-            let sent = json!({field: other(value)});
+            let mut sent = top.with.clone();
+            sent[field] = other(value);
             let (s, v) = call(&e.app, Method::PATCH, one, Some(&sent)).await;
             assert!(!v.to_string().contains("s3cret"), "{one}: {v}");
             let after = get().await;
+            if s == StatusCode::OK && top.of_the_change.contains(&field.as_str()) {
+                assert_eq!(after, before, "{one}: {field} is the change's own");
+                continue;
+            }
             if s == StatusCode::OK {
                 assert_eq!(after[field], sent[field], "{one}: {field} was ignored");
                 continue;
@@ -677,13 +725,17 @@ async fn every_update_takes_the_object_as_it_was_read() {
                 read_only.push(field.as_str());
             }
         }
-        for field in ["name", "uid", "create_time", "update_time"] {
+        for field in top.read_only {
             assert!(
-                read_only.contains(&field),
+                read_only.contains(field),
                 "{one}: {field} is not one of {read_only:?}"
             );
         }
-        for body in [json!({"s3cret": null}), json!({"uid": null}), json!([])] {
+        for part in [json!({"s3cret": null}), json!({"uid": null}), json!([])] {
+            let mut body = part;
+            if let (Some(body), Some(with)) = (body.as_object_mut(), top.with.as_object()) {
+                body.extend(with.clone());
+            }
             let (s, v) = call(&e.app, Method::PATCH, one, Some(&body)).await;
             assert_eq!(s, StatusCode::BAD_REQUEST, "{one}: {body}: {v}");
             assert!(!v.to_string().contains("s3cret"), "{v}");
@@ -1062,7 +1114,11 @@ async fn every_validate_runs_on_the_other_requests() {
         let refused = asked.validate_on(&Node::Organization { org });
         refused.err().map(|e| e.to_string())
     };
-    let cases: [(Method, &str, Value, Refusal); 17] = [
+    let limits: Refusal = |body| {
+        let asked: PutConstraintsRequest = serde_json::from_value(body.clone()).unwrap();
+        asked.spec.validate().err().map(|e| e.to_string())
+    };
+    let cases: [(Method, &str, Value, Refusal); 18] = [
         (
             Method::POST,
             "/v1/orgs/acme/tagKeys",

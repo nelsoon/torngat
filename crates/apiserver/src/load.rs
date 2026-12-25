@@ -28,7 +28,12 @@ use torngat_api::deny::MAX_DENY_RULES_PER_ORGANIZATION;
 use torngat_api::iam::{MAX_CUSTOM_ROLES_PER_OWNER, Node, NotApplied};
 use torngat_api::identity::IdentityProvider;
 use torngat_api::tenancy::{Project, StateKey};
-use torngat_iam::{Facts, Frozen, NodeFacts, Owner, Provider, StoredBinding, Who};
+use torngat_api::{Name, Scope};
+use torngat_iam::{
+    CustomOwner, Facts, Frozen, NodeFacts, Owner, Permission, Provider, StoredBinding,
+    StoredDenyRule, StoredRoles, Tags, Undecided, Who, decode_node_tags, decode_roles,
+    unusable_rules,
+};
 use torngat_seam::Seam;
 use torngat_seam::holds::Hold;
 use torngat_store::{Key, Prefix, ReadSet, Rows, SetRead, StoreError, Versioned};

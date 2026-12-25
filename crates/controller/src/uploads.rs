@@ -166,12 +166,25 @@ where
     Ok(swept.removed)
 }
 
-/// Every image record and every freeze in force, read linearizably for `ctl`: through the store
-/// while this replica takes itself for the leader (refused if it does not lead), otherwise behind a
-/// read index of the leader asked now ([`torngat_members::leader::Current::read_prefixes`]), by
+/// What a clean-up reads the images by: every image's record, or with `projects` those of projects'
+/// images alone. An upload of an image it does not read is removed.
+struct Read {
+    seam: Seam,
+    current: Current,
+    projects: bool,
+}
+
+/// The image records of `by` and every freeze in force, read linearizably: through the store while
+/// this replica takes itself for the leader (refused if it does not lead), otherwise behind a read
+/// index of the leader asked now ([`torngat_members::leader::Current::read_prefixes`]), by
 /// [`READ_WITHIN`]. Never from this replica's copy as it is.
-async fn read_images(ctl: &Serving) -> Result<Rows, String> {
-    let all = [keys::all_images(), holds::prefix()].into_iter();
+async fn read_images(by: &Read) -> Result<Rows, String> {
+    let images = if by.projects {
+        keys::project_images()
+    } else {
+        keys::all_images()
+    };
+    let all = [images, holds::prefix()].into_iter();
     let all: Vec<_> = all.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
     let read = if by.seam.believes_leader() {
         by.seam.read_prefixes(&all).await.map_err(|e| e.to_string())

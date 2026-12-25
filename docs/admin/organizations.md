@@ -186,7 +186,10 @@ torngat freeze lift acme/web --reason "paid"
   is deleted: they go with it, and so do your notes. A later version has an activity log that keeps this history.
 
 **What a freeze refuses.** Every create, change and delete in what is frozen, with `403 PERMISSION_DENIED` and your reason.
-That holds for everyone, also for you with an administrator key on the customer's own routes.
+That holds for everyone, also for you with an administrator key on the customer's own routes. No role is
+given or taken away there either, and the
+limits of a frozen organization are not changed. Someone who must lose access at once is stopped at the customer's identity provider, or
+by disabling the provider.
 
 **To delete under a freeze, allow deletes; do not lift it.** A lift starts everything that should run, at once: an abusive
 instance would run again until your delete stops it. With `torngat freeze change ... --deletes allowed`, or `--deletes
@@ -227,7 +230,7 @@ an organization is frozen, its projects. Everything else stays refused.
 | Freeze | `POST /v1/platform/freezes` with `{"organization": "acme", "project": "web", "level": "stopped", "deletes": "refused", "reason": "...", "note": "..."}`; without `project`, the whole organization; `deletes` is `refused` if you leave it out, or `allowed` |
 | List | `GET /v1/platform/freezes`, with `org`, `project` and `state` (`in_force`, `lifted`) if you want |
 | Read one in force | `GET /v1/platform/freezes/{id}` |
-| Change | `PATCH /v1/platform/freezes/{id}` with `{"deletes": "allowed", "reason": "..."}`, and the `etag` that you read if nobody may have changed it since. The permission is `platform.freezes.update` |
+| Change | `PATCH /v1/platform/freezes/{id}` with `{"deletes": "allowed", "reason": "..."}`, and the `etag` that you read if nobody may have changed it since. The freeze can be sent back as you read it, with only that changed: the rest must be as it is now, or the answer is `400`, which names the field. That can be `instances`, as nodes report: read again, or leave it out. `reason` is why you change it, and does not change the freeze's own. The permission is `platform.freezes.update` |
 | Lift | `POST /v1/platform/freezes/{id}:lift` with `{"reason": "..."}` |
 | Lift one whose record cannot be read, which has no id | `POST /v1/platform/freezes:lift` with `{"organization": "acme", "project": "web", "reason": "..."}` |
 | What the customer reads | `GET /v1/orgs/{org}/freezes` |
@@ -235,6 +238,8 @@ an organization is frozen, its projects. Everything else stays refused.
 | Answer | Meaning |
 |---|---|
 | `200` to a freeze sent again | it was there already, with the same reason and note: nothing was made |
+| `409 ABORTED`, "changed: read it again" | nothing is frozen. If it came at once, the name is another project's now: look at that project before you send the freeze again, as it would go on it. If it came after about 30 seconds, the roles, the identity providers, the tag keys, the tags, the deny rules or the project were changed faster than the freeze could be written, which the people you freeze can do: send it again. Freezing the organization instead helps only against people whose roles are on the project alone, and stops all its projects |
+| no answer | the freeze can still be made, up to 30 seconds after you sent it: look at the list |
 | `409 ALREADY_EXISTS`, "is frozen already, by the freeze ..." | another freeze is on it, with another reason, note or `deletes`: change or lift that one |
 | `409 ALREADY_EXISTS`, "by a record that cannot be read" | the stored record is damaged. It still freezes. `torngat freeze list` shows it as `unreadable`; lift it by the name of what it is on |
 | `409 ABORTED` to a change | the freeze changed since the `etag` that you sent: read it again. After about 30 seconds, "changed: read it again": the change was not made, for the reason above; send it again |

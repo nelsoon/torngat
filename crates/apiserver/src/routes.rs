@@ -2776,6 +2776,9 @@ GET /v1/orgs/{org}/catalog/networks/{network} tenancy.organizations.get
                 chain,
                 providers,
                 frozen: torngat_iam::Frozen::No,
+                rules: Some(Vec::new()),
+                now: None,
+                answers: Default::default(),
             }
         };
         let ann = Who::User(User {

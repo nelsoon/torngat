@@ -18,9 +18,21 @@ use crate::compute::{
     BootDisk, Capability, DiskRef, ImageRef, Instance, InstancePhase, InstanceSpec, InstanceStatus,
     PowerState, Runtime,
 };
+use crate::constraints::{
+    ComputeConstraints, Constraints, ConstraintsSpec, MaxInstance, NetworkConstraints,
+    ProjectImages, StorageConstraints,
+};
+use crate::deny::{
+    DenyPrincipal, DenyRule, DenyRuleMeta, DenyRuleState, DenyRuleStatus, NewDenyRuleSpec,
+    PermissionSet,
+};
 use crate::freeze::{
     ENFORCED, Freeze, FreezeChange, FreezeDeletes, FreezeLevel, FreezeTerms, FrozenInstances,
     Lifted,
+};
+use crate::iam::{
+    AccountOwner, AccountRef, Identity, Node, NodeKind, NotApplied, Origin, Policy, Principal,
+    Role, RoleBinding, RoleBindingMeta, RoleBindingSpec, RoleBindingStatus, RoleName, RoleOwner,
 };
 use crate::identity::{
     IdentityProvider, IdentityProviderSpec, IdentityProviderStatus, SubjectClaim, TokenAlgorithm,

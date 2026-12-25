@@ -35,7 +35,7 @@ use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::freezes::{find_row, page, read, shown};
 use crate::handlers::{ListResponse, body, in_own_task, name, now, query};
-use crate::merge::Only;
+use crate::merge::{Flat, Only};
 use crate::platform::node_records::read_together;
 use crate::revision::check_etag;
 use crate::tenancy::delete::{freeze_key, state_as};
@@ -195,11 +195,16 @@ pub async fn get_freeze(
     Path(id): Path<String>,
 ) -> Result<Json<Freeze>, ApiError> {
     let (of, hold, at) = by_id(&st, &id).await?;
-    let instances = instances_of(&st, &of).await?;
-    let mut freeze = shown(&st, of, Some(hold), at)?;
-    freeze.note = note_of(&st, freeze.uid).await?;
+    as_read(&st, of, hold, at).await.map(Json)
+}
+
+/// `hold`, on `of` and at the revision `at`, as [`get_freeze`] answers it.
+async fn as_read(st: &AppState, of: Scope, hold: Hold, at: u64) -> Result<Freeze, ApiError> {
+    let instances = instances_of(st, &of).await?;
+    let mut freeze = shown(st, of, Some(hold), at)?;
+    freeze.note = note_of(st, freeze.uid).await?;
     freeze.instances = Some(instances);
-    Ok(Json(freeze))
+    Ok(freeze)
 }
 
 /// Where the instances under `of` are. One whose record cannot be read is not reported stopped.
@@ -246,8 +251,8 @@ fn deletes(asked: FreezeDeletes) -> Deletes {
 }
 
 /// How long a freeze, or a change of one, is tried while others move the state key that it is written
-/// on. Whoever may change a role, a provider or the project does, and that can be whom the freeze is
-/// for.
+/// on. Whoever may change a role, a provider, a tag key, a tag, a deny rule or the project does, and
+/// that can be whom the freeze is for.
 const LAND_WITHIN: Duration = Duration::from_secs(30);
 
 /// The rest of [`create_freeze`], tried for `within`. The same freeze asked for again answers the
@@ -396,12 +401,12 @@ pub async fn change_freeze(
     State(st): State<AppState>,
     Extension(by): Extension<Authorized>,
     Path(id): Path<String>,
-    b: Body<ChangeFreeze>,
+    b: Body<Flat<ChangeFreeze, Freeze>>,
 ) -> Result<Json<Freeze>, ApiError> {
-    let asked = body(b)?;
-    asked.validate()?;
+    let sent = body(b)?;
+    sent.change.validate()?;
     let (of, hold, _) = by_id(&st, &id).await?;
-    in_own_task(async move { change(&st, &by, of, hold.uid, asked).await })
+    in_own_task(async move { change(&st, &by, of, hold.uid, sent).await })
         .await
         .map(Json)
 }
@@ -417,8 +422,10 @@ async fn change(
     by: &Authorized,
     of: Scope,
     uid: Uuid,
-    asked: ChangeFreeze,
+    sent: Flat<ChangeFreeze, Freeze>,
 ) -> Result<Freeze, ApiError> {
+    let compares = sent.compares(by).await?;
+    let asked = &sent.change;
     let key = freeze_key(&of)?;
     let what = path(&of);
     let give_up = Instant::now() + LAND_WITHIN;
@@ -428,6 +435,9 @@ async fn change(
         let there = read(&v).filter(|h| h.uid == uid);
         let mut hold = there.ok_or_else(missing)?;
         check_etag(st.cluster, asked.etag.as_ref(), &v)?;
+        if compares {
+            sent.compare(&as_read(st, of.clone(), hold.clone(), v.revision).await?)?;
+        }
         let from = hold.terms();
         hold.deletes = deletes(asked.deletes);
         if hold.terms() == from {

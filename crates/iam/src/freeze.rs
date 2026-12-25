@@ -62,7 +62,18 @@ impl Permission {
             | Self::TenancyProjectsUpdate
             | Self::IamProvidersCreate
             | Self::IamProvidersUpdate
-            | Self::IamProvidersDelete => UnderFreeze::Refused,
+            | Self::IamProvidersDelete
+            | Self::IamRoleBindingsCreate
+            | Self::IamRoleBindingsDelete
+            | Self::IamRolesCreate
+            | Self::IamRolesUpdate
+            | Self::IamRolesDelete
+            | Self::IamDenyRulesCreate
+            | Self::IamDenyRulesDelete
+            | Self::IamTagKeysCreate
+            | Self::IamTagKeysDelete
+            | Self::IamTagBindingsCreate
+            | Self::IamTagBindingsDelete => UnderFreeze::Refused,
             Self::ComputeInstancesDelete
             | Self::ComputeImagesDelete
             | Self::StorageVolumesDelete
@@ -192,6 +203,8 @@ tenancy.projects.create: Refused
 tenancy.projects.get: Stays
 tenancy.projects.update: Refused
 tenancy.projects.delete: RefusedUnlessDeletes
+tenancy.constraints.get: Stays
+tenancy.constraints.update: Refused
 tenancy.freezes.list: Stays
 iam.providers.list: Stays
 iam.providers.create: Refused
