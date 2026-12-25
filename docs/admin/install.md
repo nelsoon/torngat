@@ -225,7 +225,7 @@ again after a second. The message says which limit it was, and a program can rea
 - A place kept for you means that your request is taken, not that it is fast: the member list, the removal of a node or
   a role, and reads of a project can still wait behind other requests.
 - `torngat version` is always answered, so it still tells you that a controller is up.
-- Not yet in this version, but once the customers' API runs in a program of its own: customers' instances, volumes,
+- Customers' instances, volumes,
   images and networks are made at most 50 a second, all customers together, and the creates past that wait for their
   turn. Of one key, account or person at most 25 are in that line at once, so none keeps the others waiting for long. A
   create that waited 6 seconds is answered `503 UNAVAILABLE` with `Retry-After: 1`, `nothing new can be made at this

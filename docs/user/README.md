@@ -44,7 +44,7 @@ makes nothing twice: it answers what the first one made (for an instance, its op
 name was taken by another create, not by yours: then your create made nothing. `503 UNAVAILABLE` means that its outcome
 is not known: try again with the same `request_id`. With a `Retry-After` header it says that this try did nothing, but
 an earlier one may have made it: send the same `request_id` again too. When very many things are being made at once, your
-creates may later have to wait for their turn, and one that waited 6 seconds gets such a `503`. Once it was used, the same `request_id` for another name, `spec` or
+creates may have to wait for their turn, and one that waited 6 seconds gets such a `503`. Once it was used, the same `request_id` for another name, `spec` or
 labels is refused with `400 INVALID_ARGUMENT`; a create that was refused did not use it. In a project that was deleted
 and made again with the same name, no `request_id` was used yet. A volume that you deleted
 is not made again by its create sent again: that answers `404 NOT_FOUND`, also when the first one was cut short.
