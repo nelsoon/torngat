@@ -361,6 +361,10 @@ of its reads, lists, creates and changes:
 - A permission of your own role that this version does not let such a role hold is in `inactive_permissions` and gives
   nothing. It stays there while you change only the title or the description, and counts again if a later version
   allows it. Send the list of permissions to take it out.
+- An `admin` of an organization can make **deny rules**, up to 32: `POST /v1/orgs/{org}/denyRules?deny_rule_id=<name>`; `GET` lists them, `GET`
+  and `DELETE` on `/v1/orgs/{org}/denyRules/{name}` read and delete one. A rule keeps permissions from people whatever their
+  roles give ([the user guide](../user/access.md#deny-rules-what-nobody-may-do-whatever-their-roles)). It never
+  stops an administrator's key. An identity provider cannot be deleted while a rule is about one of its users or groups.
 - The last `admin` of an organization cannot be taken away (`409 WOULD_LOCK_OUT`): give `admin` to someone else first.
   Those of a disabled or deleted provider do not count, and are taken away without a refusal.
 - An organization or a project can have 256 of them. Give roles to groups when there are many users.

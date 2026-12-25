@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use torngat_api::compute::{Instance, Runtime as RuntimeKind};
 use uuid::Uuid;
@@ -65,6 +66,11 @@ pub trait Runtime: Send + Sync + 'static {
     fn unsettled(&self) -> bool {
         false
     }
+    /// For how long what runs cannot be listed at all, `None` if the last
+    /// [`running`](Self::running) could: until it can again, one that is not in that list may run.
+    fn unlisted_for(&self) -> Option<Duration> {
+        None
+    }
     /// The last `max` bytes (at most) of the instance's console log; empty if it has none.
     fn console_output(
         &self,
@@ -107,6 +113,10 @@ pub struct FakeHolds {
     /// While set, what runs cannot be listed, as when systemd does not answer: nothing is started
     /// or stopped then.
     unlisted: std::sync::atomic::AtomicBool,
+    /// While set too, that has lasted [`UNLISTED_LONG`].
+    long: std::sync::atomic::AtomicBool,
+    /// The last [`Runtime::running`] failed so.
+    blind: std::sync::atomic::AtomicBool,
     /// Calls of [`Runtime::running`] ([`FakeRuntime::looks`]).
     looks: std::sync::atomic::AtomicU64,
     /// The count of looks when each instance was last started: the pass that started it.
@@ -144,6 +154,12 @@ impl FakeRuntime {
         self.5
             .unlisted
             .store(unlisted, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// As [`Self::unlisted`], and as if for [`UNLISTED_LONG`] already.
+    pub fn unlisted_for_long(&self) {
+        self.5.long.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.unlisted(true);
     }
 
     fn listed(&self) -> Result<(), String> {
@@ -373,7 +389,11 @@ impl Runtime for FakeRuntime {
         self.5
             .looks
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        if self.listed().is_err() {
+        let blind = self.listed().is_err();
+        self.5
+            .blind
+            .store(blind, std::sync::atomic::Ordering::SeqCst);
+        if blind {
             return Vec::new();
         }
         self.0
@@ -385,9 +405,24 @@ impl Runtime for FakeRuntime {
     }
 
     fn unsettled(&self) -> bool {
-        self.listed().is_err()
+        self.5.blind.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn unlisted_for(&self) -> Option<Duration> {
+        let long = self.5.long.load(std::sync::atomic::Ordering::SeqCst);
+        self.unsettled()
+            .then_some(if long { UNLISTED_LONG } else { Duration::ZERO })
     }
 }
+
+/// How long what runs on a node cannot be listed before its instances say so ([`UNLISTED`]).
+pub const UNLISTED_LONG: Duration = Duration::from_secs(60);
+
+/// What an instance says, its phase left as last known, once its node could not list what runs for
+/// [`UNLISTED_LONG`]. Its owner reads it.
+pub const UNLISTED: &str = "its node cannot tell for now which instances run on it, and starts \
+    none meanwhile: the phase shown is the last one known; if this lasts, ask the platform's \
+    operator";
 
 /// Why a node without the `compute` role does nothing with guests.
 pub const NO_COMPUTE: &str = "this node does not have the compute role";
@@ -464,6 +499,10 @@ impl<R: Runtime> Runtime for Option<R> {
 
     fn unsettled(&self) -> bool {
         self.as_ref().is_some_and(R::unsettled)
+    }
+
+    fn unlisted_for(&self) -> Option<Duration> {
+        self.as_ref().and_then(R::unlisted_for)
     }
 
     async fn console_output(&self, uid: Uuid, max: u64) -> Result<Vec<u8>, String> {

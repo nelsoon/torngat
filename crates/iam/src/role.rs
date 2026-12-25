@@ -235,6 +235,8 @@ fn predefined_roles() -> [Role; 6] {
         P::IamRoleBindingsList,
         P::IamRoleBindingsGet,
         P::IamPolicyGet,
+        P::IamDenyRulesList,
+        P::IamDenyRulesGet,
     ];
     let admin_adds = [
         P::TenancyOrganizationsUpdate,
@@ -248,6 +250,8 @@ fn predefined_roles() -> [Role; 6] {
         P::IamRolesCreate,
         P::IamRolesUpdate,
         P::IamRolesDelete,
+        P::IamDenyRulesCreate,
+        P::IamDenyRulesDelete,
         P::IamTagKeysCreate,
         P::IamTagKeysDelete,
         P::IamTagBindingsCreate,
@@ -354,7 +358,7 @@ fn predefined_roles() -> [Role; 6] {
         role(
             "admin",
             "Administrator",
-            "Editor, and deletes projects, changes the settings of the organization and its projects, and its identity providers and tags, and gives and takes away roles.",
+            "Editor, and deletes projects, changes the settings of the organization and its projects, and its identity providers and tags, gives and takes away roles, and makes and deletes deny rules.",
             &[
                 &structure,
                 &viewer_adds,
@@ -366,7 +370,7 @@ fn predefined_roles() -> [Role; 6] {
         role(
             "auditor",
             "Auditor",
-            "Reads the organization, its projects, their settings, its identity providers and who has which role. No resource, no console.",
+            "Reads the organization, its projects, their settings, its identity providers, its deny rules and who has which role. No resource, no console.",
             &[&structure, &auditor_adds],
         ),
         role(

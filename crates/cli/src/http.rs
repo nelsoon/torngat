@@ -934,12 +934,16 @@ pub fn error_text(http_status: u16, body: &[u8]) -> String {
 }
 
 /// What a refusal for want of a permission adds to its message: the roles that would do, those that
-/// the organization made itself apart. Where the message says more than the lack itself, a role was
-/// given, made or widened by who does not hold all of it, and one of those roles would not do.
+/// the organization made itself apart; nothing when a deny rule refuses, which the message names.
+/// Where the message says more than the lack itself, a role was given, made or widened by who does
+/// not hold all of it, and one of those roles would not do.
 fn what_would_do(message: &str, detail: &Value) -> String {
     let text = |field: &str| detail[field].as_str().unwrap_or_default();
     let (permission, on) = (text("permission"), text("resource"));
-    if permission.is_empty() {
+    let by_rule = detail["decided_by"]
+        .as_array()
+        .is_some_and(|r| !r.is_empty());
+    if permission.is_empty() || by_rule {
         return String::new();
     }
     if message != format!("{permission} is not granted on {on}") {
@@ -1272,5 +1276,13 @@ mod tests {
         let of_own = "on orgs/acme. Of your organization's own roles, one of these would do: \
                       editor, ops, and more";
         assert!(said.ends_with(of_own), "{said}");
+        // No role would do against a deny rule: it is the message that names it.
+        let why = "x is denied on orgs/acme by orgs/acme/denyRules/freeze";
+        given["error"]["message"] = why.into();
+        let detail = &mut given["error"]["details"][0];
+        detail["roles"] = serde_json::json!([]);
+        detail["decided_by"] = serde_json::json!(["orgs/acme/denyRules/freeze"]);
+        let told = error_text(403, given.to_string().as_bytes());
+        assert_eq!(told, format!("PERMISSION_DENIED: {why}"));
     }
 }

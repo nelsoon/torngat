@@ -447,8 +447,8 @@ async fn a_write_of_a_platform_provider_decided_before_its_grant_went_is_refused
 }
 
 /// Whoever is to be frozen can move the state key that the freeze is written on, with every change of
-/// a role, a provider, a tag key or a tag, or the project: the freeze outlasts more of these than any
-/// other write would.
+/// a role, a provider, a tag key, a tag, a deny rule or the project: the freeze outlasts more of these
+/// than any other write would.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_freeze_outlasts_changes_of_what_it_is_on() {
     let e = Env::new().await;
@@ -457,6 +457,32 @@ async fn a_freeze_outlasts_changes_of_what_it_is_on() {
     let (status, body) = e.call_beside(Roles::default(), asked, beaten).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert!(e.value(WEB_FREEZE).await.is_some());
+    e.store.shutdown().await.unwrap();
+}
+
+/// A deny rule made between a freeze's read of its organization and its write: the freeze goes round
+/// again, and both are there. Its read is the only one that waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_freeze_and_a_deny_rule_made_at_once_are_both_there() {
+    const RULE: &str = "/v1/orgs/acme/denyRules?deny_rule_id=no-reads";
+    let e = Env::new().await;
+    let rule = json!({"node": node(&org()), "spec": {
+        "principals": [{"kind": "all"}], "permissions": ["network.networks.list"],
+    }});
+    let (reached, go) = e.store.pause_after_next_get(state_key(&org()).unwrap());
+    let made = async {
+        reached.await.unwrap();
+        let (status, _, body) = e.call(Roles::default(), "POST", RULE, rule).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        drop(go);
+    };
+    let freeze = json!({"organization": "acme", "level": "stopped", "reason": "unpaid"});
+    let asked = ("POST", FREEZES, freeze);
+    let (status, body) = e.call_beside(Roles::default(), asked, made).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(e.value("holds/orgs/acme").await.is_some());
+    let rules = given_on(&org(), "denyrules").unwrap();
+    assert_eq!(e.store.list(&rules, None, 10).await.unwrap().len(), 1);
     e.store.shutdown().await.unwrap();
 }
 

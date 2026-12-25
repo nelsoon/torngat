@@ -1,0 +1,384 @@
+//! Deny rules: what callers of an organization may not do in it, whatever their roles give.
+//!
+//! A rule names who it is about, whom of them it lets through, and permissions; it sits on the
+//! organization or on one of its projects, and reaches everything below. Nothing below lifts it. A
+//! rule is never changed: it is deleted, and another is made.
+//!
+//! In doubt a rule applies. So no word of one is ever passed over: a kind of principal, a set or a
+//! field that is not known is refused, in a request and in what is stored.
+//!
+//! This module has the request with its bounds, and the answer.
+
+use std::collections::BTreeSet;
+
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::Etag;
+use crate::iam::{AccountRef, Identity, Node, NodeKind, valid_principal_id};
+
+/// Most deny rules of an organization, those on its projects among them.
+pub const MAX_DENY_RULES_PER_ORGANIZATION: usize = 32;
+/// Most principals that a rule is about; it has at least one.
+pub const MAX_DENY_PRINCIPALS: usize = 4;
+/// Most principals that a rule lets through.
+pub const MAX_DENY_EXCEPTIONS: usize = 4;
+/// Most permissions that a rule names.
+pub const MAX_DENY_PERMISSIONS: usize = 16;
+
+/// What is wrong with a deny rule. No message repeats a text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum DenyRuleError {
+    #[error("a deny rule is on an organization or a project only")]
+    Node,
+    #[error("a deny rule names 1 to {MAX_DENY_PRINCIPALS} principals")]
+    PrincipalCount,
+    #[error("a deny rule has at most {MAX_DENY_EXCEPTIONS} exceptions")]
+    ExceptionCount,
+    #[error("an exception for \"all\" would let everyone through")]
+    ExceptAll,
+    #[error("a principal's id is not one a provider can give")]
+    PrincipalId,
+    #[error("a deny rule names service accounts of its own organization only")]
+    ForeignAccount,
+    #[error("principals' provider_uid and account_uid are set by the server")]
+    ServerSet,
+    #[error(
+        "a deny rule names a permission or a set, and at most {MAX_DENY_PERMISSIONS} permissions"
+    )]
+    PermissionCount,
+    #[error("a permission or a set is there twice")]
+    Twice,
+}
+
+/// Who a rule is about, or lets through. `all` means the organization's own callers: never an
+/// administrator's key, nor the platform's operators.
+///
+/// Of a user or a group the provider's uid and the identifier count, of a service account its uid:
+/// one deleted and made again under its name is another, which the rule does not name.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum DenyPrincipal {
+    /// Braces, as serde lets a variant without them take any field.
+    All {},
+    /// Every person, of any provider of the organization.
+    Users {},
+    /// Every service account.
+    ServiceAccounts {},
+    User(Identity),
+    /// Every user of a group. No service account is in one.
+    Group(Identity),
+    ServiceAccount(AccountRef),
+}
+
+/// Permissions by one name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PermissionSet {
+    /// Whatever does more than get or list, a console among them; but for deleting a deny rule, which no
+    /// rule denies.
+    Changes,
+}
+
+/// What a request asks of a deny rule.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NewDenyRuleSpec {
+    pub principals: Vec<DenyPrincipal>,
+    /// Those of them that it lets through.
+    #[serde(default)]
+    pub except: Vec<DenyPrincipal>,
+    /// By name. Whether there is such a one, and whether a rule may deny it, only the server knows.
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(default)]
+    pub sets: Vec<PermissionSet>,
+}
+
+/// Body of a `POST` on an organization's `denyRules`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateDenyRuleRequest {
+    /// The organization itself, or a project of it.
+    pub node: Node,
+    pub spec: NewDenyRuleSpec,
+}
+
+impl CreateDenyRuleRequest {
+    pub fn validate(&self) -> Result<(), DenyRuleError> {
+        let of = |uid: Option<Uuid>| uid.is_none().then_some(()).ok_or(DenyRuleError::ServerSet);
+        for p in self.spec.principals.iter().chain(&self.spec.except) {
+            match p {
+                DenyPrincipal::User(who) | DenyPrincipal::Group(who) => {
+                    of(who.provider_uid)?;
+                    if !valid_principal_id(&who.id) {
+                        return Err(DenyRuleError::PrincipalId);
+                    }
+                }
+                DenyPrincipal::ServiceAccount(account) => of(account.account_uid)?,
+                DenyPrincipal::All {}
+                | DenyPrincipal::Users {}
+                | DenyPrincipal::ServiceAccounts {} => {}
+            }
+        }
+        self.spec.check_on(&self.node)
+    }
+}
+
+impl NewDenyRuleSpec {
+    /// Whether a rule on `node` can say this: for a request and for what is stored alike, so not
+    /// what a later release could judge another way of the same text.
+    pub fn check_on(&self, node: &Node) -> Result<(), DenyRuleError> {
+        if !matches!(node.kind(), NodeKind::Organization | NodeKind::Project) {
+            return Err(DenyRuleError::Node);
+        }
+        if !(1..=MAX_DENY_PRINCIPALS).contains(&self.principals.len()) {
+            return Err(DenyRuleError::PrincipalCount);
+        }
+        if self.except.len() > MAX_DENY_EXCEPTIONS {
+            return Err(DenyRuleError::ExceptionCount);
+        }
+        if self.except.contains(&DenyPrincipal::All {}) {
+            return Err(DenyRuleError::ExceptAll);
+        }
+        for p in self.principals.iter().chain(&self.except) {
+            if let DenyPrincipal::ServiceAccount(account) = p
+                && account.owner.node().org() != node.org()
+            {
+                return Err(DenyRuleError::ForeignAccount);
+            }
+        }
+        let (permissions, sets) = (&self.permissions, &self.sets);
+        if permissions.len() > MAX_DENY_PERMISSIONS || permissions.is_empty() && sets.is_empty() {
+            return Err(DenyRuleError::PermissionCount);
+        }
+        let once = permissions.iter().collect::<BTreeSet<_>>().len() == permissions.len()
+            && sets.iter().collect::<BTreeSet<_>>().len() == sets.len();
+        if once {
+            Ok(())
+        } else {
+            Err(DenyRuleError::Twice)
+        }
+    }
+}
+
+/// What the server says of a deny rule beside what was asked. Of one that cannot be used
+/// ([`DenyRuleState::Unreadable`]) only the name and the etag are there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DenyRuleMeta {
+    /// In paths too, and in the refusals it makes. Not always a [`crate::Name`], when it is no rule
+    /// that this server made.
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<Etag>,
+    /// The organization, or a project of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<Node>,
+    /// The uid the node had when the rule was made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_uid: Option<Uuid>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub create_time: Option<OffsetDateTime>,
+    /// Who made it, as a role binding says who gave the role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+}
+
+/// Whether a deny rule holds anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DenyRuleState {
+    Active,
+    /// It is on a project that is gone: it refuses nothing any more, also when another project has
+    /// the name, and still counts among the organization's.
+    NodeGone,
+    /// What is stored is no rule that this version can use. Until it is deleted, every caller of the
+    /// organization is refused all that a rule can deny.
+    Unreadable,
+    /// Any word this version does not know, one of a later release: in an answer alone.
+    #[serde(other)]
+    Other,
+}
+
+/// Computed when a rule is read, never stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DenyRuleStatus {
+    /// Absent while what it is on cannot be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<DenyRuleState>,
+}
+
+/// A deny rule as an answer shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DenyRule {
+    pub metadata: DenyRuleMeta,
+    /// With the uids that the server set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<NewDenyRuleSpec>,
+    pub status: DenyRuleStatus,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    fn request() -> Value {
+        json!({
+            "node": {"kind": "project", "org": "acme", "project": "prod"},
+            "spec": {
+                "principals": [
+                    {"kind": "users"},
+                    {"kind": "group", "provider": "corp", "id": "ops"},
+                ],
+                "except": [{
+                    "kind": "service_account",
+                    "owner": {"kind": "project", "org": "acme", "project": "prod"},
+                    "account": "deploy",
+                }],
+                "permissions": ["storage.volumes.delete"],
+                "sets": ["changes"],
+            },
+        })
+    }
+
+    fn check(v: &Value) -> Result<(), DenyRuleError> {
+        serde_json::from_value::<CreateDenyRuleRequest>(v.clone())
+            .unwrap()
+            .validate()
+    }
+
+    fn with(at: &str, value: Value) -> Value {
+        let mut v = request();
+        *v.pointer_mut(at).unwrap() = value;
+        v
+    }
+
+    #[test]
+    fn a_deny_rule_s_request_known_answer() {
+        let v = request();
+        assert_eq!(check(&v), Ok(()));
+        let read: CreateDenyRuleRequest = serde_json::from_value(v.clone()).unwrap();
+        assert_eq!(serde_json::to_value(read).unwrap(), v);
+        for kind in ["all", "users", "service_accounts"] {
+            let one = with("/spec/principals", json!([{"kind": kind}]));
+            assert_eq!(check(&one), Ok(()), "{kind}");
+        }
+    }
+
+    /// The bounds, and what a rule cannot say.
+    #[test]
+    fn a_deny_rule_is_bounded() {
+        let group = |n: usize| json!({"kind": "group", "provider": "corp", "id": n.to_string()});
+        let groups = |n| Value::from((0..n).map(group).collect::<Vec<_>>());
+        let names = |n: usize| json!((0..n).map(|i| format!("a.b.c{i}")).collect::<Vec<_>>());
+        let uid = json!(Uuid::nil());
+        let mut of_a_provider = group(1);
+        of_a_provider["provider_uid"] = uid.clone();
+        let mut account = request()["spec"]["except"][0].clone();
+        account["account_uid"] = uid;
+        let mut foreign = request()["spec"]["except"][0].clone();
+        foreign["owner"]["org"] = json!("umbrella");
+        let mut nothing = with("/spec/permissions", json!([]));
+        nothing["spec"]["sets"] = json!([]);
+        for (v, want) in [
+            (with("/spec/principals", groups(4)), Ok(())),
+            (
+                with("/spec/principals", groups(5)),
+                Err(DenyRuleError::PrincipalCount),
+            ),
+            (
+                with("/spec/principals", groups(0)),
+                Err(DenyRuleError::PrincipalCount),
+            ),
+            (with("/spec/except", groups(4)), Ok(())),
+            (
+                with("/spec/except", groups(5)),
+                Err(DenyRuleError::ExceptionCount),
+            ),
+            (
+                with("/spec/except", json!([{"kind": "all"}])),
+                Err(DenyRuleError::ExceptAll),
+            ),
+            (with("/spec/permissions", names(16)), Ok(())),
+            (
+                with("/spec/permissions", names(17)),
+                Err(DenyRuleError::PermissionCount),
+            ),
+            (nothing, Err(DenyRuleError::PermissionCount)),
+            (
+                with("/spec/permissions", json!(["a", "a"])),
+                Err(DenyRuleError::Twice),
+            ),
+            (
+                with("/spec/sets", json!(["changes", "changes"])),
+                Err(DenyRuleError::Twice),
+            ),
+            (
+                with("/spec/principals/1/id", json!("")),
+                Err(DenyRuleError::PrincipalId),
+            ),
+            (
+                with("/spec/principals/1", of_a_provider),
+                Err(DenyRuleError::ServerSet),
+            ),
+            (
+                with("/spec/except/0", account),
+                Err(DenyRuleError::ServerSet),
+            ),
+            (
+                with("/spec/except/0", foreign),
+                Err(DenyRuleError::ForeignAccount),
+            ),
+            (
+                with("/node", json!({"kind": "platform"})),
+                Err(DenyRuleError::Node),
+            ),
+            (
+                with(
+                    "/node",
+                    json!({"kind": "folder", "org": "acme", "folder": "eng"}),
+                ),
+                Err(DenyRuleError::Node),
+            ),
+        ] {
+            assert_eq!(check(&v), want, "{v}");
+        }
+    }
+
+    /// A word that is not known could be what narrows the rule or what widens it.
+    #[test]
+    fn a_deny_rule_refuses_what_it_does_not_know() {
+        let mut unknown = vec![
+            with("/spec/sets/0", json!("deletes")),
+            with("/spec/principals/0/kind", json!("robots")),
+        ];
+        for at in [
+            "",
+            "/node",
+            "/spec",
+            "/spec/principals/0",
+            "/spec/principals/1",
+            "/spec/except/0",
+        ] {
+            let mut v = request();
+            v.pointer_mut(at).unwrap()["until"] = json!("x");
+            unknown.push(v);
+        }
+        for v in unknown {
+            assert!(
+                serde_json::from_value::<CreateDenyRuleRequest>(v.clone()).is_err(),
+                "{v}"
+            );
+        }
+    }
+}

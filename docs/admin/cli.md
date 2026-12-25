@@ -549,7 +549,7 @@ torngat provider delete acme/corp
 - `--platform PROVIDER` in place of `ORG/PROVIDER` names one of the platform's own, for operators, and
   `provider list --platform` lists those.
 - `--provider-ca FILE` is the certificate of the provider; `--ca-file` is always that of the cluster.
-- `disable` works at any time. `enable`, `create`, `delete`, and `update` with `--new-keys`, `--provider-ca` or
+- `disable` never has to wait; a [deny rule](identity-providers.md#when-something-is-wrong) can refuse it to an `admin` of the organization, never to an administrator's key. `enable`, `create`, `delete`, and `update` with `--new-keys`, `--provider-ca` or
   `--no-provider-ca`, can answer that it is too soon, with the seconds to wait (after about 2 seconds: the
   client tries once more first, as for any `429` with `Retry-After`).
 - `disable --acknowledge-lock-out` says that you know you may lock yourself out. Nothing asks for it yet.

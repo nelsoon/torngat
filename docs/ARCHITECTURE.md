@@ -369,6 +369,15 @@ Only the API writes a type's record; the controller's passes read it, whether it
   each start: it stops what is frozen, reports it `stopped` with a fixed message, and starts
   nothing before it was told. The instance's record is not touched, so a lift alone gives back
   what the customer wants.
+- When the agent cannot list what runs (systemd does not answer), any instance assigned to it may
+  run: it starts none, and an instance that is to run keeps the state last told
+  (`Runtime::unlisted_for`, `reconcile` in `crates/agent/src/lib.rs`). A stop that fails is reported
+  as always, and so is why nothing starts while `compute` is being removed. A failed
+  list makes no pass by itself: on a node where nothing changes only the log says it. After a pass
+  whose list failed another follows, about 10 seconds after it ended; `systemctl` has no time limit,
+  so one that never returns holds them. In a pass after a minute (`UNLISTED_LONG`) each instance
+  that is to run gets a message about it, with the phase and the generation last known
+  (`last_known`); none if that phase is `stopped`.
 - A node learns its roles from its record (`Sync` kind `ROLES`, `torngat_api::node::NodeRoles`,
   `World::roles_of`), takes them only from a complete comparison and keeps them whole
   (`<data>/roles.json`, `crates/agent/src/roles.rs`). Its guest paths (the QEMU runtime, the
@@ -758,9 +767,30 @@ Only the API writes a type's record; the controller's passes read it, whether it
   roles would have, for the caller; or that it cannot decide, which is never an allow. A stored
   binding that is damaged, or names a role not known, gives nothing and is passed over (`damaged`
   names it for the log), as a binding only ever gives. The order is
-  fixed: deny rules and the credential's own ceiling (both empty for now), the administrator's
-  key, grants, else refused. `may_give` says whether someone holds all of a role they want to
+  fixed: what refuses everyone, the organization's deny rules, the credential's own ceiling (the
+  first and the third empty for now), the administrator's key, grants, else refused. `may_give` says whether someone holds all of a role they want to
   give, and `standing` why a stored grant gives nothing.
+
+  A **deny rule** (`api/src/deny.rs`, `crates/iam/src/deny.rs`; #560) says what an organization's callers may not do in it, whatever their roles give. It is on the organization or
+  on one of its projects and reaches all that is below; it names up to 4 principals (all, every user, every service
+  account, or one user, group or account), up to 4 it lets through, and up to 16 permissions, or the set `changes` (each
+  that is not a `get` or a `list`, but for `iam.denyRules.delete`, as no rule denies what repairs the rules, nor the list of the freezes). An
+  organization has 32 at most. As stored (`DenyRuleRecord`, version 1, at most 8 KiB)
+  it is read whole or not at all. `decide` is given every rule of the organization (`Facts::rules`): it keeps those on
+  the nodes of the chain that are about the caller, once for all the permissions of a request. One that cannot be read is
+  an error for every caller of the organization, unlike a damaged role binding, which gives nothing. A caller whom a grant
+  would have allowed is told the rules by name; any other gets the refusal they would get without them. No rule is about
+  an administrator's key. They are stored at `iam/orgs/<org>/denyrules/<name>`, and the gate (`load.rs`) reads them for a
+  user in an organization with the rest, in one view; not for a permission that no rule can deny. A refusal names up to four
+  (`PermissionDenied::decided_by`, reason `DENIED_BY_RULE`); rules that cannot be read are `503`, reason
+  `DENY_RULES_UNREADABLE`.
+
+  Rules are made, listed, read and deleted at `/v1/orgs/{org}/denyRules` (`crates/apiserver/src/deny_rules.rs`), those on a
+  project too: a permission on the project alone does not do. None is changed. The server puts the uid of the node and of each
+  provider in what is stored. Every write is made on the revision of the organization's state key, read before the rules, and puts
+  that key again as it is: so the bound of 32 is exact, and what was decided before is decided again. An identity provider that a
+  rule is about is not deleted (`none_names`); one that only an exception names is. The rules on a project that is deleted stay, as
+  `node_gone`, and hold nothing.
 
   The **role bindings of an organization and of a project** (`crates/apiserver/src/role_bindings.rs`) are
   created, listed, read and deleted at `/v1/orgs/{org}/roleBindings` and
@@ -829,9 +859,9 @@ Only the API writes a type's record; the controller's passes read it, whether it
   **What a decision reads** (`crates/apiserver/src/load.rs`) is one `Store.ReadSet` for the request,
   and nothing of it is kept for another: for the administrator's key the state keys of the
   organization and the project in the path; for a user also the role
-  bindings on each and its tags, the organization's identity providers and custom roles and the project's record, or the
+  bindings on each and its tags, the organization's identity providers, custom roles and deny rules and the project's record, or the
   platform's state key, bindings, providers and custom roles. A state, record, provider or record of tags that cannot be read
-  refuses (`503`), and so do more than 64 custom roles, and a project in a folder, whose bindings
+  refuses (`503`), and so do more than 64 custom roles or 32 deny rules, and a project in a folder, whose bindings
   nothing reads yet. Below the root,
   that is so only for a user who belongs to it: anyone else is refused `403` whatever is there. At
   most 32 run at once in one program for users and 32 for the administrator's keys, each with 3 s

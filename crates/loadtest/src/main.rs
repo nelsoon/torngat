@@ -16,6 +16,8 @@
 
 #[cfg(test)]
 mod agent_holds;
+#[cfg(test)]
+mod agent_unlisted;
 mod api;
 mod check;
 #[cfg(test)]

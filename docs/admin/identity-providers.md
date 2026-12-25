@@ -124,7 +124,10 @@ torngat provider disable --platform ops
 
 1. **Disable the provider in every organization that uses it**: `torngat provider disable acme/corp`. Each organization
    has its own record, and `disable` stops that one only. Look for the same issuer with `torngat provider list --org`
-   for each organization. If the platform uses it too (`torngat provider list --platform`), disable it there:
+   for each organization. With an administrator's key this always goes through. An `admin` of the organization can be
+   refused by a [deny rule](../user/access.md#deny-rules-what-nobody-may-do-whatever-their-roles): they delete the rule
+   first, or ask you.
+   If the platform uses it too (`torngat provider list --platform`), disable it there:
    `torngat provider disable --platform ops`.
 2. **Replace the key at the provider**, and see that the stolen one is gone from its key set (the address in `jwks_uri` of
    `ISSUER/.well-known/openid-configuration`). While it is listed there, it is accepted again as soon as you enable.
@@ -142,14 +145,16 @@ fetched again as long as the provider lists it.
 | Accept it again | `torngat provider enable acme/corp` |
 | Make everybody sign in again | `torngat provider update acme/corp --tokens-not-before "$(date -u -d '+60 seconds' +%FT%TZ)"` |
 | Throw the held signing keys away, so that they are fetched again | `torngat provider update acme/corp --new-keys` |
-| Remove it | `disable`, take back the roles of its users and groups, then `torngat provider delete acme/corp` |
+| Remove it | `disable`, take back the roles of its users and groups, delete the [deny rules](../user/access.md#deny-rules-what-nobody-may-do-whatever-their-roles) about them, then `torngat provider delete acme/corp` |
 
 - **Give `--tokens-not-before` a time 60 seconds ahead**, as the command above does. The provider's clock can be up to a
   minute ahead of yours, and with the time of now a token it has just made would still pass. For that minute, nobody can
   sign in with this provider. More than 120 seconds after the controller's time is refused: if your time of now is, the
   controller's clock is behind. In an emergency, disable the provider first: no clock holds that back. `date -d` is that of Linux (GNU): elsewhere, write the time yourself, in UTC, as
   `2026-12-22T10:01:00Z`. A time earlier than the one there takes that sign-out back: the command does it, and says so.
-- Disabling works at any time. What makes the keys be fetched again (`enable`, `--new-keys`, another `--provider-ca`,
+- Disabling never has to wait. A deny rule of the organization that denies all changes, or `iam.providers.update`, does refuse it to
+  the organization's own `admin` (`403`, with the rule's name), and a damaged rule does too (`503`). An administrator's key is held
+  back by no rule. What makes the keys be fetched again (`enable`, `--new-keys`, another `--provider-ca`,
   `--no-provider-ca`) can be done once a minute for each provider, and an organization can record or delete one provider
   a minute. Too soon, the answer is `RESOURCE_EXHAUSTED` with the seconds to wait.
 - A provider can only be deleted when it is disabled and no role is given to its users or groups any more. The refusal
@@ -168,7 +173,9 @@ fetched again as long as the provider lists it.
 - **A damaged record.** When a provider's record cannot be read, reading it and listing the organization's providers
   answer `UNAVAILABLE`, and recording another one is refused with a message that names it. `torngat provider delete
   acme/corp` then refuses too, and gives an etag: give it back with `--etag` to delete the record all the same. The name
-  stays taken: record the provider again under another one. Then give its users and groups their roles again: those they
+  stays taken: record the provider again under another one. While a deny rule is about a user or a group of it, the delete is
+  refused with the rule's name: keep a copy of the rule, delete it, and make it again for the new provider. All of this needs an
+  administrator's key, as nobody of the organization is let in meanwhile. Then give its users and groups their roles again: those they
   had were for the deleted one, and count for nothing.
 - **The platform's state cannot be read.** Every change of a platform provider then answers `UNAVAILABLE`, and the log
   (`journalctl -u torngat-controller-serve`) names `iam/platform/state`. **`disable` still works**, and so do `get`,

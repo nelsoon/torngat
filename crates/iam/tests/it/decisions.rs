@@ -50,6 +50,7 @@ fn world() -> World {
             provider(org("umbrella"), OTHER),
             provider(Node::Platform {}, OPERATORS),
         ],
+        rules: Vec::new(),
     }
 }
 
@@ -58,7 +59,7 @@ fn user(owner: Owner, provider: u128) -> Who {
         owner,
         provider_uid: uid(provider),
         id: "ann".to_owned(),
-        groups: vec!["staff".to_owned(), "ops".to_owned()],
+        groups: Groups::Stated(vec!["staff".to_owned(), "ops".to_owned()]),
     })
 }
 
@@ -76,6 +77,7 @@ fn everywhere() -> Vec<Node> {
 fn deny(held_by: &[&str]) -> Outcome {
     Outcome::Deny {
         held_by: held_by.iter().map(|r| role(r)).collect(),
+        rules: Vec::new(),
     }
 }
 

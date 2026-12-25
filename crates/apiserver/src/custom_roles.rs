@@ -187,7 +187,7 @@ async fn write(
     write_on(by, &on.of, at, vec![was], change, log).await
 }
 
-fn as_read(key: Key, revision: u64) -> Condition {
+pub(crate) fn as_read(key: Key, revision: u64) -> Condition {
     Condition::Revision { key, revision }
 }
 
