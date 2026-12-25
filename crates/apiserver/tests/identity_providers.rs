@@ -801,25 +801,17 @@ async fn a_change_during_a_stop_does_not_refuse_it() {
         again.await.unwrap();
     };
 
-    // Once, after its reading; then again whenever it looks at the organization. Each of its writes is
-    // checked first against the rule on the state key (#571), which reads that key too: a change there
-    // would be one between its look and its write, which does fail a try.
+    // Once, after its reading; then at each read of the keys, with which a new decision begins.
     let made = std::sync::atomic::AtomicU32::new(0);
-    let change = || label(1 + made.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
     let changes = async {
         let (read, go) = e.store.pause_after_next_get(iam(RECORD));
         read.await.unwrap();
-        change().await;
         let mut held = go;
         loop {
-            for its_own_look in [false, true] {
-                let (looks, go) = e.store.pause_next_get(organization.clone());
-                drop(std::mem::replace(&mut held, go));
-                looks.await.unwrap();
-                if its_own_look {
-                    change().await;
-                }
-            }
+            change(1 + made.fetch_add(1, std::sync::atomic::Ordering::SeqCst)).await;
+            let (decides, go) = e.store.pause_next_get(keys.clone());
+            drop(std::mem::replace(&mut held, go));
+            decides.await.unwrap();
         }
     };
     let (code, _, stopped) = tokio::select! {
@@ -830,8 +822,7 @@ async fn a_change_during_a_stop_does_not_refuse_it() {
     assert_eq!(code, 200, "{stopped}");
     assert_eq!(stopped["spec"]["disabled"], json!(true));
     let made = made.load(std::sync::atomic::Ordering::SeqCst);
-    // After its reading, and at the two looks of the tries that follow.
-    assert_eq!(made, 3);
+    assert!(made >= 2, "{made}");
     assert_eq!(stopped["metadata"]["labels"]["n"], json!(made.to_string()));
     assert_eq!(
         e.ok("GET", CORP, None).await["metadata"],

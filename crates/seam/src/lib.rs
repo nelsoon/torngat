@@ -59,6 +59,7 @@ pub mod holds;
 mod on_node;
 pub mod operations;
 mod organization_state;
+mod platform_images;
 pub mod project_key;
 pub mod relay;
 mod remove_instance;

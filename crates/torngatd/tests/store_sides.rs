@@ -154,6 +154,8 @@ const SIDES: &[(&str, &[Side])] = &[
     ("crates/seam/src/fence.rs", &[Controller]),
     // The rule on an organization's state key for the customers' API, checked there too (#571).
     ("crates/seam/src/organization_state.rs", &[Controller]),
+    // What the customers' API reads of a platform image, cut there too (#571).
+    ("crates/seam/src/platform_images.rs", &[Controller]),
     // The seam's server (S2-5b): the controller program's side of the socket; every store call
     // it makes is a call of the handle it is given (`the_server_holds_no_list_and_no_rule`).
     ("crates/seam/src/server/", &[Controller]),
