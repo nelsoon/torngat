@@ -32,6 +32,7 @@ impl Permission {
             | Self::NetworkNetworksGet
             | Self::OpsOperationsGet
             | Self::TenancyOrganizationsGet
+            | Self::TenancyConstraintsGet
             | Self::TenancyProjectsList
             | Self::TenancyProjectsGet
             | Self::TenancyFreezesList
@@ -40,7 +41,9 @@ impl Permission {
             | Self::IamRoleBindingsList
             | Self::IamRoleBindingsGet
             | Self::IamPolicyGet
-            | Self::IamTagKeysList => UnderFreeze::Stays,
+            | Self::IamTagKeysList
+            | Self::IamDenyRulesList
+            | Self::IamDenyRulesGet => UnderFreeze::Stays,
             Self::ComputeInstancesCreate
             | Self::ComputeInstancesUpdate
             | Self::ComputeInstancesDelete
@@ -55,16 +58,33 @@ impl Permission {
             | Self::NetworkNetworksUpdate
             | Self::NetworkNetworksDelete
             | Self::TenancyOrganizationsUpdate
+            | Self::TenancyConstraintsUpdate
             | Self::TenancyProjectsCreate
             | Self::TenancyProjectsUpdate
             | Self::TenancyProjectsDelete
             | Self::IamProvidersCreate
             | Self::IamProvidersUpdate
-            | Self::IamProvidersDelete => UnderFreeze::Refused,
+            | Self::IamProvidersDelete
+            | Self::IamRoleBindingsCreate
+            | Self::IamRoleBindingsDelete
+            | Self::IamRolesCreate
+            | Self::IamRolesUpdate
+            | Self::IamRolesDelete
+            | Self::IamDenyRulesCreate
+            | Self::IamDenyRulesDelete
+            | Self::IamTagKeysCreate
+            | Self::IamTagKeysDelete
+            | Self::IamTagBindingsCreate
+            | Self::IamTagBindingsDelete => UnderFreeze::Refused,
             Self::PlatformOrganizationsList
             | Self::PlatformOrganizationsCreate
             | Self::PlatformOrganizationsGet
             | Self::PlatformOrganizationsDelete
+            | Self::PlatformIdentityProvidersList
+            | Self::PlatformIdentityProvidersCreate
+            | Self::PlatformIdentityProvidersGet
+            | Self::PlatformIdentityProvidersUpdate
+            | Self::PlatformIdentityProvidersDelete
             | Self::PlatformFreezesList
             | Self::PlatformFreezesCreate
             | Self::PlatformFreezesGet
@@ -179,12 +199,31 @@ tenancy.projects.create: Refused
 tenancy.projects.get: Stays
 tenancy.projects.update: Refused
 tenancy.projects.delete: Refused
+tenancy.constraints.get: Stays
+tenancy.constraints.update: Refused
 tenancy.freezes.list: Stays
 iam.providers.list: Stays
 iam.providers.create: Refused
 iam.providers.get: Stays
 iam.providers.update: Refused
 iam.providers.delete: Refused
+iam.roleBindings.list: Stays
+iam.roleBindings.create: Refused
+iam.roleBindings.get: Stays
+iam.roleBindings.delete: Refused
+iam.policy.get: Stays
+iam.roles.create: Refused
+iam.roles.update: Refused
+iam.roles.delete: Refused
+iam.denyRules.list: Stays
+iam.denyRules.create: Refused
+iam.denyRules.get: Stays
+iam.denyRules.delete: Refused
+iam.tagKeys.list: Stays
+iam.tagKeys.create: Refused
+iam.tagKeys.delete: Refused
+iam.tagBindings.create: Refused
+iam.tagBindings.delete: Refused
 ";
         let (mut found, mut platform) = (Vec::new(), 0);
         for p in Permission::ALL {

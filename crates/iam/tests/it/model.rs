@@ -404,7 +404,8 @@ fn the_evaluator_agrees_with_an_independent_model() {
             }
             Outcome::Allow { by } => panic!("a user allowed by {by:?}"),
             Outcome::Frozen => panic!("nothing is frozen"),
-            Outcome::Deny { held_by } => {
+            Outcome::Deny { held_by, rules } => {
+                assert!(rules.is_empty());
                 assert!(gives.is_empty(), "{p} on {node}: {plan:?}");
                 let on_platform = spot == Spot::Platform;
                 let holds = |r: &&str| means(r, p.name(), on_platform);

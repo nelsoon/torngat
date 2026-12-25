@@ -1,12 +1,17 @@
 //! Errors in the AIP-193 shape: `{"error": {"code", "status", "message"}}`, with `details` where a
 //! client may want the reason apart from the text ([`ApiError::PrincipalInFlight`],
-//! [`ApiError::ApiBusy`], [`ApiError::PermissionDenied`], [`ApiError::Frozen`]).
+//! [`ApiError::ApiBusy`], [`ApiError::PermissionDenied`], [`ApiError::Frozen`],
+//! [`ApiError::ConstraintViolated`], [`ApiError::LimitsUnreadable`]).
 
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
 use torngat_api::Scope;
+use torngat_api::constraints::Violation;
+use torngat_api::iam::{
+    DENIED_BY_RULE, MAX_CUSTOM_ROLES_NAMED, MAX_DENY_RULES_NAMED, PermissionDenied, RoleName,
+};
 use torngat_seam::OpError;
 use torngat_seam::holds::Hold;
 use torngat_store::StoreError;
@@ -158,6 +163,40 @@ pub enum ApiError {
         level: Option<torngat_seam::holds::Level>,
         reason: Option<String>,
     },
+    /// The caller does not belong to the organization of the path, whether it is there or not.
+    #[error("only who is signed in to {0} can ask this")]
+    NotOf(String),
+    /// The caller gives a role of which they lack this permission there themselves. What it says is
+    /// what [`ApiError::PermissionDenied`] says.
+    #[error(
+        "the role {role} is given only by who holds all of it: {}",
+        .roles.says(*.permission, .resource)
+    )]
+    RoleNotHeld {
+        /// With its owner ([`crate::role_bindings::role_as`]).
+        role: String,
+        permission: torngat_iam::Permission,
+        resource: String,
+        roles: WouldDo,
+    },
+    /// The caller makes a role with this permission, or adds it to one, and lacks it there
+    /// themselves. The same.
+    #[error(
+        "a role is made only of what its maker holds: {}",
+        .roles.says(*.permission, .resource)
+    )]
+    PermissionNotHeld {
+        permission: torngat_iam::Permission,
+        resource: String,
+        roles: WouldDo,
+    },
+    /// The same role is given to the same user, group or account there already: by the role binding
+    /// `id`, which only a caller who may list them there is told.
+    #[error("{what} already exists{}", same_as(.id.as_deref()))]
+    AlreadyGiven { what: String, id: Option<String> },
+    /// Without it, nobody could administer the organization any more: the message says why.
+    #[error("{0}")]
+    WouldLockOut(String),
     /// The change is an administrator key's alone, and its caller is somebody else.
     #[error("only an administrator key can make this change")]
     AdminKeyOnly,
@@ -217,9 +256,14 @@ impl ApiError {
             ApiError::BodyTooSlow => (StatusCode::REQUEST_TIMEOUT, "DEADLINE_EXCEEDED"),
             ApiError::PermissionDenied { .. }
             | ApiError::Frozen { .. }
+            | ApiError::NotOf(_)
+            | ApiError::RoleNotHeld { .. }
+            | ApiError::PermissionNotHeld { .. }
             | ApiError::AdminKeyOnly => (StatusCode::FORBIDDEN, "PERMISSION_DENIED"),
-            ApiError::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
-            ApiError::AlreadyExists(_) | ApiError::NameTaken(_) => {
+            ApiError::NotFound(_) | ApiError::OnOperatorsSide => {
+                (StatusCode::NOT_FOUND, "NOT_FOUND")
+            }
+            ApiError::AlreadyExists(_) | ApiError::NameTaken(_) | ApiError::AlreadyGiven { .. } => {
                 (StatusCode::CONFLICT, "ALREADY_EXISTS")
             }
             ApiError::WouldLockOut(_) => (StatusCode::CONFLICT, "WOULD_LOCK_OUT"),
@@ -265,9 +309,11 @@ impl ApiError {
     }
 
     /// The one entry of the AIP-193 `details`: which bound on the requests served at once
-    /// ([`crate::places`]) refused the request, as the `reason` of an `ErrorInfo`; or `FROZEN` as
-    /// that, with what is frozen, the freeze's id, its level and the operator's reason; or the
-    /// permission it lacks and the roles that would do ([`torngat_api::iam::PermissionDenied`]).
+    /// ([`crate::places`]) refused the request, or why the caller's token was, as the `reason` of an
+    /// `ErrorInfo`, or which role binding gives the same, or that the limits cannot be read; or `FROZEN`
+    /// as that, with what is frozen, the freeze's id, its level and the operator's reason; or the
+    /// permission it lacks and the roles that would do ([`torngat_api::iam::PermissionDenied`]); or the
+    /// limits it goes over ([`torngat_api::constraints::ConstraintViolated`]).
     fn detail(&self) -> Option<Value> {
         let of_request = json!({"place": "request"});
         let (reason, metadata) = match self {
@@ -310,13 +356,6 @@ impl ApiError {
                 detail["@type"] = json!(format!("{}/PermissionDenied", torngat_pki::API_NAME));
                 return Some(detail);
             }
-            ApiError::ConstraintViolated(over) => {
-                let violations: Vec<&Violation> = over.iter().map(|(_, v)| v).collect();
-                return Some(json!({
-                    "@type": format!("{}/ConstraintViolated", torngat_pki::API_NAME),
-                    "violations": violations,
-                }));
-            }
             ApiError::Frozen {
                 of,
                 freeze,
@@ -331,9 +370,16 @@ impl ApiError {
                 }
                 return Some(error_info("FROZEN", about));
             }
+            ApiError::ConstraintViolated(over) => {
+                let violations: Vec<&Violation> = over.iter().map(|(_, v)| v).collect();
+                return Some(json!({
+                    "@type": format!("{}/ConstraintViolated", torngat_pki::API_NAME),
+                    "violations": violations,
+                }));
+            }
             _ => return None,
         };
-        Some(error_info(reason, json!({"place": "request"})))
+        Some(error_info(reason, metadata))
     }
 
     /// Logs this error of a request whose client went away: its status, and an internal error's

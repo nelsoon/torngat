@@ -25,6 +25,14 @@ const IDENTITY_KEY: &str = "platform/nodeidentities/n1";
 pub(super) const UPLOAD_KEY: &str = "images/orgs/acme/projects/web/images/up";
 const FINISH: &str = "/v1/orgs/acme/projects/web/images/up/upload:finish";
 pub(super) const CORP_KEY: &str = "iam/orgs/acme/providers/corp";
+const NEW_OPS: &str = "/v1/platform/identityProviders?identity_provider_id=new";
+const OPS: &str = "/v1/platform/identityProviders/ops";
+const STOP_OPS: &str = "/v1/platform/identityProviders/ops:disable";
+const START_OPS: &str = "/v1/platform/identityProviders/ops:enable";
+const OPS_KEY: &str = "iam/platform/providers/ops";
+const NEW_OPS_KEY: &str = "iam/platform/providers/new";
+const GONE_OPS_KEY: &str = "iam/gone/platform/providers/ops";
+const OPS_LAST_KEY: &str = "iam/platform/providerchange";
 const VOLUME_KEY: &str = "storage/orgs/acme/projects/web/volumes/v1";
 
 const FREEZES: &str = "/v1/platform/freezes";
@@ -138,6 +146,35 @@ impl Env {
             values.push(self.value(key).await);
         }
         values
+    }
+
+    /// Moves the state key of `web` after each read of it, from now on: a write on what was read then
+    /// is refused. Ends after `tries`, or once nothing has read it for 10 seconds.
+    fn beaten(&self, tries: usize) -> impl Future<Output = ()> {
+        let pause = || self.store.pause_after_next_get(at(WEB_STATE));
+        let (mut read, mut go) = pause();
+        async move {
+            for _ in 0..tries {
+                if tokio::time::timeout(Duration::from_secs(10), read)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                self.moves(&web(), Vec::new()).await;
+                let next = pause();
+                read = next.0;
+                drop(std::mem::replace(&mut go, next.1));
+            }
+        }
+    }
+
+    /// Every freeze there is, those lifted, and the state of `web`.
+    async fn held(&self) -> Vec<(Key, Vec<u8>)> {
+        let all = self.store.export().await.unwrap().into_iter();
+        all.filter(|(k, _)| k.as_str().starts_with("holds/") || k.as_str() == WEB_STATE)
+            .map(|(k, v)| (k, v.value))
+            .collect()
     }
 
     pub(super) async fn value(&self, key: &str) -> Option<Vec<u8>> {

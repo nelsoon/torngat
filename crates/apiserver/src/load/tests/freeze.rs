@@ -529,7 +529,8 @@ async fn a_frozen_thing_is_not_deleted() {
 
 /// The platform's own organization (#553) is frozen as any other: the administrator's key, the only
 /// way in, is refused its changes there, and still freezes and lifts, on the platform's routes. Its
-/// delete is no freeze's to refuse: it never passes, frozen or not.
+/// delete is no freeze's to refuse: it never passes, frozen or not. Asked of the operators' side, which
+/// alone serves it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_platform_organization_is_frozen_as_any_other() {
     const SYSTEM: &str = "/v1/platform/organizations/system";
@@ -541,11 +542,14 @@ async fn the_platform_organization_is_frozen_as_any_other() {
         org: Name::new("system").unwrap(),
     };
     let new = json!({"spec": {}});
-    let key = Roles::default;
-    let (status, _, body) = e.call(key(), "POST", NEW, new.clone()).await;
+    let call = async |method: &str, uri: &str, body: Value| {
+        let (side, key) = (Some(Side::Platform), Roles::default());
+        e.call_on(side, true, key, method, uri, body).await
+    };
+    let (status, _, body) = call("POST", NEW, new.clone()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     let undeleted = async || {
-        let (status, _, body) = e.call(key(), "DELETE", SYSTEM, json!({})).await;
+        let (status, _, body) = call("DELETE", SYSTEM, json!({})).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         let own = "orgs/system is the platform's own organization";
         assert!(body.contains(own), "{body}");
@@ -568,19 +572,61 @@ async fn the_platform_organization_is_frozen_as_any_other() {
             json!({}),
         ),
     ] {
-        let (status, _, told) = e.call(key(), method, uri, body).await;
+        let (status, _, told) = call(method, uri, body).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {told}");
         assert!(told.contains("FROZEN"), "{uri}: {told}");
     }
     undeleted().await;
     assert_eq!(e.everything().await, before);
-    let status = e
-        .status(key(), "GET", "/v1/orgs/system/projects/tools")
-        .await;
-    assert_eq!(status, StatusCode::OK);
+    let (status, _, body) = call("GET", "/v1/orgs/system/projects/tools", json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
 
     e.lift(&freeze).await;
-    let (status, _, body) = e.call(key(), "PATCH", "/v1/orgs/system", labels()).await;
+    let (status, _, body) = call("PATCH", "/v1/orgs/system", labels()).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// #553: which side serves an organization is said before its freeze. On the customers' side a freeze
+/// of the platform's own organization changes no answer, also on the one change that passes a freeze;
+/// on the operators' side a freeze of a customer's changes none. Nobody is told of it there, not the
+/// administrator's key either, which on the customers' side is told where the organization is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_side_tells_of_no_freeze_of_an_organization_it_does_not_serve() {
+    const STOP: &str = "/v1/orgs/{org}/identityProviders/corp:disable";
+    let e = Env::filled().await;
+    crate::ensure_platform_organization(&e.store).await.unwrap();
+    e.grant(&org(), "admin", "ada").await;
+    let table = routes::table();
+    let on_an_org = table.routes().iter();
+    let on_an_org = on_an_org.filter(|r| r.path.starts_with("/v1/orgs/{org}"));
+    let mut asked: Vec<_> = on_an_org.map(|r| (r.verb.method(), r.path)).collect();
+    asked.push((axum::http::Method::POST, STOP));
+    assert!(asked.len() > 20, "{}", asked.len());
+    let ask = async || {
+        let mut told = Vec::new();
+        for (side, org) in [(Side::Tenant, "system"), (Side::Platform, "acme")] {
+            for (method, path) in &asked {
+                let uri = path.replace("{org}", org).replace("{project}", "web");
+                let uri = uri.replace(['{', '}'], "");
+                let (only, method) = (Some(side), method.as_str());
+                let by_key = Roles::default();
+                let by_key = e.call_on(only, true, by_key, method, &uri, json!({})).await;
+                assert_eq!(by_key.0, StatusCode::NOT_FOUND, "{method} {uri}");
+                let elsewhere = by_key.2.contains("under the name platform.torngat");
+                assert_eq!(elsewhere, side == Side::Tenant, "{uri}: {}", by_key.2);
+                told.push(by_key);
+                for who in [e.user("ada"), As::operator("olga")] {
+                    told.push(e.call_on(only, true, who, method, &uri, json!({})).await);
+                }
+            }
+        }
+        told
+    };
+    let before = ask().await;
+    let system = Name::new("system").unwrap();
+    e.freeze(&Scope::Organization { org: system }).await;
+    e.freeze(&org()).await;
+    assert_eq!(ask().await, before);
     e.store.shutdown().await.unwrap();
 }

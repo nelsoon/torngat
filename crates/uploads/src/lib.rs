@@ -423,6 +423,44 @@ impl Uploads {
     }
 }
 
+/// Opens `path` below `root` for reading, no part of it a link ([`Uploads::finished`]), and its
+/// size. Never waits: a FIFO there is opened, seen not to be a file, and refused.
+fn open_unlinked(root: &Path, path: &Path) -> Result<(std::fs::File, u64), UploadError> {
+    use rustix::fs::{Mode, OFlags, ResolveFlags};
+    use rustix::io::Errno;
+    use std::os::unix::fs::MetadataExt;
+    let refused = |e: Errno| match e {
+        Errno::NOENT => UploadError::NotFinished,
+        // A link, or a part of the path that is no directory.
+        Errno::LOOP | Errno::XDEV | Errno::NOTDIR => UploadError::NotOurs,
+        e => UploadError::Io(e.into()),
+    };
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    let root = rustix::fs::open(root, flags | OFlags::DIRECTORY, Mode::empty()).map_err(refused)?;
+    let file = rustix::fs::openat2(
+        &root,
+        path,
+        flags | OFlags::NONBLOCK,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS | ResolveFlags::BENEATH,
+    )
+    .map_err(refused)?;
+    let file = std::fs::File::from(file);
+    let m = file.metadata()?;
+    let me = rustix::process::geteuid().as_raw();
+    if ours(m.is_file(), m.uid(), m.nlink(), me) {
+        Ok((file, m.len()))
+    } else {
+        Err(UploadError::NotOurs)
+    }
+}
+
+/// Whether what was opened is a file as [`Uploads::finish`] makes them: regular, of the user
+/// `me`, with one name.
+fn ours(regular: bool, owner: u32, names: u64, me: u32) -> bool {
+    regular && owner == me && names == 1
+}
+
 /// Makes `dir` look changed now, for [`untouched_for`].
 async fn touch(dir: PathBuf) -> Result<(), UploadError> {
     let dir = tokio::fs::File::open(dir).await?.into_std().await;

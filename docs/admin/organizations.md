@@ -185,7 +185,9 @@ torngat freeze lift acme/web --reason "paid"
 
 **What a freeze refuses.** Every create, change and delete in what is frozen, with `403 PERMISSION_DENIED` and your reason.
 That holds for everyone, also for you with an administrator key on the customer's own routes: to delete something of a
-frozen customer, lift the freeze first.
+frozen customer, lift the freeze first. No role is given or taken away there either, and the
+limits of a frozen organization are not changed. Someone who must lose access at once
+is stopped at the customer's identity provider, or by disabling the provider.
 
 **A lift starts everything that should run, at once.** To delete one abusive instance, you must lift the freeze first, and the
 instance runs again until your delete stops it: its `power_state` cannot be set to `stopped` while it is frozen. Have the

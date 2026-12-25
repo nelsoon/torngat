@@ -325,6 +325,9 @@ mod tests {
                 disabled: false,
             }],
             frozen: false,
+            rules: Some(Vec::new()),
+            now: None,
+            answers: Default::default(),
         };
         let who = Who::User(User {
             owner: Owner::Organization(acme),

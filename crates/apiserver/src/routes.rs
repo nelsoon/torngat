@@ -320,19 +320,7 @@ impl Needs {
                 _ => Some(value.as_str()),
             }
         };
-        let scope = match self.scope {
-            ScopeFrom::Platform => Scope::Platform,
-            ScopeFrom::Organization => Scope::Organization { org: param("org")? },
-            ScopeFrom::Folder => Scope::Folder {
-                org: param("org")?,
-                folder: param("folder")?,
-            },
-            ScopeFrom::Project => Scope::Project {
-                org: param("org")?,
-                project: param("project")?,
-            },
-            ScopeFrom::Operation => Scope::Operation { id: param("id")? },
-        };
+        let scope = self.scope.of(param)?;
         Some((method.map_or(self.permission, |(.., p)| p), scope))
     }
 
@@ -2379,7 +2367,8 @@ mod tests {
 
     /// What goes through on what the operator froze (#552) against the class of its permission, and
     /// every change that goes through, written out. One added is something that a frozen customer
-    /// can do from then on, so it is the owner's decision. Every read goes through.
+    /// can do from then on, so it is the owner's decision. The rule (Q754): only what takes access
+    /// away and nothing else, but for the taking away of a role. Every read goes through.
     #[test]
     fn what_passes_a_freeze_known_answer() {
         const KNOWN: [&str; 2] = [
@@ -2388,10 +2377,11 @@ mod tests {
         ];
         // Of no permission, so no class says it: the gate looks for no freeze there, and each of them
         // passes. A change that comes here is decided as one of `KNOWN`.
-        const NO_PERMISSION: [&str; 5] = [
+        const NO_PERMISSION: [&str; 6] = [
             "GET /v1/version",
             "GET /v1/roles",
             "GET /v1/roles/{role}",
+            "GET /v1/orgs/{org}/whoami",
             "GET /v1/orgs/{org}/roles",
             "GET /v1/orgs/{org}/roles/{role}",
         ];
@@ -2778,6 +2768,9 @@ GET /v1/orgs/{org}/catalog/networks/{network} tenancy.organizations.get
                 chain,
                 providers,
                 frozen: false,
+                rules: Some(Vec::new()),
+                now: None,
+                answers: Default::default(),
             }
         };
         let ann = Who::User(User {

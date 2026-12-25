@@ -976,7 +976,7 @@ fn the_load_s_worst_case_fits_its_bound() {
         MAX_SCOPES,
     };
     use torngat_api::meta::{MAX_LABEL_KEY_LEN, MAX_LABEL_VALUE_LEN, MAX_LABELS};
-    // A state key and its key. The largest record of a freeze. A project's record, its 64 labels at their longest.
+    // A state key and its key. A project's record, its 64 labels at their longest.
     const STATE: usize = 512;
     const RECORD: usize = 32 << 10;
     let long = "n".repeat(torngat_api::name::MAX_NAME_LEN);
@@ -1508,7 +1508,11 @@ fn no_decision_is_kept_between_requests() {
     }
 }
 
+mod constraints;
+mod custom;
+mod custom_routes;
 mod freeze;
+mod grants;
 mod proof;
 mod rule_routes;
 mod rules;

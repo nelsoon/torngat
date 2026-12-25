@@ -1046,7 +1046,8 @@ impl Case {
             }
             // Nothing is frozen here.
             Ok(Outcome::Frozen) => false,
-            Err(e) => self.stops() && *e == Undecided::UnreadableDenyRule,
+            Err(Undecided::UnreadableDenyRule) => self.stops(),
+            Err(e) => !self.stops() && self.is_open() && *e == Undecided::NoAnswer,
         }
     }
 }

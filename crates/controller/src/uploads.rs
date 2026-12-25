@@ -26,7 +26,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use torngat_api::image::{Image, ImagePhase};
-use torngat_seam::holds;
+use torngat_members::leader::Current;
+use torngat_seam::{Seam, holds};
 use torngat_store::{Key, Leadership as _, Rows};
 use torngat_uploads::{Uploads, Verdict};
 use uuid::Uuid;
@@ -164,21 +165,31 @@ where
     Ok(swept.removed)
 }
 
-/// Every image record and every freeze in force, read linearizably for `ctl`: through the store while this replica takes
-/// itself for the leader (refused if it does not lead), otherwise behind a read index of the
-/// leader asked now ([`torngat_members::leader::Current::read_prefixes`]), by [`READ_WITHIN`].
-/// Never from this replica's copy as it is.
-async fn read_images(ctl: &Serving) -> Result<Rows, String> {
-    let all = [keys::all_images(), holds::prefix()].into_iter();
+/// What a clean-up reads the images by: every image's record, or with `projects` those of projects'
+/// images alone. An upload of an image it does not read is removed.
+struct Read {
+    seam: Seam,
+    current: Current,
+    projects: bool,
+}
+
+/// The image records of `by` and every freeze in force, read linearizably: through the store while
+/// this replica takes itself for the leader (refused if it does not lead), otherwise behind a read
+/// index of the leader asked now ([`torngat_members::leader::Current::read_prefixes`]), by
+/// [`READ_WITHIN`]. Never from this replica's copy as it is.
+async fn read_images(by: &Read) -> Result<Rows, String> {
+    let images = if by.projects {
+        keys::project_images()
+    } else {
+        keys::all_images()
+    };
+    let all = [images, holds::prefix()].into_iter();
     let all: Vec<_> = all.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
-    let read = if ctl.seam.believes_leader() {
-        ctl.seam
-            .read_prefixes(&all)
-            .await
-            .map_err(|e| e.to_string())
+    let read = if by.seam.believes_leader() {
+        by.seam.read_prefixes(&all).await.map_err(|e| e.to_string())
     } else {
         let deadline = tokio::time::Instant::now() + READ_WITHIN;
-        ctl.current
+        by.current
             .read_prefixes(all, deadline)
             .await
             .map_err(|e| e.to_string())
@@ -400,6 +411,11 @@ mod tests {
             let (_store_dir, store) = store().await;
             let key = Arc::new(torngat_keys::PlatformKey::generate().unwrap());
             let ctl = Serving::from(crate::Controller::new(store.clone(), key));
+            let by = Read {
+                seam: ctl.seam,
+                current: ctl.current,
+                projects: false,
+            };
             let mut up = image("pending", None, false);
             up.metadata.scope = web.clone();
             let uid = up.metadata.uid;
@@ -418,7 +434,7 @@ mod tests {
                     file.set_modified(old).unwrap();
                 }
             };
-            let sweep = async || sweep_once(&uploads, || read_images(&ctl)).await.unwrap();
+            let sweep = async || sweep_once(&uploads, || read_images(&by)).await.unwrap();
 
             days_pass();
             put(&freeze, b"no record".to_vec()).await;
