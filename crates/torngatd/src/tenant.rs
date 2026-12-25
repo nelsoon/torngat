@@ -1,6 +1,6 @@
 //! The customers' program (#571): `torngatd tenant`, run by `torngat-controller-tenant.service` as
 //! the user `torngat-tenant`, never as root. It is the customers' API: what reads customers' requests
-//! and tokens holds no link to a node, no operation of an administrator and no key but its own
+//! and, later, tokens holds no link to a node, no operation of an administrator and no key but its own
 //! server's.
 //!
 //! On a controller it has the customers' two listeners, under `api.torngat`; its own handle at the
@@ -27,7 +27,10 @@ use torngat_apiserver::routes::Side;
 use torngat_apiserver::{AppState, Consoles, Customers, Listener};
 use torngat_controller::uploads::{UPLOADS_EVERY, run_for_projects};
 use torngat_controller::{CertSlot, Stop};
-use torngat_members::leader::{Current, FOLLOW_EVERY, Leader, follow_leader};
+use torngat_members::leader::{
+    CONFIRM_APPLY, CONFIRM_EVERY, CONFIRM_QUORUM, Current, FOLLOW_EVERY, Leader, confirm_lead,
+    follow_leader,
+};
 use torngat_pki::ServerRole;
 use torngat_seam::channel::{CONSOLE_SOCKET, consoles, uploads::Server};
 use torngat_seam::client::Client;
@@ -142,12 +145,8 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
     let finished = Server::new(uploads.clone()).serve(finished, stopped.requested());
     listeners.spawn(async move { format!("the uploads' socket stopped: {:?}", finished.await) });
     tasks.spawn(log_places(places));
-    tasks.spawn(fault(client));
-    let followed = current.clone();
-    tasks.spawn(async move {
-        follow_leader(followed, FOLLOW_EVERY).await;
-        "following the leader stopped".into()
-    });
+    tasks.spawn(fault(client.clone()));
+    tasks.spawn(follow(client, current.clone()));
     let renewer = certs::Renewer {
         certs: vec![(cert, slot)],
         dir: tls,
@@ -166,6 +165,18 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
         tasks,
         stop,
     })
+}
+
+/// Keeps `current` with the leader, or as the leader: both halves, since this program has no node
+/// index to record that `client`'s store was confirmed as the leader. A console of a leader cut off
+/// from its quorum ends by it.
+async fn follow(client: Client, current: Current) -> String {
+    let confirm = || client.confirm_leader_index_within(CONFIRM_QUORUM, CONFIRM_APPLY);
+    tokio::select! {
+        () = follow_leader(current.clone(), FOLLOW_EVERY) => {}
+        () = confirm_lead(current, CONFIRM_EVERY, confirm) => {}
+    }
+    "following the leader stopped".into()
 }
 
 /// The customers' API's two listeners, opened now at `loopback` and `network`, presenting `slot`,

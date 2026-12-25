@@ -142,10 +142,10 @@ pub enum Caller {
     /// The scheduling program (`torngatd schedule`, user `torngat-scheduling`; #144 S2-4): the
     /// leader's passes over resources.
     Scheduling,
-    /// The customers' API (#571): a program of its own later, until then the serving program's
-    /// work. The customers' program connects as it and asks nothing yet.
+    /// The customers' API (`torngatd tenant`, user `torngat-tenant`; #571).
     Tenant,
-    /// The operators' API (#571): as [`Caller::Tenant`], but nothing connects as it yet.
+    /// The operators' API (#571): a program of its own later, until then the serving program's
+    /// work. Nothing connects as it yet.
     Platform,
 }
 

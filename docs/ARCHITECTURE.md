@@ -2551,6 +2551,8 @@ the scheduler's state, which are the operators'.
   serving program's pairs. It opens them last, once it has its certificate, its uploads' socket and its state; one that
   cannot be opened ends it, and its unit starts it again. The serving program refuses the two flags and names their
   new place. As the operators' side does, it follows the leader (`follow_leader`) to say where to send a request.
+  On the leader it asks a confirmation of the lead each second itself (`torngat_members::leader::confirm_lead`), which in the
+  serving program the node index does: a console of a leader cut off from its quorum ends by it.
 - *Its consoles* it asks of the serving program (`Consoles::by_channel`, the local channel, above).
 
 - *Its socket* is `/run/torngat-controller/tenant/seam.sock`, bound by the controller program with the other two

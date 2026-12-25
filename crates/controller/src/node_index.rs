@@ -1734,16 +1734,13 @@ const SYNC_QUEUE: usize = 4096;
 const HEARTBEAT_SYNC: Duration = Duration::from_secs(2);
 
 /// How often the task confirms, while it serves, that this replica is the leader.
-const CONFIRM_EVERY: Duration = Duration::from_secs(1);
+const CONFIRM_EVERY: Duration = torngat_members::leader::CONFIRM_EVERY;
 
-/// How long a quorum may take to acknowledge this replica as the leader. Past it the answer is
-/// late, not negative: a leader cut off from its quorum, or an overloaded one, is never told.
-/// About the election timeout (600 to 1200 ms): a healthy quorum answers in milliseconds.
-const CONFIRM_QUORUM: Duration = Duration::from_secs(1);
+/// How long a quorum may take to acknowledge this replica as the leader.
+const CONFIRM_QUORUM: Duration = torngat_members::leader::CONFIRM_QUORUM;
 
-/// How long this replica may take to apply what was committed before a confirmation (a slow
-/// disk or a large batch): also late, not negative.
-const CONFIRM_APPLY: Duration = Duration::from_secs(2);
+/// How long this replica may take to apply what was committed before a confirmation.
+const CONFIRM_APPLY: Duration = torngat_members::leader::CONFIRM_APPLY;
 
 /// A confirmation younger than this lets the index serve ([`Current`]).
 const CONFIRMED_FOR: Duration = torngat_members::leader::CONFIRMED_FOR;

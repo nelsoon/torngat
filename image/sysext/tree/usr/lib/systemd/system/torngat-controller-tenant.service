@@ -15,9 +15,10 @@ PartOf=torngat-controller.service
 # does: started again every 2 s (RestartSec=), never given up on, whatever its status.
 StartLimitIntervalSec=0
 # Not started on a host image from before its user, which every try would fail on (217/USER): the
-# controller program's root step makes this directory for that user's group, so it is there exactly
-# when the user is. The controller program's log says what to do; looked at again at that program's
-# next start, so at the latest when the node starts from the new image.
+# controller program's root step makes this directory for that user's group, so never without the user.
+# The controller program's log says what to do; looked at again at that program's next start, so at the
+# latest when the node starts from the new image. A step that failed though the user is there waits for
+# that next start too.
 ConditionPathExists=/run/torngat-controller/tenant
 
 [Service]

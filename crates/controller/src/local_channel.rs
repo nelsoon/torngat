@@ -1,8 +1,8 @@
 //! The node-facing program's side of the local channel (#571 AS-4; `torngat_seam::channel`): the
-//! consoles it serves to the customers' program, and which program it reads a finished upload
-//! from. Until customers' requests move into their program (#571), nothing asks for those consoles
-//! and only tests read uploads that way ([`crate::Serving::with_project_uploads`]): the API's
-//! consoles and uploads stay in this process (`service.rs`, `torngatd`'s `serve.rs`).
+//! consoles it serves to the customers' program (`torngatd tenant`), and which program it reads a
+//! finished upload from ([`crate::Serving::with_project_uploads`]): that one a project's, this one
+//! the platform's. The operators' API's consoles and uploads stay in this process (`service.rs`,
+//! `torngatd`'s `serve.rs`).
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};

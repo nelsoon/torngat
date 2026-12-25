@@ -245,6 +245,68 @@ fn the_customers_wipe_s_unit_is_the_serving_one_s_for_its_own_user() {
     );
 }
 
+/// #571 (fails first: nothing here recorded the leader's confirmations): on the controller that
+/// leads the customers' program is confirmed as the leader through its own handle, and one cut off
+/// from its quorum, though it still takes itself for the leader, has lost the lead after the grace.
+/// That ends its consoles (`a_console_on_a_cut_off_leader_ends_within_its_grace`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_customers_program_of_a_cut_off_leader_loses_the_lead() {
+    use torngat_members::leader::Lead;
+    use torngat_seam::testing::{LeaderReads, over_socket};
+    use torngat_store::{ClusterUid, Leadership, Node, Store};
+    async fn until(what: &str, mut is: impl FnMut() -> bool) {
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        while !is() {
+            assert!(std::time::Instant::now() < end, "not in time: {what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let net = torngat_store::testnet::TestNet::default();
+    let mut stores = Vec::new();
+    for id in 1..=3 {
+        let at = dir.path().join(id.to_string());
+        let config = torngat_store::default_config();
+        let store = Store::open(&at, id, config, net.factory(id)).await.unwrap();
+        net.register(id, store.raft().clone());
+        stores.push(store);
+    }
+    let voters = (1..=3).map(|id| (id, Node::default())).collect();
+    stores[0].initialize(voters).await.unwrap();
+    until("a leader", || stores.iter().any(|s| s.believes_leader())).await;
+    let leader = stores.iter().find(|s| s.believes_leader()).unwrap();
+    let over = over_socket(
+        Seam::serving(leader.clone(), None).for_customers(),
+        Arc::new(LeaderReads(leader.clone())),
+        Arc::new(|_| None),
+        ClusterUid::from_bytes([7; 16]),
+        "the CA's certificate".into(),
+    )
+    .await;
+    let client = over.seam.client().unwrap().clone();
+    let grace = Duration::from_secs(3);
+    let current = Current::with_bounds(client.clone(), Duration::from_millis(2500), grace);
+    let opened = std::time::Instant::now();
+    let following = tokio::spawn(follow(client.clone(), current.clone()));
+
+    until("confirmed", || current.lead() == Lead::Serving).await;
+    tokio::time::sleep(grace + Duration::from_millis(500)).await;
+    assert!(!current.lost_since(opened), "confirmed all along");
+
+    leader.raft().runtime_config().elect(false);
+    net.isolate(leader.id());
+    until("lost", || current.lost_since(opened)).await;
+    assert!(
+        client.believes_leader(),
+        "what ended it is the confirmation"
+    );
+    following.abort();
+    drop(over);
+    for store in stores {
+        store.shutdown().await.unwrap();
+    }
+}
+
 /// #571: the wipe leaves nothing of the program's key and uploads, and refuses as busy while a
 /// customers' program holds the directory, removing nothing.
 #[test]

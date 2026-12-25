@@ -1,7 +1,7 @@
 //! The two callers for the API, the customers' ([`Caller::Tenant`]) and the operators'
 //! ([`Caller::Platform`], #571): what each may ask and is refused, in both forms of the handle. Their
-//! lists written out are in `crates/seam/tests/callers.rs`. The customers' program connects as the first
-//! and asks nothing yet.
+//! lists written out are in `crates/seam/tests/callers.rs`. The customers' program connects as the first,
+//! nothing as the second yet.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;

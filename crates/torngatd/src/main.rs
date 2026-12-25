@@ -5590,9 +5590,13 @@ mod tests {
         let at = |s: &str| services.find(s).expect(s);
         let source = at("current.read_from(Arc::new(client.clone()));");
         let shown = at("current: current.clone(),");
-        let recorded = at("follow_leader(followed, FOLLOW_EVERY).await;");
+        let recorded = at("tasks.spawn(follow(client, current.clone()));");
         assert!(source < shown && shown < recorded);
-        assert!(services.contains("let followed = current.clone();"));
+        // Both halves: it has no node index to record the leader's
+        // (`the_customers_program_of_a_cut_off_leader_loses_the_lead`).
+        let follow = item(code_of(&tenant), "\nasync fn follow(");
+        assert!(follow.contains("follow_leader(current.clone(), FOLLOW_EVERY)"));
+        assert!(follow.contains("confirm_lead(current, CONFIRM_EVERY, confirm)"));
         for f in ["main.rs", "member.rs", "standby_api.rs"] {
             let text = std::fs::read_to_string(src.join(f)).unwrap();
             assert_eq!(code_of(&text).matches("follow_leader(").count(), 0, "{f}");

@@ -43,9 +43,11 @@ as the user `torngat-tenant`, with its data in `/var/lib/torngat-controller-tena
   `ready`, and images given by a URL, are not affected.
 - **If you moved the customers' API with `--api` or `--api-tls`**, look at the drop-in of
   `torngat-controller-serve.service`: these two options belong to `torngat-controller-tenant.service` now. Write them in a
-  drop-in there, as in [this example](install.md#the-api), before you install the extension, and take them out of the
-  other right after. Until they are out, the serving program of this version refuses to start and says so in its log, and
-  the operators' API and the nodes' connections of that controller are down.
+  drop-in there, as in [this example](install.md#the-api), **after the host image and just before the extension**, and
+  take them out of the other right after the extension. Written earlier, they stop the customers' program of the version
+  before, which does not know them: it is started again every 2 seconds, and the host image's trial boot is not marked
+  good. Until they are out of the other, the serving program of this version refuses to start and says so in its log,
+  and the operators' API and the nodes' connections of that controller are down.
 - **If you moved the control endpoint with `--control`** and gave no `--api-tls`: the customers' API followed that address
   before, and is now on every IPv4 address of the controller. Give `--api-tls` to keep it on one.
 
