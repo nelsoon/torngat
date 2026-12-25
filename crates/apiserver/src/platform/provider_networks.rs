@@ -173,7 +173,7 @@ pub async fn delete_provider_network(
         .find_for_delete(&st, &Scope::Platform, &n, query(q)?)
         .await?;
     let record = st.seam.get(&allocations_key(&n)?).await?;
-    delete_provider_network_read(&st, &n, cur, record).await
+    delete_provider_network_read(&st, &by, &n, cur, record).await
 }
 
 /// Deletes the provider network `n` as read (`cur`), with its allocation record as read
@@ -227,7 +227,7 @@ async fn delete_provider_network_read(
         ],
         vec![Operation::Delete { key }, Operation::Delete { key: rkey }],
     );
-    match st.seam.transact(txn).await {
+    match by.transact(txn).await {
         Ok(_) => Ok(Json(Empty {})),
         Err(StoreError::ConditionFailed { failed })
             if failed

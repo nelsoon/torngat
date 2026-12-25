@@ -162,8 +162,8 @@ pub(crate) async fn delete_type_then(
         // The delete and the end of the mark are both on the marked revision: of the deletes that
         // go on from one mark, one decides, and the others look again.
         let Err(refused) = refuse_named(st, n, async || at(Step::Volumes).await).await else {
-            match TYPES.delete(st, &Scope::Platform, n, revision).await {
-                Err(ApiError::Aborted(_)) => continue,
+            match TYPES.delete(&ending, &Scope::Platform, n, revision).await {
+                Err(ApiError::Aborted(_)) if !ending.refused() => continue,
                 done => return done.map(|()| Json(Empty {})),
             }
         };

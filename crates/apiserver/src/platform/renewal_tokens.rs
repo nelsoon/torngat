@@ -14,7 +14,9 @@ use torngat_api::node::{Node, NodePhase};
 use torngat_pki::RenewalToken;
 
 use crate::answer::Once;
+use crate::auth::Authorized;
 use crate::handlers::{body, decode, name, node_key};
+use crate::merge::Only;
 use crate::routes::Target;
 use crate::{ApiError, AppState};
 
@@ -27,10 +29,11 @@ pub(crate) const RENEWAL_TOKEN: &str = ":renewalToken";
 pub async fn create_renewal_token(
     State(st): State<AppState>,
     Extension(Target(node)): Extension<Target>,
-    b: Result<Json<CreateRenewalTokenRequest>, JsonRejection>,
+    Extension(by): Extension<Authorized>,
+    b: Result<Json<Only<CreateRenewalTokenRequest>>, JsonRejection>,
 ) -> Result<Once<RenewalTokenInfo>, ApiError> {
     let n = name("node", &node)?;
-    let req = body(b)?;
+    let Only(req) = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
     // `torngatd renew` refuses to run there: a token would only wait to expire.
     if st.seam.node() == Some(&n) {

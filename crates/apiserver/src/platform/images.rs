@@ -52,7 +52,7 @@ pub async fn delete_platform_image(
     Path(image): Path<String>,
     q: Params<DeleteQuery>,
 ) -> Result<Json<Empty>, ApiError> {
-    delete(&st, Scope::Platform, &image, q).await?;
+    delete(&st, &by, Scope::Platform, &image, q).await?;
     Ok(Json(Empty {}))
 }
 

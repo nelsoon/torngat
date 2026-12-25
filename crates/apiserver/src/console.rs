@@ -22,6 +22,8 @@ use torngat_api::Name;
 use uuid::Uuid;
 
 use crate::answer::{Stream, Upgrade};
+use crate::auth::Authorized;
+use crate::crud::jitter;
 use crate::handlers::load_instance;
 use crate::{ApiError, AppState};
 
@@ -267,6 +269,7 @@ pub async fn console_session(
     q: Result<Query<SessionQuery>, QueryRejection>,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Upgrade, ApiError> {
+    let let_in = tokio::time::Instant::now();
     let Query(q) = q.map_err(|e| ApiError::InvalidArgument(e.body_text()))?;
     let ws = ws.map_err(|e| ApiError::InvalidArgument(e.body_text()))?;
     let (node, uid) = placed(&st, &org, &project, &instance).await?;

@@ -293,6 +293,7 @@ pub(crate) const RENEW: &str = ":renew";
 pub(crate) async fn renew(
     axum::extract::State(st): axum::extract::State<AppState>,
     axum::Extension(Target(node)): axum::Extension<Target>,
+    axum::Extension(by): axum::Extension<Authorized>,
 ) -> Result<axum::Json<MemberStatus>, ApiError> {
     let n = name("node", &node)?;
     let v = st

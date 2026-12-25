@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use crate::constraints::ConstraintViolated;
 use crate::iam::PermissionDenied;
 
 /// `{"error": {...}}`.
@@ -41,6 +42,10 @@ pub enum Status {
     FailedPrecondition,
     Unavailable,
     Internal,
+    /// A `409`: without it, nobody could administer the organization any more.
+    WouldLockOut,
+    /// A `400`: the request goes over limits of its organization.
+    ConstraintViolated,
     /// One of a later version. Never sent.
     #[serde(other, skip_serializing)]
     Other,
@@ -61,6 +66,8 @@ impl Status {
             Self::FailedPrecondition => "FAILED_PRECONDITION",
             Self::Unavailable => "UNAVAILABLE",
             Self::Internal => "INTERNAL",
+            Self::WouldLockOut => "WOULD_LOCK_OUT",
+            Self::ConstraintViolated => "CONSTRAINT_VIOLATED",
             Self::Other => "OTHER",
         }
     }
@@ -79,6 +86,8 @@ pub enum ErrorDetail {
     },
     #[serde(rename = "api.torngat/PermissionDenied")]
     PermissionDenied(PermissionDenied),
+    #[serde(rename = "api.torngat/ConstraintViolated")]
+    ConstraintViolated(ConstraintViolated),
     /// One of a later version. Never sent.
     #[serde(other, skip_serializing)]
     Other,
@@ -116,8 +125,11 @@ mod tests {
                 reason: "API_BUSY".into(),
             },
             ErrorDetail::PermissionDenied(PermissionDenied {
+                custom_roles: Vec::new(),
                 decided_by: Vec::new(),
+                more_roles: false,
                 permission: "compute.instances.create".into(),
+                reason: None,
                 resource: "orgs/acme".into(),
                 roles: vec![crate::iam::RoleName::new("editor").unwrap()],
             }),
@@ -151,6 +163,8 @@ mod tests {
             FailedPrecondition,
             Unavailable,
             Internal,
+            WouldLockOut,
+            Status::ConstraintViolated,
         ] {
             assert_eq!(serde_json::to_value(s).unwrap(), s.name());
         }

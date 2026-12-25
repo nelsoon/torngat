@@ -2,7 +2,7 @@
 
 use axum::Json;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use torngat_api::Name;
 use torngat_api::join::{CreateJoinTokenRequest, JoinTokenInfo};
 use torngat_api::view::Empty;
@@ -11,6 +11,7 @@ use torngat_store::{Condition, Key, Operation, Precondition, Prefix, StoreError,
 
 use super::nodes::identity_key;
 use crate::answer::Once;
+use crate::auth::Authorized;
 use crate::handlers::{ListQuery, ListResponse, body, node_key, query};
 use crate::merge::Only;
 use crate::{ApiError, AppState};
@@ -146,9 +147,10 @@ async fn create_bound(
 
 pub async fn create_join_token(
     State(st): State<AppState>,
-    b: Result<Json<CreateJoinTokenRequest>, JsonRejection>,
+    Extension(by): Extension<Authorized>,
+    b: Result<Json<Only<CreateJoinTokenRequest>>, JsonRejection>,
 ) -> Result<Once<JoinTokenInfo>, ApiError> {
-    let req = body(b)?;
+    let Only(req) = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
     let token = JoinToken::generate().map_err(|e| ApiError::Internal(e.to_string()))?;
     let mut rec = token.record(req.node.clone(), req.ttl(), req.description.clone());
