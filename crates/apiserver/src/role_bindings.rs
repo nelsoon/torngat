@@ -14,9 +14,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use axum::extract::{Extension, Path, State};
+use serde::Deserialize;
+use tokio::sync::OwnedSemaphorePermit;
+use tokio::time::Instant;
 use torngat_api::iam::{
     AccountOwner, AccountRef, CreateRoleBindingRequest, Identity, MAX_ROLE_BINDING_RECORD_LEN,
-    MAX_ROLE_BINDINGS_PER_NODE, NotApplied, Origin, Principal as Grantee, RoleBinding,
+    MAX_ROLE_BINDINGS_PER_NODE, NotApplied, Origin, Policy, Principal as Grantee, RoleBinding,
     RoleBindingError, RoleBindingMeta, RoleBindingSpec, RoleBindingStatus, RoleName, RoleOwner,
 };
 use torngat_api::identity::IdentityProvider;
@@ -38,8 +41,10 @@ use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::handlers::{
     DEFAULT_PAGE, ListResponse, MAX_PAGE, body, in_own_task, last_segment, now, query, store_key,
 };
-use crate::identity_providers::whole_record;
-use crate::load::{LOAD_WITHIN, NodeRead, custom_roles, decoded, given_on, node};
+use crate::identity_providers::{no_such_provider, uid_to_name, whole_record};
+use crate::load::{NodeRead, SearchTurn, custom_roles, decoded, given_on, node};
+use crate::merge::Tagged;
+use crate::revision::etag;
 use crate::service_accounts::account_key;
 use crate::tenancy::delete::state_as;
 use crate::tenancy::{Body, changed, log_change, path, resolved, state_now, unreadable, write_at};
@@ -100,8 +105,8 @@ struct Given {
     providers: Vec<ProviderRead>,
     org: Name,
     /// Of the organization's own accounts, those that were asked for: no project's and none of the
-    /// platform's is recorded yet (#558). All that there can be would not fit beside the rest in one
-    /// read.
+    /// platform's is recorded yet (#558). All that there can be are not read: at their largest they
+    /// would leave next to no room in one read beside the rest, and with damaged records none.
     accounts: Accounts,
     /// The predefined roles and the organization's own.
     catalogue: Catalogue,
@@ -134,7 +139,7 @@ impl Given {
         to: Option<&Grantee>,
     ) -> Result<Self, ApiError> {
         let of = decided.of.clone();
-        let (state, at) = state_of(st, decided).await?;
+        let (state, at) = still_there(st, decided).await?;
         let org = match &of {
             Scope::Platform => return Err(ApiError::Internal("not of the platform".into())),
             Scope::Organization { org } | Scope::Project { org, .. } => org.clone(),
@@ -144,15 +149,16 @@ impl Given {
         let of_roles = given_on(&root, "roles")?;
         let of_providers = given_on(&root, "providers")?;
         let prefixes = vec![of_node.clone(), of_providers, of_roles.clone()];
-        let mut accounts = BTreeMap::new();
-        let mut rows: Vec<_> = if whole {
-            st.seam.read_prefixes(&prefixes).await?.0
+        let mut accounts = Accounts::new();
+        let (mut rows, turn): (Vec<_>, _) = if whole {
+            (st.seam.read_prefixes(&prefixes).await?.0, None)
         } else {
             let names: Vec<_> = to.and_then(|to| account_of(&org, to)).into_iter().collect();
-            let read = read_set(st, &of, &org, &names, prefixes).await?;
+            let (turn, by) = st.loads.given(&of).await?;
+            let read = read_set(st, by, &of, &org, &names, prefixes).await?;
             let (named, rows) = read.ok_or(ApiError::Unavailable)?;
             accounts = named;
-            rows.into_iter().flatten().collect()
+            (rows.into_iter().flatten().collect(), Some(turn))
         };
         let bindings = rows.extract_if(.., |(key, _)| key.has_prefix(&of_node));
         let bindings = decoded(bindings.collect());
@@ -235,6 +241,12 @@ impl Given {
             self.accounts.extend(read);
         }
         Ok(these.iter().map(|b| self.shown(b)).collect())
+    }
+
+    /// [`Given::show`] of all of them.
+    async fn show_all(&mut self, st: &AppState) -> Result<Vec<RoleBinding>, ApiError> {
+        let all = self.on.bindings.clone();
+        self.show(st, &all).await
     }
 
     /// Whether `stored` gives its role now, and why not. Not said while it could be of a provider
@@ -474,6 +486,7 @@ fn account_of<'a>(org: &Name, to: &'a Grantee) -> Option<&'a Name> {
 /// `prefixes`, for a request about `of`. `None`, and a line in the log: it is over the bound of one read.
 async fn read_set(
     st: &AppState,
+    by: Instant,
     of: &Scope,
     org: &Name,
     names: &[&Name],
@@ -482,7 +495,6 @@ async fn read_set(
     let keys = names.iter().map(|n| account_key(org, n));
     let keys = keys.collect::<Result<Vec<_>, _>>()?;
     let set = ReadSet::new(keys.clone(), prefixes)?;
-    let by = tokio::time::Instant::now() + LOAD_WITHIN;
     let read = match st.seam.read_set(set, by).await {
         Err(e @ StoreError::SetTooLarge(_)) => {
             unreadable(&path(of), e);
@@ -793,6 +805,13 @@ pub async fn list_role_bindings(
     }
     let mut given = Given::read(&st, on, false).await?;
     let size = q.page_size.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
+    // One that cannot be read says no role.
+    let asked = |b: &StoredBinding| {
+        role.as_ref().is_none_or(|role| {
+            let spec = given.shown(b).spec;
+            spec.is_some_and(|s| (&s.role, s.role_owner) == (role, q.role_owner))
+        })
+    };
     // In the order of their ids, which is their keys'.
     let after = |b: &StoredBinding| q.page_token.as_ref().is_none_or(|t| b.id > *t);
     let (these, next_page_token) = {
@@ -829,11 +848,11 @@ pub async fn get_policy(
     State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
 ) -> Result<Show<Policy>, ApiError> {
-    let own = Given::read(&st, authorized.node()?, false).await?;
+    let mut own = Given::read(&st, authorized.node()?, false).await?;
     let mut policy = Policy {
         node: own.on.node.clone(),
         etag: etag(st.cluster, own.at),
-        bindings: own.all().collect(),
+        bindings: own.show_all(&st).await?,
         inherited_hidden: false,
     };
     // Gives back its turn: no request waits for one while it has another.
@@ -842,8 +861,8 @@ pub async fn get_policy(
         let list = Permission::IamRoleBindingsList;
         match authorized.also(list, &above.of).await {
             Ok(()) => {
-                let given = Given::read(&st, above, false).await?;
-                policy.bindings.extend(given.all());
+                let mut given = Given::read(&st, above, false).await?;
+                policy.bindings.extend(given.show_all(&st).await?);
             }
             Err(ApiError::PermissionDenied { .. }) => policy.inherited_hidden = true,
             Err(e) => return Err(e),

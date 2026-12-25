@@ -394,7 +394,14 @@ fn an_account_adds_no_key_and_gives_no_role_that_does() {
     let add_key = Permission::IamServiceAccountKeysCreate;
     for on in [&acme, &project("acme", "dev")] {
         let ask = |who| w.ask(who, add_key, on).unwrap();
-        assert_eq!(ask(&app), Outcome::Deny { held_by: vec![] }, "{on}");
+        assert_eq!(
+            ask(&app),
+            Outcome::Deny {
+                held_by: vec![],
+                rules: vec![]
+            },
+            "{on}"
+        );
         assert!(matches!(ask(&ann()), Outcome::Allow { .. }), "{on}");
         assert!(w.allows(&app, Permission::IamServiceAccountsCreate, on));
         let give = |who: &Who, r: &str| {

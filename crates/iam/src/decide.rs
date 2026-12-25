@@ -1,9 +1,12 @@
 //! Decides, from the roles there are and the facts the gate read, whether a caller has a
 //! permission on a node.
 //!
-//! The order never changes: deny rules, the credential's own ceiling, the built-in rule of the
-//! administrator's key, role bindings; whatever none of them allows is refused. There is no deny
-//! rule in this version, and one ceiling: what no service account has ([`WITHHELD_FROM_ACCOUNTS`]).
+//! The order never changes: what refuses everyone, the organization's deny rules, the credential's
+//! own ceiling, the built-in rule of the administrator's key, role bindings; whatever none of them
+//! allows is refused. The first is empty in this version, and there is one ceiling: what no service
+//! account has ([`WITHHELD_FROM_ACCOUNTS`]). Last, the operator's freeze refuses what they allowed, to
+//! every caller ([`Outcome::Frozen`]): it is asked after them because only someone whom it alone
+//! refuses is told of it. Anyone else gets the refusal they would get without it.
 //!
 //! A fact that is missing where it must be or contradicts another is an error ([`Undecided`]),
 //! never an allow and never left out: what was left out could be what refuses. One kind alone is
@@ -150,7 +153,8 @@ pub enum Outcome {
     Deny {
         /// The roles with no owner that hold the permission on that kind of node: from the
         /// catalogue alone, so it can be told to the caller. The custom ones are told apart, not to
-        /// everyone ([`custom_roles_for`]). None for what is withheld from the caller
+        /// everyone ([`custom_roles_for`]).
+        /// Empty when a rule refuses, and for what is withheld from the caller
         /// ([`WITHHELD_FROM_ACCOUNTS`]): no role would do.
         held_by: Vec<RoleName>,
         /// The deny rules that refuse what a role binding gives, by name. Only then: whoever is

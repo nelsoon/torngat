@@ -824,8 +824,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   roles would have, for the caller; or that it cannot decide, which is never an allow. A stored
   binding that is damaged, or names a role not known, gives nothing and is passed over (`damaged`
   names it for the log), as a binding only ever gives. The order is
-  fixed: deny rules (none yet), the credential's own ceiling, the administrator's
-  key, grants, else refused. The ceiling has one rule: `WITHHELD_FROM_ACCOUNTS`, what no service account
+  fixed: what refuses everyone (nothing for now), the organization's deny rules, the credential's own ceiling, the
+  administrator's key, grants, else refused. The ceiling has one rule: `WITHHELD_FROM_ACCOUNTS`, what no service account
   has whatever its role, `iam.serviceAccountKeys.create` alone. So an account that is `admin` adds no key, and gives
   `admin` to nobody, as it does not hold all of it. `may_give` says whether someone holds all of a role they want to
   give, and `standing` why a stored grant gives nothing.
@@ -859,8 +859,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   permission of the role there (`Authorized::giving`). Each write is made on the revision of the node's state key, read before the
   node's role bindings and the organization's providers, and puts that key again; a create also
   on the revision of the provider or the account, read in the same view. Only the accounts that are named are
-  read, by key, as all that there can be would not fit in one read; for an answer's `status`, after the role bindings. An account is the organization's own (a project's cannot be
-  recorded yet), and can be disabled; the role binding of one that was deleted stays, with the reason
+  read, by key, as all that there can be would not fit in one read; for an answer's `status`, a policy's too, after the
+  role bindings. An account is the organization's own (a project's cannot be recorded yet), and can be disabled; the role binding of one that was deleted stays, with the reason
   `account_gone`, until it is removed. So the bound of 256, the refusal of a second one that gives the
   same, and that of removing the last `admin` of an organization hold when requests come at once. One is removed while its project is `deleting`
   too, and the delete goes on after it.

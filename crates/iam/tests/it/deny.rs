@@ -800,7 +800,8 @@ fn a_certain_lack_is_told_before_a_missing_answer() {
 }
 
 /// A rule holds back giving a role as a missing permission does: nobody lets someone else in with
-/// what they are refused themselves. The refusal of that permission says which rule it was.
+/// what they are refused themselves. The refusal of that permission says which rule it was. The account,
+/// whom the rule is not about, lacks for `admin` what no account has (Q714 a), and no more.
 #[test]
 fn nobody_gives_what_a_rule_refuses_them() {
     let catalogue = Catalogue::predefined();
@@ -815,7 +816,11 @@ fn nobody_gives_what_a_rule_refuses_them() {
         };
         assert_eq!(w.ask(&ann(), lacks, &prod), refused_by(&["prod-only"]));
         assert_eq!(give(&ann(), r, &dev), Give::Yes);
-        assert_eq!(give(&robot(), r, &prod), Give::Yes);
+        let by_robot = match r {
+            "admin" => Give::NotHeld(Some(Permission::IamServiceAccountKeysCreate)),
+            _ => Give::Yes,
+        };
+        assert_eq!(give(&robot(), r, &prod), by_robot);
         assert_eq!(give(&Who::Key, r, &prod), Give::Yes);
     }
     assert_eq!(give(&ann(), "viewer", &prod), Give::Yes);

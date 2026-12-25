@@ -3330,7 +3330,7 @@ const API_OFF_LIST: &[(&str, &str, &str, &str, &str)] = &[
     ),
     (
         "crates/apiserver/src/role_bindings.rs",
-        "read",
+        "read_with",
         "Tenant",
         "iam/platform",
         "by the function that names any scope's: the platform is refused before it",

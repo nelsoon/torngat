@@ -21,6 +21,7 @@ use torngat_pki::admin::AdminFingerprint;
 use tokio::sync::oneshot;
 use torngat_store::{MAX_SET_BYTES, MAX_SET_KEYS, Operation};
 
+use super::freeze::LEVELS;
 use super::grants::{ACME, WEB, parsed};
 use super::*;
 use crate::tenancy::race_tests::{Meanwhile, change_state};
@@ -1157,9 +1158,11 @@ async fn role_bindings_are_read_beside_the_most_accounts() {
         let key = format!("iam/orgs/acme/providers/p{n}");
         put(key, vec![b'x'; LARGEST]).await;
     }
+    // Each longer than this server writes one, as only a record that it did not write is: with those
+    // at their bound, all of it is just under what one read takes.
     for n in 0..DAMAGED {
         let key = format!("iam/orgs/acme/projects/web/bindings/0{n}");
-        put(key, vec![b'x'; MAX_ROLE_BINDING_RECORD_LEN]).await;
+        put(key, vec![b'x'; MAX_ROLE_BINDING_RECORD_LEN + 1024]).await;
     }
     assert!(size > MAX_SET_BYTES, "{size}");
     // More accounts on one page than one read has keys.

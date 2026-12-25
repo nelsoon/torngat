@@ -1085,13 +1085,16 @@ fn the_load_s_worst_case_fits_its_bound() {
     let worst = nodes * of_node + RECORD + providers + roles + rules;
     let worst = worst + session;
     assert!(worst <= MAX_SET_BYTES, "{worst}");
+    // And every formula stored on them can be asked in one decision.
+    let formulas = nodes * MAX_CONDITIONS_PER_NODE + MAX_DENY_RULES_PER_ORGANIZATION;
+    assert_eq!(formulas, MAX_FORMULAS_ASKED);
     // A role binding made for an account (#558) is read with one node's role bindings and the account,
     // whose record has three authors and little else: less than the other node's role bindings.
     let author = testing::person(1, &"\"".repeat(MAX_PRINCIPAL_ID_LEN)).author();
     let account = 3
         * (serde_json::to_string(&author).unwrap().len() + 4 * torngat_api::name::MAX_NAME_LEN)
         + 1024;
-    let made = rows * row + providers + roles + account;
+    let made = rows * row + MAX_CONDITION_BYTES_PER_NODE + providers + roles + account;
     assert!(made <= worst && worst <= MAX_SET_BYTES, "{made}");
 }
 
