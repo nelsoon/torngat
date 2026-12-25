@@ -1,0 +1,162 @@
+//! A sign-in, and an enrolment in two steps.
+//!
+//! An enrolment's answer proves neither that the device can sign with the new passkey nor that a
+//! sign-in would find it without a list. So the first step gives a passkey that counts for nothing,
+//! sealed into a second challenge, and one sign-in with it makes it count ([`Passkeys::confirm`]).
+
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::passkey::Library;
+use crate::seal::{Bound, Purpose, Seal};
+use crate::{EnrolmentAnswer, Passkey, Refused, SignInAnswer};
+
+/// What a browser is asked for.
+pub struct Asked {
+    /// For `navigator.credentials.create()` or `.get()`: JSON with a member `publicKey`.
+    pub options: serde_json::Value,
+    /// Comes back with the answer. It lets nobody in, and lasts [`crate::LIFETIME`].
+    pub sealed: String,
+}
+
+/// Who enrols a passkey.
+#[derive(Clone)]
+pub struct Enrolling {
+    /// The organization's uid.
+    pub organization: Uuid,
+    /// The account's uid. The device keeps it and gives it back at each sign-in.
+    pub account: Uuid,
+    /// The id of the code it is done with, if with one.
+    pub code: Option<String>,
+}
+
+shows_nothing!(Asked, Enrolling, Passkeys);
+
+impl Enrolling {
+    fn bound(&self, purpose: Purpose) -> Bound {
+        Bound {
+            purpose,
+            organization: self.organization,
+            account: Some(self.account),
+            code: self.code.clone(),
+        }
+    }
+}
+
+fn sign_in(organization: Uuid) -> Bound {
+    Bound {
+        purpose: Purpose::SignIn,
+        organization,
+        account: None,
+        code: None,
+    }
+}
+
+/// The checks of one site. One for the whole program: it holds the key of the challenges it gave out
+/// and the ids of those that were used.
+pub struct Passkeys {
+    pub(crate) library: Library,
+    pub(crate) seal: Seal,
+}
+
+impl Passkeys {
+    /// `name` is the domain name that passkeys are bound to for ever; `origin` the one page origin
+    /// they are used at: `https://`, that name, and its port if it is not 443.
+    pub fn new(name: &str, origin: &str) -> Result<Self, Refused> {
+        Ok(Self {
+            library: Library::new(name, origin)?,
+            seal: Seal::new()?,
+        })
+    }
+
+    /// The challenge of an enrolment. `label` is what the device shows; `has` are the account's
+    /// passkeys, which are not enrolled a second time.
+    pub fn begin_enrolment(
+        &self,
+        who: &Enrolling,
+        label: &str,
+        has: &[Passkey],
+        now: OffsetDateTime,
+    ) -> Result<Asked, Refused> {
+        let (options, state) = self.library.begin_enrolment(who.account, label, has)?;
+        let bound = who.bound(Purpose::Enrol);
+        let sealed = self.seal.close(bound, state, None, now)?;
+        Ok(Asked { options, sealed })
+    }
+
+    /// The first step's check. Nothing is to be written: the new passkey is inside the challenge that
+    /// this gives, whose answer goes to [`Passkeys::confirm`].
+    pub fn enrol(
+        &self,
+        who: &Enrolling,
+        sealed: &str,
+        answer: &EnrolmentAnswer,
+        now: OffsetDateTime,
+    ) -> Result<Asked, Refused> {
+        let (opened, state, _) = self.seal.open(sealed, &who.bound(Purpose::Enrol), now)?;
+        let new = self.library.finish_enrolment(answer, state)?;
+        self.seal.spend(opened, now)?;
+        let (options, state) = self.library.begin_sign_in()?;
+        let bound = who.bound(Purpose::Confirm);
+        let sealed = self.seal.close(bound, state, Some(new), now)?;
+        Ok(Asked { options, sealed })
+    }
+
+    /// The second step's check. The passkey it gives is to be written in the transaction that uses
+    /// the code up, unless the account got a passkey of the same credential id meanwhile.
+    pub fn confirm(
+        &self,
+        who: &Enrolling,
+        sealed: &str,
+        answer: &SignInAnswer,
+        now: OffsetDateTime,
+    ) -> Result<Passkey, Refused> {
+        let bound = who.bound(Purpose::Confirm);
+        self.signed_in(&bound, sealed, answer, who.account, None, now)
+    }
+
+    /// The challenge of a sign-in. It is the same for everybody and names nobody.
+    pub fn begin_sign_in(&self, organization: Uuid, now: OffsetDateTime) -> Result<Asked, Refused> {
+        let (options, state) = self.library.begin_sign_in()?;
+        let sealed = self.seal.close(sign_in(organization), state, None, now)?;
+        Ok(Asked { options, sealed })
+    }
+
+    /// Whether `account`, one of `organization` whose passkeys are `has`, signed in. The caller finds
+    /// the account by the answer's `user_handle`. The passkey it gives is to be written over the one
+    /// of the same credential id: its counter may have risen.
+    pub fn sign_in(
+        &self,
+        organization: Uuid,
+        sealed: &str,
+        answer: &SignInAnswer,
+        account: Uuid,
+        has: &[Passkey],
+        now: OffsetDateTime,
+    ) -> Result<Passkey, Refused> {
+        let bound = sign_in(organization);
+        self.signed_in(&bound, sealed, answer, account, Some(has), now)
+    }
+
+    /// `has`: the passkeys that count, or `None` for the one that is inside the challenge.
+    fn signed_in(
+        &self,
+        bound: &Bound,
+        sealed: &str,
+        answer: &SignInAnswer,
+        account: Uuid,
+        has: Option<&[Passkey]>,
+        now: OffsetDateTime,
+    ) -> Result<Passkey, Refused> {
+        let (opened, state, pending) = self.seal.open(sealed, bound, now)?;
+        let passkey = has
+            .unwrap_or(pending.as_slice())
+            .iter()
+            .find(|p| p.credential_id == answer.credential_id)
+            .filter(|_| answer.user_handle == account.as_bytes())
+            .ok_or(Refused::NotTheAccounts)?;
+        let passkey = self.library.finish_sign_in(answer, state, passkey)?;
+        self.seal.spend(opened, now)?;
+        Ok(passkey)
+    }
+}
