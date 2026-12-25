@@ -114,14 +114,22 @@ pub enum ApiFake {
     Refused,
 }
 
-/// A fake API on a loopback address, HTTP/1.1 over TLS; the requests it read.
+/// A fake customers' API on a loopback address, HTTP/1.1 over TLS; the requests it read.
 pub async fn api(pki: &Pki, does: ApiFake) -> (SocketAddr, Arc<AtomicU64>) {
+    api_of(pki, torngat_pki::ServerRole::Api, does).await
+}
+
+/// [`api`], with the certificate of `role`.
+pub async fn api_of(
+    pki: &Pki,
+    role: torngat_pki::ServerRole,
+    does: ApiFake,
+) -> (SocketAddr, Arc<AtomicU64>) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let hits = Arc::new(AtomicU64::new(0));
-    let acceptor =
-        tokio_rustls::TlsAcceptor::from(Arc::new(pki.server_config(torngat_pki::ServerRole::Api)));
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(pki.server_config(role)));
     let counted = hits.clone();
     tokio::spawn(async move {
         loop {

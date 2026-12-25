@@ -600,6 +600,7 @@ fn the_controller_s_directory_is_denied_in_every_profile() {
                     "/var/lib/torngat-controller/pki/ca.key",
                     "/var/lib/torngat-controller-serve",
                     "/var/lib/torngat-controller-serve/tls/api.key",
+                    "/var/lib/torngat-controller-serve/tls/platform-api.key",
                 ] {
                     assert!(!matches(path, probe), "{name}: {s}");
                 }
@@ -1158,7 +1159,7 @@ fn the_accesses_the_loop_found_stay_allowed() {
 /// `rules/base`): the node's password hashes with their backups, the old passwords `pam_pwhistory`
 /// keeps and the SSH host keys (owner's decision Q222 a; the agent's profile reads `/etc`
 /// otherwise), and the directories of the controller and of its serving program.
-const DENIED_EVERYWHERE: [&str; 18] = [
+const DENIED_EVERYWHERE: [&str; 19] = [
     "/etc/shadow",
     "/etc/shadow-",
     "/etc/shadow.bak",
@@ -1175,6 +1176,7 @@ const DENIED_EVERYWHERE: [&str; 18] = [
     "/var/lib/torngat-controller/pki/ca.key",
     "/var/lib/torngat-controller",
     "/var/lib/torngat-controller-serve/tls/api.key",
+    "/var/lib/torngat-controller-serve/tls/platform-api.key",
     "/var/lib/torngat-controller-serve",
     "/etc/ssh/ssh_host_ed25519_key-cert.pub",
 ];

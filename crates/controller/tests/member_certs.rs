@@ -1043,9 +1043,9 @@ fn profile(der: &[u8]) -> (Vec<String>, bool, bool, bool) {
 /// certificate goes only to a member whose record is `learner` or `ready`, of either kind, for the
 /// key the gate admitted it with when that is the key pinned for it, for a CSR whose signature
 /// holds, of a P-256 key that is neither that pinned peer key nor its node key. The leaf is
-/// `api.torngat`, server authentication only, 30 days from the leader's clock, for the CSR's key,
-/// from the cluster CA. `adding`, `voter`, `removing`, `removed` and no record are refused, and
-/// nothing is written to the store.
+/// `platform.torngat` (#571), server authentication only, 30 days from the leader's clock, for the
+/// CSR's key, from the cluster CA. `adding`, `voter`, `removing`, `removed` and no record are
+/// refused, and nothing is written to the store.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_api_certificate_goes_only_to_a_member_for_its_own_key() {
     use torngat_controller::member_certs::issue_api;
@@ -1081,7 +1081,12 @@ async fn an_api_certificate_goes_only_to_a_member_for_its_own_key() {
             assert_eq!(torngat_pki::spki_der(&got.cert_der).unwrap(), api.spki);
             assert_eq!(
                 profile(&got.cert_der),
-                (vec![torngat_pki::API_NAME.to_owned()], true, false, false),
+                (
+                    vec![torngat_pki::PLATFORM_NAME.to_owned()],
+                    true,
+                    false,
+                    false
+                ),
                 "{node} {state:?}"
             );
             assert!(torngat_pki::issued_by(&got.cert_der, e.ca.cert_der()));

@@ -685,7 +685,7 @@ pub(crate) fn init(data: &Path, a: &InitArgs, launch: &Launch) -> Res<()> {
     let ca = torngat_pki::CaHash::of(&checked.ca);
     crate::write_private(&join_token, token.encode(&ca).as_bytes())?;
 
-    let api = crate::API_TLS_PORT;
+    let (api, operators) = (crate::API_TLS_PORT, crate::PLATFORM_TLS_PORT);
     println!("Cluster created; this node is {name}.");
     println!("  CA:          {ca}");
     println!("  Node key:    {key_cfg}");
@@ -721,8 +721,8 @@ pub(crate) fn init(data: &Path, a: &InitArgs, launch: &Launch) -> Res<()> {
         join_token.display()
     );
     println!(
-        "  API:         https://<this host>:{api} (clients check the CA above); \
-         https://127.0.0.1:8080 on this machine (torngat's default)"
+        "  API:         https://<this host>:{api}, and :{operators} for operators (clients check the \
+         CA above); https://127.0.0.1:8080 and :8081 on this machine (torngat's defaults)"
     );
     println!(
         "On the administrator's machine, take the CA with: torngat trust --api \

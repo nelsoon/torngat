@@ -17,7 +17,8 @@ install -m 0755 target/release/torngat /usr/local/bin/torngat
 The API is served with TLS only ([the API](install.md#the-api)). The client proves the administrator's key in the
 handshake, from its key file (`~/.config/torngat/admin.pem` by default, made by `torngat admin-key new`, see
 [Administrator keys](#administrator-keys)). No node holds that key: use the client on the machine that has the file.
-It uses the controller's network listener, on port 8443 by default:
+It uses the controller's network listeners: port 8443 for the customers' API and, for what runs the platform (nodes,
+members, settings, organizations and so on), port 8444 for the operators' API. Give the first; the client finds the second:
 
 ```sh
 # Once: take the cluster's CA certificate, checked against the CA: sha256:... line that torngatd init printed.
@@ -28,8 +29,10 @@ torngat node list
 
 `torngat trust` connects, takes from the certificates the server presents the one whose SHA-256 is the fingerprint
 given, writes it to `~/.config/torngat/ca.pem` (or `--out FILE`, mode 0600), and uses nothing else from that
-connection: it sends no request. If no certificate has that fingerprint, it writes nothing; check the address and the
-line you kept. If the file already holds another CA certificate (a cluster set up again has a new CA), or anything
+connection: it sends no request. A standby has no customers' API: to take the CA from one, name its port 8444
+(`torngat trust --api https://<standby>:8444 ...`, or add `--platform-api https://<standby>:8444`).
+If no certificate has that fingerprint, it writes nothing; check the address and the line you kept.
+If the file already holds another CA certificate (a cluster set up again has a new CA), or anything
 that is not one CA certificate, it is refused and the file is left as it is: check that the new fingerprint is the
 one you expect, then run it again with `--force`. Instead, you can copy the CA certificate from the controller and
 check it yourself:
@@ -40,12 +43,12 @@ openssl x509 -in ~/.config/torngat/ca.pem -outform DER | sha256sum
 # Compare: it must be the CA: sha256:... line that torngatd init printed. If it differs, stop.
 ```
 
-An SSH tunnel to the controller's loopback listener (`ssh -N -L 8080:127.0.0.1:8080 root@<controller>`) works too,
-with the default `--api` and the same CA file. With several controllers, a tunnel works to the controller that leads
-only: any other one sends the client on to the leader's network address, port 8443, which the tunnel does not carry.
+An SSH tunnel to the controller's loopback listeners
+(`ssh -N -L 8080:127.0.0.1:8080 -L 8081:127.0.0.1:8081 root@<controller>`) works too, with the default `--api` and the same CA file. With several controllers, a tunnel works to the controller that leads
+only: any other one sends the client on to the leader's network address, port 8443 or 8444, which the tunnel does not carry.
 `torngat member list` shows which one leads (`leader` in the `RAFT` column); after a change of leader, open the
 tunnel again to the new one. `torngat` run on a controller that does not lead, with the default `--api`, follows
-that redirect itself, so it works when that machine reaches the leader's port 8443.
+that redirect itself, so it works when that machine reaches the leader's ports 8443 and 8444.
 
 The SHA-256 that the command prints must equal the `CA: sha256:...` line that `torngatd init` printed, which you
 kept when you set the cluster up. If it differs, stop: do not use the file, and find out why. Take the reference
@@ -54,7 +57,7 @@ whoever could change the file on the way could change that answer too. The file 
 (the client refuses a file with two). The client trusts it and nothing else: no system certificate, and there is
 no option to skip the check.
 
-- `--api URL` (`TORNGAT_API`): `https://HOST:PORT`, default `https://127.0.0.1:8080` (the controller's loopback
+- `--api URL` (`TORNGAT_API`): the customers' API, `https://HOST:PORT`, default `https://127.0.0.1:8080` (the controller's loopback
   listener). Any address: the server must present the API's certificate from the cluster's CA (issued for the name
   `api.torngat`, whatever address you use); the certificate of a node or of the controller's other endpoints is
   refused. `http://` is refused: the API has no plain HTTP. With several controllers, give each one's address,
@@ -72,9 +75,15 @@ no option to skip the check.
   answer is the answer, a `503` to a change included: that change may have been made (see below).
   Any controller sends the request on to the one that leads; the client follows at most 3 such redirects, only to
   `https://` at an IP address (never to a name) where the API's certificate checks as above, proves your key there
-  again, and sends the request there (its body too). Your machine must reach port 8443 of every controller: if the
+  again, and sends the request there (its body too). Your machine must reach ports 8443 and 8444 of every controller: if the
   one that leads cannot be reached, the error names its address. After 3 redirects, when no address is left, the
   error says that the cluster has no leader: try again a moment later. `torngat trust` uses the first address that presents the CA.
+- `--platform-api URL` (`TORNGAT_PLATFORM_API`): the operators' API, for what is under `/v1/platform/`. Without it, the
+  client uses each host of `--api` at port 8444, or at 8081 for a loopback address, whatever the port given to `--api`.
+  Give it when the operators' API is at another address or port, for example behind another name or another tunnel. It takes
+  several addresses as `--api` does, and all of the above holds for it, with the name `platform.torngat` in place of
+  `api.torngat`. `torngat api METHOD PATH` chooses by the path. The error `cannot connect` names the address it made and
+  this option.
 - `--ca-file PATH` (`TORNGAT_CA_FILE`): the cluster's CA certificate. Default: with a session, the one kept in it; else `~/.config/torngat/ca.pem` if that
   file exists (`torngat trust` writes it there), else `/var/lib/torngat/identity/ca.pem` (on a node of the cluster,
   readable by root only). If it cannot be read, or the server cannot be verified against it,
@@ -148,8 +157,9 @@ without a heartbeat, `-` before its first connection to this release (see
 [A node that is offline](nodes.md#a-node-that-is-offline)).
 `standby-controller` makes the node a member of the controllers' store; `--peer-address` is where the other members
 reach it (see [Standby controllers](nodes.md#standby-controllers)); without it, `set-roles` prints the address it took.
-A standby answers the API too, on port 8443, and sends every request but the version to the controller that leads:
-it can be one of the addresses of `--api`.
+A standby answers the operators' API too, on port 8444, and sends every request but the version to the controller that
+leads: it can be one of the addresses of `--platform-api`. It has no customers' API: at port 8443 nothing answers, and the
+client goes on to the next address.
 `controller` makes another node a controller that takes the keys and then votes, with stricter checks (its key in its TPM,
 the boot setting's `boot` and `db` lists set; see [More controllers](nodes.md#more-controllers)). Taking `controller`
 away from a voter, the first controller included, ends its membership; refused for the last voter and while the other
@@ -221,10 +231,11 @@ torngat --key-file ~/.config/torngat/admin.pem admin-key replace \
 - `torngat` never prints a file path you gave (`--key-file`, `--ca-file`, `--out`, `--new-key-file`, `--cert`,
   `--ssh-key-file`, `--data`, or `TORNGAT_KEY_FILE` and `TORNGAT_CA_FILE`): its messages say "the file given to
   `--key-file`", and so on. A default path, such as `~/.config/torngat/admin.pem`, is shown. An API address is shown
-  when its host is an IP address or a DNS name in lowercase; any other is called "an address given to --api".
+  when its host is an IP address or a DNS name in lowercase; any other is called "an address given to --api" (or to
+  `--platform-api`).
 - If a key file, or a line of one, is pasted by mistake into an option, no error or other message of `torngat` repeats
   any part of it. PEM armour (`-----`, the dashes around `BEGIN PRIVATE KEY`) in any argument, or in
-  `TORNGAT_API`, `TORNGAT_PROJECT`, `TORNGAT_SESSION`, `TORNGAT_KEY_FILE` or `TORNGAT_CA_FILE`, is refused before anything else, with
+  `TORNGAT_API`, `TORNGAT_PLATFORM_API`, `TORNGAT_PROJECT`, `TORNGAT_SESSION`, `TORNGAT_KEY_FILE` or `TORNGAT_CA_FILE`, is refused before anything else, with
   a message that shows none of it, and nothing is sent (exit code 2). Where a
   path or `--label` goes, text that is clearly a key is refused with `this looks like key text, not a file path`: a
   line break or other control character, a space at either end, or more than 1024 bytes. A single line of a

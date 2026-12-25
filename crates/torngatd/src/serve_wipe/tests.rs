@@ -10,6 +10,8 @@ fn filled(dir: &Path) -> PathBuf {
         "tls/controller.pem",
         "tls/api.key",
         "tls/api.pem",
+        "tls/platform-api.key",
+        "tls/platform-api.pem",
         "uploads/0b/part",
     ] {
         let p = data.join(f);
@@ -23,7 +25,7 @@ fn entries(dir: &Path) -> usize {
     std::fs::read_dir(dir).unwrap().count()
 }
 
-/// S6-N5 (#144 S2-6f): the wipe leaves nothing of the serving program's two server keys and
+/// S6-N5 (#144 S2-6f): the wipe leaves nothing of the serving program's three server keys and
 /// uploads; run again it finds nothing and succeeds; it refuses as busy while a serving program
 /// holds the directory, removing nothing.
 #[test]

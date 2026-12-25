@@ -82,8 +82,8 @@ fn code(out: &str) -> String {
 
 struct Running {
     child: Child,
-    /// The API's loopback listener, and the CA it is verified against (the node's copy).
-    api: String,
+    /// The API's loopback listeners, and the CA they are verified against (the node's copy).
+    api: common::Apis,
     /// The control and join endpoints.
     control: String,
     join: String,
@@ -110,13 +110,15 @@ fn run_as(data: &Path, key: &str) -> Running {
     // fails and is started again every 2 s on the same ports, and the API never comes up.
     // The API's network listener cannot be turned off: on a free port, not 8443.
     let free = || common::free().to_string();
-    let (api, control, join, api_tls) = (free(), free(), free(), free());
+    let (api, control, join, api_tls) = (common::Apis::free(), free(), free(), free());
     let mut child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
         .args([
             "run",
             "--controller-child",
             "--api",
-            &api,
+            &api.customers,
+            "--platform-api",
+            &api.operators,
             "--control",
             &control,
             "--join",
@@ -170,7 +172,7 @@ fn run_as(data: &Path, key: &str) -> Running {
     } else {
         "(its standard error not closed yet)".to_owned()
     };
-    let api = &r.api;
+    let api = &r.api.customers;
     assert!(
         exited.is_some(),
         "the API never came up, on API {api}:\n{said}"
@@ -179,16 +181,19 @@ fn run_as(data: &Path, key: &str) -> Running {
 }
 
 impl Running {
-    /// Whether `GET /v1/version` with our key is answered 200 by a server our CA vouches for.
+    /// Whether `GET /v1/version` with our key is answered 200 by a server our CA vouches for, and
+    /// the operators' side accepts.
     fn version_ok(&self) -> bool {
-        let Ok(tcp) = TcpStream::connect(&self.api) else {
+        let Ok(tcp) = TcpStream::connect(&self.api.customers) else {
             return false;
         };
         // A server that accepts and never answers (not ours) holds no attempt for long.
         let _ = tcp.set_read_timeout(Some(Duration::from_secs(1)));
         let request = "GET /v1/version HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
-        common::over(tcp, &self.ca_pem, Some(&self.key), request.as_bytes())
+        let name = torngat_pki::API_NAME;
+        common::over(tcp, name, &self.ca_pem, Some(&self.key), request.as_bytes())
             .is_ok_and(|b| b.starts_with(b"HTTP/1.1 200 "))
+            && self.api.up()
     }
 
     /// A request made with the key file `key` (none: no client certificate).
@@ -198,7 +203,7 @@ impl Running {
              Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
-        let b = common::exchange(&self.api, &self.ca_pem, key, request.as_bytes());
+        let b = self.api.exchange(&self.ca_pem, key, request.as_bytes());
         let head = b.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let text = std::str::from_utf8(&b[..head]).unwrap();
         (text[9..12].parse().unwrap(), b[head + 4..].to_vec())
@@ -383,7 +388,9 @@ fn backup_and_restore() {
     assert!(!same("identity/node.key"));
     // Neither the backup nor the restore has a server key (#144 S2-6e): they are the serving
     // program's, which makes them at its first start.
-    for f in ["api.key", "api.pem", "controller.key", "controller.pem"] {
+    let pairs = ["api", "platform-api", "controller"];
+    let pairs = pairs.map(|of| [format!("{of}.key"), format!("{of}.pem")]);
+    for f in pairs.as_flattened() {
         assert!(!common::ctl(&b).join("pki").join(f).exists(), "{f}");
     }
     assert!(!common::serving(&b).exists());
@@ -391,7 +398,7 @@ fn backup_and_restore() {
     let r = run_as(&b, &new_key);
     // The restored controller has a new API key, and a certificate for it from the same CA.
     let tls = |of: &Path, f: &str| std::fs::read(common::serving(of).join("tls").join(f)).unwrap();
-    for f in ["api.key", "api.pem", "controller.key", "controller.pem"] {
+    for f in pairs.as_flattened() {
         assert_ne!(tls(&a, f), tls(&b, f), "{f}");
     }
     let ca = std::fs::read_to_string(common::ctl(&b).join("pki/ca.pem")).unwrap();

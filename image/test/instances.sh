@@ -11,6 +11,7 @@
 #   CERT      certificate the image is signed with (required: image/keys is readable by root
 #             only; dev-signing.crt for a --dev image)
 #   SSH_PORT  guest SSH on localhost (default 2222)      API_PORT  local end of the API forward (18080)
+#   PLATFORM_API_PORT  the same for the operators' API (18081)
 set -euo pipefail
 
 img=$(realpath "${1:?usage: instances.sh IMAGE}")

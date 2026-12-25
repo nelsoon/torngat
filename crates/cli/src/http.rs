@@ -1,7 +1,12 @@
-//! A small HTTP/1.1 client for the API, over TLS only, verified against the cluster CA as
-//! `api.torngat` whatever the address, in which the client proves the administrator's key (its
+//! A small HTTP/1.1 client for the API, over TLS only, verified against the cluster CA whatever the
+//! address, in which the client proves the administrator's key (its
 //! certificate in the handshake), or sends the token of a session ([`crate::session`]) and no
 //! certificate. The API has no plain HTTP.
+//!
+//! The API has two sides, each with addresses and a name of its own (#571, [`Side`]): a request for
+//! `/v1/platform/...` goes to the operators' (`platform.torngat`), any other to the customers'
+//! (`api.torngat`). Neither name is taken on the other side's address, so that whoever holds one
+//! side's key cannot answer for the other.
 //!
 //! It takes the API addresses of several controllers and tries them in order: the next one only
 //! when nothing was done at one: nothing could be sent (no connection, no verified handshake, also
@@ -15,10 +20,10 @@
 //! makes one more round. A controller that does not lead sends the
 //! administrator to the leader with a `307`: followed at most [`MAX_REDIRECTS`] times (past them,
 //! nothing was done: the next address), only to `https://` at an IP address and the same path
-//! and query, under the same checks as any address (the cluster CA, `api.torngat`, the same key
-//! proved again). A request with a token is never sent on after a `307`, and one that only reads
-//! goes to the next address also when its connection ends before an answer: a controller that does
-//! not lead refuses a token without reading the request.
+//! and query, under the same checks as any address of its side (the cluster CA, the side's name,
+//! the same key proved again). A request with a token is never sent on after a `307`, and one that
+//! only reads goes to the next address also when its connection ends before an answer: a controller
+//! that does not lead refuses a token without reading the request.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -82,10 +87,87 @@ pub(crate) fn local(text: String) -> ApiError {
     ApiError { status: 0, text }
 }
 
+/// A side of the API: which addresses a request goes to, and the name they must have.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Side {
+    Customers,
+    Operators,
+}
+
+impl Side {
+    /// The side that has `path`, with or without a query.
+    fn of(path: &str) -> Self {
+        let path = path.split('?').next().unwrap_or_default();
+        if path == "/v1/platform" || path.starts_with("/v1/platform/") {
+            Self::Operators
+        } else {
+            Self::Customers
+        }
+    }
+
+    /// The name its servers prove.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Customers => torngat_pki::API_NAME,
+            Self::Operators => torngat_pki::PLATFORM_NAME,
+        }
+    }
+
+    /// Its port on every controller.
+    fn port(self) -> u16 {
+        match self {
+            Self::Customers => 8443,
+            Self::Operators => 8444,
+        }
+    }
+
+    /// The option its addresses are given with.
+    fn option(self) -> &'static str {
+        match self {
+            Self::Customers => "--api",
+            Self::Operators => "--platform-api",
+        }
+    }
+}
+
+/// The operators' port of a controller's own loopback listener, derived from a loopback `--api`.
+const LOOPBACK_PLATFORM_PORT: u16 = 8081;
+
+/// The addresses given: `--api`, and `--platform-api` (none: derived, [`operators`]).
+pub type Given<'a> = (&'a [String], &'a [String]);
+
+/// The operators' addresses: those of `--platform-api`, or without it each of `customers` at the
+/// operators' port, 8444, or 8081 for a loopback address, whatever the port of `--api`.
+fn operators(given: &[String], customers: &[Api]) -> Result<Vec<Api>, String> {
+    if !given.is_empty() {
+        return addresses(given, Side::Operators);
+    }
+    let derived = customers.iter().map(|a| {
+        let ip = a.host.parse::<std::net::IpAddr>();
+        let port = if a.host == "localhost" || ip.is_ok_and(|ip| ip.is_loopback()) {
+            LOOPBACK_PLATFORM_PORT
+        } else {
+            Side::Operators.port()
+        };
+        Api {
+            derived: true,
+            ..Api::new(a.host.clone(), port, Side::Operators)
+        }
+    });
+    Ok(derived.collect())
+}
+
+/// The addresses `given` of `side`, in that order.
+fn addresses(given: &[String], side: Side) -> Result<Vec<Api>, String> {
+    given.iter().map(|a| Api::parse(a, side)).collect()
+}
+
 #[derive(Debug)]
 pub struct Client {
-    /// The API addresses given, tried in this order.
-    apis: Vec<Api>,
+    /// The customers' API addresses, tried in this order.
+    customers: Vec<Api>,
+    /// The operators', likewise.
+    operators: Vec<Api>,
     /// TLS that trusts only the cluster CA and presents the administrator's key, or nothing with a
     /// session.
     tls: Arc<rustls::ClientConfig>,
@@ -94,27 +176,32 @@ pub struct Client {
     session: Option<Place>,
 }
 
-/// `url`, an address of the API, in the one way that it is kept in a file: with its port.
+/// `url`, an address of the customers' API, in the one way that it is kept in a file: with its port.
 pub fn address(url: &str) -> Result<String, String> {
-    Api::parse(url).map(|api| api.url())
+    Api::parse(url, Side::Customers).map(|api| api.url())
 }
 
-/// Where an API is: its host and port, and both as the `Host` header writes them.
+/// Where a side of the API is: its host and port, and both as the `Host` header writes them.
 #[derive(Clone, PartialEq, Eq)]
 struct Api {
+    side: Side,
+    /// Not given: made of an address of `--api` ([`operators`]).
+    derived: bool,
     host: String,
     port: u16,
     authority: String,
 }
 
 impl Api {
-    fn new(host: String, port: u16) -> Self {
+    fn new(host: String, port: u16, side: Side) -> Self {
         let authority = if host.contains(':') {
             format!("[{host}]:{port}")
         } else {
             format!("{host}:{port}")
         };
         Self {
+            side,
+            derived: false,
             host,
             port,
             authority,
@@ -125,9 +212,9 @@ impl Api {
         format!("https://{}", self.authority)
     }
 
-    fn parse(url: &str) -> Result<Self, String> {
+    fn parse(url: &str, side: Side) -> Result<Self, String> {
         let (host, port) = parse_api_url(url)?;
-        Ok(Self::new(host, port))
+        Ok(Self::new(host, port, side))
     }
 
     /// Whether messages may show this address: its host is an IP address or a DNS name in
@@ -145,8 +232,9 @@ impl Api {
     /// Where a `307` of the API sends a request for `path`: `https://` to an IP address and a
     /// port, with `path` again (its query included), nothing else. `None` for anything else,
     /// which is not followed: a name above all, which would be looked up and reached at an
-    /// address a controller chose (the API sends only its leader's IP address).
-    fn redirect(location: &str, path: &str) -> Option<Self> {
+    /// address a controller chose (the API sends only its leader's IP address). It is on the same
+    /// side: the server must prove that side's name again.
+    fn redirect(&self, location: &str, path: &str) -> Option<Self> {
         let uri: Uri = location.parse().ok()?;
         let authority = uri.authority()?;
         if uri.scheme_str() != Some("https")
@@ -161,7 +249,8 @@ impl Api {
             Some(v6) => v6.parse::<std::net::Ipv6Addr>().ok()?.into(),
             None => host.parse::<std::net::Ipv4Addr>().ok()?.into(),
         };
-        Some(Self::new(ip.to_string(), uri.port_u16().unwrap_or(443)))
+        let port = uri.port_u16().unwrap_or(443);
+        Some(Self::new(ip.to_string(), port, self.side))
     }
 }
 
@@ -181,7 +270,16 @@ impl std::fmt::Display for Api {
         if self.is_shown() {
             f.write_str(&self.authority)
         } else {
-            f.write_str("an address given to --api (not shown: it does not look like one)")
+            let side = if self.derived {
+                Side::Customers
+            } else {
+                self.side
+            };
+            let option = side.option();
+            write!(
+                f,
+                "an address given to {option} (not shown: it does not look like one)"
+            )
         }
     }
 }
@@ -426,8 +524,9 @@ impl ClusterCa {
     }
 }
 
-/// TLS that trusts only `ca` and takes only a server certificate for the API's name
-/// ([`torngat_pki::API_NAME`]) with server authentication: never a node's or the controller's.
+/// TLS that trusts only `ca` and takes only a server certificate for the name asked at
+/// each connection ([`Side::name`]) with server authentication: never a node's or the
+/// controller's.
 /// With `key`, it presents the administrator's certificate and proves its key.
 fn tls_config(ca: &ClusterCa, key: Option<KeyFile>) -> Result<rustls::ClientConfig, String> {
     let builder = rustls::ClientConfig::builder_with_provider(torngat_pki::tls::provider())
@@ -445,36 +544,36 @@ fn tls_config(ca: &ClusterCa, key: Option<KeyFile>) -> Result<rustls::ClientConf
 }
 
 impl Client {
-    /// For the API at `apis` (tried in that order), verified against the CA in `ca_file`, as the
-    /// administrator whose key is in `key_file`.
-    pub fn new(apis: &[String], key_file: &FileArg, ca_file: &FileArg) -> Result<Self, String> {
-        Self::with_key(apis, KeyFile::read(key_file)?, ca_file)
+    /// For the API at the addresses `given` (each side's tried in that order), verified against the
+    /// CA in `ca_file`, as the administrator whose key is in `key_file`.
+    pub fn new(given: Given<'_>, key_file: &FileArg, ca_file: &FileArg) -> Result<Self, String> {
+        Self::with_key(given, KeyFile::read(key_file)?, ca_file)
     }
 
     /// [`Client::new`] with a key file already read.
-    pub fn with_key(apis: &[String], key: KeyFile, ca_file: &FileArg) -> Result<Self, String> {
-        Self::with(apis, Some(key), None, ClusterCa::read(ca_file)?)
+    pub fn with_key(given: Given<'_>, key: KeyFile, ca_file: &FileArg) -> Result<Self, String> {
+        Self::with(given, Some(key), None, ClusterCa::read(ca_file)?)
     }
 
-    /// For the API at `apis`, as the person signed in with `session`: its token is sent, and no
-    /// certificate.
-    pub fn signed_in(apis: &[String], session: Place, ca: ClusterCa) -> Result<Self, String> {
-        Self::with(apis, None, Some(session), ca)
+    /// For the API at the addresses `given`, as the person signed in with `session`: its token is
+    /// sent, and no certificate.
+    pub fn signed_in(given: Given<'_>, session: Place, ca: ClusterCa) -> Result<Self, String> {
+        Self::with(given, None, Some(session), ca)
     }
 
-    /// For the API at `apis`, with neither a key nor a session: to be given a token
+    /// For the customers' API at `apis`, with neither a key nor a session: to be given a token
     /// ([`Client::rounds`]).
     pub fn anonymous(apis: &[String], ca: ClusterCa) -> Result<Self, String> {
-        Self::with(apis, None, None, ca)
+        Self::with((apis, &[]), None, None, ca)
     }
 
     pub fn session(&self) -> Option<&Place> {
         self.session.as_ref()
     }
 
-    /// The API's addresses.
+    /// The customers' API's addresses.
     pub fn addresses(&self) -> Vec<String> {
-        self.apis.iter().map(Api::url).collect()
+        self.customers.iter().map(Api::url).collect()
     }
 
     /// The CA of the cluster that the API is verified to be of.
@@ -483,21 +582,20 @@ impl Client {
     }
 
     fn with(
-        apis: &[String],
+        (api, platform_api): Given<'_>,
         key: Option<KeyFile>,
         session: Option<Place>,
         ca: ClusterCa,
     ) -> Result<Self, String> {
-        let apis = apis
-            .iter()
-            .map(|a| Api::parse(a))
-            .collect::<Result<Vec<_>, _>>()?;
-        if apis.is_empty() {
+        let customers = addresses(api, Side::Customers)?;
+        if customers.is_empty() {
             return Err("no API address: give one with --api or TORNGAT_API".into());
         }
+        let operators = operators(platform_api, &customers)?;
         let tls = tls_config(&ca, key)?;
         Ok(Self {
-            apis,
+            customers,
+            operators,
             tls: Arc::new(tls),
             ca,
             session,
@@ -515,9 +613,32 @@ impl Client {
         Ok(answer.bytes().await?.to_vec())
     }
 
-    /// Sends a request ([`Client::rounds`]). With a session, its token goes with it: renewed first
-    /// when it is about to end, and when the API refuses it, as a `401` means that nothing was done
-    /// (one such renewal in a command).
+    /// The version of the server, which both sides answer: the customers' API's, or the operators'
+    /// when no answer came from there (a standby controller has no customers' API). A session is
+    /// refused it as any path that is not of its organization, before anything is sent.
+    pub async fn version(&self) -> Result<Vec<u8>, ApiError> {
+        let path = "/v1/version";
+        if self.session.is_some() {
+            return self.request("GET", path, None).await;
+        }
+        let ask = async |apis| {
+            let answer = self.rounds_at(apis, &Method::GET, path, None, TIMEOUT, None);
+            Ok(answer.await?.bytes().await?.to_vec())
+        };
+        match ask(&self.customers).await {
+            Err(ApiError { status: 0, text }) => {
+                ask(&self.operators).await.map_err(|e: ApiError| ApiError {
+                    status: e.status,
+                    text: format!("{text}; {e}"),
+                })
+            }
+            answered => answered,
+        }
+    }
+
+    /// Sends a request to the side that has its path ([`Client::rounds`]). With a session, its token
+    /// goes with it: renewed first when it is about to end, and when the API refuses it, as a `401`
+    /// means that nothing was done (one such renewal in a command).
     pub async fn fetch(
         &self,
         method: &str,
@@ -551,12 +672,30 @@ impl Client {
         self.rounds(&method, path, body, within, Some(&token)).await
     }
 
-    /// Sends a request; the 2xx answer, begun `within` that time, or the error. To each address in
-    /// turn while nothing was done at one, following its redirects to the leader; one more round,
-    /// after `Retry-After` (at most [`MAX_RETRY_WAIT`]), when nothing was done anywhere and a
-    /// controller said to come back (see the module's documentation).
+    /// [`Client::rounds_at`] the addresses of the side that has `path`.
     pub(crate) async fn rounds(
         &self,
+        method: &Method,
+        path: &str,
+        body: Option<&Bytes>,
+        within: Duration,
+        token: Option<&Secret>,
+    ) -> Result<Answer, ApiError> {
+        let apis = match Side::of(path) {
+            Side::Customers => &self.customers,
+            Side::Operators => &self.operators,
+        };
+        self.rounds_at(apis, method, path, body, within, token)
+            .await
+    }
+
+    /// Sends a request; the 2xx answer, begun `within` that time, or the error. To each address of
+    /// `apis`, one side's, in turn while nothing was done at one, following its redirects to the
+    /// leader; one more round, after `Retry-After` (at most [`MAX_RETRY_WAIT`]), when nothing was
+    /// done anywhere and a controller said to come back (see the module's documentation).
+    async fn rounds_at(
+        &self,
+        apis: &[Api],
         method: &Method,
         path: &str,
         body: Option<&Bytes>,
@@ -572,7 +711,7 @@ impl Client {
             // where nothing was done: one more round only with both.
             let mut wait: Option<Duration> = None;
             let mut nothing_done = true;
-            for api in &self.apis {
+            for api in apis {
                 match self.follow(api, method, path, body, within, token).await {
                     Ok(answer) => return Ok(answer),
                     Err(Failed::NothingDone(e)) => failed.push(e),
@@ -610,8 +749,7 @@ impl Client {
             let tcp = dial(&api.host, api.port)
                 .await
                 .map_err(|e| format!("cannot connect to {api}: {e}"))?;
-            let name =
-                ServerName::try_from(torngat_pki::API_NAME).map_err(|e| format!("TLS: {e}"))?;
+            let name = ServerName::try_from(api.side.name()).map_err(|e| format!("TLS: {e}"))?;
             tokio_rustls::TlsConnector::from(self.tls.clone())
                 .connect(name, tcp)
                 .await
@@ -625,7 +763,7 @@ impl Client {
                         "TLS with {} failed, verified as {} against the CA in {} (no request was \
                          sent): {e}{hint}",
                         api,
-                        torngat_pki::API_NAME,
+                        api.side.name(),
                         self.ca.from
                     )
                 })
@@ -635,11 +773,11 @@ impl Client {
             .map_err(|_| format!("cannot connect to {api}: timed out"))?
     }
 
-    /// Whether one of the addresses is this cluster's API, by a verified connection alone: a
+    /// Whether one of the customers' addresses is this cluster's API, by a verified connection alone: a
     /// request without a caller would count against this machine's address.
     pub async fn is_there(&self) -> Result<(), String> {
         let mut failed = Vec::new();
-        for api in &self.apis {
+        for api in &self.customers {
             match self.connect(api).await {
                 Ok(_) => return Ok(()),
                 Err(e) => failed.push(e),
@@ -665,11 +803,22 @@ impl Client {
                 // Sent there by a controller: the leader. Nothing was sent to it: the next
                 // address may reach a leader (another one, after an election).
                 Err(Failed::NothingDone(e)) if redirects > 0 => {
+                    let (api_of, port) = match api.side {
+                        Side::Customers => ("customers' API", Side::Customers.port()),
+                        Side::Operators => ("operators' API", Side::Operators.port()),
+                    };
                     return Err(Failed::NothingDone(local(format!(
-                        "the controller that leads, at {} (where {} sent the request), cannot be \
-                         reached: {e}. This machine must reach the API (port 8443) of every \
-                         controller",
-                        at, api
+                        "the controller that leads, at {at} (where {api} sent the request), cannot \
+                         be reached: {e}. This machine must reach the {api_of} (port {port}) of \
+                         every controller"
+                    ))));
+                }
+                Err(Failed::NothingDone(e)) if api.derived => {
+                    return Err(Failed::NothingDone(local(format!(
+                        "{e} (the operators' API, at an address made of --api's: port {} there, {} \
+                         on loopback; give it with --platform-api if it is elsewhere)",
+                        Side::Operators.port(),
+                        LOOPBACK_PLATFORM_PORT
                     ))));
                 }
                 Err(e) => return Err(e),
@@ -706,7 +855,7 @@ impl Client {
             }
             at = answer
                 .header(LOCATION)
-                .and_then(|l| Api::redirect(l, path))
+                .and_then(|l| at.redirect(l, path))
                 .ok_or_else(|| {
                     Failed::Sent(local(format!(
                         "{at} sent the request elsewhere than to the same path at an https:// \
@@ -868,7 +1017,7 @@ impl rustls::client::danger::ServerCertVerifier for Presented {
 
 /// The CA certificate (DER) of the API at `api`: the certificate whose SHA-256 is `want` among
 /// those the server presents in its handshake, which is stopped once they are read. Nothing else
-/// from that connection is used, and nothing is sent on it.
+/// from that connection is used, and nothing is sent on it: of either side, both present the CA.
 pub async fn fetch_ca(apis: &[String], want: &torngat_pki::CaHash) -> Result<Vec<u8>, String> {
     let mut failed = Vec::new();
     for api in apis {
@@ -881,7 +1030,7 @@ pub async fn fetch_ca(apis: &[String], want: &torngat_pki::CaHash) -> Result<Vec
 }
 
 async fn fetch_ca_at(api: &str, want: &torngat_pki::CaHash) -> Result<Vec<u8>, String> {
-    let api = Api::parse(api)?;
+    let api = Api::parse(api, Side::Customers)?;
     let provider = torngat_pki::tls::provider();
     let presented = Arc::new(Presented {
         chain: std::sync::Mutex::default(),
@@ -1149,7 +1298,7 @@ mod tests {
             "ctl-1.example.net",
             "x9f86d081884c7d659a2feaa0c55ad015",
         ] {
-            let apis = vec![Api::parse(&format!("https://{host}:8443")).unwrap()];
+            let apis = vec![Api::parse(&format!("https://{host}:8443"), Side::Customers).unwrap()];
             for shown in [format!("{apis:?}"), format!("{apis:#?}")] {
                 assert!(!shown.contains(host), "{shown}");
                 assert!(shown.contains("8443"), "{shown}");
@@ -1166,14 +1315,14 @@ mod tests {
             ("https://[2001:db8::7]:8443", "[2001:db8::7]:8443"),
             ("https://ctl-1.example.net", "ctl-1.example.net:443"),
         ] {
-            assert_eq!(Api::parse(url).unwrap().to_string(), shown);
+            assert_eq!(Api::parse(url, Side::Customers).unwrap().to_string(), shown);
         }
         for host in [
             "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg",
             "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
             "nO3fL9q-Xk2_Wb7mVd4ZtR8sYpQ1aE6hJcU0iGvKlMx",
         ] {
-            let shown = Api::parse(&format!("https://{host}:8443"))
+            let shown = Api::parse(&format!("https://{host}:8443"), Side::Customers)
                 .unwrap()
                 .to_string();
             assert!(shown.contains("--api") && !shown.contains(host), "{shown}");
@@ -1184,7 +1333,8 @@ mod tests {
     #[test]
     fn a_redirect_is_kept_only_to_https_and_the_same_path() {
         let path = "/v1/platform/nodes?page_size=2";
-        let at = |l: &str| Api::redirect(l, path).map(|a| a.authority);
+        let from = Api::new("192.0.2.1".into(), 8443, Side::Customers);
+        let at = |l: &str| from.redirect(l, path).map(|a| a.authority);
         assert_eq!(
             at("https://192.0.2.7:8443/v1/platform/nodes?page_size=2"),
             Some("192.0.2.7:8443".into())
@@ -1212,7 +1362,8 @@ mod tests {
     #[test]
     fn a_redirect_is_kept_only_to_an_ip_address() {
         let path = "/v1/platform/nodes";
-        let at = |l: &str| Api::redirect(l, path).map(|a| a.authority);
+        let from = Api::new("192.0.2.1".into(), 8443, Side::Customers);
+        let at = |l: &str| from.redirect(l, path).map(|a| a.authority);
         assert_eq!(
             at("https://10.0.0.2:8443/v1/platform/nodes"),
             Some("10.0.0.2:8443".into())
@@ -1234,6 +1385,75 @@ mod tests {
             "https://010.0.0.2:8443/v1/platform/nodes",
         ] {
             assert_eq!(at(named), None, "{named}");
+        }
+    }
+
+    /// #571: a request goes to the side that has its path, whatever its query.
+    #[test]
+    fn a_request_goes_to_the_side_that_has_its_path() {
+        for path in [
+            "/v1/platform/nodes",
+            "/v1/platform/orgs/acme",
+            "/v1/platform/nodes?limit=1",
+            "/v1/platform",
+        ] {
+            assert_eq!(Side::of(path), Side::Operators, "{path}");
+        }
+        for path in [
+            "/v1/version",
+            "/v1/operations/0197",
+            "/v1/orgs/acme/projects",
+            "/v1/platformx",
+            "/v1/orgs/a/projects?x=/v1/platform/nodes",
+            "/",
+        ] {
+            assert_eq!(Side::of(path), Side::Customers, "{path}");
+        }
+        for (side, name, port) in [
+            (Side::Customers, "api.torngat", torngat_members::API_PORT),
+            (
+                Side::Operators,
+                "platform.torngat",
+                torngat_members::PLATFORM_PORT,
+            ),
+        ] {
+            assert_eq!((side.name(), side.port()), (name, port));
+        }
+    }
+
+    /// #571: without `--platform-api`, the operators' API is looked for on the hosts of `--api`: at
+    /// port 8444, at 8081 on loopback, whatever the port given. With it, there alone.
+    #[test]
+    fn the_operators_addresses_are_derived_from_the_customers_or_given() {
+        let api = ["192.0.2.7:8443", "[2001:db8::7]:9000", "c.example"];
+        let loopback = ["127.0.0.1:8080", "[::1]:1", "localhost:8443"];
+        let urls = |a: &[&str]| a.iter().map(|a| format!("https://{a}")).collect::<Vec<_>>();
+        let operators = |api: &[&str], platform: &[&str]| {
+            let customers = addresses(&urls(api), Side::Customers).unwrap();
+            let got = super::operators(&urls(platform), &customers).unwrap();
+            assert!(got.iter().all(|a| a.side == Side::Operators));
+            assert!(got.iter().all(|a| a.derived == platform.is_empty()));
+            got.into_iter().map(|a| a.authority).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            operators(&api, &[]),
+            ["192.0.2.7:8444", "[2001:db8::7]:8444", "c.example:8444"]
+        );
+        assert_eq!(
+            operators(&loopback, &[]),
+            ["127.0.0.1:8081", "[::1]:8081", "localhost:8081"]
+        );
+        assert_eq!(operators(&api, &["192.0.2.9:9443"]), ["192.0.2.9:9443"]);
+    }
+
+    /// #571: a redirect stays on its side: the leader must prove the name of the side that sent the
+    /// request on.
+    #[test]
+    fn a_redirect_stays_on_its_side() {
+        for side in [Side::Customers, Side::Operators] {
+            let from = Api::new("192.0.2.1".into(), 1, side);
+            let to = from.redirect("https://192.0.2.2:8444/p", "/p").unwrap();
+            assert_eq!((to.side, to.derived), (side, false));
         }
     }
 

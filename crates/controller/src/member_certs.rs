@@ -9,8 +9,8 @@
 //! And, asked for with a CSR, the controller certificate `<node>.controller.torngat`, for a key the
 //! node made and keeps, only to a member whose record is a controller's and that learns
 //! (`learner` or `ready`). The API certificate of a member that does not run the controller's
-//! services (`api.torngat`, for a key it made for its API listeners) is never issued by this call:
-//! it is asked on the member's peer connection ([`issue_api`], #144 8c).
+//! services (`platform.torngat`, for a key it made for its operators' API) is never issued by this
+//! call: it is asked on the member's peer connection ([`issue_api`], #144 8c).
 //!
 //! The limit of the first issuance (#144, stated in `docs/SECURITY-NOTES.md`): the leader cannot
 //! tell which program of the node made the key it pins first; after the pin, no other key is
@@ -243,10 +243,10 @@ pub fn renewal_signer(store: Store, ca: Arc<torngat_pki::Ca>) -> torngat_peer::r
     })
 }
 
-/// The API certificate (`api.torngat`, server authentication, from `now` for `MEMBER_LIFETIME`) of
-/// member `caller` (the gate admitted its current peer certificate, for the key it presented), on
-/// its peer connection (`Cluster.IssueApiCertificate`, #144 8c), for the key of `csr` (the only
-/// thing of it used), in this order:
+/// The operators' API certificate (`platform.torngat`, #571, server authentication, from `now` for
+/// `MEMBER_LIFETIME`) of member `caller` (the gate admitted its current peer certificate, for the
+/// key it presented), on its peer connection (`Cluster.IssueApiCertificate`, #144 8c), for the key
+/// of `csr` (the only thing of it used), in this order:
 /// 1. the CSR parses, its signature holds and its key is P-256 (else `INVALID_ARGUMENT`), before
 ///    anything is read;
 /// 2. the caller's record, read linearizably, is current and `learner` or `ready`, whatever its
@@ -294,7 +294,7 @@ pub async fn issue_api(
         ));
     }
     store.confirm_leader().await.map_err(store_err)?;
-    ca.sign_member_csr(torngat_pki::MemberServer::Api, &record.node, csr, now)
+    ca.sign_member_csr(torngat_pki::MemberServer::Platform, &record.node, csr, now)
         .map_err(internal)
 }
 

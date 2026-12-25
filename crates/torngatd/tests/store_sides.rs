@@ -2294,8 +2294,9 @@ const SERVING_FILES_WITHOUT_SITES: &[&str] = &[
 /// the module of the key files and its names (`key_files`, `PLATFORM_KEY`, `PKI_DIR`); and, in
 /// each `/`-separated part of a literal, the files and directories `ca.key`, `platform.key`,
 /// `pki`, `keys`, `store`, and any other part that ends in `.key` (said as `.key`) but the serving
-/// program's own server keys, `controller.key` and `api.key` (owner's decision Q364 c: the key is
-/// the serving program's, the controller program signs its CSR; spec-144-step2 8.2).
+/// program's own server keys, `controller.key`, `api.key` and `platform-api.key` (#571; owner's
+/// decision Q364 c: the key is the serving program's, the controller program signs its CSR;
+/// spec-144-step2 8.2).
 fn names_a_key_or_a_store_file(t: &[Tok]) -> BTreeSet<&'static str> {
     const WORDS: &[&str] = &[
         "torngat_keys",
@@ -2309,7 +2310,7 @@ fn names_a_key_or_a_store_file(t: &[Tok]) -> BTreeSet<&'static str> {
         "PKI_DIR",
     ];
     const FILES: &[&str] = &["ca.key", "platform.key", "pki", "keys", "store"];
-    const OWN_KEYS: &[&str] = &["controller.key", "api.key"];
+    const OWN_KEYS: &[&str] = &["controller.key", "api.key", "platform-api.key"];
     let mut out = BTreeSet::new();
     for (i, x) in t.iter().enumerate() {
         match x {

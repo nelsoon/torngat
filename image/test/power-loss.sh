@@ -127,19 +127,20 @@ boot_vm() {
 }
 
 # curl against the API through the forward, with the administrator's key. The API is TLS only:
-# curl checks it as api.torngat (which --resolve sends to the forward) against the cluster's CA.
+# curl checks it as platform.torngat, the operators' side, the only one used here (--resolve sends the
+# name to the forward), against the cluster's CA.
 api() { # METHOD PATH [JSON]; prints the body, then the status code on its own line
   local m=$1 p=$2
   shift 2
   curl -s -m 10 -X "$m" -w '\n%{http_code}' --cert "$work/admin.pem" \
-    --cacert "$work/ca.pem" --resolve "api.torngat:$api_port:127.0.0.1" \
-    ${1:+-H 'Content-Type: application/json' --data "$1"} "https://api.torngat:$api_port$p"
+    --cacert "$work/ca.pem" --resolve "platform.torngat:$api_port:127.0.0.1" \
+    ${1:+-H 'Content-Type: application/json' --data "$1"} "https://platform.torngat:$api_port$p"
 }
 
 # (Re)opens the API forward and reads the CA; waits until the API answers.
 connect_api() {
   [ -n "$fwd_pid" ] && { kill "$fwd_pid" 2>/dev/null; wait "$fwd_pid" 2>/dev/null; } || true
-  ssh "${ssh_opts[@]}" -N -L "127.0.0.1:$api_port:127.0.0.1:8080" -o ExitOnForwardFailure=yes root@127.0.0.1 2>>"$work/forward.log" &
+  ssh "${ssh_opts[@]}" -N -L "127.0.0.1:$api_port:127.0.0.1:8081" -o ExitOnForwardFailure=yes root@127.0.0.1 2>>"$work/forward.log" &
   fwd_pid=$!
   local t0 out
   t0=$(now)

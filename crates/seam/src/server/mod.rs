@@ -927,6 +927,7 @@ impl v1::store_server::Store for Handler {
             mode: self.0.program.mode.to_wire(),
             run: self.0.program.run.to_wire(),
             release: self.0.release.to_owned(),
+            peer_address: (self.0.records)(view.id()).map(|(_, a)| a.to_string()),
         }))
     }
 

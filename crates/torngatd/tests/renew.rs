@@ -4,7 +4,6 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -57,10 +56,10 @@ fn run(data: &Path, ports: &[&str]) -> Running {
     )
 }
 
-/// The API on the controller's loopback listener, verified against the controller's own copy of
+/// The API on the controller's loopback listeners, verified against the controller's own copy of
 /// the CA (`identity/ca.pem`), as the CLI does there by default.
 struct Api {
-    addr: String,
+    at: common::Apis,
     ca_pem: Vec<u8>,
     /// The administrator's key file.
     key: String,
@@ -73,12 +72,7 @@ impl Api {
              Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
-        let b = common::exchange(
-            &self.addr,
-            &self.ca_pem,
-            Some(&self.key),
-            request.as_bytes(),
-        );
+        let b = (self.at).exchange(&self.ca_pem, Some(&self.key), request.as_bytes());
         let head = b.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
         let text = std::str::from_utf8(&b[..head]).unwrap();
         let v = serde_json::from_slice(&b[head + 4..]).unwrap_or(serde_json::Value::Null);
@@ -119,7 +113,7 @@ fn an_expired_node_comes_back_with_torngatd_renew() {
     let dir = tempfile::tempdir().unwrap();
     let a = dir.path().join("a");
     let b = dir.path().join("b");
-    let (api, control, join) = (free(), free(), free());
+    let (api, control, join) = (common::Apis::free(), free(), free());
     let unsealed = "--allow-unsealed-root";
     let (key, fp) = common::admin_key();
     ok(torngatd(&[
@@ -145,7 +139,9 @@ fn an_expired_node_comes_back_with_torngatd_renew() {
         &a,
         &[
             "--api",
-            &api,
+            &api.customers,
+            "--platform-api",
+            &api.operators,
             "--control",
             &control,
             "--join",
@@ -155,12 +151,12 @@ fn an_expired_node_comes_back_with_torngatd_renew() {
         ],
     );
     let api = Api {
-        addr: api,
+        at: api,
         ca_pem: std::fs::read(a.join("identity/ca.pem")).unwrap(),
         key,
     };
     let end = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(&api.addr).is_err() {
+    while !api.at.up() {
         assert!(Instant::now() < end, "the API never came up");
         std::thread::sleep(Duration::from_millis(50));
     }

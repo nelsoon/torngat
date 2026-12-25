@@ -17,7 +17,7 @@ use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::Instant;
-use torngat_apiserver::routes::{Group, Verb};
+use torngat_apiserver::routes::{Group, Side, Verb};
 use torngat_apiserver::{Listener, admin_keys, testing};
 use torngat_pki::admin::AdminFingerprint;
 
@@ -128,8 +128,14 @@ impl Three {
         key: Option<&str>,
     ) -> tokio_rustls::client::TlsStream<TcpStream> {
         let tcp = TcpStream::connect(to).await.unwrap();
+        // The side that listens there: a standby has the operators' alone.
+        let name = if to.port() == self.port {
+            torngat_pki::API_NAME
+        } else {
+            torngat_pki::PLATFORM_NAME
+        };
         tokio_rustls::TlsConnector::from(testing::client_config(self.ca.cert_der(), key))
-            .connect(ServerName::try_from(torngat_pki::API_NAME).unwrap(), tcp)
+            .connect(ServerName::try_from(name).unwrap(), tcp)
             .await
             .unwrap()
     }
@@ -158,14 +164,17 @@ impl Three {
 
     /// The join tokens the store holds, read at the leader.
     async fn tokens(&self) -> usize {
-        let (a, _) = self.follow(self.api(1), "GET", TOKENS, None).await;
+        let (a, _) = self.follow(self.platform(1), "GET", TOKENS, None).await;
         assert_eq!(a.status, 200, "{}", a.text());
         a.json()["items"].as_array().unwrap().len()
     }
 
-    /// What tells a controller apart: its address, its API port, its node name.
+    /// What tells a controller apart: its address, its APIs' ports, its node name.
     fn names(&self) -> Vec<String> {
-        let mut names = vec![format!(":{}", self.port)];
+        let mut names = vec![
+            format!(":{}", self.port),
+            format!(":{}", self.platform_port),
+        ];
         for id in self.ids() {
             names.push(testing::ip(id).to_string());
             names.push(format!("m{id}"));
@@ -241,7 +250,7 @@ async fn a_write_sent_to_a_follower_is_made_by_the_leader() {
 
     let first = three
         .call(
-            three.api(follower),
+            three.platform(follower),
             admin(),
             "POST",
             TOKENS,
@@ -249,7 +258,7 @@ async fn a_write_sent_to_a_follower_is_made_by_the_leader() {
         )
         .await;
     assert_eq!(first.status, 307, "{}", first.text());
-    assert_eq!(location(&first, TOKENS), three.api(leader));
+    assert_eq!(location(&first, TOKENS), three.platform(leader));
     assert!(first.body.is_empty(), "{}", first.text());
     assert_eq!(
         three.store(follower).op_counts(),
@@ -259,12 +268,17 @@ async fn a_write_sent_to_a_follower_is_made_by_the_leader() {
     assert_eq!(three.tokens().await, 0, "nothing made by the redirect");
 
     let (via, hops) = three
-        .follow(three.api(follower), "POST", TOKENS, Some(&token_request()))
+        .follow(
+            three.platform(follower),
+            "POST",
+            TOKENS,
+            Some(&token_request()),
+        )
         .await;
-    assert_eq!(hops, [three.api(leader)]);
+    assert_eq!(hops, [three.platform(leader)]);
     let direct = three
         .call(
-            three.api(leader),
+            three.platform(leader),
             admin(),
             "POST",
             TOKENS,
@@ -288,7 +302,7 @@ async fn a_read_on_a_follower_sees_the_write_just_made() {
         panic!()
     };
     let (made, _) = three
-        .follow(three.api(a), "POST", TOKENS, Some(&token_request()))
+        .follow(three.platform(a), "POST", TOKENS, Some(&token_request()))
         .await;
     assert_eq!(made.status, 200, "{}", made.text());
     let name = made.json()["name"].as_str().unwrap().to_owned();
@@ -297,21 +311,67 @@ async fn a_read_on_a_follower_sees_the_write_just_made() {
     three.current(b).catch_up().await.unwrap();
     let before = three.store(b).op_counts();
     let one = format!("{TOKENS}/{name}");
-    let (read, hops) = three.follow(three.api(b), "GET", &one, None).await;
-    assert_eq!(hops, [three.api(leader)]);
+    let (read, hops) = three.follow(three.platform(b), "GET", &one, None).await;
+    assert_eq!(hops, [three.platform(leader)]);
     assert_eq!(read.status, 200, "{}", read.text());
     assert_eq!(read.json()["name"], name.as_str());
     assert_eq!(three.store(b).op_counts(), before, "read by the leader");
     // The query goes with the path.
     let page = "/v1/platform/nodes?page_size=2";
-    let sent = three.call(three.api(b), admin(), "GET", page, None).await;
+    let sent = three
+        .call(three.platform(b), admin(), "GET", page, None)
+        .await;
     assert_eq!(sent.status, 307, "{}", sent.text());
     assert_eq!(
         sent.header("location"),
-        Some(format!("https://{}{page}", three.api(leader)).as_str())
+        Some(format!("https://{}{page}", three.platform(leader)).as_str())
     );
-    let (read, _) = three.follow(three.api(b), "GET", page, None).await;
+    let (read, _) = three.follow(three.platform(b), "GET", page, None).await;
     assert_eq!(read.status, 200, "{}", read.text());
+    three.shutdown().await;
+}
+
+/// #571: a controller that does not lead sends a request on to the side it came to, whatever its
+/// path: the address is chosen by the listener that answers. So a path of the other side ends at
+/// the leader as the unknown path it is there, on each side, for the version too (which both
+/// have, and each serves itself); a standby, which has the operators' side alone, does the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_controller_that_does_not_lead_sends_on_to_the_same_side() {
+    let three = Three::form(Listener::Network).await;
+    let leader = three.leader_id().await;
+    let follower = three.others(leader)[0];
+    let dir = three._dir.path().join("m4");
+    let (standby, standby_at) = three
+        .standby(4, &dir, testing::ip(4), Listener::Network)
+        .await;
+    joined(&three, &standby).await;
+    let (orgs, nodes) = ("/v1/orgs/acme/projects", "/v1/platform/nodes");
+    let customers = (three.api(follower), three.api(leader), orgs, nodes);
+    let operators = (
+        three.platform(follower),
+        three.platform(leader),
+        nodes,
+        orgs,
+    );
+    let on_standby = (standby_at, three.platform(leader), nodes, orgs);
+    for (at, led, own, other) in [customers, operators, on_standby] {
+        for path in [own, other, "/v1/nothing", "/v1/operations/x1"] {
+            let (a, hops) = three.follow(at, "GET", path, None).await;
+            assert_eq!(hops, [led], "{at} {path}");
+            let nobody = three.call(at, None, "GET", path, None).await;
+            assert_eq!(nobody.status, 401, "{at} {path}: {}", nobody.text());
+            assert!(nobody.header("location").is_none(), "{at} {path}");
+            if path == other {
+                let unknown = three.call(led, admin(), "GET", "/v1/nothing", None).await;
+                assert_eq!((a.status, &a.body), (404, &unknown.body), "{at} {path}");
+            }
+        }
+        let version = three.call(at, admin(), "GET", "/v1/version", None).await;
+        assert_eq!(version.status, 200, "{at}: {}", version.text());
+    }
+    let read = three.call(three.platform(leader), admin(), "GET", nodes, None);
+    assert_eq!(read.await.status, 200, "the operators' own path is served");
+    standby.shutdown().await.unwrap();
     three.shutdown().await;
 }
 
@@ -326,14 +386,14 @@ async fn a_redirect_to_a_former_leader_goes_on_or_stops() {
     let follower = three.others(old)[0];
     let first = three
         .call(
-            three.api(follower),
+            three.platform(follower),
             admin(),
             "POST",
             TOKENS,
             Some(&token_request()),
         )
         .await;
-    assert_eq!(location(&first, TOKENS), three.api(old));
+    assert_eq!(location(&first, TOKENS), three.platform(old));
     // Leadership moves before the client reaches the leader it was sent to.
     let next = three.others(old)[1];
     three
@@ -354,7 +414,7 @@ async fn a_redirect_to_a_former_leader_goes_on_or_stops() {
         );
         let a = three
             .call(
-                three.api(old),
+                three.platform(old),
                 admin(),
                 "POST",
                 TOKENS,
@@ -364,7 +424,7 @@ async fn a_redirect_to_a_former_leader_goes_on_or_stops() {
         match a.status {
             503 => assert_eq!(a.header("retry-after"), Some("1"), "{}", a.text()),
             // It learned the new leader between the check and the call.
-            307 => assert_eq!(location(&a, TOKENS), three.api(next)),
+            307 => assert_eq!(location(&a, TOKENS), three.platform(next)),
             s => panic!("{s}: {}", a.text()),
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -372,9 +432,9 @@ async fn a_redirect_to_a_former_leader_goes_on_or_stops() {
     assert_eq!(three.leader_id().await, next);
     // It knows it: sent on there, and made there.
     let (a, hops) = three
-        .follow(three.api(old), "POST", TOKENS, Some(&token_request()))
+        .follow(three.platform(old), "POST", TOKENS, Some(&token_request()))
         .await;
-    assert_eq!(hops, [three.api(next)]);
+    assert_eq!(hops, [three.platform(next)]);
     assert_eq!(a.status, 200, "{}", a.text());
     assert_eq!(three.tokens().await, 1, "made once");
     three.shutdown().await;
@@ -407,7 +467,7 @@ async fn no_leader_is_a_503_and_the_cli_moves_on() {
     for (method, path) in [("GET", "/v1/platform/nodes"), ("POST", TOKENS)] {
         let a = three
             .call(
-                three.api(cut),
+                three.platform(cut),
                 admin(),
                 method,
                 path,
@@ -422,7 +482,7 @@ async fn no_leader_is_a_503_and_the_cli_moves_on() {
             assert!(!a.text().contains(&name), "{name}: {}", a.text());
         }
         let refused = three
-            .call(three.api(cut), other(), method, path, None)
+            .call(three.platform(cut), other(), method, path, None)
             .await;
         assert_eq!(refused.status, 503, "{}", refused.text());
         assert_eq!(
@@ -432,7 +492,9 @@ async fn no_leader_is_a_503_and_the_cli_moves_on() {
             refused.text()
         );
         assert!(refused.header("location").is_none());
-        let refused = three.call(three.api(cut), None, method, path, None).await;
+        let refused = three
+            .call(three.platform(cut), None, method, path, None)
+            .await;
         assert_eq!(refused.status, 503, "{}", refused.text());
         assert_eq!(
             refused.header("retry-after"),
@@ -443,7 +505,7 @@ async fn no_leader_is_a_503_and_the_cli_moves_on() {
     }
     // The version too: a member cut off from the leader answers nothing (Q102 a).
     let v = three
-        .call(three.api(cut), admin(), "GET", "/v1/version", None)
+        .call(three.platform(cut), admin(), "GET", "/v1/version", None)
         .await;
     assert_eq!(v.status, 503, "{}", v.text());
     assert_eq!(v.header("retry-after"), Some("1"), "{}", v.text());
@@ -451,7 +513,7 @@ async fn no_leader_is_a_503_and_the_cli_moves_on() {
     // The client's next address.
     let (a, _) = three
         .follow(
-            three.api(three.others(cut)[0]),
+            three.platform(three.others(cut)[0]),
             "POST",
             TOKENS,
             Some(&token_request()),
@@ -541,9 +603,13 @@ async fn a_member_that_knows_no_leader_checks_no_key_however_fresh_its_copy() {
     .collect();
     requests.push(("GET".into(), "/v1/nope".into()));
     requests.push(("PUT".into(), "/v1/version".into()));
-    for (method, path) in &requests {
+    // Whichever side has the path, on both.
+    let on_both = requests
+        .iter()
+        .flat_map(|r| [three.api(cut), three.platform(cut)].map(|at| (at, r)));
+    for (at, (method, path)) in on_both {
         for key in [admin(), other(), None] {
-            let a = three.call(three.api(cut), key, method, path, None).await;
+            let a = three.call(at, key, method, path, None).await;
             let case = format!("{method} {path} {}: {}", key.is_some(), a.text());
             assert_eq!(a.status, 503, "{case}");
             assert_eq!(a.header("retry-after"), Some("1"), "{case}");
@@ -586,7 +652,9 @@ async fn a_member_that_knows_no_leader_counts_no_refusal() {
     let limit = torngat_apiserver::auth::MAX_REFUSALS as usize;
     for key in [other(), None, admin()] {
         for i in 0..limit + 5 {
-            let a = three.call(three.api(cut), key, "GET", TOKENS, None).await;
+            let a = three
+                .call(three.platform(cut), key, "GET", TOKENS, None)
+                .await;
             assert_eq!(a.status, 503, "{} call {i}: {}", key.is_some(), a.text());
             assert_eq!(a.header("retry-after"), Some("1"), "{}", a.text());
         }
@@ -602,10 +670,10 @@ async fn a_member_that_knows_no_leader_counts_no_refusal() {
     assert_ne!(leader, cut);
     let before = three.store(cut).op_counts();
     let a = three
-        .call(three.api(cut), admin(), "GET", TOKENS, None)
+        .call(three.platform(cut), admin(), "GET", TOKENS, None)
         .await;
     assert_eq!(a.status, 307, "{}", a.text());
-    assert_eq!(location(&a, TOKENS), three.api(leader));
+    assert_eq!(location(&a, TOKENS), three.platform(leader));
     assert_eq!(
         three.store(cut).op_counts(),
         before,
@@ -625,14 +693,16 @@ async fn a_full_refusal_count_is_429_also_with_no_leader_known() {
     let limit = torngat_apiserver::auth::MAX_REFUSALS as usize;
     for i in 0..limit {
         let a = three
-            .call(three.api(cut), other(), "GET", TOKENS, None)
+            .call(three.platform(cut), other(), "GET", TOKENS, None)
             .await;
         assert_eq!(a.status, 401, "call {i}: {}", a.text());
     }
     fresh_and_no_leader(&three, cut).await;
     for key in [other(), None, admin()] {
         for path in [TOKENS, "/v1/version"] {
-            let a = three.call(three.api(cut), key, "GET", path, None).await;
+            let a = three
+                .call(three.platform(cut), key, "GET", path, None)
+                .await;
             assert_eq!(a.status, 429, "{} {path}: {}", key.is_some(), a.text());
         }
     }
@@ -652,7 +722,7 @@ async fn a_caller_that_is_not_the_administrator_learns_no_address() {
         let key = if i % 2 == 0 { None } else { other() };
         let a = three
             .call(
-                three.api(follower),
+                three.platform(follower),
                 key,
                 "POST",
                 TOKENS,
@@ -704,13 +774,13 @@ async fn a_key_removed_is_not_passed_by_a_member_cut_off_from_the_leader() {
         .unwrap();
     // Not applied there: its copy still holds the key, but cannot catch up, so it answers nothing.
     let a = three
-        .call(three.api(behind), admin(), "GET", TOKENS, None)
+        .call(three.platform(behind), admin(), "GET", TOKENS, None)
         .await;
     assert_eq!(a.status, 503, "{}", a.text());
     assert_eq!(a.header("retry-after"), Some("1"), "{}", a.text());
     assert!(a.header("location").is_none(), "{}", a.text());
     let a = three
-        .call(three.api(leader), admin(), "GET", TOKENS, None)
+        .call(three.platform(leader), admin(), "GET", TOKENS, None)
         .await;
     assert_eq!(a.status, 401, "{}", a.text());
     // Applied there: refused there.
@@ -719,7 +789,7 @@ async fn a_key_removed_is_not_passed_by_a_member_cut_off_from_the_leader() {
     tokio::time::sleep(torngat_members::leader::FOLLOW_EVERY).await;
     three.applied_everywhere(revision).await;
     let a = three
-        .call(three.api(behind), admin(), "GET", TOKENS, None)
+        .call(three.platform(behind), admin(), "GET", TOKENS, None)
         .await;
     assert_eq!(a.status, 401, "{}", a.text());
     assert!(a.header("location").is_none(), "{}", a.text());
@@ -754,7 +824,7 @@ async fn a_controller_cut_off_as_a_removed_one_serves_nothing() {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let a = three
-            .call(three.api(removed), admin(), "GET", TOKENS, None)
+            .call(three.platform(removed), admin(), "GET", TOKENS, None)
             .await;
         if a.status == 503 {
             break;
@@ -776,7 +846,7 @@ async fn a_controller_cut_off_as_a_removed_one_serves_nothing() {
     ] {
         let body = (method == "POST").then(token_request);
         let a = three
-            .call(three.api(removed), key, method, path, body.as_ref())
+            .call(three.platform(removed), key, method, path, body.as_ref())
             .await;
         assert_eq!(a.status, 503, "{method} {path}: {}", a.text());
         assert_eq!(a.header("retry-after"), Some("1"), "{}", a.text());
@@ -784,7 +854,7 @@ async fn a_controller_cut_off_as_a_removed_one_serves_nothing() {
     }
     assert_eq!(three.tokens().await, 0, "nothing was done there");
     let a = three
-        .call(three.api(leader), admin(), "GET", TOKENS, None)
+        .call(three.platform(leader), admin(), "GET", TOKENS, None)
         .await;
     assert_eq!(a.status, 200, "{}", a.text());
     three.shutdown().await;
@@ -803,7 +873,7 @@ async fn a_body_is_not_read_before_the_redirect() {
     three.current(follower).catch_up().await.unwrap();
     let before = three.store(follower).op_counts();
     let path = "/v1/platform/images/big/upload/parts/1";
-    let mut c = three.connect(three.api(follower), admin()).await;
+    let mut c = three.connect(three.platform(follower), admin()).await;
     // 64 MiB announced, none of it sent.
     c.write_all(
         format!(
@@ -816,7 +886,7 @@ async fn a_body_is_not_read_before_the_redirect() {
     .unwrap();
     let a = read_answer(&mut c).await;
     assert_eq!(a.status, 307, "{}", a.text());
-    assert_eq!(location(&a, path), three.api(leader));
+    assert_eq!(location(&a, path), three.platform(leader));
     assert_eq!(three.store(follower).op_counts(), before);
     three.shutdown().await;
 }
@@ -835,7 +905,7 @@ async fn a_cut_off_follower_answers_503_or_its_last_leader() {
     while Instant::now() < deadline {
         let a = three
             .call(
-                three.api(cut),
+                three.platform(cut),
                 admin(),
                 "POST",
                 TOKENS,
@@ -843,7 +913,7 @@ async fn a_cut_off_follower_answers_503_or_its_last_leader() {
             )
             .await;
         match a.status {
-            307 => assert_eq!(location(&a, TOKENS), three.api(leader)),
+            307 => assert_eq!(location(&a, TOKENS), three.platform(leader)),
             503 => assert_eq!(a.header("retry-after"), Some("1")),
             s => panic!("{s}: {}", a.text()),
         }
@@ -870,13 +940,13 @@ async fn a_copy_behind_asks_its_store_one_read_index_to_send_on() {
     );
     let before = three.store(follower).op_counts();
     let a = three
-        .call(three.api(follower), admin(), "GET", TOKENS, None)
+        .call(three.platform(follower), admin(), "GET", TOKENS, None)
         .await;
     assert_eq!(a.status, 307, "{}", a.text());
     let after = three.store(follower).op_counts();
     assert_eq!((after.0 - before.0, after.1 - before.1), (1, 0));
     let a = three
-        .call(three.api(follower), admin(), "GET", TOKENS, None)
+        .call(three.platform(follower), admin(), "GET", TOKENS, None)
         .await;
     assert_eq!(a.status, 307, "{}", a.text());
     assert_eq!(
@@ -885,7 +955,7 @@ async fn a_copy_behind_asks_its_store_one_read_index_to_send_on() {
         "fresh: nothing asked"
     );
     let a = three
-        .call(three.api(follower), None, "GET", TOKENS, None)
+        .call(three.platform(follower), None, "GET", TOKENS, None)
         .await;
     assert_eq!(a.status, 401, "{}", a.text());
     three.shutdown().await;
@@ -907,7 +977,9 @@ async fn a_member_that_cannot_catch_up_counts_no_refusal() {
     // The administrator, and callers without a certificate from the same address.
     for key in [admin(), None] {
         for i in 0..limit + 5 {
-            let a = three.call(three.api(cut), key, "GET", TOKENS, None).await;
+            let a = three
+                .call(three.platform(cut), key, "GET", TOKENS, None)
+                .await;
             assert_eq!(a.status, 503, "{key:?} call {i}: {}", a.text());
             assert_eq!(a.header("retry-after"), Some("1"), "{}", a.text());
         }
@@ -917,10 +989,10 @@ async fn a_member_that_cannot_catch_up_counts_no_refusal() {
     tokio::time::sleep(torngat_members::leader::FOLLOW_EVERY).await;
     three.current(cut).catch_up().await.unwrap();
     let a = three
-        .call(three.api(cut), admin(), "GET", TOKENS, None)
+        .call(three.platform(cut), admin(), "GET", TOKENS, None)
         .await;
     assert_eq!(a.status, 307, "{}", a.text());
-    assert_eq!(location(&a, TOKENS), three.api(leader));
+    assert_eq!(location(&a, TOKENS), three.platform(leader));
     three.shutdown().await;
 }
 
@@ -941,7 +1013,7 @@ async fn a_cut_off_leader_counts_no_refusal_for_a_key_it_cannot_check() {
     let limit = torngat_apiserver::auth::MAX_REFUSALS as usize;
     for i in 0..limit + 2 {
         let a = three
-            .call(three.api(leader), admin(), "GET", TOKENS, None)
+            .call(three.platform(leader), admin(), "GET", TOKENS, None)
             .await;
         assert_eq!(a.status, 503, "call {i}: {}", a.text());
         assert_eq!(a.header("retry-after"), Some("1"), "{}", a.text());
@@ -956,12 +1028,12 @@ async fn a_cut_off_leader_counts_no_refusal_for_a_key_it_cannot_check() {
     }
     for i in 0..limit {
         let a = three
-            .call(three.api(leader), None, "GET", TOKENS, None)
+            .call(three.platform(leader), None, "GET", TOKENS, None)
             .await;
         assert_eq!(a.status, 401, "refusal {i}: {}", a.text());
     }
     let a = three
-        .call(three.api(leader), admin(), "GET", TOKENS, None)
+        .call(three.platform(leader), admin(), "GET", TOKENS, None)
         .await;
     assert_eq!(a.status, 429, "{}", a.text());
     three.shutdown().await;
@@ -999,7 +1071,7 @@ async fn a_standby_cut_off_from_the_leader_answers_503() {
     current.catch_up().await.unwrap();
     let a = three.call(at, admin(), "GET", TOKENS, None).await;
     assert_eq!(a.status, 307, "{}", a.text());
-    assert_eq!(location(&a, TOKENS), three.api(leader));
+    assert_eq!(location(&a, TOKENS), three.platform(leader));
     standby.shutdown().await.unwrap();
     three.shutdown().await;
 }
@@ -1065,7 +1137,7 @@ async fn a_standby_sends_the_administrator_to_the_leader() {
         .call(at, admin(), "POST", TOKENS, Some(&token_request()))
         .await;
     assert_eq!(first.status, 307, "{}", first.text());
-    assert_eq!(location(&first, TOKENS), three.api(leader));
+    assert_eq!(location(&first, TOKENS), three.platform(leader));
     assert!(first.body.is_empty(), "{}", first.text());
     assert_eq!(standby.op_counts(), before, "the standby read or wrote");
     assert_eq!(three.tokens().await, 0, "nothing made by the redirect");
@@ -1073,7 +1145,7 @@ async fn a_standby_sends_the_administrator_to_the_leader() {
         .follow(at, "POST", TOKENS, Some(&token_request()))
         .await;
     assert_eq!(made.status, 200, "{}", made.text());
-    assert_eq!(hops, [three.api(leader)]);
+    assert_eq!(hops, [three.platform(leader)]);
     assert_eq!(three.tokens().await, 1, "made once, by the leader");
     let v = three.call(at, admin(), "GET", "/v1/version", None).await;
     assert_eq!(v.status, 200, "{}", v.text());
@@ -1139,10 +1211,15 @@ async fn no_answer_to_another_caller_names_a_controller() {
         .collect();
     requests.push(("GET".into(), "/v1/nope".into()));
     requests.push(("PUT".into(), "/v1/version".into()));
-    for id in three.ids() {
+    // Whichever side has the path, on both.
+    for (id, on) in three
+        .ids()
+        .into_iter()
+        .flat_map(|id| [(id, three.api(id)), (id, three.platform(id))])
+    {
         for (method, path) in &requests {
             for key in [None, other()] {
-                let a = three.call(three.api(id), key, method, path, None).await;
+                let a = three.call(on, key, method, path, None).await;
                 assert_eq!(a.status, 401, "m{id} {method} {path}: {}", a.text());
                 assert!(
                     a.header("location").is_none(),
@@ -1212,14 +1289,21 @@ async fn no_answer_to_another_caller_names_a_controller() {
     standby.shutdown().await.unwrap();
     // The table is the router: each route there is served (the administrator, at the leader,
     // never gets "method not allowed" for one).
-    let leader = three.api(three.leader_id().await);
-    for r in table.routes() {
+    let leader = three.leader_id().await;
+    let on = |side: &Side| match side {
+        Side::Tenant => three.api(leader),
+        Side::Platform => three.platform(leader),
+    };
+    for (r, side) in table.routes().iter().flat_map(|r| {
+        let sides = r.sides();
+        sides.iter().map(move |side| (r, side))
+    }) {
         if matches!(r.group, Group::Console | Group::Backup) {
             continue;
         }
         let a = three
             .call(
-                leader,
+                on(side),
                 admin(),
                 r.verb.method().as_str(),
                 &sample(r.path),
@@ -1922,7 +2006,7 @@ async fn a_body_that_stops_is_dropped_after_the_idle_bound() {
     let follower = three.others(leader)[0];
     three.current(follower).catch_up().await.unwrap();
 
-    let mut c = three.connect(three.api(follower), admin()).await;
+    let mut c = three.connect(three.platform(follower), admin()).await;
     c.write_all(big_head().as_bytes()).await.unwrap();
     c.write_all(&[7u8; 1024]).await.unwrap();
     let sent = Instant::now();
@@ -1960,7 +2044,7 @@ async fn a_body_that_keeps_coming_is_dropped_after_the_byte_bound() {
     let follower = three.others(leader)[0];
     three.current(follower).catch_up().await.unwrap();
 
-    let c = three.connect(three.api(follower), admin()).await;
+    let c = three.connect(three.platform(follower), admin()).await;
     let (mut rd, mut wr) = tokio::io::split(c);
     wr.write_all(big_head().as_bytes()).await.unwrap();
     let reader = tokio::spawn(async move { read_head(&mut rd).await });
@@ -2011,7 +2095,7 @@ async fn a_body_that_trickles_is_dropped_after_the_time_bound() {
     let follower = three.others(leader)[0];
     three.current(follower).catch_up().await.unwrap();
 
-    let c = three.connect(three.api(follower), admin()).await;
+    let c = three.connect(three.platform(follower), admin()).await;
     let (mut rd, mut wr) = tokio::io::split(c);
     wr.write_all(big_head().as_bytes()).await.unwrap();
     wr.write_all(&[7u8; 1024]).await.unwrap();

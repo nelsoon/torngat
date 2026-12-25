@@ -1,11 +1,11 @@
 //! `Server.Certificate` on a member without the CA (#144 S2-6b; spec-144-s2-6 3.5 point 4): a
 //! standby, or a controller member before it holds the keys a leader needs. No change of the
-//! wire: the controller program of such a member answers the role `api` by asking the leader on
-//! its own peer connection (`Cluster.IssueApiCertificate`, `torngat_peer::api_cert::ask`, as a
-//! member's API does in one process, `crates/torngatd/src/standby_api.rs`), and refuses the role
-//! `controller`: a member without the services runs no control and no join endpoint; and the role
-//! `platform`, of a listener that does not exist yet (#571). The waits
-//! between attempts and what is said of them stay the serving side's.
+//! wire: the controller program of such a member answers the role `platform`
+//! (the operators' API, `platform.torngat`, #571) by asking the leader on its own peer connection
+//! (`Cluster.IssueApiCertificate`, `torngat_peer::api_cert::ask`, as a member's API does in one
+//! process, `crates/torngatd/src/standby_api.rs`), and refuses the role `controller` and `api`: a
+//! member without the services runs no control and no join endpoint, and serves no customers' API.
+//! The waits between attempts and what is said of them stay the serving side's.
 //!
 //! The ask is given as a function ([`AskLeader`]), so that the seam names no peer transport; the
 //! controller program gives it `torngat_peer::api_cert::ask` on its member's peer connection (S2-6e).
@@ -28,18 +28,18 @@ pub trait ServerCertificates: Send + Sync {
     fn server_certificate(&self, role: ServerRole, csr_der: Vec<u8>) -> OpFuture<'_, Certificate>;
 }
 
-/// The leader's API certificate chain (PEM) for the key of a CSR (DER), asked on the member's
-/// peer connection: an error is the operation's (a leader that does not know the call is
+/// The leader's operators' API certificate chain (PEM) for the key of a CSR (DER), asked on the
+/// member's peer connection: an error is the operation's (a leader that does not know the call is
 /// [`OpError::Unimplemented`], one that cannot be reached now [`OpError::Unavailable`]).
 pub type AskLeader = Arc<
     dyn Fn(Vec<u8>) -> Pin<Box<dyn Future<Output = Result<String, OpError>> + Send>> + Send + Sync,
 >;
 
-/// The refusal of the roles `controller` and `platform` on a member without the CA.
-pub(crate) const NO_MEMBER_CONTROLLER_CERTIFICATE: &str = "a member without the services has no controller certificate, nor one of the operators' API: only \
-     its API's is asked of the leader";
+/// The refusal of the roles `controller` and `api` on a member without the CA.
+pub(crate) const NO_MEMBER_CONTROLLER_CERTIFICATE: &str = "a member without the services has no controller certificate, nor one of the customers' API: only \
+     its operators' API's is asked of the leader";
 
-/// `Server.Certificate` of a member without the CA: the role `api` asked of the leader, the
+/// `Server.Certificate` of a member without the CA: the role `platform` asked of the leader, the
 /// others refused ([`OpError::Unimplemented`]).
 pub struct FromLeader {
     ask: AskLeader,
@@ -62,7 +62,7 @@ impl FromLeader {
 impl ServerCertificates for FromLeader {
     fn server_certificate(&self, role: ServerRole, csr_der: Vec<u8>) -> OpFuture<'_, Certificate> {
         Box::pin(async move {
-            if role != ServerRole::Api {
+            if role != ServerRole::Platform {
                 return Err(OpError::Unimplemented(
                     NO_MEMBER_CONTROLLER_CERTIFICATE.into(),
                 ));

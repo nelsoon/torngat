@@ -8,7 +8,7 @@ use std::sync::Mutex;
 
 use futures::FutureExt;
 use tonic::Code;
-use torngat_proto::peer::v1::ApiCertificateRequest;
+use torngat_proto::peer::v1::{ApiCertificateRequest, MemberApiRole};
 
 use super::sockets::{dial, peer_config, sized};
 use super::*;
@@ -137,7 +137,8 @@ async fn a_listener_without_an_api_signer_refuses_the_call_as_unknown() {
     c.stop_all().await;
 }
 
-/// The call's envelope names this cluster, its caller as sender and this replica as receiver
+/// The call's envelope names this cluster, its caller as sender and this replica as receiver, and
+/// the call names the operators' API as the role
 /// (the signer hears nothing otherwise); a request at the `Cluster` service's bound is decoded and
 /// one byte more is refused before it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -163,6 +164,7 @@ async fn the_api_certificate_call_checks_its_envelope_and_its_size() {
     let with = |e: Option<Envelope>| ApiCertificateRequest {
         envelope: e,
         csr_der: b"csr".to_vec(),
+        role: MemberApiRole::Platform.into(),
     };
     let other = ClusterUid::from_bytes(torngat_pki::random::<16>().unwrap());
     for (e, refusal) in [
@@ -174,6 +176,17 @@ async fn the_api_certificate_call_checks_its_envelope_and_its_size() {
         let s = call(with(e)).await.unwrap_err();
         let want = refusal.status();
         assert_eq!((s.code(), s.message()), (want.code(), want.message()));
+    }
+    // #571: no role (a member of an earlier release, which wants `api.torngat`), or one unknown.
+    for role in [MemberApiRole::Unstated.into(), 7] {
+        let s = call(ApiCertificateRequest {
+            role,
+            ..with(Some(envelope(&c.uid, 2, 1)))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(s.code(), Code::InvalidArgument, "{role}: {s}");
+        assert!(s.message().contains("platform.torngat"), "{s}");
     }
     assert!(
         seen.lock().unwrap().is_empty(),

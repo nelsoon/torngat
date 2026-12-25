@@ -1309,10 +1309,11 @@ fn the_api_is_served_only_over_tls() {
     assert_eq!(
         mounts,
         [
+            // Of both sides, for tests alone (`cfg`).
             "apiserver/src/lib.rs: router_for(None, state, evaluator)",
+            // A listener's: one side.
+            "apiserver/src/lib.rs: router_for(Some(side), state, Arc::new(Roles::default()))",
             "apiserver/src/lib.rs: router_with(state, Arc::new(Roles::default()))",
-            "apiserver/src/lib.rs: serve_app(incoming, router(state), listener, (stop, grace)).await",
-            "apiserver/src/lib.rs: serve_app(incoming, router(state), listener, never).await",
             // For tests alone: the module is built only with the `test-util` feature.
             "apiserver/src/testing.rs: crate::router_for(Some(side), state, Arc::new(torngat_iam::Roles::default()))",
         ]
@@ -1327,6 +1328,16 @@ fn the_api_is_served_only_over_tls() {
         ]
     );
     let lib = std::fs::read_to_string(crates.join("apiserver/src/lib.rs")).unwrap();
+    // The two serving functions mount one side, and no build but a test's has both on one router.
+    assert_eq!(
+        lib.matches("serve_app(incoming, side_of(side, state), ")
+            .count(),
+        2
+    );
+    for f in ["pub fn router(", "pub(crate) fn router_with("] {
+        let gated = format!("#[cfg(any(test, feature = \"test-util\"))]\n{f}");
+        assert!(lib.contains(&gated), "{f}");
+    }
     for f in ["serve_tls", "serve_tls_until", "serve_app"] {
         let from = lib.find(&format!("async fn {f}<S>(")).expect(f);
         let head = &lib[from..from + lib[from..].find("\n{").unwrap()];

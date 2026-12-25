@@ -63,38 +63,57 @@
 |---|---|---|
 | 7443/tcp | controller | control connections from nodes (mutual TLS): every node must reach it on every controller |
 | 7444/tcp | controller | joining and renewal tokens, on every voting controller: a node may join at any of them, and each controller must reach port 7444 of the others (one that does not lead passes joins on to the leader) |
-| 8080/tcp | controller, standby, loopback only | API, with TLS, for the node itself ([below](#the-api)) |
-| 8443/tcp | controller, standby | API, with TLS, for other machines ([below](#the-api)): the machine you administer from must reach it on every controller (a standby sends everything but the version on to the controller that leads) |
+| 8080/tcp | controller, loopback only | customers' API, with TLS, for the node itself ([below](#the-api)) |
+| 8081/tcp | controller, standby, loopback only | operators' API, with TLS, for the node itself |
+| 8443/tcp | controller | customers' API, with TLS, for other machines: whoever uses projects, the machine you administer from too, must reach it on every controller |
+| 8444/tcp | controller, standby | operators' API, with TLS, for other machines, on the node's peer address: the machine you administer from must reach it on every controller (a standby sends everything but the version on to the controller that leads) |
 | 22/tcp | every node | SSH |
 
 Put them on a management network.
 
 ## The API
 
-On the controller, `torngatd` serves the API with TLS only, on two listeners. There is no plain HTTP.
+On the controller, `torngatd` serves the API with TLS only, in two parts. There is no plain HTTP. What is in an
+organization (`/v1/orgs/...`: projects, instances, volumes, networks, images) is the **customers' API**. What runs the
+platform (`/v1/platform/...`: nodes, members, settings, administrator keys, join tokens, pools, volume types, organizations,
+backups) is the **operators' API**. Each has its own two listeners and answers `404` to the paths of the other; both take
+`/v1/version`.
 
-- On the network, port 8443, by default on the same addresses as the control and join endpoints (every IPv4 address
-  of the controller, unless you moved those with `--control`). It cannot be turned off. Clients connect as in
-  [the command-line client](cli.md#connect). If the controller has a firewall in front of it, open 8443/tcp from
-  the machines you administer from only; the image itself filters no ports.
-- On the loopback interface, `127.0.0.1:8080`, for the controller itself and SSH tunnels to it. `torngat` on the
-  controller uses it with no option. It takes a loopback address only (`--api`).
+| | Customers' API | Operators' API |
+|---|---|---|
+| Network | port 8443, by default on the same addresses as the control and join endpoints (every IPv4 address of the controller, unless you moved those with `--control`); moved with `--api-tls` | port 8444, on the controller's peer address (`torngat member list` shows it); moved with `--platform-api-tls` |
+| Loopback | `127.0.0.1:8080` (`--api`) | `127.0.0.1:8081` (`--platform-api`) |
+| Name in its certificate | `api.torngat` | `platform.torngat` |
+
+- The network listeners cannot be turned off. Clients connect as in [the command-line client](cli.md#connect). If the
+  controller has a firewall in front of it, open 8444/tcp from the machines you administer from only; the image itself
+  filters no ports.
+- The loopback ones are for the controller itself and SSH tunnels to it. `torngat` on the controller uses them with no
+  option. They take a loopback address only.
+- The serving program warns at start when both APIs answer on one network address, as they do by default. On a
+  machine with a network of its own for management, and **with one controller only**, keep the operators' API there and move the
+  customers' with `--api-tls`. With several controllers, leave both on the peer address (or on every address): a
+  controller that does not lead sends customers to the leader's peer address, port 8443, and if nothing listens there
+  their requests fail.
+- A listener of the operators' API that cannot be opened (its port is taken, or its address is not on the machine)
+  does not stop the rest: it is tried again every 30 seconds, and the log of the serving program says `the operators' API
+  does not listen here` with the reason. `torngat node get` does not show it.
 
 With several controllers, each one answers the API. A controller that does not lead the store checks your key, then
-sends the client to the network address (port 8443) of the controller that leads, which checks it again and does the
+sends the client to the network address (port 8443, or 8444 for the operators' API) of the controller that leads, which checks it again and does the
 work. That address is the IP address the controllers know the leader by (its peer address, which `torngat member
-list` shows) at port 8443, whatever `--api-tls` says: so with several controllers, keep each one's network listener
-on its peer address, port 8443 (or on every address, the default). The serving program logs a warning at start when
-`--api-tls` does not take that address (the warning counts `[::]` as covering IPv4 addresses too, as it does on a host
+list` shows) at that port, whatever `--api-tls` and `--platform-api-tls` say: so with several controllers, keep each one's
+network listeners on its peer address, at ports 8443 and 8444 (or on every address). The serving program logs a warning
+at start when `--api-tls` or `--platform-api-tls` does not take that address (the warning counts `[::]` as covering IPv4 addresses too, as it does on a host
 with the usual `net.ipv6.bindv6only=0`; it does not check that setting, so on a host that sets it to 1, give the
-IPv4 address itself). The machine you administer from must reach port 8443 of every controller, not only of the one you give it.
+IPv4 address itself). The machine you administer from must reach ports 8443 and 8444 of every controller, not only of the one you give it.
 Give the client the address of every controller ([several addresses](cli.md#connect)). An SSH tunnel to the loopback
 listener works to the controller that leads only (a controller that does not lead sends the client to the leader's
 network address, which the tunnel does not carry, and where the limit on refused requests below applies): `torngat
 member list` shows which one leads; after a change of leader, tunnel to the new one. `torngat` run on a controller
-that does not lead follows that redirect itself, and works when that machine reaches the leader's port 8443.
+that does not lead follows that redirect itself, and works when that machine reaches the leader's ports 8443 and 8444.
 
-To move the network listener to one address, such as the controller's address on the management network, change the
+To move the customers' network listener to one address, such as the controller's address on the management network, change the
 serving program's command line with a drop-in, on the controller. With several controllers, that address must be
 the controller's peer address, at port 8443 (above):
 
@@ -109,9 +128,9 @@ systemctl daemon-reload
 systemctl try-restart torngat-controller-serve
 ```
 
-`--api`, `--control` and `--join` go on the same line. If you set `--control`, set the same one on the controller program
-too (`ExecStart=/usr/bin/torngatd controller --control ...`, in a drop-in of `torngat-controller.service`): a
-controller whose vote was taken away by a recovery answers nodes there itself.
+`--platform-api-tls`, `--api`, `--platform-api`, `--control` and `--join` go on the same line. If you set `--control`,
+set the same one on the controller program too (`ExecStart=/usr/bin/torngatd controller --control ...`, in a drop-in
+of `torngat-controller.service`): a controller whose vote was taken away by a recovery answers nodes there itself.
 
 The controller's store and keys are in the controller program (`torngat-controller.service`, as the user
 `torngat-controller`, its data in `/var/lib/torngat-controller`); its API, control and join endpoints are in the serving
@@ -122,18 +141,20 @@ program (`torngat-controller-serve.service`, as the user `torngat-serving`, its 
 membership asks, and the other two follow it: do not enable or start any of them yourself. Their logs are
 `journalctl -u torngat-controller -u torngat-controller-serve -u torngat-controller-schedule`.
 
-Listening on every address exposes the API on every network the controller is on.
+Listening on every address exposes the customers' API on every network the controller is on.
 
 If the controller has an address on a network that guests can reach (a provider network, or the host's own network),
 guests can reach port 8443 too, and the lock-outs described below: use `--api-tls <management address>:8443` as above.
 The control and join ports are exposed in the same way.
 
-Both listeners present the API's certificate, `/var/lib/torngat-controller-serve/tls/api.pem` (for `tls/api.key`), signed
-by the cluster's CA at the serving program's first start. It is issued for the name `api.torngat`, which clients check whatever address they
-connect to. The controller renews it like its other certificates ([certificates](nodes.md#certificates)). A key without
+Both listeners of the customers' API present its certificate, `/var/lib/torngat-controller-serve/tls/api.pem` (for
+`tls/api.key`), issued for the name `api.torngat`; those of the operators' API present `tls/platform-api.pem` (for
+`tls/platform-api.key`), issued for `platform.torngat`. The cluster's CA signs them at the serving program's first start.
+Clients check the name whatever address they connect to: the certificate of one API is refused where the other is
+expected. The controller renews it like its other certificates ([certificates](nodes.md#certificates)). A key without
 its certificate gets one at the next start. If the certificate is there without its key, or a file is damaged, the
-serving program does not start and its log names the file: it never serves the API without TLS. Remove the file it names
-for a new pair to be made (if both are there, remove both).
+serving program does not start and its log names the file: it never serves the API without TLS. Remove the file it
+names for a new pair to be made (if both are there, remove both).
 
 On a controller set up with a version before the API had TLS, the first start of this version:
 
@@ -144,9 +165,9 @@ On a controller set up with a version before the API had TLS, the first start of
   port 8080 sends its request unencrypted to that port (on the controller itself only) before the request fails: change it
   to `https://` before the upgrade.
 
-If another program holds port 8443 (or 8080) on the controller, the serving program does not start (it is tried again
-every 2 seconds), and its log says
-`API on <address>: Address already in use`: free the port, or move the listener with `--api-tls` as above.
+If another program holds port 8443 (or 8080) on the controller (for 8444 and 8081, see above), the serving program
+does not start (it is tried again every 2 seconds), and its log says `API on <address>: Address already in use`: free
+the port, or move the listener with `--api-tls` as above.
 
 The API answers anyone who reaches the port, then refuses every request that does not come with an administrator's
 key ([Administrator keys](cli.md#administrator-keys)): the client proves the key in the TLS handshake, with a
@@ -172,13 +193,15 @@ requests being authenticated at once on the network listener of a controller; on
 counts nothing, nothing was done, and you can send it again at once or after a second (it says `Retry-After: 1`).
 Machines behind one NAT or in one /64 share those 128 too. The loopback listener has no such cap.
 When you are held back (`429`), the way in is the controller that leads (`torngat member list` shows which): its loopback listener (`torngat` on
-that controller, or an SSH tunnel to `127.0.0.1:8080`) has no such limit. Only programs on the controller and SSH users
-who can open a tunnel to it reach that listener, and they still need an administrator's key.
+that controller, or an SSH tunnel to `127.0.0.1:8080` or `127.0.0.1:8081`) has no such limit. Only programs on the
+controller and SSH users who can open a tunnel to it reach that listener, and they still need an administrator's key.
 
 ### Too many requests at once
 
-A controller serves at most 320 API requests at once. One administrator key may have 128 of them at once from the
-network, and 32 of the 320 are kept for the controller's own loopback listener. One request more is answered
+A controller serves at most 320 requests of the customers' API at once. One administrator key may have 128 of them at
+once from the network, and 32 of the 320 are kept for the controller's own loopback listener. The operators' API is
+counted apart: 128 requests at once, 64 of one key from the network, 32 kept for its loopback listener and 16 for
+administrator keys. Customers never take its places. One request more is answered
 `429 RESOURCE_EXHAUSTED` with `Retry-After: 1`. Nothing was done, a create or a delete neither: send the same request
 again after a second. The message says which limit it was, and a program can read it in `error.details[0].reason`:
 
@@ -190,8 +213,8 @@ again after a second. The message says which limit it was, and a program can rea
 `torngat` waits and tries once more by itself.
 
 - When the network is full, you still get in on the controller that leads: its loopback listener (`torngat` on that
-  controller, or an SSH tunnel to `127.0.0.1:8080`) has its 32 places, which no caller from the network can take, and no
-  limit per key. Do not run heavy scripts there: they would fill the places kept for you.
+  controller, or an SSH tunnel to `127.0.0.1:8080` or `127.0.0.1:8081`) has its 32 places, which no caller from the
+  network can take, and no limit per key. Do not run heavy scripts there: they would fill the places kept for you.
 - On a controller that does not lead, the loopback listener does not help: it sends `torngat` on to the leader's network
   address, where no places are kept for you. Go to the controller that leads.
 - A place kept for you means that your request is taken, not that it is fast: the member list, the removal of a node or
@@ -204,8 +227,9 @@ again after a second. The message says which limit it was, and a program can rea
   not count.
 - The limits are per controller and cannot be changed. The controller that leads serves nearly all requests.
 - When requests were refused, or more than half of a limit was in use, the controller's log says so once a minute, in a
-  line `API requests at once`: the most requests at once in all (`peak`) and of one key (`peak_of_one_key`), how many were
-  refused (`refused_busy`, `refused_one_key`), and the three keys refused most, with their fingerprints.
+  line `API requests at once` for each API (`side`): the most requests at once in all (`peak`) and of one key
+  (`peak_of_one_key`), how many were refused (`refused_busy`, `refused_one_key`), and the three keys refused most,
+  with their fingerprints.
 
 ### Connections from one address
 
@@ -213,7 +237,8 @@ There is no limit per source on connections or on pending handshakes. One addres
 (256 pending handshakes, renewed every 10 seconds as they time out, or 1024 open silent connections) and so keep every
 other client off it, you included. The refusal limit above does not help, because nothing is refused. A flood from many
 addresses (cheap with IPv6) can do the same. In both cases the way in is the loopback listener of the controller that leads (`torngat member list` shows which):
-`torngat` on that controller, or an SSH tunnel to `127.0.0.1:8080`, which has its own budget. A limit per source is planned.
+`torngat` on that controller, or an SSH tunnel to `127.0.0.1:8080` or `127.0.0.1:8081`, which have their own budgets.
+A limit per source is planned.
 
 ## What protects the controller
 

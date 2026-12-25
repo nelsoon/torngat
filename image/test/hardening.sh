@@ -144,8 +144,8 @@ EOF
   while read -r owner d f <&3; do
     [ "$(guest stat -c '%U:%G %a' "$d")" = "$owner:$owner 700" ] || fail "$d is not $owner:$owner 0700"
     as_user "$owner" "ls $d" >/dev/null || fail "$owner cannot list $d (the control)"
-    # Only a member without the controller's services may lack the CA's key.
-    if [ "$f" = "$ca_key" ] && [ "$services" = 0 ] && ! guest test -e "$f"; then
+    # Only a member without the controller's services may lack the CA's key, and the customers' API's.
+    if { [ "$f" = "$ca_key" ] || [ "$f" = "$srv/tls/api.key" ]; } && [ "$services" = 0 ] && ! guest test -e "$f"; then
       note "no $f: a member without the controller's services (7443 does not listen)"
       f=
     else
@@ -161,6 +161,7 @@ EOF
   done 3<<EOF
 torngat-controller $ctl $ca_key
 torngat-serving $srv $srv/tls/api.key
+torngat-serving $srv $srv/tls/platform-api.key
 EOF
   # The scheduling program: a network namespace of its own, the loopback alone in it, nobody
   # listening.

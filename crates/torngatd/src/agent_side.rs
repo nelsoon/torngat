@@ -1336,7 +1336,14 @@ mod tests {
     /// the agent's socket. #144 S2-8c: the scheduling program, neither listener nor directory.
     #[test]
     fn the_child_form_gives_each_program_its_flags() {
-        let listeners = ["--control", "127.0.0.1:7443", "--api", "127.0.0.1:8080"];
+        let listeners = [
+            "--control",
+            "127.0.0.1:7443",
+            "--api",
+            "127.0.0.1:8080",
+            "--platform-api",
+            "127.0.0.1:8081",
+        ];
         let child = Child::new(
             "torngatd".into(),
             "/x/a-controller".into(),
@@ -1371,6 +1378,8 @@ mod tests {
                 "127.0.0.1:7443",
                 "--api",
                 "127.0.0.1:8080",
+                "--platform-api",
+                "127.0.0.1:8081",
             ]
         );
         assert_eq!(

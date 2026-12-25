@@ -53,18 +53,28 @@ struct Cli {
 /// The API, verified against the cluster CA.
 #[derive(Args, Clone)]
 struct ApiArgs {
-    /// An API address (`host:port`, a controller's network listener); repeated, each
+    /// An address of the customers' API (`host:port`, a controller's port 8443); repeated, each
     /// controller's. A call goes where the last was served; where it cannot connect or is
     /// redirected (that controller does not lead), it tries the next address (never the
     /// redirect's target), and is timed as `api.<call>.moved`, apart from the leader's own.
     #[arg(long, required = true)]
     api: Vec<String>,
+    /// An address of the operators' API (`host:port`, a controller's port 8444), as `--api`.
+    #[arg(long, required = true)]
+    platform_api: Vec<String>,
     /// The cluster CA certificate (`identity/ca.pem` of the controller).
     #[arg(long)]
     ca_file: PathBuf,
     /// The administrator's key file (`torngat admin-key new`; never printed).
     #[arg(long)]
     key_file: PathBuf,
+}
+
+impl ApiArgs {
+    fn client(&self, stats: Arc<Stats>) -> Result<Api, String> {
+        let given = (&self.api[..], &self.platform_api[..]);
+        Api::new(given, &self.ca_file, &self.key_file, stats)
+    }
 }
 
 /// Which nodes: `<prefix>-<n>` for n in `from..from+count`.
@@ -154,8 +164,11 @@ struct RunArgs {
     control: String,
     /// The API to check the sets against (without it, only the checks of each set alone);
     /// repeated, each controller's, as `api --api`.
-    #[arg(long, requires_all = ["ca_file", "key_file", "project"])]
+    #[arg(long, requires_all = ["platform_api", "ca_file", "key_file", "project"])]
     api: Vec<String>,
+    /// The operators' API, which gives the instances' nodes, as `api --platform-api`.
+    #[arg(long, requires = "api")]
+    platform_api: Vec<String>,
     #[arg(long)]
     ca_file: Option<PathBuf>,
     #[arg(long)]
@@ -294,7 +307,7 @@ where
 async fn provision(args: ApiArgs, nodes: Nodes, join: String, concurrency: usize) -> Res<()> {
     let stats = Arc::new(Stats::default());
     stats.rotate("provision");
-    let api = Api::new(&args.api, &args.ca_file, &args.key_file, stats.clone())?;
+    let api = args.client(stats.clone())?;
     std::fs::create_dir_all(&nodes.dir)?;
     let dir = nodes.dir.clone();
     let todo: Vec<String> = nodes
@@ -381,7 +394,10 @@ async fn run(args: RunArgs) -> Res<()> {
     let stats = Arc::new(Stats::default());
     stats.rotate("start");
     let api = match (&args.api[..], &args.ca_file, &args.key_file) {
-        ([_, ..], Some(c), Some(t)) => Some(Api::new(&args.api, c, t, stats.clone())?),
+        ([_, ..], Some(c), Some(t)) => {
+            let given = (&args.api[..], &args.platform_api[..]);
+            Some(Api::new(given, c, t, stats.clone())?)
+        }
         _ => None,
     };
     let ca_pem = std::fs::read(args.nodes.dir.join("ca.pem"))?;
@@ -812,7 +828,7 @@ async fn api_op(
 ) -> Res<()> {
     let stats = Arc::new(Stats::default());
     stats.rotate("api");
-    let api = Api::new(&args.api, &args.ca_file, &args.key_file, stats.clone())?;
+    let api = args.client(stats.clone())?;
     let base = project_path(&project);
     if matches!(op, ApiOp::Create { .. }) {
         api.make_project(&project).await?;

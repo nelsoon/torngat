@@ -221,8 +221,9 @@ impl Program {
 struct Node {
     a: PathBuf,
     control: String,
-    api: String,
+    api: common::Apis,
     api_tls: String,
+    platform_api_tls: String,
     join: String,
 }
 
@@ -231,8 +232,9 @@ impl Node {
         Self {
             a,
             control: free(),
-            api: free(),
+            api: common::Apis::free(),
             api_tls: free(),
+            platform_api_tls: free(),
             join: free(),
         }
     }
@@ -299,7 +301,9 @@ impl Node {
         Running::new(
             Command::new(env!("CARGO_BIN_EXE_torngatd"))
                 .args(["serve", "--control", &self.control, "--join", &self.join])
-                .args(["--api", &self.api, "--api-tls", &self.api_tls])
+                .args(["--api", &self.api.customers, "--api-tls", &self.api_tls])
+                .args(["--platform-api", &self.api.operators])
+                .args(["--platform-api-tls", &self.platform_api_tls])
                 .arg("--data")
                 .arg(common::serving(&self.a))
                 .arg("--seam-dir")
@@ -341,13 +345,27 @@ impl Node {
     }
 
     fn api_up(&self) -> bool {
-        TcpStream::connect(&self.api_tls).is_ok()
+        self.apis()
+            .iter()
+            .all(|(a, _)| TcpStream::connect(a).is_ok())
     }
 
-    /// Whether one of the serving program's four listeners accepts.
+    /// The API's four listeners, each with the name its certificate has.
+    fn apis(&self) -> [(&String, &'static str); 4] {
+        let (customers, operators) = (torngat_pki::API_NAME, torngat_pki::PLATFORM_NAME);
+        [
+            (&self.api.customers, customers),
+            (&self.api_tls, customers),
+            (&self.api.operators, operators),
+            (&self.platform_api_tls, operators),
+        ]
+    }
+
+    /// Whether one of the serving program's six listeners accepts.
     fn serves(&self) -> bool {
-        [&self.api, &self.api_tls, &self.control, &self.join]
-            .iter()
+        let apis = self.apis().map(|(a, _)| a);
+        apis.iter()
+            .chain([&&self.control, &&self.join])
             .any(|a| TcpStream::connect(a).is_ok())
     }
 
@@ -370,7 +388,7 @@ impl Node {
              Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
-        let got = common::exchange(&self.api, &ca, Some(&KEY.0), request.as_bytes());
+        let got = self.api.exchange(&ca, Some(&KEY.0), request.as_bytes());
         let end = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
         let head = String::from_utf8_lossy(&got[..end]);
         let status = head.split(' ').nth(1).unwrap().parse().unwrap();
@@ -393,7 +411,7 @@ impl Node {
         }
     }
 
-    /// Waits for the API's network listener: the controller's services run.
+    /// Waits for the API's listeners: the controller's services run.
     fn wait_api(&self, program: &mut Running) {
         let end = Instant::now() + Duration::from_secs(60);
         while !self.api_up() {
@@ -504,7 +522,7 @@ fn a_serving_program_without_its_controller_program_opens_nothing() {
     n.wait_socket(&mut agent);
     let _controller = n.controller();
     n.wait_api(&mut serving);
-    assert!(common::serving(&n.a).join("tls/api.key").exists());
+    assert_eq!(server_keys(&n), 3);
 }
 
 /// The term of the store of `n`, once `program` is stopped as systemd stops the three units.
@@ -619,22 +637,23 @@ fn the_serving_program_answers_the_requests_under_way_before_it_ends() {
     // Its connection to the control endpoint has a grace of its own, which would hide the API's.
     agent.kill();
     let ca = std::fs::read(n.a.join("identity/ca.pem")).unwrap();
-    let begun = |api: &str| {
+    let begun = |(api, name): (&String, _)| {
         let tcp = TcpStream::connect(api).unwrap();
         tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-        let mut tls = common::tls_over(tcp, &ca, Some(&KEY.0));
+        let mut tls = common::tls_over(tcp, name, &ca, Some(&KEY.0));
         tls.write_all(b"GET /v1/version HTTP/1.1\r\nHost: x\r\n")
             .unwrap();
         tls
     };
-    let mut requests = [begun(&n.api), begun(&n.api_tls)];
-    let _never_ends = begun(&n.api_tls);
+    let mut requests = n.apis().map(begun);
+    let _never_end = [n.apis()[1], n.apis()[3]].map(begun);
     // Read by the server.
     std::thread::sleep(Duration::from_millis(500));
     let stopped = Instant::now();
     let pid = rustix::process::Pid::from_raw(i32::try_from(serving.0.id()).unwrap()).unwrap();
     rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
-    while TcpStream::connect(&n.api).is_ok() || TcpStream::connect(&n.api_tls).is_ok() {
+    let accepts = |(a, _): &(&String, _)| TcpStream::connect(a).is_ok();
+    while n.apis().iter().any(accepts) {
         assert!(stopped.elapsed() < Duration::from_millis(800), "accepting");
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -790,7 +809,7 @@ fn a_serving_program_that_cannot_bind_the_liveness_socket_fails() {
 }
 
 /// A connection whose TLS handshake is in progress when the serving program is told to stop is
-/// served: the handshake ends and the request sent with it is answered, on both of the API's
+/// served: the handshake ends and the request sent with it is answered, on each of the API's
 /// listeners (it was dropped before). Then the program ends with 0. The time given is short
 /// (`STOP_HANDSHAKES`) and a loaded machine may be late: one of several rounds must be answered.
 #[test]
@@ -804,10 +823,10 @@ fn the_serving_program_serves_a_handshake_under_way_at_its_stop() {
     let answered = |_| {
         let mut serving = n.serve();
         n.wait_api(&mut serving);
-        let mut begun = [&n.api, &n.api_tls].map(|api| {
+        let mut begun = n.apis().map(|(api, name)| {
             let tcp = TcpStream::connect(api).unwrap();
             tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-            let mut tls = common::tls_over(tcp, &ca, Some(&KEY.0));
+            let mut tls = common::tls_over(tcp, name, &ca, Some(&KEY.0));
             common::all_but_the_last_flight(&mut tls);
             tls
         });
@@ -843,12 +862,13 @@ fn a_silent_client_and_an_unfinished_request_hold_the_stop_for_one_grace() {
     let took = |_| {
         let mut serving = n.serve();
         n.wait_api(&mut serving);
-        let _silent = TcpStream::connect(&n.api).unwrap();
-        let mut unfinished =
-            common::tls_over(TcpStream::connect(&n.api).unwrap(), &ca, Some(&KEY.0));
-        unfinished
-            .write_all(b"GET /v1/version HTTP/1.1\r\nHost: x\r\n")
-            .unwrap();
+        let _silent = n.apis().map(|(a, _)| TcpStream::connect(a).unwrap());
+        let _unfinished = n.apis().map(|(a, name)| {
+            let mut tls = common::tls_over(TcpStream::connect(a).unwrap(), name, &ca, Some(&KEY.0));
+            tls.write_all(b"GET /v1/version HTTP/1.1\r\nHost: x\r\n")
+                .unwrap();
+            tls
+        });
         // Read by the server.
         std::thread::sleep(Duration::from_millis(300));
         let told = Instant::now();
@@ -1039,7 +1059,7 @@ fn a_leave_cut_before_the_program_is_told_is_finished_at_the_next_start() {
 }
 
 /// A node that was a controller and served, its programs stopped: its serving program's directory
-/// holds the two server keys that program made and an upload.
+/// holds the three server keys that program made and an upload.
 fn served_then_stopped(dir: &Path) -> Node {
     let n = Node::new(init(dir));
     let mut agent = n.agent();
@@ -1051,13 +1071,13 @@ fn served_then_stopped(dir: &Path) -> Node {
     let upload = common::serving(&n.a).join("uploads/an-image");
     std::fs::create_dir_all(&upload).unwrap();
     std::fs::write(upload.join("part"), "bytes").unwrap();
-    assert_eq!(server_keys(&n), 2, "not made by the serving program");
+    assert_eq!(server_keys(&n), 3, "not made by the serving program");
     n
 }
 
-/// How many of the serving program's two server keys are there.
+/// How many of the serving program's three server keys are there.
 fn server_keys(n: &Node) -> usize {
-    ["tls/api.key", "tls/controller.key"]
+    ["tls/api.key", "tls/platform-api.key", "tls/controller.key"]
         .iter()
         .filter(|f| common::serving(&n.a).join(f).exists())
         .count()
@@ -1100,7 +1120,7 @@ fn the_start_wipes_the_serving_directory_s_leftovers_too() {
     until_said(&mut agent, "reason=no_evidence");
     not_cleared(&agent);
     agent.kill();
-    assert_eq!(server_keys(&n), 2, "wiped without evidence");
+    assert_eq!(server_keys(&n), 3, "wiped without evidence");
 
     let mut copy: serde_json::Value =
         serde_json::from_slice(&std::fs::read(copy_of(&n)).unwrap()).unwrap();
@@ -1114,7 +1134,7 @@ fn the_start_wipes_the_serving_directory_s_leftovers_too() {
     for gone in ["store", "member", "keys/platform.key"] {
         assert!(!common::ctl(&n.a).join(gone).exists(), "{gone}");
     }
-    assert_eq!(server_keys(&n), 2);
+    assert_eq!(server_keys(&n), 3);
     drop(held);
 
     std::fs::remove_dir_all(common::ctl(&n.a)).unwrap();
@@ -1154,7 +1174,7 @@ fn member_reset_empties_the_serving_directory() {
     let (done, said) = reset(&["--controller", &n.control]);
     assert!(!done && said.contains("is not emptied"), "{said}");
     assert!(!common::ctl(&n.a).join("store").exists());
-    assert_eq!(server_keys(&n), 2);
+    assert_eq!(server_keys(&n), 3);
     drop(held);
     // A plain node now: neither asked nor given an address.
     let (done, said) = reset(&[]);

@@ -190,7 +190,7 @@ impl Signed {
 
     fn command(&self, api: &str, args: &[&str]) -> Command {
         let ca = self.e.dir.path().join(CA);
-        let mut cmd = command(self.e.dir.path(), args, "", api, Some(&ca));
+        let mut cmd = command(self.e.dir.path(), args, "", [api, api], Some(&ca));
         cmd.env_remove("TORNGAT_KEY_FILE")
             .env_remove("SSL_CERT_DIR")
             .env("SSL_CERT_FILE", self.e.dir.path().join("idp-ca.pem"));
@@ -631,7 +631,9 @@ async fn a_session_whose_certificate_is_not_the_server_s_sends_no_token() {
         session["until"] = json!(ahead(until).format(&Rfc3339).unwrap());
         s.keep(&session);
         let mut cmd = s.command("", &["whoami"]);
-        cmd.env_remove("TORNGAT_API").env_remove("TORNGAT_CA_FILE");
+        for own in ["TORNGAT_API", "TORNGAT_PLATFORM_API", "TORNGAT_CA_FILE"] {
+            cmd.env_remove(own);
+        }
         let o = checked_output(output(cmd).await);
         assert_eq!(o.code, 1);
         assert!(o.stderr.contains("TLS with"), "{}", o.stderr);

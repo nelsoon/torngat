@@ -2,7 +2,6 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
-use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -27,7 +26,7 @@ fn init(data: &Path, extra: &[&str]) -> std::process::Output {
 
 struct Running {
     child: Child,
-    api: String,
+    api: common::Apis,
     ca_pem: Vec<u8>,
 }
 
@@ -41,13 +40,15 @@ fn run(data: &Path) -> Running {
     // Kept bound for this program (#139: a port picked and let go was taken by another test's
     // daemon, whose API answered with another CA, or by nothing once the daemon gave up on it).
     let free = || common::free().to_string();
-    let (api, control, join, api_tls) = (free(), free(), free(), free());
+    let (api, control, join, api_tls) = (common::Apis::free(), free(), free(), free());
     let child = Command::new(env!("CARGO_BIN_EXE_torngatd"))
         .args([
             "run",
             "--controller-child",
             "--api",
-            &api,
+            &api.customers,
+            "--platform-api",
+            &api.operators,
             "--control",
             &control,
             "--join",
@@ -65,7 +66,7 @@ fn run(data: &Path) -> Running {
         ca_pem: std::fs::read(data.join("identity/ca.pem")).unwrap(),
     };
     let end = Instant::now() + Duration::from_secs(30);
-    while TcpStream::connect(&r.api).is_err() {
+    while !r.api.up() {
         assert!(Instant::now() < end, "the API never came up");
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -79,7 +80,9 @@ impl Running {
         loop {
             let request =
                 "GET /v1/platform/nodes/n1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
-            let b = common::exchange(&self.api, &self.ca_pem, Some(&KEY.0), request.as_bytes());
+            let b = self
+                .api
+                .exchange(&self.ca_pem, Some(&KEY.0), request.as_bytes());
             let head = b.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&b[head + 4..])
                 && v["status"]["phase"] == "active"

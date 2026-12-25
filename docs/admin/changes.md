@@ -30,6 +30,32 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## The operators' API has its own port, name and certificate (breaking)
+
+**Update all controllers together, and `torngat` on every machine that uses it, at the same time.** Do not update one
+controller at a time to this version: until all have it, a command can fail or be answered `404`, depending on which
+controller leads. Instances and nodes are not affected.
+
+- What runs the platform (`/v1/platform/...`: nodes, members, settings, administrator keys, join tokens, pools, volume types,
+  organizations, backups) is answered on port 8444 of each controller, on its peer address, and on `127.0.0.1:8081` on the
+  controller itself. Ports 8443 and 8080 answer `404` to it. What is in an organization (`/v1/orgs/...`) stays on 8443
+  and 8080. See [the API](install.md#the-api).
+- **Let the machines you administer from reach port 8444** of every controller and standby, in your firewall.
+- The operators' API proves the name `platform.torngat`, with a certificate and a key of its own
+  (`tls/platform-api.pem`, `tls/platform-api.key`), which each controller makes at its first start with this version.
+- `torngat` finds the operators' API by itself: each host of `--api` at port 8444, or 8081 for a loopback address. If it is
+  elsewhere, give `--platform-api` (`TORNGAT_PLATFORM_API`). An SSH tunnel needs both ports:
+  `ssh -N -L 8080:127.0.0.1:8080 -L 8081:127.0.0.1:8081 root@<controller>`.
+- **Your own scripts** (`curl` and others) that call `/v1/platform/...`: change the port to 8444 (or 8081) and the name to
+  `platform.torngat`, as in [this example](nodes.md#add-a-node).
+- A standby answers the operators' API only: nothing listens on its ports 8443 and 8080 any more. Under a controller
+  of the earlier version it answers no API. Its old certificate for `api.torngat` (`tls/api.pem`, `tls/api.key`) is not used
+  any more unless the node becomes a controller: both files stay on the node, and the certificate stays valid for up
+  to 30 days.
+- The serving program warns at start while both APIs answer on one address, as they do by default. With one controller, you
+  can move the customers' to another network with `--api-tls`. With several, do not: the others send customers to the
+  leader's peer address, port 8443.
+
 ## A change sends only what changes (breaking)
 
 A `PATCH` of any object with a `spec` is now a JSON merge patch: what it names changes, the rest stays. Before, it
@@ -1218,7 +1244,8 @@ and join endpoints now run in the controller program, `torngat-controller.servic
 ## The API on every controller
 
 - Every controller answers the API: one that does not lead checks your key and sends the client to the one that
-  leads (`307`). The machine you administer from must reach port 8443 of every controller.
+  leads (`307`). The machine you administer from must reach port 8443 of every controller, and 8444 since
+  [the operators' API has its own](#the-operators-api-has-its-own-port-name-and-certificate-breaking).
 - `torngat --api` takes several addresses (comma-separated, or `--api` again; `TORNGAT_API` too) and tries the next
   one when nothing was done at one (it cannot be reached, or answers `503` with `Retry-After`, `429`, or `503` to a
   read);
@@ -1241,7 +1268,8 @@ and join endpoints now run in the controller program, `torngat-controller.servic
 - A standby controller now answers the API on ports 8443 and 8080 (on the node itself), as a controller that does
   not lead: it answers the version and sends every other request to the controller that leads (`307`). Open port
   8443 of each standby to the machine you administer from if you want to list it in `torngat --api`; nothing
-  else needs it.
+  else needs it. (Since [the operators' API has its own port](#the-operators-api-has-its-own-port-name-and-certificate-breaking),
+  these are 8444 and 8081, and `--platform-api`.)
 - Its certificate for the API comes from the controller that leads. Update the controllers before the standbys:
   under a controller of the previous release, a standby of this release answers no API and its log says so once
   a minute; it keeps its copy of the store as before, and answers the API once the controllers are updated.

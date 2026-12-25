@@ -9,6 +9,7 @@ use super::*;
 
 /// Four shared places, and one in each reserve.
 const SMALL: Bounds = Bounds {
+    side: "customers",
     total: 6,
     loopback_reserve: 1,
     platform_reserve: 1,
@@ -45,6 +46,7 @@ fn the_bounds_are_pinned() {
     assert_eq!(
         Bounds::default(),
         Bounds {
+            side: "customers",
             total: 320,
             loopback_reserve: 32,
             platform_reserve: 32,
@@ -52,9 +54,22 @@ fn the_bounds_are_pinned() {
             per_principal: 128,
         }
     );
-    assert!((MAX_REQUESTS as usize) < torngat_seam::bounds::CALLS_IN_FLIGHT);
+    assert_eq!(
+        Bounds::operators(),
+        Bounds {
+            side: "operators",
+            total: 128,
+            loopback_reserve: 32,
+            platform_reserve: 16,
+            key_reserve: 16,
+            per_principal: 64,
+        }
+    );
+    let both = MAX_REQUESTS + OPERATORS_MAX_REQUESTS;
+    assert!((both as usize) < torngat_seam::bounds::CALLS_IN_FLIGHT);
     assert_eq!(LOG_EVERY, Duration::from_secs(60));
     assert_eq!(free(&Places::default()), (32, 256, 32, 0));
+    assert_eq!(free(&Places::operators()), (32, 80, 16, 0));
 }
 
 /// A request refused, by either bound, takes nothing: no place, no count.
@@ -325,6 +340,20 @@ fn people_never_take_the_last_places_of_the_platform() {
     assert_eq!(held.pop().unwrap().part, Part::Platform);
     let _bob = take(&bob).unwrap();
     assert!(matches!(take(&bob), Err(ApiError::ApiBusy)));
+}
+
+/// The same on the operators' side (#571), where a person takes the shared places alone.
+#[test]
+fn people_never_take_the_last_places_of_the_operators_side() {
+    let p = Places::operators();
+    let take = |who: &Principal| p.take(Listener::Network, who);
+    let people = (1..).map(|n| crate::testing::operator(n, "ann"));
+    let held: Vec<_> = people.map_while(|who| take(&who).ok()).collect();
+    assert!(held.iter().all(|h| h.part == Part::Shared));
+    assert_eq!(free(&p), (32, 0, 16, 80));
+    let keys: Vec<_> = (0..16).map(|_| take(&key(1)).unwrap()).collect();
+    assert!(keys.iter().all(|h| h.part == Part::Platform));
+    assert!(matches!(take(&key(1)), Err(ApiError::ApiBusy)));
 }
 
 /// Nor would a service account of the platform, once there are any (#558): the last places are the

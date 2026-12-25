@@ -183,7 +183,9 @@ impl Signed {
     /// Without the API's address and the CA's file in the environment.
     fn bare_command(&self, args: &[&str]) -> Command {
         let mut cmd = self.command("", args);
-        cmd.env_remove("TORNGAT_API").env_remove("TORNGAT_CA_FILE");
+        for own in ["TORNGAT_API", "TORNGAT_PLATFORM_API", "TORNGAT_CA_FILE"] {
+            cmd.env_remove(own);
+        }
         cmd
     }
 
