@@ -26,6 +26,7 @@ use crate::tenancy::Body;
 use crate::{ApiError, AppState};
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct CreateTypeQuery {
     volume_type_id: String,
 }

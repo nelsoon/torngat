@@ -152,6 +152,7 @@ pub async fn delete_tag_binding(
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct DeleteTagsQuery {
     key_uid: Option<Uuid>,
     #[serde(default)]

@@ -209,6 +209,7 @@ async fn placed(
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct OutputQuery {
     bytes: Option<u32>,
 }
@@ -245,6 +246,8 @@ const INPUT_RATE: usize = 16 << 10;
 const MAX_MESSAGE: usize = 4096;
 
 #[derive(Debug, Deserialize, Default, PartialEq, Eq, Clone, Copy)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "describe", schemars(inline))]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     /// May type: one session at a time.
@@ -255,6 +258,7 @@ pub enum Mode {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct SessionQuery {
     #[serde(default)]
     mode: Mode,

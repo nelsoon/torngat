@@ -605,6 +605,7 @@ pub async fn update_organization(
 // ---------- projects ----------
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct CreateProjectQuery {
     project_id: String,
 }

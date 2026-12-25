@@ -630,6 +630,7 @@ pub async fn get_service_account(
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct CreateServiceAccountQuery {
     service_account_id: String,
 }

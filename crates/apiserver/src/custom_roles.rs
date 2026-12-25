@@ -205,6 +205,7 @@ const OWN: &str = "organization:";
 // ---------- the routes ----------
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct RolesQuery {
     page_size: Option<usize>,
     page_token: Option<String>,
@@ -296,6 +297,7 @@ async fn stored(st: &AppState, named: &Named) -> Result<Versioned, ApiError> {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct CreateRoleQuery {
     role_id: String,
 }

@@ -1440,7 +1440,9 @@ async fn a_wrong_path_is_told_to_a_person_as_to_a_key() {
 }
 
 /// N1: no program takes a token or a session yet. The first that does is the customers' side of the API server,
-/// together with what the notes say of it (`docs/SECURITY-NOTES.md`, IAM).
+/// together with what the notes say of it (`docs/SECURITY-NOTES.md`, IAM), and without the "Not in
+/// use yet" of the two texts of the API's description (`PROVIDER_TOKEN` and `SESSION` in
+/// `api/src/describe.rs`).
 #[test]
 fn only_the_api_server_checks_tokens() {
     let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..")];

@@ -115,6 +115,8 @@ fn log(
 // ---------- the reads ----------
 
 #[derive(Debug, Default, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "describe", schemars(inline))]
 #[serde(rename_all = "snake_case")]
 enum Which {
     #[default]
@@ -123,6 +125,7 @@ enum Which {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct FreezesQuery {
     page_size: Option<usize>,
     page_token: Option<String>,

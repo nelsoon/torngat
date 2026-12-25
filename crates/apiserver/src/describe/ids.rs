@@ -1,0 +1,192 @@
+//! The names of the operations that no permission names.
+
+/// The ids of the calls that share a permission or need none. Every other call is named after its
+/// permission.
+pub(super) const SHARED: [(&str, &str); 57] = [
+    ("GET /v1/version", "version.get"),
+    ("GET /v1/roles", "iam.predefinedRoles.list"),
+    ("GET /v1/roles/{role}", "iam.predefinedRoles.get"),
+    ("GET /v1/orgs/{org}/roles", "iam.roles.list"),
+    ("GET /v1/orgs/{org}/roles/{role}", "iam.roles.get"),
+    ("GET /v1/orgs/{org}/policy", "iam.organizationPolicy.get"),
+    (
+        "GET /v1/orgs/{org}/projects/{project}/policy",
+        "iam.projectPolicy.get",
+    ),
+    (
+        "GET /v1/orgs/{org}/roleBindings",
+        "iam.organizationRoleBindings.list",
+    ),
+    (
+        "POST /v1/orgs/{org}/roleBindings",
+        "iam.organizationRoleBindings.create",
+    ),
+    (
+        "GET /v1/orgs/{org}/roleBindings/{binding}",
+        "iam.organizationRoleBindings.get",
+    ),
+    (
+        "DELETE /v1/orgs/{org}/roleBindings/{binding}",
+        "iam.organizationRoleBindings.delete",
+    ),
+    (
+        "GET /v1/orgs/{org}/projects/{project}/roleBindings",
+        "iam.projectRoleBindings.list",
+    ),
+    (
+        "POST /v1/orgs/{org}/projects/{project}/roleBindings",
+        "iam.projectRoleBindings.create",
+    ),
+    (
+        "GET /v1/orgs/{org}/projects/{project}/roleBindings/{binding}",
+        "iam.projectRoleBindings.get",
+    ),
+    (
+        "DELETE /v1/orgs/{org}/projects/{project}/roleBindings/{binding}",
+        "iam.projectRoleBindings.delete",
+    ),
+    (
+        "PATCH /v1/orgs/{org}/identityProviders/{provider}",
+        "iam.providers.update",
+    ),
+    (
+        "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
+        "iam.providers.disable",
+    ),
+    (
+        "POST /v1/orgs/{org}/identityProviders/{provider}:enable",
+        "iam.providers.enable",
+    ),
+    ("GET /v1/orgs/{org}", "tenancy.organizations.get"),
+    ("GET /v1/orgs/{org}/catalog/images", "catalog.images.list"),
+    (
+        "GET /v1/orgs/{org}/catalog/images/{image}",
+        "catalog.images.get",
+    ),
+    (
+        "GET /v1/orgs/{org}/catalog/networks",
+        "catalog.networks.list",
+    ),
+    (
+        "GET /v1/orgs/{org}/catalog/networks/{network}",
+        "catalog.networks.get",
+    ),
+    (
+        "GET /v1/orgs/{org}/catalog/volumeTypes",
+        "catalog.volumeTypes.list",
+    ),
+    (
+        "GET /v1/orgs/{org}/catalog/volumeTypes/{type}",
+        "catalog.volumeTypes.get",
+    ),
+    (
+        "GET /v1/orgs/{org}/projects/{project}/images/{image}/upload",
+        "compute.images.getUpload",
+    ),
+    (
+        "PUT /v1/orgs/{org}/projects/{project}/images/{image}/upload/parts/{part}",
+        "compute.images.uploadPart",
+    ),
+    (
+        "POST /v1/orgs/{org}/projects/{project}/images/{image}/upload:finish",
+        "compute.images.finishUpload",
+    ),
+    (
+        "GET /v1/platform/images/{image}/upload",
+        "platform.images.getUpload",
+    ),
+    (
+        "PUT /v1/platform/images/{image}/upload/parts/{part}",
+        "platform.images.uploadPart",
+    ),
+    (
+        "POST /v1/platform/images/{image}/upload:finish",
+        "platform.images.finishUpload",
+    ),
+    (
+        "GET /v1/platform/placement/images",
+        "platform.placement.listImages",
+    ),
+    (
+        "GET /v1/platform/placement/instances",
+        "platform.placement.listInstances",
+    ),
+    (
+        "GET /v1/platform/placement/volumes",
+        "platform.placement.listVolumes",
+    ),
+    (
+        "PATCH /v1/platform/identityProviders/{provider}",
+        "platform.identityProviders.update",
+    ),
+    (
+        "POST /v1/platform/identityProviders/{provider}:disable",
+        "platform.identityProviders.disable",
+    ),
+    (
+        "POST /v1/platform/identityProviders/{provider}:enable",
+        "platform.identityProviders.enable",
+    ),
+    (
+        "POST /v1/platform/freezes:lift",
+        "platform.freezes.liftUnreadable",
+    ),
+    (
+        "POST /v1/platform/freezes/{id}:lift",
+        "platform.freezes.lift",
+    ),
+    ("GET /v1/orgs/{org}/whoami", "iam.whoami.get"),
+    ("GET /v1/orgs/{org}/tagKeys", "iam.tagKeys.list"),
+    ("POST /v1/orgs/{org}/tagKeys", "iam.tagKeys.create"),
+    ("GET /v1/orgs/{org}/tagKeys/{key}", "iam.tagKeys.get"),
+    ("DELETE /v1/orgs/{org}/tagKeys/{key}", "iam.tagKeys.delete"),
+    (
+        "POST /v1/orgs/{org}/tagKeys/{key}/values",
+        "iam.tagValues.create",
+    ),
+    (
+        "DELETE /v1/orgs/{org}/tagKeys/{key}/values/{value}",
+        "iam.tagValues.delete",
+    ),
+    (
+        "GET /v1/orgs/{org}/tagBindings",
+        "iam.organizationTagBindings.list",
+    ),
+    (
+        "POST /v1/orgs/{org}/tagBindings",
+        "iam.organizationTagBindings.create",
+    ),
+    (
+        "DELETE /v1/orgs/{org}/tagBindings",
+        "iam.organizationTagBindings.deleteMany",
+    ),
+    (
+        "DELETE /v1/orgs/{org}/tagBindings/{key}",
+        "iam.organizationTagBindings.delete",
+    ),
+    (
+        "GET /v1/orgs/{org}/projects/{project}/tagBindings",
+        "iam.projectTagBindings.list",
+    ),
+    (
+        "POST /v1/orgs/{org}/projects/{project}/tagBindings",
+        "iam.projectTagBindings.create",
+    ),
+    (
+        "DELETE /v1/orgs/{org}/projects/{project}/tagBindings",
+        "iam.projectTagBindings.deleteMany",
+    ),
+    (
+        "DELETE /v1/orgs/{org}/projects/{project}/tagBindings/{key}",
+        "iam.projectTagBindings.delete",
+    ),
+    ("POST /v1/orgs/{org}/sessions", "iam.sessions.create"),
+    (
+        "GET /v1/orgs/{org}/sessions/current",
+        "iam.sessions.getCurrent",
+    ),
+    (
+        "DELETE /v1/orgs/{org}/sessions/current",
+        "iam.sessions.deleteCurrent",
+    ),
+];

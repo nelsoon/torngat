@@ -16,8 +16,9 @@ pub enum WhoAmI {
     AdminKey { name: Name },
     /// A person who signed in with an identity provider of an organization, or of the platform.
     User {
-        /// `null` for a person of the platform, an operator. Never left out:
-        /// an answer without it is refused, which `Option` alone would read as `null`.
+        /// `null` for a person of the platform. Never left out.
+        ///
+        /// An answer without it is refused, which `Option` alone would read as `null`.
         #[cfg_attr(feature = "schema", schemars(with = "crate::schema::OrNull<Name>"))]
         #[serde(deserialize_with = "Option::deserialize")]
         organization: Option<Name>,

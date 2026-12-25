@@ -42,6 +42,8 @@ mod creates;
 mod crud;
 mod custom_roles;
 mod deny_rules;
+#[cfg(feature = "describe")]
+pub mod describe;
 mod error;
 mod freezes;
 mod handlers;

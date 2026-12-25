@@ -48,6 +48,7 @@ use crate::tenancy::Body;
 use crate::{ApiError, AppState};
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct CreateProviderNetworkQuery {
     provider_network_id: String,
 }

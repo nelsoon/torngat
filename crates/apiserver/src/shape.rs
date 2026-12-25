@@ -76,6 +76,8 @@ pub struct Shape {
     /// `application/octet-stream` for an answer that is not JSON.
     pub answer: &'static str,
     pub form: Form,
+    #[cfg(feature = "describe")]
+    pub schemas: crate::describe::Schemas,
 }
 
 /// How a successful answer is sent.
@@ -87,10 +89,20 @@ pub enum Form {
     Upgrade,
 }
 
+/// Has a schema, in a build that describes the API; any type in another.
+#[cfg(feature = "describe")]
+pub trait Described: schemars::JsonSchema {}
+#[cfg(feature = "describe")]
+impl<T: schemars::JsonSchema> Described for T {}
+#[cfg(not(feature = "describe"))]
+pub trait Described {}
+#[cfg(not(feature = "describe"))]
+impl<T> Described for T {}
+
 /// A type of the API whose fields are known. Given here by name, never to a type that may hold
 /// anything (`serde_json::Value`), but for a change, which names the type it is read by. The
 /// compiler sees the name only, not what is in the type: `a_change_alone_holds_free_json` looks.
-pub trait Wire {
+pub trait Wire: Described {
     /// The media type it is sent as.
     const MEDIA: &'static str = JSON;
 
@@ -115,6 +127,10 @@ impl Extracted for Result<WebSocketUpgrade, WebSocketUpgradeRejection> {}
 impl<Q: Wire + DeserializeOwned> Extracted for Result<Query<Q>, QueryRejection> {
     fn note(shape: &mut Shape) {
         shape.query = Some(Q::name());
+        #[cfg(feature = "describe")]
+        {
+            shape.schemas.query = Some(|g| Q::json_schema(g));
+        }
     }
 }
 
@@ -122,6 +138,10 @@ impl<B: Wire> Extracted for Result<Json<B>, JsonRejection> {
     fn note(shape: &mut Shape) {
         shape.body = Some(B::name());
         shape.media = Some(B::MEDIA);
+        #[cfg(feature = "describe")]
+        {
+            shape.schemas.body = Some(|g| g.subschema_for::<B>());
+        }
     }
 }
 
@@ -166,6 +186,12 @@ fn answers<A: Answered>() -> Shape {
         may_be_empty: false,
         answer: A::holds(),
         form: A::FORM,
+        #[cfg(feature = "describe")]
+        schemas: crate::describe::Schemas {
+            answer: A::SCHEMA,
+            status: A::STATUS,
+            ..Default::default()
+        },
     }
 }
 
@@ -232,7 +258,7 @@ impl<T: Wire> Wire for Tagged<T> {
     }
 }
 /// What may be changed: the rest is compared with the object as it is read.
-impl<U: Wire, V> Wire for Flat<U, V> {
+impl<U: Wire, V: Described> Wire for Flat<U, V> {
     fn name() -> &'static str {
         U::name()
     }

@@ -643,6 +643,10 @@ impl IntoResponse for NewSession {
 impl Answered for NewSession {
     const ANSWER: Answer = Show::<CreateSessionResponse>::ANSWER;
     const FORM: Form = Show::<CreateSessionResponse>::FORM;
+    #[cfg(feature = "describe")]
+    const SCHEMA: Option<crate::describe::Write> = Show::<CreateSessionResponse>::SCHEMA;
+    #[cfg(feature = "describe")]
+    const STATUS: &'static str = "201";
 
     fn holds() -> &'static str {
         Show::<CreateSessionResponse>::holds()

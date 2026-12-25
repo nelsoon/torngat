@@ -22,6 +22,7 @@ pub(crate) const HOST_NETWORKS: Kind = Kind {
 };
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct CreateHostNetworkQuery {
     host_network_id: String,
 }

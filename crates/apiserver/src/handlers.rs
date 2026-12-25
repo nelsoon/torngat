@@ -154,6 +154,7 @@ pub(crate) async fn in_own_task<T: Send + 'static>(
 // ---------- instances ----------
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct CreateQuery {
     instance_id: String,
     request_id: Option<Uuid>,
@@ -398,6 +399,7 @@ pub(crate) async fn load_instance(
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct ListQuery {
     pub(crate) page_size: Option<usize>,
     pub(crate) page_token: Option<String>,
@@ -527,6 +529,7 @@ async fn update_then(
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct DeleteQuery {
     pub(crate) etag: Option<String>,
 }

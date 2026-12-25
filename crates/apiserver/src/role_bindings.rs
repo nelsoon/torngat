@@ -771,10 +771,12 @@ fn binding_id(Path(params): Named) -> Result<String, ApiError> {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct BindingsQuery {
     page_size: Option<usize>,
     page_token: Option<String>,
     /// Only those that give the role of this name and of `role_owner`: the predefined one without it.
+    #[cfg_attr(feature = "describe", schemars(with = "Option<RoleName>"))]
     role: Option<String>,
     role_owner: Option<RoleOwner>,
 }
