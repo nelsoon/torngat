@@ -34,7 +34,7 @@ use uuid::Uuid;
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::auth::proof::{answered, one_failed};
-use crate::crud::{Input, Kind, Params, invalid, new_object, update_object};
+use crate::crud::{Change, Input, Kind, Params, invalid, new_object, update_object};
 use crate::handlers::{
     DEFAULT_PAGE, ListQuery, ListResponse, body, decode, in_own_task, last_segment, name, page,
     project_scope, query,
@@ -535,8 +535,8 @@ where
     };
     let of = &within.of;
     let (kind, scope, n) = record_of(of)?;
-    let write = async |key: Key, value: Vec<u8>, revision: u64| {
-        let done = put_within(&within, key, value, revision).await?;
+    let write = async |c: Change<S>| {
+        let done = put_within(&within, c.key, c.value, c.revision).await?;
         log_write(by, of, within.uid, "changed", &done);
         Ok(done)
     };

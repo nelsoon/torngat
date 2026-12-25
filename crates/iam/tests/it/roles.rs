@@ -65,6 +65,8 @@ tenancy.projects.create: editor, admin
 tenancy.projects.get: viewer, editor, admin, auditor
 tenancy.projects.update: admin
 tenancy.projects.delete: admin
+tenancy.constraints.get: viewer, editor, admin, auditor
+tenancy.constraints.update: admin
 tenancy.freezes.list: viewer, editor, admin, auditor
 iam.providers.list: admin, auditor
 iam.providers.create: admin

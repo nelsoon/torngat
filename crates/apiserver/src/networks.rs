@@ -37,7 +37,10 @@ impl From<NetworkError> for ApiError {
     }
 }
 
-async fn exists<S: serde::de::DeserializeOwned, St: serde::de::DeserializeOwned + Default>(
+pub(crate) async fn exists<
+    S: serde::de::DeserializeOwned,
+    St: serde::de::DeserializeOwned + Default,
+>(
     st: &AppState,
     kind: &Kind,
     scope: &Scope,

@@ -318,6 +318,15 @@ fn deny_rule_shown_fields() {
 }
 
 #[test]
+fn constraints_shown_fields() {
+    fn is_shown(_: &impl Shown) {}
+    let limits = samples::constraints();
+    is_shown(&limits);
+    let seen = paths(&to_json(&limits));
+    assert!(seen.iter().eq(samples::CONSTRAINTS_SHOWN), "{seen:?}");
+}
+
+#[test]
 fn role_shown_fields() {
     fn is_shown(_: &impl Shown) {}
     let role = samples::role();
