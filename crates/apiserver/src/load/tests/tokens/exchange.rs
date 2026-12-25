@@ -18,7 +18,7 @@ use crate::body_time::{BODY_TIME, SIGN_IN_BODY_TIME};
 const SESSIONS: &str = "/v1/orgs/acme/sessions";
 const COUNT_KEY: &str = "iam/orgs/acme/sessioncount";
 
-fn exchange(token: &str) -> Request<Body> {
+pub(super) fn exchange(token: &str) -> Request<Body> {
     let asked = json!({"grant": "provider_token", "client": "cli"});
     request("POST", SESSIONS, token, asked)
 }

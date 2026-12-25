@@ -589,7 +589,7 @@ async fn a_side_reads_no_token_for_an_organization_of_the_other() {
     let ask = async |app: &axum::Router, org: &str, tokens: bool| {
         let mut answers = Vec::new();
         let whoami = request("GET", WHOAMI, &ann, json!(null));
-        for mut req in [exchange(&ann), whoami] {
+        for mut req in [exchange::exchange(&ann), whoami] {
             let uri = req.uri().path().replace("acme", org);
             *req.uri_mut() = uri.parse().unwrap();
             if !tokens {
