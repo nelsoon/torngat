@@ -39,6 +39,9 @@ const OPS_LAST_KEY: &str = "iam/platform/providerchange";
 const VOLUME_KEY: &str = "storage/orgs/acme/projects/web/volumes/v1";
 
 const FORCE: &str = "/v1/platform/nodes/n1:forceRemoveRole";
+const FREEZES: &str = "/v1/platform/freezes";
+const WEB_FREEZE: &str = "holds/orgs/acme/projects/web";
+
 const OTHER_KEY: AdminFingerprint = AdminFingerprint([9; 32]);
 
 fn admin_key(name: &str, fingerprint: AdminFingerprint) -> AdminKey {

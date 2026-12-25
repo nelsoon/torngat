@@ -969,7 +969,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   the state key of that place again in the same transaction. A renewal token, the
   level's hold, the renewal of a member and the end of the wait for one, which the controller program writes
   (`Node.RenewalToken`, `Level.Hold`, `Members.Renew`, `Members.EndWait`), are asked with these conditions
-  (`Authorized::operate`, `torngat_seam::Proof`; `seam.proto` protocols 13 and 14): the operation adds them to
+  (`Authorized::operate`, `torngat_seam::Proof`): the operation adds them to
   its write, and when one fails it answers `ProofMoved`, nothing written, and the request is decided again as
   above. The end of a wait that clears the node's report time writes twice, each time with them: moved in
   between, the time is cleared and there is no mark, and the same request finishes it. Each key must be on
@@ -1758,7 +1758,7 @@ of S2-3a-1, the join's five of S2-3a-2, a voter's `Server.Certificate` (Q364 c),
 `Volume.Key` (S2-3b), and the six on member records, `AdminKeys.Replace` and `Level.Hold`
 (S2-3c) through it. Since S2-3c the handle gives the store to nothing: no method of `Seam`
 answers the store or Raft. The seam's contract exists since S2-5a
-(`crates/proto/proto/seam.proto`, protocol 14 since #556 R3-5e, with its conversions in
+(`crates/proto/proto/seam.proto`, protocol 13 since #556 R3-5e, and since #571 with this member's peer address in `Describe`; its conversions are in
 `torngat_seam::wire`), and since S2-5b a server and a client of its store calls, since S2-5c of
 its operations and `Backup.Make`, since S2-5d of the eight of S2-3c (`torngat_seam::server`,
 `torngat_seam::client`); since S2-6d the controller program runs the server, and since S2-6e

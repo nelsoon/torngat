@@ -726,7 +726,7 @@ message OpFailure {
     StoreFailure store = 12;
     string internal = 13;
     string lost = 14;
-    // What the request was decided from (`Proof`) is not as it was read (protocol 13): nothing was
+    // What the request was decided from (`Proof`) is not as it was read: nothing was
     // written, but for a report time that `MembersEndWait` may have cleared before, and the serving
     // program decides the request again.
     Unit proof_moved = 15;
@@ -1185,9 +1185,18 @@ message MemberEndWaitRequest {
   // The administrator's key fingerprint (SHA-256, 32 bytes): public. Unset: none.
   optional bytes by_sha256 = 5;
   bool drop_report_time = 6;
+  // Who asked it, if not a key. Never with `by_sha256`.
+  optional PersonAuthor by_person = 7;
   // Of both its writes: the report time cleared, and the mark. `OpFailure.proof_moved` after the
   // first leaves the time cleared and no mark.
-  Proof proof = 7;
+  Proof proof = 8;
+}
+
+// A person who signed in (`torngat_members::Person`).
+message PersonAuthor {
+  string label = 1;
+  // Of the person's identity provider: 16 bytes.
+  bytes uid = 2;
 }
 
 // One administrator key: its label and its fingerprint (SHA-256, 32 bytes): public.

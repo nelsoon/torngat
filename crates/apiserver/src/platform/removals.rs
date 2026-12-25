@@ -150,10 +150,10 @@ async fn force_remove_role(
             let ending = EndWait {
                 how: How::Forced,
                 kind: Some(kind),
-                by: Some(author.1),
+                by: Some(by.1),
                 drop_report_time: req.drop_report_time,
             };
-            end(st, &by, &n, id, ending).await
+            end(st, &authorized, &n, id, ending).await
         }
         _ => {
             let wait = req.wait_seconds.unwrap_or(FORCE_WAIT_DEFAULT_SECONDS);
@@ -422,23 +422,23 @@ async fn forget(
     by: &Authorized,
     b: Result<Json<ForgetMember>, JsonRejection>,
 ) -> Result<Json<RoleRemoval>, ApiError> {
-    let (_, key) = author(by.principal())?;
+    let (_, key) = admin_keys::author(by.principal())?;
     let n = name("node", node)?;
     let req = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
     let ending = EndWait {
         how: How::Forgotten,
         kind: None,
-        by: Some(key),
+        by: Some(key.into()),
         drop_report_time: req.drop_report_time,
     };
     end(st, by, &n, req.member, ending).await
 }
 
-/// Ends the wait for member `id` of node `n` as `ending` says (its `by` the administrator whose key
-/// the connection proved), while what let the request in holds. The answer is the removal as it
-/// ended ([`removal::ended`]), with what the machine may still hold; the node's report is not read
-/// (only its stored time, by `end_wait_as`).
+/// Ends the wait for member `id` of node `n` as `ending` says (its `by` who asked it), while what
+/// let the request in holds. The answer is the removal as it ended ([`removal::ended`]), with what
+/// the machine may still hold; the node's report is not read (only its stored time, by
+/// `end_wait_as`).
 async fn end(
     st: &AppState,
     by: &Authorized,
@@ -618,13 +618,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::testing::open_store(dir.path()).await;
         let st = crate::testing::state(&store, dir.path());
-        let by = || crate::auth::proof::of(&st, crate::testing::service_account(1));
+        let let_in = || Authorized::of(&st, crate::testing::service_account(1));
         let member = sent(json!({"role": "controller", "member": 2}));
         let compute = sent(json!({"role": "compute", "number": 1}));
         for refused in [
-            force_remove_role(&st, "n1", by(), member).await,
-            force_remove_role(&st, "n1", by(), compute).await,
-            forget(&st, "n1", &by(), sent(json!({"member": 2}))).await,
+            force_remove_role(&st, "n1", let_in(), member).await,
+            force_remove_role(&st, "n1", let_in(), compute).await,
+            forget(&st, "n1", &let_in(), sent(json!({"member": 2}))).await,
         ] {
             let e = refused.unwrap_err();
             assert!(matches!(e, ApiError::AdminKeyOnly), "{e:?}");

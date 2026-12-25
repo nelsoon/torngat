@@ -387,7 +387,7 @@ fn seam_member_operations_encode_as_known_answers() {
         kind: Some(v1::MemberKind::NonVoting.into()),
         by_sha256: Some(vec![9]),
         drop_report_time: true,
-        proof: None,
+        ..Default::default()
     };
     assert_eq!(
         end.encode_to_vec(),
@@ -760,7 +760,7 @@ fn seam_proof_encodes_as_known_answers() {
     assert_eq!(moved.encode_to_vec(), [0x7a, 0]);
 }
 
-/// Protocol 14 (#556 R3-5e): the encoding of what a request was decided from in `Members.Renew` and
+/// #556 R3-5e: the encoding of what a request was decided from in `Members.Renew` and
 /// `Members.EndWait`. Added beside the vectors above, which are never edited.
 #[test]
 fn seam_member_proof_encodes_as_known_answers() {
@@ -785,7 +785,7 @@ fn seam_member_proof_encodes_as_known_answers() {
         proof: proof(),
         ..Default::default()
     };
-    let mut want = vec![0x10, 2, 0x3a, 7]; // id, proof
+    let mut want = vec![0x10, 2, 0x42, 7]; // id, proof
     want.extend(bytes);
     assert_eq!(end.encode_to_vec(), want);
 }

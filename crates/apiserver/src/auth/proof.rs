@@ -438,11 +438,12 @@ impl Authorized {
     }
 
     /// Asks the controller program an operation that writes only while the proof it is given holds.
-    /// When it does not, nothing was written, but for a report time that `Members.EndWait` may have
-    /// cleared before: the request is decided again, and `ask` called with the new proof. Any other
-    /// answer, a lost one too, is given as it is; the outer error is the new decision's refusal. A
-    /// decision that gives no condition is a fault of this program: without one the operation would
-    /// write whatever changed.
+    /// As a write, it is not asked for somebody whose token has ended. When the proof does not hold,
+    /// nothing was written, but for a report time that `Members.EndWait` may have cleared before: the
+    /// request is decided again, and `ask` called with the new proof. Any other answer, a lost one
+    /// too, is given as it is; the outer error is the new decision's refusal. A decision that gives
+    /// no condition is a fault of this program: without one the operation would write whatever
+    /// changed.
     pub(crate) async fn operate<T, F>(
         &self,
         ask: impl Fn(torngat_seam::Proof) -> F,
@@ -461,7 +462,11 @@ impl Authorized {
             self.not_over().await?;
             match ask(torngat_seam::Proof::new(conditions)).await {
                 Err(OpError::ProofMoved) => {}
-                done => return Ok(done),
+                // An error is taken for one that may have written.
+                done => {
+                    self.proof.now().wrote = true;
+                    return Ok(done);
+                }
             }
             failures += 1;
             self.decide_after(failures).await?;

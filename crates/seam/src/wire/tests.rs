@@ -1443,7 +1443,12 @@ mod members {
             kind: None,
             by_sha256: None,
             drop_report_time: false,
+            by_person: None,
             proof: Some(v1::Proof::default()),
+        };
+        let named = |label: &str, uid| {
+            let label = label.into();
+            Some(v1::PersonAuthor { label, uid })
         };
         type End = (Name, u64, EndWait, crate::Proof);
         assert!(End::from_wire(end.clone()).is_ok());

@@ -239,6 +239,7 @@ impl Wire for (Name, NodeId, EndWait, Proof) {
     type Message = v1::MemberEndWaitRequest;
     fn to_wire(self) -> v1::MemberEndWaitRequest {
         let (node, id, e, proof) = self;
+        let (by_sha256, by_person) = by_to_wire(e.by);
         v1::MemberEndWaitRequest {
             node: node.to_wire(),
             id,
@@ -246,6 +247,7 @@ impl Wire for (Name, NodeId, EndWait, Proof) {
             kind: e.kind.map(Wire::to_wire),
             by_sha256,
             drop_report_time: e.drop_report_time,
+            by_person,
             proof: Some(proof.to_wire()),
         }
     }

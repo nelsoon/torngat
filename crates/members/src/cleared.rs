@@ -38,9 +38,9 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_api::node::{MemberKind, MemberState};
-use torngat_pki::admin::AdminFingerprint;
 use torngat_store::{Condition, Key, KeyError, NodeId, Prefix, Store};
 
+use crate::author::{self, Author};
 use crate::proved::{self, PutError};
 use crate::{ATTEMPTS, FormatError, MemberError, bad_form, decode, format_error, record_key};
 
