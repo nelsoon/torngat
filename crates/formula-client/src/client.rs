@@ -1,12 +1,14 @@
 //! The API's side: a few connections, one request at a time on each.
 //!
-//! A connection belongs to the call that uses it, and goes back to the others only after a whole
-//! and right answer. After anything else, and when the call is dropped, it is closed: a late answer
-//! is never taken for another request's.
+//! A connection belongs to the request that uses it, and goes back to the others only after a whole
+//! and right answer. After anything else it is closed: a late answer is never taken for another
+//! request's. A request that was sent is followed to its answer or its time limit also when its
+//! caller has gone away, and holds its place until then: the program is still at work on it.
 
-use std::io;
+use std::io::{self, ErrorKind};
 use std::path::PathBuf;
-use std::sync::{Mutex, PoisonError};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -15,7 +17,7 @@ use serde_json::value::{RawValue, to_raw_value};
 use tokio::net::UnixStream;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
-use torngat_api::custom_limit::scan;
+use torngat_api::custom_limit::{LimitedKind, scan};
 
 use crate::frame::{read_frame, write_frame};
 use crate::message::{
@@ -24,8 +26,8 @@ use crate::message::{
 
 /// Most connections, so most requests at once.
 pub const CONNECTIONS: usize = 4;
-/// The time a call has once it has its place: to connect if it must, to send and to be answered. It
-/// may wait as long for the place.
+/// The time that a request has, once its connection is there, to be sent and answered. To wait for a
+/// place, and to connect, a call has as long again each.
 pub const ANSWER_WITHIN: Duration = Duration::from_millis(250);
 
 /// Why a call has no answer. None of its formulas passes.
@@ -38,18 +40,43 @@ pub enum CallError {
     /// Every connection was in use all along: nothing was sent.
     #[error("the formula program is busy")]
     Busy,
-    /// It does not run, or it is not one that this release can ask: no formula was sent.
-    #[error("the formula program cannot be asked")]
-    Down,
+    /// No formula was sent.
+    #[error("the formula program cannot be asked: {0}")]
+    Down(Down),
     /// It was asked, and gave no answer in time or a wrong one. One of the formulas may be why.
     #[error("the formula program gave no answer")]
     Lost,
 }
 
+/// Why the program cannot be asked: for the operator's log.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum Down {
+    #[error("nothing serves its socket")]
+    NoSocket,
+    #[error("no permission to its socket")]
+    NoPermission,
+    /// Another protocol, or without a view of this release.
+    #[error("it is of another version")]
+    OtherVersion,
+    #[error("it does not answer")]
+    Silent,
+}
+
+impl From<io::Error> for Down {
+    fn from(e: io::Error) -> Self {
+        match e.kind() {
+            ErrorKind::NotFound | ErrorKind::ConnectionRefused => Self::NoSocket,
+            ErrorKind::PermissionDenied => Self::NoPermission,
+            _ => Self::Silent,
+        }
+    }
+}
+
 /// A result for each formula, in their order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Answered<T> {
-    /// The program that answered, as it names itself.
+    /// The program that answered, as it names itself: to keep with what it checked, and for the
+    /// operator. Never shown to a customer.
     pub implementation: String,
     pub results: Vec<T>,
 }
@@ -58,63 +85,71 @@ pub struct Answered<T> {
 struct Connection {
     stream: UnixStream,
     implementation: String,
-    /// Of the last request.
-    id: u64,
 }
 
 impl Connection {
     /// Whether it is still open with nothing to read. A program that was started again has closed
     /// it, which is no formula's fault.
     fn is_idle(&self) -> bool {
-        matches!(self.stream.try_read(&mut [0]), Err(e) if e.kind() == io::ErrorKind::WouldBlock)
+        matches!(self.stream.try_read(&mut [0]), Err(e) if e.kind() == ErrorKind::WouldBlock)
     }
 }
+
+type Idle = Arc<Mutex<Vec<Connection>>>;
 
 /// The formula program, as the API asks it.
 #[derive(Debug)]
 pub struct Formulas {
     socket: PathBuf,
-    /// The views it must know.
-    views: Vec<String>,
-    places: Semaphore,
-    idle: Mutex<Vec<Connection>>,
+    within: Duration,
+    places: Arc<Semaphore>,
+    idle: Idle,
+    /// Of the last request.
+    id: AtomicU64,
 }
 
 impl Formulas {
-    /// The program that serves `socket`, if it knows all of `views`. Nothing is asked yet.
-    pub fn new(socket: PathBuf, views: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    /// The program that serves `socket`. Nothing is asked yet.
+    pub fn new(socket: PathBuf) -> Self {
         Self {
             socket,
-            views: views.into_iter().map(Into::into).collect(),
-            places: Semaphore::new(CONNECTIONS),
-            idle: Mutex::default(),
+            within: ANSWER_WITHIN,
+            places: Arc::new(Semaphore::new(CONNECTIONS)),
+            idle: Idle::default(),
+            id: AtomicU64::new(0),
         }
     }
 
-    /// Whether each formula can be kept for the view `env`, and what it is like. Runs none.
-    pub async fn check(
-        &self,
-        env: &str,
-        formulas: &[&str],
-    ) -> Result<Answered<Checked>, CallError> {
-        self.call(Op::Check, env, formulas, None).await
+    /// Another time than [`ANSWER_WITHIN`]: for tests, which run on loaded machines.
+    #[doc(hidden)]
+    pub fn set_within(&mut self, within: Duration) {
+        self.within = within;
     }
 
-    /// Runs each formula on `input`, which has the fields of the view `env`.
+    /// Whether each formula can be kept for a limit on `kind`, and what it is like. Runs none.
+    pub async fn check(
+        &self,
+        kind: LimitedKind,
+        formulas: &[&str],
+    ) -> Result<Answered<Checked>, CallError> {
+        self.call(Op::Check, kind, formulas, None).await
+    }
+
+    /// Runs each formula on `input`, which has the fields of the view of `kind`.
     pub async fn evaluate(
         &self,
-        env: &str,
+        kind: LimitedKind,
         formulas: &[&str],
         input: &impl Serialize,
     ) -> Result<Answered<Evaluated>, CallError> {
         let input = to_raw_value(input).map_err(|_| CallError::Unasked)?;
-        self.call(Op::Evaluate, env, formulas, Some(&input)).await
+        self.call(Op::Evaluate, kind, formulas, Some(&input)).await
     }
 
-    async fn call<T: DeserializeOwned + Serialize + Of>(
+    async fn call<T: DeserializeOwned + Serialize + Of + Send + 'static>(
         &self,
         op: Op,
-        env: &str,
+        kind: LimitedKind,
         formulas: &[&str],
         input: Option<&RawValue>,
     ) -> Result<Answered<T>, CallError> {
@@ -124,52 +159,44 @@ impl Formulas {
         if !fits {
             return Err(CallError::Unasked);
         }
-        let Ok(Ok(_place)) = timeout(ANSWER_WITHIN, self.places.acquire()).await else {
+        let id = self.id.fetch_add(1, Ordering::Relaxed) + 1;
+        let request = Request {
+            id,
+            op,
+            env: kind.view(),
+            formulas,
+            input,
+        };
+        let request = serde_json::to_vec(&request).map_err(|_| CallError::Unasked)?;
+
+        let within = self.within;
+        let Ok(Ok(place)) = timeout(within, self.places.clone().acquire_owned()).await else {
             return Err(CallError::Busy);
         };
-        let mut asked = false;
-        let call = async {
-            let mut c = match self.kept() {
-                Some(c) => c,
-                None => self.connect().await.ok_or(CallError::Down)?,
-            };
-            c.id += 1;
-            let request = Request {
-                id: c.id,
-                op,
-                env,
-                formulas,
-                input,
-            };
-            let request = serde_json::to_vec(&request).map_err(|_| CallError::Unasked)?;
-            asked = true;
-            let answer: Answer<T> = exchange(&mut c.stream, &request)
+        let connection = match self.kept() {
+            Some(c) => c,
+            None => timeout(within, self.connect())
                 .await
-                .ok_or(CallError::Lost)?;
-            let results = answer.results;
-            let right = answer.id == c.id
-                && results.len() == formulas.len()
-                && results.iter().zip(formulas).all(|(r, f)| r.can_be_of(f));
-            if !right {
-                return Err(CallError::Lost);
-            }
-            let implementation = c.implementation.clone();
-            self.keep(c);
-            Ok(Answered {
+                .unwrap_or(Err(Down::Silent))
+                .map_err(CallError::Down)?,
+        };
+        let formulas: Vec<String> = formulas.iter().map(|&f| f.to_owned()).collect();
+        let idle = self.idle.clone();
+        // A task of its own, which goes on when this call is dropped.
+        let asked = tokio::spawn(async move {
+            let _place = place;
+            let ask = ask(connection, &request, id, kind, &formulas);
+            let (connection, results) = timeout(within, ask).await.ok()??;
+            let implementation = connection.implementation.clone();
+            idle.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(connection);
+            Some(Answered {
                 implementation,
                 results,
             })
-        };
-        match timeout(ANSWER_WITHIN, call).await {
-            Ok(answer) => answer,
-            Err(_) if asked => Err(CallError::Lost),
-            Err(_) => Err(CallError::Down),
-        }
-    }
-
-    fn keep(&self, c: Connection) {
-        let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-        idle.push(c);
+        });
+        asked.await.ok().flatten().ok_or(CallError::Lost)
     }
 
     /// A connection that can be used again. Those that cannot are closed.
@@ -179,28 +206,43 @@ impl Formulas {
         idle.pop()
     }
 
-    async fn connect(&self) -> Option<Connection> {
-        let mut stream = UnixStream::connect(&self.socket).await.ok()?;
+    async fn connect(&self) -> Result<Connection, Down> {
+        let mut stream = UnixStream::connect(&self.socket).await?;
         let hello = Hello {
             protocol: PROTOCOL,
-            views: self.views.clone(),
+            views: LimitedKind::ALL.map(|k| k.view().to_owned()).into(),
             implementation: concat!("torngat ", env!("CARGO_PKG_VERSION")).to_owned(),
         };
-        let hello = serde_json::to_vec(&hello).ok()?;
-        let program: Hello = exchange(&mut stream, &hello).await?;
-        program.serves(&self.views).then_some(Connection {
-            stream,
-            implementation: program.implementation,
-            id: 0,
-        })
+        let hello = serde_json::to_vec(&hello).map_err(|_| Down::OtherVersion)?;
+        write_frame(&mut stream, &hello).await?;
+        let program = read_frame(&mut stream).await?;
+        match decode::<Hello>(&program) {
+            Some(program) if program.serves_all() => Ok(Connection {
+                stream,
+                implementation: program.implementation,
+            }),
+            _ => Err(Down::OtherVersion),
+        }
     }
 }
 
-/// Sends `body` and reads the answer to it.
-async fn exchange<T: DeserializeOwned + Serialize>(
-    stream: &mut UnixStream,
-    body: &[u8],
-) -> Option<T> {
-    write_frame(stream, body).await.ok()?;
-    decode(&read_frame(stream).await.ok()?)
+/// Sends `request` and reads its answer: the connection, which can be used again, and a result for
+/// each of `formulas`. `None` for anything else, which closes the connection.
+async fn ask<T: DeserializeOwned + Serialize + Of>(
+    mut connection: Connection,
+    request: &[u8],
+    id: u64,
+    kind: LimitedKind,
+    formulas: &[String],
+) -> Option<(Connection, Vec<T>)> {
+    write_frame(&mut connection.stream, request).await.ok()?;
+    let answer: Answer<T> = decode(&read_frame(&mut connection.stream).await.ok()?)?;
+    let results = answer.results;
+    let right = answer.id == id
+        && results.len() == formulas.len()
+        && results
+            .iter()
+            .zip(formulas)
+            .all(|(r, f)| r.can_be_of(f, kind));
+    right.then_some((connection, results))
 }

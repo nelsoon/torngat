@@ -1,9 +1,13 @@
 //! The messages, version 1. A change of one raises [`PROTOCOL`].
 
+use std::collections::BTreeSet;
+
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use serde_json::value::RawValue;
-use torngat_api::custom_limit::MAX_PER_KIND;
+use torngat_api::custom_limit::views::declaration;
+use torngat_api::custom_limit::{LimitedKind, MAX_PER_KIND};
 
 /// The version this release speaks, and the only one it takes.
 pub const PROTOCOL: u32 = 1;
@@ -21,16 +25,19 @@ pub struct Hello {
     pub protocol: u32,
     /// The views it knows (`limit/instance/1`).
     pub views: Vec<String>,
-    /// Which program and version it is: what a formula was checked with.
+    /// Which program and version it is: what a formula was checked with. For the operator, never for
+    /// a customer.
     pub implementation: String,
 }
 
 impl Hello {
-    /// Whether formulas on all of `views` can be asked of the program that says this.
-    pub(crate) fn serves(&self, views: &[String]) -> bool {
+    /// Whether formulas on every view of this release can be asked of the program that says this.
+    pub(crate) fn serves_all(&self) -> bool {
         let name = &self.implementation;
         self.protocol == PROTOCOL
-            && views.iter().all(|v| self.views.contains(v))
+            && LimitedKind::ALL
+                .iter()
+                .all(|k| self.views.iter().any(|v| v == k.view()))
             && (1..=MAX_IMPLEMENTATION_LEN).contains(&name.len())
             && name.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
     }
@@ -125,7 +132,7 @@ impl Evaluated {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Measured {
-    /// The fields it reads (`resource.spec.vcpus`).
+    /// The fields it reads ([`names`]).
     pub names: Vec<String>,
     /// Of the parsed formula.
     pub depth: u32,
@@ -139,45 +146,60 @@ pub enum Checked {
     Failed(Failed),
 }
 
-/// A result, against the formula it is said to be of.
+/// A result, against the formula it is said to be of, for a limit on `kind`.
 pub(crate) trait Of {
-    fn can_be_of(&self, formula: &str) -> bool;
+    fn can_be_of(&self, formula: &str, kind: LimitedKind) -> bool;
 }
 
 impl Of for Failed {
-    fn can_be_of(&self, formula: &str) -> bool {
+    fn can_be_of(&self, formula: &str, _: LimitedKind) -> bool {
         self.at
             .is_none_or(|at| at as usize <= formula.chars().count())
     }
 }
 
 impl Of for Evaluated {
-    fn can_be_of(&self, formula: &str) -> bool {
+    fn can_be_of(&self, formula: &str, kind: LimitedKind) -> bool {
         match self {
             Self::Truth(_) => true,
-            Self::Failed(f) => f.can_be_of(formula),
+            Self::Failed(f) => f.can_be_of(formula, kind),
         }
     }
 }
 
 impl Of for Checked {
-    /// What it reads is written in it: no name is longer, nor are there more.
-    fn can_be_of(&self, formula: &str) -> bool {
-        let most = formula.len();
+    /// Every name is of a field of the view, once.
+    fn can_be_of(&self, formula: &str, kind: LimitedKind) -> bool {
         match self {
             Self::Measured(m) => {
-                let name = |n: &String| n.len() <= most && n.bytes().all(|b| b.is_ascii_graphic());
-                m.names.len() <= most && m.names.iter().all(name)
+                let mut fields = names(kind);
+                m.names.iter().all(|n| fields.remove(n))
             }
-            Self::Failed(f) => f.can_be_of(formula),
+            Self::Failed(f) => f.can_be_of(formula, kind),
         }
     }
+}
+
+/// The names that a formula on `kind` can be said to read: every field of the view and every object
+/// in it (`resource`, `resource.spec`, `resource.spec.disks`). What is in a list or a map goes by
+/// the name of the list or the map.
+pub fn names(kind: LimitedKind) -> BTreeSet<String> {
+    fn under(fields: &Value, at: &str, all: &mut BTreeSet<String>) {
+        for (name, declared) in fields.as_object().into_iter().flatten() {
+            let name = format!("{at}{name}");
+            under(&declared["object"], &format!("{name}."), all);
+            all.insert(name);
+        }
+    }
+    let mut all = BTreeSet::new();
+    under(&declaration(kind)["fields"], "", &mut all);
+    all
 }
 
 /// A message, only as this version writes it: no other field, none left out or twice, no part as an
 /// array of its fields. The error is not kept, as it can repeat what was sent.
 pub(crate) fn decode<T: DeserializeOwned + Serialize>(body: &[u8]) -> Option<T> {
     let read: T = serde_json::from_slice(body).ok()?;
-    let as_is: serde_json::Value = serde_json::from_slice(body).ok()?;
+    let as_is: Value = serde_json::from_slice(body).ok()?;
     (serde_json::to_value(&read).ok()? == as_is).then_some(read)
 }

@@ -7,11 +7,12 @@
 //!   ([`frame`]);
 //! - `hello` once on each connection, both ways, then one request at a time ([`message`]). Fields
 //!   that are not known are refused on both sides, and whole numbers are exact;
-//! - at most [`CONNECTIONS`] connections, and [`ANSWER_WITHIN`] for each call ([`client`]).
+//! - at most [`CONNECTIONS`] requests at once, and [`ANSWER_WITHIN`] for each ([`client`]).
 //!
 //! The program is not trusted beyond the truth of a formula: whatever it says that is not in the
 //! protocol fails the whole call, and only a clear `true` passes ([`Evaluated::passes`]). None of
-//! its words are for a customer: a failure is one of a closed list of reasons ([`Reason`]).
+//! its words are for a customer: a failure is one of a closed list of reasons ([`Reason`]), and the name
+//! that it gives itself is for the operator.
 
 #![forbid(unsafe_code)]
 
@@ -19,5 +20,5 @@ pub mod client;
 pub mod frame;
 pub mod message;
 
-pub use client::{ANSWER_WITHIN, Answered, CONNECTIONS, CallError, Formulas};
+pub use client::{ANSWER_WITHIN, Answered, CONNECTIONS, CallError, Down, Formulas};
 pub use message::{Checked, Evaluated, MAX_FORMULAS, MAX_INPUT, PROTOCOL, Reason};

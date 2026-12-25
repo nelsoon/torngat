@@ -1,6 +1,7 @@
 //! The client against a stand-in for the formula program, which says what each test has it say.
 #![allow(clippy::unwrap_used, clippy::panic)]
 
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -8,20 +9,28 @@ use std::time::Duration;
 
 use serde_json::json;
 use tempfile::TempDir;
+use tokio::io::AsyncWriteExt;
 use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
+use tokio::time::timeout;
 use torngat_api::custom_limit::views::{Input, ProjectView, Seen};
 use torngat_api::custom_limit::{LimitedKind, MAX_EXPRESSION_LEN};
 use torngat_api::view::samples;
 use torngat_api::{Name, compute, image, meta, network, storage, tag};
 use torngat_formula_client::frame::{read_frame, write_frame};
-use torngat_formula_client::message::{Failed, Measured, Truth};
+use torngat_formula_client::message::{Failed, Measured, Truth, names};
 use torngat_formula_client::{
-    CONNECTIONS, CallError, Checked, Evaluated, Formulas, MAX_FORMULAS, MAX_INPUT, Reason,
+    ANSWER_WITHIN, CONNECTIONS, CallError, Checked, Down, Evaluated, Formulas, MAX_FORMULAS,
+    MAX_INPUT, Reason,
 };
 
-const VM: &str = "limit/instance/1";
-const HELLO: &str = r#"{"protocol":1,"views":["limit/image/1","limit/instance/1"],"implementation":"cel-go 0.33.5"}"#;
+const VM: LimitedKind = LimitedKind::Instance;
+/// Longer than any answer takes, on a loaded machine too.
+const LONG: Duration = Duration::from_secs(20);
+/// For what is never answered.
+const SHORT: Duration = Duration::from_millis(50);
+const HELLO: &str = r#"{"protocol":1,"views":["limit/image/1","limit/instance/1","limit/instance/2","limit/network/1","limit/volume/1"],"implementation":"cel-go 0.33.5"}"#;
 const TRUE: &str = r#"{"id":ID,"results":[{"value":true}]}"#;
 
 /// What the stand-in does with a request.
@@ -29,6 +38,10 @@ const TRUE: &str = r#"{"id":ID,"results":[{"value":true}]}"#;
 enum Act {
     /// Answers this, with the request's id for `ID`.
     Say(&'static str),
+    /// The same, twice.
+    Twice(&'static str),
+    /// Answers that once the test lets it.
+    Late(&'static str),
     Silent,
     Close,
 }
@@ -38,6 +51,8 @@ struct Record {
     bodies: Mutex<Vec<String>>,
     connections: AtomicUsize,
     closed: AtomicUsize,
+    /// For [`Act::Late`].
+    late: Notify,
 }
 
 struct StandIn {
@@ -57,7 +72,7 @@ impl StandIn {
     }
 
     fn client(&self) -> Formulas {
-        Formulas::new(socket(&self.dir), [VM])
+        client(&self.dir, LONG)
     }
 
     fn bodies(&self) -> Vec<String> {
@@ -69,10 +84,24 @@ impl StandIn {
     }
 
     async fn sees_closed(&self, n: usize) {
-        while self.seen.closed.load(Ordering::SeqCst) < n {
-            tokio::time::sleep(Duration::from_millis(1)).await;
-        }
+        self.sees(|seen| seen.closed.load(Ordering::SeqCst) >= n)
+            .await;
     }
+
+    async fn sees(&self, what: impl Fn(&Record) -> bool) {
+        let wait = async {
+            while !what(&self.seen) {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        };
+        timeout(LONG, wait).await.unwrap();
+    }
+}
+
+fn client(dir: &TempDir, within: Duration) -> Formulas {
+    let mut c = Formulas::new(socket(dir));
+    c.set_within(within);
+    c
 }
 
 fn socket(dir: &TempDir) -> PathBuf {
@@ -112,6 +141,20 @@ async fn talk(
             let id = serde_json::from_str::<serde_json::Value>(&body).unwrap()["id"].to_string();
             match acts[at] {
                 Act::Say(s) => s.replace("ID", &id),
+                Act::Twice(s) => {
+                    // In one piece, so that the second is there when the first is read.
+                    let mut both = Vec::new();
+                    for _ in 0..2 {
+                        let said = s.replace("ID", &id);
+                        write_frame(&mut both, said.as_bytes()).await.unwrap();
+                    }
+                    stream.write_all(&both).await.unwrap();
+                    continue;
+                }
+                Act::Late(s) => {
+                    seen.late.notified().await;
+                    s.replace("ID", &id)
+                }
                 Act::Silent => continue,
                 Act::Close => return,
             }
@@ -183,7 +226,7 @@ async fn the_formula_protocol_known_answers() {
     assert_eq!(passes, [true, false, false, false]);
 
     let hello = concat!(
-        r#"{"protocol":1,"views":["limit/instance/1"],"implementation":"torngat "#,
+        r#"{"protocol":1,"views":["limit/instance/1","limit/volume/1","limit/image/1","limit/network/1"],"implementation":"torngat "#,
         env!("CARGO_PKG_VERSION"),
         r#""}"#
     );
@@ -216,7 +259,6 @@ async fn the_formula_protocol_known_answers() {
 async fn an_answer_out_of_the_protocol_fails_every_formula() {
     for bad in [
         Act::Close,
-        Act::Silent,
         Act::Say(""),
         Act::Say("true"),
         // Another request's, or of another count.
@@ -245,9 +287,8 @@ async fn an_answer_out_of_the_protocol_fails_every_formula() {
         let p = StandIn::new(HELLO, &[bad, Act::Say(TRUE)]);
         let c = p.client();
         let what = match bad {
-            Act::Say(s) => &s[..s.len().min(80)],
-            Act::Silent => "silent",
-            Act::Close => "closed",
+            Act::Say(s) => s,
+            _ => "closed",
         };
         let answer = c.evaluate(VM, &["a"], &json!({})).await;
         assert_eq!(answer, Err(CallError::Lost), "{what}");
@@ -258,47 +299,140 @@ async fn an_answer_out_of_the_protocol_fails_every_formula() {
     }
 }
 
-/// What a check says of a formula is kept with it: nothing that it cannot hold is taken.
+/// So does no answer in time.
+#[tokio::test]
+async fn no_answer_in_time_fails_every_formula() {
+    let p = StandIn::new(HELLO, &[Act::Say(TRUE), Act::Silent, Act::Say(TRUE)]);
+    let mut c = p.client();
+    c.evaluate(VM, &["a"], &json!({})).await.unwrap();
+    c.set_within(SHORT);
+    let answer = c.evaluate(VM, &["a"], &json!({})).await;
+    assert_eq!(answer, Err(CallError::Lost));
+    p.sees_closed(1).await;
+    c.set_within(LONG);
+    let next = c.evaluate(VM, &["a"], &json!({})).await.unwrap();
+    assert!(next.results[0].passes());
+    assert_eq!(p.connections(), 2);
+}
+
+/// What is said once more than asked is never read as an answer to the next request.
+#[tokio::test]
+async fn a_second_answer_is_not_the_next_request_s() {
+    let no = r#"{"id":ID,"results":[{"value":false}]}"#;
+    let p = StandIn::new(HELLO, &[Act::Twice(TRUE), Act::Say(no)]);
+    let c = p.client();
+    for passes in [true, false] {
+        let answer = c.evaluate(VM, &["a"], &json!({})).await.unwrap();
+        assert_eq!(answer.results[0].passes(), passes);
+    }
+    assert_eq!(p.connections(), 2);
+}
+
+/// What a check says of a formula is kept with it: only the names of its view are taken, each once,
+/// and a place that is in it.
 #[tokio::test]
 async fn a_check_that_cannot_be_of_its_formula_is_no_answer() {
     for bad in [
-        r#"{"id":ID,"results":[{"names":["abcd"],"depth":1,"nodes":1}]}"#,
-        r#"{"id":ID,"results":[{"names":["a","b","a","b"],"depth":1,"nodes":1}]}"#,
-        r#"{"id":ID,"results":[{"names":["a\n"],"depth":1,"nodes":1}]}"#,
-        r#"{"id":ID,"results":[{"names":["a"],"depth":1}]}"#,
-        r#"{"id":ID,"results":[{"names":["a"],"depth":-1,"nodes":1}]}"#,
+        r#"{"id":ID,"results":[{"names":["resource.spec.size_gib"],"depth":1,"nodes":1}]}"#,
+        r#"{"id":ID,"results":[{"names":["resource.name","resource.name"],"depth":1,"nodes":1}]}"#,
+        r#"{"id":ID,"results":[{"names":["resource.name\n"],"depth":1,"nodes":1}]}"#,
+        r#"{"id":ID,"results":[{"names":["resource.labels.team"],"depth":1,"nodes":1}]}"#,
+        r#"{"id":ID,"results":[{"names":["resource.spec.disks.volume"],"depth":1,"nodes":1}]}"#,
+        r#"{"id":ID,"results":[{"names":["object"],"depth":1,"nodes":1}]}"#,
+        r#"{"id":ID,"results":[{"names":[""],"depth":1,"nodes":1}]}"#,
+        r#"{"id":ID,"results":[{"names":["resource"],"depth":1}]}"#,
+        r#"{"id":ID,"results":[{"names":["resource"],"depth":-1,"nodes":1}]}"#,
         r#"{"id":ID,"results":[{"failed":"syntax","at":4}]}"#,
         TRUE,
     ] {
         let p = StandIn::new(HELLO, &[Act::Say(bad)]);
-        let answer = p.client().check(VM, &["a+b"]).await;
+        // Three characters, four bytes.
+        let answer = p.client().check(VM, &["'é'"]).await;
         assert_eq!(answer, Err(CallError::Lost), "{bad}");
     }
+    let end = r#"{"id":ID,"results":[{"failed":"syntax","at":3}]}"#;
+    let p = StandIn::new(HELLO, &[Act::Say(end)]);
+    let answer = p.client().check(VM, &["'é'"]).await.unwrap();
+    let at_its_end = Checked::Failed(failed(Reason::Syntax, Some(3)));
+    assert_eq!(answer.results, [at_its_end]);
+
+    // All that the views have at once.
+    for kind in LimitedKind::ALL {
+        let all: Vec<_> = names(kind).into_iter().collect();
+        let measured = json!({"names": all, "depth": u32::MAX, "nodes": u32::MAX});
+        let said = format!(r#"{{"id":ID,"results":[{measured}]}}"#);
+        let p = StandIn::new(HELLO, &[Act::Say(said.leak())]);
+        assert!(p.client().check(kind, &["a"]).await.is_ok(), "{kind:?}");
+    }
+    assert_eq!(
+        Vec::from_iter(names(LimitedKind::Volume)),
+        [
+            "old",
+            "old.labels",
+            "old.name",
+            "old.spec",
+            "old.spec.delete_protection",
+            "old.spec.size_gib",
+            "old.spec.volume_type",
+            "project",
+            "project.name",
+            "project.tags",
+            "request",
+            "request.method",
+            "resource",
+            "resource.labels",
+            "resource.name",
+            "resource.spec",
+            "resource.spec.delete_protection",
+            "resource.spec.size_gib",
+            "resource.spec.volume_type",
+        ]
+    );
 }
 
 /// A program that does not run, or that this release cannot ask, is sent no formula.
 #[tokio::test]
 async fn a_program_that_cannot_be_asked_is_down() {
+    let views = r#""limit/instance/1","limit/volume/1","limit/image/1","limit/network/1""#;
+    let of = |protocol: u32, views: &str, implementation: &str| -> &'static str {
+        format!(
+            r#"{{"protocol":{protocol},"views":[{views}],"implementation":"{implementation}"}}"#
+        )
+        .leak()
+    };
+    let (longest, longer) = ("x".repeat(64), "x".repeat(65));
+    let last = of(1, views, &longest);
+    let p = StandIn::new(last, &[Act::Say(TRUE)]);
+    let answer = p.client().evaluate(VM, &["a"], &json!({})).await.unwrap();
+    assert_eq!(answer.implementation, longest);
     for hello in [
-        r#"{"protocol":2,"views":["limit/instance/1"],"implementation":"x"}"#,
-        r#"{"protocol":1,"views":["limit/instance/2"],"implementation":"x"}"#,
-        r#"{"protocol":1,"views":["limit/instance/1"],"implementation":""}"#,
-        r#"{"protocol":1,"views":["limit/instance/1"],"implementation":"x\ny"}"#,
-        r#"{"protocol":1,"views":["limit/instance/1"],"implementation":"x","more":1}"#,
-        r#"{"protocol":1,"views":["limit/instance/1"]}"#,
+        of(2, views, "x"),
+        of(1, &views.replace("network/1", "network/2"), "x"),
+        of(1, "", "x"),
+        of(1, views, ""),
+        of(1, views, &longer),
+        of(1, views, r"x\ny"),
+        of(1, views, r#"x","more":"y"#),
+        &last[..last.len() - 1],
         "",
     ] {
         let p = StandIn::new(hello, &[Act::Say(TRUE)]);
         let answer = p.client().evaluate(VM, &["a"], &json!({})).await;
-        assert_eq!(answer, Err(CallError::Down), "{hello}");
+        let down = Err(CallError::Down(Down::OtherVersion));
+        assert_eq!(answer, down, "{hello}");
         assert_eq!(p.bodies().len(), 1, "{hello}");
     }
     let dir = tempfile::tempdir().unwrap();
-    let nobody = Formulas::new(socket(&dir), [VM]);
-    assert_eq!(nobody.check(VM, &["a"]).await, Err(CallError::Down));
-    // It takes the connection and says nothing.
-    let _listener = UnixListener::bind(socket(&dir)).unwrap();
-    assert_eq!(nobody.check(VM, &["a"]).await, Err(CallError::Down));
+    let nobody = client(&dir, SHORT);
+    let down = async |why| assert_eq!(nobody.check(VM, &["a"]).await, Err(CallError::Down(why)));
+    down(Down::NoSocket).await;
+    // It takes the connection and says nothing; then it is gone, and its socket's name is not.
+    let listener = UnixListener::bind(socket(&dir)).unwrap();
+    down(Down::Silent).await;
+    drop(listener);
+    down(Down::NoSocket).await;
+    let refused = Down::from(std::io::Error::from(ErrorKind::PermissionDenied));
+    assert_eq!(refused, Down::NoPermission);
 }
 
 /// The program was started again since the last call: no formula is blamed for the connection that
@@ -311,7 +445,8 @@ async fn a_program_started_again_is_asked_on_a_new_connection() {
     p.server.abort();
     let _ = p.server.await;
     std::fs::remove_file(socket(&p.dir)).unwrap();
-    assert_eq!(c.check(VM, &["a"]).await, Err(CallError::Down));
+    let down = Err(CallError::Down(Down::NoSocket));
+    assert_eq!(c.check(VM, &["a"]).await, down);
     serve(
         socket(&p.dir),
         HELLO,
@@ -339,7 +474,7 @@ async fn calls_at_once_share_so_many_connections() {
 
     // Those that wait take the places of the first ones once, and by then no other waits.
     let p = StandIn::new(HELLO, &[Act::Silent]);
-    let c = Arc::new(p.client());
+    let c = Arc::new(client(&p.dir, ANSWER_WITHIN));
     for _ in 0..40 {
         calls.spawn(ask(c.clone()));
     }
@@ -355,18 +490,36 @@ async fn calls_at_once_share_so_many_connections() {
     assert_eq!(lost + busy, 40);
 }
 
-/// The answer to a call that was given up never reaches another.
+/// The program is at work on a request also when its caller has gone away: its place is held until
+/// the answer, which reaches no other call.
 #[tokio::test]
-async fn a_dropped_call_takes_its_connection_with_it() {
-    let p = StandIn::new(HELLO, &[Act::Silent, Act::Say(TRUE)]);
-    let c = p.client();
-    let give_up = Duration::from_millis(100);
-    let input = json!({});
-    let dropped = tokio::time::timeout(give_up, c.evaluate(VM, &["a"], &input)).await;
-    assert!(dropped.is_err());
-    p.sees_closed(1).await;
-    assert!(c.evaluate(VM, &["a"], &input).await.unwrap().results[0].passes());
-    assert_eq!(p.connections(), 2);
+async fn a_dropped_call_holds_its_place_until_its_answer() {
+    let no = r#"{"id":ID,"results":[{"value":false}]}"#;
+    let mut acts = [Act::Late(no); CONNECTIONS + 1];
+    acts[CONNECTIONS] = Act::Say(TRUE);
+    let p = StandIn::new(HELLO, &acts);
+    let c = Arc::new(p.client());
+    let ask = |c: Arc<Formulas>| async move { c.evaluate(VM, &["a"], &json!({})).await };
+    let dropped: Vec<_> = (0..CONNECTIONS)
+        .map(|_| tokio::spawn(ask(c.clone())))
+        .collect();
+    // A hello and a request on each connection.
+    let all = 2 * CONNECTIONS;
+    p.sees(|seen| seen.bodies.lock().unwrap().len() == all)
+        .await;
+    for call in dropped {
+        call.abort();
+        assert!(call.await.unwrap_err().is_cancelled());
+    }
+
+    let next = tokio::spawn(ask(c.clone()));
+    tokio::time::sleep(SHORT).await;
+    assert!(!next.is_finished());
+    assert_eq!(p.bodies().len(), all);
+    p.seen.late.notify_one();
+    assert!(next.await.unwrap().unwrap().results[0].passes());
+    // Its answer was right, so its connection is used again.
+    assert_eq!(p.connections(), CONNECTIONS);
 }
 
 /// Nothing is sent of a request over a bound, nor of a formula that the scan refuses.
@@ -442,9 +595,12 @@ async fn the_largest_objects_and_formulas_fit_a_request() {
     let formulas = [formula.as_str(); MAX_FORMULAS];
     let vm = Input::update(&vm, &vm, project.clone());
     let image = Input::update(&debian, &debian, project);
-    let env = LimitedKind::Image.view();
     assert!(c.evaluate(VM, &formulas, &vm).await.is_ok());
-    assert!(c.evaluate(env, &formulas, &image).await.is_ok());
+    assert!(
+        c.evaluate(LimitedKind::Image, &formulas, &image)
+            .await
+            .is_ok()
+    );
     let largest = p.bodies().iter().map(String::len).max().unwrap();
     assert!(largest > 90 * 1024, "{largest}");
 }
