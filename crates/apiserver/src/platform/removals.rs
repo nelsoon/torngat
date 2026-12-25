@@ -45,6 +45,7 @@ use torngat_api::node::{
     FORCE_WAIT_DEFAULT_SECONDS, ForceRemoveRole, ForgetMember, MemberState, MembershipReport, Node,
     RemovalHolder, Role, RoleRemoval, RoleRemovalList, WithdrawForce,
 };
+use torngat_iam::Principal;
 use torngat_members::cleared::How;
 use torngat_members::removal::Removal;
 use torngat_members::{Author, MemberError, Members, removal};
