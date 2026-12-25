@@ -138,10 +138,10 @@ const KNOWN: &[&str] = &[
     // holds (`Authorized::operate`; the proof is made nowhere else, below).
     "platform/renewal_tokens.rs post_node: renewal_token",
     "platform/settings.rs put_level: set_level_hold",
-    // Not proved yet (#556): the other named operations.
-    "platform/members.rs mark_removing: member_mark_removing",
     "platform/members.rs renew: member_renew",
     "platform/removals.rs end: member_end_wait",
+    // Not proved yet (#556): the other named operations.
+    "platform/members.rs mark_removing: member_mark_removing",
 ];
 
 /// The proof that a named operation of the controller program is given is the request's own: no
@@ -157,7 +157,13 @@ fn a_proof_for_an_operation_is_made_from_the_decision_only() {
         // By another name.
         let mut taken = code.split(';').filter(|s| s.contains("use torngat_seam"));
         assert!(!taken.any(|s| s.contains("Proof")), "{file}");
-        for call in ["seam.renewal_token(", "seam.set_level_hold("] {
+        for call in [
+            "renewal_token",
+            "set_level_hold",
+            "member_renew",
+            "member_end_wait",
+        ] {
+            let call = &format!("seam.{call}(");
             for (at, _) in code.match_indices(call) {
                 let before = code[..at].trim_end_matches("st.").trim_end();
                 let given = code[at..].split(';').next().unwrap();
@@ -168,7 +174,7 @@ fn a_proof_for_an_operation_is_made_from_the_decision_only() {
         }
     });
     assert_eq!(found, ["auth/proof.rs operate"]);
-    assert_eq!(asked, 2);
+    assert_eq!(asked, 4);
 }
 
 /// What a request writes without the proof follows its first commit: in each function that goes on
@@ -202,6 +208,50 @@ fn a_second_write_follows_its_first_commit() {
             "platform/volume_types.rs delete_type_then",
             "storage.rs create_requested",
             "tenancy/delete.rs delete",
+        ]
+    );
+}
+
+/// `Node.Remove` takes no proof, for good (#556): it ends what a commit that had it began. Nothing
+/// else asks for it, and that commit is made first: the node decommissioned, or, where only the
+/// identity is left, the delete of the absent record. When it fails nothing goes on.
+#[test]
+fn nothing_removes_a_node_before_a_proved_commit() {
+    let mut asked = Vec::new();
+    each_file(|file, code| {
+        for call in [".remove_node(", "finish_removal("] {
+            for (at, _) in code.match_indices(call) {
+                if code[..at].ends_with("fn ") {
+                    continue;
+                }
+                let by = function(code, at);
+                asked.push(format!("{file} {by}: {call}"));
+                if by != "remove_node" {
+                    continue;
+                }
+                let mut rest = &code[code[..at].rfind("fn ").unwrap()..at];
+                for step in [
+                    "let first = if let Some(c) = &cur {",
+                    "by.put(",
+                    "} else {",
+                    "by.delete(key.clone(), Precondition::Absent)",
+                    "first.map_err(",
+                    "})?;",
+                    "by.finishing()",
+                ] {
+                    let found = rest.split_once(step);
+                    assert!(found.is_some(), "no {step:?} in its place");
+                    rest = found.unwrap().1;
+                }
+            }
+        }
+    });
+    asked.sort();
+    assert_eq!(
+        asked,
+        [
+            "platform/nodes.rs finish_removal: .remove_node(",
+            "platform/nodes.rs remove_node: finish_removal(",
         ]
     );
 }
@@ -468,7 +518,10 @@ mod stored {
             let count = answers.len();
             let left = std::sync::Mutex::new(answers.into_iter());
             let next = |_| std::future::ready(left.lock().unwrap().next().unwrap());
-            let done = by.operate(next).await;
+            let done = by
+                .operate(next)
+                .await
+                .and_then(|r| r.map_err(ApiError::from));
             (done, count - left.into_inner().unwrap().len())
         };
         let lost = Err(OpError::Store(StoreError::Unavailable));
@@ -547,7 +600,7 @@ mod stored {
                 std::future::ready(Ok::<_, torngat_seam::OpError>(()))
             };
             for _ in 0..2 {
-                let done = by.operate(ask).await;
+                let done = by.operate(ask).await.map(Result::unwrap);
                 let told = done.map_err(|e| e.says_nothing_was_done());
                 assert_eq!(told, if asks == 0 { Err(true) } else { Ok(()) });
             }

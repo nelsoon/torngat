@@ -1447,7 +1447,13 @@ impl Renewal {
     async fn renew(
         &self,
     ) -> Result<(NodeId, torngat_members::Record), torngat_members::MemberError> {
-        torngat_members::renew(self.leader.store(), &name("s2"), OffsetDateTime::now_utc()).await
+        torngat_members::renew(
+            self.leader.store(),
+            &name("s2"),
+            OffsetDateTime::now_utc(),
+            &[],
+        )
+        .await
     }
 
     /// After a renewal of member `old`: it ends `removed`, the node is member `new` (its section

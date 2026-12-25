@@ -210,7 +210,7 @@ service Operations {
   rpc BackupMake(BackupRequest) returns (stream BackupPart);
   rpc MembersCreate(MemberCreateRequest) returns (MemberIdAnswer);
   rpc MembersMarkRemoving(MemberKindRequest) returns (MemberRecordAnswer);
-  rpc MembersRenew(NodeRequest) returns (MemberRenewAnswer);
+  rpc MembersRenew(MemberRenewRequest) returns (MemberRenewAnswer);
   rpc MembersSetAddress(MemberAddressRequest) returns (MemberRecordAnswer);
   rpc MembersMakeController(MemberRequest) returns (MemberRecordAnswer);
   rpc MembersEndWait(MemberEndWaitRequest) returns (MemberEndWaitAnswer);
@@ -727,7 +727,8 @@ message OpFailure {
     string internal = 13;
     string lost = 14;
     // What the request was decided from (`Proof`) is not as it was read: nothing was
-    // written, and the serving program decides the request again.
+    // written, but for a report time that `MembersEndWait` may have cleared before, and the serving
+    // program decides the request again.
     Unit proof_moved = 15;
   }
 }
@@ -1170,6 +1171,11 @@ message MemberRequest {
   uint64 id = 1;
 }
 
+message MemberRenewRequest {
+  string node = 1;
+  Proof proof = 2;
+}
+
 message MemberEndWaitRequest {
   string node = 1;
   uint64 id = 2;
@@ -1181,6 +1187,9 @@ message MemberEndWaitRequest {
   bool drop_report_time = 6;
   // Who asked it, if not a key. Never with `by_sha256`.
   optional PersonAuthor by_person = 7;
+  // Of both its writes: the report time cleared, and the mark. `OpFailure.proof_moved` after the
+  // first leaves the time cleared and no mark.
+  Proof proof = 8;
 }
 
 // A person who signed in (`torngat_members::Person`).

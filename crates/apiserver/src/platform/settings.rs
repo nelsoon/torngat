@@ -383,5 +383,5 @@ pub async fn put_level(
 ) -> Result<Json<LevelSettings>, ApiError> {
     let req = body(b)?;
     let ask = |proof| st.seam.set_level_hold(req.hold, proof);
-    Ok(level_answer(by.operate(ask).await?))
+    Ok(level_answer(by.operate(ask).await??))
 }

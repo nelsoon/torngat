@@ -1648,7 +1648,7 @@ async fn a_node_is_made_a_member_only_once_its_removals_are_cleared() {
     let s = leader.store();
     let node = &c.creds[&2].node;
     // A renewal: the record marked removing, then removed by the reconciler.
-    torngat_members::renew(s, node, OffsetDateTime::now_utc())
+    torngat_members::renew(s, node, OffsetDateTime::now_utc(), &[])
         .await
         .unwrap();
     reconcile_until(s, 2, MemberState::Removed).await;

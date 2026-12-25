@@ -14,3 +14,4 @@
 10 9e6ca6a8e3019e2debc0b7346a9c88aeac4dc2fbdeec82296edf150aa1e18902 number raised: the customers' API and the operators' API as callers, each with its own calls, and the operators' API as a server role (#571)
 11 1f3cd20c412254ee26498d75d724b4f831577fbb30db50b77e1579fdbaea0456 number raised: Describe gives this controller's own peer address, where the serving program opens the operators' listener (#571)
 12 84bbc1cd1f1e70ad1a9e2afa4b6bc419baa129104907ec501d9bc3e6a2e100ac number raised: what a request was decided from in Node.RenewalToken and Level.Hold, which write only while it holds, and the failure that says it changed (#556 R3-5e)
+13 940af28a88a5dcf726b703e42bfe3a77e7cc6684bdf945b1a5d677eee1d12cbc number raised: what a request was decided from in Members.Renew, which has a request of its own, and in Members.EndWait (#556 R3-5e)

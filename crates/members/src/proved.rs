@@ -16,18 +16,19 @@ pub enum PutError {
     Store(StoreError),
 }
 
-/// Puts `value` over what `key` held at the revision `read`, while each condition of `proof` holds,
-/// in one write.
+/// Puts `value` over what `key` held at the revision `read` (`None`: where there was nothing), while
+/// each condition of `proof` holds, in one write.
 pub async fn put(
     store: &Store,
     key: Key,
     value: Vec<u8>,
-    read: u64,
+    read: Option<u64>,
     proof: &[Condition],
 ) -> Result<(), PutError> {
-    let as_read = Condition::Revision {
-        key: key.clone(),
-        revision: read,
+    let at = key.clone();
+    let as_read = match read {
+        Some(revision) => Condition::Revision { key: at, revision },
+        None => Condition::Absent { key: at },
     };
     let conditions = [as_read].into_iter().chain(proof.iter().cloned()).collect();
     let txn = Transaction::new(conditions, vec![Operation::Put { key, value }]);

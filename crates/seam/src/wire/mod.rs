@@ -658,6 +658,7 @@ fn member_to_wire(e: MemberError) -> v1::op_failure::Kind {
         }),
         MemberError::NoRemovalRecord(role) => M::NoRemovalRecord(role),
         MemberError::Store(e) => return Kind::Store(e.to_wire()),
+        MemberError::ProofMoved => return Kind::ProofMoved(v1::Unit {}),
         e @ (MemberError::Format { .. }
         | MemberError::Duplicate(_)
         | MemberError::NoPeerAddress

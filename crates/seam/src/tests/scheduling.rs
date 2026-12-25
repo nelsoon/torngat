@@ -1054,7 +1054,10 @@ pub(super) async fn every_operation(seam: &Seam, source: &Counted) -> Vec<(&'sta
             "member_mark_removing",
             text(seam.member_mark_removing(9, MemberKind::NonVoting).await),
         ),
-        ("member_renew", text(seam.member_renew(&name()).await)),
+        (
+            "member_renew",
+            text(seam.member_renew(&name(), crate::Proof::default()).await),
+        ),
         (
             "member_set_address",
             text(seam.member_set_address(9, addr).await),
@@ -1065,7 +1068,10 @@ pub(super) async fn every_operation(seam: &Seam, source: &Counted) -> Vec<(&'sta
         ),
         (
             "member_end_wait",
-            text(seam.member_end_wait(&name(), 9, ending).await),
+            text(
+                seam.member_end_wait(&name(), 9, ending, crate::Proof::default())
+                    .await,
+            ),
         ),
         (
             "replace_admin_keys",

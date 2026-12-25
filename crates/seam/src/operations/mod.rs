@@ -20,8 +20,8 @@
 //!   keys ([`AdminKeys`]);
 //! - `Level.Hold` ([`set_level_hold`]).
 //!
-//! `Node.RenewalToken` and `Level.Hold` are asked with what the request was decided from ([`Proof`],
-//! #556) and write only while it holds.
+//! `Node.RenewalToken`, `Level.Hold`, `Members.Renew` and `Members.EndWait` are asked with what the
+//! request was decided from ([`Proof`], #556) and write only while it holds.
 //!
 //! The operations that sign ([`Operations`]) are implemented in `torngat_controller`, which holds
 //! the CA: `Node.RenewCertificate` and `Member.FirstCertificates` (S2-3a-1), and the join's five,
@@ -150,7 +150,8 @@ pub enum OpError {
     #[error("{0}")]
     Lost(String),
     /// What the caller's request was decided from ([`Proof`]) is not as it was read: definite,
-    /// nothing was written. The caller decides the request again.
+    /// nothing was written, but for a report time that `Members.EndWait` may have cleared before
+    /// ([`end_member_wait`]). The caller decides the request again.
     #[error("what the request was decided from changed: send it again")]
     ProofMoved,
 }
@@ -179,6 +180,7 @@ impl From<torngat_members::MemberError> for OpError {
     fn from(e: torngat_members::MemberError) -> Self {
         match e {
             torngat_members::MemberError::Store(e) => OpError::Store(e),
+            torngat_members::MemberError::ProofMoved => OpError::ProofMoved,
             e if e.is_refusal() => OpError::Member(e),
             e => OpError::Internal(e.to_string()),
         }

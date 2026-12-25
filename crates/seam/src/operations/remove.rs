@@ -38,6 +38,10 @@ impl Keys {
 /// the node ([`crate::on_node`]). A node that has neither a record nor an identity is removed
 /// already: nothing is written.
 ///
+/// It takes no proof of its caller's decision, for good (#556): it ends what a proved commit of the
+/// API began, the mark of the node as decommissioned, or, where only its identity is left, the delete
+/// of the absent record. Stopped by a right lost in between it would leave the node half removed.
+///
 /// Not covered (S2-N7, Q330 a): the serving program writes the records `on_node` reads, and the
 /// node's record itself, so it can make a node look empty and decommissioned, then ask.
 pub async fn remove_node(store: &Store, own: Option<&Name>, n: &Name) -> Result<(), OpError> {

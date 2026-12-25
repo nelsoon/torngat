@@ -69,7 +69,7 @@ pub async fn set_renewal_token(
     // On the identity read: a node removed meanwhile gets no token, and one renewed meanwhile
     // keeps its new expiry.
     let value = serde_json::to_vec(&ident)?;
-    match proved::put(store, at, value, iv.revision, proof.conditions()).await {
+    match proved::put(store, at, value, Some(iv.revision), proof.conditions()).await {
         Ok(()) => {
             tracing::info!(node = %node, %expire_time, replaced, "renewal token recorded");
             Ok(replaced)

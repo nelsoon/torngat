@@ -80,8 +80,10 @@ use time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_api::node::{MemberKind, MemberState, MemberStatus};
 use torngat_store::{
-    Key, KeyError, Kv, NodeId, Precondition, Prefix, Store, StoreError, Versioned,
+    Condition, Key, KeyError, Kv, NodeId, Precondition, Prefix, Store, StoreError, Versioned,
 };
+
+use crate::proved::PutError;
 
 /// The format version of both values.
 pub const VERSION: u32 = 1;
@@ -403,6 +405,10 @@ pub enum MemberError {
     /// Other writers kept changing the records.
     #[error("the member records kept changing: try again")]
     Contended,
+    /// What the request for the change was decided from ([`proved`]) changed: the write that rested
+    /// on it was not made.
+    #[error("what the request was decided from changed")]
+    ProofMoved,
     /// The member's peer address cannot change in its state ([`Record::address_may_change`]).
     #[error(
         "the peer address of member {id} cannot change: it is {state:?}, and an address is \
@@ -555,6 +561,7 @@ impl MemberError {
             | Self::Restore(_)
             | Self::Recover(_)
             | Self::Key(_)
+            | Self::ProofMoved
             | Self::Store(_) => false,
         }
     }
@@ -594,6 +601,7 @@ impl MemberError {
             | Self::Restore(_)
             | Self::Recover(_)
             | Self::Key(_)
+            | Self::ProofMoved
             | Self::Store(_) => false,
         }
     }
@@ -1073,7 +1081,7 @@ pub async fn set_state(
     to: MemberState,
     now: OffsetDateTime,
 ) -> Result<Record, MemberError> {
-    change_state(store, id, None, from, to, now).await
+    change_state(store, id, None, from, to, now, &[]).await
 }
 
 /// [`set_state`] for a record of `kind` only: one whose kind changed since it was read (a standby
@@ -1087,7 +1095,7 @@ pub async fn set_state_of(
     to: MemberState,
     now: OffsetDateTime,
 ) -> Result<Record, MemberError> {
-    change_state(store, id, Some(kind), from, to, now).await
+    change_state(store, id, Some(kind), from, to, now, &[]).await
 }
 
 async fn change_state(
@@ -1097,6 +1105,7 @@ async fn change_state(
     from: &[MemberState],
     to: MemberState,
     now: OffsetDateTime,
+    proof: &[Condition],
 ) -> Result<Record, MemberError> {
     let key = record_key(id)?;
     for _ in 0..ATTEMPTS {
@@ -1111,13 +1120,11 @@ async fn change_state(
         r.state = to;
         r.since = now;
         let value = encode(&r).map_err(format_error(key.as_str()))?;
-        match store
-            .put(key.clone(), value, Precondition::Revision(v.revision))
-            .await
-        {
-            Ok(_) => return Ok(r),
-            Err(StoreError::PreconditionFailed { .. }) => continue,
-            Err(e) => return Err(e.into()),
+        match proved::put(store, key.clone(), value, Some(v.revision), proof).await {
+            Ok(()) => return Ok(r),
+            Err(PutError::Changed) => {}
+            Err(PutError::ProofMoved) => return Err(MemberError::ProofMoved),
+            Err(PutError::Store(e)) => return Err(e.into()),
         }
     }
     Err(MemberError::Contended)
@@ -1396,10 +1403,12 @@ pub async fn restore(
 /// node with no record that is not removed ([`MemberError::NotMember`]), a controller
 /// ([`MemberError::Controller`]), and a record already `removing` ([`MemberError::State`]). The
 /// record's id and the record as written. Whether the node holds the role is the caller's check.
+/// Written while `proof`, what the request was decided from, holds ([`MemberError::ProofMoved`]).
 pub async fn renew(
     store: &Store,
     node: &Name,
     now: OffsetDateTime,
+    proof: &[Condition],
 ) -> Result<(NodeId, Record), MemberError> {
     let members = read(store).await?;
     let Some((id, _, r)) = members.current(node)? else {
@@ -1411,15 +1420,9 @@ pub async fn renew(
     if r.state == MemberState::Removing {
         return Err(MemberError::State { id, state: r.state });
     }
-    let r = set_state_of(
-        store,
-        id,
-        MemberKind::NonVoting,
-        &[r.state],
-        MemberState::Removing,
-        now,
-    )
-    .await?;
+    let standby = Some(MemberKind::NonVoting);
+    let to = MemberState::Removing;
+    let r = change_state(store, id, standby, &[r.state], to, now, proof).await?;
     Ok((id, r))
 }
 
