@@ -7,12 +7,14 @@ use std::sync::Arc;
 
 use tokio::sync::{Semaphore, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::Status;
+use tonic::{Response, Status, Streaming};
 use torngat_proto::seam::{REPLACED, v1};
 use uuid::Uuid;
 
 use super::{Client, StoreError};
+use crate::SchedulerStatusHandle;
 use crate::relay::{BootRelay, IN_FLIGHT, RelayFailure, proved_to_wire};
+use crate::scheduler_state::{SAID_AGAIN, SAID_EVERY};
 use crate::wire::Wire;
 
 /// How a relay or state call ended without a fault (#144 S2-6b).
@@ -160,26 +162,53 @@ impl Client {
                 }
             }
         });
-        let ended = async {
-            let mut answers = self
-                .0
-                .serving
-                .clone()
-                .state(ReceiverStream::new(rx))
-                .await
-                .map_err(|s| self.lost(&s))?
-                .into_inner();
-            loop {
-                // The server sends nothing on it: only its end counts.
-                match answers.message().await {
-                    Ok(Some(_)) => {}
-                    Ok(None) => return Ok(Ended::Closed),
-                    Err(s) => return ended(self, &s),
-                }
-            }
-        }
-        .await;
+        let mut rpc = self.0.serving.clone();
+        let ended = self.state_ends(rpc.state(ReceiverStream::new(rx))).await;
         forward.abort();
         ended
+    }
+
+    /// Says the scheduler's state (`Scheduling.State`, protocol 16, the scheduling caller's): the one
+    /// `state` holds now, then each change, the changes within [`SAID_EVERY`] coalesced, and without
+    /// one the same again every [`SAID_AGAIN`] (the server drops one that fails its checks), until the
+    /// call ends, as [`Client::report_serving`]'s does. A state this version does not know is not
+    /// sent. The controller program takes the end of the call for "no scheduling program".
+    pub async fn report_scheduler(
+        &self,
+        state: SchedulerStatusHandle,
+    ) -> Result<Ended, StoreError> {
+        let (tx, rx) = mpsc::channel(1);
+        // Ended with this call, also when its caller drops it.
+        let mut forward = tokio::task::JoinSet::new();
+        forward.spawn(async move {
+            let mut changes = state.changes();
+            loop {
+                let now = changes.borrow_and_update().clone().to_wire();
+                if now.state.is_some() && tx.send(now).await.is_err() {
+                    return;
+                }
+                tokio::time::sleep(SAID_EVERY).await;
+                // Its sender is `state`, held here: it changed, or it is time to say it again.
+                let _ = tokio::time::timeout(SAID_AGAIN, changes.changed()).await;
+            }
+        });
+        let mut rpc = self.0.scheduling.clone();
+        self.state_ends(rpc.state(ReceiverStream::new(rx))).await
+    }
+
+    /// Waits for the end of the state call that `opened` opens.
+    async fn state_ends(
+        &self,
+        opened: impl Future<Output = Result<Response<Streaming<v1::StateAnswer>>, Status>>,
+    ) -> Result<Ended, StoreError> {
+        let mut answers = opened.await.map_err(|s| self.lost(&s))?.into_inner();
+        loop {
+            // The server sends nothing on it: only its end counts.
+            match answers.message().await {
+                Ok(Some(_)) => {}
+                Ok(None) => return Ok(Ended::Closed),
+                Err(s) => return ended(self, &s),
+            }
+        }
     }
 }

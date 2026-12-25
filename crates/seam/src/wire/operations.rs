@@ -10,6 +10,7 @@
 use std::net::SocketAddr;
 
 use time::OffsetDateTime;
+use torngat_api::node::SchedulerStatus;
 use torngat_api::{Name, Scope};
 use torngat_pki::{RenewalTokenRecord, ServerRole};
 use torngat_proto::seam::{MAX_BACKUP_CHUNK, v1};
@@ -491,6 +492,7 @@ answer!(bool => RenewalTokenAnswer, renewal_token_answer, Replaced);
 answer!(Certificate => CertificateAnswer, certificate_answer, Certificate);
 answer!(FirstCertificates => FirstCertificatesAnswer, first_certificates_answer, Certificates);
 answer!(Challenge => ChallengeAnswer, challenge_answer, Challenge);
+answer!(Option<SchedulerStatus> => SchedulerStateAnswer, scheduler_state_answer, State);
 
 /// `Volume.Key`'s answer: the writes it proposed (0, 1 or 2; any other count is refused) and the
 /// key (32 bytes), received whole as a `torngat_keys::Secret`, or the refusal.

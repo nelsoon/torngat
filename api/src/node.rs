@@ -3707,7 +3707,9 @@ mod tests {
     /// and its scheduling side, `sched.rs`, `torngatd`'s wiring in the serving program,
     /// `serve.rs`; since #144 S2-8a the liveness stream that carries it from the
     /// scheduling program to the serving program, `crates/seam/src/heard/`, and its test server
-    /// in `crates/seam/src/testing.rs`), fills it in the API's answer and leaves it out of a node's report
+    /// in `crates/seam/src/testing.rs`; since #571 AS-3 the calls that take it from there to the
+    /// operators' API through the controller program: `scheduler_state.rs`, the client's
+    /// `operations.rs` and `relay.rs`, and `wire/operations.rs`, in `crates/seam/src`), fills it in the API's answer and leaves it out of a node's report
     /// (the agent's, and the controller's reading of one) names it. A source check over `api/src` and `crates/` (a signal, not a proof: a name built
     /// from parts would pass it); a new use fails here and needs a change to the
     /// **`status.scheduler`** entry of `docs/SECURITY-NOTES.md`.
@@ -3767,11 +3769,15 @@ mod tests {
             "crates/controller/src/sched.rs",
             "crates/controller/src/scheduler/view.rs",
             "crates/controller/src/service.rs",
+            "crates/seam/src/client/operations.rs",
+            "crates/seam/src/client/relay.rs",
             "crates/seam/src/heard/client.rs",
             "crates/seam/src/heard/mod.rs",
             "crates/seam/src/heard/server.rs",
             "crates/seam/src/lib.rs",
+            "crates/seam/src/scheduler_state.rs",
             "crates/seam/src/testing.rs",
+            "crates/seam/src/wire/operations.rs",
             "crates/torngatd/src/serve.rs",
         ];
         assert_eq!(

@@ -228,6 +228,11 @@ service Operations {
   // stops when its caller goes away. `failed`: `not_leader` on a replica that does not lead,
   // `unavailable` while too many are kept or asked for.
   rpc UidNew(UidNewRequest) returns (UidNewAnswer);
+  // The scheduler's state on this controller (protocol 16, #571 AS-3), from memory: what the
+  // scheduling program last said (`service Scheduling`); `none` on a controller that does not lead,
+  // and until the scheduling program said something; `paused { scheduler_not_running }` on a leader
+  // that has had no scheduling program for 5 s, since when. Reads and writes no record.
+  rpc SchedulerState(SchedulerStateRequest) returns (SchedulerStateAnswer);
 }
 
 // `Node.ProveBoot` (protocol 6, #144 S2-6b), the boot proof's relay: the serving caller only, a
@@ -265,6 +270,19 @@ service Relay {
 // (with no status when the server stops). The relay's calls end the same ways.
 service Serving {
   rpc State(stream ServingState) returns (stream StateAnswer);
+}
+
+// The scheduler's state (protocol 16, #571 AS-3, owner's decision Q570 a): the scheduling caller
+// only. The scheduling program opens the call and sends its scheduler's state, then each change of
+// it; the controller program keeps the last in memory and answers it to who asks
+// (`Operations.SchedulerState`). Display only. The end of the call, however it ends, is "no
+// scheduling program". One at a time on a socket and one per connection, bounded, replaced and
+// ended as `Serving.State`. The server takes at most one state every 50 ms: the next waits unread.
+// One that fails its checks (left unset; a pause's reason that is not a lowercase token of at most
+// 64 characters, its time before the Unix epoch or more than 5 s ahead of the controller program's
+// clock) is dropped and the call goes on.
+service Scheduling {
+  rpc State(stream SchedulerState) returns (stream StateAnswer);
 }
 
 // A variant without data.
@@ -1167,8 +1185,34 @@ message ServingState {
   bool serving = 1;
 }
 
-// Never sent: the answer stream of `Serving.State` only ends.
+// Never sent: the answer stream of `Serving.State` and of `Scheduling.State` only ends.
 message StateAnswer {}
+
+// The scheduler's state, as the API shows it (`status.scheduler`): display only.
+message SchedulerState {
+  oneof state {
+    // Nothing to show: this scheduler does not lead.
+    Unit none = 1;
+    Unit placing = 2;
+    SchedulerPaused paused = 3;
+  }
+}
+
+message SchedulerPaused {
+  // A lowercase token of at most 64 characters (`waiting_for_nodes`, `store_unanswered`).
+  string reason = 1;
+  // Since when, on the wall clock: milliseconds since the Unix epoch, not negative.
+  int64 since_unix_ms = 2;
+}
+
+message SchedulerStateRequest {}
+
+message SchedulerStateAnswer {
+  oneof answer {
+    SchedulerState state = 1;
+    OpFailure failed = 2;
+  }
+}
 
 // ---- Member records, administrator keys and the level (#144 S2-3c, on the wire since S2-5d) ----
 

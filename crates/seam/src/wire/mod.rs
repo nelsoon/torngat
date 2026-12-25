@@ -49,7 +49,7 @@ pub(crate) fn refused(what: impl Into<String>) -> WireError {
 }
 
 /// A `oneof` left unset: unknown to this version, or not sent.
-fn unknown(what: &str) -> WireError {
+pub(crate) fn unknown(what: &str) -> WireError {
     refused(format!("{what} of a kind this version does not know"))
 }
 

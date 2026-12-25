@@ -228,6 +228,13 @@ pub fn instant(stamp: u64) -> Option<Instant> {
     }
 }
 
+/// A pause's time as a stream carries it: milliseconds since the Unix epoch, 0 for none.
+pub(crate) fn unix_ms(since: Option<OffsetDateTime>) -> i64 {
+    since.map_or(0, |t| {
+        i64::try_from(t.unix_timestamp_nanos() / 1_000_000).unwrap_or(i64::MAX)
+    })
+}
+
 /// The scheduler's state as the stream carries it: `None` for a state this release does not
 /// send (a later release's `unknown`).
 fn to_wire(status: Option<&SchedulerStatus>) -> Option<v1::State> {
@@ -238,9 +245,7 @@ fn to_wire(status: Option<&SchedulerStatus>) -> Option<v1::State> {
             SchedulerRunState::Placing => State::Placing(v1::Unit {}),
             SchedulerRunState::Paused => State::Paused(v1::Paused {
                 reason: s.reason.clone().unwrap_or_default(),
-                since_unix_ms: s.since.map_or(0, |t| {
-                    i64::try_from(t.unix_timestamp_nanos() / 1_000_000).unwrap_or(i64::MAX)
-                }),
+                since_unix_ms: unix_ms(s.since),
             }),
             SchedulerRunState::Unknown => return None,
         },
@@ -259,11 +264,41 @@ pub enum Unchecked {
     Since,
 }
 
+/// A pause another program says, checked at `now` (the reader's wall clock): its reason is a
+/// lowercase token (`a` to `z`, `0` to `9`, `_`) of 1 to [`MAX_REASON`] characters, and its time is
+/// not before the Unix epoch (an earlier year may not be written in the API's format) nor more than
+/// [`SINCE_AHEAD`] ahead of `now`.
+pub(crate) fn paused(
+    reason: String,
+    since_unix_ms: i64,
+    now: OffsetDateTime,
+) -> Result<SchedulerStatus, Unchecked> {
+    let token = |r: &str| {
+        (1..=MAX_REASON).contains(&r.len())
+            && r.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    };
+    if !token(&reason) {
+        return Err(Unchecked::Reason);
+    }
+    if since_unix_ms < 0 {
+        return Err(Unchecked::Since);
+    }
+    let since = OffsetDateTime::from_unix_timestamp_nanos(i128::from(since_unix_ms) * 1_000_000)
+        .map_err(|_| Unchecked::Since)?;
+    if since > now + SINCE_AHEAD {
+        return Err(Unchecked::Since);
+    }
+    Ok(SchedulerStatus {
+        state: SchedulerRunState::Paused,
+        reason: Some(reason),
+        since: Some(since),
+    })
+}
+
 /// The state `state` from the scheduling program, checked as input from another program at `now`
-/// (the serving program's wall clock): a pause's reason is a lowercase token (`a` to `z`, `0` to
-/// `9`, `_`) of 1 to [`MAX_REASON`] characters, and its time is not before the Unix epoch (an
-/// earlier year may not be written in the API's format) nor more than [`SINCE_AHEAD`] ahead of
-/// `now`. `Ok(None)`: this scheduler does not lead.
+/// (the serving program's wall clock): a pause as [`paused`] says. `Ok(None)`: this scheduler does
+/// not lead.
 pub fn checked(
     state: v1::State,
     now: OffsetDateTime,
@@ -276,29 +311,6 @@ pub fn checked(
             reason: None,
             since: None,
         })),
-        State::Paused(p) => {
-            let token = |r: &str| {
-                (1..=MAX_REASON).contains(&r.len())
-                    && r.bytes()
-                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-            };
-            if !token(&p.reason) {
-                return Err(Unchecked::Reason);
-            }
-            if p.since_unix_ms < 0 {
-                return Err(Unchecked::Since);
-            }
-            let since =
-                OffsetDateTime::from_unix_timestamp_nanos(i128::from(p.since_unix_ms) * 1_000_000)
-                    .map_err(|_| Unchecked::Since)?;
-            if since > now + SINCE_AHEAD {
-                return Err(Unchecked::Since);
-            }
-            Ok(Some(SchedulerStatus {
-                state: SchedulerRunState::Paused,
-                reason: Some(p.reason),
-                since: Some(since),
-            }))
-        }
+        State::Paused(p) => paused(p.reason, p.since_unix_ms, now).map(Some),
     }
 }

@@ -181,6 +181,8 @@ struct With {
     ops: Option<Arc<Fake>>,
     /// A server of the scheduling caller (S2-5d-3), its handle given these answers.
     scheduling: Option<Arc<Questions>>,
+    /// What the server's handle knows of the scheduler's state (protocol 16).
+    says: Option<crate::SchedulerSays>,
     /// A server of a side of the API's caller (#571).
     api: Option<Caller>,
     /// The release `Describe` gives in place of this build's (protocol 6).
@@ -213,6 +215,9 @@ async fn serve(with: With) -> Served {
     };
     if let Some(caller) = with.api {
         seam = seam.of_caller(caller);
+    }
+    if let Some(says) = with.says {
+        seam = seam.with_scheduler_says(says);
     }
     if let Some(f) = with.ops {
         seam = seam
