@@ -2406,7 +2406,7 @@ mod tests {
                 let listed = suffix.is_empty() || needs.methods.iter().any(|(s, _)| s == suffix);
                 assert!(listed, "{r:?}: {suffix} is no method of it");
             }
-            if r.sides() != [Side::Tenant] {
+            if !r.sides().contains(&Side::Tenant) {
                 continue;
             }
             let read = r.verb == Verb::Get;
