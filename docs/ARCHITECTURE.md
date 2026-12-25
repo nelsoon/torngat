@@ -384,7 +384,10 @@ Only the API writes a type's record; the controller's passes read it, whether it
   removes no instance under a freeze (`crates/controller/src/deletes.rs`). A freeze can allow
   deletes (`deletes` in the record, changed in place by `PATCH`, which writes the state key again as
   the freeze did): the gate and the delete pass then let deletes through where every freeze over the
-  object says so.
+  object says so. At the level `changes` a freeze is not among the frozen scopes of the view and the
+  index, so the instances are placed and run and no node is told of it; the gate, the delete pass and
+  the clean-up of uploads read the record and treat it as one at `stopped`. A record that cannot be
+  read is `stopped`, with deletes refused (`Terms::UNREADABLE`).
 - When the agent cannot list what runs (systemd does not answer), any instance assigned to it may
   run: it starts none, and an instance that is to run keeps the state last told
   (`Runtime::unlisted_for`, `reconcile` in `crates/agent/src/lib.rs`). A stop that fails is reported

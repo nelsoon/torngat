@@ -93,19 +93,22 @@ torngat org constraints set acme --max-vcpus none
 
 ## When the operator froze it
 
-The platform's operator can **freeze** a project, or your whole organization: the instances in it are stopped, none starts
-and nothing can be changed until the operator lifts the freeze. The freeze deletes nothing. Your settings stay: the instances that
-should run start again by themselves then.
+The platform's operator can **freeze** a project, or your whole organization: nothing in it can be changed until the operator
+lifts the freeze, and, at the level `stopped`, the instances in it are stopped and none starts. The freeze deletes nothing.
+Your settings stay: the instances that should run start again by themselves then.
 
 - `GET /v1/orgs/{org}/freezes` lists the freezes on your organization and its projects: what is frozen (`project`; without
   it, the whole organization), since when (`time`), and the operator's `reason`. A freeze whose record is damaged has no
   `reason` and no `time`; it freezes all the same. The list is asked on the organization: with a role on one project alone
   you see in the `status.message` of its instances that it is frozen, and not why. Ask an administrator of your organization.
+- `level` says how far it goes. `stopped`: the instances are off. `changes`: they run, and one that should run is started, but
+  you cannot change, start or stop any. When both a project and its organization are frozen, the stricter one counts. The
+  operator can change the level.
 - `deletes` says whether you can delete what is in it: `refused`, or `allowed` when the operator lets you. With `allowed`,
   your people who may delete instances, volumes, images, networks and, in a frozen organization, projects can do so. **A
   deleted volume is erased for good.** Only what is frozen itself, the project or the organization, cannot be deleted. When
   both a project and its organization are frozen, both freezes must say `allowed`.
-- A frozen instance does not run, and its `status.message` says that the operator froze it. One that was running becomes
+- At `stopped`, a frozen instance does not run, and its `status.message` says that the operator froze it. One that was running becomes
   `stopped`; one that no node had yet waits in `pending`.
 - Every create, change and, unless `deletes` is `allowed`, delete in what is frozen is refused with
   `403 PERMISSION_DENIED`, a start of an instance, the parts of an image's upload, giving or taking away a role, and changing
@@ -118,7 +121,7 @@ should run start again by themselves then.
 - You can still sign in, read everything, and open the console of an instance. An administrator of a frozen organization can
   still **disable** an identity provider, for example when its signing key was stolen, but not enable it again before the
   lift.
-- An instance that was being deleted when the freeze came stays until the lift, or until the operator allows deletes, then
+- An instance that was being deleted when the freeze came is stopped, at both levels, and stays until the lift, or until the operator allows deletes, then
   goes by itself; its
   operation still says "waiting for the instance's node to stop it". A volume or an image
   that was being deleted is deleted.

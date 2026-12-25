@@ -1,7 +1,8 @@
 //! The operator's freeze of an organization or a project, end to end (#552 R3-12): the real
 //! agent's session against the real controller, with the fake runtime. A freeze stops what runs, a
 //! lift starts it again, and nothing under a freeze starts, whatever comes with it or while a pass
-//! is in flight. The freezes are records written by the test: nothing writes one yet.
+//! is in flight. One that refuses changes alone lets everything run. The freezes are records that
+//! the test writes itself.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -422,4 +423,59 @@ async fn an_instance_stopped_as_its_freeze_is_lifted_did_not_end() {
     let why = torngat_agent::runtime::COMPUTE_BEING_REMOVED;
     assert_eq!((now.0.as_str(), now.1.as_deref()), ("failed", Some(why)));
     p.e.store.shutdown().await.unwrap();
+}
+
+/// The record of a freeze at `level`, as the API writes it.
+fn record(level: &str) -> Vec<u8> {
+    let record = json!({
+        "v": 1, "uid": Uuid::now_v7(), "node_uid": Uuid::now_v7(), "level": level,
+        "deletes": "refused", "reason": "a test", "by": "admin:test",
+        "time": "2026-12-22T10:00:00Z", "changes": [],
+    });
+    serde_json::to_vec(&record).unwrap()
+}
+
+/// Under a freeze of changes alone an instance runs on, and a node started again, which has none
+/// running and is told nothing of that freeze, starts it. Made to stop, the freeze stops it; made
+/// to refuse changes alone again, it starts, as after a lift; damaged, it stops it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_freeze_of_changes_lets_an_instance_run() {
+    let e = env_with(Vec::new(), false, false).await;
+    let cfg = node_cfg(&e, "n1", "active").await;
+    let runtime = FakeRuntime::default();
+    let (key, uid, value) = placed(&project("web"), "vm");
+    put(&e, &key, value).await;
+    let web = freeze_key(&project("web"));
+    put(&e, &web, record("changes")).await;
+    let phase = async |want: &str| {
+        until(want, || async {
+            stored(&e, &key).await["status"]["phase"] == want
+        })
+        .await;
+    };
+    let s = session(cfg.clone(), &runtime);
+    phase("running").await;
+    s.abort();
+
+    // The node starts again.
+    let runtime = FakeRuntime::default();
+    let s = session(cfg, &runtime);
+    until("started again", || async { runtime.starts(uid) == 1 }).await;
+    phase("running").await;
+
+    for (value, runs) in [
+        (record("stopped"), false),
+        (record("changes"), true),
+        (b"damaged".to_vec(), false),
+    ] {
+        put(&e, &web, value).await;
+        phase(if runs { "running" } else { "stopped" }).await;
+        assert_eq!(runtime.running().await.contains(&uid), runs);
+        let message = &stored(&e, &key).await["status"]["message"];
+        assert_eq!(*message == FROZEN, !runs, "{message}");
+    }
+    assert_eq!(runtime.starts(uid), 2);
+    assert!(!s.is_finished());
+    s.abort();
+    e.store.shutdown().await.unwrap();
 }

@@ -24,6 +24,7 @@ use crate::{ApiError, AppState};
 fn terms(t: Terms) -> FreezeTerms {
     FreezeTerms {
         level: match t.level {
+            Level::Changes => FreezeLevel::Changes,
             Level::Stopped => FreezeLevel::Stopped,
         },
         deletes: match t.deletes {
@@ -63,13 +64,14 @@ pub(crate) fn shown(
         Scope::Project { org, project } => (org, Some(project)),
         Scope::Platform => return Err(ApiError::Internal("the platform has no freeze".into())),
     };
+    let now = terms(hold.as_ref().map_or(Terms::UNREADABLE, Hold::terms));
     let mut freeze = Freeze {
         organization,
         project,
         uid: None,
         object_uid: None,
-        level: FreezeLevel::Stopped,
-        deletes: FreezeDeletes::Refused,
+        level: now.level,
+        deletes: now.deletes,
         reason: None,
         note: None,
         by: None,
@@ -77,16 +79,13 @@ pub(crate) fn shown(
         changes: Vec::new(),
         etag: None,
         lifted: None,
-        enforced: FreezeDeletes::Refused.enforced().map(Into::into).into(),
+        enforced: now.enforced().map(Into::into).into(),
         not_enforced_yet: NOT_ENFORCED_YET.map(Into::into).into(),
         instances: None,
     };
     if let Some(h) = hold {
         freeze.uid = Some(h.uid);
         freeze.object_uid = Some(h.node_uid);
-        let now = terms(h.terms());
-        (freeze.level, freeze.deletes) = (now.level, now.deletes);
-        freeze.enforced = now.deletes.enforced().map(Into::into).into();
         freeze.changes = changes(&h);
         freeze.etag = h.lifted.is_none().then(|| etag(st.cluster, at));
         freeze.reason = Some(h.reason);

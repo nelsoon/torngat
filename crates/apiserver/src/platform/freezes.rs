@@ -8,7 +8,8 @@
 //!
 //! A change of what a freeze says is written the same way, on the condition that its record is the one
 //! that was read. So a delete let in while deletes were allowed is decided again when they are not
-//! any more, and is not written.
+//! any more, and is not written. A change of the level reaches the scheduler and the nodes as a freeze
+//! and a lift do, by the record itself.
 //!
 //! A lift removes the record that was read, whatever it holds and whatever became of what it froze:
 //! nothing may stay frozen for ever because a record is damaged, or names an object that is gone.
@@ -27,7 +28,9 @@ use torngat_api::freeze::{
 use torngat_api::tenancy::State as Life;
 use torngat_api::{Name, Scope};
 use torngat_iam::Principal;
-use torngat_seam::holds::{self, Change, Deletes, Hold, Level, Lifted, MAX_FREEZES, Note, VERSION};
+use torngat_seam::holds::{
+    self, Change, Deletes, Hold, Level, Lifted, MAX_FREEZES, Note, Terms, VERSION,
+};
 use torngat_store::{Condition, Key, KeyError, Operation, Prefix, StoreError, Versioned};
 use uuid::Uuid;
 
@@ -74,23 +77,41 @@ fn who(by: &Principal) -> String {
 /// The field `event` of every line of a freeze, of a change of it and of a lift, for an alert on it.
 const EVENT: &str = "operator_freeze";
 
-/// Logs a freeze of `of`, its change or its lift (`change`), as [`crate::tenancy::log_change`] does a
-/// write, but always as a warning: each is rare, and somebody should look. Never a reason or a note.
+/// The level and the deletes that `t` says, for the log.
+fn words(t: Terms) -> (&'static str, &'static str) {
+    let level = match t.level {
+        Level::Changes => "changes",
+        Level::Stopped => "stopped",
+    };
+    let deletes = match t.deletes {
+        Deletes::Refused => "refused",
+        Deletes::Allowed => "allowed",
+    };
+    (level, deletes)
+}
+
+/// Logs a freeze of `of`, its change or its lift (`change`), as [`crate::tenancy::log_change`] does
+/// a write, but always as a warning: each is rare, and somebody should look. `hold`: its record,
+/// with what it says now, if it can be read; `from`: what it said before a change. Never a reason or
+/// a note.
 fn log(
     by: &Principal,
     of: &Scope,
-    uid: Option<Uuid>,
+    hold: Option<&Hold>,
+    from: Option<Terms>,
     change: &str,
     done: &Result<u64, StoreError>,
 ) {
     let (object, by_name) = (path(of), by.name());
-    let uid = uid.map_or_else(|| "unreadable".to_owned(), |u| u.to_string());
+    let uid = hold.map_or_else(|| "unreadable".to_owned(), |h| h.uid.to_string());
+    let (level, deletes) = words(hold.map_or(Terms::UNREADABLE, Hold::terms));
+    let (from_level, from_deletes) = from.map(words).unzip();
     let known = match done {
         Ok(_) => "",
         Err(e) if changed_nothing(e) => return,
         Err(_) => "not known to be ",
     };
-    tracing::warn!(event = EVENT, %object, %uid, level = "stopped", %by_name,
+    tracing::warn!(event = EVENT, %object, %uid, level, deletes, from_level, from_deletes, %by_name,
         "freeze {known}{change}");
 }
 
@@ -250,6 +271,13 @@ fn deletes(asked: FreezeDeletes) -> Deletes {
     }
 }
 
+fn level(asked: FreezeLevel) -> Level {
+    match asked {
+        FreezeLevel::Changes => Level::Changes,
+        FreezeLevel::Stopped => Level::Stopped,
+    }
+}
+
 /// How long a freeze, or a change of one, is tried while others move the state key that it is written
 /// on. Whoever may change a role, a provider, a tag key, a tag, a deny rule or the project does, and
 /// that can be whom the freeze is for.
@@ -269,9 +297,7 @@ pub(crate) async fn create(
         v: VERSION,
         uid: Uuid::now_v7(),
         node_uid: uid,
-        level: match asked.level {
-            FreezeLevel::Stopped => Level::Stopped,
-        },
+        level: level(asked.level),
         deletes: deletes(asked.deletes),
         reason: asked.reason,
         by: who(by.principal()),
@@ -312,7 +338,7 @@ pub(crate) async fn create(
             Deletes::Refused => "made",
             Deletes::Allowed => "made, with deletes allowed",
         };
-        log(by.principal(), &of, Some(hold.uid), made, &done);
+        log(by.principal(), &of, Some(&hold), None, made, &done);
         if matches!(done, Err(StoreError::ConditionFailed { .. })) {
             if Instant::now() >= give_up {
                 return Err(changed(&of));
@@ -439,7 +465,8 @@ async fn change(
             sent.compare(&as_read(st, of.clone(), hold.clone(), v.revision).await?)?;
         }
         let from = hold.terms();
-        hold.deletes = deletes(asked.deletes);
+        hold.level = asked.level.map_or(from.level, level);
+        hold.deletes = asked.deletes.map_or(from.deletes, deletes);
         if hold.terms() == from {
             let note = note_of(st, Some(uid)).await?;
             return answer(st, of, hold, v.revision, note).await;
@@ -453,7 +480,7 @@ async fn change(
         };
         hold.changes.push(serde_json::to_value(entry)?);
         let recorded = hold.can_still_end();
-        if !recorded && hold.loosens(from) {
+        if !recorded && hold.terms().loosens(from) {
             return Err(ApiError::FailedPrecondition(format!(
                 "{what}: its freeze can only be made stricter now: it has had {MAX_CHANGES} changes, \
                  or fewer with long reasons. To go on, lift it and freeze {what} again: its \
@@ -482,11 +509,8 @@ async fn change(
         };
         let at = state.map(|(_, at)| at);
         let done = write_at(by, &of, at, Some(as_read), writes).await?;
-        let said = match hold.deletes {
-            Deletes::Refused => "changed: deletes refused",
-            Deletes::Allowed => "changed: deletes allowed",
-        };
-        log(by.principal(), &of, Some(uid), said, &done);
+        let was = Some(from);
+        log(by.principal(), &of, Some(&hold), was, "changed", &done);
         if matches!(done, Err(StoreError::ConditionFailed { .. })) {
             if Instant::now() >= give_up {
                 return Err(changed(&of));
@@ -595,7 +619,7 @@ async fn lift(
         let at = state.map(|s| s.revision);
         let done = write_at(by, &of, at, Some(as_read), writes).await?;
         let id = hold.as_ref().map(|h| h.uid);
-        log(by.principal(), &of, id, "lifted", &done);
+        log(by.principal(), &of, hold.as_ref(), None, "lifted", &done);
         if matches!(done, Err(StoreError::ConditionFailed { .. })) {
             continue;
         }

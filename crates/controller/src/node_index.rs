@@ -541,7 +541,7 @@ pub(crate) struct World {
     /// The removal records of `compute`, by key (`Err`: one that cannot be read, which tells its
     /// node nothing).
     removals: Table<RemovalRow>,
-    /// The organizations and projects frozen by the operator, by their records' keys: also by a
+    /// The organizations and projects stopped by the operator, by their records' keys: also by a
     /// record that does not decode.
     frozen: Frozen,
     /// The keys whose value does not decode, logged at that revision (see [`World::noted`]).
@@ -3391,7 +3391,14 @@ pub(crate) mod oracle {
         let every = keys::all_instances().map_err(|e| bad(&e))?;
         let freezes = Prefix::new("holds", ["orgs"]).map_err(|e| bad(&e))?;
         let (rows, _) = store.read_prefixes(&[every, freezes]).await?;
-        let frozen = |under: &str| rows.iter().any(|(k, _)| k.as_str() == under);
+        // Read here on its own, not by what the index reads it with.
+        let frozen = |under: &str| {
+            let of = rows.iter().find(|(k, _)| k.as_str() == under);
+            of.is_some_and(|(_, v)| match torngat_seam::holds::Hold::decode(&v.value) {
+                Ok(h) => h.level != torngat_seam::holds::Level::Changes,
+                Err(_) => true,
+            })
+        };
         let (mut orgs, mut projects) = (BTreeMap::new(), BTreeMap::new());
         for (key, v) in &rows {
             let segs: Vec<&str> = key.as_str().split('/').collect();

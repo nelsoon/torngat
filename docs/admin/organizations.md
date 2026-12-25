@@ -146,18 +146,28 @@ succeeded and that the caller's role went with the project: an `admin` of the or
 
 ## Freeze a customer
 
-A **freeze** stops the instances of a project, or of all projects of an organization, lets none start, and refuses every
-change that the customer asks for, until you lift it. For a customer that does not pay, or an abuse report, for example.
-A freeze deletes nothing: disks, addresses and settings stay, and a lift gives back what was. You can let the customer
-delete under a freeze.
+A **freeze** of a project, or of an organization with all its projects, refuses every change that the customer asks for,
+until you lift it. At its usual level it also stops the instances and lets none start. For a customer that does not pay, or
+an abuse report, for example. A freeze deletes nothing: disks, addresses and settings stay, and a lift gives back what was.
+You can let the customer delete under a freeze.
+
+| Level | The customer's changes | The instances | For |
+|---|---|---|---|
+| `stopped`, if you say nothing | refused | stopped; none starts | abuse, an attack from an instance, evidence to keep |
+| `changes` | refused | run on; those that should run are started | a late payment, a dispute: the service goes on, and nothing is added |
+
+**`changes` keeps no evidence.** The customer still works inside the instances, over the network and by their consoles, and
+can change or erase what is on their disks. If something must stay as it is, use `stopped`.
 
 ```sh
 torngat freeze project acme/web --reason "unpaid since May" --note "ticket 4711"
 torngat freeze org acme --reason "unpaid since May"
+torngat freeze project acme/web --level changes --reason "payment is late"
 
 torngat freeze list [--org acme] [--lifted]
 torngat freeze show acme/web
 torngat freeze change acme/web --deletes allowed --reason "ticket 4712"
+torngat freeze change acme/web --level stopped --reason "ticket 4713"
 
 torngat freeze lift acme/web --reason "paid"
 ```
@@ -166,7 +176,7 @@ torngat freeze lift acme/web --reason "paid"
   most 500 bytes. Put no secret in either.
 - Freezing asks you to type the name of the organization or project again. In a script, give it with `--confirm NAME` (a
   project's without its organization).
-- An instance is stopped as if its owner had stopped it: it is asked to shut down, and turned off if it does not. Its
+- At `stopped`, an instance is stopped as if its owner had stopped it: it is asked to shut down, and turned off if it does not. Its
   `power_state` stays as the customer set it. When the freeze is lifted, those that should run start again, without
   anybody asking.
 - **A freeze is made at once; the instances stop a little later.** The answer counts the instances that their nodes have
@@ -175,13 +185,19 @@ torngat freeze lift acme/web --reason "paid"
   cut off from the controllers keeps its instances running until it is back; so does a node that is not updated
   ([Updates and changes](changes.md)). If it must stop now, turn that node off.
 - A freeze of an organization is on all its projects, also on those made later. A project can have a freeze of its own at
-  the same time: it then stays frozen until both are lifted. A lift says so when another freeze is left.
-- A [restore](backup.md#restore) brings back the freezes of the backup's day, and loses later ones: compare them after it.
+  the same time: it then stays frozen until both are lifted, and the stricter level counts: with one at `changes` and one at
+  `stopped`, the instances are off. A lift says so when another freeze is left.
+- A [restore](backup.md#restore) brings back the freezes of the backup's day, at their level and `deletes` of then, and
+  loses later ones. Compare them after it, the level and `deletes` too, and set those right with `torngat freeze change`: a
+  freeze that you raised to `stopped` after the backup is at `changes` again, and its instances run.
 - An organization or a project that is being deleted cannot be frozen. One that is frozen is not deleted: lift the freeze
   first.
-- Removing a node, or its `compute` role, waits for the frozen instances on it. Lift the freeze, or force the removal.
+- Removing a node, or its `compute` role, waits for the frozen instances on it, at both levels, and the customer cannot stop
+  or delete them. Force the removal; or lift the freeze; or allow deletes, so that they can be deleted. The level `stopped`
+  alone does not help: the removal waits for instances that their owner wants running, also when a freeze stopped them.
 - There can be 6,000 freezes at a time. Freeze an organization rather than each of its projects.
-- Each freeze, each change of one and each lift is a line in the API server's log, with `operator_freeze`, what it is on, the freeze's id and
+- Each freeze, each change of one and each lift is a line in the API server's log, with `operator_freeze`, what it is on, the freeze's id, its
+  `level` and `deletes` (of a change also what they were, `from_level` and `from_deletes`) and
   the name of the administrator key. `torngat freeze list --lifted` shows those that were lifted, until the organization
   is deleted: they go with it, and so do your notes. A later version has an activity log that keeps this history.
 
@@ -191,9 +207,26 @@ given or taken away there either, and the
 limits of a frozen organization are not changed. Someone who must lose access at once is stopped at the customer's identity provider, or
 by disabling the provider.
 
+**The level `changes`.** The instances run as without a freeze: one whose process ended is started again, within about 10
+seconds, less often while it keeps ending; one that waits for a node is placed; one that was asked for just before the freeze
+is started. After a restart of a node, its instances start again. Only the customer's own changes are refused, and a stop or a
+start of an instance is one.
+
+- Change the level with `torngat freeze change ... --level stopped` or `--level changes`, with `--deletes` too if you want.
+  `stopped` asks you to type the name again, as it stops the customer's service; `--confirm NAME` gives it in a script.
+- **From `stopped` to `changes`, everything that should run starts at once**, as after a lift, unless another freeze stops it.
+- An instance that was being deleted when the freeze came is stopped, also at `changes`, and stays so until the lift or until
+  you allow deletes.
+- **A record that is damaged counts as `stopped`, with deletes refused, whatever it said before**: the instances under a
+  freeze at `changes` then go off. `torngat freeze list` shows it as `unreadable`. Lift it by the name of what it is on, then
+  freeze again with `--level changes`. The instances are off until the lift, and the customer can change things between the
+  two.
+- **Use `changes` only once every controller is updated.** One of an earlier version cannot read such a freeze and stops the
+  instances. Before you go back to an earlier version, lift these freezes or set them to `stopped`.
+
 **To delete under a freeze, allow deletes; do not lift it.** A lift starts everything that should run, at once: an abusive
 instance would run again until your delete stops it. With `torngat freeze change ... --deletes allowed`, or `--deletes
-allowed` when you freeze, the instances stay stopped and these can be deleted: instances, disks, images, networks and, when
+allowed` when you freeze, the freeze stays as it is and these can be deleted: instances, disks, images, networks and, when
 an organization is frozen, its projects. Everything else stays refused.
 
 - **A delete erases disks for good, and the evidence on them goes with it: that is why deletes are refused unless you
@@ -206,9 +239,9 @@ an organization is frozen, its projects. Everything else stays refused.
   that had begun goes on, also when you refuse deletes by the freeze of the project's organization.
 - **A deleted instance gives its addresses back, and another customer can get them.** Note them first if the case needs them.
 - A freeze keeps its changes, with who, when and why, in `changes` (`torngat freeze show`). The customer reads whether
-  deletes are allowed, not the reason of the change. A freeze takes 16 changes, fewer with long reasons. After that you can
-  still refuse deletes, but not allow them again: for that, lift the freeze and freeze again, and the instances start in
-  between. That last change is in the API server's log, with who and when, and not in `changes`; its reason is not kept. So
+  deletes are allowed and the level, not the reason of the change. A freeze takes 16 changes, fewer with long reasons. After
+  that you can still make it stricter (refuse deletes, or set `stopped`), but not loosen it, also not in one thing while the
+  other gets stricter: for that, lift the freeze and freeze again, and the instances start in between. That last change is in the API server's log, with who and when, and not in `changes`; its reason is not kept. So
   if the last of `changes` does not match what the freeze says, a later change is only in the log.
 - **Allow deletes only once every controller is updated.** One of an earlier version cannot read such a freeze: it still
   freezes, and refuses deletes and changes of the freeze.
@@ -227,10 +260,10 @@ an organization is frozen, its projects. Everything else stays refused.
 
 | Operation | Request |
 |---|---|
-| Freeze | `POST /v1/platform/freezes` with `{"organization": "acme", "project": "web", "level": "stopped", "deletes": "refused", "reason": "...", "note": "..."}`; without `project`, the whole organization; `deletes` is `refused` if you leave it out, or `allowed` |
+| Freeze | `POST /v1/platform/freezes` with `{"organization": "acme", "project": "web", "level": "stopped", "deletes": "refused", "reason": "...", "note": "..."}`; without `project`, the whole organization; `level` is `stopped` or `changes`; `deletes` is `refused` if you leave it out, or `allowed` |
 | List | `GET /v1/platform/freezes`, with `org`, `project` and `state` (`in_force`, `lifted`) if you want |
 | Read one in force | `GET /v1/platform/freezes/{id}` |
-| Change | `PATCH /v1/platform/freezes/{id}` with `{"deletes": "allowed", "reason": "..."}`, and the `etag` that you read if nobody may have changed it since. The freeze can be sent back as you read it, with only that changed: the rest must be as it is now, or the answer is `400`, which names the field. That can be `instances`, as nodes report: read again, or leave it out. `reason` is why you change it, and does not change the freeze's own. The permission is `platform.freezes.update` |
+| Change | `PATCH /v1/platform/freezes/{id}` with `{"level": "changes", "deletes": "allowed", "reason": "..."}`, `level` or `deletes` alone if the other stays, and the `etag` that you read if nobody may have changed it since. The freeze can be sent back as you read it, with only that changed: the rest must be as it is now, or the answer is `400`, which names the field. That can be `instances`, as nodes report: read again, or leave it out. `reason` is why you change it, and does not change the freeze's own. The permission is `platform.freezes.update` |
 | Lift | `POST /v1/platform/freezes/{id}:lift` with `{"reason": "..."}` |
 | Lift one whose record cannot be read, which has no id | `POST /v1/platform/freezes:lift` with `{"organization": "acme", "project": "web", "reason": "..."}` |
 | What the customer reads | `GET /v1/orgs/{org}/freezes` |
@@ -240,10 +273,10 @@ an organization is frozen, its projects. Everything else stays refused.
 | `200` to a freeze sent again | it was there already, with the same reason and note: nothing was made |
 | `409 ABORTED`, "changed: read it again" | nothing is frozen. If it came at once, the name is another project's now: look at that project before you send the freeze again, as it would go on it. If it came after about 30 seconds, the roles, the identity providers, the tag keys, the tags, the deny rules or the project were changed faster than the freeze could be written, which the people you freeze can do: send it again. Freezing the organization instead helps only against people whose roles are on the project alone, and stops all its projects |
 | no answer | the freeze can still be made, up to 30 seconds after you sent it: look at the list |
-| `409 ALREADY_EXISTS`, "is frozen already, by the freeze ..." | another freeze is on it, with another reason, note or `deletes`: change or lift that one |
+| `409 ALREADY_EXISTS`, "is frozen already, by the freeze ..." | another freeze is on it, with another reason, note, level or `deletes`: change or lift that one |
 | `409 ALREADY_EXISTS`, "by a record that cannot be read" | the stored record is damaged. It still freezes. `torngat freeze list` shows it as `unreadable`; lift it by the name of what it is on |
 | `409 ABORTED` to a change | the freeze changed since the `etag` that you sent: read it again. After about 30 seconds, "changed: read it again": the change was not made, for the reason above; send it again |
-| `400 FAILED_PRECONDITION`, "can only be made stricter now" | it has no room for more changes: it can refuse deletes, not allow them. Lift it and freeze again; the instances start in between |
+| `400 FAILED_PRECONDITION`, "can only be made stricter now" | it has no room for more changes: it can be made stricter, not looser. Lift it and freeze again; the instances start in between |
 | `400 FAILED_PRECONDITION`, "made for another object" | the freeze is of an earlier project of the name: lift it |
 | `400 FAILED_PRECONDITION`, "is being deleted" | it cannot be frozen any more |
 | `400 FAILED_PRECONDITION`, "is frozen by the freeze ...: lift it by that id" | `freezes:lift` is only for a record that cannot be read. This one can, and may be a later freeze than you mean: read it, then lift it by its id |

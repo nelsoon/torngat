@@ -8326,24 +8326,40 @@ async fn a_change_of_a_freeze_is_logged() {
     for deletes in ["allowed", "refused", "allowed"] {
         say(deletes).await;
     }
+    for level in ["changes", "stopped"] {
+        let to = json!({"level": level, "reason": "secret two"});
+        let (s, v) = call(&e.app, "PATCH", &one, Some(to), true).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    }
     let text = logs.text();
     let lines: Vec<_> = text
         .lines()
         .filter(|l| l.contains("operator_freeze"))
         .collect();
-    let said = [
-        "freeze made, with deletes allowed",
-        "freeze changed: deletes refused",
-        "freeze changed: deletes allowed",
+    let terms = [
+        ("stopped", "allowed"),
+        ("stopped", "refused"),
+        ("stopped", "allowed"),
+        ("changes", "allowed"),
+        ("stopped", "allowed"),
     ];
-    assert_eq!(lines.len(), said.len(), "{text}");
-    for (line, said) in lines.iter().zip(said) {
-        for part in [said, "WARN", "orgs/acme", uid, "by_name=test"] {
+    assert_eq!(lines.len(), terms.len(), "{text}");
+    for (i, (line, (level, deletes))) in lines.iter().zip(terms).enumerate() {
+        let now = format!(" level=\"{level}\" deletes=\"{deletes}\"");
+        let (said, from) = match i.checked_sub(1).map(|before| terms[before]) {
+            None => ("freeze made, with deletes allowed", String::new()),
+            Some((level, deletes)) => (
+                "freeze changed",
+                format!(" from_level=\"{level}\" from_deletes=\"{deletes}\""),
+            ),
+        };
+        for part in [said, "WARN", "orgs/acme", uid, "by_name=test", &now, &from] {
             assert!(line.contains(part), "{part}: {line}");
         }
+        assert_eq!(line.contains("from_"), i > 0, "{line}");
     }
     // The change that its history has no room for is in the log, which says that it is there alone.
-    for _ in 1..torngat_seam::holds::MAX_CHANGES / 2 {
+    for _ in 2..torngat_seam::holds::MAX_CHANGES / 2 {
         say("refused").await;
         say("allowed").await;
     }

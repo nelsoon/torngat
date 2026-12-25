@@ -180,7 +180,8 @@ enum Command {
     /// Projects of an organization
     #[command(subcommand)]
     Project(ProjectCmd),
-    /// Freezes of an organization or a project: its instances are stopped and none starts
+    /// Freezes of an organization or a project: its changes are refused, and its instances are stopped
+    /// unless the freeze lets them run
     #[command(subcommand)]
     Freeze(FreezeCmd),
     /// Identity providers of an organization, or of the platform (--platform), for signing in

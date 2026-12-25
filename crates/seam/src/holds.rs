@@ -1,21 +1,24 @@
 //! The operator's freeze of an organization or a project (#552 R3-12): a record of its own,
 //! `holds/orgs/<org>` or `holds/orgs/<org>/projects/<project>`, never a change of what the
-//! customer asked for. While the record is there, no instance under its scope is placed or
-//! started, and its node stops those that run; the API refuses the customer's changes, and an
-//! instance being deleted is not removed, unless the record allows deletes. Here, because the
-//! controller and the API server both name it; it is no part of the public API (`api/`).
+//! customer asked for. While the record is there, the API refuses the customer's changes, and an
+//! instance being deleted is not removed, unless the record allows deletes. At the level `stopped`
+//! no instance under its scope is placed or started, and its node stops those that run; at
+//! `changes` they are placed, started and kept running as if there were no freeze, and no node is
+//! told of it. Here, because the controller and the API server both name it; it is no part of the
+//! public API (`api/`).
 //!
 //! At-rest format, version 1: JSON
-//! `{"v":1,"uid":"<uuid>","node_uid":"<uuid>","level":"stopped",
+//! `{"v":1,"uid":"<uuid>","node_uid":"<uuid>","level":"changes|stopped",
 //! "deletes":"refused|allowed","reason":"<1..500 bytes>","by":"<1..1024 bytes>",
 //! "time":"<RFC 3339>","changes":[..]}`, no other field, at most [`MAX_HOLD_BYTES`]. `node_uid` is
 //! the id of the organization or project frozen. `changes` has one entry for each later change
 //! ([`Change`]) that there was room for, the first one first; what the record itself says is what
 //! the last change made of it.
 //!
-//! **What freezes is the record's key, not its content** ([`Frozen`]): a record of another
-//! version, one that does not decode or one over a bound freezes the scope its key names all the
-//! same. Its reason is never logged and sent to no node; the customer reads it.
+//! **What freezes is the record's key** ([`Frozen`]): a record of another version, one that does
+//! not decode or one over a bound freezes the scope its key names all the same, at `stopped` and
+//! with deletes refused, whatever it said before. Only a record that can be read is less. Its
+//! reason is never logged and sent to no node; the customer reads it.
 //!
 //! A freeze that is lifted moves to `holds/ended/` and the same path, with its id ([`ended_key`]):
 //! the same record with one field more, `"lifted":{"by":"..","time":"..","reason":".."}`, of the
@@ -105,6 +108,35 @@ pub struct Terms {
     pub deletes: Deletes,
 }
 
+impl Terms {
+    /// The strictest there is: what a record that cannot be read says.
+    pub const UNREADABLE: Self = Self {
+        level: Level::Stopped,
+        deletes: Deletes::Refused,
+    };
+
+    /// Whether a freeze that says this leaves its customer something that it did not when it said
+    /// `before`, also when it is stricter in the rest.
+    pub fn loosens(self, before: Self) -> bool {
+        // Taken apart by name: a field added later does not build until it is decided here.
+        let Self { level, deletes } = self;
+        let Self {
+            level: level_before,
+            deletes: deletes_before,
+        } = before;
+        level < level_before || deletes < deletes_before
+    }
+
+    pub fn allows_deletes(self) -> bool {
+        self.deletes == Deletes::Allowed
+    }
+
+    /// Whether the instances are stopped, and none starts.
+    pub fn stops(self) -> bool {
+        self.level == Level::Stopped
+    }
+}
+
 /// The end of a freeze.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -135,21 +167,23 @@ impl Note {
     }
 }
 
-/// How far a freeze goes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// How far a freeze goes, the strictest last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Level {
-    /// Its instances are stopped, and none starts.
+    /// The customer's changes are refused; its instances run.
+    Changes,
+    /// Its instances are stopped too, and none starts.
     Stopped,
 }
 
-/// Whether the customer may delete what is frozen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Whether the customer may delete what is frozen, the strictest last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Deletes {
-    Refused,
     /// What is in it, not the organization or project frozen itself.
     Allowed,
+    Refused,
 }
 
 /// A record of another version, one that does not decode, or one out of its bounds.
@@ -187,14 +221,9 @@ impl Hold {
         }
     }
 
-    /// Whether it leaves its customer something that it did not when it said `before`.
-    pub fn loosens(&self, before: Terms) -> bool {
-        self.allows_deletes() && before.deletes == Deletes::Refused
-    }
-
     /// Whether what is in what it freezes may be deleted.
     pub fn allows_deletes(&self) -> bool {
-        self.deletes == Deletes::Allowed
+        self.terms().allows_deletes()
     }
 
     /// Whether it has no more changes than it may, and room left for the longest end that a lift
@@ -336,15 +365,22 @@ pub fn scope_of(key: &Key) -> Option<Scope> {
     scope_at(key).map(|(scope, _)| scope)
 }
 
-/// The scopes frozen, as the records under [`prefix`] name them: kept by the scheduler's view and
-/// by the node index, each from its own watch.
+/// What the freeze recorded as `value` says; one that cannot be read, the strictest.
+pub fn terms_in(value: &[u8]) -> Terms {
+    Hold::decode(value).map_or(Terms::UNREADABLE, |h| h.terms())
+}
+
+/// The scopes whose instances are stopped, as the records under [`prefix`] name them: kept by the
+/// scheduler's view and by the node index, each from its own watch. A freeze that refuses changes
+/// alone is not in it: the instances under it are placed and run as any other.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Frozen(BTreeSet<Scope>);
 
 impl Frozen {
-    /// Applies the freeze record at `key` (`None`: deleted): any value freezes the scope the key
-    /// names, also one that does not decode (logged, never its content). The scope, if this froze
-    /// it or lifted its freeze. A key of another shape names no scope: logged, nothing is frozen.
+    /// Applies the freeze record at `key` (`None`: deleted): any value stops the scope the key
+    /// names, also one that does not decode (logged, never its content), but one that says that it
+    /// does not. The scope, if this stopped it or ended that. A key of another shape names no scope:
+    /// logged, nothing is frozen.
     pub fn apply(&mut self, key: &Key, value: Option<&[u8]>) -> Option<Scope> {
         let Some((scope, true)) = scope_at(key) else {
             tracing::error!(
@@ -359,19 +395,20 @@ impl Frozen {
                 "a freeze record does not decode: what its key names is frozen all the same"
             );
         }
-        let changed = match value {
-            Some(_) => self.0.insert(scope.clone()),
-            None => self.0.remove(&scope),
+        let changed = if value.is_some_and(|v| terms_in(v).stops()) {
+            self.0.insert(scope.clone())
+        } else {
+            self.0.remove(&scope)
         };
         changed.then_some(scope)
     }
 
-    /// Whether `scope` is frozen by a record of its own (not by its organization's).
+    /// Whether `scope` is stopped by a record of its own (not by its organization's).
     pub fn holds(&self, scope: &Scope) -> bool {
         self.0.contains(scope)
     }
 
-    /// Whether the resource at `key` is frozen: by its project's freeze or its organization's.
+    /// Whether the resource at `key` is stopped: by its project's freeze or its organization's.
     pub fn covers(&self, key: &Key) -> bool {
         if self.0.is_empty() {
             return false;
@@ -663,5 +700,73 @@ mod tests {
         assert_eq!(f.apply(&acme, None), Some(org("acme")));
         assert!(f.is_empty());
         assert!(!f.covers(&Key::new("platform", ["nodes", "n1"]).unwrap()));
+    }
+
+    /// A freeze that refuses changes alone, version 1, byte for byte. Added, never edited.
+    #[test]
+    fn the_freeze_of_changes_known_answer() {
+        let v1 = String::from_utf8(V1.to_vec()).unwrap();
+        let bytes = v1.replace(r#""level":"stopped""#, r#""level":"changes""#);
+        assert_ne!(bytes, v1);
+        let hold = Hold {
+            level: Level::Changes,
+            ..Hold::decode(V1).unwrap()
+        };
+        assert_eq!(String::from_utf8(hold.encode().unwrap()).unwrap(), bytes);
+        assert_eq!(Hold::decode(bytes.as_bytes()), Ok(hold));
+    }
+
+    /// Every change of what a freeze says, by whether it loosens: one that loosens in one thing and
+    /// is stricter in the other does.
+    #[test]
+    fn what_loosens_a_freeze() {
+        let said = |level, deletes| Terms { level, deletes };
+        let free = said(Level::Changes, Deletes::Allowed);
+        let runs = said(Level::Changes, Deletes::Refused);
+        let deletes = said(Level::Stopped, Deletes::Allowed);
+        let strict = said(Level::Stopped, Deletes::Refused);
+        for (before, now, loosens) in [
+            (free, free, false),
+            (free, runs, false),
+            (free, deletes, false),
+            (free, strict, false),
+            (runs, free, true),
+            (runs, runs, false),
+            (runs, deletes, true),
+            (runs, strict, false),
+            (deletes, free, true),
+            (deletes, runs, true),
+            (deletes, deletes, false),
+            (deletes, strict, false),
+            (strict, free, true),
+            (strict, runs, true),
+            (strict, deletes, true),
+            (strict, strict, false),
+        ] {
+            assert_eq!(now.loosens(before), loosens, "{before:?} to {now:?}");
+        }
+        assert_eq!(terms_in(b"no record"), strict);
+    }
+
+    /// A freeze that refuses changes alone stops nothing. Made to stop, or damaged, it does; made
+    /// to refuse changes alone again, it ends that as a lift does.
+    #[test]
+    fn a_freeze_of_changes_stops_nothing() {
+        let v1 = String::from_utf8(V1.to_vec()).unwrap();
+        let changes = v1.replace("stopped", "changes").into_bytes();
+        let key = project_key(&n("acme"), &n("web")).unwrap();
+        let web = Some(project("acme", "web"));
+        let mut f = Frozen::default();
+        for (value, told, stopped) in [
+            (Some(&changes[..]), None, false),
+            (Some(V1), web.clone(), true),
+            (Some(&changes[..]), web.clone(), false),
+            (Some(b"damaged"), web.clone(), true),
+            (Some(&changes[..]), web, false),
+            (None, None, false),
+        ] {
+            assert_eq!(f.apply(&key, value), told);
+            assert_eq!(f.is_empty(), !stopped);
+        }
     }
 }

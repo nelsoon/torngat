@@ -536,6 +536,14 @@ async fn a_freeze_says_what_may_still_run() {
         }
         assert_eq!(message("unwanted").await, Value::Null);
         assert_eq!(message("runs").await, Value::Null);
+        // One of changes alone keeps nothing from starting.
+        let one = format!("{FREEZES}/{}", made["uid"].as_str().unwrap());
+        for (level, says) in [("changes", Value::Null), ("stopped", json!(why))] {
+            let to = json!({"level": level, "reason": "x"});
+            let changed = e.ok("PATCH", &one, Some(to)).await;
+            assert_eq!(changed["instances"], want, "the counts are there");
+            assert_eq!(message("waits").await, says, "{level}");
+        }
         let lift = format!("{FREEZES}/{}:lift", made["uid"].as_str().unwrap());
         e.ok("POST", &lift, Some(json!({"reason": "x"}))).await;
         assert_eq!(message("waits").await, Value::Null);
@@ -711,6 +719,7 @@ async fn a_freeze_is_changed() {
         (&one, to("refused", Some(&json!("x"))), 400),
         (&one, Some(json!({"deletes": "refused"})), 400),
         (&one, Some(json!({"reason": "x"})), 400),
+        (&one, Some(json!({"level": "network", "reason": "x"})), 400),
         (&unknown, to("refused", None), 404),
     ] {
         let (s, v) = e.call("PATCH", uri, body).await;
@@ -816,5 +825,70 @@ async fn a_freeze_that_cannot_be_changed_is_lifted() {
     assert!(s == 400 && why.contains("another object"), "{s} {why}");
     let lift = format!("{one}:lift");
     e.ok("POST", &lift, Some(json!({"reason": "x"}))).await;
+    e.store.shutdown().await.unwrap();
+}
+
+/// The level is changed alone, the deletes alone, or both, and what is left out stays. A freeze that
+/// has no room for another change is made to stop all the same, and not to loosen, also when it is
+/// stricter in the rest. One made at a level is not made again at another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_freeze_s_level_is_changed() {
+    let e = Env::new().await;
+    let mut body = asked(true);
+    body["level"] = json!("changes");
+    let made = e.ok("POST", FREEZES, Some(body.clone())).await;
+    let says = |v: &Value| (v["level"].clone(), v["deletes"].clone());
+    let terms = |level: &str, deletes: &str| (json!(level), json!(deletes));
+    assert_eq!(says(&made), terms("changes", "refused"));
+    let runs = torngat_api::freeze::INSTANCES_RUN;
+    assert_eq!(made["enforced"][0], runs);
+    assert_eq!(e.items(OF_ACME).await[0]["enforced"][0], runs);
+    assert_eq!(e.ok("POST", FREEZES, Some(body)).await, made);
+    assert_eq!(e.call("POST", FREEZES, Some(asked(true))).await.0, 409);
+
+    let one = format!("{FREEZES}/{}", made["uid"].as_str().unwrap());
+    let to = |mut what: Value| {
+        what["reason"] = json!("x");
+        Some(what)
+    };
+    let mut now = made;
+    for (what, want) in [
+        (json!({"deletes": "allowed"}), terms("changes", "allowed")),
+        (
+            json!({"level": "stopped", "deletes": "refused"}),
+            terms("stopped", "refused"),
+        ),
+        (json!({"deletes": "allowed"}), terms("stopped", "allowed")),
+        (
+            json!({"level": "changes", "deletes": "refused"}),
+            terms("changes", "refused"),
+        ),
+    ] {
+        let changed = e.ok("PATCH", &one, to(what)).await;
+        assert_eq!(says(&changed), want);
+        let last = changed["changes"].as_array().unwrap().last().unwrap();
+        assert_eq!((says(&last["from"]), says(&last["to"])), (says(&now), want));
+        now = changed;
+    }
+
+    // Then the level alone, until it is full: at `changes`, as 12 changes were left.
+    let entries = |v: &Value| v["changes"].as_array().unwrap().len();
+    while entries(&now) < holds::MAX_CHANGES {
+        let level = ["stopped", "changes"][usize::from(now["level"] == "stopped")];
+        now = e.ok("PATCH", &one, to(json!({"level": level}))).await;
+    }
+    assert_eq!(says(&now), terms("changes", "refused"));
+    for loosens in [
+        json!({"deletes": "allowed"}),
+        json!({"level": "stopped", "deletes": "allowed"}),
+    ] {
+        let (s, v) = e.call("PATCH", &one, to(loosens)).await;
+        assert_eq!(s, 400, "{v}");
+    }
+    let stopped = e.ok("PATCH", &one, to(json!({"level": "stopped"}))).await;
+    assert_eq!(says(&stopped), terms("stopped", "refused"));
+    assert_eq!(stopped["changes"], now["changes"]);
+    let back = to(json!({"level": "changes"}));
+    assert_eq!(e.call("PATCH", &one, back).await.0, 400);
     e.store.shutdown().await.unwrap();
 }

@@ -173,8 +173,13 @@ pub(crate) fn freeze_key(scope: &Scope) -> Key {
 
 /// Freezes `scope`, with a record as the API writes it; the revision.
 pub(crate) async fn freeze(store: &Store, scope: &Scope) -> u64 {
+    freeze_at(store, scope, "stopped").await
+}
+
+/// Freezes `scope` at `level`; the revision.
+pub(crate) async fn freeze_at(store: &Store, scope: &Scope, level: &str) -> u64 {
     let record = json!({
-        "v": 1, "uid": Uuid::now_v7(), "node_uid": Uuid::now_v7(), "level": "stopped",
+        "v": 1, "uid": Uuid::now_v7(), "node_uid": Uuid::now_v7(), "level": level,
         "deletes": "refused", "reason": "a test", "by": "admin:test",
         "time": "2026-12-22T10:00:00Z", "changes": [],
     });
