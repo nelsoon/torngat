@@ -637,10 +637,10 @@ async fn the_customers_side_answers_the_platform_organization_as_a_name_that_is_
         let system = keyless("system").await;
         assert_eq!(system.0, StatusCode::UNAUTHORIZED, "{r:?}");
         assert_eq!(system, keyless("nobody").await, "{r:?}");
-        // No role decides the exchange: a key is told the same of every organization, that it
-        // needs none. A person's token is another test's
+        // No role decides the exchange nor what is about one's own session: a key is told the same
+        // of every organization, that it needs none. A person's token is another test's
         // (`a_side_reads_no_token_for_an_organization_of_the_other`).
-        if r.access == routes::Access::Exchange {
+        if matches!(r.access, routes::Access::Exchange | routes::Access::Session) {
             let told = ask("system", true, None).await;
             assert_eq!(told.0, StatusCode::BAD_REQUEST, "{r:?}");
             assert_eq!(told, ask("nobody", true, None).await, "{r:?}");
