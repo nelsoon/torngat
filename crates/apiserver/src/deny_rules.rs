@@ -36,6 +36,7 @@ use crate::handlers::{
 };
 use crate::identity_providers::nameable;
 use crate::load::{NodeRead, node};
+use crate::merge::Tagged;
 use crate::revision::{check_etag, etag};
 use crate::role_bindings::{shown_author, some_of, still_there, write_on};
 use crate::tenancy::{Body, changed, log_change, path, resolved, state_key, state_now};
@@ -174,11 +175,11 @@ pub async fn create_deny_rule(
     Extension(authorized): Extension<Authorized>,
     Path(org): Path<String>,
     q: Params<CreateDenyRuleQuery>,
-    b: Body<CreateDenyRuleRequest>,
+    b: Body<Tagged<CreateDenyRuleRequest>>,
 ) -> Result<Show<DenyRule>, ApiError> {
     let id = name(KIND, &query(q)?.deny_rule_id)?;
     let org = name("organization", &org)?;
-    let asked = body(b)?;
+    let Tagged(asked) = body(b)?;
     asked.validate()?;
     let on = authorized.node()?.clone();
     let within = authorized.within()?;

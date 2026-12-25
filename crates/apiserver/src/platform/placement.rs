@@ -13,13 +13,13 @@ use torngat_api::image::Image;
 use torngat_api::placement::{PlacedImage, PlacedInstance, PlacedVolume};
 use torngat_api::storage::{StoragePool, Volume};
 use torngat_api::{Name, Object, Scope};
-use torngat_store::{Key, Prefix};
+use torngat_store::Prefix;
 use uuid::Uuid;
 
 use crate::crud::{Kind, Params, any, invalid};
 use crate::handlers::{
-    DEFAULT_PAGE, INSTANCES, ListResponse, MAX_PAGE, decode, name, node_uid, project_scope, query,
-    shown,
+    DEFAULT_PAGE, INSTANCES, ListResponse, MAX_PAGE, decode, key_of_token, name, node_uid,
+    project_scope, query, shown, token_of,
 };
 use crate::images::IMAGES;
 use crate::platform::pools::POOLS;
@@ -130,12 +130,8 @@ where
     }?;
     let named = filter(kind.segment, q.name.as_ref())?;
     let size = q.page_size.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
-    let key_of = |token: &String| {
-        let key = Key::new(kind.keyspace, token.split('/')).ok();
-        key.filter(|k| k.has_prefix(&prefix))
-            .ok_or_else(|| invalid("invalid page_token"))
-    };
-    let mut after = q.page_token.as_ref().map(key_of).transpose()?;
+    let token = q.page_token.as_deref();
+    let mut after = token.map(|t| key_of_token(&prefix, t)).transpose()?;
     // Small pages of a filter that takes little are not read in small steps.
     let chunk = if q.filters() { reads.chunk } else { size };
     let mut items = Vec::new();
@@ -161,8 +157,7 @@ where
             after = Some(key);
         }
     }
-    let last = after.filter(|_| more);
-    let next_page_token = last.and_then(|k| Some(k.as_str().split_once('/')?.1.to_owned()));
+    let next_page_token = after.filter(|_| more).as_ref().and_then(token_of);
     Ok(Json(ListResponse {
         items,
         next_page_token,
@@ -247,7 +242,7 @@ async fn pools_of(st: &AppState, node: &On) -> Result<Vec<Uuid>, ApiError> {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use serde_json::json;
-    use torngat_store::Precondition;
+    use torngat_store::{Key, Precondition};
 
     use super::*;
 

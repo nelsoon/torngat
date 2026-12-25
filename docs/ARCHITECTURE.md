@@ -42,9 +42,17 @@ are, at every depth, and which can be cleared: there is no list beside it. Witho
 compare-and-swap loses to another write, the platform's or a client's, the object is read again and the patch applied
 and checked again on it, a bounded number of times (`CAS_RETRIES`); an object made again under the name is refused
 (`409`). An update that changes nothing writes nothing, for every kind: the answer is the stored object, with its etag
-and times as they are. A create still checks for unknown fields at the top of its `spec` only. A custom role has no
-`spec`: its `PATCH` names its fields themselves (`UpdateRoleRequest`), by the same rules, and none of them can be
-cleared.
+and times as they are. It is a rule of the API that nothing sent in a body is ignored without a word: a field that the
+type does not have, at any depth, and a name sent twice are refused, at a create and at an update alike. The same holds
+for the query: each route takes the parameters that its handler's type reads (`query.rs`), and the gate refuses any
+other, and one sent twice. A create of an object takes its `labels` and its `spec`: there is no object yet that a
+`metadata`, a `status`, a `uid` or an `etag` could match, so one is refused, by its name. An update may have the
+`metadata` and the `status` that the object has, so that it can be sent back as it was read: each is compared with what
+a `GET` answers this caller, on every attempt, and one that differs refuses the update (`400`). Every create is read
+through `merge.rs`: `Input` for those, `Only` for a body of another form (a custom role has no `spec`), `Tagged` where a
+part of it is tagged. A custom role's `PATCH` names its fields themselves too (`UpdateRoleRequest`), by the same rules,
+and none of them can be cleared. It is read as a `Flat`: a field of the role as read that the request's type does not
+have is the platform's, and is compared as `metadata` is.
 
 What a tenant may read of an instance, a volume, an image or a network, and of its organization,
 folders, projects and identity providers, is a type of its own, a view (`api/src/view.rs`): it lists the fields shown,
@@ -359,7 +367,9 @@ Only the API writes a type's record; the controller's passes read it, whether it
   stays `removing` with the node's last report under `last`. `Node::health_of` and `Node::takes_instances` do not read
   it, and a source check pins its readers (`reachability_decides_nothing`). `node list` shows it as `REACHABLE`.
 - A freeze of an organization or a project (#552 R3-12) is one record under `holds/orgs/`
-  (`crates/seam/src/holds.rs`); nothing writes one yet (g1b's route will). The scheduler's view
+  (`crates/seam/src/holds.rs`), written by the operator's routes under `/v1/platform/freezes`
+  (`crates/apiserver/src/platform/freezes.rs`); lifted, it moves to `holds/ended/` with its id, and
+  the operator's note on it is apart, `platform/holdnotes/<uid>`. The scheduler's view
   and the node index each keep the frozen scopes from their watch: the scheduler places and
   starts nothing under one, and each node is told the frozen scopes of what is on it (`Sync` kind
   `HOLDS`, `torngat_api::node::NodeHolds`, `World::holds_of`), always, also when there is none,
@@ -772,7 +782,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   A **deny rule** (`api/src/deny.rs`, `crates/iam/src/deny.rs`; #560) says what an organization's callers may not do in it, whatever their roles give. It is on the organization or
   on one of its projects and reaches all that is below; it names up to 4 principals (all, every user, every service
   account, or one user, group or account), up to 4 it lets through, and up to 16 permissions, or the set `changes` (each
-  that is not a `get` or a `list`, but for `iam.denyRules.delete`, as no rule denies what repairs the rules). An
+  that is not a `get` or a `list`, but for `iam.denyRules.delete`, as no rule denies what repairs the rules, nor the list of the freezes). An
   organization has 32 at most. As stored (`DenyRuleRecord`, version 1, at most 8 KiB)
   it is read whole or not at all. `decide` is given every rule of the organization (`Facts::rules`): it keeps those on
   the nodes of the chain that are about the caller, once for all the permissions of a request. One that cannot be read is
@@ -2212,7 +2222,8 @@ the planned seam are the step 2 spec's; the scan shows where the code differs fr
 | `compute/`, `storage/`, `images/`, `network/`, `ops/` | read, write | read, write | read, write | read, write |
 | `platform/nodes/`, `platform/storagepools/`, `platform/roleremovals/` | read, write | read, write | read, write | read, write |
 | `tenancy/` | read, write | read, write (#555) | no | no |
-| `holds/orgs/` (the operator's freezes, #552) | read, write | read (g1b's route will write) | read | read |
+| `holds/orgs/` (the operator's freezes, #552) | read, write | read, write | read | read |
+| `holds/ended/`, `platform/holdnotes/` (freezes lifted, the operator's notes) | read, write | read, write | no | no |
 | `iam/orgs/`, `iam/gone/orgs/` | read, write | read, write (#557) | no | no |
 | `iam/platform/`, `iam/gone/platform/` | read, write | read, for the gate's decisions (#556); write of its `providers`, `providerchange` and `state`, for the platform's identity providers (#557) | no | no |
 | `platform/providernetworks/` | read, write | read, write | read | read (since S2-4n an address is given in the network's allocation record, under `network/`; the network's key is only in the transaction's condition) |

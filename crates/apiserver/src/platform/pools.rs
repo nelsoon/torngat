@@ -90,7 +90,7 @@ pub async fn update_pool(
         }
     };
     POOLS
-        .update(&st, &by, &Scope::Platform, &n, body(b)?, check)
+        .update::<StoragePool, _, _, _>(&st, &by, (&Scope::Platform, &n), body(b)?, check)
         .await
 }
 

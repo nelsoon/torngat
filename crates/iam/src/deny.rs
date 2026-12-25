@@ -100,13 +100,17 @@ impl DenyRuleRecord {
 impl Permission {
     /// Whether a deny rule can take it away. None of the platform's is asked in an organization.
     /// What repairs the rules never is denied, whatever is stored of them, or an organization could
-    /// lock itself out for good.
+    /// lock itself out for good. Nor is the list of its freezes: that the operator stopped it, and
+    /// why, stays to be read.
     pub fn deniable(self) -> bool {
-        let repairs = matches!(
+        let never = matches!(
             self,
-            Self::IamDenyRulesList | Self::IamDenyRulesGet | Self::IamDenyRulesDelete
+            Self::IamDenyRulesList
+                | Self::IamDenyRulesGet
+                | Self::IamDenyRulesDelete
+                | Self::TenancyFreezesList
         );
-        !self.is_platform() && !repairs
+        !self.is_platform() && !never
     }
 
     /// Whether `set` has it. A set has only what a rule can deny.
@@ -278,6 +282,7 @@ tenancy.projects.create: changes
 tenancy.projects.get: deniable
 tenancy.projects.update: changes
 tenancy.projects.delete: changes
+tenancy.freezes.list: never denied
 iam.providers.list: deniable
 iam.providers.create: changes
 iam.providers.get: deniable

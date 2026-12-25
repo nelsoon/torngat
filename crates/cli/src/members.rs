@@ -95,7 +95,8 @@ pub(crate) async fn show_removals(
 }
 
 /// The typed confirmation of an act that cannot be taken back (`force-remove`, `forget`, `org
-/// delete`): the name of the `what` (a node, an organization), given with `--confirm`
+/// delete`), or that stops a customer (`freeze`): the name of the `what` (a node, an organization,
+/// a project), given with `--confirm`
 /// (`given`), or typed at a prompt written to `out` and read from `input` when that is a terminal
 /// (`tty`). Refused otherwise. `--confirm` takes only a name (key text pasted there by mistake is
 /// refused by the parser, unprinted), and a wrong one is not repeated.

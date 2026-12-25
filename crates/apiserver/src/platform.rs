@@ -3,6 +3,7 @@
 
 pub(crate) mod admin_keys;
 pub(crate) mod backup;
+pub(crate) mod freezes;
 pub(crate) mod host_networks;
 pub(crate) mod identity_providers;
 pub(crate) mod images;

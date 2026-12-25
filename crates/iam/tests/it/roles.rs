@@ -65,6 +65,7 @@ tenancy.projects.create: editor, admin
 tenancy.projects.get: viewer, editor, admin, auditor
 tenancy.projects.update: admin
 tenancy.projects.delete: admin
+tenancy.freezes.list: viewer, editor, admin, auditor
 iam.providers.list: admin, auditor
 iam.providers.create: admin
 iam.providers.get: admin, auditor
@@ -96,6 +97,10 @@ platform.identityProviders.create: platform.admin
 platform.identityProviders.get: platform.viewer, platform.admin
 platform.identityProviders.update: platform.admin
 platform.identityProviders.delete: platform.admin
+platform.freezes.list: platform.viewer, platform.admin
+platform.freezes.create: platform.admin
+platform.freezes.get: platform.viewer, platform.admin
+platform.freezes.lift: platform.admin
 platform.nodes.list: platform.viewer, platform.admin
 platform.nodes.get: platform.viewer, platform.admin
 platform.nodes.update: platform.admin

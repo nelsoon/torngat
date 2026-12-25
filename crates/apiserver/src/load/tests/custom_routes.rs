@@ -353,6 +353,12 @@ async fn a_custom_role_is_made_only_of_what_one_may_hold() {
         (with("uid", json!(IDP)), "invalid request body"),
     ] {
         for (method, uri) in [("POST", "/v1/orgs/acme/roles?role_id=new"), ("PATCH", OPS)] {
+            // What the platform sets is told by its name, at a create and at a change.
+            let why = match (body.get("uid"), method) {
+                (None, _) => why,
+                (Some(_), "POST") => "uid is set by the platform",
+                (Some(_), _) => "uid is not what the object has now",
+            };
             let got = e.says(Roles::default(), (method, uri, body.clone())).await;
             assert!(!got.1.to_string().contains("compute.instance.get"));
             refused(got, 400, why);
@@ -676,6 +682,21 @@ async fn a_role_change_that_changes_nothing_writes_nothing() {
     assert_eq!(key("PATCH", OPS, stale).await.0, 409);
     assert_eq!(e.raw(OPS_KEY).await, before);
     assert_eq!(e.raw(ACME_STATE).await, state);
+
+    // The role as it was read has the names that are set aside too: it changes nothing.
+    assert_eq!(set["inactive_permissions"], json!(["later.things.get"]));
+    assert_eq!(
+        key("PATCH", OPS, set.clone()).await,
+        (StatusCode::OK, set.clone())
+    );
+    let without = json!({"permissions": READS, "inactive_permissions": null});
+    let (status, said) = key("PATCH", OPS, without).await;
+    assert_eq!(status, 400, "{said}");
+    assert!(
+        said.to_string()
+            .contains("inactive_permissions is not what the object has now")
+    );
+    assert_eq!(e.raw(OPS_KEY).await, before);
 
     // The same list drops what was set aside: that is a change, once.
     let (_, listed) = key("PATCH", OPS, of(READS)).await;

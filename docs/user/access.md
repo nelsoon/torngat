@@ -88,7 +88,7 @@ torngat role delete acme/night-shift
   and give it again.
 - A permission can be shown under `inactive_permissions`: this version does not let a role of your own hold it, and it gives
   nothing. It stays there when you change only the title or the description, and counts again if a later version allows it.
-  Any change of the permissions takes it out.
+  A change of the permissions takes it out, unless you send `inactive_permissions` with it, as it was read.
 
 ## What is refused
 
@@ -133,6 +133,8 @@ Sent to `POST /v1/orgs/acme/denyRules?deny_rule_id=no-prod-deletes`, this lets o
   between the two, nothing is kept from anybody.
 - **You can always take a rule back.** No rule can keep an `admin` of the organization from listing and deleting the rules.
   A rule that denies every change to everyone also keeps you from making another rule until you delete it.
+- No rule hides that the platform's operator [froze](projects.md#when-the-operator-froze-it) your organization or a project,
+  nor stops the operator from doing it.
 - **Who is refused by a rule sees its name**: do not put anything secret in it.
 - **What a rule keeps from you, you cannot give**: a role that allows it, there, is refused.
 - When your provider does not say which groups a person is in, a rule about a group of that provider is about them, and an exception for a
@@ -184,7 +186,9 @@ The list of roles takes `?permission=`. The list of grants takes `?role=`, and `
 own: without it, the grants are those of the role above of that name. A page can have fewer than `page_size`, or none,
 while there is a `next_page_token`.
 
-A `PATCH` takes `title`, `description` and `permissions`, the whole list; what is left out stays. In an answer, a role with no
+A `PATCH` takes `title`, `description` and `permissions`, the whole list; what is left out stays. You can also send the
+role back as you read it: its other fields are ignored when they are what the role has now, and refuse the change with
+`400` when they are not. In an answer, a role with no
 `owner` is one of the four above. When two have one name, `GET` of that name answers yours, and the list has both.
 
 `kind` is `user` or `group`. A grant is never changed: take it back and give another. A `403 PERMISSION_DENIED` names, in

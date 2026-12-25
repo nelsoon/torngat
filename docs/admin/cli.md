@@ -509,6 +509,30 @@ torngat project delete acme/web [--uid UID]
 
 See [organizations and projects](organizations.md).
 
+## Freezes
+
+```sh
+torngat freeze org acme --reason TEXT [--note TEXT] [--confirm acme]
+torngat freeze project acme/web --reason TEXT [--note TEXT] [--confirm web]
+torngat freeze list [--org acme] [--lifted]
+torngat freeze show ID|ORG|ORG/PROJECT
+torngat freeze lift ID|ORG|ORG/PROJECT --reason TEXT
+```
+
+- A freeze stops the instances of the organization or the project, and none starts until it is lifted. Nothing is deleted.
+- The customer reads the `--reason` of a freeze. It never reads the `--note`, nor the reason of a lift.
+- `freeze org` and `freeze project` ask you to type the name again before they send anything; `--confirm` gives it, and
+  is needed without a terminal.
+- After a freeze, and with `show`, the last line counts the instances that their nodes have not reported stopped, and
+  names the nodes. Those may still run.
+- `lift` with a name finds the freeze's id and prints it. If no answer comes, send the lift again with that id: by the
+  name, it would lift a later freeze.
+- `lift` says when what was frozen stays frozen by another freeze, of the organization or of a project.
+- Until a later version refuses it, the customer's people can still change and delete what is frozen: instances, disks
+  and, when an organization is frozen, projects.
+
+See [Freeze a customer](organizations.md#freeze-a-customer).
+
 ## Identity providers
 
 ```sh

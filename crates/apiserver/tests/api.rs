@@ -432,8 +432,8 @@ async fn a_key_that_cannot_be_checked_now_is_a_503_with_retry_after() {
 
 /// #144 8d: `consistency=leader` is accepted on every route (every read is the leader's in this
 /// version); any other value, an empty one or the parameter twice is `400`, only once the caller
-/// is authenticated (a caller without a key is refused `401` first). Other query parameters are
-/// left to the routes.
+/// is authenticated (a caller without a key is refused `401` first). Another parameter that the
+/// route does not take is refused later (`every_route_refuses_a_parameter_it_does_not_take_and_one_twice`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_consistency_parameter_is_checked_after_authentication() {
     let e = env().await;
@@ -661,15 +661,22 @@ fn other_key_of(b: u8) -> ClientKey {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn create_get_update_delete() {
     let e = env().await;
-    // Server-set fields in the body are ignored; unknown top-level fields too.
-    let (s, op) = call(
-        &e.app,
-        "POST",
-        &format!("{BASE}?instance_id=vm-1"),
-        Some(json!({"spec": spec(), "labels": {"env": "dev"}, "status": {"phase": "running"}, "metadata": {"uid": "00000000-0000-0000-0000-000000000001"}})),
-        true,
-    )
-    .await;
+    let uri = format!("{BASE}?instance_id=vm-1");
+    let body = json!({"spec": spec(), "labels": {"env": "dev"}});
+    // With what the server sets: refused, and the same request without it makes the instance.
+    for (field, forged) in [
+        ("status", json!({"phase": "running"})),
+        (
+            "metadata",
+            json!({"uid": "00000000-0000-0000-0000-000000000001"}),
+        ),
+    ] {
+        let mut body = body.clone();
+        body[field] = forged;
+        let (s, v) = call(&e.app, "POST", &uri, Some(body), true).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    }
+    let (s, op) = call(&e.app, "POST", &uri, Some(body), true).await;
     assert_eq!(s, StatusCode::OK, "{op}");
     assert_eq!(op["target"], "orgs/acme/projects/web/instances/vm-1");
     assert_eq!(op["done"], false);
@@ -1230,22 +1237,22 @@ async fn deleting_an_instance_on_a_node_marks_it_and_one_without_is_removed_at_o
     e.store.shutdown().await.unwrap();
 }
 
-/// Clients cannot mark an instance deleted, nor set its generation: `metadata` in a create or an
-/// update body is ignored, as every server-set field.
+/// Clients cannot mark an instance deleted, nor set its generation: a create or an update with
+/// `metadata` in its body is refused, as with every server-set field.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_client_cannot_set_delete_time() {
     let e = env().await;
     let meta = json!({"delete_time": "2026-12-04T00:00:00Z", "generation": 7});
-    let (s, v) = call(
-        &e.app,
-        "POST",
-        &format!("{BASE}?instance_id=vm-1"),
-        Some(json!({"spec": spec(), "metadata": meta})),
-        true,
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK, "{v}");
+    let uri = format!("{BASE}?instance_id=vm-1");
     let one = format!("{BASE}/vm-1");
+    let forged = json!({"spec": spec(), "metadata": meta});
+    let (s, v) = call(&e.app, "POST", &uri, Some(forged), true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let (s, _) = call(&e.app, "GET", &one, None, true).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let honest = json!({"spec": spec()});
+    let (s, v) = call(&e.app, "POST", &uri, Some(honest), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
     let (s, v) = call(
         &e.app,
         "PATCH",
@@ -2228,7 +2235,7 @@ async fn a_body_that_does_not_read_is_refused_without_repeating_it() {
             &create,
             format!(r#"{{"{secret}": 1, "spec": {{}}}}"#),
         ),
-        // The strict reader of the stored kinds (`crud::known_only`): a valid spec and one key
+        // What notes the fields that a type ignores (`merge::Known`): a valid spec and one key
         // more.
         (
             "POST",
@@ -3580,11 +3587,15 @@ async fn storage_pools() {
         assert_eq!(s, StatusCode::BAD_REQUEST, "{bad}: {v}");
     }
 
-    // The platform's part cannot be set by a client.
+    // The platform's part cannot be set by a client: a forged one is refused, and does not steer
+    // the pool that a create without it makes.
     let uri = format!("{POOLS}?storage_pool_id=forged");
-    let forged = json!({"spec": {"node": "n1", "driver": "lvm", "source": "forged"},
-        "status": {"ready": true, "capacity_bytes": 1, "health": {"state": "healthy"}}});
+    let honest = json!({"spec": {"node": "n1", "driver": "lvm", "source": "forged"}});
+    let mut forged = honest.clone();
+    forged["status"] = json!({"ready": true, "capacity_bytes": 1, "health": {"state": "healthy"}});
     let (s, v) = call(&e.app, "POST", &uri, Some(forged), true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let (s, v) = call(&e.app, "POST", &uri, Some(honest), true).await;
     assert_eq!(s, StatusCode::OK);
     assert_eq!(v["status"]["ready"], false);
     assert_eq!(v["status"]["capacity_bytes"], 0);
@@ -4387,6 +4398,29 @@ fn vm_1_boot() -> torngat_store::Key {
     torngat_store::Key::new("storage", segs).unwrap()
 }
 
+/// A misspelt `keep` is refused, not left out: the boot disk would go with the instance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_misspelt_keep_makes_no_instance() {
+    let e = storage_env().await;
+    let uri = format!("{BASE}?instance_id=vm-1");
+    let create = async |keep: &str| {
+        let disk = json!({"volume_type": "fast", "size_gib": 10, keep: true});
+        let spec = json!({"vcpus": 1, "memory_mib": 512, "boot_disk": disk});
+        call(&e.app, "POST", &uri, Some(json!({"spec": spec})), true).await
+    };
+    let (s, v) = create("kep").await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert_eq!(v["error"]["status"], "INVALID_ARGUMENT");
+    let one = format!("{BASE}/vm-1");
+    let (s, _) = call(&e.app, "GET", &one, None, true).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (s, v) = create("keep").await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (_, v) = call(&e.app, "GET", &one, None, true).await;
+    assert_eq!(v["spec"]["boot_disk"]["keep"], true);
+    e.store.shutdown().await.unwrap();
+}
+
 /// #602: `keep` changed and the instance deleted right after, with no disks pass in between (no
 /// leader, or the scheduling program stopped): an instance on no node is removed at once, and its
 /// boot disk goes or stays as the last answered change says, whatever the volume was marked with.
@@ -4774,7 +4808,7 @@ async fn placed(e: &Env, kind: &str) -> Value {
 }
 
 /// #181: `node_uid` is server-set. A client that sends one, on the create or the update of a pool
-/// or a host network, or on the create of an instance, has it ignored: a pool and a host network
+/// or a host network, or on the create of an instance, is refused: a pool and a host network
 /// take the id of their node's record when they are made, and keep it through an update; an
 /// instance is on no node until the controller places it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4803,6 +4837,8 @@ async fn the_api_strips_a_node_uid_a_client_sends() {
             json!({"spec": spec.clone(), "status": {"node_uid": forged}}),
         )
         .await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+        let (s, v) = call("POST", create, json!({"spec": spec.clone()})).await;
         assert_eq!(s, StatusCode::OK, "{v}");
         assert_eq!(v["status"]["node_uid"], json!(uid_of("n1")), "{v}");
         let (s, v) = call(
@@ -4817,12 +4853,11 @@ async fn the_api_strips_a_node_uid_a_client_sends() {
         let (_, v) = e_get(&e, one).await;
         assert_eq!(v["status"]["node_uid"], json!(uid_of("n1")), "{v}");
     }
-    let (s, v) = call(
-        "POST",
-        &format!("{BASE}?instance_id=vm-1"),
-        json!({"spec": spec(), "status": {"node": "n1", "node_uid": forged}}),
-    )
-    .await;
+    let uri = format!("{BASE}?instance_id=vm-1");
+    let status = json!({"node": "n1", "node_uid": forged});
+    let (s, v) = call("POST", &uri, json!({"spec": spec(), "status": status})).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let (s, v) = call("POST", &uri, json!({"spec": spec()})).await;
     assert_eq!(s, StatusCode::OK, "{v}");
     let v = placed(&e, "instances").await;
     assert_eq!(v["name"], "vm-1");
@@ -5189,9 +5224,12 @@ async fn console_output_comes_from_the_status_node_and_is_served_as_bytes() {
         v["status"]["node_uid"] = json!(uid_of("n1"));
     })
     .await;
-    let mut req = Request::get(format!("{BASE}/vm-1/consoleOutput?node=n2"))
-        .body(Body::empty())
-        .unwrap();
+    // The request cannot name another node.
+    let output = format!("{BASE}/vm-1/consoleOutput");
+    let (s, v) = call(&app, "GET", &format!("{output}?node=n2"), None, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(asked.lock().unwrap().is_empty());
+    let mut req = Request::get(output).body(Body::empty()).unwrap();
     req.extensions_mut().insert(testing::admin());
     let r = app.oneshot(req).await.unwrap();
     assert_eq!(r.status(), StatusCode::OK);
@@ -5322,6 +5360,8 @@ async fn renewal_tokens_are_made_for_enrolled_nodes_only_and_shown_once() {
         json!({"ttl_seconds": 1}),
         json!({"ttl_seconds": 99_999_999}),
         json!({"node": "n2"}),
+        // A list is not taken for the fields in their order.
+        json!([3600]),
     ] {
         let (s, v) = call(&e.app, "POST", T, Some(bad.clone()), true).await;
         assert_eq!(s, StatusCode::BAD_REQUEST, "{bad} -> {v}");
@@ -8138,6 +8178,92 @@ async fn a_tenancy_delete_is_logged_with_its_uid() {
         want.extend(steps.iter().map(line));
     }
     assert_eq!(tenancy_lines(&logs), want);
+}
+
+/// A freeze and its lift are logged with what they are on, the freeze's id and the administrator
+/// key's name, and never with the reason or the note. A refused one, and the same one asked for
+/// again, log nothing. On one thread, so that the capture sees the task the write runs in.
+#[tokio::test]
+async fn a_freeze_and_its_lift_are_logged() {
+    const FREEZES: &str = "/v1/platform/freezes";
+    let e = env().await;
+    let logs = LogCapture::start();
+    let body = json!({"organization": "acme", "level": "stopped", "reason": "secret one",
+                      "note": "secret two"});
+    let (s, made) = call(&e.app, "POST", FREEZES, Some(body.clone()), true).await;
+    assert_eq!(s, StatusCode::OK, "{made}");
+    let (s, v) = call(&e.app, "POST", FREEZES, Some(body.clone()), true).await;
+    assert_eq!((s, &v), (StatusCode::OK, &made));
+    let mut other = body;
+    other["reason"] = json!("secret three");
+    let (s, v) = call(&e.app, "POST", FREEZES, Some(other), true).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let uid = made["uid"].as_str().unwrap();
+    let lift = format!("{FREEZES}/{uid}:lift");
+    for want in [StatusCode::OK, StatusCode::NOT_FOUND] {
+        let why = json!({"reason": "secret four"});
+        let (s, v) = call(&e.app, "POST", &lift, Some(why), true).await;
+        assert_eq!(s, want, "{v}");
+    }
+    let text = logs.text();
+    let lines: Vec<_> = text
+        .lines()
+        .filter(|l| l.contains("operator_freeze"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    for (line, said) in lines.iter().zip(["freeze made", "freeze lifted"]) {
+        for part in [said, "WARN", "orgs/acme", uid, "by_name=test"] {
+            assert!(line.contains(part), "{part}: {line}");
+        }
+    }
+    assert!(!text.contains("secret"), "{text}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// A freeze whose record can be read but has no room left for its end is lifted all the same, without
+/// history, as one that cannot be read: nothing stays frozen for good. The log says so, with nothing
+/// of the record. On one thread, so that the capture sees the task the write runs in.
+#[tokio::test]
+async fn a_freeze_with_no_room_for_its_end_is_lifted_without_history() {
+    use torngat_seam::holds::{Hold, MAX_HOLD_BYTES, note_key, org_key};
+    const FREEZES: &str = "/v1/platform/freezes";
+    let e = env().await;
+    let body = json!({"organization": "acme", "level": "stopped", "reason": "secret one",
+                      "note": "secret two"});
+    let (s, made) = call(&e.app, "POST", FREEZES, Some(body.clone()), true).await;
+    assert_eq!(s, StatusCode::OK, "{made}");
+    let uid = made["uid"].as_str().unwrap();
+    let key = org_key(&"acme".try_into().unwrap()).unwrap();
+    let mut hold = Hold::decode(&e.store.get(&key).await.unwrap().unwrap().value).unwrap();
+    hold.changes = vec![json!("")];
+    let room = MAX_HOLD_BYTES - hold.encode().unwrap().len();
+    hold.changes = vec![json!("s".repeat(room))];
+    let full = hold.encode().unwrap();
+    assert_eq!(full.len(), MAX_HOLD_BYTES);
+    let put = e.store.put(key, full, torngat_store::Precondition::None);
+    put.await.unwrap();
+
+    let logs = LogCapture::start();
+    let lift = format!("{FREEZES}/{uid}:lift");
+    let why = json!({"reason": "secret three"});
+    let (s, v) = call(&e.app, "POST", &lift, Some(why), true).await;
+    assert_eq!((s, &v["uid"]), (StatusCode::OK, &made["uid"]), "{v}");
+    for state in ["in_force", "lifted"] {
+        let list = format!("{FREEZES}?state={state}");
+        let (s, v) = call(&e.app, "GET", &list, None, true).await;
+        assert_eq!((s, &v["items"]), (StatusCode::OK, &json!([])), "{state}");
+    }
+    let note = e.store.get(&note_key(uid).unwrap()).await.unwrap();
+    assert_eq!(note, None, "its note goes with it");
+    let text = logs.text();
+    let line = text.lines().find(|l| l.contains("keeps no history"));
+    let line = line.unwrap();
+    assert!(line.contains("orgs/acme") && line.contains(uid), "{line}");
+    assert!(text.contains("freeze lifted"), "{text}");
+    assert!(!text.contains("secret") && !text.contains("sss"), "{text}");
+    let (s, v) = call(&e.app, "POST", FREEZES, Some(body), true).await;
+    assert_eq!(s, StatusCode::OK, "it can be frozen again: {v}");
+    e.store.shutdown().await.unwrap();
 }
 
 /// Every write of an identity provider logs its path with its uid and the administrator key's name,

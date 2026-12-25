@@ -6,17 +6,24 @@
 //!
 //! At-rest format, version 1: JSON
 //! `{"v":1,"uid":"<uuid>","node_uid":"<uuid>","level":"stopped","deletes":"refused",
-//! "reason":"<1..500 bytes>","by":"<1..300 bytes>","time":"<RFC 3339>","changes":[]}`, no other
+//! "reason":"<1..500 bytes>","by":"<1..1024 bytes>","time":"<RFC 3339>","changes":[]}`, no other
 //! field, at most [`MAX_HOLD_BYTES`]. `node_uid` is the id of the organization or project frozen.
 //!
 //! **What freezes is the record's key, not its content** ([`Frozen`]): a record of another
 //! version, one that does not decode or one over a bound freezes the scope its key names all the
-//! same. Its reason is the operator's: never logged, and sent to no node.
+//! same. Its reason is never logged and sent to no node; the customer reads it.
+//!
+//! A freeze that is lifted moves to `holds/ended/` and the same path, with its id ([`ended_key`]):
+//! the same record with one field more, `"lifted":{"by":"..","time":"..","reason":".."}`, of the
+//! same bounds. It freezes nothing. The operator's own note is apart, `platform/holdnotes/<uid>`
+//! ([`Note`]), and never the customer's to read.
 //!
 //! **A key is a name**, and a project's name can be another project's later. So what is frozen is
 //! not deleted (`crates/apiserver/src/tenancy/delete.rs`): a project's delete ends on the condition
-//! that no freeze is on it, and an organization's name is never used again. What writes a freeze
-//! does it on the condition that the state key is that of the object it means, and active.
+//! that no freeze is on it, and an organization's name is never used again. A freeze is written on
+//! the condition that the state key is that of the object it means, and active, and lifted on the
+//! condition that neither the record nor the state key changed since they were read
+//! (`crates/apiserver/src/platform/freezes.rs`).
 
 use std::collections::BTreeSet;
 
@@ -33,10 +40,10 @@ pub const VERSION: u32 = 1;
 pub const MAX_HOLD_BYTES: usize = 16 << 10;
 
 /// Longest reason, in bytes.
-pub const MAX_REASON_BYTES: usize = 500;
+pub const MAX_REASON_BYTES: usize = torngat_api::freeze::MAX_REASON_BYTES;
 
-/// Longest name of who froze it, in bytes.
-pub const MAX_BY_BYTES: usize = 300;
+/// Longest name of who froze it, or lifted it, in bytes.
+pub const MAX_BY_BYTES: usize = 1 << 10;
 
 /// Most freezes in the platform (owner's decision, #552): what a node is told of them
 /// (`torngat_api::node::NodeHolds`) is one object of the `Sync` stream, and this many of the
@@ -64,6 +71,39 @@ pub struct Hold {
     pub time: OffsetDateTime,
     /// Its later changes, kept as read: nothing writes one yet.
     pub changes: Vec<serde_json::Value>,
+    /// Its end; only in a record under [`ended_prefix`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifted: Option<Lifted>,
+}
+
+/// The end of a freeze.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lifted {
+    /// Who lifted it.
+    pub by: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub time: OffsetDateTime,
+    pub reason: String,
+}
+
+/// The operator's note on a freeze.
+///
+/// At-rest format, version 1: JSON `{"v":1,"note":"<1..500 bytes>"}`, no other field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Note {
+    /// [`VERSION`].
+    pub v: u32,
+    pub note: String,
+}
+
+impl Note {
+    pub fn decode(bytes: &[u8]) -> Result<Self, Unreadable> {
+        let n: Self = serde_json::from_slice(bytes).map_err(|_| Unreadable)?;
+        let ok = n.v == VERSION && (1..=MAX_REASON_BYTES).contains(&n.note.len());
+        ok.then_some(n).ok_or(Unreadable)
+    }
 }
 
 /// How far a freeze goes.
@@ -94,15 +134,28 @@ impl Hold {
             return Err(Unreadable);
         }
         let h: Self = serde_json::from_slice(bytes).map_err(|_| Unreadable)?;
-        let ok = h.v == VERSION
-            && (1..=MAX_REASON_BYTES).contains(&h.reason.len())
-            && (1..=MAX_BY_BYTES).contains(&h.by.len());
-        ok.then_some(h).ok_or(Unreadable)
+        h.in_bounds().then_some(h).ok_or(Unreadable)
     }
 
-    /// As stored.
+    /// As stored. An error for a record that [`decode`](Self::decode) would refuse.
     pub fn encode(&self) -> Result<Vec<u8>, serde_json::Error> {
-        serde_json::to_vec(self)
+        let bytes = serde_json::to_vec(self)?;
+        if !self.in_bounds() || bytes.len() > MAX_HOLD_BYTES {
+            return Err(serde::ser::Error::custom(
+                "a freeze record out of its bounds",
+            ));
+        }
+        Ok(bytes)
+    }
+
+    fn in_bounds(&self) -> bool {
+        let said = |by: &str, reason: &str| {
+            (1..=MAX_BY_BYTES).contains(&by.len()) && (1..=MAX_REASON_BYTES).contains(&reason.len())
+        };
+        let lifted = self.lifted.as_ref();
+        self.v == VERSION
+            && said(&self.by, &self.reason)
+            && lifted.is_none_or(|l| said(&l.by, &l.reason))
     }
 }
 
@@ -132,6 +185,62 @@ pub fn key_of(of: &Scope) -> Option<Result<Key, KeyError>> {
 /// Every freeze in force.
 pub fn prefix() -> Result<Prefix, KeyError> {
     Prefix::new("holds", ["orgs"])
+}
+
+/// The lifted freeze `uid` of the organization `org`, or of its project `project`.
+pub fn ended_key(org: &Name, project: Option<&Name>, uid: Uuid) -> Result<Key, KeyError> {
+    let (org, uid) = (org.as_str(), uid.to_string());
+    match project {
+        None => Key::new("holds", ["ended", "orgs", org, &uid]),
+        Some(p) => Key::new(
+            "holds",
+            ["ended", "orgs", org, "projects", p.as_str(), &uid],
+        ),
+    }
+}
+
+/// Every freeze that was lifted.
+pub fn ended_prefix() -> Result<Prefix, KeyError> {
+    Prefix::new("holds", ["ended", "orgs"])
+}
+
+/// Every lifted freeze of the organization `org` and its projects, or of its project `project`.
+pub fn ended_of(org: &Name, project: Option<&Name>) -> Result<Prefix, KeyError> {
+    let org = org.as_str();
+    match project {
+        None => Prefix::new("holds", ["ended", "orgs", org]),
+        Some(p) => Prefix::new("holds", ["ended", "orgs", org, "projects", p.as_str()]),
+    }
+}
+
+/// The operator's note on the freeze `uid`.
+pub fn note_key(uid: &str) -> Result<Key, KeyError> {
+    Key::new("platform", ["holdnotes", uid])
+}
+
+/// Every note on a freeze.
+pub fn notes_prefix() -> Result<Prefix, KeyError> {
+    Prefix::new("platform", ["holdnotes"])
+}
+
+/// What the freeze recorded at `key` is on, one in force or one lifted. `None`: a key of another
+/// shape.
+pub fn frozen_at(key: &Key) -> Option<Scope> {
+    let segs: Vec<&str> = key.as_str().split('/').collect();
+    let (org, project) = match segs[..] {
+        ["holds", "orgs", org] | ["holds", "ended", "orgs", org, _] => (org, None),
+        ["holds", "orgs", org, "projects", p]
+        | ["holds", "ended", "orgs", org, "projects", p, _] => (org, Some(p)),
+        _ => return None,
+    };
+    let org = Name::new(org).ok()?;
+    Some(match project {
+        None => Scope::Organization { org },
+        Some(p) => Scope::Project {
+            org,
+            project: Name::new(p).ok()?,
+        },
+    })
 }
 
 /// The organization or project `key` is under (`<keyspace>/orgs/<org>[/projects/<project>]`), and
@@ -248,6 +357,7 @@ mod tests {
             by: "admin:ops".into(),
             time: OffsetDateTime::from_unix_timestamp(1_797_933_600).unwrap(),
             changes: Vec::new(),
+            lifted: None,
         };
         assert_eq!(
             String::from_utf8(hold.encode().unwrap()).unwrap(),
@@ -272,6 +382,69 @@ mod tests {
         assert!(o.has_prefix(&prefix().unwrap()) && p.has_prefix(&prefix().unwrap()));
         assert_eq!(scope_of(&o), Some(org("acme")));
         assert_eq!(scope_of(&p), Some(project("acme", "web")));
+    }
+
+    /// A lifted freeze and a note, version 1, byte for byte. Added, never edited.
+    #[test]
+    fn the_lifted_freeze_and_the_note_known_answer() {
+        let end = r#","lifted":{"by":"admin:ops","time":"2026-12-23T10:00:00Z","reason":"paid"}}"#;
+        let v1 = String::from_utf8(V1.to_vec()).unwrap();
+        let bytes = format!("{}{end}", v1.strip_suffix('}').unwrap());
+        let hold = Hold {
+            lifted: Some(Lifted {
+                by: "admin:ops".into(),
+                time: OffsetDateTime::from_unix_timestamp(1_798_020_000).unwrap(),
+                reason: "paid".into(),
+            }),
+            ..Hold::decode(V1).unwrap()
+        };
+        assert_eq!(String::from_utf8(hold.encode().unwrap()).unwrap(), bytes);
+        assert_eq!(Hold::decode(bytes.as_bytes()), Ok(hold));
+
+        let bytes = r#"{"v":1,"note":"ticket 4711"}"#;
+        let note = Note {
+            v: 1,
+            note: "ticket 4711".into(),
+        };
+        assert_eq!(serde_json::to_string(&note).unwrap(), bytes);
+        assert_eq!(Note::decode(bytes.as_bytes()), Ok(note));
+        for (part, bad) in [
+            (r#""v":1"#, r#""v":2"#),
+            ("ticket 4711", ""),
+            ("4711\"", "4711\",\"more\":1"),
+        ] {
+            let bad = bytes.replace(part, bad);
+            assert_eq!(Note::decode(bad.as_bytes()), Err(Unreadable), "{bad}");
+        }
+    }
+
+    /// The keys of a lifted freeze and of a note, as stored; what a freeze's key says it is on.
+    /// Added, never edited.
+    #[test]
+    fn the_lifted_freeze_s_keys_known_answer() {
+        let id = "0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b";
+        let (acme, web, uid) = (n("acme"), n("web"), id.parse().unwrap());
+        let of_org = ended_key(&acme, None, uid).unwrap();
+        let of_web = ended_key(&acme, Some(&web), uid).unwrap();
+        assert_eq!(of_org.as_str(), format!("holds/ended/orgs/acme/{id}"));
+        let want = format!("holds/ended/orgs/acme/projects/web/{id}");
+        assert_eq!(of_web.as_str(), want);
+        let note = note_key(id).unwrap();
+        assert_eq!(note.as_str(), format!("platform/holdnotes/{id}"));
+        assert!(note.has_prefix(&notes_prefix().unwrap()));
+        for (key, of) in [
+            (org_key(&acme).unwrap(), org("acme")),
+            (of_org, org("acme")),
+            (project_key(&acme, &web).unwrap(), project("acme", "web")),
+            (of_web, project("acme", "web")),
+        ] {
+            assert_eq!(frozen_at(&key), Some(of), "{key}");
+            let ended = key.has_prefix(&ended_prefix().unwrap());
+            assert_eq!(key.has_prefix(&prefix().unwrap()), !ended, "{key}");
+        }
+        assert_eq!(frozen_at(&note), None);
+        let below = Key::new("holds", ["orgs", "acme", "projects"]).unwrap();
+        assert_eq!(frozen_at(&below), None);
     }
 
     /// Another version, level or shape, a field more, a text empty or too long, or too large.
@@ -300,6 +473,37 @@ mod tests {
         let longest = with("unpaid since October", &"x".repeat(MAX_REASON_BYTES))
             .replace("admin:ops", &"y".repeat(MAX_BY_BYTES));
         assert!(Hold::decode(longest.as_bytes()).is_ok());
+    }
+
+    /// What cannot be read again is not written: a record that no lift by its id finds would stay.
+    /// The longest name of who asked, a signed-in person's, is under 700 bytes and fits.
+    #[test]
+    fn a_record_out_of_its_bounds_is_not_encoded() {
+        let made = |by: usize, lifted_by: usize| {
+            let mut hold = Hold::decode(V1).unwrap();
+            hold.by = "x".repeat(by);
+            hold.lifted = Some(Lifted {
+                by: "y".repeat(lifted_by),
+                time: hold.time,
+                reason: "paid".into(),
+            });
+            hold
+        };
+        for (by, lifted_by) in [(700, 700), (MAX_BY_BYTES, MAX_BY_BYTES)] {
+            let hold = made(by, lifted_by);
+            assert_eq!(Hold::decode(&hold.encode().unwrap()), Ok(hold));
+        }
+        for (by, lifted_by) in [(MAX_BY_BYTES + 1, 1), (1, MAX_BY_BYTES + 1), (0, 1), (1, 0)] {
+            let bad = made(by, lifted_by);
+            assert!(bad.encode().is_err(), "{by} {lifted_by}");
+            assert_eq!(
+                Hold::decode(&serde_json::to_vec(&bad).unwrap()),
+                Err(Unreadable)
+            );
+        }
+        let mut long = made(1, 1);
+        long.changes = vec!["z".repeat(MAX_HOLD_BYTES).into()];
+        assert!(long.encode().is_err());
     }
 
     /// A record freezes the scope its key names whatever it says, and only that scope; a project

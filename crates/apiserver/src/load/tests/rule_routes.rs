@@ -295,6 +295,53 @@ async fn a_change_freeze_is_removable_by_its_author() {
     e.store.shutdown().await.unwrap();
 }
 
+/// An organization's rules neither stop the operator's freeze and lift, by the administrator's key or
+/// by a person with a role on the platform, nor hide a freeze from who may read it, also when they
+/// cannot be read. Of the organization itself they refuse what they did.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deny_rule_neither_stops_nor_hides_a_freeze() {
+    const ALL: &str = "/v1/platform/freezes";
+    const THEIRS: &str = "/v1/orgs/acme/freezes";
+    let e = Env::new().await;
+    e.grant(&org(), "admin", "ada").await;
+    e.grant(&Scope::Platform, "platform.admin", "olga").await;
+    let mut hides = everyone(&org());
+    hides["spec"]["permissions"] = json!(["tenancy.freezes.list"]);
+    let refused = e
+        .gets(e.user("ada"), ("POST", &new("hides"), hides), 400)
+        .await;
+    assert!(why(&refused).contains("no deny rule can take"), "{refused}");
+    let mut all = everyone(&org());
+    all["spec"]["permissions"] = json!(["network.networks.list"]);
+    e.gets(e.user("ada"), ("POST", &new("all"), all), 200).await;
+    for (unreadable, status) in [(false, 403), (true, 503)] {
+        if unreadable {
+            e.put_rule("bad", b"x".to_vec()).await;
+        }
+        e.gets(e.user("ada"), get(NETWORKS), status).await;
+        for by_key in [false, true] {
+            let operator = async |asked| {
+                if by_key {
+                    e.key_gets(asked, 200).await
+                } else {
+                    e.gets(As::operator("olga"), asked, 200).await
+                }
+            };
+            let freeze = json!({
+                "organization": "acme", "project": "web", "level": "stopped", "reason": "unpaid",
+            });
+            let made = operator(("POST", ALL, freeze)).await;
+            let read = e.gets(e.user("ada"), get(THEIRS), 200).await;
+            assert_eq!(read["items"][0]["reason"], "unpaid", "{read}");
+            let lift = format!("{ALL}/{}:lift", made["uid"].as_str().unwrap());
+            operator(("POST", &lift, json!({"reason": "paid"}))).await;
+            let read = e.gets(e.user("ada"), get(THEIRS), 200).await;
+            assert_eq!(read["items"], json!([]));
+        }
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// There are never more rules than an organization can have, one that cannot be read counted: of two
 /// that would be the last, made at once, one is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -194,6 +194,8 @@ fn predefined_roles() -> [Role; 6] {
         P::TenancyOrganizationsGet,
         P::TenancyProjectsList,
         P::TenancyProjectsGet,
+        // That it is frozen, and why.
+        P::TenancyFreezesList,
         P::IamTagKeysList,
     ];
     let viewer_adds = [
@@ -261,6 +263,8 @@ fn predefined_roles() -> [Role; 6] {
         // Who can sign in as an operator: as an auditor reads an organization's.
         P::PlatformIdentityProvidersList,
         P::PlatformIdentityProvidersGet,
+        P::PlatformFreezesList,
+        P::PlatformFreezesGet,
         P::PlatformNodesList,
         P::PlatformNodesGet,
         P::PlatformMembersList,
@@ -282,6 +286,8 @@ fn predefined_roles() -> [Role; 6] {
         P::PlatformIdentityProvidersCreate,
         P::PlatformIdentityProvidersUpdate,
         P::PlatformIdentityProvidersDelete,
+        P::PlatformFreezesCreate,
+        P::PlatformFreezesLift,
         // Not the viewer's (owner's decision Q652 a): it names every project's objects.
         P::PlatformPlacementList,
         P::PlatformNodesUpdate,

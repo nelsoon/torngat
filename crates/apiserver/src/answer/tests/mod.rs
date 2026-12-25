@@ -26,6 +26,7 @@ use torngat_iam::{
     BindingRecord, DenyRuleRecord, Format, StoredRole, StoredTagKey, StoredTagValue, Tags,
     encode_tags,
 };
+use torngat_seam::holds::{self, Hold};
 use torngat_store::{Key, Precondition, Prefix, Store};
 use tower::ServiceExt as _;
 use uuid::Uuid;
@@ -96,8 +97,27 @@ struct Stored {
     platform_images: Vec<Image>,
     volume_types: Vec<VolumeType>,
     provider_networks: Vec<ProviderNetwork>,
+    /// On the project.
+    freeze: Option<Hold>,
     /// Whether there are role bindings, which name the provider, and tags, which name the tag key.
     bindings: bool,
+}
+
+/// The freeze that [`samples::freeze`] shows whole.
+fn hold() -> Hold {
+    let f = samples::freeze();
+    Hold {
+        v: holds::VERSION,
+        uid: f.uid.unwrap(),
+        node_uid: f.object_uid.unwrap(),
+        level: holds::Level::Stopped,
+        deletes: holds::Deletes::Refused,
+        reason: f.reason.unwrap(),
+        by: f.by.unwrap(),
+        time: f.time.unwrap(),
+        changes: vec![],
+        lifted: None,
+    }
 }
 
 fn json_of(v: &impl Serialize) -> Vec<u8> {
@@ -152,6 +172,7 @@ impl Stored {
             provider_networks: catalog(samples::provider_network(), "net", |n| {
                 n.spec.tenants = false;
             }),
+            freeze: None,
             bindings: true,
         }
     }
@@ -247,6 +268,9 @@ impl Stored {
         }
         for (name, value) in each(&self.providers) {
             put("iam", &["orgs", "acme", "providers", &name], value);
+        }
+        if let Some(hold) = &self.freeze {
+            put("holds", &[&["orgs"], &WEB[1..]].concat(), json_of(hold));
         }
         // An own role under a predefined one's name, with a permission that is set aside.
         let time = samples::role_binding().metadata.create_time.unwrap();
@@ -667,10 +691,7 @@ fn row(route: &Route) -> Option<Row> {
                 .refuses(400, ask(live(), "", "{"))
                 .refuses(400, ask(live(), "", json!({"key": "env", "value": "none"}))),
             Verb::Delete if single => nothing(ask(live(), "", "")),
-            // The one that refuses what is nobody's parameter.
-            Verb::Delete => {
-                nothing(ask(live(), ONLY_KNOWN, "")).refuses(400, ask(live(), "all=true", ""))
-            }
+            Verb::Delete => nothing(ask(live(), "all=true", "")).refuses(400, ask(live(), "", "")),
             _ => return None,
         });
     }
@@ -791,6 +812,12 @@ fn row(route: &Route) -> Option<Row> {
                 .refuses(409, ask(empty(), &other, ""))
                 .refuses(409, ask(empty(), &format!("{uid}&{stale}"), ""))
         }
+        (Verb::Get, "/v1/orgs/{org}/freezes") => {
+            let frozen = with(|s| s.freeze = Some(hold()));
+            let mut row = Row::new(&[samples::FREEZE_SHOWN], ask(frozen, "", ""));
+            row.all = Some(row.shown.clone());
+            row
+        }
         (Verb::Get, "/v1/operations/{id}") => {
             let mut row = operation(ask(live(), "", ""));
             row.all = Some(row.shown.clone());
@@ -868,7 +895,7 @@ impl Env {
     async fn store(&self, s: &Stored) {
         let mut rows = s.rows();
         for keyspace in [
-            "compute", "storage", "images", "network", "ops", "tenancy", "iam",
+            "compute", "storage", "images", "network", "ops", "tenancy", "iam", "holds",
         ] {
             let all = Prefix::new(keyspace, []).unwrap();
             for (key, v) in self.store.list(&all, None, 1000).await.unwrap() {
@@ -901,11 +928,7 @@ impl Env {
         };
         let request = Request::builder()
             .method(route.verb.method())
-            .uri(match ask.query.as_str() {
-                ONLY_KNOWN => format!("{uri}?{ONLY_KNOWN}"),
-                // `view` is nobody's parameter: it asks for nothing more.
-                query => format!("{uri}?view=whole&{query}"),
-            })
+            .uri(format!("{uri}?{}", ask.query))
             .header(header::CONTENT_TYPE, "application/json")
             .extension(testing::admin())
             .extension(Listener::Network)
@@ -916,9 +939,6 @@ impl Env {
         (head.status.as_u16(), head.headers, body)
     }
 }
-
-/// The query of a route that refuses a parameter that it does not know.
-const ONLY_KNOWN: &str = "all=true&";
 
 /// Whether `path` is in the pinned list `shown`, or is an empty object or list that a field of it
 /// would be in: [`paths`] gives one only when there is nothing in it.
@@ -998,7 +1018,17 @@ async fn no_tenant_route_shows_an_operator_field() {
         let why = &v["error"]["details"][0]["reason"];
         assert_eq!(why, "PRINCIPAL_IN_FLIGHT", "{what}");
         drop(held);
-        // The roles are no stored state: one alone has no parameter to refuse.
+        // `view` is nobody's parameter: nothing more can be asked for with it.
+        let whole = format!("view=whole&{}", ask.query);
+        let query = std::mem::replace(&mut ask.query, whole);
+        let v = is_refused(&what, 400, e.send(route, &at, &ask, false).await);
+        let said = v["error"]["message"].as_str().unwrap();
+        assert!(
+            said.contains("does not take the parameter view"),
+            "{what}: {said}"
+        );
+        ask.query = query;
+        // The roles are no stored state: one alone has no other parameter to refuse.
         if route.path != "/v1/roles/{role}" {
             let bad = if route.path == "/v1/roles" {
                 "page_size=x"
