@@ -25,6 +25,8 @@ const (
 	hello = `{"protocol":1,"views":[],"implementation":"test"}`
 	// memoryMax is MemoryMax= of the program's unit.
 	memoryMax = 256 << 20
+	// asMade is the mode of the socket's directory as the unit makes it.
+	asMade = fs.ModeSetgid | 0o750
 )
 
 type program struct {
@@ -42,6 +44,9 @@ func run(t *testing.T) *program {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { os.RemoveAll(dir) })
+	if err := os.Chmod(dir, asMade); err != nil {
+		t.Fatal(err)
+	}
 	bin := filepath.Join(dir, "torngat-formulas")
 	build := exec.Command("go", "build", "-trimpath", "-o", bin, ".")
 	build.Env = append(os.Environ(), "CGO_ENABLED=0")
@@ -70,6 +75,45 @@ func run(t *testing.T) *program {
 	p.stop()
 	t.Fatalf("never ready: %s", p.said.String())
 	return nil
+}
+
+// No socket is bound where another user could put one in its place or reach it.
+func TestTheSocketsDirectoryIsItsOwn(t *testing.T) {
+	dir := t.TempDir()
+	at := filepath.Join(dir, "d")
+	if err := os.Mkdir(at, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(dir, "link")
+	if err := os.Symlink(at, link); err != nil {
+		t.Fatal(err)
+	}
+	refused := func(what, dir, says string) {
+		t.Helper()
+		if err := serveOn(filepath.Join(dir, "s")); err == nil || !strings.Contains(err.Error(), says) {
+			t.Errorf("%s: %v", what, err)
+		}
+		if _, err := os.Lstat(filepath.Join(dir, "s")); err == nil {
+			t.Errorf("%s: a socket is there", what)
+		}
+	}
+	for _, mode := range []fs.FileMode{0o700, 0o750, 0o777, fs.ModeSetgid | 0o770, fs.ModeSetgid | 0o751, asMade | fs.ModeSticky} {
+		if err := os.Chmod(at, mode); err != nil {
+			t.Fatal(err)
+		}
+		refused(mode.String(), at, "not dg")
+	}
+	if err := os.Chmod(at, asMade); err != nil {
+		t.Fatal(err)
+	}
+	if err := checkDirectory(at, os.Geteuid()); err != nil {
+		t.Error(err)
+	}
+	if err := checkDirectory(at, os.Geteuid()+1); err == nil || !strings.Contains(err.Error(), "is of user") {
+		t.Errorf("another user's: %v", err)
+	}
+	refused("a link", link, "not dg")
+	refused("not there", filepath.Join(dir, "none"), "no such file")
 }
 
 func (p *program) stop() {
