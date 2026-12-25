@@ -3066,7 +3066,8 @@ pub(crate) struct Faults {
     pub timing: Option<Timing>,
     /// The bound of each `Sync` stream's queue of changes, instead of `sync::MAX_PENDING`.
     pub max_pending: Option<usize>,
-    /// How long the history is tried to be made, instead of `sync::HISTORY_WAIT`.
+    /// How long the history is tried to be made while `history_fails`, instead of
+    /// `sync::HISTORY_WAIT`: only a making that is meant to fail is given up early.
     pub history_wait: Option<Duration>,
     /// Every store call that makes the history fails.
     pub history_fails: std::sync::atomic::AtomicBool,
@@ -3217,7 +3218,7 @@ impl Hooks {
     fn history_wait(&self) -> Option<Duration> {
         #[cfg(test)]
         if let Some(f) = &self.0 {
-            return f.history_wait;
+            return f.history_wait.filter(|_| self.history_fails());
         }
         None
     }
