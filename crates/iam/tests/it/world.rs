@@ -6,9 +6,9 @@ use torngat_api::iam::{Identity, Node, NotApplied, Origin, Principal, RoleName};
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
-    BindingRecord, Catalogue, Facts, Format, NodeFacts, Outcome, Permission, Person, PersonOwner,
-    Principal as Caller, Provider, Scope, StoredBinding, StoredDenyRule, Subject, Undecided, Who,
-    decide,
+    BindingRecord, Catalogue, Condition, Facts, Format, Formula, FormulaEnv, NodeFacts, Outcome,
+    Permission, Person, PersonOwner, Principal as Caller, Provider, Scope, StoredBinding,
+    StoredDenyRule, Subject, Undecided, Who, decide,
 };
 use uuid::Uuid;
 
@@ -99,6 +99,18 @@ pub fn principal(provider: u128, who: &str) -> Principal {
         provider_uid: Some(uid(provider)),
         id: id.to_owned(),
     })
+}
+
+/// The condition that `text` is true.
+pub fn condition(text: &str) -> Condition {
+    Condition {
+        title: String::new(),
+        formula: Formula {
+            env: FormulaEnv::Condition1,
+            text: text.to_owned(),
+            tags: Vec::new(),
+        },
+    }
 }
 
 /// A binding as it is read back.
@@ -192,6 +204,7 @@ impl World {
             create_time: OffsetDateTime::UNIX_EPOCH,
             created_by: "laptop".to_owned(),
             origin: Origin::Direct,
+            condition: None,
         });
     }
 
@@ -224,6 +237,7 @@ impl World {
             providers,
             rules: Some(self.rules.clone()),
             now: None,
+            answers: Default::default(),
         }
     }
 

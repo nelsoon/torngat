@@ -7,6 +7,7 @@ use torngat_store::Operation;
 
 use super::custom_routes::refused;
 use super::proof::moves;
+use super::rules::denied_by;
 use super::*;
 use crate::auth::proof::let_in;
 use crate::tenancy::race_tests::{Meanwhile, change_state};
@@ -739,7 +740,9 @@ async fn a_project_s_administrator_attaches_no_tag() {
 }
 
 /// Who attaches in the place of another value takes that one off, and is asked for it: here somebody
-/// allowed the one and not the other, whom no role that there is makes.
+/// allowed the one and not the other, whom no role that there is makes, but a deny rule on the
+/// organization does. One on the project does not: a project's tags are changed with a permission on the
+/// organization.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_value_is_replaced_by_who_may_take_it_off() {
     #[derive(Debug)]
@@ -776,6 +779,28 @@ async fn a_value_is_replaced_by_who_may_take_it_off() {
     let before = e.raw(&tags_of(&web())).await;
     refused(ada("dev").await, 403, "iam.tagBindings.delete");
     assert_eq!(e.raw(&tags_of(&web())).await, before);
+
+    let deny = async |on: &Scope, name| {
+        let mut rule = e.rule_on(on, name).await;
+        rule["spec"]["sets"] = json!([]);
+        rule["spec"]["permissions"] = json!(["iam.tagBindings.delete"]);
+        e.put_rule(name, rule.to_string().into_bytes()).await;
+    };
+    let ada = async |value| {
+        let asked = ("POST", WEB_TAGS, tag("env", value));
+        e.says(e.user("ada"), asked).await
+    };
+    deny(&org(), "keep-tags").await;
+    let (status, v) = ada("dev").await;
+    let by = denied_by("iam.tagBindings.delete", "orgs/acme", &["keep-tags"]);
+    assert_eq!((status.as_u16(), &v["error"]["details"]), (403, &by), "{v}");
+    assert_eq!(e.raw(&tags_of(&web())).await, before);
+    // It takes nothing off.
+    assert_eq!(ada("prod").await.0, 200);
+    e.no_rule("keep-tags").await;
+    deny(&web(), "web-tags").await;
+    assert_eq!(ada("dev").await.0, 200);
+    assert_ne!(e.raw(&tags_of(&web())).await, before);
     e.store.shutdown().await.unwrap();
 }
 

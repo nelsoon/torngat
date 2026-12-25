@@ -1228,3 +1228,43 @@ async fn a_policy_is_whole_or_refused() {
     }
     e.store.shutdown().await.unwrap();
 }
+
+/// A role binding whose condition has no answer: the request that it alone could allow is refused with
+/// `503`, and nobody else's is. Nor does it count for what its holder gives to others: that is refused
+/// as what they do not hold, naming the roles that would do, never with a `503`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_condition_without_an_answer_refuses_its_holder_alone() {
+    let e = Env::new().await;
+    for who in ["pat", "eve"] {
+        let id = Uuid::now_v7();
+        let mut admin = grant(id, &org(), Some(e.acme), "admin", who);
+        admin["condition"] = json!({
+            "title": "", "formula": {"env": "condition/1", "text": "true", "tags": []},
+        });
+        e.put_given(&org(), id, admin).await;
+    }
+    e.grant(&org(), "admin", "ada").await;
+    for (who, want) in [("eve", 503), ("nobody", 403), ("ada", 200)] {
+        assert_eq!(e.status(e.user(who), "GET", NETWORKS).await, want, "{who}");
+    }
+
+    // May make role bindings and roles without a condition, and holds all else under one.
+    let pat = As(e.user("pat").0, with_granter());
+    e.grant(&org(), "granter", "pat").await;
+    e.role("maker", 1, &["iam.roles.create"]).await;
+    e.give_own(ACME, "maker", "pat").await;
+    let before = e.ids(&org()).await;
+    let role = json!({"permissions": ["network.networks.get"]});
+    for (uri, body) in [
+        ("/v1/orgs/acme/roles?role_id=ops", role),
+        (ACME, give("viewer", "user", "x")),
+    ] {
+        let (status, _, body) = e.call(pat.clone(), "POST", uri, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+        let roles = &parsed(&body)["error"]["details"][0]["roles"];
+        let names_admin = roles.as_array().unwrap().contains(&json!("admin"));
+        assert!(names_admin, "{uri}: {body}");
+    }
+    assert_eq!(e.ids(&org()).await, before);
+    e.store.shutdown().await.unwrap();
+}

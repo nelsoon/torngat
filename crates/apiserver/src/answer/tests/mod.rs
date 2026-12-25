@@ -391,6 +391,7 @@ impl Stored {
                 create_time: metadata.create_time.unwrap(),
                 created_by: metadata.created_by.unwrap(),
                 origin: metadata.origin.unwrap(),
+                condition: None,
             };
             let mut put_stored = |b: &BindingRecord| {
                 let value = b.encode().unwrap().unwrap();

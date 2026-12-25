@@ -36,6 +36,8 @@
 //! - With deny rules: other grants than those of [`everybody`] and of the group; more than two rules, of
 //!   which `model/deny.rs` draws up to three; more than one exception; one named permission that is not a
 //!   read. No rule is on a folder. What a stored rule can be, and how it is damaged, is in `deny.rs`.
+//! - With conditions: more than two; one where a node is not active or a provider not enabled; two with
+//!   a grant of an earlier object. What a formula says is not asked: it has an answer, or none.
 //! - With tags: more than one key; other rules than those of the test with two of them, and other grants
 //!   than those of [`everybody`]; a node that is not active, a provider that is not enabled.
 //! - The credential's ceiling, of which there is none yet.
@@ -48,11 +50,11 @@ use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
     Account, BindingRecord, By, Catalogue, CustomOwner, DenyRuleRecord, Facts, Format, Give,
     NodeFacts, Outcome, Owner, Permission, Provider, StoredBinding, StoredDenyRule, StoredRole,
-    Tags, Undecided, User, Who, decide, decode_roles, may_give,
+    Tags, Undecided, User, Who, decide, decode_roles, formulas_asked, may_give,
 };
 
 use crate::model::means;
-use crate::world::{folder, name, org, principal, project, role, scope, stored, uid};
+use crate::world::{condition, folder, name, org, principal, project, role, scope, stored, uid};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
@@ -119,6 +121,18 @@ struct Grant {
     before: bool,
     gives: Gives,
     to: To,
+    when: When,
+}
+
+/// The condition of a grant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum When {
+    /// It has none.
+    Always,
+    True,
+    False,
+    /// Its formula has no answer.
+    Open,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -332,7 +346,27 @@ impl Case {
 
     /// Whether the caller would be allowed if there was no deny rule.
     fn granted(&self) -> bool {
-        self.caller == Caller::Key || self.belongs() && self.grants.iter().any(|g| self.counts(g))
+        self.caller == Caller::Key || self.has(When::Always) || self.has(When::True)
+    }
+
+    /// Whether nothing is decided for want of an answer: with one, the caller could be allowed.
+    fn is_open(&self) -> bool {
+        !self.granted() && self.has(When::Open)
+    }
+
+    /// Whether the caller has the permission by a grant with this condition, that aside.
+    fn has(&self, when: When) -> bool {
+        let is = |g: &Grant| g.when == when && self.counts(g);
+        self.belongs() && self.grants.iter().any(is)
+    }
+
+    /// The formulas to ask: of each grant with a condition that counts, unless one without does.
+    fn asked(&self) -> Vec<String> {
+        let counts = self.belongs() && !self.has(When::Always);
+        let with = (100..).zip(&self.grants).filter(|_| counts);
+        let with = with.filter(|(_, g)| self.counts(g));
+        with.map(|(id, _): (u128, _)| format!("grant {id}"))
+            .collect()
     }
 
     /// Whether nothing is decided for the caller, as a rule cannot be read: it could be about anyone
@@ -398,7 +432,7 @@ impl Case {
         }
     }
 
-    /// Whether this grant gives the caller the permission.
+    /// Whether this grant gives the caller the permission, its condition aside.
     fn counts(&self, g: &Grant) -> bool {
         let holds = match g.gives {
             Gives::Predefined(role) => means(role, self.permission.name(), g.on == Platform),
@@ -477,8 +511,16 @@ impl Case {
             providers: providers.collect(),
             rules: Some((0..).zip(&self.rules).map(|(n, r)| r.stored(n)).collect()),
             now: None,
+            answers: Default::default(),
         };
         for (id, g) in (100..).zip(&self.grants) {
+            let answer = match g.when {
+                When::Always | When::Open => None,
+                When::True => Some(true),
+                When::False => Some(false),
+            };
+            let formula = || condition(&format!("grant {id}")).formula;
+            facts.answers.extend(answer.map(|a| (formula(), a)));
             let on = self.path().iter().position(|p| *p == g.on);
             if let Some(on) = on {
                 facts.chain[on].bindings.push(g.stored(id));
@@ -570,6 +612,7 @@ impl Grant {
             create_time: OffsetDateTime::UNIX_EPOCH,
             created_by: "laptop".to_owned(),
             origin: Origin::Direct,
+            condition: (self.when != When::Always).then(|| condition(&format!("grant {id}"))),
         });
         match self.gives {
             Gives::Unreadable => read.binding = None,
@@ -791,6 +834,7 @@ impl Size {
                             before,
                             gives: *gives,
                             to: *to,
+                            when: When::Always,
                         });
                     }
                 }
@@ -841,7 +885,12 @@ impl Size {
                         case.permission = *p;
                         let got = decide(&catalogue, &facts, who, *p, scope(&node));
                         let expected = case.expected();
-                        let agrees = case.agrees(&got, expected, held_by);
+                        let mut agrees = case.agrees(&got, expected, held_by);
+                        if case.grants.iter().any(|g| g.when != When::Always) {
+                            let asked = formulas_asked(&catalogue, &facts, who, *p, scope(&node));
+                            let asked = asked.unwrap().into_iter().map(|f| f.text.clone());
+                            agrees &= asked.eq(case.asked());
+                        }
                         compared.one(case.size(), agrees, expected, || {
                                 format!("{case:#?}\nshould be allowed: {expected}\ngot: {got:?}\nfrom {facts:#?}")
                             });
@@ -928,13 +977,19 @@ fn near(asked: Place) -> Vec<States> {
 impl Case {
     /// Whether the answer is what it should be. An allow is by the key's rule for the key and by a grant
     /// that counts for another. A refusal names the roles that would do, the same whatever is stored (I6);
-    /// or, to who a grant allows, the rules that refuse. Only a rule that cannot be read is an error.
+    /// or, to who a grant allows, the rules that refuse. Only a rule that cannot be read is an error, and then a condition
+    /// without an answer that could make the difference.
     fn agrees(&self, got: &Result<Outcome, Undecided>, expected: bool, known: &[&str]) -> bool {
         match got {
             Ok(Outcome::Allow { by }) => {
+                // Of several, one without a condition.
+                let when = match self.has(When::Always) {
+                    true => When::Always,
+                    false => When::True,
+                };
                 let counts = |id| {
                     let mut grants = (100..).zip(&self.grants);
-                    grants.any(|(n, g)| uid(n) == id && self.counts(g))
+                    grants.any(|(n, g)| uid(n) == id && g.when == when && self.counts(g))
                 };
                 expected
                     && match by {
@@ -948,13 +1003,15 @@ impl Case {
                 let refusing: Vec<_> = refusing.map(|n| name(&format!("r{n}"))).collect();
                 !expected
                     && !self.stops()
+                    && !self.is_open()
                     && if self.granted() {
                         held_by.is_empty() && *rules == refusing
                     } else {
                         rules.is_empty() && told.eq(known.iter().copied())
                     }
             }
-            Err(e) => self.stops() && *e == Undecided::UnreadableDenyRule,
+            Err(Undecided::UnreadableDenyRule) => self.stops(),
+            Err(e) => !self.stops() && self.is_open() && *e == Undecided::NoAnswer,
         }
     }
 }
@@ -1072,6 +1129,7 @@ fn everybody() -> Vec<Grant> {
         before: false,
         gives: Gives::Predefined("admin"),
         to,
+        when: When::Always,
     };
     vec![
         admin(Acme, To::User(10, "ann")),
@@ -1176,6 +1234,74 @@ fn every_question_with_one_rule_and_tags() {
     compared.end(145_112, 55_024);
 }
 
+const WHENS: [When; 4] = [When::Always, When::True, When::False, When::Open];
+
+fn when(g: &Grant, when: When) -> Grant {
+    Grant { when, ..*g }
+}
+
+/// A condition that is true, one that is false and one without an answer, on every grant there can be:
+/// only the first allows, and only where the same grant without one would.
+#[test]
+fn every_question_with_a_condition() {
+    let mut compared = Compared::default();
+    for asked in PLACES {
+        let grants = ONE.grants(above(asked));
+        let sets = grants.iter().flat_map(|g| WHENS.map(|w| vec![when(g, w)]));
+        let sets = sets.map(|g| (g, vec![]));
+        ONE.ask(asked, &states(asked, 0, 0), sets, &mut compared);
+    }
+    compared.end(436_696, 34_024);
+}
+
+/// With two grants, each with a condition or without: one that is false or has no answer takes nothing
+/// from what the other gives, and one without decides alone.
+#[test]
+fn every_question_with_two_conditions() {
+    let mut compared = Compared::default();
+    for asked in [Acme, Web] {
+        let mut grants = TWO.grants(above(asked));
+        grants.retain(|g| !g.before);
+        let sets = twos(&grants).flat_map(|two| {
+            let each = |a| WHENS.map(|b| vec![when(&two[0], a), when(&two[1], b)]);
+            WHENS.map(each).concat()
+        });
+        let sets = sets.map(|g| (g, vec![]));
+        TWO.ask(asked, &states(asked, 0, 0), sets, &mut compared);
+    }
+    compared.end(400_000, 46_400);
+}
+
+/// With a rule: whom it refuses is refused whatever the condition, and is told of the rule only once
+/// the condition is known to be true.
+#[test]
+fn every_question_with_a_condition_and_a_rule() {
+    let abouts = [Whom::All, Whom::Users, STAFF, ACME_S_APP];
+    let rules = rules(&[Acme, Web], &abouts, &[None, Some(ANN), Some(STAFF)]);
+    let mut compared = Compared::default();
+    for asked in [Acme, Web] {
+        let sets = rules.iter().flat_map(|r| {
+            let all = |w| everybody().iter().map(|g| when(g, w)).collect();
+            WHENS.map(|w| (all(w), vec![*r]))
+        });
+        RULED.ask(asked, &states(asked, 0, 0), sets, &mut compared);
+    }
+    compared.end(17_072, 3_868);
+}
+
+/// I10: whatever the answer to a condition, what is held under it is not given to another.
+#[test]
+fn a_role_is_not_given_by_who_holds_it_under_a_condition() {
+    let mut compared = Compared::default();
+    for asked in [Platform, Web] {
+        let grants = ONE.grants(above(asked));
+        let cases = grants.iter().flat_map(|g| WHENS.map(|w| when(g, w)));
+        let cases = cases.map(|g| Case::new(asked, vec![g]));
+        ask_giving(asked, ONE.callers, cases, &mut compared);
+    }
+    compared.end(539_448, 25_801);
+}
+
 /// Asks in each of these cases, about `asked`, of each caller whether they may give each role there.
 fn ask_giving(
     asked: Place,
@@ -1193,6 +1319,8 @@ fn ask_giving(
     });
     for mut case in cases {
         let facts = case.facts();
+        // What is held under a condition is as if it was not there.
+        case.grants.retain(|g| g.when == When::Always);
         for caller in callers {
             case.caller = *caller;
             let who = caller.who();
@@ -1290,6 +1418,7 @@ fn more_grants_than_a_node_can_have_are_an_error_wherever_they_are() {
                 before: false,
                 gives: Gives::Predefined(gives),
                 to: To::User(asked.home().first_provider(), "ann"),
+                when: When::Always,
             };
             for (count, is_over) in [(256, false), (257, true)] {
                 let case = Case::new(asked, vec![grant; count]);
@@ -1380,6 +1509,7 @@ fn every_chain_is_whole_or_an_error() {
         before: false,
         gives: Gives::Predefined("viewer"),
         to: To::User(10, "ann"),
+        when: When::Always,
     };
     let bindings = |on: &Node| {
         let of_acme = (*on == org("acme")).then(|| grant.stored(100));
@@ -1416,6 +1546,7 @@ fn every_chain_is_whole_or_an_error() {
             }],
             rules: Some(Vec::new()),
             now: None,
+            answers: Default::default(),
         };
         for asked in [&nodes[0], &nodes[1], &nodes[2], &nodes[4]] {
             let whole = is_whole(asked, &facts.chain);

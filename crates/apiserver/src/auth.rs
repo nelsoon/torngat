@@ -899,7 +899,7 @@ async fn decide(
         Ok(Outcome::Allow { by }) => {
             let not_held = |lacks| {
                 state.places.denied(&caller.principal);
-                match evaluator.decide(&read.facts, &who, lacks, scope) {
+                match evaluator.decide_for_giving(&read.facts, &who, lacks, scope) {
                     Ok(Outcome::Deny { held_by, rules }) => would_do(lacks, held_by, rules),
                     _ => Err(ApiError::PermissionUnchecked),
                 }
