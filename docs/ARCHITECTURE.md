@@ -1695,8 +1695,9 @@ since S2-6d the controller program binds it (below), and since S2-8c the schedul
 connects to it. Since protocol 10 (#571) the handle knows two more callers, for the API's two sides:
 the customers' (`Caller::Tenant`) and the operators' (`Caller::Platform`), each with its own lists
 of keys to read, to write and to delete only, its own calls (`TENANT_CALLS`, `PLATFORM_CALLS`), its
-own bounds and the one server certificate it may ask for. Nothing connects as either yet: both
-sides run in the serving program, on its handle. The API's tests give each side's routes that
+own bounds and the one server certificate it may ask for. The customers' puts an organization's
+state key again as it is and changes it in no other way, and the operators' a project's, beside a
+freeze of it (`organization_state.rs`). Nothing connects as either yet: both sides run in the serving program, on its handle. The API's tests give each side's routes that
 side's handle, so a route that needs a key off its side's list fails there; two do and are refused,
 an instance's console and its console output, which read the node's record (the node-facing side
 will). Since S2-4b
