@@ -178,6 +178,25 @@ async fn a_provider_token_is_exchanged_for_a_session() {
     s.end().await;
 }
 
+/// A freeze of their organization keeps nobody from signing in, however far it goes: they get a session,
+/// which reads, and changes nothing until the freeze is lifted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frozen_customer_signs_in() {
+    let s = SignedIn::with_network().await;
+    for level in LEVELS {
+        let freeze = s.e.freeze_to(&org(), level).await;
+        let ann = s.signed("ann").await;
+        let was = s.e.values().await;
+        assert_eq!(s.get(NETWORK, &ann).await.0, 200, "{level}");
+        let (status, v) = s.change_network(&ann).await;
+        assert_eq!((status, reason(&v)), (403, &json!("FROZEN")), "{level}");
+        assert_eq!(s.e.values().await, was, "{level}");
+        s.e.lift(&freeze).await;
+        assert_eq!(s.change_network(&ann).await.0, 200, "{level}");
+    }
+    s.end().await;
+}
+
 /// Only a provider's token makes a session: not another session, nor nothing, nor a request that asks
 /// for something else; and a key is told that it needs none. Nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

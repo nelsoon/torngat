@@ -11,6 +11,7 @@ mod session;
 
 use super::custom::{READS as ROLE_READS, give_own};
 use super::custom_routes::{NEW_OPS, OPS, OPS_KEY, ROLES};
+use super::freeze::LEVELS;
 use super::grants::ACME;
 use super::rules::{denied_by, rule_key};
 use super::*;

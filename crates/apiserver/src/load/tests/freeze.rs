@@ -11,12 +11,20 @@ const PART: &str = "/v1/orgs/acme/projects/web/images/up/upload/parts/2";
 const UPLOAD: &str = "/v1/orgs/acme/projects/web/images/up/upload";
 const CORP: &str = "/v1/orgs/acme/identityProviders/corp";
 
+/// How far a freeze goes.
+pub(super) const LEVELS: [&str; 2] = ["changes", "stopped"];
+
 impl Env {
     /// Freezes `on` as the operator does: the freeze's id.
     async fn freeze(&self, on: &Scope) -> String {
+        self.freeze_to(on, "stopped").await
+    }
+
+    /// The same, as far as `level`.
+    pub(super) async fn freeze_to(&self, on: &Scope, level: &str) -> String {
         let names = on.segments();
         let mut body = json!({
-            "organization": names[1], "level": "stopped", "reason": "unpaid", "note": "ticket 4711",
+            "organization": names[1], "level": level, "reason": "unpaid", "note": "ticket 4711",
         });
         if let Some(project) = names.get(3) {
             body["project"] = json!(project);
@@ -28,7 +36,7 @@ impl Env {
         made["uid"].as_str().unwrap().to_owned()
     }
 
-    async fn lift(&self, freeze: &str) {
+    pub(super) async fn lift(&self, freeze: &str) {
         let uri = format!("{FREEZES}/{freeze}:lift");
         let why = json!({"reason": "paid"});
         let (status, _, body) = self.call(Roles::default(), "POST", &uri, why).await;
