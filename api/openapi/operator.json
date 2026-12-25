@@ -8016,7 +8016,6 @@
     },
     "/v1/platform/nodes/{node}:forceRemoveRole": {
       "post": {
-        "description": "Only an administrator's key can make this call: anyone else is refused, whatever their roles.",
         "operationId": "platform.nodes.forceRemoveRole",
         "parameters": [
           {

@@ -626,6 +626,11 @@ fn a_grant_s_role_is_printed_with_its_owner() {
         r#"custom_roles.rs: format!("orgs/{}/roles/{}", self.org, self.role)"#,
         r#"routes.rs: .add(Get, "/v1/roles/{role}", Reads, signed_in, roles::get_role)"#,
         r#"routes.rs: const CUSTOM_ROLE: &str = "/v1/orgs/{org}/roles/{role}";"#,
+        // The same paths in the API's description: the names of the operations, and its tests.
+        r#"ids.rs: ("GET /v1/roles/{role}", "iam.predefinedRoles.get"),"#,
+        r#"ids.rs: ("GET /v1/orgs/{org}/roles/{role}", "iam.roles.get"),"#,
+        "tests.rs: GET /v1/roles/{role} iam.predefinedRoles.get",
+        "tests.rs: GET /v1/orgs/{org}/roles/{role} iam.roles.get",
         // The table of role bindings, where one has an owner.
         r#"output.rs: role = format!("{role} ({owner}'s)");"#,
         // `role_as` itself.

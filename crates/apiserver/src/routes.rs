@@ -2983,7 +2983,7 @@ mod tests {
     /// Where the refusal of everyone but an administrator's key is made. A new place is a call, or a
     /// case of one, that the description must tell of: by the mark ([`Call::key_alone`]) or in a text.
     #[test]
-    fn the_refusal_for_the_key_alone_is_made_in_two_places() {
+    fn the_refusal_for_the_key_alone_is_made_in_three_places() {
         // In two parts, or this line would be found.
         let refusal = ["AdminKey", "Only"].concat();
         let mut found = Vec::new();
@@ -2997,13 +2997,15 @@ mod tests {
         }
         found.sort();
         // The gate, of a role that holds nothing yet and is given by someone else; and `author`,
-        // which the calls with the mark ask.
-        assert_eq!(found, ["auth", "platform::admin_keys"]);
+        // which the calls with the mark ask; and the removal of all the tags of a node, whose
+        // parameter `all` says it.
+        assert_eq!(found, ["auth", "platform::admin_keys", "tag_bindings"]);
     }
 
     /// The mark in the table and the code say the same: a call is marked when its handler asks for
     /// the administrator's key itself (`admin_keys::author`, or a function that asks it), and no
-    /// other is. That such a handler refuses everyone else is
+    /// other is: not one that lets a person in beside the key, as the removal of a role by force
+    /// does. That such a handler refuses everyone else is
     /// `a_service_account_is_no_administrator_key` and `a_service_account_is_the_author_of_no_removal`.
     #[test]
     fn a_call_for_a_key_alone_is_marked_so() {
@@ -3018,7 +3020,8 @@ mod tests {
         let is_handler = |path: &str| table.calls().iter().any(|c| c.handler == path);
         let (mut asks, mut found) = (vec!["author"], BTreeSet::new());
         while let Some(asked) = asks.pop() {
-            for (path, _) in functions.iter().filter(|(_, text)| calls(text, asked)) {
+            let alone = |text: &str| calls(text, asked) && !text.contains("Principal::User(");
+            for (path, _) in functions.iter().filter(|(_, text)| alone(text)) {
                 if found.insert(path.as_str()) && !is_handler(path) {
                     asks.push(path.rsplit("::").next().unwrap());
                 }
@@ -3034,7 +3037,6 @@ mod tests {
         assert_eq!(
             marked,
             [
-                "POST /v1/platform/nodes/{node}:forceRemoveRole",
                 "POST /v1/platform/members/{node}:forget",
                 "POST /v1/platform/adminKeys",
                 "DELETE /v1/platform/adminKeys/{name}",

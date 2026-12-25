@@ -442,10 +442,261 @@ fn a_body_is_described_as_strict_as_its_reader() {
 /// The one body that the server takes as free JSON at first is described as it is then read, and
 /// has a text of its own.
 #[test]
-fn a_node_update_is_described_as_it_is_read() {
-    let operator = of(Side::Platform);
-    const CALL: &str = "PATCH /v1/platform/nodes/{node}";
-    let told: Vec<_> = both()
+fn a_change_is_described_as_it_is_read() {
+    use torngat_api::compute::InstanceSpec;
+    use torngat_api::network::NetworkSpec;
+    use torngat_api::node::NodeSpec;
+    let table = crate::routes::table();
+    let calls = table.calls().iter();
+    let merged = calls.filter(|c| c.shape.media == Some(MERGE_PATCH));
+    let merged: BTreeSet<_> = merged.map(|c| format!("PATCH {}", c.path)).collect();
+    let [customer, operator] = both();
+    let mut told = BTreeSet::new();
+    for (call, o) in [&customer, &operator].into_iter().flat_map(operations) {
+        if o["requestBody"]["description"] == texts::MERGE_PATCH {
+            let content = o["requestBody"]["content"].as_object().unwrap();
+            assert_eq!(content.keys().collect::<Vec<_>>(), [MERGE_PATCH], "{call}");
+            told.insert(call);
+        }
+    }
+    assert_eq!(told, merged);
+    assert!(texts::MERGE_PATCH.contains("`application/json`"));
+
+    const NODE: &str = "PATCH /v1/platform/nodes/{node}";
+    const INSTANCE: &str = "PATCH /v1/orgs/{org}/projects/{project}/instances/{instance}";
+    const NETWORK: &str = "PATCH /v1/orgs/{org}/projects/{project}/networks/{network}";
+    let node = json!({"roles": ["compute"], "host_version": "2026.1.0"});
+    let instance = json!({"vcpus": 2, "memory_mib": 64, "user_data": "x",
+        "boot_disk": {"volume_type": "fast", "size_gib": 10, "image": {"name": "debian"}},
+        "disks": [{"volume": "a"}], "interfaces": [{"network": "lan"}]});
+    let network = json!({"private": {"cidr": "10.0.0.0/24"}});
+    type Reads = fn(&Value, &Value) -> bool;
+    let on_node = (&operator, NODE, &node, changes::<NodeSpec> as Reads);
+    let on_instance = (
+        &customer,
+        INSTANCE,
+        &instance,
+        changes::<InstanceSpec> as Reads,
+    );
+    let on_network = (
+        &customer,
+        NETWORK,
+        &network,
+        changes::<NetworkSpec> as Reads,
+    );
+    for ((document, call, stored, reads), spec, want) in [
+        (on_node, json!({}), true),
+        (on_node, json!({"roles": []}), true),
+        (on_node, json!({"placement": "eligible"}), true),
+        (on_node, json!({"role_placement": {}}), true),
+        (
+            on_node,
+            json!({"role_placement": {"compute": "eligible"}}),
+            true,
+        ),
+        (on_node, json!({"role_placement": {"compute": null}}), false),
+        (
+            on_node,
+            json!({"role_placement": {"none": "eligible"}}),
+            false,
+        ),
+        (on_node, json!({"host_version": ""}), true),
+        (on_node, json!({"host_version": null}), true),
+        (on_node, json!({"roles": null}), false),
+        (on_node, json!({"roles": ["none"]}), false),
+        (on_node, json!({"note": "x"}), false),
+        (on_node, json!(1), false),
+        (on_instance, json!({"vcpus": 4}), true),
+        (on_instance, json!({"boot_disk": {"size_gib": 20}}), true),
+        (
+            on_instance,
+            json!({"boot_disk": {"image": {"name": "other"}}}),
+            true,
+        ),
+        (
+            on_instance,
+            json!({"boot_disk": {"image": {"names": "other"}}}),
+            false,
+        ),
+        (on_instance, json!({"boot_disk": {"size": 20}}), false),
+        (
+            on_instance,
+            json!({"boot_disk": null, "user_data": null}),
+            true,
+        ),
+        (on_instance, json!({"vcpus": null}), false),
+        (
+            on_instance,
+            json!({"disks": [{"volume": "b"}, {"volume": "c"}]}),
+            true,
+        ),
+        (on_instance, json!({"disks": [{}]}), false),
+        (
+            on_instance,
+            json!({"disks": [{"volume": "b", "size": 1}]}),
+            false,
+        ),
+        (on_instance, json!({"disks": {"volume": "b"}}), false),
+        (
+            on_network,
+            json!({"private": {"cidr": "10.1.0.0/24"}}),
+            true,
+        ),
+        (
+            on_network,
+            json!({"private": {"cidr": "10.1.0.0/24", "x": 1}}),
+            false,
+        ),
+        (on_network, json!({"other": {}}), false),
+    ] {
+        let body = json!({"spec": spec});
+        let both = (reads(stored, &body), takes(document, call, &body));
+        assert_eq!(both, (want, want), "{call}: {body}");
+    }
+    for (body, want) in [
+        (json!({}), true),
+        (json!({"labels": {"a": "b", "c": null}}), true),
+        (json!({"labels": null, "etag": null}), true),
+        (json!({"labels": {"a": 1}}), false),
+        (json!({"spec": null}), false),
+        (json!({"status": {}, "metadata": {"name": "x"}}), true),
+        (json!({"status": 1}), false),
+        (json!({"note": 1}), false),
+    ] {
+        let both = (
+            changes::<NodeSpec>(&node, &body),
+            takes(&operator, NODE, &body),
+        );
+        assert_eq!(both, (want, want), "{body}");
+    }
+}
+
+/// Every reader refuses a field that is not known, at every depth, so every body says so.
+#[test]
+fn every_body_is_described_closed() {
+    for document in both() {
+        let mut bodies = 0;
+        for (call, o) in operations(&document) {
+            // What is told as read is not what a reader takes: it is compared.
+            let mut body = o["requestBody"].clone();
+            for (_, media) in body["content"].as_object_mut().into_iter().flatten() {
+                let fields = media["schema"]["properties"].as_object_mut();
+                fields
+                    .into_iter()
+                    .for_each(|f| f.retain(|_, field| field["readOnly"] != true));
+            }
+            let named = reached(&document, &body);
+            let named = named.iter().map(|n| &document["components"]["schemas"][n]);
+            for schema in named.chain([&body]) {
+                walk(schema, "", &mut |_, fields| {
+                    if fields.get("properties").is_some_and(Value::is_object) {
+                        let more = fields.get("additionalProperties");
+                        assert_eq!(more, Some(&json!(false)), "{call}");
+                        bodies += 1;
+                    }
+                });
+            }
+        }
+        assert!(bodies > 20, "{bodies}");
+    }
+}
+
+/// What the platform sets is told in a change as what is only read, and never as required.
+#[test]
+fn a_change_tells_what_only_the_platform_sets() {
+    let [customer, operator] = both();
+    let mut told = 0;
+    for (call, o) in [&customer, &operator].into_iter().flat_map(operations) {
+        let schema = &o["requestBody"]["content"][MERGE_PATCH]["schema"];
+        if schema.is_object() {
+            for part in ["metadata", "status"] {
+                assert_eq!(schema["properties"][part]["readOnly"], true, "{call}");
+            }
+            assert!(schema["required"].is_null(), "{call}");
+            told += 1;
+        }
+    }
+    assert!(told > 10, "{told}");
+}
+
+/// Who may call it: a person's session where the gate takes one, and it alone for what is asked
+/// about it; the provider's token where a session is made.
+#[test]
+fn an_operation_says_what_it_is_called_with() {
+    let customer = of(Side::Tenant);
+    let told = |call: &str| operation(&customer, call)["security"].clone();
+    let key = json!({"adminKey": []});
+    let session = json!({"session": []});
+    for (call, want) in [
+        ("GET /v1/version", json!([key])),
+        ("GET /v1/operations/{id}", json!([key])),
+        ("GET /v1/orgs/{org}/whoami", json!([key, session])),
+        (
+            "GET /v1/orgs/{org}/projects/{project}/volumes",
+            json!([key, session]),
+        ),
+        (
+            "POST /v1/orgs/{org}/sessions",
+            json!([{"providerToken": []}]),
+        ),
+        ("DELETE /v1/orgs/{org}/sessions/current", json!([session])),
+    ] {
+        assert_eq!(told(call), want, "{call}");
+    }
+    for (call, o) in operations(&of(Side::Platform)) {
+        if call.contains(" /v1/platform/") {
+            assert_eq!(o["security"], json!([key]), "{call}");
+        }
+    }
+}
+
+/// No program takes what a person signs in with (`only_the_api_server_checks_tokens`), and the
+/// description says so, until the first that does.
+#[test]
+fn a_sign_in_that_no_program_serves_is_said_so() {
+    for document in both() {
+        for scheme in ["providerToken", "session"] {
+            let told = &document["components"]["securitySchemes"][scheme]["description"];
+            assert!(told.as_str().unwrap().contains("Not in use yet"), "{told}");
+        }
+    }
+}
+
+/// The status of a success is the one the server gives: a new session is `201`.
+#[test]
+fn a_new_session_is_told_as_201() {
+    let customer = of(Side::Tenant);
+    let good = operations(&customer).into_iter().flat_map(|(call, o)| {
+        let codes = o["responses"].as_object().unwrap().keys();
+        let codes: Vec<_> = codes.filter(|c| c.starts_with('2')).cloned().collect();
+        codes.into_iter().map(move |code| format!("{call} {code}"))
+    });
+    let other: Vec<_> = good.filter(|told| !told.ends_with(" 200")).collect();
+    assert_eq!(other, ["POST /v1/orgs/{org}/sessions 201"]);
+}
+
+/// A body that may be left out is said so, and no other.
+#[test]
+fn a_body_that_may_be_left_out_is_not_required() {
+    let sides = both();
+    let all = sides.iter().flat_map(operations);
+    let free = all.filter(|(_, o)| o["requestBody"]["required"] == false);
+    let free: BTreeSet<_> = free.map(|(call, _)| call).collect();
+    assert_eq!(
+        Vec::from_iter(free),
+        [
+            "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
+            "POST /v1/platform/identityProviders/{provider}:disable",
+        ]
+    );
+}
+
+/// A permission that only one call asks names it, so `SHARED` has no such call and none that is gone.
+#[test]
+fn every_shared_name_is_used() {
+    let table = crate::routes::table();
+    let ids: Vec<_> = table
+        .calls()
         .iter()
         .flat_map(operations)
         .filter(|(_, o)| !o["requestBody"]["description"].is_null())

@@ -3989,6 +3989,12 @@ const RESERVED_WORDS: &[(&str, &str, usize, &str)] = &[
         1,
         "a keyword of a schema, which is not told",
     ),
+    (
+        "crates/apiserver/src/describe.rs",
+        "platform",
+        1,
+        "the scope a call is on, in the API's description",
+    ),
     ("api/src/tenancy.rs", "platform", 1, "the list itself"),
     ("api/src/tenancy.rs", "torngat", 1, "the list itself"),
     ("api/src/tenancy.rs", "default", 1, "the list itself"),
