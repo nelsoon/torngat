@@ -3060,10 +3060,10 @@ const API_OFF_LIST: &[(&str, &str, &str, &str, &str)] = &[
     ),
     (
         "crates/apiserver/src/role_bindings.rs",
-        "of_provider",
+        "resting",
         "Tenant",
         "iam/platform",
-        "of the delete of a provider of the platform only",
+        "of the delete of a provider of the platform only: a customers' delete searches its organization",
     ),
     (
         "crates/apiserver/src/role_bindings.rs",
