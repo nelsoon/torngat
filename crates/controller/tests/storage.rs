@@ -489,6 +489,33 @@ async fn record(e: &Env, v: &Volume) -> VolumeKeyRecord {
     serde_json::from_slice(&patient(e).get(&at).await.unwrap().unwrap().value).unwrap()
 }
 
+/// A program of the customers' API (#571) cannot make the record of a volume that has a pool vanish,
+/// after which the leader's pass would destroy its key; nor clear its pool first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_placed_volume_s_record_cannot_vanish_under_the_customers_caller() {
+    let e = env_with(Vec::new(), false, false).await;
+    let mut n1 = node(&e, "n1", "active").await;
+    let p = pool(&e, "n1-data", "n1").await;
+    let mut v = volume(&e, &scope(), "data", &p).await;
+    key(&mut n1, &v).await.unwrap();
+    let customers = torngat_seam::Seam::serving(e.store.clone(), None);
+    let customers = customers.of_caller(torngat_seam::Caller::Tenant);
+    let at = keys::volume(&scope(), &v.metadata.name).unwrap();
+    let stored = e.store.get(&at).await.unwrap().unwrap();
+    let as_read = Precondition::Revision(stored.revision);
+    v.status.pool = None;
+    let value = serde_json::to_vec(&v).unwrap();
+    for refused in [
+        customers.delete(at.clone(), as_read).await,
+        customers.put(at.clone(), value, as_read).await,
+    ] {
+        let forged = matches!(refused, Err(torngat_store::StoreError::Refused(_)));
+        assert!(forged, "{refused:?}");
+    }
+    assert_eq!(destroy_volume_keys_once(&e.store).await.unwrap(), 0);
+    assert_eq!(e.store.get(&at).await.unwrap(), Some(stored));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn keys_are_destroyed_with_their_volumes() {
     // States are set by hand: no background passes.

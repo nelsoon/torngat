@@ -1821,7 +1821,8 @@ own bounds and the one server certificate it may ask for. The customers' puts an
 state key again as it is and changes it in no other way, and the operators' a project's, beside a
 freeze of it (`organization_state.rs`). What the customers' writes of an
 instance, a volume, an image or a network is checked too (`customers_write.rs`): each write says the
-exact state of its key, a record written again keeps its uid, and a new one has a uid that the
+exact state of its key, a record written again keeps its uid and, but for a short list, its status, one
+of which something may be on a node is not removed, and a new one has a uid that the
 controller program gave (`Seam::new_uid`, the call `Uid.New`; `issued.rs`: in memory, 4,096 at most,
 10 minutes each, 50 a second, forgotten with the lead). The customers'
 program connects as the first and asks nothing yet ([below](#the-customers-program)); both sides

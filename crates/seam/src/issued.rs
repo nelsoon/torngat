@@ -347,9 +347,10 @@ mod tests {
         let (issued, start) = (Arc::new(Issued::default()), Instant::now());
         let first = asking(&issued, start, UIDS_A_SECOND).join_all().await;
         assert!(first.iter().all(|(_, at)| *at == Some(Duration::ZERO)));
-        for _ in 0..2 {
+        // As often as there are turns in a second, so that one taken each time by the first in line shows.
+        for _ in 0..UIDS_A_SECOND {
             let mut waiting = asking(&issued, start, UIDS_WAITED_FOR);
-            tokio::time::sleep(SECOND / 4).await;
+            tokio::time::sleep(SECOND / 100).await;
             assert!(waiting.try_join_next().is_none());
             waiting.shutdown().await;
         }

@@ -227,6 +227,7 @@ impl Stored {
             image.spec.source.checksum = Checksum::Sha256(sum);
             image.status.uploaded = false;
             image.status.phase = ImagePhase::Pending;
+            (image.status.node, image.status.node_uid) = (None, None);
         })
     }
 
