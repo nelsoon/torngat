@@ -1443,7 +1443,8 @@ Each instance is a systemd unit of its own, `torngat-vm-<uid>.service`, in `torn
   files, it starts over instead). The
   serial port is the socket `/run/torngat-vm-control/<uid>/console.sock` (still logged to `console.log`), next to its
   QMP socket `qmp.sock`: systemd makes both (root's, through the unit `torngat-vm-<uid>.socket`, which stops with the
-  instance) and hands them to QEMU. `torngatd` holds the console's only connection while users have console sessions;
+  instance) and hands them to QEMU. `torngatd` holds the console's only connection while users have console sessions
+  (at most 16 on a node at once, 8 of them of one project; one more is refused with `409 ABORTED`);
   do not connect to either by hand. Instances started before this version have theirs in `/run/torngat-vm/<uid>/`
   until they restart.
 - Do not start or stop these units by hand: `torngatd` starts again what should run and stops what should not.

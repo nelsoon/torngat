@@ -632,7 +632,10 @@ Only the API writes a type's record; the controller's passes read it, whether it
   no longer listed are closed only at the end of a complete walk, so a walk cut short leaves them
   open until a later full pass. What the agent keeps of a volume between its steps (a key refusal
   and when to ask again, the mark of a format of this process, the last report) is one value, lent
-  whole to the volume's step. The images keep the view the pass started with, and the image part of
+  whole to the volume's step. The steps of all images importing on the node run at once, but at
+  most two read their upload from the controller, one of a project's image and one of a platform
+  image; the others wait without a call, so that the heartbeats have a stream of the session's
+  connection (it has 32; `UploadTurns`, `crates/agent/src/import.rs`). The images keep the view the pass started with, and the image part of
   a pass begins only while storage would still begin a step; the instances and networks keep the
   view the pass started with to its end until the dispatcher (D1). Storage does not wait for a
   restart for the roles that a newer view of the same stream makes due (a deviation from the #503

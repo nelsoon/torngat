@@ -34,7 +34,7 @@ pub enum LinkError {
     Failed,
     #[error("another session types on this console")]
     Taken,
-    #[error("too many sessions on this console")]
+    #[error("too many console sessions")]
     Full,
     #[error("the instance has no interactive console: restart it")]
     NoConsole,

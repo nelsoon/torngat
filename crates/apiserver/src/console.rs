@@ -38,7 +38,7 @@ pub enum ConsoleError {
     /// Another session types on the console.
     #[error("another session types on this console")]
     Taken,
-    #[error("too many sessions on this console")]
+    #[error("too many console sessions")]
     Full,
     /// The instance has no interactive console (started by an older version).
     #[error("the instance has no interactive console")]
@@ -146,7 +146,7 @@ fn api_error(e: ConsoleError) -> ApiError {
             "another session types on this console: use mode=watch, or retry later".into(),
         ),
         ConsoleError::Full => {
-            ApiError::Aborted("too many sessions on this console: retry later".into())
+            ApiError::Aborted("too many console sessions are open: retry later".into())
         }
         ConsoleError::NoConsole => ApiError::FailedPrecondition(
             "the instance has no interactive console: stop and start it".into(),

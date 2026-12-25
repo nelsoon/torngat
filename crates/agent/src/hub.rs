@@ -12,8 +12,9 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, broadcast, mpsc};
 use tokio::task::JoinHandle;
+use torngat_api::Scope;
 use uuid::Uuid;
 
 /// A console's byte stream (QEMU's serial socket, or a fake one in tests).
@@ -22,6 +23,13 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin + 'static> ConsoleIo for T {}
 
 /// Sessions on one console at once.
 pub const MAX_SESSIONS: usize = 8;
+/// Sessions on a node at once. Each is a stream of the connection to the controller, which has 32:
+/// with the 2 reads of uploads (`crate::import`) and the 6 other calls the agent has at once
+/// (heartbeat, `Sync`, `Requests`, inventory, renewal, the worker's one report or question) it is
+/// 24, so that a heartbeat never waits for a stream.
+pub const NODE_SESSIONS: usize = 16;
+/// Sessions of one project on a node at once, so that one does not take all of the node's.
+pub const PROJECT_SESSIONS: usize = 8;
 /// Largest piece of input or output passed on at once.
 pub const CHUNK: usize = 4096;
 /// Output pieces a session may be behind before it is closed.
@@ -31,7 +39,8 @@ const BEHIND: usize = 64;
 pub enum AttachError {
     #[error("another session types on this console")]
     Taken,
-    #[error("too many sessions on this console")]
+    /// Also when the node or the project has too many.
+    #[error("too many console sessions")]
     Full,
     /// The instance has no interactive console (started by an older version).
     #[error("no interactive console: restart the instance")]
@@ -42,6 +51,42 @@ pub enum AttachError {
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The places of a node's console sessions ([`NODE_SESSIONS`], [`PROJECT_SESSIONS`]).
+#[derive(Debug)]
+pub struct Places {
+    node: Arc<Semaphore>,
+    /// By project; `None`: the sessions of instances whose project the node does not know.
+    projects: Mutex<HashMap<Option<Scope>, Arc<Semaphore>>>,
+}
+
+/// One session's places, given back when dropped.
+#[derive(Debug)]
+pub struct Place(#[expect(dead_code, reason = "held")] [OwnedSemaphorePermit; 2]);
+
+impl Default for Places {
+    fn default() -> Self {
+        Self {
+            node: Arc::new(Semaphore::new(NODE_SESSIONS)),
+            projects: Mutex::default(),
+        }
+    }
+}
+
+impl Places {
+    /// A place for a session on an instance of `project`.
+    pub fn take(&self, project: Option<Scope>) -> Result<Place, AttachError> {
+        let full = |_| AttachError::Full;
+        let mut projects = lock(&self.projects);
+        projects.retain(|_, p| p.available_permits() < PROJECT_SESSIONS);
+        let of = projects
+            .entry(project)
+            .or_insert_with(|| Arc::new(Semaphore::new(PROJECT_SESSIONS)));
+        let of = of.clone().try_acquire_owned().map_err(full)?;
+        let node = self.node.clone().try_acquire_owned().map_err(full)?;
+        Ok(Place([of, node]))
+    }
 }
 
 /// The interactive consoles of a node's instances.
@@ -245,6 +290,36 @@ mod tests {
         drop((w, b));
         let _c = hubs.attach(uid, false, || echo(&n)).await.unwrap();
         assert_eq!(n.load(Ordering::SeqCst), 2);
+    }
+
+    /// A project has 8 sessions on a node, all of them 16, and a session that ends gives its
+    /// place back. The instances of unknown projects count as one project's.
+    #[test]
+    fn a_node_and_a_project_have_so_many_sessions() {
+        let places = Places::default();
+        let project = |p: &str| {
+            Some(Scope::Project {
+                org: torngat_api::Name::new("acme").unwrap(),
+                project: torngat_api::Name::new(p).unwrap(),
+            })
+        };
+        let full = |p| matches!(places.take(p), Err(AttachError::Full));
+        let mut web: Vec<_> = (0..8)
+            .map(|_| places.take(project("web")).unwrap())
+            .collect();
+        assert!(full(project("web")));
+        let mut unknown: Vec<_> = (0..8).map(|_| places.take(None).unwrap()).collect();
+        assert!(full(None));
+        assert!(full(project("db")), "the node has 16");
+        unknown.pop();
+        assert!(full(project("web")), "the project has 8 still");
+        let db = places.take(project("db")).unwrap();
+        assert!(full(None), "the node has 16");
+        drop(db);
+        web.pop();
+        unknown.push(places.take(None).unwrap());
+        web.push(places.take(project("web")).unwrap());
+        assert!(full(project("db")));
     }
 
     #[tokio::test]

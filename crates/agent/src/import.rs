@@ -14,10 +14,11 @@ use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use tokio::io::AsyncReadExt;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tonic::transport::Channel;
 use torngat_api::Scope;
@@ -34,6 +35,10 @@ use crate::storage::org_project;
 
 /// How often a step that goes on is reported, so that the controller knows the import moves on.
 const PROGRESS_EVERY: Duration = Duration::from_secs(60);
+/// How long a read of an upload waits for the controller, for its answer and for each message:
+/// longer than a read may wait there for its place (12 minutes, `torngat_seam::channel::uploads`).
+/// A read that hangs would hold the turn of all images of its kind.
+const UPLOAD_WAIT: Duration = Duration::from_secs(20 * 60);
 /// The start of a qcow2 file.
 const QCOW2_MAGIC: &[u8; 4] = b"QFI\xfb";
 
@@ -111,6 +116,17 @@ struct Task {
     step: Step,
     handle: JoinHandle<Result<Done, String>>,
     reported: Instant,
+    /// It waits for its turn to read its upload.
+    waits: Arc<AtomicBool>,
+}
+
+impl Task {
+    fn doing(&self) -> &'static str {
+        match self.waits.load(Ordering::Relaxed) {
+            true => "waiting to read its upload: another one is read",
+            false => self.step.doing(),
+        }
+    }
 }
 
 /// Where an image's volumes are open: path and size.
@@ -132,6 +148,27 @@ pub struct Importer<T> {
     fill_failed: HashMap<Uuid, (Instant, String)>,
     /// Told when a task ends.
     done: Arc<Notify>,
+    upload_turns: UploadTurns,
+}
+
+/// The turns of the steps that read an upload from the controller: one read at once for the
+/// projects' images and one for the platform's (so that a project's that stalls holds up none of
+/// these); the next waits, without a call. They share the session's connection with its
+/// heartbeats: it has 32 streams, and a window (5 MiB) that two reads not taken (2 MiB each) do
+/// not fill.
+#[derive(Debug)]
+struct UploadTurns {
+    projects: Arc<Semaphore>,
+    platform: Arc<Semaphore>,
+}
+
+impl UploadTurns {
+    fn of(&self, scope: &Scope) -> Arc<Semaphore> {
+        match scope {
+            Scope::Project { .. } => self.projects.clone(),
+            Scope::Platform | Scope::Organization { .. } => self.platform.clone(),
+        }
+    }
 }
 
 fn report_of(image: &Image) -> ImageReport {
@@ -156,6 +193,10 @@ impl<T: ImageTool> Importer<T> {
             fills: HashMap::new(),
             fill_failed: HashMap::new(),
             done: Arc::new(Notify::new()),
+            upload_turns: UploadTurns {
+                projects: Arc::new(Semaphore::new(1)),
+                platform: Arc::new(Semaphore::new(1)),
+            },
         }
     }
 
@@ -310,7 +351,7 @@ impl<T: ImageTool> Importer<T> {
                     if t.reported.elapsed() >= PROGRESS_EVERY {
                         t.reported = Instant::now();
                         let mut r = report_of(image);
-                        r.message = t.step.doing().into();
+                        r.message = t.doing().into();
                         if let Sent::Error(e) = send(client, r, holdback).await {
                             tracing::warn!(image = %uid, error = %e, "cannot report progress");
                         }
@@ -382,9 +423,12 @@ impl<T: ImageTool> Importer<T> {
                 continue;
             }
             let Some(step) = want else { continue };
+            let waits = Arc::new(AtomicBool::new(false));
             let job = Job {
                 tool: self.tool.clone(),
                 client: client.clone(),
+                upload_turn: self.upload_turns.of(&image.metadata.scope),
+                waits: waits.clone(),
                 report: report_of(image),
                 uid,
                 url: image.spec.source.url.clone(),
@@ -416,6 +460,7 @@ impl<T: ImageTool> Importer<T> {
                     step,
                     handle,
                     reported: Instant::now(),
+                    waits,
                 },
             );
         }
@@ -468,6 +513,9 @@ struct Job<T> {
     tool: T,
     /// To read an uploaded image from the controller.
     client: ControlClient<Channel>,
+    upload_turn: Arc<Semaphore>,
+    /// Told to its [`Task`].
+    waits: Arc<AtomicBool>,
     report: ImageReport,
     uid: Uuid,
     url: Option<String>,
@@ -558,10 +606,14 @@ impl<T: ImageTool> Job<T> {
 }
 
 impl<T> Job<T> {
-    /// Copies the image's upload from the controller into `out`, checking its length and
-    /// checksum again.
+    /// Copies the image's upload from the controller into `out` once it is its turn, checking its
+    /// length and checksum again.
     async fn read_upload(&self, out: &mut tokio::fs::File) -> Result<(), String> {
         use tokio::io::AsyncWriteExt;
+        self.waits.store(true, Ordering::Relaxed);
+        let turn = self.upload_turn.acquire().await;
+        self.waits.store(false, Ordering::Relaxed);
+        let _turn = turn.map_err(|_| "the upload could not be read")?;
         let r = &self.report;
         let req = torngat_proto::v1::ReadUploadRequest {
             org: r.org.clone(),
@@ -574,16 +626,21 @@ impl<T> Job<T> {
             tracing::warn!(error = %e, "cannot read an upload from the controller");
             "the upload could not be read".to_owned()
         };
-        let mut stream = self
-            .client
-            .clone()
-            .read_upload(req)
-            .await
-            .map_err(lost)?
-            .into_inner();
+        let stalled = |_| {
+            tracing::warn!(image = %self.uid, "the controller says nothing of an upload: given up");
+            let minutes = UPLOAD_WAIT.as_secs() / 60;
+            format!("the upload could not be read: nothing came for {minutes} minutes")
+        };
+        let mut client = self.client.clone();
+        let answer = tokio::time::timeout(UPLOAD_WAIT, client.read_upload(req)).await;
+        let mut stream = answer.map_err(stalled)?.map_err(lost)?.into_inner();
         let mut hash = crate::fetch::Hasher::new(&self.checksum);
         let mut got: u64 = 0;
-        while let Some(chunk) = stream.message().await.map_err(lost)? {
+        while let Some(chunk) = tokio::time::timeout(UPLOAD_WAIT, stream.message())
+            .await
+            .map_err(stalled)?
+            .map_err(lost)?
+        {
             got = got.saturating_add(chunk.data.len() as u64);
             if got > self.length {
                 return Err("the upload is longer than announced".into());
@@ -999,6 +1056,7 @@ impl ImageTool for FakeImageTool {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::testing::{Answered, HttpRequest, served};
 
     /// An import runs while its image is listed, and stops once it left the list: what a `Remove`
     /// of the image does on the node (`crate::synced`).
@@ -1196,25 +1254,7 @@ mod tests {
         let answers = Answers(Arc::new(std::sync::Mutex::new(
             [tonic::Status::failed_precondition("not now"), refusal].into(),
         )));
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let at = format!("http://{}", l.local_addr().unwrap());
-        let (conns, incoming) = tokio::sync::mpsc::channel(4);
-        tokio::spawn(async move {
-            while let Ok((tcp, _)) = l.accept().await {
-                if conns.send(Ok::<_, std::io::Error>(tcp)).await.is_err() {
-                    break;
-                }
-            }
-        });
-        tokio::spawn(
-            tonic::transport::Server::builder()
-                .add_service(answers.clone())
-                .serve_with_incoming(tokio_stream::wrappers::ReceiverStream::new(incoming)),
-        );
-        let channel = tonic::transport::Endpoint::from_shared(at)
-            .unwrap()
-            .connect_lazy();
-        let mut client = ControlClient::new(channel);
+        let mut client = served(answers.clone()).await;
         let uid = Uuid::from_u128(9);
         let image: Image = serde_json::from_value(serde_json::json!({
             "metadata": {"name": "i1", "scope": Scope::Platform, "uid": uid, "generation": 1},
@@ -1247,6 +1287,242 @@ mod tests {
             failure.message
         );
         assert!(!imp.importing(uid), "its step is not started again");
+    }
+
+    /// A control service that keeps each `ReadUpload` it was asked waiting, notes the messages of
+    /// the images' reports and answers every call but `ReadUpload` at once.
+    #[derive(Clone)]
+    struct StalledUploads {
+        /// A read is answered, then waits with nothing said; otherwise it waits for its answer.
+        begins: bool,
+        asked: Arc<std::sync::atomic::AtomicUsize>,
+        /// A read waits for a permit of it, then ends as failed.
+        go_on: Arc<Semaphore>,
+        said: Said,
+    }
+
+    /// The name of each image reported, with the report's message.
+    #[derive(Clone, Default)]
+    struct Said(Arc<std::sync::Mutex<Vec<(String, String)>>>);
+
+    impl tonic::server::UnaryService<ImageReport> for Said {
+        type Response = torngat_proto::v1::ReportResponse;
+        type Future = std::future::Ready<Result<tonic::Response<Self::Response>, tonic::Status>>;
+
+        fn call(&mut self, r: tonic::Request<ImageReport>) -> Self::Future {
+            let r = r.into_inner();
+            self.0.lock().unwrap().push((r.name, r.message));
+            std::future::ready(Ok(tonic::Response::new(Self::Response {})))
+        }
+    }
+
+    impl tonic::server::NamedService for StalledUploads {
+        const NAME: &'static str = torngat_proto::v1::control_server::SERVICE_NAME;
+    }
+
+    impl tower::Service<HttpRequest> for StalledUploads {
+        type Response = tonic::codegen::http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = Answered;
+
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, r: HttpRequest) -> Self::Future {
+            let this = self.clone();
+            Box::pin(async move {
+                let path = r.uri().path();
+                if path.ends_with("/ReportImage") {
+                    let codec = torngat_proto::codec::BoundedCodec::default();
+                    let mut grpc = tonic::server::Grpc::new(codec);
+                    return Ok(grpc.unary(this.said, r).await);
+                }
+                if path.ends_with("/ReadUpload") {
+                    this.asked.fetch_add(1, Ordering::SeqCst);
+                    if this.begins {
+                        let nothing = tokio_stream::pending::<Result<_, tonic::Status>>();
+                        let nothing: http_body_util::StreamBody<_> =
+                            http_body_util::StreamBody::new(tokio_stream::StreamExt::map(
+                                nothing,
+                                |b: Result<bytes::Bytes, _>| b.map(hyper::body::Frame::data),
+                            ));
+                        let mut answer =
+                            tonic::codegen::http::Response::new(tonic::body::Body::new(nothing));
+                        let grpc =
+                            tonic::codegen::http::HeaderValue::from_static("application/grpc");
+                        answer.headers_mut().insert("content-type", grpc);
+                        return Ok(answer);
+                    }
+                    this.go_on.acquire().await.unwrap().forget();
+                }
+                Ok(tonic::Status::aborted("answered").into_http())
+            })
+        }
+    }
+
+    impl StalledUploads {
+        fn new(begins: bool) -> Self {
+            Self {
+                begins,
+                asked: Arc::default(),
+                go_on: Arc::new(Semaphore::new(0)),
+                said: Said::default(),
+            }
+        }
+
+        /// Until `n` reads were asked in all.
+        async fn reaches(&self, n: usize) {
+            let asked = async {
+                while self.asked.load(Ordering::SeqCst) < n {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let asked = tokio::time::timeout(Duration::from_secs(10), asked).await;
+            assert!(
+                asked.is_ok(),
+                "{} of {n}",
+                self.asked.load(Ordering::SeqCst)
+            );
+        }
+    }
+
+    /// `n` images of a project, each with an upload to be read, named `i0` and so on.
+    fn uploaded(n: usize) -> Vec<Image> {
+        let one = |i: usize| {
+            serde_json::from_value(serde_json::json!({
+                "metadata": {"name": format!("i{i}"), "uid": Uuid::from_u128(i as u128 + 1),
+                             "scope": {"kind": "project", "org": "acme", "project": "web"},
+                             "generation": 1},
+                "spec": {"source": {"checksum": {"sha256": "ab".repeat(32)}},
+                         "volume_type": "t0"},
+                "status": {"phase": "importing", "node": "n1", "uploaded": true,
+                           "download_bytes": 1024},
+            }))
+            .unwrap()
+        };
+        (0..n).map(one).collect()
+    }
+
+    /// A pass of `imp` over `images`, whose staging volumes are the file `staging`.
+    async fn pass(
+        imp: &mut Importer<FakeImageTool>,
+        client: &mut ControlClient<Channel>,
+        images: &[Image],
+        staging: &Path,
+    ) {
+        let opened = |_: &Image, staged: bool| staged.then(|| (staging.to_owned(), 4096));
+        let (settings, mut holdback) = (ImageSettings::default(), HeldBack::default());
+        imp.reconcile(client, images, &settings, opened, &mut holdback)
+            .await;
+    }
+
+    /// A node that imports more uploads at once than its connection has streams (32,
+    /// `control_server` of the controller) still sends its heartbeats on it: one upload is
+    /// asked for, and the others after it. A platform image does not wait for the projects'.
+    #[tokio::test]
+    async fn uploads_that_wait_leave_the_connection_to_the_heartbeats() {
+        const IMAGES: usize = 33;
+        let service = StalledUploads::new(false);
+        let mut client = served(service.clone()).await;
+        // The first, so that the client knows the connection's limit.
+        assert!(crate::testing::beats(&client).await);
+
+        let staging = tempfile::NamedTempFile::new().unwrap();
+        let mut images = uploaded(IMAGES);
+        images[0].metadata.scope = Scope::Platform;
+        let mut imp = Importer::new(FakeImageTool::default());
+        pass(&mut imp, &mut client, &images[1..], staging.path()).await;
+        service.reaches(1).await;
+        // Time for the others to be asked, if they do not wait.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let asked = service.asked.load(Ordering::SeqCst);
+        assert!(
+            crate::testing::beats(&client).await,
+            "{asked} uploads asked"
+        );
+        assert_eq!(asked, 1);
+        pass(&mut imp, &mut client, &images, staging.path()).await;
+        service.reaches(2).await;
+
+        // None is forgotten.
+        service.go_on.add_permits(IMAGES);
+        service.reaches(IMAGES).await;
+    }
+
+    /// A read that hangs, before its answer or after, is given up after [`UPLOAD_WAIT`] with a
+    /// reason, and the next one gets its turn.
+    #[tokio::test]
+    async fn a_read_that_hangs_gives_its_turn_to_the_next() {
+        for begins in [false, true] {
+            let service = StalledUploads::new(begins);
+            let mut client = served(service.clone()).await;
+            let staging = tempfile::NamedTempFile::new().unwrap();
+            let images = uploaded(2);
+            let mut imp = Importer::new(FakeImageTool::default());
+            pass(&mut imp, &mut client, &images, staging.path()).await;
+            service.reaches(1).await;
+            // Until its answer began to be waited past.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            tokio::time::pause();
+            tokio::time::advance(UPLOAD_WAIT - Duration::from_secs(10)).await;
+            for _ in 0..100 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(service.asked.load(Ordering::SeqCst), 1, "given up early");
+            let reads = &imp.tasks[&images[0].metadata.uid].handle;
+            assert!(!reads.is_finished(), "given up early");
+            tokio::time::advance(Duration::from_secs(20)).await;
+            tokio::time::resume();
+            service.reaches(2).await;
+            pass(&mut imp, &mut client, &images, staging.path()).await;
+            let said = service.said.0.lock().unwrap().clone();
+            let why = "the upload could not be read: nothing came for 20 minutes";
+            assert_eq!(said, [("i0".to_owned(), why.to_owned())], "{begins}");
+        }
+    }
+
+    /// The turn of an image that is deleted while its upload is read goes to the next one.
+    #[tokio::test]
+    async fn a_deleted_image_gives_its_turn_to_the_next() {
+        let service = StalledUploads::new(false);
+        let mut client = served(service.clone()).await;
+        let staging = tempfile::NamedTempFile::new().unwrap();
+        let images = uploaded(2);
+        let mut imp = Importer::new(FakeImageTool::default());
+        pass(&mut imp, &mut client, &images, staging.path()).await;
+        service.reaches(1).await;
+        assert!(
+            !imp.tasks[&images[0].metadata.uid]
+                .waits
+                .load(Ordering::Relaxed)
+        );
+        pass(&mut imp, &mut client, &images[1..], staging.path()).await;
+        assert!(!imp.importing(images[0].metadata.uid));
+        service.reaches(2).await;
+    }
+
+    /// An image that waits for its turn says so in its progress, not that it is downloading.
+    #[tokio::test]
+    async fn an_image_that_waits_for_its_turn_says_so() {
+        let service = StalledUploads::new(false);
+        let mut client = served(service.clone()).await;
+        let staging = tempfile::NamedTempFile::new().unwrap();
+        let images = uploaded(2);
+        let mut imp = Importer::new(FakeImageTool::default());
+        pass(&mut imp, &mut client, &images, staging.path()).await;
+        service.reaches(1).await;
+        for t in imp.tasks.values_mut() {
+            t.reported = t.reported.checked_sub(PROGRESS_EVERY).unwrap();
+        }
+        pass(&mut imp, &mut client, &images, staging.path()).await;
+        let said = service.said.0.lock().unwrap().clone();
+        let waits = "waiting to read its upload: another one is read";
+        let expected = [("i0", "downloading"), ("i1", waits)];
+        assert_eq!(said, expected.map(|(i, m)| (i.to_owned(), m.to_owned())));
     }
 
     #[test]

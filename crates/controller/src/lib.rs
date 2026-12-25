@@ -1216,10 +1216,20 @@ const CONTROL_LIMITS: ControlLimits = ControlLimits {
     timeout: Duration::from_secs(30),
 };
 
+/// What a call may have sent that its handler has not read yet, and what all calls of a connection
+/// may: 32 streams (below) that nobody reads fill 2 MiB of the 4, so that they never hold back
+/// another call of the connection, a node's heartbeat first (#571). With hyper's defaults (1 MiB
+/// both) one console whose client does not read does. Data from the node only: what it reads, an
+/// upload, is bounded by its own windows.
+const CONTROL_STREAM_WINDOW: u32 = 64 << 10;
+const CONTROL_CONNECTION_WINDOW: u32 = 4 << 20;
+
 /// The server of the control endpoint, with its per-connection limits.
 fn control_server(limits: ControlLimits) -> tonic::transport::Server {
     tonic::transport::Server::builder()
         .timeout(limits.timeout)
+        .initial_stream_window_size(CONTROL_STREAM_WINDOW)
+        .initial_connection_window_size(CONTROL_CONNECTION_WINDOW)
         // Per connection; a node has one sync stream at a time.
         .max_concurrent_streams(32)
 }
