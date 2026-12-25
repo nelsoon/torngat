@@ -56,6 +56,7 @@ pub mod channel;
 pub mod client;
 mod fence;
 pub mod heard;
+pub mod holds;
 mod local;
 mod on_node;
 pub mod operations;
