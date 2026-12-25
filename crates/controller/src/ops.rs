@@ -135,7 +135,7 @@ pub(crate) fn scan_due(
 ) -> Vec<(Key, u64, Arc<Instance>)> {
     rows.into_iter()
         .filter_map(|(key, v)| {
-            let inst = serde_json::from_slice::<Instance>(&v.value).ok()?;
+            let inst = <Instance as torngat_seam::record::Record>::decode(&key, &v.value).ok()?;
             is_due(&inst, frozen.covers(&key)).then(|| (key, v.revision, Arc::new(inst)))
         })
         .collect()
@@ -352,6 +352,29 @@ mod tests {
         let removed = crate::deletes::finish_deletes_once(ctl.sched()).await;
         assert_eq!(removed.unwrap(), 1);
         only_ended(&store, op, None).await;
+        store.shutdown().await.unwrap();
+    }
+
+    /// An instance that says another project than its key's: its operation ends in its key's project,
+    /// and the other's of the same id is not written (#571).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_operation_is_written_in_its_instance_s_key_s_project() {
+        let (_dir, store) = store().await;
+        let ctl = controller(&store);
+        let op = pending(Uuid::now_v7());
+        let said = serde_json::to_vec(&op).unwrap();
+        // The instance says `projects()[0]`, as the operation there.
+        let of = &projects()[1];
+        let name = torngat_api::Name::new("vm").unwrap();
+        for (key, value) in [
+            (okey(op.id), said.clone()),
+            (keys::instance(of, &name).unwrap(), running(op.id)),
+        ] {
+            store.put(key, value, Precondition::None).await.unwrap();
+        }
+        assert_eq!(complete_operations_once(ctl.sched()).await.unwrap(), 1);
+        assert_eq!(store.get(&okey(op.id)).await.unwrap().unwrap().value, said);
+        assert!(is_done(&store, of, op.id).await.unwrap());
         store.shutdown().await.unwrap();
     }
 

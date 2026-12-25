@@ -8,6 +8,7 @@ use torngat_store::{Key, KeyError, Precondition, Prefix, Store, StoreError};
 use uuid::Uuid;
 
 use super::OpError;
+use crate::record::{self, Record};
 
 /// The record of a volume's key, by the volume's uid (`keys/volumes/<uid>`): the key wrapped by
 /// its project's key, until the volume is gone. At-rest format, unchanged.
@@ -28,20 +29,11 @@ pub struct VolumeKeyRecord {
     pub wrapped: Option<Wrapped>,
 }
 
+impl Record for VolumeKeyRecord {}
+
 /// A field that must be there, `null` or not.
 fn stated<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Wrapped>, D::Error> {
     Option::deserialize(d)
-}
-
-/// The key of a volume's record: `storage/[<scope>/]volumes/<name>` (the controller's
-/// `keys::volume`; a platform object has no scope segment).
-fn volume(scope: &Scope, name: &Name) -> Result<Key, KeyError> {
-    let mut s = match scope {
-        Scope::Platform => vec![],
-        s => s.segments(),
-    };
-    s.extend(["volumes", name.as_str()]);
-    Key::new("storage", s)
 }
 
 /// The key of a volume's key record (the controller's `keys::volume_key`).
@@ -93,6 +85,7 @@ pub(crate) async fn destroy_between(
     mut between: impl AsyncFnMut(),
 ) -> Result<(), OpError> {
     let at = volume_key(uid)?;
+    let of = record::volume_key(scope, name)?;
     let refused = |why: &str| {
         tracing::warn!(volume = %uid, why, "Volume.DestroyKey refused");
         OpError::Refused(format!("the key of {name} under that uid: {why}"))
@@ -109,9 +102,9 @@ pub(crate) async fn destroy_between(
         {
             return Err(refused("the key record is another volume's"));
         }
-        match store.get(&volume(scope, name)?).await? {
+        match store.get(&of).await? {
             Some(v) => {
-                let v: Volume = serde_json::from_slice(&v.value)?;
+                let v = Volume::decode(&of, &v.value)?;
                 if v.metadata.uid != uid || v.status.phase != VolumePhase::Deleting {
                     return Err(refused("the volume is not being deleted under that uid"));
                 }

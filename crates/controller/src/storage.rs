@@ -13,13 +13,13 @@
 use std::collections::{BTreeSet, HashMap};
 
 use serde::Serialize;
-use serde::de::DeserializeOwned;
 use torngat_api::storage::{
     MAX_VOLUMES_PER_POOL, PoolHealth, PoolHealthState, PoolRef, StorageCapabilities, StoragePool,
     Volume, VolumePhase, VolumeType,
 };
 use torngat_api::{Name, Scope};
 use torngat_seam::Seam;
+use torngat_seam::record::Record;
 use torngat_store::{Key, Kv, Precondition, StoreError, Versioned};
 use uuid::Uuid;
 
@@ -63,7 +63,7 @@ via_controller!(StoreError, torngat_store::KeyError, serde_json::Error);
 
 /// Reads, changes and writes back an object with compare-and-swap, retrying on conflicts. `change`
 /// returns false to leave it as it is. `None` if there is no object.
-pub(crate) async fn modify<T: Serialize + DeserializeOwned>(
+pub(crate) async fn modify<T: Serialize + Record>(
     kv: &impl Kv,
     key: &Key,
     mut change: impl FnMut(&mut T) -> bool,
@@ -72,7 +72,7 @@ pub(crate) async fn modify<T: Serialize + DeserializeOwned>(
         let Some(v) = kv.get(key).await? else {
             return Ok(None);
         };
-        let mut obj: T = serde_json::from_slice(&v.value)?;
+        let mut obj = T::decode(key, &v.value)?;
         if !change(&mut obj) {
             return Ok(Some(obj));
         }
@@ -93,24 +93,24 @@ pub(crate) async fn modify<T: Serialize + DeserializeOwned>(
 }
 
 /// An object and its revision. An object that does not decode is an error, never "missing".
-pub(crate) async fn get<T: DeserializeOwned>(
+pub(crate) async fn get<T: Record>(
     kv: &impl Kv,
     key: &Key,
 ) -> Result<Option<(T, u64)>, PlaceError> {
     match kv.get(key).await? {
-        Some(v) => Ok(Some((serde_json::from_slice(&v.value)?, v.revision))),
+        Some(v) => Ok(Some((T::decode(key, &v.value)?, v.revision))),
         None => Ok(None),
     }
 }
 
 /// Every object under a prefix, with what was stored. `None` if one does not decode.
-pub(crate) async fn all<T: DeserializeOwned>(
+pub(crate) async fn all<T: Record>(
     kv: &impl Kv,
     prefix: &torngat_store::Prefix,
 ) -> Result<Option<Vec<(T, Versioned)>>, ScheduleError> {
     let mut out = Vec::new();
     for (k, v) in list_all(kv, prefix).await? {
-        match serde_json::from_slice(&v.value) {
+        match T::decode(&k, &v.value) {
             Ok(o) => out.push((o, v)),
             Err(e) => {
                 tracing::error!(key = k.as_str(), error = %e, "unreadable object");

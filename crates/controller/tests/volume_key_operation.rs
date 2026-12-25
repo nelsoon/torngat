@@ -363,6 +363,28 @@ async fn no_key_is_made_for_a_destroyed_uid() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A volume record under another name, with the uid of a volume that has its key: refused as one that
+/// is not on the node, no write counted, and the key record as it was (#571). The volume it was made
+/// for still gets it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn volume_key_is_refused_under_another_volume_s_name() {
+    let e = env_with(Vec::new(), false, false).await;
+    set_phase(&e, "n1", "active").await;
+    let p = pool(&e, "n1-data", "n1", true).await;
+    let v = volume(&e, &web(), "a", &p, true).await;
+    let (_, key) = given(ask(&e, "n1", &v).await);
+    let before = key_records(&e).await;
+    for (scope, name) in [(web(), "b"), (api(), "a")] {
+        let mut other = volume(&e, &scope, name, &p, true).await;
+        other.metadata.uid = v.metadata.uid;
+        save(&e, &other).await;
+        assert_eq!(refusal(ask(&e, "n1", &other).await), not_on_node());
+        assert_eq!(key_records(&e).await, before);
+    }
+    assert_eq!(given(ask(&e, "n1", &v).await), (0, key));
+    e.store.shutdown().await.unwrap();
+}
+
 /// A volume `formatted`, or whose first format began, without a key record: refused with the
 /// text the node shows, no write counted, and neither the volume's key record nor its project's
 /// made (the check comes before the project's key is read or made).

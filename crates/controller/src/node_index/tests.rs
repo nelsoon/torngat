@@ -475,7 +475,7 @@ fn valid(r: &mut Rng, what: Gen, name: &str, scope: &Scope) -> Value {
             } else {
                 json!({"provider": {"network": format!("pr{}", r.below(3))}})
             };
-            // Now and then not the name of its key: the full read goes by the object's name.
+            // Now and then not the name of its key, which both sides go by (#571).
             let named = if r.chance(10) {
                 format!("net{}", r.below(3))
             } else {
@@ -1043,6 +1043,21 @@ pub(crate) fn instance(name: &str, node: Option<&str>, networks: &[&str]) -> Vec
         "status": {"node": node, "node_uid": node.map(node_uid), "phase": "running"},
     }))
     .unwrap()
+}
+
+/// The instance record `value` as one of the project `scope`: its scope, and a uid of its own there. As
+/// it is when it is no record.
+pub(crate) fn in_project(scope: &Scope, value: Vec<u8>) -> Vec<u8> {
+    let Ok(mut v) = serde_json::from_slice::<Value>(&value) else {
+        return value;
+    };
+    let Some(uid) = v.pointer("/metadata/uid").and_then(Value::as_str) else {
+        return value;
+    };
+    let of = [&scope.segments().join("/"), uid].join("/");
+    v["metadata"]["uid"] = json!(instance_uid(&of));
+    v["metadata"]["scope"] = json!(scope);
+    serde_json::to_vec(&v).unwrap()
 }
 
 pub(crate) fn ikey(name: &str) -> Key {
@@ -2996,6 +3011,92 @@ fn a_join_names_its_leader_by_its_pinned_key() {
     assert_eq!((rev, i.action), (30, MemberAction::Join));
     assert_eq!(i.leader.unwrap().spki_sha256, pin);
 }
+/// The bytes that a node is given of the row of `key` in `w`.
+fn bytes_of(w: &World, key: &Key) -> Vec<u8> {
+    let (i, v, m) = (w.instances.ok(key), w.volumes.ok(key), w.images.ok(key));
+    let row = i.map(|r| &r.bytes).or(v.map(|r| &r.bytes));
+    row.or(m.map(|r| &r.bytes)).unwrap().to_vec()
+}
+
+/// A node is sent a record that says another scope or name than its key as the key says (#571), one
+/// that is its key's byte for byte as it is stored (an instance less what only its guest needs, which
+/// this one has not). What was corrected is logged once per key and revision, also when the index is
+/// built again, never with what the record says.
+#[test]
+fn a_node_is_sent_the_corrected_record() {
+    let layout = Layout::new().unwrap();
+    let [web, db] = &projects()[..] else {
+        unreachable!()
+    };
+    let object = |name: &str, scope: &Scope, spec: Value, status: Value| {
+        let m = json!({"name": name, "scope": scope, "uid": Uuid::from_u128(9), "generation": 1});
+        serde_json::to_vec(&json!({"metadata": m, "spec": spec, "status": status})).unwrap()
+    };
+    let volume = |name: &str, scope: &Scope| {
+        let spec = json!({"volume_type": "fast", "size_gib": 1});
+        object(name, scope, spec, json!({"phase": "placed"}))
+    };
+    let image = |name: &str, scope: &Scope| {
+        let source = json!({"checksum": {"sha256": "ab".repeat(32)}});
+        let spec = json!({"source": source, "volume_type": "fast"});
+        object(name, scope, spec, json!({"phase": "importing"}))
+    };
+    let vm = |name: &str, scope: &Scope| {
+        let mut v: Value = serde_json::from_slice(&instance(name, Some("n1"), &["net"])).unwrap();
+        v["metadata"]["scope"] = json!(scope);
+        v["metadata"]["uid"] = json!(Uuid::from_u128(9));
+        serde_json::to_vec(&v).unwrap()
+    };
+    type Make<'a> = &'a dyn Fn(&str, &Scope) -> Vec<u8>;
+    let kinds: [(Key, Make); 3] = [
+        (keys::instance(web, &n("a")).unwrap(), &vm),
+        (keys::volume(web, &n("a")).unwrap(), &volume),
+        (keys::image(web, &n("a")).unwrap(), &image),
+    ];
+    for (key, make) in &kinds {
+        let world = |value: &[u8], logged| {
+            let value = value.to_vec();
+            let rows = vec![(key.clone(), Versioned { revision: 5, value })];
+            World::build(&layout, rows, logged, 0)
+        };
+        let honest = make("a", web);
+        let mut w = World::default();
+        assert_eq!(logged(|| w = world(&honest, HashMap::new())), "");
+        assert_eq!(bytes_of(&w, key), honest, "as it is stored");
+        let honest: Value = serde_json::from_slice(&honest).unwrap();
+        for lie in [make("a", db), make("other-name", web)] {
+            let told = logged(|| w = world(&lie, HashMap::new()));
+            assert_eq!(told.matches(key.as_str()).count(), 1, "{told}");
+            assert!(
+                !told.contains("other-name") && !told.contains("db"),
+                "{told}"
+            );
+            let sent: Value = serde_json::from_slice(&bytes_of(&w, key)).unwrap();
+            for field in ["name", "scope", "uid"] {
+                assert_eq!(
+                    sent["metadata"][field], honest["metadata"][field],
+                    "{key:?}"
+                );
+            }
+            // Built again, and applied again at the same revision: not logged again.
+            let noted = w.logged.clone();
+            assert_eq!(logged(|| w = world(&lie, noted)), "");
+            assert_eq!(logged(|| drop(w.apply(&layout, key, Some(&lie), 5))), "");
+            // Another revision is; an honest one forgets it.
+            let again = logged(|| drop(w.apply(&layout, key, Some(&lie), 6)));
+            assert_eq!(again.matches(key.as_str()).count(), 1, "{again}");
+            w.apply(&layout, key, Some(&make("a", web)), 7);
+            assert!(w.logged.is_empty());
+        }
+    }
+    // The networks of an instance are its key's project's.
+    let lie = vm("a", db);
+    let mut w = World::default();
+    w.apply(&layout, &kinds[0].0, Some(&lie), 5);
+    let named = &w.instances.ok(&kinds[0].0).unwrap().networks;
+    assert_eq!(*named, [(web.clone(), n("net"))]);
+}
+
 /// The rows of node `name`'s record (its roles) and, if given, its removal record of `compute`.
 fn roles_rows(name: &str, roles: &[&str], removal: Option<Vec<u8>>) -> Vec<(Key, Versioned)> {
     let record = json!({

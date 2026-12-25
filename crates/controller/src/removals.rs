@@ -33,6 +33,7 @@ use torngat_api::compute::{Instance, InstancePhase, PowerState};
 use torngat_api::node::{Node, Role};
 use torngat_members::cleared::{How, Mark};
 use torngat_members::removal::{self, End, Removal};
+use torngat_seam::record::Record;
 use torngat_store::{Key, Kv, NodeId, Precondition, Store, StoreError};
 
 use crate::membership::{ReconcileError, confirm};
@@ -406,7 +407,7 @@ async fn read_instances(
         .map_err(crate::membership::not_leader)?;
     let mut unreadable = false;
     for (key, v) in rows {
-        let Ok(inst) = serde_json::from_slice::<Instance>(&v.value) else {
+        let Ok(inst) = Instance::decode(&key, &v.value) else {
             unreadable = true;
             continue;
         };

@@ -16,13 +16,14 @@ use serde_json::{Value, json};
 use torngat_api::Name;
 use torngat_api::compute::{Instance, PowerState};
 use torngat_api::node::{Node, NodePhase};
+use torngat_seam::record::Record;
 use torngat_store::{Key, Versioned};
 use uuid::Uuid;
 
 use super::decide::Candidates;
 use super::{Frozen, Tally, decode_node, node_memory_mib, tally, tally_frozen};
 use crate::keys;
-use crate::node_index::tests::{ikey, instance, n};
+use crate::node_index::tests::{ikey, in_project, instance, n, projects};
 
 type Rows = Vec<(Key, Versioned)>;
 
@@ -61,7 +62,7 @@ fn oracle_refusing(
     let mut count: HashMap<Uuid, usize> = HashMap::new();
     let mut pending = Vec::new();
     for (k, v) in instances {
-        let Ok(i) = serde_json::from_slice::<Instance>(&v.value) else {
+        let Ok(i) = Instance::decode(&k, &v.value) else {
             continue;
         };
         match &i.status.node {
@@ -597,7 +598,13 @@ fn the_core_places_nothing_frozen_and_the_rest_as_the_old_pass() {
                 .enumerate()
                 .map(|(i, (k, v))| match i % 2 {
                     0 => (k, v),
-                    _ => (Key::try_from(k.as_str().replace(web, db)).unwrap(), v),
+                    _ => {
+                        let v = Versioned {
+                            value: in_project(&projects()[1], v.value),
+                            ..v
+                        };
+                        (Key::try_from(k.as_str().replace(web, db)).unwrap(), v)
+                    }
                 })
                 .collect();
             let (record, below) = [

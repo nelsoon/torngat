@@ -36,6 +36,7 @@ use torngat_api::Name;
 use torngat_api::compute::{Instance, PowerState};
 use torngat_api::node::{Node, NodePhase, SchedulerRunState, SchedulerStatus};
 use torngat_seam::holds::{self, Frozen};
+use torngat_seam::record::Record;
 use torngat_seam::{Fence, Watch};
 use torngat_store::{Event, Key, LeadToken, Prefix, StoreError};
 use uuid::Uuid;
@@ -62,8 +63,8 @@ pub(super) enum Slot {
 
 impl Slot {
     #[cfg(test)]
-    pub(super) fn of(revision: u64, value: &[u8]) -> Option<Self> {
-        read_instance(revision, value).0
+    pub(super) fn of(key: &Key, revision: u64, value: &[u8]) -> Option<Self> {
+        read_instance(key, revision, value).0
     }
 
     fn of_instance(revision: u64, i: Arc<Instance>) -> Option<Self> {
@@ -85,11 +86,11 @@ impl Slot {
 /// for its completion's write.
 type Op = (u64, Arc<Instance>);
 
-/// What the view keeps of the instance record `value`, written at `revision`, from one decode:
+/// What the view keeps of the instance record `value` under `key`, written at `revision`, from one decode:
 /// what the scheduler counts or places, and its pending operation. An instance can be both.
 /// Nothing for a record that does not decode.
-fn read_instance(revision: u64, value: &[u8]) -> (Option<Slot>, Option<Op>) {
-    let Ok(i) = serde_json::from_slice::<Instance>(value) else {
+fn read_instance(key: &Key, revision: u64, value: &[u8]) -> (Option<Slot>, Option<Op>) {
+    let Ok(i) = Instance::decode(key, value) else {
         return (None, None);
     };
     let i = Arc::new(i);
@@ -193,7 +194,7 @@ impl View {
 
     /// The instance record `value` (none: deleted) under `key`, written at `revision`.
     fn put_instance(&mut self, key: &Key, revision: u64, value: Option<&[u8]>) {
-        let (slot, op) = value.map_or((None, None), |v| read_instance(revision, v));
+        let (slot, op) = value.map_or((None, None), |v| read_instance(key, revision, v));
         match slot {
             Some(s) => self.instances.insert(key.clone(), s),
             None => self.instances.remove(key),

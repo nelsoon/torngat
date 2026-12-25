@@ -63,6 +63,7 @@ pub mod operations;
 mod organization_state;
 mod platform_images;
 pub mod project_key;
+pub mod record;
 pub mod relay;
 mod remove_instance;
 pub mod server;
@@ -1060,7 +1061,8 @@ impl Seam {
         match &self.form {
             Form::Here(h) => {
                 if platform_images::cut(self.caller, key.as_str()) {
-                    return Ok(h.store.get(key).await?.map(platform_images::shown));
+                    let v = h.store.get(key).await?;
+                    return Ok(v.map(|v| platform_images::shown(key, v)));
                 }
                 self.may_read_key(key)?;
                 h.store.get(key).await
@@ -1080,9 +1082,10 @@ impl Seam {
             Form::Here(h) => {
                 if platform_images::cut(self.caller, prefix.as_str()) {
                     let rows = h.store.list(prefix, start_after, limit).await?;
-                    let cut = rows
-                        .into_iter()
-                        .map(|(k, v)| (k, platform_images::shown(v)));
+                    let cut = rows.into_iter().map(|(k, v)| {
+                        let shown = platform_images::shown(&k, v);
+                        (k, shown)
+                    });
                     return Ok(cut.collect());
                 }
                 self.may_read_prefix(prefix)?;

@@ -10,8 +10,9 @@
 
 use torngat_api::ObjectMeta;
 use torngat_api::image::{Image, ImageSource, ImageSpec, ImageStatus};
-use torngat_store::Versioned;
+use torngat_store::{Key, Versioned};
 
+use crate::record::Record;
 use crate::{Caller, List};
 
 /// The platform's images.
@@ -25,10 +26,10 @@ pub(crate) fn cut(caller: Caller, path: &str) -> bool {
     caller == Caller::Tenant && IMAGES.holds_prefix(path)
 }
 
-/// `v` with what the catalog shows of it, and the checksum and the volume type, without which it is
-/// no image; every other field is as if it were not set. A record that does not decode is empty, which
-/// does not decode either.
-pub(crate) fn shown(v: Versioned) -> Versioned {
+/// `v`, stored at `key`, with what the catalog shows of it, and the checksum and the volume type,
+/// without which it is no image; every other field is as if it were not set. A record that does not
+/// decode is empty, which does not decode either.
+pub(crate) fn shown(key: &Key, v: Versioned) -> Versioned {
     let cut = |i: Image| Image {
         // Each field by name: one added later does not cross by itself.
         metadata: ObjectMeta {
@@ -57,7 +58,7 @@ pub(crate) fn shown(v: Versioned) -> Versioned {
             ..Default::default()
         },
     };
-    let image = serde_json::from_slice(&v.value).map(cut);
+    let image = Image::decode(key, &v.value).map(cut);
     let value = image.and_then(|i| serde_json::to_vec(&i));
     Versioned {
         value: value.unwrap_or_default(),

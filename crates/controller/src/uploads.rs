@@ -28,6 +28,7 @@ use std::time::Duration;
 
 use torngat_api::image::{Image, ImagePhase};
 use torngat_members::leader::Current;
+use torngat_seam::record::Record;
 use torngat_seam::{Seam, holds};
 use torngat_store::{Key, Leadership as _, Rows};
 use torngat_uploads::{Uploads, Verdict};
@@ -100,8 +101,8 @@ impl Images {
             let over = holds::keys_over(&i.metadata.scope);
             over.is_ok_and(|over| over.iter().any(|key| freezes.contains(key)))
         };
-        for (_, v) in rows.iter().filter(|(k, _)| !is_freeze(k)) {
-            let (uid, verdict) = match serde_json::from_slice::<Image>(&v.value) {
+        for (k, v) in rows.iter().filter(|(k, _)| !is_freeze(k)) {
+            let (uid, verdict) = match Image::decode(k, &v.value) {
                 Ok(i) => match verdict(Some(&i)) {
                     Verdict::InProgress if frozen(&i) => (i.metadata.uid, Verdict::Held),
                     verdict => (i.metadata.uid, verdict),
@@ -287,7 +288,12 @@ mod tests {
         images
             .iter()
             .enumerate()
-            .map(|(n, i)| row(n as u64 + 1, serde_json::to_vec(i).unwrap()))
+            .map(|(n, i)| {
+                let n = n as u64 + 1;
+                let mut i = (*i).clone();
+                i.metadata.name = torngat_api::Name::new(format!("i{n}")).unwrap();
+                row(n, serde_json::to_vec(&i).unwrap())
+            })
             .collect()
     }
 

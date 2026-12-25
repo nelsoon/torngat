@@ -78,6 +78,7 @@ use torngat_members::leader::{Current, Follow, Lead, Wants};
 use torngat_seam::Seam;
 use torngat_seam::allocations::Allocations;
 use torngat_seam::holds::{self, Frozen};
+use torngat_seam::record::{self, Scoped};
 #[cfg(test)]
 use torngat_store::Store;
 use torngat_store::{
@@ -544,7 +545,8 @@ pub(crate) struct World {
     /// The organizations and projects stopped by the operator, by their records' keys: also by a
     /// record that does not decode.
     frozen: Frozen,
-    /// The keys whose value does not decode, logged at that revision (see [`World::noted`]).
+    /// The keys whose value does not decode, or says another scope or name than its key, logged at
+    /// that revision (see [`World::noted`] and [`World::told`]).
     logged: HashMap<Key, u64>,
     /// The highest store revision applied: the read's, then each change's.
     top: u64,
@@ -582,6 +584,19 @@ impl Touched {
 /// fragment of the value).
 fn decode<T: serde::de::DeserializeOwned>(value: &[u8]) -> Result<T, Category> {
     serde_json::from_slice(value).map_err(|e| e.classify())
+}
+
+/// The record of `value` under `key` and its bytes as its node gets them: as they are stored, unless
+/// the record is not what its key says (`corrected` is set).
+fn placed<T: Scoped>(
+    key: &Key,
+    value: &[u8],
+    corrected: &mut bool,
+) -> Result<(T, Arc<[u8]>), Category> {
+    let read = record::read::<T>(key, value).map_err(|e| e.classify())?;
+    let bytes = read.bytes(value).map_err(|e| e.classify())?;
+    *corrected = read.corrected;
+    Ok((read.record, bytes.into()))
 }
 
 /// A row of a value that does not decode carries `()` (an instance's, whom it holds back).
@@ -641,14 +656,38 @@ impl World {
                 Some(Err(b))
             }
             row => {
-                self.logged.remove(key);
+                // Noted at this revision: a record that is not what its key says ([`World::told`]).
+                if self.logged.get(key) != Some(&revision) {
+                    self.logged.remove(key);
+                }
                 row.map(|r| r.map_err(|(b, _)| b))
             }
         }
     }
 
-    /// Whether `key` at `revision` that does not decode is noted for the first time (and is from
-    /// now on): what does not decode is logged once per revision.
+    /// [`World::noted`] for a kind whose record is what its key says: one that says another scope or
+    /// name of itself (`corrected`) is taken as its key says, and logged once per revision, never
+    /// what it says.
+    fn told<T, B>(
+        &mut self,
+        key: &Key,
+        revision: u64,
+        corrected: bool,
+        row: Option<Result<T, (B, Category)>>,
+    ) -> Option<Result<T, B>> {
+        let row = self.noted(key, revision, row);
+        if corrected && self.first_noted(key, revision) {
+            tracing::warn!(
+                key = key.as_str(),
+                revision,
+                "an object says another scope or name than its key: it is taken as its key says"
+            );
+        }
+        row
+    }
+
+    /// Whether `key` at `revision` that does not decode, or is not what its key says, is noted for
+    /// the first time (and is from now on): logged once per revision.
     fn first_noted(&mut self, key: &Key, revision: u64) -> bool {
         self.logged.insert(key.clone(), revision) != Some(revision)
     }
@@ -675,10 +714,11 @@ impl World {
         let Some(kind) = layout.kind(key) else {
             return t;
         };
+        let mut corrected = false;
         match kind {
             Kind::Instance => {
-                let row = value.map(|v| instance_row(v, revision));
-                let row = self.noted(key, revision, row);
+                let row = value.map(|v| instance_row(key, v, revision, &mut corrected));
+                let row = self.told(key, revision, corrected, row);
                 self.swap(
                     key,
                     row,
@@ -711,19 +751,21 @@ impl World {
             }
             Kind::Volume => {
                 let row = value.map(|v| {
-                    unit(decode::<Volume>(v).map(|vol| Vol {
-                        pool: vol.status.pool.map(|p| p.uid),
-                        sent: matches!(
-                            vol.status.phase,
-                            VolumePhase::Placed | VolumePhase::Ready | VolumePhase::Deleting
-                        ),
-                        volume_type: vol.spec.volume_type,
-                        bytes: v.into(),
-                        uid: vol.metadata.uid,
-                        rev: revision,
-                    }))
+                    unit(
+                        placed::<Volume>(key, v, &mut corrected).map(|(vol, bytes)| Vol {
+                            pool: vol.status.pool.map(|p| p.uid),
+                            sent: matches!(
+                                vol.status.phase,
+                                VolumePhase::Placed | VolumePhase::Ready | VolumePhase::Deleting
+                            ),
+                            volume_type: vol.spec.volume_type,
+                            bytes,
+                            uid: vol.metadata.uid,
+                            rev: revision,
+                        }),
+                    )
                 });
-                let row = self.noted(key, revision, row);
+                let row = self.told(key, revision, corrected, row);
                 self.swap(
                     key,
                     row,
@@ -766,17 +808,19 @@ impl World {
             }
             Kind::Image => {
                 let row = value.map(|v| {
-                    unit(decode::<Image>(v).map(|i| Img {
-                        importing: i.status.phase == ImagePhase::Importing
-                            && i.metadata.delete_time.is_none(),
-                        node: i.status.node,
-                        node_uid: i.status.node_uid,
-                        bytes: v.into(),
-                        uid: i.metadata.uid,
-                        rev: revision,
-                    }))
+                    unit(
+                        placed::<Image>(key, v, &mut corrected).map(|(i, bytes)| Img {
+                            importing: i.status.phase == ImagePhase::Importing
+                                && i.metadata.delete_time.is_none(),
+                            node: i.status.node,
+                            node_uid: i.status.node_uid,
+                            bytes,
+                            uid: i.metadata.uid,
+                            rev: revision,
+                        }),
+                    )
                 });
-                let row = self.noted(key, revision, row);
+                let row = self.told(key, revision, corrected, row);
                 self.swap(
                     key,
                     row,
@@ -787,8 +831,9 @@ impl World {
                 );
             }
             Kind::Network => {
-                let row = value.map(|v| unit(decode::<Network>(v)));
-                let row = self.noted(key, revision, row);
+                let row =
+                    value.map(|v| unit(placed::<Network>(key, v, &mut corrected).map(|(n, _)| n)));
+                let row = self.told(key, revision, corrected, row);
                 // Its status (addresses given to instances) does not reach nodes.
                 self.swap(
                     key,
@@ -1623,9 +1668,14 @@ impl World {
 /// exactly the same values fail), and its node's form is made from those bytes: a second parse,
 /// as a JSON value, because the node gets the stored fields as they are, in their order, less
 /// what only its guest needs.
-fn instance_row(v: &[u8], rev: u64) -> Result<Inst, (Hold, Category)> {
-    match serde_json::from_slice::<Instance>(v) {
-        Ok(i) => Ok(Inst {
+fn instance_row(
+    key: &Key,
+    v: &[u8],
+    rev: u64,
+    corrected: &mut bool,
+) -> Result<Inst, (Hold, Category)> {
+    match placed::<Instance>(key, v, corrected) {
+        Ok((i, bytes)) => Ok(Inst {
             networks: i
                 .spec
                 .interfaces
@@ -1634,7 +1684,7 @@ fn instance_row(v: &[u8], rev: u64) -> Result<Inst, (Hold, Category)> {
                 .collect(),
             node: i.status.node,
             node_uid: i.status.node_uid,
-            bytes: crate::service::for_node(v).into(),
+            bytes: crate::service::for_node(&bytes).into(),
             uid: i.metadata.uid,
             rev,
         }),
@@ -1651,7 +1701,7 @@ fn instance_row(v: &[u8], rev: u64) -> Result<Inst, (Hold, Category)> {
                 // A name that is not valid is no node's.
                 Some(Some(n)) => Name::new(n).map_or(Hold::NoOne, Hold::Node),
             };
-            Err((hold, e.classify()))
+            Err((hold, e))
         }
     }
 }
@@ -3344,7 +3394,7 @@ impl NodeIndex {
 }
 
 /// The full read the index replaces (the code that served every stream before it), kept as its
-/// tests' oracle.
+/// tests' oracle. It gives stored bytes: for records that are what their keys say.
 #[cfg(test)]
 pub(crate) mod oracle {
     use super::*;
@@ -3410,7 +3460,7 @@ pub(crate) mod oracle {
                     let s = &i.status;
                     crate::node_refs::is_on(s.node.as_ref(), s.node_uid, (node, u))
                 }),
-                Err(_) => match super::instance_row(&v.value, v.revision) {
+                Err(_) => match super::instance_row(key, &v.value, v.revision, &mut false) {
                     Err((Hold::Node(n), _)) => n == *node,
                     Err((Hold::Everyone, _)) => true,
                     _ => false,

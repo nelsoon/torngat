@@ -1030,7 +1030,7 @@ fn tally_frozen(
         .collect();
     let slots: Vec<(torngat_store::Key, Slot)> = instances
         .into_iter()
-        .filter_map(|(k, v)| Some((k, Slot::of(v.revision, &v.value)?)))
+        .filter_map(|(k, v)| Slot::of(&k, v.revision, &v.value).map(|s| (k, s)))
         .collect();
     tally_slots(&uids, slots.iter().map(|(k, s)| (k, s)), frozen)
 }

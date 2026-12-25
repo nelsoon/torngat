@@ -23,6 +23,7 @@ use torngat_api::storage::{
     Fill, GIB, StoragePool, Volume, VolumeOwner, VolumePhase, VolumeSpec, VolumeStatus, VolumeType,
 };
 use torngat_api::{Name, Object, ObjectMeta, Scope};
+use torngat_seam::record::Record;
 use torngat_store::{Condition, Key, Kv, Operation, Precondition, StoreError, Transaction};
 use uuid::Uuid;
 
@@ -695,7 +696,7 @@ pub(crate) async fn delete_volume(kv: &impl Kv, v: &Volume) -> Result<usize, Sch
     let Some(cur) = kv.get(&key).await? else {
         return Ok(0);
     };
-    let mut vol: Volume = serde_json::from_slice(&cur.value)?;
+    let mut vol = Volume::decode(&key, &cur.value)?;
     if vol.metadata.uid != v.metadata.uid
         || vol.status.owner != v.status.owner
         || vol.spec.delete_protection
@@ -1447,6 +1448,130 @@ mod tests {
 
     fn ikey(name: &str) -> torngat_store::Key {
         keys::instance(&scope(), &n(name)).unwrap()
+    }
+
+    /// An instance record that says it is of another project than its key gets no disk of that project
+    /// (#571): who writes the customers' keys may write any record there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_instance_that_says_another_scope_gets_no_disk_of_it() {
+        let fx = Fx::new().await;
+        fx.volume("data", &fx.pools[0], json!({})).await;
+        // Of the project `scope()`, as it says; stored under the organization `other`.
+        let i = fx.instance("a", &["data"], Some("node-1")).await;
+        fx.store
+            .delete(ikey("a"), Precondition::None)
+            .await
+            .unwrap();
+        let other = Scope::Project {
+            org: n("other"),
+            project: n("web"),
+        };
+        assert_ne!(other, scope());
+        let at = keys::instance(&other, &n("a")).unwrap();
+        fx.put(at.clone(), serde_json::to_vec(&i).unwrap()).await;
+        fx.pass().await;
+        assert_eq!(fx.user_of("data").await, None);
+        // The control: the same record, moved to the key it says, gets it.
+        fx.store.delete(at, Precondition::None).await.unwrap();
+        fx.put(ikey("a"), serde_json::to_vec(&i).unwrap()).await;
+        fx.pass().await;
+        assert_eq!(fx.user_of("data").await, Some(i.metadata.uid));
+        fx.store.shutdown().await.unwrap();
+    }
+
+    /// Everything that makes an instance, a volume, an image or a network writes a record that is its
+    /// key's (#571): the API's creates, a boot disk, and an image's two volumes, of a project and of the
+    /// platform. One that did not would be taken as its key says, with a warning.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn every_create_path_writes_a_record_that_is_its_key() {
+        use axum::body::Body;
+        use torngat_api::image::{Image, ImagePhase};
+        use torngat_api::network::Network;
+        use torngat_apiserver::testing;
+        use torngat_seam::record::{Scoped, read};
+        use tower::ServiceExt;
+
+        async fn keys_of<T: Scoped>(
+            store: &torngat_store::Store,
+            under: torngat_store::Prefix,
+        ) -> Vec<String> {
+            let mut out = Vec::new();
+            for (k, v) in store.list(&under, None, 100).await.unwrap() {
+                assert!(!read::<T>(&k, &v.value).unwrap().corrected, "{k:?}");
+                out.push(k.as_str().to_owned());
+            }
+            out
+        }
+
+        let fx = Fx::new().await;
+        testing::write_admin_key(&fx.store).await;
+        testing::write_project(&fx.store, "acme", "web").await;
+        let fast = json!({
+            "metadata": {"name": "fast", "scope": {"kind": "platform"}, "uid": Uuid::now_v7(),
+                         "generation": 1},
+            "spec": {"pools": ["pool-1"], "description": "d"},
+        });
+        let at = keys::volume_type(&n("fast")).unwrap();
+        fx.put(at, serde_json::to_vec(&fast).unwrap()).await;
+
+        let uploads = tempfile::TempDir::new().unwrap();
+        let api = testing::both_sides(testing::state(&fx.store, uploads.path()));
+        let disk = json!({"volume_type": "fast", "size_gib": 1});
+        let source = json!({"checksum": {"sha256": "ab".repeat(32)}});
+        let image = json!({"source": source, "volume_type": "fast"});
+        let web = "/v1/orgs/acme/projects/web";
+        for (uri, spec) in [
+            (
+                format!("{web}/instances?instance_id=vm"),
+                json!({"vcpus": 1, "memory_mib": 512, "boot_disk": disk}),
+            ),
+            (format!("{web}/volumes?volume_id=data"), disk.clone()),
+            (format!("{web}/images?image_id=m"), image.clone()),
+            (
+                format!("{web}/networks?network_id=net"),
+                json!({"private": {"cidr": "10.0.0.0/24"}}),
+            ),
+            ("/v1/platform/images?image_id=m".to_owned(), image),
+        ] {
+            let req = axum::http::Request::post(&uri)
+                .extension(testing::admin())
+                .header("content-type", "application/json")
+                .body(Body::from(json!({"spec": spec}).to_string()))
+                .unwrap();
+            let status = api.clone().oneshot(req).await.unwrap().status();
+            assert!(status.is_success(), "{uri}: {status}");
+        }
+        // Both images being imported, their sizes reported: the images pass makes their volumes, the
+        // disks pass the boot disk.
+        let images = keys::all_images().unwrap();
+        for (k, v) in fx.store.list(&images, None, 100).await.unwrap() {
+            let mut i: Image = serde_json::from_slice(&v.value).unwrap();
+            i.status.phase = ImagePhase::Importing;
+            i.status.node = Some(n("node-1"));
+            i.status.node_uid = fx.pools[0].status.node_uid;
+            i.status.progress_time = now();
+            i.status.download_bytes = Some(1);
+            i.status.size_bytes = 1;
+            fx.put(k, serde_json::to_vec(&i).unwrap()).await;
+        }
+        crate::images::images_once(fx.ctl.sched()).await.unwrap();
+        fx.pass().await;
+
+        let project = "orgs/acme/projects/web";
+        let made = keys_of::<Instance>(&fx.store, keys::all_instances().unwrap()).await;
+        assert_eq!(made, [format!("compute/{project}/instances/vm")]);
+        let made = keys_of::<Image>(&fx.store, images).await;
+        let project_s = format!("images/{project}/images/m");
+        assert_eq!(made, ["images/images/m", &project_s]);
+        let made = keys_of::<Network>(&fx.store, keys::all_networks().unwrap()).await;
+        assert_eq!(made, [format!("network/{project}/networks/net")]);
+        let made = keys_of::<Volume>(&fx.store, keys::all_volumes().unwrap()).await;
+        let project_s = ["data", "m-image", "m-staging", "vm-boot"]
+            .map(|v| format!("storage/{project}/volumes/{v}"));
+        let platform_s = ["storage/volumes/m-image", "storage/volumes/m-staging"];
+        assert_eq!(made[..4], project_s);
+        assert_eq!(made[4..], platform_s);
+        fx.store.shutdown().await.unwrap();
     }
 
     /// Two instances that list one volume, both decided from the same read of the store (two

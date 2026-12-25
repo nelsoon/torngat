@@ -17,8 +17,9 @@ async fn three_nodes(store: &Store) -> NodeIndex {
         store.put(key, record, Precondition::None).await.unwrap();
     }
     for (i, node) in ["n1", "n2"].into_iter().enumerate() {
-        let key = keys::instance(&projects()[i], &n("vm")).unwrap();
-        let value = instance("vm", Some(node), &[]);
+        let scope = &projects()[i];
+        let key = keys::instance(scope, &n("vm")).unwrap();
+        let value = in_project(scope, instance("vm", Some(node), &[]));
         store.put(key, value, Precondition::None).await.unwrap();
     }
     let index = NodeIndex::start(store.clone());
@@ -143,7 +144,7 @@ fn longest(freezes: usize) -> Vec<u8> {
             project: name,
         };
         let vm = keys::instance(&scope, &n("vm")).unwrap();
-        rows.push((vm, instance("vm", Some("n1"), &[])));
+        rows.push((vm, in_project(&scope, instance("vm", Some("n1"), &[]))));
         rows.push((freeze_key(&scope), b"any".to_vec()));
     }
     let rows = rows

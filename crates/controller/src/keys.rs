@@ -2,13 +2,26 @@
 
 use torngat_api::{Name, Scope};
 use torngat_pki::{BOOT_POLICY_KEY, TPM_POLICY_KEY};
+use torngat_seam::record;
 use torngat_store::{Key, KeyError, Prefix};
 use uuid::Uuid;
 
+// These four are built, and read back, in [`torngat_seam::record`].
+
 pub fn instance(scope: &Scope, name: &Name) -> Result<Key, KeyError> {
-    let mut s = scope.segments();
-    s.extend(["instances", name.as_str()]);
-    Key::new("compute", s)
+    record::instance_key(scope, name)
+}
+
+pub fn volume(scope: &Scope, name: &Name) -> Result<Key, KeyError> {
+    record::volume_key(scope, name)
+}
+
+pub fn image(scope: &Scope, name: &Name) -> Result<Key, KeyError> {
+    record::image_key(scope, name)
+}
+
+pub fn network(scope: &Scope, name: &Name) -> Result<Key, KeyError> {
+    record::network_key(scope, name)
 }
 
 /// Prefix of every instance in every project (`compute/orgs`).
@@ -89,24 +102,6 @@ pub fn storage_pool(name: &Name) -> Result<Key, KeyError> {
     Key::new("platform", ["storagepools", name.as_str()])
 }
 
-/// Like the API server, objects of the platform have no scope segment.
-fn scoped<'a>(scope: &'a Scope, kind: &'a str, name: &'a Name) -> Vec<&'a str> {
-    let mut s = match scope {
-        Scope::Platform => vec![],
-        s => s.segments(),
-    };
-    s.extend([kind, name.as_str()]);
-    s
-}
-
-pub fn volume(scope: &Scope, name: &Name) -> Result<Key, KeyError> {
-    Key::new("storage", scoped(scope, "volumes", name))
-}
-
-pub fn image(scope: &Scope, name: &Name) -> Result<Key, KeyError> {
-    Key::new("images", scoped(scope, "images", name))
-}
-
 /// Every image, of the platform and of every project.
 pub fn all_images() -> Result<Prefix, KeyError> {
     Prefix::new("images", [])
@@ -166,10 +161,6 @@ pub fn volume_types() -> Result<Prefix, KeyError> {
 /// Every volume, of the platform and of every project.
 pub fn all_volumes() -> Result<Prefix, KeyError> {
     Prefix::new("storage", [])
-}
-
-pub fn network(scope: &Scope, name: &Name) -> Result<Key, KeyError> {
-    Key::new("network", scoped(scope, "networks", name))
 }
 
 /// Every network of every project (`network/orgs`): not the whole keyspace, which holds the

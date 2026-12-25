@@ -204,6 +204,28 @@ async fn an_instance_on_no_node_holds_no_removal_in_the_api() {
     e.store.shutdown().await.unwrap();
 }
 
+/// What holds a removal is named as its key says (#571): an instance record that says another project
+/// and name does not have the operator told of that one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_holder_is_named_as_its_key_says() {
+    let e = env().await;
+    node_with_an_instance(&e, "n1").await;
+    let path = ["orgs", "acme", "projects", "web", "instances", "vm"];
+    let key = Key::new("compute", path).unwrap();
+    let stored = e.store.get(&key).await.unwrap().unwrap();
+    let mut v: Value = serde_json::from_slice(&stored.value).unwrap();
+    v["metadata"]["scope"] = json!({"kind": "project", "org": "system", "project": "tools"});
+    v["metadata"]["name"] = json!("db");
+    let lie = serde_json::to_vec(&v).unwrap();
+    e.store.put(key, lie, Precondition::None).await.unwrap();
+    let (s, v) = set_roles(&e, "n1", json!([])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let holders = &v["status"]["role_removals"][0]["compute"]["holders"];
+    assert_eq!(holders.as_array().unwrap().len(), 1, "{v}");
+    assert_eq!(holders[0]["instance"], "acme/web/vm");
+    e.store.shutdown().await.unwrap();
+}
+
 /// Giving `compute` back cancels a removal without a force in the same write; taken away again,
 /// the next removal is number 2.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
