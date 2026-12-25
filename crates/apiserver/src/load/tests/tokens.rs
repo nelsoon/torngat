@@ -5,6 +5,8 @@ use torngat_oidc::testing::{Answer as Sends, DISCOVERY, Double};
 use torngat_oidc::{ProviderKeys, Record, Unverified};
 use torngat_store::Operation;
 
+mod exchange;
+
 use super::custom::{READS as ROLE_READS, give_own};
 use super::custom_routes::{NEW_OPS, OPS, OPS_KEY, ROLES};
 use super::grants::ACME;
@@ -13,7 +15,7 @@ use super::*;
 use crate::Listener;
 use crate::auth::{Limited, RefusalLimit, Source};
 use crate::handlers::now;
-use crate::tokens::{MAX_KEPT, READS, SignIn, Token, checks, take_token, verified};
+use crate::tokens::{Checked, MAX_KEPT, READS, SignIn, Token, checks, take_token, verified};
 
 const WHOAMI: &str = "/v1/orgs/acme/whoami";
 const NETWORK_KEY: &str = "network/orgs/acme/projects/web/networks/n1";
@@ -42,7 +44,7 @@ impl SignedIn {
         let e = Env::new().await;
         let idp = Double::start().await;
         let keys = ProviderKeys::for_tests(idp.names());
-        let app = customers(&e, &keys);
+        let app = customers(&e.st, &keys);
         let s = Self { e, idp, keys, app };
         s.e.put(IDP_KEY, s.record(&org(), IDP)).await;
         s
@@ -132,10 +134,10 @@ impl SignedIn {
     }
 }
 
-/// The customers' API of `e`, on the handle that it is to have as a program (#571): whatever it reads
+/// The customers' API of `st`, on the handle that it is to have as a program (#571): whatever it reads
 /// and writes for a person is on its own lists.
-fn customers(e: &Env, keys: &ProviderKeys) -> axum::Router {
-    let state = testing::given_to(crate::routes::Side::Tenant, e.st.clone());
+fn customers(st: &AppState, keys: &ProviderKeys) -> axum::Router {
+    let state = testing::given_to(crate::routes::Side::Tenant, st.clone());
     crate::customers_router(state, keys.clone())
 }
 
@@ -573,53 +575,72 @@ async fn only_the_customers_network_listener_reads_a_token() {
     s.end().await;
 }
 
-/// #553: a side reads no token for an organization that the other serves, whatever is recorded there:
-/// it answers as to a caller without a credential, and as of a name nobody made, reads no provider
-/// and fetches no keys. The operators' side has nothing to check a token with today; it is held to the
-/// same when given it.
+/// #553: a side reads no token for an organization that the other serves, whatever is recorded there: it
+/// answers as to a caller without a credential, and as of an organization of its own side that nobody
+/// made, reads nothing of the other's and fetches no keys. The operators' side has nothing to check a
+/// token with today; it is held to the same when given it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_side_reads_no_token_for_an_organization_of_the_other() {
     use crate::routes::Side;
-    let s = SignedIn::without_keys().await;
-    let system = Name::new("system").unwrap();
-    let system = Scope::Organization { org: system };
-    let record = s.record(&system, IDP);
-    s.e.put("iam/orgs/system/providers/idp", record).await;
+    let s = SignedIn::new().await;
     let ann = s.token("ann");
+    // Those for the keys that are held: the list is empty from here.
+    assert_eq!(s.idp.requests().len(), 2);
     let of = |side, tokens| {
         let state = testing::given_to(side, s.e.st.clone());
         crate::gated(Some(side), state, Arc::new(Roles::default()), tokens)
     };
-    let ask = async |app: &axum::Router, org: &str, token: bool| {
-        let mut req = request("GET", &format!("/v1/orgs/{org}/whoami"), &ann, json!(null));
-        if !token {
-            req.headers_mut().remove(header::AUTHORIZATION);
+    let ask = async |app: &axum::Router, org: &str, tokens: bool| {
+        let mut answers = Vec::new();
+        let whoami = request("GET", WHOAMI, &ann, json!(null));
+        for mut req in [exchange::exchange(&ann), whoami] {
+            let uri = req.uri().path().replace("acme", org);
+            *req.uri_mut() = uri.parse().unwrap();
+            if !tokens {
+                req.headers_mut().remove(header::AUTHORIZATION);
+            }
+            let (head, body) = app.clone().oneshot(req).await.unwrap().into_parts();
+            let body = to_bytes(body, usize::MAX).await.unwrap();
+            assert_eq!(head.status, 401, "{uri}: {body:?}");
+            answers.push((format!("{:?}", head.headers), body));
         }
-        let (head, body) = app.clone().oneshot(req).await.unwrap().into_parts();
-        let body = to_bytes(body, usize::MAX).await.unwrap();
-        (head.status.as_u16(), format!("{:?}", head.headers), body)
+        answers
     };
-    for (side, other_s) in [(Side::Tenant, "system"), (Side::Platform, "acme")] {
+    let reads = |side| of(side, Some(SignIn::new(s.keys.clone())));
+    // Each side's answer of one of its own that nobody made: the operators' side has one name.
+    let customers = ask(&reads(Side::Tenant), "none", true).await;
+    let operators = ask(&reads(Side::Platform), "system", true).await;
+    let made = crate::ensure_platform_organization(&s.e.store).await;
+    made.unwrap();
+    let system = Name::new("system").unwrap();
+    let record = s.record(&Scope::Organization { org: system }, IDP);
+    s.e.put("iam/orgs/system/providers/idp", record).await;
+    let mut told = Vec::new();
+    for (side, other_s, not_made) in [
+        (Side::Tenant, "system", customers),
+        (Side::Platform, "acme", operators),
+    ] {
         let tokens = SignIn::new(s.keys.clone());
         let app = of(side, Some(tokens.clone()));
         let answer = ask(&app, other_s, true).await;
-        assert_eq!(answer.0, 401, "{side:?}");
         assert_eq!(answer, ask(&app, other_s, false).await, "{side:?}");
-        assert_eq!(
-            tokens.kept(),
-            0,
-            "{side:?}: the providers of {other_s} were read"
-        );
-        assert_eq!(answer, ask(&app, "none", true).await, "{side:?}");
+        assert_eq!(answer, not_made, "{side:?}");
+        let kept = tokens.kept();
+        assert_eq!(kept, 0, "{side:?}: {other_s}'s providers were read");
+        told.push((app, other_s, answer));
     }
     // As the operators' listeners are today, in the organization that they serve.
     let app = of(Side::Platform, None);
     let answer = ask(&app, "system", true).await;
-    assert_eq!(answer.0, 401);
     assert_eq!(answer, ask(&app, "system", false).await);
+    told.push((app, "system", answer));
     s.keys.settled().await;
     assert_eq!(s.idp.requests(), Vec::<String>::new());
-    s.end().await;
+    // Whoever reads now is told to try again.
+    s.e.store.shutdown().await.unwrap();
+    for (app, org, answer) in told {
+        assert_eq!(ask(&app, org, true).await, answer, "{org}");
+    }
 }
 
 /// N1: a connection that proved a key is judged by the key, whatever token is beside it.
@@ -905,7 +926,7 @@ async fn a_person_s_owner_is_whose_providers_were_read() {
         uid: uid(&s.e.store, &org()).await,
     };
     for again in [false, true] {
-        let (person, record) = presented.check(&s.e.st.seam, again).await.unwrap();
+        let Checked { person, record, .. } = presented.check(&s.e.st.seam, again).await.unwrap();
         assert_eq!(person.owner, owner);
         assert_eq!(person.provider_uid, IDP);
         assert_eq!(record.key, at(IDP_KEY));
@@ -1283,7 +1304,8 @@ async fn the_last_list_lets_on_and_refuses_nobody() {
 }
 
 /// Somebody who signed in and was granted nothing: `403` on every route of an organization and of
-/// what is in it, and `whoami` alone answers them.
+/// what is in it, and `whoami` alone answers them, but for the exchange, which makes
+/// them a session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_person_without_a_role_is_denied_on_every_route_of_an_organization() {
     let s = SignedIn::new().await;
@@ -1301,6 +1323,8 @@ async fn a_person_without_a_role_is_denied_on_every_route_of_an_organization() {
             // The organization has no role `role`.
             (crate::routes::Access::SignedIn { .. }, true) => 404,
             (crate::routes::Access::SignedIn { .. }, false) => 200,
+            // It asks for no role, and this body asks for nothing.
+            (crate::routes::Access::Exchange, _) => 400,
             _ => 403,
         };
         assert_eq!(status, want, "{method} {uri}: {v}");

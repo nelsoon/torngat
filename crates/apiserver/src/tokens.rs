@@ -19,6 +19,7 @@ use std::time::Duration;
 
 use axum::Extension;
 use axum::http::{HeaderMap, header};
+use time::OffsetDateTime;
 use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use torngat_api::identity::{IdentityProvider, SubjectClaim, TokenAlgorithm};
@@ -37,6 +38,7 @@ use zeroize::Zeroizing;
 use crate::ApiError;
 use crate::answer::Show;
 use crate::auth::Authorized;
+use crate::auth::exchange::Exchanges;
 use crate::handlers::{last_segment, now};
 use crate::identity_providers::whole_record;
 use crate::load::{LOAD_WITHIN, Stamp, given_on};
@@ -89,6 +91,7 @@ struct Inner {
     /// By the organization's name.
     kept: Mutex<HashMap<Name, Arc<Slot>>>,
     reads: Arc<Semaphore>,
+    exchanges: Exchanges,
 }
 
 /// The providers of one organization, locked while they are read: the others who ask wait for it.
@@ -141,8 +144,27 @@ pub(crate) struct Vouches {
     /// What its server's certificate is checked with, when it says.
     certificate: Option<String>,
     groups_are_names: bool,
+    generation: u64,
     /// The record as it was read.
     stamp: Stamp,
+}
+
+/// Who a token names, once it was checked, and by what.
+#[derive(Debug)]
+pub(crate) struct Checked {
+    pub(crate) person: Person,
+    /// The provider's record that says so.
+    pub(crate) record: Stamp,
+    pub(crate) vouched: Vouched,
+}
+
+/// What a session keeps of the token and the record it was made from.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Vouched {
+    /// When the provider issued the token.
+    pub(crate) issued: OffsetDateTime,
+    /// The `metadata.generation` of the provider's record.
+    pub(crate) generation: u64,
 }
 
 /// A token of somebody who calls `organization`, to be checked, and again when the record that it
@@ -160,11 +182,7 @@ impl Presented {
     ///
     /// `401` without a reason unless a provider of the organization signed the token; `503` while
     /// that cannot be told.
-    pub(crate) async fn check(
-        &self,
-        seam: &Seam,
-        again: bool,
-    ) -> Result<(Person, Stamp), ApiError> {
+    pub(crate) async fn check(&self, seam: &Seam, again: bool) -> Result<Checked, ApiError> {
         let org = &self.organization;
         // Before anything is read for it.
         let token = Unverified::parse(&self.token.0).map_err(|_| ApiError::Unauthenticated)?;
@@ -189,11 +207,7 @@ impl Presented {
 
     /// [`ApiError::TokenRefused`] whenever the signature was checked, also when its sender is not to
     /// be told why.
-    fn check_against(
-        &self,
-        known: &Known,
-        token: &Unverified<'_>,
-    ) -> Result<(Person, Stamp), ApiError> {
+    fn check_against(&self, known: &Known, token: &Unverified<'_>) -> Result<Checked, ApiError> {
         let org = &self.organization;
         let (organization, providers) = match &*known.providers {
             Providers::None => return Err(ApiError::Unauthenticated),
@@ -235,7 +249,14 @@ impl Presented {
             groups_are_names: by.groups_are_names,
             until: identity.until(),
         };
-        Ok((person, by.stamp.clone()))
+        Ok(Checked {
+            person,
+            record: by.stamp.clone(),
+            vouched: Vouched {
+                issued: identity.issued(),
+                generation: by.generation,
+            },
+        })
     }
 }
 
@@ -272,7 +293,13 @@ impl SignIn {
             keys,
             kept: Mutex::default(),
             reads: Arc::new(Semaphore::new(READS)),
+            exchanges: Exchanges::default(),
         }))
+    }
+
+    /// The places of the exchanges at once.
+    pub(crate) fn exchanges(&self) -> &Exchanges {
+        &self.0.exchanges
     }
 
     pub(crate) fn presented(&self, token: Token, organization: Name) -> Presented {
@@ -407,6 +434,7 @@ impl Vouches {
             uid: record.metadata.uid,
             certificate: record.spec.trusted_certificate().map(str::to_owned),
             groups_are_names: record.spec.groups_are_names,
+            generation: record.metadata.generation,
             stamp,
         }
     }
@@ -444,7 +472,12 @@ pub(crate) async fn whoami(
     Extension(authorized): Extension<Authorized>,
 ) -> Result<Show<WhoAmI>, ApiError> {
     authorized.there()?;
-    Ok(Show(match authorized.principal().clone() {
+    Ok(Show(who(authorized.principal().clone())))
+}
+
+/// What a caller is told of itself.
+pub(crate) fn who(by: Principal) -> WhoAmI {
+    match by {
         Principal::AdminKey { name, .. } => WhoAmI::AdminKey { name },
         Principal::ServiceAccount { account, .. } => WhoAmI::ServiceAccount {
             name: account.owner.full_name(&account.name),
@@ -462,5 +495,5 @@ pub(crate) async fn whoami(
             groups_are_names: person.groups_are_names,
             until: person.until,
         },
-    }))
+    }
 }

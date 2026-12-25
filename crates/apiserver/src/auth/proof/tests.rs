@@ -107,6 +107,7 @@ const KNOWN: &[&str] = &[
     "auth.rs belongs: to read",
     "auth.rs decide: to read",
     "auth.rs signed_in: to check",
+    "auth/exchange.rs has_a_role: to read",
     "platform/admin_keys.rs add_key: to read",
     "platform/admin_keys.rs get_keys: to read",
     "platform/admin_keys.rs remove_key: to read",
@@ -115,6 +116,10 @@ const KNOWN: &[&str] = &[
     "platform/members.rs renew: to renewable",
     "platform/nodes.rs on_node: to on_node",
     "platform/settings.rs get_level: to read",
+    // A new session, by somebody who needs no permission, and the count of an organization's
+    // sessions: on conditions of their own, the provider's record and the organization's state as the
+    // token was checked against (`a_stop_during_an_exchange_wins`).
+    "auth/exchange.rs commit: transact",
     // A node's removal, begun by a proved write (`remove_node`): its end, in the controller program,
     // and the mark taken back when that fails (`undecommission`).
     "platform/nodes.rs finish_removal: clone",
@@ -300,7 +305,7 @@ fn every_create_and_resize_is_checked() {
         "platform/nodes.rs update_node: update_object",
         "tenancy.rs update: update_object",
     ];
-    const DIRECT: [&str; 58] = [
+    const DIRECT: [&str; 59] = [
         // What the ways above write with.
         "auth/proof.rs transact: .transact",
         "auth/proof.rs write_one: .transact",
@@ -343,6 +348,8 @@ fn every_create_and_resize_is_checked() {
         "tenancy/delete.rs delete: write_at",
         "tenancy/delete.rs end: write_at",
         "tenancy/delete.rs put_back: write_at",
+        // A person's session, what it takes the place of, and how many there are: no limit is on them.
+        "auth/exchange.rs commit: .transact",
         // The platform's own organization, which no request makes: an organization is under no limit.
         "tenancy/platform.rs ensure_platform_organization: .transact",
         // The operator's freezes: a record of its own, which makes nothing in a project.
@@ -368,13 +375,16 @@ fn every_create_and_resize_is_checked() {
         "platform/settings.rs put_tpm: .put",
         "platform/state.rs write: .transact",
     ];
-    const OTHER: [&str; 3] = [
+    const OTHER: [&str; 5] = [
         // A volume type's delete: its mark, and that taken back.
         "platform/volume_types.rs delete_type_then: .put",
         // A `make` of its own, which makes a backup.
         "platform/backup.rs new: make",
         // Of its own too: it asks the controller program for a node's member record, on which no limit is.
         "platform/members.rs follow_roles: make",
+        // Of its own too, a session's: written by the `commit` above.
+        "auth/exchange.rs create_session: make",
+        "auth/exchange.rs once: make",
     ];
     let known = [&CHECKED[..], &DIRECT, &OTHER];
     let calls = [

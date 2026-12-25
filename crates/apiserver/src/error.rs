@@ -12,6 +12,7 @@ use torngat_api::constraints::Violation;
 use torngat_api::iam::{
     DENIED_BY_RULE, MAX_CUSTOM_ROLES_NAMED, MAX_DENY_RULES_NAMED, PermissionDenied, RoleName,
 };
+use torngat_api::session::ORGANIZATION_SESSIONS_FULL;
 use torngat_seam::OpError;
 use torngat_seam::holds::Hold;
 use torngat_store::StoreError;
@@ -139,6 +140,20 @@ pub enum ApiError {
     /// `Retry-After` as [`ApiError::NoLeader`].
     #[error("a sign-in cannot be checked now: retry")]
     SignInUnchecked,
+    /// As many sign-ins are made at once as may be, in the caller's organization or on this
+    /// controller, or the organization changed too often, or it took too long, to end this one, or the
+    /// organization is full of sessions that ended and are being removed ([`crate::auth::exchange`]).
+    /// The caller has no session: `503` with `Retry-After`. One that took too long may have made a
+    /// session that nobody holds.
+    #[error("too many sign-ins are being made at once: retry")]
+    SignInBusy,
+    /// The organization has as many sessions as it may, those kept for its administrators apart:
+    /// `429` without `Retry-After`, as waiting a second does not help. Nothing was done.
+    #[error(
+        "this organization has the most sessions it can have: sign out elsewhere, or ask its \
+         administrator"
+    )]
+    SessionsFull,
     /// The same answer, to a token whose signature was checked and which was refused by a list of
     /// providers that may be out of date: that check is work, so it is counted against the caller's
     /// address as a refusal.
@@ -282,6 +297,7 @@ impl ApiError {
             | ApiError::TooManyInFlight
             | ApiError::PrincipalInFlight
             | ApiError::ApiBusy
+            | ApiError::SessionsFull
             | ApiError::TooSoon { .. } => (StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED"),
             ApiError::BodyTooSlow => (StatusCode::REQUEST_TIMEOUT, "DEADLINE_EXCEEDED"),
             ApiError::DeniedAfter(e) => e.denied.parts(),
@@ -307,6 +323,7 @@ impl ApiError {
             | ApiError::NotCaughtUp
             | ApiError::KeyUnchecked
             | ApiError::SignInUnchecked
+            | ApiError::SignInBusy
             | ApiError::SignInRefusedForNow
             | ApiError::PermissionUnchecked
             | ApiError::DenyRulesUnreadable
@@ -323,6 +340,7 @@ impl ApiError {
                 | ApiError::NotCaughtUp
                 | ApiError::KeyUnchecked
                 | ApiError::SignInUnchecked
+                | ApiError::SignInBusy
                 | ApiError::SignInRefusedForNow
                 | ApiError::PermissionUnchecked
                 | ApiError::DenyRulesUnreadable
@@ -350,6 +368,7 @@ impl ApiError {
         let (reason, metadata) = match self {
             ApiError::PrincipalInFlight => ("PRINCIPAL_IN_FLIGHT", of_request),
             ApiError::ApiBusy => ("API_BUSY", of_request),
+            ApiError::SessionsFull => (ORGANIZATION_SESSIONS_FULL, json!({})),
             ApiError::TokenRefused(refusal) => (refusal.public_reason()?, json!({})),
             ApiError::AlreadyGiven { id: Some(id), .. } => {
                 ("ROLE_ALREADY_GIVEN", json!({"role_binding": id}))

@@ -218,7 +218,8 @@ fn decode(plain: &[u8]) -> Res<Contents> {
 
 /// Whether a key of the backup is written to the restored store: not the restored node's identity
 /// (`me`: [`fill`] writes it), not a join token (one used after the backup must not work again),
-/// not the backup's history identifier (the restored store starts a new history), not its
+/// not a session of anybody who signed in nor a count of them (one that was ended after the backup
+/// must not work again, #558), not the backup's history identifier (the restored store starts a new history), not its
 /// administrator keys (the restore writes the key given: no key removed since the backup comes
 /// back) and not the admin token's digest of a version before them (without it, such a version
 /// refuses the restored store), and not the recovery record (#234: it names the old voters of the
@@ -226,12 +227,36 @@ fn decode(plain: &[u8]) -> Res<Contents> {
 fn restored(key: &Key, me: &Key) -> Result<bool, torngat_store::KeyError> {
     Ok(key != me
         && !key.has_prefix(&keys::join_tokens()?)
+        && of_sessions(key).is_none()
         && *key != keys::sync_history()?
         && *key != admin_keys_key()?
         && *key != former_token_key()?
         // A recovery of the backup's cluster (its old voters, its state) says nothing of the
         // restored cluster, which has a new uid and a new member: never carried over (#234, 10c).
         && *key != torngat_members::recovery::recovery_key()?)
+}
+
+/// A key that neither a restore nor a recovery leaves in the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OfSessions {
+    Session,
+    /// The count of them.
+    Count,
+}
+
+/// Whether `key` is that of a session, or of a count of them, of an organization or of the platform
+/// (`torngat_iam::session_path` and those beside it).
+pub(crate) fn of_sessions(key: &Key) -> Option<OfSessions> {
+    let segs: Vec<&str> = key.as_str().split('/').collect();
+    match segs[..] {
+        ["iam", "orgs", _, "sessions", ..] | ["iam", "platform", "sessions", ..] => {
+            Some(OfSessions::Session)
+        }
+        ["iam", "orgs", _, "sessioncount"] | ["iam", "platform", "sessioncount"] => {
+            Some(OfSessions::Count)
+        }
+        _ => None,
+    }
 }
 
 /// The value of `key` of `what.0` (a backup, or the store a recovery fixes up) as the store
@@ -1280,6 +1305,34 @@ mod tests {
         let me = keys::node_identity(&Name::new("c1").unwrap()).unwrap();
         let key = torngat_members::recovery::recovery_key().unwrap();
         assert!(!restored(&key, &me).unwrap());
+    }
+
+    /// N8 (#558): a session that was ended after the backup must not work again, so none comes back,
+    /// nor a count of those left out. What else is an organization's or the platform's does, whatever
+    /// its name.
+    #[test]
+    fn a_restore_brings_back_no_session() {
+        let me = keys::node_identity(&Name::new("c1").unwrap()).unwrap();
+        let (rest, id) = ("0".repeat(62), "5".repeat(32));
+        let session = ["sessions", "8a", &rest, &id];
+        let binding = ["bindings", "0193b2a4-0000-7000-8000-000000000001"];
+        for (path, kept) in [
+            ([&["orgs", "acme"][..], &session].concat(), false),
+            (vec!["orgs", "acme", "sessioncount"], false),
+            ([&["platform"][..], &session].concat(), false),
+            (vec!["platform", "sessioncount"], false),
+            ([&["orgs", "acme"][..], &binding].concat(), true),
+            ([&["orgs", "sessions"][..], &binding].concat(), true),
+            (
+                [&["orgs", "acme", "projects", "sessions"][..], &binding].concat(),
+                true,
+            ),
+            (vec!["orgs", "acme", "providers", "sessions"], true),
+            (vec!["platform", "state"], true),
+        ] {
+            let key = Key::new("iam", path).unwrap();
+            assert_eq!(restored(&key, &me).unwrap(), kept, "{}", key.as_str());
+        }
     }
 
     /// The administrator key the tests restore with.

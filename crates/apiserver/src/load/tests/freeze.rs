@@ -613,21 +613,28 @@ async fn a_side_tells_of_no_freeze_of_an_organization_it_does_not_serve() {
     let table = routes::table();
     let on_an_org = table.routes().iter();
     let on_an_org = on_an_org.filter(|r| r.path.starts_with("/v1/orgs/{org}"));
-    let mut asked: Vec<_> = on_an_org.map(|r| (r.verb.method(), r.path)).collect();
-    asked.push((axum::http::Method::POST, STOP));
+    // No role decides the exchange: a key is told the same of every organization, that it needs none.
+    let by_no_role = |r: &routes::Route| r.access == routes::Access::Exchange;
+    let asked = on_an_org.map(|r| (r.verb.method(), r.path, by_no_role(r)));
+    let mut asked: Vec<_> = asked.collect();
+    asked.push((axum::http::Method::POST, STOP, false));
     assert!(asked.len() > 20, "{}", asked.len());
     let ask = async || {
         let mut told = Vec::new();
         for (side, org) in [(Side::Tenant, "system"), (Side::Platform, "acme")] {
-            for (method, path) in &asked {
+            for (method, path, by_no_role) in &asked {
                 let uri = path.replace("{org}", org).replace("{project}", "web");
                 let uri = uri.replace(['{', '}'], "");
                 let (only, method) = (Some(side), method.as_str());
                 let by_key = Roles::default();
                 let by_key = e.call_on(only, true, by_key, method, &uri, json!({})).await;
-                assert_eq!(by_key.0, StatusCode::NOT_FOUND, "{method} {uri}");
-                let elsewhere = by_key.2.contains("under the name platform.torngat");
-                assert_eq!(elsewhere, side == Side::Tenant, "{uri}: {}", by_key.2);
+                if *by_no_role && side == Side::Tenant {
+                    assert_eq!(by_key.0, StatusCode::BAD_REQUEST, "{method} {uri}");
+                } else {
+                    assert_eq!(by_key.0, StatusCode::NOT_FOUND, "{method} {uri}");
+                    let elsewhere = by_key.2.contains("under the name platform.torngat");
+                    assert_eq!(elsewhere, side == Side::Tenant, "{uri}: {}", by_key.2);
+                }
                 told.push(by_key);
                 for who in [e.user("ada"), As::operator("olga")] {
                     told.push(e.call_on(only, true, who, method, &uri, json!({})).await);

@@ -211,6 +211,7 @@ The cluster is then as it was at the backup:
   need.
 - From a backup made by a version whose project keys went by name, the [disks of
   projects](changes.md#the-disks-of-projects-are-lost-at-this-update-breaking) cannot be opened.
+- The session of everybody who signed in does not come back: they sign in again.
 - Join tokens do not come back: make new ones. Nodes' renewal tokens do not come back either: a node whose
   certificate has expired joins again.
 - Settings are those of then, such as whether nodes need a TPM, and which TPM makers' certificates are trusted.
@@ -375,6 +376,7 @@ It then makes this controller the only voter of its store, and:
 - ends every other membership (`removed`) and keeps this controller's own (same member number, same key, same peer
   address); new members get numbers from 1000 above every number it knows;
 - takes the role `controller` and `standby-controller` away from every other node, except the standbys kept;
+- drops the session of everybody who signed in: they sign in again;
 - drops every join token and every node's renewal token (a node whose certificate has expired joins again);
 - drops what each node reported of its membership of the store, as a restore does (a node may have joined since, in
   a change the recovery lost): a node is given a member role only once it has reported again to the recovered

@@ -52,6 +52,7 @@ impl Again {
                 match presented {
                     Credential::Key(key) => authenticate(&state, key, check, None).await,
                     Credential::Token(token) => signed_in(&state, &token, true).await,
+                    Credential::NotHere => Err(ApiError::SignInUnchecked),
                 }
             })
         }))
@@ -657,6 +658,7 @@ impl Authorized {
         let caller = Caller {
             principal,
             checked: None,
+            vouched: None,
         };
         let same = caller.clone();
         let again = Again::answering(move || Ok(same.clone()));
@@ -699,6 +701,7 @@ pub(crate) async fn let_in(st: &AppState, on: &Scope) -> Result<Authorized, ApiE
         None => Caller {
             principal: crate::testing::principal(),
             checked: None,
+            vouched: None,
         },
     };
     let decided = authorize(&gate, caller, || again.check(), asked.0, &asked.1, None).await?;

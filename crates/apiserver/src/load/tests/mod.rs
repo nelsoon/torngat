@@ -138,7 +138,7 @@ impl Evaluator for As {
 /// The record of the provider `idp` of `of`.
 fn provider(of: &Scope, uid: Uuid) -> Value {
     json!({
-        "metadata": {"name": "idp", "scope": of, "uid": uid},
+        "metadata": {"name": "idp", "scope": of, "uid": uid, "generation": 1},
         "spec": {"issuer": "https://idp.example", "audiences": ["torngat"], "disabled": false},
     })
 }
@@ -494,12 +494,19 @@ async fn a_delete_that_ends_its_caller_s_role_still_clears() {
     let again = e.status(ada.clone(), "DELETE", &web).await;
     assert_eq!((again, left(OLD).await), (S::NOT_FOUND, 0));
 
+    // The sessions of its people, and the count of them, which end with it.
+    let session = format!("sessions/8a/{:062x}/{:032x}", 0, 0);
+    for of in ["orgs/acme", "platform"] {
+        e.put(&format!("iam/{of}/{session}"), json!({})).await;
+        e.put(&format!("iam/{of}/sessioncount"), json!({})).await;
+    }
     for who in [ada.clone(), As::operator("vic")] {
         assert_eq!(e.status(who, "DELETE", ORG).await, S::FORBIDDEN);
     }
     assert_eq!(e.status(ada.clone(), "GET", PROVIDERS).await, S::OK);
     assert_eq!(e.status(olga.clone(), "DELETE", ORG).await, S::OK);
     assert_eq!(left("iam/orgs").await, 0);
+    assert_eq!(left("iam/platform/sessions").await, 1, "another's stay");
     assert_eq!(e.status(ada, "GET", PROVIDERS).await, S::FORBIDDEN);
     assert_eq!(e.status(olga, "DELETE", ORG).await, S::NOT_FOUND);
     e.store.shutdown().await.unwrap();
@@ -626,16 +633,25 @@ async fn the_customers_side_answers_the_platform_organization_as_a_name_that_is_
                 body.replace(&format!("orgs/{org}"), "orgs/*"),
             )
         };
+        let keyless = async |org| ask(org, false, None).await;
+        let system = keyless("system").await;
+        assert_eq!(system.0, StatusCode::UNAUTHORIZED, "{r:?}");
+        assert_eq!(system, keyless("nobody").await, "{r:?}");
+        // No role decides the exchange: a key is told the same of every organization, that it
+        // needs none. A person's token is another test's
+        // (`a_side_reads_no_token_for_an_organization_of_the_other`).
+        if r.access == routes::Access::Exchange {
+            let told = ask("system", true, None).await;
+            assert_eq!(told.0, StatusCode::BAD_REQUEST, "{r:?}");
+            assert_eq!(told, ask("nobody", true, None).await, "{r:?}");
+            continue;
+        }
         for who in [e.user("ada"), As::operator("olga")] {
             let of = async |org| ask(org, true, Some(who.clone())).await;
             let (system, nobody) = (of("system").await, of("nobody").await);
             assert_eq!(system.0, StatusCode::FORBIDDEN, "{r:?}: {}", system.2);
             assert_eq!(system, nobody, "{r:?}");
         }
-        let keyless = async |org| ask(org, false, None).await;
-        let system = keyless("system").await;
-        assert_eq!(system.0, StatusCode::UNAUTHORIZED, "{r:?}");
-        assert_eq!(system, keyless("nobody").await, "{r:?}");
         let (status, _, told) = ask("system", true, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{r:?}");
         assert!(told.contains("under the name platform.torngat"), "{told}");

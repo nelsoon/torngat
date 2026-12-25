@@ -251,6 +251,7 @@ impl Signed<'_> {
             provider: self.provider.key_source.provider,
             subject: subject.to_owned(),
             groups: self.groups()?,
+            issued: self.time("iat")?.ok_or(Refusal::BadTimes)?,
             until,
         })
     }
@@ -356,6 +357,7 @@ pub struct Identity {
     provider: Uuid,
     subject: String,
     groups: Groups,
+    issued: OffsetDateTime,
     until: OffsetDateTime,
 }
 
@@ -373,6 +375,11 @@ impl Identity {
     /// The groups, as the token lists them, or that it says nothing of them.
     pub fn groups(&self) -> &Groups {
         &self.groups
+    }
+
+    /// The token's `iat`, by the provider's clock: up to [`LEEWAY`] ahead.
+    pub fn issued(&self) -> OffsetDateTime {
+        self.issued
     }
 
     /// The earlier of the token's `exp`, and its `iat` plus the record's greatest age. Up to

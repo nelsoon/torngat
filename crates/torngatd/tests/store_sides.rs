@@ -2155,7 +2155,9 @@ fn the_key_prefixes_of_each_side_are_pinned() {
 }
 
 /// #557: one function writes the platform's state key, so that no write of who may do what on the
-/// platform puts it but on the condition that it is as it was read.
+/// platform puts it but on the condition that it is as it was read. The scan lists too what deletes
+/// under a key it could not read: a recovery's, which deletes sessions and their counts alone, of the
+/// copy that nothing serves from yet (`a_recovery_drops_every_session_and_nothing_beside_them`).
 #[test]
 fn one_place_writes_the_platform_s_state() {
     let writes = SCAN.sites.iter().filter(|(_, s)| {
@@ -2164,7 +2166,11 @@ fn one_place_writes_the_platform_s_state() {
         s.writes && s.families.iter().any(|f| may_be.contains(&f.as_str()))
     });
     let found: Vec<_> = writes.map(|((f, g), _)| (f.as_str(), g.as_str())).collect();
-    assert_eq!(found, [("crates/apiserver/src/platform/state.rs", "write")]);
+    let known = [
+        ("crates/apiserver/src/platform/state.rs", "write"),
+        ("crates/torngatd/src/recover.rs", "drop_sessions"),
+    ];
+    assert_eq!(found, known);
 }
 
 /// The uses of `Seam::unbuilt_operation` (#144 S2-2, owner's decision Q331 a): (file, function,
@@ -4018,6 +4024,12 @@ const RESERVED_WORDS: &[(&str, &str, usize, &str)] = &[
         "the root of the DNS names",
     ),
     ("crates/store/src/lib.rs", "torngat", 1, "the Raft group"),
+    (
+        "crates/torngatd/src/backup.rs",
+        "platform",
+        2,
+        "the same two paths, of which a restore takes nothing",
+    ),
     (
         "crates/torngatd/src/recover.rs",
         "platform",

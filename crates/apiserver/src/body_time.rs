@@ -4,7 +4,7 @@
 //!
 //! Once, in the gate ([`crate::auth::gate`]), for every request that takes a place: any body ends
 //! after [`BODY_IDLE`] without a byte, and one that is not an image part after [`BODY_TIME`] in
-//! all. The request is then answered `408` ([`crate::ApiError::BodyTooSlow`]) whatever its handler
+//! all, or [`SIGN_IN_BODY_TIME`]. The request is then answered `408` ([`crate::ApiError::BodyTooSlow`]) whatever its handler
 //! made of the cut body, and its connection is closed.
 
 use std::pin::Pin;
@@ -22,6 +22,9 @@ use tokio::time::{Instant, Sleep};
 pub const BODY_IDLE: Duration = Duration::from_secs(30);
 /// How long a body that is not an image part may take in all.
 pub const BODY_TIME: Duration = Duration::from_secs(30);
+/// The same of a request for a session, the one body that somebody without any role may send: a few
+/// hundred bytes. Chosen, not measured.
+pub const SIGN_IN_BODY_TIME: Duration = Duration::from_secs(5);
 
 /// Whether a body was cut because it took too long.
 #[derive(Debug, Clone, Default)]

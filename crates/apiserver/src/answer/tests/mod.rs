@@ -1062,6 +1062,19 @@ async fn no_tenant_route_shows_an_operator_field() {
             walked += 1;
             continue;
         }
+        if route.access == Access::Exchange {
+            // Its administrator is told to use the key. What a person is told:
+            // `a_provider_token_is_exchanged_for_a_session`.
+            let at = uri(route.path, &names);
+            is_refused(
+                &what,
+                400,
+                e.send(route, &at, &ask(Stored::live(), "", ""), false)
+                    .await,
+            );
+            walked += 1;
+            continue;
+        }
         let row = row(route).unwrap_or_else(|| panic!("{what}: the walk has no request for it"));
         // Asked with the custom method it is there for.
         let stop = route.verb == Verb::Post && route.path == PROVIDER;

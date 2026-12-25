@@ -610,7 +610,7 @@ fn each_changed_object_has_a_permission_to_read_it() {
             routes::Access::SignedIn { scope } => {
                 assert_eq!((get, scope), (None, Some(needs.scope)), "{path}");
             }
-            routes::Access::AnyCaller => panic!("{path} is read by any caller"),
+            access => panic!("{path} is read as {access:?}"),
         }
         found += 1;
     }
@@ -1243,7 +1243,8 @@ const FREEZE: &str = "/v1/platform/freezes/{id}";
 /// The kinds above are all of them: every route that changes an object (`PATCH`), and every
 /// collection a client creates one in. Not among them, as they take no object with metadata, a spec
 /// and a status: node registrations, administrator keys, join tokens, role bindings, custom roles, deny
-/// rules, tag keys, tags, freezes and the settings (`PUT`); those with a `validate()` are in
+/// rules, tag keys, tags, freezes, the settings (`PUT`) and the exchange of a token for a session, whose
+/// body is a client's name; those with a `validate()` are in
 /// [`every_validate_runs_on_the_other_requests`].
 #[test]
 fn the_kinds_checked_are_every_kind_a_client_writes() {
@@ -1258,6 +1259,7 @@ fn the_kinds_checked_are_every_kind_a_client_writes() {
     let written: Vec<&str> = table
         .routes()
         .iter()
+        .filter(|r| r.access != routes::Access::Exchange)
         .filter(|r| {
             r.verb == routes::Verb::Patch
                 || (r.verb == routes::Verb::Post && r.group == routes::Group::Writes)
