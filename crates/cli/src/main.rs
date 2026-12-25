@@ -6,6 +6,7 @@ mod backup;
 mod catalog;
 mod common;
 mod compute;
+mod freeze;
 mod http;
 mod input;
 mod issuer;
@@ -50,6 +51,7 @@ use compute::{
     ImageArgs, ImageCmd, InstanceCmd, image_body, instance_body, instance_delete_text,
     parse_ssh_keys, power,
 };
+use freeze::FreezeCmd;
 use http::{Client, ClusterCa};
 use input::{
     ARMOUR_REFUSED, PRIVATE_KEY_REFUSED, api_body, armoured, holds_private_key, path_arg,
@@ -157,6 +159,9 @@ enum Command {
     /// Projects of an organization
     #[command(subcommand)]
     Project(ProjectCmd),
+    /// Freezes of an organization or a project: its instances are stopped and none starts
+    #[command(subcommand)]
+    Freeze(FreezeCmd),
     /// Identity providers of an organization, or of the platform (--platform), for signing in
     #[command(subcommand)]
     Provider(ProviderCmd),
@@ -382,6 +387,7 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
     match &cli.command {
         Command::Org(cmd) => tenancy::org(c, cli, cmd).await,
         Command::Project(cmd) => tenancy::project(c, cli, cmd).await,
+        Command::Freeze(cmd) => freeze::freeze(c, cli, cmd).await,
         Command::Provider(cmd) => provider::run(c, cli, cmd).await,
         Command::Access(cmd) => access::access(c, cli, cmd).await,
         Command::Role(cmd) => access::role(c, cli, cmd).await,

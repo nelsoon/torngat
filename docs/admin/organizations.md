@@ -132,27 +132,37 @@ A **freeze** stops the instances of a project, or of all projects of an organiza
 it. For a customer that does not pay, or an abuse report, for example. Nothing is deleted: disks, addresses and settings
 stay, and a lift gives back what was.
 
-The requests are below; from a terminal, send them with [`torngat api`](cli.md#anything-else).
+```sh
+torngat freeze project acme/web --reason "unpaid since May" --note "ticket 4711"
+torngat freeze org acme --reason "unpaid since May"
+
+torngat freeze list [--org acme] [--lifted]
+torngat freeze show acme/web
+
+torngat freeze lift acme/web --reason "paid"
+```
 
 - **The customer reads the reason.** The note is for you: the customer never reads it, nor who froze it. Both have at
   most 500 bytes. Put no secret in either.
+- Freezing asks you to type the name of the organization or project again. In a script, give it with `--confirm NAME` (a
+  project's without its organization).
 - An instance is stopped as if its owner had stopped it: it is asked to shut down, and turned off if it does not. Its
   `power_state` stays as the customer set it. When the freeze is lifted, those that should run start again, without
   anybody asking.
 - **A freeze is made at once; the instances stop a little later.** The answer counts the instances that their nodes have
-  not reported stopped, and names those nodes. Read the freeze again, by its id, until none is left. A full node can
+  not reported stopped, and names those nodes. Look again with `torngat freeze show` until none is left. A full node can
   take some minutes: a guest that does not shut down when asked is waited for, about 30 seconds. A node that is
   cut off from the controllers keeps its instances running until it is back; so does a node that is not updated
   ([Updates and changes](changes.md)). If it must stop now, turn that node off.
 - A freeze of an organization is on all its projects, also on those made later. A project can have a freeze of its own at
-  the same time: it then stays frozen until both are lifted.
+  the same time: it then stays frozen until both are lifted. A lift says so when another freeze is left.
 - A [restore](backup.md#restore) brings back the freezes of the backup's day, and loses later ones: compare them after it.
 - An organization or a project that is being deleted cannot be frozen. One that is frozen is not deleted: lift the freeze
   first.
 - Removing a node, or its `compute` role, waits for the frozen instances on it. Lift the freeze, or force the removal.
 - There can be 6,000 freezes at a time. Freeze an organization rather than each of its projects.
 - Each freeze and each lift is a line in the API server's log, with `operator_freeze`, what it is on, the freeze's id and
-  the name of the administrator key. The list with `state=lifted` has those that were lifted, until the organization
+  the name of the administrator key. `torngat freeze list --lifted` shows those that were lifted, until the organization
   is deleted: they go with it, and so do your notes. A later version has an activity log that keeps this history.
 
 **What a freeze does not stop yet.** The customer's people can still use the API on what is frozen: change and create
@@ -175,7 +185,7 @@ it off yourself. A later version refuses these. The answers say the same, in `no
 | `409 ALREADY_EXISTS`, "is frozen already, by the freeze ..." | another freeze is on it, with another reason or note: lift that one first |
 | `409 ABORTED`, "changed: read it again" | nothing is frozen. If it came at once, the name is another project's now: look at that project before you send the freeze again, as it would go on it. If it came after about 30 seconds, the roles, the identity providers, the tag keys, the tags or the project were changed faster than the freeze could be written, which the people you freeze can do: send it again. Freezing the organization instead helps only against people whose roles are on the project alone, and stops all its projects |
 | no answer | the freeze can still be made, up to 30 seconds after you sent it: look at the list |
-| `409 ALREADY_EXISTS`, "by a record that cannot be read" | the stored record is damaged. It still freezes. The list has it without a `uid`; lift it by the name of what it is on |
+| `409 ALREADY_EXISTS`, "by a record that cannot be read" | the stored record is damaged. It still freezes. `torngat freeze list` shows it as `unreadable`; lift it by the name of what it is on |
 | `400 FAILED_PRECONDITION`, "is being deleted" | it cannot be frozen any more |
 | `400 FAILED_PRECONDITION`, "is frozen by the freeze ...: lift it by that id" | `freezes:lift` is only for a record that cannot be read. This one can, and may be a later freeze than you mean: read it, then lift it by its id |
 | `404 NOT_FOUND` | there is no such organization, project or freeze; a lift sent again by its id answers this |
