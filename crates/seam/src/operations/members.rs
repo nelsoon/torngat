@@ -106,12 +106,14 @@ async fn read_record(store: &Store, id: NodeId) -> Result<Record, OpError> {
 /// Checked on its own reads: the node is live and its roles make a member of `kind` (else
 /// [`OpError::Conflict`]), and it passes the grant's checks and the member gate
 /// (`torngat_members::admit::admissible`, run here); the record's peer address and key are the
-/// ones those checks give (the node's address, its identity's key), never an argument. The id.
+/// ones those checks give (the node's address, its identity's key), never an argument. Written while
+/// `proof` holds ([`OpError::ProofMoved`]), as are the records of the three below. The id.
 pub async fn create_member(
     store: &Store,
     node: &Name,
     kind: MemberKind,
     now: OffsetDateTime,
+    proof: &Proof,
 ) -> Result<NodeId, OpError> {
     let Some(n) = live_node(store, node)
         .await?
@@ -121,7 +123,7 @@ pub async fn create_member(
     };
     let members = torngat_members::read(store).await?;
     let new = admit::admissible(store, &n, &members, Grant::NewMember).await?;
-    let id = torngat_members::create(store, &new, now).await?;
+    let id = torngat_members::create_while(store, &new, now, proof.conditions()).await?;
     tracing::info!(%node, member = id, kind = ?new.kind, "member record made (adding)");
     Ok(id)
 }
@@ -137,6 +139,7 @@ pub async fn mark_member_removing(
     id: NodeId,
     kind: MemberKind,
     now: OffsetDateTime,
+    proof: &Proof,
 ) -> Result<Record, OpError> {
     use MemberState::*;
     let record = read_record(store, id).await?;
@@ -149,15 +152,9 @@ pub async fn mark_member_removing(
     if !released {
         return Err(changed(&record.node));
     }
-    let r = torngat_members::set_state_of(
-        store,
-        id,
-        kind,
-        &[Adding, Learner, Ready, Voter],
-        Removing,
-        now,
-    )
-    .await?;
+    let (from, proof) = ([Adding, Learner, Ready, Voter], proof.conditions());
+    let r = torngat_members::change_state(store, id, Some(kind), &from, Removing, now, proof);
+    let r = r.await?;
     tracing::info!(node = %r.node, member = id, "member record marked removing");
     Ok(r)
 }
@@ -190,6 +187,7 @@ pub async fn set_member_address(
     store: &Store,
     id: NodeId,
     address: SocketAddr,
+    proof: &Proof,
 ) -> Result<Record, OpError> {
     let record = read_record(store, id).await?;
     let asks = live_node(store, &record.node)
@@ -198,7 +196,7 @@ pub async fn set_member_address(
     if !asks {
         return Err(changed(&record.node));
     }
-    let r = torngat_members::set_address(store, id, address).await?;
+    let r = torngat_members::set_address(store, id, address, proof.conditions()).await?;
     tracing::info!(node = %r.node, member = id, %address, "member address set");
     Ok(r)
 }
@@ -213,6 +211,7 @@ pub async fn make_member_controller(
     store: &Store,
     id: NodeId,
     now: OffsetDateTime,
+    proof: &Proof,
 ) -> Result<Record, OpError> {
     let record = read_record(store, id).await?;
     let Some(n) = live_node(store, &record.node)
@@ -223,7 +222,7 @@ pub async fn make_member_controller(
     };
     let members = torngat_members::read(store).await?;
     admit::admissible(store, &n, &members, Grant::SameMember).await?;
-    let r = torngat_members::make_controller(store, id, now).await?;
+    let r = torngat_members::make_controller(store, id, now, proof.conditions()).await?;
     tracing::info!(node = %r.node, member = id, "member record made a controller's (learner)");
     Ok(r)
 }

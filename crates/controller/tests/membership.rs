@@ -710,7 +710,9 @@ async fn a_standby_named_to_a_standby_made_a_controller_takes_the_log_by_appends
         n.status.runs_controller = Some(true);
     })
     .await;
-    torngat_members::make_controller(&s1, 2, now).await.unwrap();
+    torngat_members::make_controller(&s1, 2, now, &[])
+        .await
+        .unwrap();
     torngat_members::set_state_of(
         &s1,
         2,
@@ -2147,7 +2149,9 @@ async fn a_standby_made_a_controller_meanwhile_is_not_made_ready() {
     let (_, membership) = RaftView::of(s);
     let planned = Step::Ready(2);
     // Then the role update's write.
-    torngat_members::make_controller(s, 2, now).await.unwrap();
+    torngat_members::make_controller(s, 2, now, &[])
+        .await
+        .unwrap();
     membership::apply(s, planned, membership, now)
         .await
         .unwrap();

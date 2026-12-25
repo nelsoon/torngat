@@ -177,49 +177,72 @@ impl Wire for AdminKeys {
     }
 }
 
-/// `Members.Create`: the node and the kind.
-impl Wire for (Name, MemberKind) {
+/// `Members.Create`: the node, the kind, and what the request was decided from (which must be set, as
+/// in each of these).
+impl Wire for (Name, MemberKind, Proof) {
     type Message = v1::MemberCreateRequest;
     fn to_wire(self) -> v1::MemberCreateRequest {
         v1::MemberCreateRequest {
             node: self.0.to_wire(),
             kind: self.1.to_wire(),
+            proof: Some(self.2.to_wire()),
         }
     }
     fn from_wire(m: v1::MemberCreateRequest) -> Result<Self, WireError> {
-        Ok((Name::from_wire(m.node)?, MemberKind::from_wire(m.kind)?))
+        Ok((
+            Name::from_wire(m.node)?,
+            MemberKind::from_wire(m.kind)?,
+            required(m.proof, "a proof")?,
+        ))
     }
 }
 
-/// `Members.MarkRemoving`: the record's id and the kind.
-impl Wire for (NodeId, MemberKind) {
+/// `Members.MarkRemoving`: the record's id, the kind and the proof.
+impl Wire for (NodeId, MemberKind, Proof) {
     type Message = v1::MemberKindRequest;
     fn to_wire(self) -> v1::MemberKindRequest {
         v1::MemberKindRequest {
             id: self.0,
             kind: self.1.to_wire(),
+            proof: Some(self.2.to_wire()),
         }
     }
     fn from_wire(m: v1::MemberKindRequest) -> Result<Self, WireError> {
-        Ok((m.id, MemberKind::from_wire(m.kind)?))
+        let kind = MemberKind::from_wire(m.kind)?;
+        Ok((m.id, kind, required(m.proof, "a proof")?))
     }
 }
 
-/// `Members.SetAddress`: the record's id and the address.
-impl Wire for (NodeId, SocketAddr) {
+/// `Members.SetAddress`: the record's id, the address and the proof.
+impl Wire for (NodeId, SocketAddr, Proof) {
     type Message = v1::MemberAddressRequest;
     fn to_wire(self) -> v1::MemberAddressRequest {
         v1::MemberAddressRequest {
             id: self.0,
             address: self.1.to_string(),
+            proof: Some(self.2.to_wire()),
         }
     }
     fn from_wire(m: v1::MemberAddressRequest) -> Result<Self, WireError> {
-        Ok((m.id, address(m.address)?))
+        Ok((m.id, address(m.address)?, required(m.proof, "a proof")?))
     }
 }
 
-/// `Members.Renew`: the node, and what the request was decided from (which must be set).
+/// `Members.MakeController`: the record's id and the proof.
+impl Wire for (NodeId, Proof) {
+    type Message = v1::MemberRequest;
+    fn to_wire(self) -> v1::MemberRequest {
+        v1::MemberRequest {
+            id: self.0,
+            proof: Some(self.1.to_wire()),
+        }
+    }
+    fn from_wire(m: v1::MemberRequest) -> Result<Self, WireError> {
+        Ok((m.id, required(m.proof, "a proof")?))
+    }
+}
+
+/// `Members.Renew`: the node and the proof.
 impl Wire for (Name, Proof) {
     type Message = v1::MemberRenewRequest;
     fn to_wire(self) -> v1::MemberRenewRequest {
@@ -233,8 +256,8 @@ impl Wire for (Name, Proof) {
     }
 }
 
-/// `Members.EndWait`: the node, the record's id, the end (`by` the serving program's word), and what
-/// the request was decided from (which must be set).
+/// `Members.EndWait`: the node, the record's id, the end (`by` the serving program's word) and the
+/// proof.
 impl Wire for (Name, NodeId, EndWait, Proof) {
     type Message = v1::MemberEndWaitRequest;
     fn to_wire(self) -> v1::MemberEndWaitRequest {

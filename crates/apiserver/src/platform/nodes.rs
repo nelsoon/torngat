@@ -65,6 +65,8 @@ pub async fn update_node(
     // The placement of the node and of `compute` (absent: the node does not hold it) after a
     // change of either, for the log.
     let placed = std::sync::Mutex::new(None::<(Placement, Option<Placement>)>);
+    // Whether the update was written: one that changes nothing makes no commit.
+    let wrote = std::sync::atomic::AtomicBool::new(false);
     // The roles at the first read. A list of roles replaces the one there, so without an etag it is
     // not made on roles that another change wrote meanwhile: it would undo that change.
     let seen = std::sync::OnceLock::new();
@@ -165,17 +167,18 @@ pub async fn update_node(
             value
         };
         let change = compute.lock().ok().and_then(|mut c| c.take());
-        match change {
-            None => Ok(authorized
-                .put(key, value, Precondition::Revision(rev))
-                .await),
-            Some(change) => role_write(&st, &authorized, key, value, rev, change).await,
-        }
+        let done = match change {
+            None => {
+                authorized
+                    .put(key, value, Precondition::Revision(rev))
+                    .await
+            }
+            Some(change) => role_write(&st, &authorized, key, value, rev, change).await?,
+        };
+        wrote.fetch_or(done.is_ok(), std::sync::atomic::Ordering::Relaxed);
+        Ok(done)
     };
     let read = |v| {
-        fn empty<T>(m: &std::sync::Mutex<Option<T>>) {
-            *m.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        }
         empty(&changed);
         empty(&before);
         empty(&compute);
@@ -213,16 +216,37 @@ pub async fn update_node(
             compute = compute.map(Placement::name), by,
             %by_name, "placement changed");
     }
+    let has = |s: &NodeSpec| s.roles.contains(&Role::Controller);
+    let gave_controller = before.as_ref().is_some_and(|b| !has(b) && has(&node.spec));
     // The member record follows the roles written (and any written since).
     let undo = before.map(|before| super::members::Undo {
         before,
         generation: node.metadata.generation,
         by: by_name,
     });
-    let members = super::members::follow_roles(&st, &n, undo.as_ref()).await?;
+    // Without the proof once the update is committed with it; else the first write takes it.
+    let wrote = wrote.into_inner();
+    let by = match wrote {
+        true => authorized.finishing(),
+        false => authorized,
+    };
+    let members = super::members::follow_roles(&st, by, &n, undo.as_ref(), gave_controller)
+        .await
+        .map_err(|e| match wrote {
+            // Once the update is committed, only a controller's record is asked for.
+            true => e.having_saved(format!(
+                "the update of node {n} was saved; its controller membership was not made"
+            )),
+            false => e,
+        })?;
     let records = NodeRecords::read(&st, &[&node.metadata.name]).await?;
     with_server_status(&st, &mut node, &members, &records, &mut None).await?;
     Ok(Json(node))
+}
+
+/// Forgets what an earlier attempt of an update found.
+fn empty<T>(found: &std::sync::Mutex<Option<T>>) {
+    *found.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
 /// The placement rules of a node update (#167 PR 5; owner's decisions Q257 a, Q264, the

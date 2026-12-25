@@ -458,7 +458,7 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
     ),
     (
         "crates/members/src/lib.rs",
-        "create",
+        "create_while",
         &[Controller, Op("Members.*")],
     ),
     (

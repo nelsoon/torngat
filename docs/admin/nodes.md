@@ -1300,6 +1300,22 @@ keeps its membership and its number, once it is a `learner` or `ready`; its memb
 `learner`, and it then gets the keys as above. A controller does not become a standby again: take the role away, then
 give `standby-controller` (a new membership, a new number).
 
+**A node with the role and no controller's membership.** A node can hold the role `controller` while `torngat member
+list` does not list it, or still shows it as `non_voting`: the answer was lost while the role was given, or its
+standby membership was being removed at that moment. No controller's membership is made for it by itself. Send its
+roles again with an administrator's key (`torngat node set-roles n3 compute,controller`), once a membership that is
+being removed is no longer listed. Nobody else can do this, as the node gets the cluster's keys with it. An update
+of such a node that leaves it the role `controller` is answered:
+
+- `400 FAILED_PRECONDITION`, to everyone, while its standby membership is `adding` or `removing`, and, when it has
+  no membership at all, while it does not pass the checks above;
+- `403`, which names `platform.nodes.makeController`, after that, to someone who has a role and not a key.
+
+What else that update changed (the labels, for example) is saved all the same, and the `403` says so. Somebody who
+changes the labels of a node just as another person gives it the role `controller` can get this `403` too: the labels
+are saved, and the message says so. A `409` or a `503` does not say it: read the node to see. A `503` is also the
+answer when the administrator's key was removed after the update was saved; a `401` means that nothing was saved.
+
 ### Removing a controller
 
 Any controller can be removed, the first one (where you ran `torngatd init`) included.

@@ -84,8 +84,9 @@ fn uses_of_the_store() -> BTreeSet<String> {
 
 /// I8: every handler writes with its request's [`Authorized`], whose first commit is proved. What is
 /// written past it is named here: what puts back or follows a commit that the request made, and the
-/// named operations of the controller program, which take no condition of their caller's (a limit
-/// stated in docs/SECURITY-NOTES.md). A new line here is a write that a role taken away does not
+/// named operations of the controller program. Most of these are given the request's proof, some
+/// only until the request made a commit, and the ends of a project and of a node's removal none, as
+/// each line says (docs/SECURITY-NOTES.md). A new line here is a write that a role taken away may not
 /// stop: say why. A second write of the same kind in a function named here is not seen, nor is a handle
 /// that a function is given under another name.
 #[test]
@@ -119,14 +120,6 @@ const KNOWN: &[&str] = &[
     "platform/nodes.rs finish_removal: clone",
     "platform/nodes.rs finish_removal: remove_node",
     "platform/nodes.rs remove_node: clone",
-    // The member's record that follows a node's roles, written with proof by `update_node`, and the
-    // roles as they were when that fails. An update that changes nothing writes nothing, and the
-    // record follows the stored roles all the same: not proved.
-    "platform/members.rs follow_roles: member_create",
-    "platform/members.rs follow_roles: member_make_controller",
-    "platform/members.rs follow_roles: member_set_address",
-    "platform/members.rs write_spec: put",
-    "platform/members.rs write_spec: to role_write",
     // The end of a project's delete, begun by a proved write (its mark), on that mark's revision.
     "tenancy/delete.rs end: end_project",
     // What an object that is gone left, on the condition that it is gone.
@@ -140,7 +133,11 @@ const KNOWN: &[&str] = &[
     "platform/settings.rs put_level: set_level_hold",
     "platform/members.rs renew: member_renew",
     "platform/removals.rs end: member_end_wait",
-    // Not proved yet (#556): the other named operations.
+    // The same, but without the proof once the request made a commit with it: the update of the node
+    // that they follow, or the first of them (`Authorized::operate_in_turn`).
+    "platform/members.rs follow_roles: member_create",
+    "platform/members.rs follow_roles: member_make_controller",
+    "platform/members.rs follow_roles: member_set_address",
     "platform/members.rs mark_removing: member_mark_removing",
 ];
 
@@ -150,9 +147,13 @@ const KNOWN: &[&str] = &[
 fn a_proof_for_an_operation_is_made_from_the_decision_only() {
     let mut found = Vec::new();
     let mut asked = 0;
+    let mut in_turn = Vec::new();
     each_file(|file, code| {
         for (at, _) in code.match_indices("Proof::") {
             found.push(format!("{file} {}", function(code, at)));
+        }
+        for (at, _) in code.match_indices(".operate_in_turn(") {
+            in_turn.push(format!("{file} {}", function(code, at)));
         }
         // By another name.
         let mut taken = code.split(';').filter(|s| s.contains("use torngat_seam"));
@@ -162,6 +163,10 @@ fn a_proof_for_an_operation_is_made_from_the_decision_only() {
             "set_level_hold",
             "member_renew",
             "member_end_wait",
+            "member_create",
+            "member_mark_removing",
+            "member_set_address",
+            "member_make_controller",
         ] {
             let call = &format!("seam.{call}(");
             for (at, _) in code.match_indices(call) {
@@ -173,8 +178,17 @@ fn a_proof_for_an_operation_is_made_from_the_decision_only() {
             }
         }
     });
-    assert_eq!(found, ["auth/proof.rs operate"]);
-    assert_eq!(asked, 4);
+    found.sort();
+    assert_eq!(
+        found,
+        ["auth/proof.rs operate", "auth/proof.rs operate_in_turn"]
+    );
+    in_turn.sort();
+    in_turn.dedup();
+    let members =
+        ["follow_roles", "make", "mark_removing"].map(|f| format!("platform/members.rs {f}"));
+    assert_eq!(in_turn, members);
+    assert_eq!(asked, 8);
 }
 
 /// What a request writes without the proof follows its first commit: in each function that goes on
@@ -192,6 +206,8 @@ fn a_second_write_follows_its_first_commit() {
             let writes = [
                 "by.put(",
                 "by .put(",
+                "authorized .put(",
+                "self.operate(ask)",
                 "VOLUMES.create_in(",
                 "write_at(by, of, Some(at)",
             ];
@@ -204,7 +220,9 @@ fn a_second_write_follows_its_first_commit() {
     assert_eq!(
         found,
         [
+            "auth/proof.rs operate_in_turn",
             "platform/nodes.rs remove_node",
+            "platform/nodes.rs update_node",
             "platform/volume_types.rs delete_type_then",
             "storage.rs create_requested",
             "tenancy/delete.rs delete",
@@ -277,10 +295,9 @@ fn every_create_and_resize_is_checked() {
         "handlers.rs update_then: update_object",
         "platform/provider_networks.rs update_provider_network: put_held",
         "platform/provider_networks.rs update_provider_network: update_object",
-        // The records of an organization or a project, a provider and a node (`update_node`, below its
-        // inner `empty`): no limit is on them.
+        // The records of an organization or a project, a provider and a node: no limit is on them.
         "identity_providers.rs update_in: update_object",
-        "platform/nodes.rs empty: update_object",
+        "platform/nodes.rs update_node: update_object",
         "tenancy.rs update: update_object",
     ];
     const DIRECT: [&str; 58] = [
@@ -351,11 +368,13 @@ fn every_create_and_resize_is_checked() {
         "platform/settings.rs put_tpm: .put",
         "platform/state.rs write: .transact",
     ];
-    const OTHER: [&str; 2] = [
+    const OTHER: [&str; 3] = [
         // A volume type's delete: its mark, and that taken back.
         "platform/volume_types.rs delete_type_then: .put",
         // A `make` of its own, which makes a backup.
         "platform/backup.rs new: make",
+        // Of its own too: it asks the controller program for a node's member record, on which no limit is.
+        "platform/members.rs follow_roles: make",
     ];
     let known = [&CHECKED[..], &DIRECT, &OTHER];
     let calls = [
@@ -538,6 +557,37 @@ mod stored {
         let (done, times) = ask(&by.finishing(), vec![Ok(())]).await;
         assert!(matches!(done, Err(ApiError::Internal(_))), "{done:?}");
         assert_eq!(times, 0);
+        store.shutdown().await.unwrap();
+    }
+
+    /// Of the operations that a request asks one after another the first that is done has the proof,
+    /// and those after it none; one that was not done, or whose outcome is not known, leaves the proof
+    /// to the next. A handle that goes on after a commit gives none from the start.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_first_operation_done_takes_the_proof_and_those_after_it_none() {
+        use torngat_seam::OpError;
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let mut by = let_in(&st, &Scope::Platform).await.unwrap();
+        let mut after = by.finishing();
+        let asked = std::sync::Mutex::new(Vec::new());
+        let answering = |answer: fn() -> Result<(), OpError>| {
+            let asked = &asked;
+            move |proof: torngat_seam::Proof| {
+                asked.lock().unwrap().push(proof.conditions().len());
+                std::future::ready(answer())
+            }
+        };
+        let lost = || Err(OpError::Store(StoreError::Unavailable));
+        let conflict = || Err(OpError::Conflict("changed".into()));
+        for answer in [lost, conflict, || Ok(()), conflict, || Ok(())] {
+            let done = by.operate_in_turn(answering(answer)).await.unwrap();
+            assert_eq!(done.is_ok(), answer().is_ok());
+        }
+        let done = after.operate_in_turn(answering(|| Ok(()))).await;
+        assert!(done.unwrap().is_ok());
+        assert_eq!(asked.into_inner().unwrap(), [1, 1, 1, 0, 0, 0]);
         store.shutdown().await.unwrap();
     }
 

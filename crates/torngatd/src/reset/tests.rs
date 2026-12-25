@@ -1690,7 +1690,7 @@ async fn a_controller_member_removed_while_stopped_is_held_without_evidence_and_
     let mut r = Renewal::with(false).await;
     let s = r.leader.store().clone();
     // A controller member: the standby made one (its record), its replica following.
-    torngat_members::make_controller(&s, r.first, OffsetDateTime::now_utc())
+    torngat_members::make_controller(&s, r.first, OffsetDateTime::now_utc(), &[])
         .await
         .unwrap();
     let last = put(&s, "made-a-controller").await;

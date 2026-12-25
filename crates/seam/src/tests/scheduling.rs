@@ -1048,11 +1048,17 @@ pub(super) async fn every_operation(seam: &Seam, source: &Counted) -> Vec<(&'sta
         ("read_behind_leader", read),
         (
             "member_create",
-            text(seam.member_create(&name(), MemberKind::NonVoting).await),
+            text(
+                seam.member_create(&name(), MemberKind::NonVoting, crate::Proof::default())
+                    .await,
+            ),
         ),
         (
             "member_mark_removing",
-            text(seam.member_mark_removing(9, MemberKind::NonVoting).await),
+            text(
+                seam.member_mark_removing(9, MemberKind::NonVoting, crate::Proof::default())
+                    .await,
+            ),
         ),
         (
             "member_renew",
@@ -1060,11 +1066,17 @@ pub(super) async fn every_operation(seam: &Seam, source: &Counted) -> Vec<(&'sta
         ),
         (
             "member_set_address",
-            text(seam.member_set_address(9, addr).await),
+            text(
+                seam.member_set_address(9, addr, crate::Proof::default())
+                    .await,
+            ),
         ),
         (
             "member_make_controller",
-            text(seam.member_make_controller(9).await),
+            text(
+                seam.member_make_controller(9, crate::Proof::default())
+                    .await,
+            ),
         ),
         (
             "member_end_wait",

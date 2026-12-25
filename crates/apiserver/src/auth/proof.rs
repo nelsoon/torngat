@@ -250,6 +250,28 @@ impl Authorized {
         Ok(())
     }
 
+    /// For a write that needs one more permission of the same caller: the request is decided again,
+    /// `permission` with it, and the write rests on that decision, also when this handle goes on
+    /// without the proof.
+    pub(crate) async fn asking(
+        &self,
+        permission: Permission,
+        on: &Scope,
+    ) -> Result<Self, ApiError> {
+        let by = match self.proof.needs {
+            Needs::NoProof => self.needing(Needs::Nothing),
+            _ => self.clone(),
+        };
+        let on = On::Node(on.clone());
+        {
+            let mut now = by.proof.now();
+            now.also.retain(|(p, o, _)| (p, o) != (&permission, &on));
+            now.also.push((permission, on, Vec::new()));
+        }
+        by.decide_again().await?;
+        Ok(by)
+    }
+
     /// Whether the caller may also read what the request changes: its own permission with the verb
     /// `get`. If so, it is part of the proof ([`Authorized::also`]). Without a permission of that
     /// name, everybody who belongs there reads it, and so whoever may change it
@@ -471,6 +493,26 @@ impl Authorized {
             failures += 1;
             self.decide_after(failures).await?;
         }
+    }
+
+    /// [`Authorized::operate`] for a request that may write more than once: once an operation is done,
+    /// this handle goes on without the proof ([`Authorized::finishing`]), and an operation asked with
+    /// such a one is given none.
+    pub(crate) async fn operate_in_turn<T, F>(
+        &mut self,
+        ask: impl Fn(torngat_seam::Proof) -> F,
+    ) -> Result<Result<T, OpError>, ApiError>
+    where
+        F: Future<Output = Result<T, OpError>>,
+    {
+        if matches!(self.proof.needs, Needs::NoProof) {
+            return Ok(ask(torngat_seam::Proof::default()).await);
+        }
+        let done = self.operate(ask).await?;
+        if done.is_ok() {
+            *self = self.finishing();
+        }
+        Ok(done)
     }
 
     /// [`Authorized::transact`] of the one write that [`torngat_seam::Seam::put`] makes.

@@ -19,16 +19,17 @@
 //! read ([`follow_roles`]), again until they agree: a role taken away by another update in
 //! between is seen there, and the record it made is marked `removing`. An update that writes the
 //! roles but fails before its record is made is repaired by the next update of the node (the
-//! same roles sent again).
+//! same roles sent again), a controller's record only by one of an administrator's key.
 
 use std::collections::BTreeMap;
 
 use time::OffsetDateTime;
-use torngat_api::Name;
 use torngat_api::node::{
     MemberHealth, MemberKind, MemberList, MemberState, MemberStatus, MembershipReport, Node,
     NodePhase, NodeSpec, RaftRole, Role, RoleRemoval,
 };
+use torngat_api::{Name, Scope};
+use torngat_iam::Permission;
 use torngat_members::admit::Grant;
 use torngat_members::{MemberError, Members, NewMember};
 use torngat_seam::OpError;
@@ -527,6 +528,7 @@ pub(crate) struct Undo {
 /// is that refusal.
 async fn write_spec(
     st: &AppState,
+    by: &Authorized,
     mut node: Node,
     rev: u64,
     spec: NodeSpec,
@@ -541,12 +543,11 @@ async fn write_spec(
     let key = node_key(&name)?;
     let value = serde_json::to_vec(&node)?;
     let written = if had == has {
-        st.seam
-            .put(key, value, torngat_store::Precondition::Revision(rev))
+        by.put(key, value, torngat_store::Precondition::Revision(rev))
             .await
     } else {
         let change = super::nodes::compute_change(st, &name, had).await?;
-        super::nodes::role_write(st, &st.seam, key, value, rev, change).await?
+        super::nodes::role_write(st, by, key, value, rev, change).await?
     };
     match written {
         Ok(_) => Ok(true),
@@ -559,10 +560,12 @@ async fn write_spec(
 /// `Members.MarkRemoving`: a record or a node that moved on meanwhile is read again by the caller.
 async fn mark_removing(
     st: &AppState,
+    by: &mut Authorized,
     id: torngat_store::NodeId,
     kind: MemberKind,
 ) -> Result<(), ApiError> {
-    match st.seam.member_mark_removing(id, kind).await {
+    let ask = |proof| st.seam.member_mark_removing(id, kind, proof);
+    match by.operate_in_turn(ask).await? {
         Ok(_)
         | Err(
             OpError::Member(MemberError::State { .. } | MemberError::Removed(_))
@@ -570,6 +573,29 @@ async fn mark_removing(
         ) => Ok(()),
         Err(e) => Err(e.into()),
     }
+}
+
+/// Asks an operation that makes a member record, as [`Authorized::operate_in_turn`] does. Where this
+/// is to be asked first (`asks`), that the caller may make a controller is part of its proof, also
+/// when `by` goes on without one.
+async fn make<T, F>(
+    by: &mut Authorized,
+    asks: bool,
+    ask: impl Fn(torngat_seam::Proof) -> F,
+) -> Result<Result<T, OpError>, ApiError>
+where
+    F: Future<Output = Result<T, OpError>>,
+{
+    if !asks {
+        return by.operate_in_turn(ask).await;
+    }
+    let may = Permission::PlatformNodesMakeController;
+    let mut asking = by.asking(may, &Scope::Platform).await?;
+    let done = asking.operate_in_turn(ask).await?;
+    if done.is_ok() {
+        *by = asking;
+    }
+    Ok(done)
 }
 
 /// Makes `node`'s member record follow its roles as they are now: a record made for a role that
@@ -590,10 +616,20 @@ async fn mark_removing(
 /// undo the update (Q456 a: the first ask's write may still land): the roles stay as stored and
 /// the answer says the node was not made a controller. A second unknown outcome is answered `503`,
 /// roles stored, never undone.
+///
+/// `by` is the request's: finishing once its update was committed. After an update that changed
+/// nothing, the first write made here takes the proof, and the ones after it, which end what that
+/// one began, do not.
+///
+/// A controller's record gives the node the cluster's keys. When the request's own update gave the
+/// role `controller` (`gave_controller`), who may make one was asked with that commit; else the
+/// node has held the role without such a record, and it is asked now, with the write.
 pub(crate) async fn follow_roles(
     st: &AppState,
+    mut by: Authorized,
     node: &Name,
     undo: Option<&Undo>,
+    gave_controller: bool,
 ) -> Result<Members, ApiError> {
     let mut asked_again = false;
     for _ in 0..ROUNDS {
@@ -614,7 +650,8 @@ pub(crate) async fn follow_roles(
             && r.address_may_change()
             && wants == Some(r.kind)
         {
-            match st.seam.member_set_address(id, a).await {
+            let ask = |proof| st.seam.member_set_address(id, a, proof);
+            match by.operate_in_turn(ask).await? {
                 // Moved on meanwhile: read again (the step below answers it).
                 Ok(_)
                 | Err(
@@ -646,7 +683,7 @@ pub(crate) async fn follow_roles(
                 "the peer address {a} was not applied: member {id} is {:?} and keeps {kept}",
                 r.state
             );
-            match write_spec(st, n.clone(), rev, spec).await {
+            match write_spec(st, &by, n.clone(), rev, spec).await {
                 Ok(true) => {}
                 Ok(false) => continue,
                 // The undo would give `compute` back, and its removal refuses that now (a force
@@ -655,7 +692,7 @@ pub(crate) async fn follow_roles(
                 // `compute` are the only `FailedPrecondition` of a write of the spec: a force
                 // waiting or started, a removal record that cannot be read.)
                 Err(ApiError::FailedPrecondition(refused)) if let Some(u) = whole => {
-                    if !write_spec(st, n.clone(), rev, address_only).await? {
+                    if !write_spec(st, &by, n.clone(), rev, address_only).await? {
                         continue;
                     }
                     tracing::info!(%node, member = id, by_name = %u.by,
@@ -685,7 +722,15 @@ pub(crate) async fn follow_roles(
                 if r.kind == MemberKind::NonVoting
                     && matches!(r.state, MemberState::Learner | MemberState::Ready) =>
             {
-                match st.seam.member_make_controller(id).await {
+                let ask = |proof| st.seam.member_make_controller(id, proof);
+                let done = make(&mut by, !gave_controller, ask).await.inspect_err(|_| {
+                    // Where what the first ask rested on has changed, it landed before or never will.
+                    if asked_again {
+                        tracing::warn!(%node, member = id,
+                            "an update was not let go on after an ask to make the node a controller lost its answer: that ask may have been done");
+                    }
+                });
+                match done? {
                     // Moved on meanwhile: read again.
                     Ok(_)
                     | Err(
@@ -717,7 +762,7 @@ pub(crate) async fn follow_roles(
                         let Some(u) = undo.filter(|u| u.generation == n.metadata.generation) else {
                             return Err(not_made_controller(n, id, &why));
                         };
-                        match write_spec(st, n.clone(), rev, u.before.clone()).await {
+                        match write_spec(st, &by, n.clone(), rev, u.before.clone()).await {
                             Ok(true) => {
                                 tracing::info!(%node, member = id, by_name = %u.by,
                                     "node update undone: the node cannot be made a controller now");
@@ -783,7 +828,7 @@ pub(crate) async fn follow_roles(
                             | MemberState::Voter
                     ) =>
             {
-                mark_removing(st, id, MemberKind::Controller).await?;
+                mark_removing(st, &mut by, id, MemberKind::Controller).await?;
             }
             (Some(_), None) => {
                 let Some(n) = live else {
@@ -792,7 +837,9 @@ pub(crate) async fn follow_roles(
                 let new = joins(st, n, &members, Grant::NewMember)
                     .await
                     .map_err(|e| stored_without_member(node, e))?;
-                match st.seam.member_create(node, new.kind).await {
+                let ask = |proof| st.seam.member_create(node, new.kind, proof);
+                let asks = new.kind == MemberKind::Controller && !gave_controller;
+                match make(&mut by, asks, ask).await? {
                     // Made, or moved on meanwhile (another update made it, or took the role
                     // away): read again.
                     Ok(_)
@@ -817,7 +864,7 @@ pub(crate) async fn follow_roles(
             (None, Some((id, _, r)))
                 if r.kind == MemberKind::NonVoting && r.state != MemberState::Removing =>
             {
-                mark_removing(st, id, MemberKind::NonVoting).await?;
+                mark_removing(st, &mut by, id, MemberKind::NonVoting).await?;
             }
             // The role is held while its record is on its way out (a renewal, or the role taken
             // away and given back by updates that crossed): once it is removed, the reconciler
@@ -849,6 +896,28 @@ mod tests {
     use super::*;
     use std::collections::BTreeSet;
     use std::net::SocketAddr;
+
+    /// What follows an update that was committed, and gave the role that the node has.
+    fn committed(st: &AppState) -> Authorized {
+        Authorized::of(st, crate::testing::principal()).finishing()
+    }
+
+    async fn follow_roles(
+        st: &AppState,
+        node: &Name,
+        undo: Option<&Undo>,
+    ) -> Result<Members, ApiError> {
+        super::follow_roles(st, committed(st), node, undo, true).await
+    }
+
+    async fn write_spec(
+        st: &AppState,
+        node: Node,
+        rev: u64,
+        spec: NodeSpec,
+    ) -> Result<bool, ApiError> {
+        super::write_spec(st, &committed(st), node, rev, spec).await
+    }
 
     /// A role update racing with the node's removal: the removal ran its checks while there was
     /// no record, then the update made one. The record is ended (`removing`) by the next round,

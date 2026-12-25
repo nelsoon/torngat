@@ -1009,6 +1009,18 @@ pub async fn create(
     new: &NewMember,
     now: OffsetDateTime,
 ) -> Result<NodeId, MemberError> {
+    create_while(store, new, now, &[]).await
+}
+
+/// [`create`], the record written while `proof`, what a request was decided from, holds
+/// ([`MemberError::ProofMoved`]). The counter is raised without it: before, past a record another
+/// left; after, past this one.
+pub async fn create_while(
+    store: &Store,
+    new: &NewMember,
+    now: OffsetDateTime,
+    proof: &[Condition],
+) -> Result<NodeId, MemberError> {
     let record = Record {
         node: new.node.clone(),
         kind: new.kind,
@@ -1040,22 +1052,31 @@ pub async fn create(
             raise(store, rev, high + 1).await?;
             continue;
         }
-        match store
-            .put(record_key(next)?, value.clone(), Precondition::Absent)
-            .await
-        {
-            Ok(_) => {
-                // Another writer may have raised it already: either way it is past `next` now
-                // or will be at the next creator's repair.
-                raise(store, rev, next + 1).await?;
-                return Ok(next);
-            }
-            // Another creator took this id first.
-            Err(StoreError::PreconditionFailed { .. }) => continue,
-            Err(e) => return Err(e.into()),
+        // Else another creator took this id first.
+        if swap(store, &record_key(next)?, value.clone(), None, proof).await? {
+            // Another writer may have raised it already: either way it is past `next` now
+            // or will be at the next creator's repair.
+            raise(store, rev, next + 1).await?;
+            return Ok(next);
         }
     }
     Err(MemberError::Contended)
+}
+
+/// [`proved::put`]: whether it was written, or `key` changed since it was read.
+async fn swap(
+    store: &Store,
+    key: &Key,
+    value: Vec<u8>,
+    read: Option<u64>,
+    proof: &[Condition],
+) -> Result<bool, MemberError> {
+    match proved::put(store, key.clone(), value, read, proof).await {
+        Ok(()) => Ok(true),
+        Err(PutError::Changed) => Ok(false),
+        Err(PutError::ProofMoved) => Err(MemberError::ProofMoved),
+        Err(PutError::Store(e)) => Err(e.into()),
+    }
 }
 
 /// Raises the counter from the revision read to `to`; a counter changed since is left as it is
@@ -1098,7 +1119,9 @@ pub async fn set_state_of(
     change_state(store, id, Some(kind), from, to, now, &[]).await
 }
 
-async fn change_state(
+/// [`set_state`] of a record of `kind` (`None`: of any), written while `proof`, what a request was
+/// decided from, holds ([`MemberError::ProofMoved`]).
+pub async fn change_state(
     store: &Store,
     id: NodeId,
     kind: Option<MemberKind>,
@@ -1120,11 +1143,8 @@ async fn change_state(
         r.state = to;
         r.since = now;
         let value = encode(&r).map_err(format_error(key.as_str()))?;
-        match proved::put(store, key.clone(), value, Some(v.revision), proof).await {
-            Ok(()) => return Ok(r),
-            Err(PutError::Changed) => {}
-            Err(PutError::ProofMoved) => return Err(MemberError::ProofMoved),
-            Err(PutError::Store(e)) => return Err(e.into()),
+        if swap(store, &key, value, Some(v.revision), proof).await? {
+            return Ok(r);
         }
     }
     Err(MemberError::Contended)
@@ -1135,11 +1155,13 @@ async fn change_state(
 /// on the record read, only while it is a non-voting `learner` or `ready` (it holds a copy and
 /// never voted). Its state becomes `learner`: a controller member is `ready` only once it holds the
 /// keys a leader needs, which a standby never had. Refused for a record of another kind or state
-/// ([`MemberError::State`]) and for a removed one. The record as written.
+/// ([`MemberError::State`]) and for a removed one. Written while `proof`, what a request was decided
+/// from, holds ([`MemberError::ProofMoved`]). The record as written.
 pub async fn make_controller(
     store: &Store,
     id: NodeId,
     now: OffsetDateTime,
+    proof: &[Condition],
 ) -> Result<Record, MemberError> {
     let key = record_key(id)?;
     for _ in 0..ATTEMPTS {
@@ -1157,13 +1179,8 @@ pub async fn make_controller(
         r.state = MemberState::Learner;
         r.since = now;
         let value = encode(&r).map_err(format_error(key.as_str()))?;
-        match store
-            .put(key.clone(), value, Precondition::Revision(v.revision))
-            .await
-        {
-            Ok(_) => return Ok(r),
-            Err(StoreError::PreconditionFailed { .. }) => continue,
-            Err(e) => return Err(e.into()),
+        if swap(store, &key, value, Some(v.revision), proof).await? {
+            return Ok(r);
         }
     }
     Err(MemberError::Contended)
@@ -1428,12 +1445,14 @@ pub async fn renew(
 
 /// Sets member `id`'s peer address to `address`, by compare-and-swap on the record read: while
 /// the record is `adding` (a correction before the member is in Raft's group). Refused otherwise
-/// ([`MemberError::AddressFixed`]), and for an address other members cannot reach. The record as
+/// ([`MemberError::AddressFixed`]), and for an address other members cannot reach. Written while
+/// `proof`, what a request was decided from, holds ([`MemberError::ProofMoved`]). The record as
 /// written.
 pub async fn set_address(
     store: &Store,
     id: NodeId,
     address: SocketAddr,
+    proof: &[Condition],
 ) -> Result<Record, MemberError> {
     if !torngat_api::node::peer_address(address) {
         return Err(MemberError::BadAddress);
@@ -1450,13 +1469,8 @@ pub async fn set_address(
         }
         r.address = Some(address);
         let value = encode(&r).map_err(format_error(key.as_str()))?;
-        match store
-            .put(key.clone(), value, Precondition::Revision(v.revision))
-            .await
-        {
-            Ok(_) => return Ok(r),
-            Err(StoreError::PreconditionFailed { .. }) => continue,
-            Err(e) => return Err(e.into()),
+        if swap(store, &key, value, Some(v.revision), proof).await? {
+            return Ok(r);
         }
     }
     Err(MemberError::Contended)

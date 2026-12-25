@@ -163,6 +163,10 @@ pub enum ApiError {
         level: Option<torngat_seam::holds::Level>,
         reason: Option<String>,
     },
+    /// A [`ApiError::PermissionDenied`] of a request that had saved something by then: only its
+    /// message differs ([`ApiError::having_saved`]).
+    #[error("{0}")]
+    DeniedAfter(DeniedAfter),
     /// The caller does not belong to the organization of the path, whether it is there or not.
     #[error("only who is signed in to {0} can ask this")]
     NotOf(String),
@@ -226,6 +230,20 @@ fn why(reason: Option<&str>) -> String {
     reason.map_or_else(String::new, |r| format!(": {r}"))
 }
 
+/// What [`ApiError::DeniedAfter`] says, and the refusal it is, a [`ApiError::PermissionDenied`]: only
+/// [`ApiError::having_saved`] makes one.
+#[derive(Debug)]
+pub struct DeniedAfter {
+    denied: Box<ApiError>,
+    saved: String,
+}
+
+impl std::fmt::Display for DeniedAfter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.denied, self.saved)
+    }
+}
+
 impl ApiError {
     /// The refusal of a change by the freeze of `of`, whose record is `hold` if it can be read.
     pub(crate) fn frozen(of: &Scope, hold: Option<Hold>) -> Self {
@@ -242,6 +260,18 @@ impl ApiError {
         }
     }
 
+    /// This error, which says what was `saved` all the same if it is a
+    /// [`ApiError::PermissionDenied`]; any other as it is.
+    pub(crate) fn having_saved(self, saved: String) -> Self {
+        match self {
+            ApiError::PermissionDenied { .. } => ApiError::DeniedAfter(DeniedAfter {
+                denied: Box::new(self),
+                saved,
+            }),
+            e => e,
+        }
+    }
+
     fn parts(&self) -> (StatusCode, &'static str) {
         match self {
             ApiError::InvalidArgument(_) => (StatusCode::BAD_REQUEST, "INVALID_ARGUMENT"),
@@ -254,6 +284,7 @@ impl ApiError {
             | ApiError::ApiBusy
             | ApiError::TooSoon { .. } => (StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED"),
             ApiError::BodyTooSlow => (StatusCode::REQUEST_TIMEOUT, "DEADLINE_EXCEEDED"),
+            ApiError::DeniedAfter(e) => e.denied.parts(),
             ApiError::PermissionDenied { .. }
             | ApiError::Frozen { .. }
             | ApiError::NotOf(_)
@@ -323,6 +354,7 @@ impl ApiError {
             ApiError::AlreadyGiven { id: Some(id), .. } => {
                 ("ROLE_ALREADY_GIVEN", json!({"role_binding": id}))
             }
+            ApiError::DeniedAfter(e) => return e.denied.detail(),
             ApiError::AlreadyGiven { id: None, .. } => ("ROLE_ALREADY_GIVEN", json!({})),
             ApiError::DenyRulesUnreadable => ("DENY_RULES_UNREADABLE", json!({})),
             ApiError::LimitsUnreadable(_) => ("LIMITS_UNREADABLE", json!({})),
@@ -518,6 +550,7 @@ impl IntoResponse for ApiError {
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use super::*;
 
     /// A store that cannot answer in time, has no leader here or is stopping is "try again"
@@ -546,6 +579,42 @@ mod tests {
     fn a_local_read_whose_task_failed_is_an_internal_error() {
         let a = ApiError::from(StoreError::Io(std::io::Error::other("a task failed")));
         assert_eq!(a.parts(), (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL"));
+    }
+
+    /// A refusal of a request that had saved something differs from the bare one in its message only:
+    /// the same status, headers and details. No other error is made one.
+    #[tokio::test]
+    async fn a_refusal_that_says_what_was_saved_differs_in_its_message_only() {
+        let denied = || ApiError::PermissionDenied {
+            permission: torngat_iam::Permission::PlatformNodesUpdate,
+            resource: "platform".into(),
+            roles: WouldDo {
+                predefined: vec![RoleName::new("platform.admin").unwrap()],
+                ..WouldDo::default()
+            },
+        };
+        let answer = async |e: ApiError| {
+            let (head, body) = e.into_response().into_parts();
+            let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            let mut body: Value = serde_json::from_slice(&body).unwrap();
+            let message = body["error"]["message"].take();
+            (head.status, head.headers, body, message)
+        };
+        let bare = answer(denied()).await;
+        let after = answer(denied().having_saved("the labels were saved".into())).await;
+        assert_eq!(bare.0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            bare.2["error"]["details"][0]["permission"],
+            "platform.nodes.update"
+        );
+        assert_eq!((after.0, after.1, after.2), (bare.0, bare.1, bare.2));
+        let said = bare.3.as_str().unwrap();
+        assert_eq!(after.3, format!("{said}: the labels were saved"));
+        for e in [ApiError::Unauthenticated, ApiError::AdminKeyOnly] {
+            let said = e.to_string();
+            let same = e.having_saved("the labels were saved".into());
+            assert_eq!(same.to_string(), said);
+        }
     }
 
     /// No leader known: `503` with `Retry-After: 1`, and a message that names no controller. The
