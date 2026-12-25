@@ -3897,6 +3897,7 @@ fn the_list_of_operations_is_pinned() {
         "AdminKeys.Replace",
         "Level.Hold",
         "Project.End",
+        "Uid.New",
         "Scheduler.State",
     ];
     /// On the wire in a service of its own, asked the other way (the controller program asks, the

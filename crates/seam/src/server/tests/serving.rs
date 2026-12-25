@@ -822,7 +822,7 @@ async fn eventually_shown(says: &SchedulerSays, placing: bool) {
     assert!(within.is_ok(), "placing is not {placing}");
 }
 
-/// The scheduler's state (protocol 11) is the scheduling socket's only: the serving socket and one
+/// The scheduler's state (protocol 16) is the scheduling socket's only: the serving socket and one
 /// of each side of the API refuse it by name, before a call is taken. A scheduling
 /// server given no place to keep it answers that it takes none.
 #[tokio::test(flavor = "multi_thread")]

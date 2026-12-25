@@ -1799,7 +1799,7 @@ of S2-3a-1, the join's five of S2-3a-2, a voter's `Server.Certificate` (Q364 c),
 `Volume.Key` (S2-3b), and the six on member records, `AdminKeys.Replace` and `Level.Hold`
 (S2-3c) through it. Since S2-3c the handle gives the store to nothing: no method of `Seam`
 answers the store or Raft. The seam's contract exists since S2-5a
-(`crates/proto/proto/seam.proto`, protocol 11 since #571, whose 10 gives this member's peer address in `Describe`, with its conversions in
+(`crates/proto/proto/seam.proto`, protocol 16 since #571 (12 to 14 are #556 R3-5e's), with this member's peer address in `Describe`; its conversions are in
 `torngat_seam::wire`), and since S2-5b a server and a client of its store calls, since S2-5c of
 its operations and `Backup.Make`, since S2-5d of the eight of S2-3c (`torngat_seam::server`,
 `torngat_seam::client`); since S2-6d the controller program runs the server, and since S2-6e
@@ -1995,7 +1995,7 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   program's own; the controller program makes the relay and gives it to its server,
   `Server::with_relay`, and to its boot proof); and `Serving.State`, a stream on which the
   serving program says whether it serves, `false` once it ends in any way (`Server::serving`).
-  Since protocol 11 (#571) the scheduling socket has one of the kind too, and the serving socket
+  Since protocol 16 (#571) the scheduling socket has one of the kind too, and the serving socket
   not: on `Scheduling.State` the scheduling program says its scheduler's state, the controller
   program keeps the last in memory (`SchedulerSays`, one given to the handles of its sockets with
   `Seam::with_scheduler_says`), and `Seam::scheduler_state` answers it to the operators' API and the

@@ -1089,7 +1089,10 @@ pub(super) async fn every_operation(seam: &Seam, source: &Counted) -> Vec<(&'sta
             "replace_admin_keys",
             text(seam.replace_admin_keys(&keys, 0).await),
         ),
-        ("set_level_hold", text(seam.set_level_hold(true).await)),
+        (
+            "set_level_hold",
+            text(seam.set_level_hold(true, crate::Proof::default()).await),
+        ),
         ("scheduler_state", text(seam.scheduler_state().await)),
         (
             "destroy_volume_key",

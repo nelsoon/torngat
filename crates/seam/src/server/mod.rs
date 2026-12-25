@@ -115,6 +115,7 @@ pub const SERVING_CALLS: &[&[&str]] = &[
         "AdminKeysReplace",
         "LevelHold",
         "ProjectEnd",
+        "UidNew",
         "SchedulerState",
     ],
     &[
@@ -156,12 +157,13 @@ pub const PLATFORM_CALLS: &[&[&str]] = &[
         "MembersEndWait",
         "AdminKeysReplace",
         "LevelHold",
+        "ProjectEnd",
         "SchedulerState",
     ],
 ];
 
 /// The calls the scheduling program may make (`seam.proto`): the shared calls of `Store` and its
-/// four of its own (S2-5d-3), no serving-only call of `Store`, no operation, and since protocol 11
+/// four of its own (S2-5d-3), no serving-only call of `Store`, no operation, and since protocol 16
 /// its scheduler's state (#571 AS-3).
 pub const SCHEDULING_CALLS: &[&[&str]] = &[
     SHARED_CALLS,

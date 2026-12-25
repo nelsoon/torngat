@@ -168,7 +168,7 @@ impl Client {
         ended
     }
 
-    /// Says the scheduler's state (`Scheduling.State`, protocol 11, the scheduling caller's): the one
+    /// Says the scheduler's state (`Scheduling.State`, protocol 16, the scheduling caller's): the one
     /// `state` holds now, then each change, the changes within [`SAID_EVERY`] coalesced, and without
     /// one the same again every [`SAID_AGAIN`] (the server drops one that fails its checks), until the
     /// call ends, as [`Client::report_serving`]'s does. A state this version does not know is not

@@ -7,7 +7,7 @@
 //! task, so that the 30 s bound of a call does not cut it; the task ends with the call, once
 //! replaced, or when the server stops (its answer stream then ends with no status), and holds
 //! the connection's place for the call until then. On the scheduling socket alone, the
-//! scheduler's state (`Scheduling.State`, [`SchedulerStates`], protocol 11) is held the same way.
+//! scheduler's state (`Scheduling.State`, [`SchedulerStates`], protocol 16) is held the same way.
 
 use std::sync::Arc;
 

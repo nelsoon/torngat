@@ -1,5 +1,5 @@
 //! The scheduler's state on its way to the operators' API (`status.scheduler`, #571 AS-3; owner's
-//! decision Q570 a), protocol 11: the scheduling program says it to the controller program on a
+//! decision Q570 a), protocol 16: the scheduling program says it to the controller program on a
 //! stream of its own socket (`Scheduling.State`, [`crate::client::Client::report_scheduler`]), the
 //! controller program keeps the last word in memory ([`SchedulerSays`]), and a program that serves
 //! node reads asks for it (`Scheduler.State`, [`crate::Seam::scheduler_state`]). Display only:

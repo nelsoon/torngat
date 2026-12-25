@@ -197,6 +197,7 @@ fn the_node_facing_caller_holds_no_administrator_operation() {
             "MembersSetAddress",
             "NodeRemove",
             "NodeRenewalToken",
+            "ProjectEnd",
             "SchedulerState",
         ])
     );

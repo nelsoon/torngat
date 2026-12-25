@@ -1,4 +1,4 @@
-//! The scheduler's state through the controller program (#571 AS-3, protocol 11), over real sockets:
+//! The scheduler's state through the controller program (#571 AS-3, protocol 16), over real sockets:
 //! the scheduling program says it, a side of the API asks for it.
 
 use std::sync::Arc;

@@ -221,7 +221,14 @@ service Operations {
   // one write. One at a time on the server: a second asked meanwhile is answered
   // `failed { conflict }`.
   rpc ProjectEnd(ProjectEndRequest) returns (OpAnswer);
-  // The scheduler's state on this controller (protocol 11, #571 AS-3), from memory: what the
+  // `Uid.New` (protocol 15, #571): a uid for one instance, volume, image or network that the
+  // customers' API is about to make. The controller program keeps it in memory until it is used,
+  // for 10 minutes at most, and takes a create from that caller only with one it keeps. Another
+  // caller, which is under no such rule, is given one that is not kept. It writes nothing and
+  // stops when its caller goes away. `failed`: `not_leader` on a replica that does not lead,
+  // `unavailable` while too many are kept or asked for.
+  rpc UidNew(UidNewRequest) returns (UidNewAnswer);
+  // The scheduler's state on this controller (protocol 16, #571 AS-3), from memory: what the
   // scheduling program last said (`service Scheduling`); `none` on a controller that does not lead,
   // and until the scheduling program said something; `paused { scheduler_not_running }` on a leader
   // that has had no scheduling program for 5 s, since when. Reads and writes no record.
@@ -265,7 +272,7 @@ service Serving {
   rpc State(stream ServingState) returns (stream StateAnswer);
 }
 
-// The scheduler's state (protocol 11, #571 AS-3, owner's decision Q570 a): the scheduling caller
+// The scheduler's state (protocol 16, #571 AS-3, owner's decision Q570 a): the scheduling caller
 // only. The scheduling program opens the call and sends its scheduler's state, then each change of
 // it; the controller program keeps the last in memory and answers it to who asks
 // (`Operations.SchedulerState`). Display only. The end of the call, however it ends, is "no

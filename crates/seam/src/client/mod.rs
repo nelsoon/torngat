@@ -50,7 +50,7 @@
 //! - **The two services asked the other way** (protocol 6, the serving caller's): the boot
 //!   proof's relay, served with the serving program's own links ([`Client::serve_relay`]), and
 //!   the serving program's state ([`Client::report_serving`]). The scheduling caller's one of the
-//!   kind (protocol 11): the scheduler's state ([`Client::report_scheduler`]).
+//!   kind (protocol 16): the scheduler's state ([`Client::report_scheduler`]).
 //! - **The scheduling caller's calls** (S2-5d-3): its lead, a barrier and a write pinned to the
 //!   lead, each of the last two with its fence, and the question on a volume's key. A barrier or a
 //!   pinned write whose answer is lost is an unknown outcome, never sent again here: the next

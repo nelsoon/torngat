@@ -38,10 +38,18 @@ use crate::codec::BoundedDecoder;
 /// 9: `Project.End`, which ends a project and destroys its key in one write (#555 R3-3c).
 /// 10: the customers' API and the operators' API as callers, each with its own calls, and the
 /// operators' API as a server role; a role that is not the caller's is refused (#571).
-/// 10: `Describe` gives this controller's own peer address, for the operators' listener (#571).
-/// 11: the scheduler's state, said by the scheduling program on a stream of its socket and asked by
+/// 11: `Describe` gives this controller's own peer address, for the operators' listener (#571).
+/// 12: what a request was decided from in `Node.RenewalToken` and `Level.Hold`, and the failure that
+/// says that it changed (#556 R3-5e).
+/// 13: the same in `Members.Renew`, which has a request of its own, and in `Members.EndWait` (#556
+/// R3-5e).
+/// 14: the same in `Members.Create`, `Members.MarkRemoving`, `Members.SetAddress` and
+/// `Members.MakeController` (#556 R3-5e).
+/// 15: `Uid.New`, the uids of what the customers' API makes, and the failure of a create that says
+/// another (#571).
+/// 16: the scheduler's state, said by the scheduling program on a stream of its socket and asked by
 /// the operators' API and the serving program (#571 AS-3).
-pub const SEAM_PROTOCOL: u32 = 11;
+pub const SEAM_PROTOCOL: u32 = 16;
 
 /// The metadata key every seam call carries [`SEAM_PROTOCOL`] in, as decimal text.
 pub const SEAM_PROTOCOL_HEADER: &str = "torngat-seam-protocol";

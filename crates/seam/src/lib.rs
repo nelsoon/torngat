@@ -656,6 +656,8 @@ struct Here {
     source: Option<Arc<dyn ReadIndexed>>,
     /// What the controller program answers the scheduling caller ([`SchedulingQuestions`]).
     questions: Option<Arc<dyn SchedulingQuestions>>,
+    /// The uids given to the customers' caller, shared by this handle's clones.
+    issued: Arc<issued::Issued>,
     /// What the scheduling program says of its scheduler ([`SchedulerSays`]).
     scheduler: Option<SchedulerSays>,
     /// Tests: the next `Members.MakeController` held ([`Seam::with_held_make_controller`]).
@@ -753,6 +755,7 @@ impl Seam {
                 fence,
                 source: None,
                 questions: None,
+                issued: Arc::default(),
                 scheduler: None,
                 #[cfg(feature = "test-util")]
                 held: Arc::default(),
