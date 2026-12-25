@@ -249,7 +249,8 @@ A session already open runs on until it closes, even if the key it was opened wi
   `chpasswd: {users: [{name: debian, password: "<hash>", type: hash}]}`, the hash made with `openssl passwd -6`. Whoever
   can read the instance can read the hash and try passwords against it: take a long random one, used nowhere else.
 - `mode=interactive` (the default) may type: one session at a time per instance (`409 ABORTED` for a second).
-  `mode=watch` only sees the output; up to 8 sessions per instance in all.
+  `mode=watch` only sees the output; up to 8 sessions per instance in all, and 8 for all
+  instances of a project that run on the same node.
 - A session starts with what the guest writes from then on: for what it wrote before, read the console output.
   Press Enter to get a new prompt.
 - A session closes after 30 minutes without a message from the client (pings count), when the client cannot keep
@@ -259,7 +260,8 @@ A session already open runs on until it closes, even if the key it was opened wi
   elsewhere in the platform. That close is 1012 when the service stops holding it, also when the guest's node ended the session first; the
   closes above use 1000. A session the guest or node ends now closes up to 1 s later than before. Open it again: the request may be redirected (above), and for a few seconds just after
   it may answer `503`: try again. What the guest wrote in between is in the console output.
-- `409 ABORTED`: another session types, or 8 sessions are open. `400 FAILED_PRECONDITION`: the instance is not on a
+- `409 ABORTED`: another session types, or too many sessions are open (8 on the instance or of the
+  project on its node, or too many on that node): try again later. `400 FAILED_PRECONDITION`: the instance is not on a
   node yet, or has no interactive console.
 - Instances started before this version have no interactive console until they are stopped and started again
   (`400 FAILED_PRECONDITION`).

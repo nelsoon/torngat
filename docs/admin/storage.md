@@ -213,9 +213,15 @@ POST /v1/platform/images?image_id=debian-13
   deleted, imported or failed; a controller that was stopped or cut off from the others does so within two minutes of
   following a leader again. An upload not finished within a day is removed. A finished upload whose image stays pending
   (no node with room for it) is kept until the image is deleted. The image's node reads the upload from the controller
-  over its mTLS connection, and checks the checksum again. With more than one controller, uploads need shared storage
-  (not done yet): send all the parts of an upload to the same controller. An upload is kept by the controller that led
-  when it was sent: if leadership moves before the image is imported, the import fails ("the upload could not be read")
+  over its mTLS connection, and checks the checksum again. Each node reads at most one project upload (of all projects)
+  and one platform upload at a time, in the order they came; the others wait, and their message says so. A read that
+  is cut, or for which the controller is too busy, goes on where it was after a wait of up to a minute (from the start when the
+  node had to connect to its controller again), and the image's message says why; the image fails after 30 minutes
+  on one connection to the controller without a new byte, or a day in all. With more than one controller, uploads need
+  shared storage (not done yet): send all the parts of an upload to the same controller. An upload is kept by the controller that led
+  when it was sent: if leadership moves before the image is imported, the import fails ("the upload could not be read"; when
+  the node was already reading it, only if the first controller does not lead again before the node was connected to the new one for 30
+  minutes, or a day passed in all)
   and the image must be uploaded again. The parts already sent stay on the controller that took them while the image is
   pending.
 - A volume type that an image uses cannot be deleted.

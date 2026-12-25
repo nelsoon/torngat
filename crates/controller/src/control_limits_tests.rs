@@ -18,7 +18,10 @@ use torngat_proto::v1::control_client::ControlClient;
 use torngat_proto::v1::control_server::{Control, ControlServer};
 use torngat_proto::v1::*;
 
-use super::{CONTROL_LIMITS, ControlLimits, control_server};
+use super::{
+    CONTROL_CONNECTION_WINDOW, CONTROL_LIMITS, CONTROL_STREAM_WINDOW, ControlLimits, control_server,
+};
+use crate::links::CONSOLE_CHUNK;
 use crate::write_budget::{WRITES_IN_FLIGHT, WriteSlots};
 
 type Down<T> = Pin<Box<dyn Stream<Item = Result<T, Status>> + Send>>;
@@ -30,6 +33,8 @@ struct Service {
     started: Arc<AtomicUsize>,
     release: Arc<Semaphore>,
     slots: Arc<WriteSlots>,
+    /// What the node sends on its consoles, kept and not read.
+    consoles: Arc<std::sync::Mutex<Vec<tonic::Streaming<ConsoleUp>>>>,
 }
 
 fn pending<T: Send + 'static>() -> Down<T> {
@@ -131,8 +136,9 @@ impl Control for Service {
 
     async fn console(
         &self,
-        _: Request<tonic::Streaming<ConsoleUp>>,
+        r: Request<tonic::Streaming<ConsoleUp>>,
     ) -> Result<Response<Self::ConsoleStream>, Status> {
+        self.consoles.lock().unwrap().push(r.into_inner());
         Ok(Response::new(pending()))
     }
 
@@ -171,6 +177,7 @@ async fn connect(limits: ControlLimits) -> (Service, ControlClient<Channel>) {
         started: Arc::default(),
         release: Arc::new(Semaphore::new(0)),
         slots: Arc::default(),
+        consoles: Arc::default(),
     };
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = l.local_addr().unwrap();
@@ -216,14 +223,68 @@ fn reports(c: &ControlClient<Channel>, node: u32, n: usize) -> Vec<Held> {
 }
 
 async fn heartbeat(c: &ControlClient<Channel>) -> Result<(), Status> {
+    heartbeat_within(c, Duration::from_secs(2)).await
+}
+
+async fn heartbeat_within(c: &ControlClient<Channel>, within: Duration) -> Result<(), Status> {
     let mut c = c.clone();
-    tokio::time::timeout(
-        Duration::from_secs(2),
-        c.heartbeat(HeartbeatRequest::default()),
-    )
-    .await
-    .map_err(|_| Status::deadline_exceeded("the heartbeat was not answered in 2 s"))?
-    .map(|_| ())
+    tokio::time::timeout(within, c.heartbeat(HeartbeatRequest::default()))
+        .await
+        .map_err(|_| {
+            Status::deadline_exceeded(format!("the heartbeat was not answered in {within:?}"))
+        })?
+        .map(|_| ())
+}
+
+/// A node's 16 console sessions, each with 2 MiB to send, of which nothing is read yet; what
+/// holds them open.
+async fn unread_consoles(c: &ControlClient<Channel>) -> Vec<tonic::Streaming<ConsoleDown>> {
+    let mut open = Vec::new();
+    for session in 0..16 {
+        let piece = move |_| ConsoleUp {
+            session,
+            data: vec![b'x'; CONSOLE_CHUNK],
+        };
+        let guest = futures::stream::iter((0..(2 << 20) / CONSOLE_CHUNK).map(piece));
+        let up = futures::StreamExt::chain(guest, futures::stream::pending());
+        open.push(c.clone().console(up).await.unwrap().into_inner());
+    }
+    // Until they sent all they may.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    open
+}
+
+/// Consoles whose clients do not read never hold back the node's heartbeats (#571): what they may
+/// send unread is less than the connection takes.
+#[tokio::test]
+async fn consoles_that_nobody_reads_do_not_hold_back_a_heartbeat() {
+    let (svc, c) = connect(CONTROL_LIMITS).await;
+    let _open = unread_consoles(&c).await;
+    assert_eq!(svc.consoles.lock().unwrap().len(), 16);
+    heartbeat_within(&c, Duration::from_secs(5)).await.unwrap();
+}
+
+/// Nor do clients that read a little at a time, so that their sessions are never ended.
+#[tokio::test]
+async fn consoles_that_are_read_slowly_do_not_hold_back_a_heartbeat() {
+    let (svc, c) = connect(CONTROL_LIMITS).await;
+    let _open = unread_consoles(&c).await;
+    let mut consoles = std::mem::take(&mut *svc.consoles.lock().unwrap());
+    assert_eq!(consoles.len(), 16);
+    let slow = tokio::spawn(async move {
+        loop {
+            for up in &mut consoles {
+                up.message().await.unwrap().unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    });
+    for _ in 0..5 {
+        heartbeat_within(&c, Duration::from_secs(5)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    assert!(!slow.is_finished());
+    slow.abort();
 }
 
 #[test]
@@ -373,6 +434,8 @@ async fn a_connection_has_at_most_32_streams() {
     open.pop();
     let taken = tokio::time::timeout(Duration::from_secs(30), beyond).await;
     taken.expect("taken once a stream ended").unwrap();
+    // All of them, unread, leave half of the connection's window.
+    const { assert!(32 * CONTROL_STREAM_WINDOW * 2 <= CONTROL_CONNECTION_WINDOW) };
 
     let src = include_str!("lib.rs");
     assert_eq!(

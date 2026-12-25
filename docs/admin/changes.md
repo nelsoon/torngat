@@ -188,6 +188,19 @@ volume's project is not found`. Delete the instance and the volume.
 Why: the key that protects a project's disks now belongs to the project itself (its `uid`) and no longer to its name, so
 a project made later under the same name never gets the key of an earlier one. Keys made under a name are not converted.
 
+## A node goes on with an upload it could not read whole
+
+- A node that reads an uploaded image from its controller and is cut off, or finds the controller busy or restarting, now
+  asks for the rest instead of failing the image, or for all of it when it had to connect to its controller again. The
+  image fails after 30 minutes on one connection to the controller without a new byte, or a day in all; its message names
+  the last cause. Nothing is to be done at the update.
+
+## A limit on console sessions of a node
+
+- A node takes at most 16 console sessions at once, 8 of them of one project. One more is refused with `409 ABORTED`:
+  close one, or try again later. Before, only the 8 sessions of one instance were counted, and enough of them on several
+  instances made the node look offline.
+
 ## Nodes wait to be told what is frozen before they start instances
 
 - You can now freeze an organization or a project, with `torngat freeze`: its instances stop on every node, and

@@ -36,6 +36,8 @@ pub mod storage;
 pub mod sweep;
 pub mod sync;
 pub mod synced;
+#[cfg(test)]
+mod testing;
 #[cfg(feature = "tpm")]
 pub mod tpm;
 #[cfg(feature = "tpm")]
@@ -2590,6 +2592,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         // complete. Only the latest value is kept: changes that come during a pass are one
         // wake-up of the worker.
         let (views, mut view) = tokio::sync::watch::channel(None::<std::sync::Arc<View>>);
+        let listed = view.clone();
         let mut reader_client = client.clone();
         // The reader (#503): it takes in every message as it comes, does what the node keeps of
         // its controllers, fence and roles, and publishes the view. It never waits for a pass, and
@@ -2984,8 +2987,14 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
         // ends with the reader's result first: a refusal that names the leader is not lost. The
         // worker ended (a report that failed, or a restart for the roles), or the requests link
         // while the reader runs: the session with it.
-        let answering =
-            answer_requests(runtime, &cfg.key, &client_for_requests, requests.as_mut(), &answers);
+        let answering = answer_requests(
+            runtime,
+            &cfg.key,
+            &client_for_requests,
+            &listed,
+            requests.as_mut(),
+            &answers,
+        );
         tokio::pin!(reader, worker, answering);
         tokio::select! {
             biased;
@@ -3038,18 +3047,20 @@ async fn left<N: net::Network>(network: &mut N, kept: &Kept) -> bool {
 }
 
 /// Answers the controller's requests, one at a time, until the stream ends (which ends the
-/// session, as the sync stream does); never ends without a stream.
+/// session, as the sync stream does); never ends without a stream. `listed`: the instances here,
+/// whose projects the console sessions are counted by.
 async fn answer_requests<R: Runtime>(
     runtime: &R,
     key: &NodeKey,
     client: &ControlClient<Channel>,
+    listed: &tokio::sync::watch::Receiver<Option<std::sync::Arc<View>>>,
     requests: Option<&mut tonic::Streaming<NodeRequest>>,
     answers: &tokio::sync::mpsc::Sender<NodeAnswer>,
 ) -> Result<(), AgentError> {
     let Some(requests) = requests else {
         return std::future::pending().await;
     };
-    let hubs = hub::Hubs::default();
+    let (hubs, places) = (hub::Hubs::default(), hub::Places::default());
     // Console sessions and a boot proof in progress end with the controller session.
     let mut sessions = tokio::task::JoinSet::new();
     while let Some(r) = requests.message().await? {
@@ -3057,14 +3068,20 @@ async fn answer_requests<R: Runtime>(
         let answer = match r.request {
             Some(node_request::Request::ConsoleOutput(c)) => console_output(runtime, &c).await,
             Some(node_request::Request::OpenConsole(c)) => {
-                match open_console(runtime, &hubs, &c).await {
+                let project = |uid| {
+                    let view = listed.borrow();
+                    let mut listed = view.iter().flat_map(|v| &v.instances);
+                    let on = listed.find(|i| i.metadata.uid == uid);
+                    on.map(|i| i.metadata.scope.clone())
+                };
+                match open_console(runtime, &hubs, &places, project, &c).await {
                     // Answered once its stream is open.
-                    Ok(attached) => {
+                    Ok((attached, place)) => {
                         sessions.spawn(console_session(
                             client.clone(),
                             r.id,
                             c.session,
-                            attached,
+                            (attached, place),
                             answers.clone(),
                         ));
                         continue;
@@ -3103,11 +3120,15 @@ async fn answer_requests<R: Runtime>(
     Ok(())
 }
 
+/// Joins the console `c` names, whose instance is of the project `project` gives, with the
+/// session's place on the node.
 async fn open_console<R: Runtime>(
     runtime: &R,
     hubs: &hub::Hubs,
+    places: &hub::Places,
+    project: impl FnOnce(Uuid) -> Option<Scope>,
     c: &OpenConsoleRequest,
-) -> Result<hub::Attached, Box<node_answer::Answer>> {
+) -> Result<(hub::Attached, hub::Place), Box<node_answer::Answer>> {
     use console_refused::Reason;
     use hub::AttachError;
     let Ok(uid) = Uuid::parse_str(&c.uid) else {
@@ -3120,7 +3141,11 @@ async fn open_console<R: Runtime>(
     };
     let refused =
         |r: Reason| node_answer::Answer::ConsoleRefused(ConsoleRefused { reason: r.into() });
-    hubs.attach(uid, c.write, connect).await.map_err(|e| {
+    let joined = async {
+        let place = places.take(project(uid))?;
+        Ok((hubs.attach(uid, c.write, connect).await?, place))
+    };
+    joined.await.map_err(|e| {
         Box::new(match e {
             AttachError::Taken => refused(Reason::Taken),
             AttachError::Full => refused(Reason::Full),
@@ -3141,7 +3166,8 @@ async fn console_session(
     mut client: ControlClient<Channel>,
     request: u64,
     session: u64,
-    mut attached: hub::Attached,
+    // The place is kept until the session's stream is over.
+    (mut attached, _place): (hub::Attached, hub::Place),
     answers: tokio::sync::mpsc::Sender<NodeAnswer>,
 ) {
     let answer = |a| NodeAnswer {
@@ -3896,6 +3922,166 @@ mod tests {
         .unwrap();
         runtime.start(&inst, &[]).await.unwrap();
         inst
+    }
+
+    /// A controller that asks `ask` of the node, keeps its console streams open and answers any
+    /// other call at once.
+    #[derive(Clone)]
+    struct Asks {
+        ask: Vec<NodeRequest>,
+        answers: std::sync::Arc<std::sync::Mutex<Vec<NodeAnswer>>>,
+    }
+
+    type Streamed<T> =
+        std::pin::Pin<Box<dyn tokio_stream::Stream<Item = Result<T, tonic::Status>> + Send>>;
+
+    impl tonic::server::StreamingService<NodeAnswer> for Asks {
+        type Response = NodeRequest;
+        type ResponseStream = Streamed<NodeRequest>;
+        type Future =
+            std::future::Ready<Result<tonic::Response<Streamed<NodeRequest>>, tonic::Status>>;
+
+        fn call(&mut self, r: tonic::Request<tonic::Streaming<NodeAnswer>>) -> Self::Future {
+            use tokio_stream::StreamExt;
+            let (mut up, answers) = (r.into_inner(), self.answers.clone());
+            tokio::spawn(async move {
+                while let Ok(Some(a)) = up.message().await {
+                    answers.lock().unwrap().push(a);
+                }
+            });
+            let ask = tokio_stream::iter(self.ask.clone().into_iter().map(Ok));
+            let down = ask.chain(tokio_stream::pending());
+            std::future::ready(Ok(tonic::Response::new(Box::pin(down))))
+        }
+    }
+
+    /// A console stream on which the controller says nothing.
+    struct Silent;
+
+    impl tonic::server::StreamingService<ConsoleUp> for Silent {
+        type Response = ConsoleDown;
+        type ResponseStream = Streamed<ConsoleDown>;
+        type Future =
+            std::future::Ready<Result<tonic::Response<Streamed<ConsoleDown>>, tonic::Status>>;
+
+        fn call(&mut self, r: tonic::Request<tonic::Streaming<ConsoleUp>>) -> Self::Future {
+            let mut up = r.into_inner();
+            tokio::spawn(async move { while let Ok(Some(_)) = up.message().await {} });
+            let down = Box::pin(tokio_stream::pending());
+            std::future::ready(Ok(tonic::Response::new(down)))
+        }
+    }
+
+    impl tonic::server::NamedService for Asks {
+        const NAME: &'static str = torngat_proto::v1::control_server::SERVICE_NAME;
+    }
+
+    impl tower::Service<testing::HttpRequest> for Asks {
+        type Response = tonic::codegen::http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = testing::Answered;
+
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, r: testing::HttpRequest) -> Self::Future {
+            use torngat_proto::codec::BoundedCodec;
+            let this = self.clone();
+            Box::pin(async move {
+                let path = r.uri().path();
+                Ok(if path.ends_with("/Requests") {
+                    let mut grpc = tonic::server::Grpc::new(BoundedCodec::default());
+                    grpc.streaming(this, r).await
+                } else if path.ends_with("/Console") {
+                    let mut grpc = tonic::server::Grpc::new(BoundedCodec::default());
+                    grpc.streaming(Silent, r).await
+                } else {
+                    tonic::Status::aborted("answered").into_http()
+                })
+            })
+        }
+    }
+
+    /// As many console sessions as the connection has streams, 8 on each of 4 instances: a
+    /// project gets 8 and the node 16, the others are refused as full, and a heartbeat still has
+    /// its stream.
+    #[tokio::test]
+    async fn consoles_leave_the_connection_to_the_heartbeats() {
+        let runtime = FakeRuntime::default();
+        let mut instances = Vec::new();
+        for project in ["web", "web", "db", "ci"] {
+            let mut i = started(&runtime).await;
+            i.metadata.uid = Uuid::now_v7();
+            i.metadata.scope = Scope::Project {
+                org: torngat_api::Name::new("acme").unwrap(),
+                project: torngat_api::Name::new(project).unwrap(),
+            };
+            runtime.start(&i, &[]).await.unwrap();
+            instances.push(i);
+        }
+        let ask = |id: u64| NodeRequest {
+            id,
+            request: Some(node_request::Request::OpenConsole(OpenConsoleRequest {
+                session: id,
+                uid: instances[id as usize / 8].metadata.uid.to_string(),
+                write: false,
+            })),
+        };
+        let asks = Asks {
+            ask: (0..32).map(ask).collect(),
+            answers: std::sync::Arc::default(),
+        };
+        let client = testing::served(asks.clone()).await;
+        assert!(testing::beats(&client).await);
+        let (answers, up) = tokio::sync::mpsc::channel(4);
+        let up = tokio_stream::wrappers::ReceiverStream::new(up);
+        let requests = client.clone().requests(up).await;
+        let mut requests = requests.unwrap().into_inner();
+        let (_views, listed) = tokio::sync::watch::channel(Some(std::sync::Arc::new(View {
+            stream: 1,
+            instances: instances.clone(),
+            holds: Default::default(),
+            assigned: None,
+            networks: None,
+            member: None,
+        })));
+        let key = NodeKey::File(Vec::new());
+        let answering = answer_requests(
+            &runtime,
+            &key,
+            &client,
+            &listed,
+            Some(&mut requests),
+            &answers,
+        );
+        let answered = async {
+            let all = async {
+                while asks.answers.lock().unwrap().len() < 32 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            };
+            let _ = tokio::time::timeout(Duration::from_secs(3), all).await;
+            assert!(testing::beats(&client).await, "no stream for a heartbeat");
+            assert_eq!(asks.answers.lock().unwrap().len(), 32, "answers");
+        };
+        tokio::select! {
+            r = answering => panic!("ended: {r:?}"),
+            () = answered => {}
+        }
+        let mut opened = [0; 4];
+        for a in asks.answers.lock().unwrap().iter() {
+            match a.answer.as_ref().unwrap() {
+                node_answer::Answer::ConsoleOpened(_) => opened[a.id as usize / 8] += 1,
+                node_answer::Answer::ConsoleRefused(r)
+                    if r.reason() == console_refused::Reason::Full => {}
+                a => unreachable!("{a:?}"),
+            }
+        }
+        assert_eq!(opened, [8, 0, 8, 0]);
     }
 
     /// Roles are kept when they differ from those on disk; the agent starts again when whether it
@@ -4748,6 +4934,66 @@ mod tests {
         assert_eq!(take_node_certificate(&cfg, &path, &second), Ok(true));
         assert_eq!(std::fs::read(&path).unwrap(), second);
         assert_eq!(take_node_certificate(&cfg, &path, &second), Ok(false));
+    }
+
+    /// The count of `hub::NODE_SESSIONS` stays true: every place that takes a client of the
+    /// session's connection for calls of its own is listed here with the streams it may have open.
+    /// A scan for `client.clone()`, so a signal: a clone under another name is not seen.
+    #[test]
+    fn who_calls_on_the_session_s_connection_is_known() {
+        // The worker's own (the session's `client`) is one more: a call at a time.
+        const KNOWN: [(&str, &str, usize); 8] = [
+            ("import.rs", "tool:self.tool.clone(),client:", 0), // for the next one
+            ("import.rs", "letmutclient=self.", 2),             // reads of uploads (`UploadTurns`)
+            (
+                "lib.rs",
+                "let_renewal=Aborting(tokio::spawn(keep_certificate_renewed(",
+                1,
+            ),
+            (
+                "lib.rs",
+                "let_inventory=Aborting(tokio::spawn(refresh_inventory(",
+                1,
+            ),
+            ("lib.rs", "letmuthb=", 1),
+            ("lib.rs", "letclient_for_requests=", 1), // `Requests`; the consoles' is below
+            ("lib.rs", "letmutreader_client=", 1),    // `Sync`
+            (
+                "lib.rs",
+                "sessions.spawn(console_session(",
+                hub::NODE_SESSIONS,
+            ),
+        ];
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let (mut dirs, mut found) = (vec![src.clone()], vec![]);
+        while let Some(dir) = dirs.pop() {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                if p.is_dir() {
+                    dirs.push(p);
+                    continue;
+                }
+                let name = p.strip_prefix(&src).unwrap().to_str().unwrap().to_owned();
+                if !name.ends_with(".rs") || name == "testing.rs" {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&p).unwrap();
+                let code = text.split("\nmod tests {").next().unwrap();
+                let code = code.lines().filter(|l| !l.trim_start().starts_with("//"));
+                let code: String = code.flat_map(str::split_whitespace).collect();
+                for (at, _) in code.match_indices("client.clone()") {
+                    let before = &code[..at];
+                    let from = before.rfind(['{', '}', ';']).map_or(0, |i| i + 1);
+                    found.push((name.clone(), before[from..].to_owned()));
+                }
+            }
+        }
+        found.sort();
+        let mut known = KNOWN.map(|(f, b, _)| (f.to_owned(), b.to_owned()));
+        known.sort();
+        assert_eq!(found, known, "count its streams: `hub::NODE_SESSIONS`");
+        let streams: usize = KNOWN.iter().map(|k| k.2).sum();
+        assert_eq!(streams + 1, 24, "of 32, with the worker's");
     }
 
     /// Nothing the agent drops runs a tool: a daemon stop never stops an instance or closes a
