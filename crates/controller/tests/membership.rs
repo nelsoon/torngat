@@ -9,9 +9,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
+use futures::FutureExt;
 use rcgen::PublicKeyData;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tempfile::TempDir;
@@ -970,8 +971,158 @@ async fn an_add_planned_before_a_removal_is_not_made() {
     membership::apply(s, Step::Add(2), membership, at)
         .await
         .unwrap();
-    let (raft, _) = RaftView::of(s);
+    let (raft, _) = RaftView::confirmed(s).await.unwrap();
     assert_eq!(raft.learners, BTreeSet::new());
+    leader.stop().await;
+}
+
+/// Keeps the core of `store`'s Raft in one round of messages from the return of this call until the
+/// answer is dropped: it takes the messages sent to it, in order, and publishes no metrics (it
+/// does so between two rounds). Each request sends the next before it ends, so the core's queue is
+/// never empty; a round ends after about 1,000 messages at the latest, some 20 s here.
+async fn held_round(store: &Store) -> impl Drop + use<> {
+    type Request = Box<dyn FnOnce(&openraft::RaftState<torngat_store::TypeConfig>) + Send>;
+    struct Release(Arc<AtomicBool>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+    fn request(store: Store, released: Arc<AtomicBool>) -> Request {
+        Box::new(move |_| {
+            if released.load(Ordering::SeqCst) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            let next = request(store.clone(), released);
+            // The queue has room, so the send ends at its first poll.
+            tokio::task::unconstrained(store.raft().external_request(next))
+                .now_or_never()
+                .expect("room in the core's queue")
+                .unwrap();
+        })
+    }
+    let released = Arc::new(AtomicBool::new(false));
+    let first = request(store.clone(), released.clone());
+    let (began, held) = tokio::sync::oneshot::channel();
+    store
+        .raft()
+        .external_request(move |st| {
+            first(st);
+            let _ = began.send(());
+        })
+        .await
+        .unwrap();
+    held.await.unwrap();
+    Release(released)
+}
+
+/// `m2`'s record marked `removing` on the leader `s` while an add of it, planned before, is sent
+/// to Raft (its message queued, no answer awaited: what a pass that gave up on the change leaves),
+/// in a round of Raft's core that is held: the hold, and the add's log index to come.
+async fn add_in_flight(c: &Cluster, s: &Store) -> (impl Drop + use<>, impl Future<Output = u64>) {
+    c.standby_record(s).await;
+    take_role(s, &c.creds[&2].node).await;
+    let at = OffsetDateTime::now_utc();
+    torngat_members::set_state(s, 2, &[MemberState::Adding], MemberState::Removing, at)
+        .await
+        .unwrap();
+    let (_, from) = RaftView::confirmed(s).await.unwrap();
+    let hold = held_round(s).await;
+    let raft = s.raft().clone();
+    let mut add = Box::pin(async move {
+        let node = openraft::ChangeMembers::AddNodes(BTreeMap::from([(2, Node::default())]));
+        let planned = openraft::Precondition::LastMembershipLogId {
+            last_membership_log_id: from,
+        };
+        let answer = raft.change_membership_if(node, false, [planned]).await;
+        answer.unwrap().log_id.index
+    });
+    assert!(futures::poll!(&mut add).is_pending(), "sent, not answered");
+    (hold, add)
+}
+
+/// #139: an add of a member still in flight (a pass gave up on it) while the member's record is
+/// `removing`, and Raft's metrics not published since: Raft does not show its membership in time,
+/// so the pass fails and writes nothing: the record is not `removed` while the log has the add.
+/// The next passes take the member out of Raft, then mark it `removed`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_record_is_not_marked_removed_while_an_add_of_it_is_in_flight() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    let s = leader.store().clone();
+    let (hold, add) = add_in_flight(&c, &s).await;
+    let mut pass = Box::pin(membership::reconcile_once(&s, OffsetDateTime::now_utc()));
+    let limit = membership::VIEW_WAIT + Duration::from_secs(2);
+    let held = tokio::time::timeout(limit, &mut pass).await;
+    let (raft, _) = RaftView::of(&s);
+    assert!(
+        raft.settled && raft.learners.is_empty(),
+        "the metrics were held back during the pass: {raft:?}"
+    );
+    drop(hold);
+    let made = match held {
+        Ok(made) => made,
+        Err(_) => pass.await,
+    };
+    let added = add.await;
+    let m = torngat_members::read(&s).await.unwrap();
+    assert_eq!(
+        state(&m, 2),
+        Some(MemberState::Removing),
+        "the add is in the log at {added}; the pass: {made:?}, the record written at {}",
+        stored(&s, 2).await.revision
+    );
+    assert!(
+        matches!(made, Err(membership::ReconcileError::ViewLate)),
+        "{made:?}"
+    );
+    let steps = reconcile_until(&s, 2, MemberState::Removed).await;
+    assert_eq!(steps, vec![Step::Remove(2), Step::Removed(2)]);
+    leader.stop().await;
+}
+
+/// #139: a view asked for after a change was sent waits until Raft's metrics show the change;
+/// until then the metrics alone still say that nothing is in progress and the member is absent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_confirmed_view_shows_a_change_sent_before_it() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    let s = leader.store().clone();
+    let (hold, add) = add_in_flight(&c, &s).await;
+    let mut view = Box::pin(RaftView::confirmed(&s));
+    let early = tokio::time::timeout(Duration::from_secs(1), &mut view).await;
+    assert!(early.is_err(), "answered from old metrics: {early:?}");
+    let (old, _) = RaftView::of(&s);
+    assert!(old.settled && old.learners.is_empty(), "{old:?}");
+    drop(hold);
+    let (raft, _) = view.await.unwrap();
+    assert!(!raft.settled || raft.learners.contains(&2), "{raft:?}");
+    add.await;
+    let (raft, _) = RaftView::confirmed(&s).await.unwrap();
+    assert!(raft.settled, "{raft:?}");
+    assert_eq!(raft.learners, BTreeSet::from([2]));
+    leader.stop().await;
+}
+
+/// A store that stops while the view is waited for answers `Closed`, which ends the reconciler's
+/// loop, not a failed pass to log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_view_asked_of_a_store_that_stops_is_closed() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    let s = leader.store().clone();
+    s.stop_raft_as_shutdown_does().await.unwrap();
+    let view = RaftView::confirmed(&s).await;
+    assert!(
+        matches!(
+            view,
+            Err(membership::ReconcileError::Store(
+                torngat_store::StoreError::Closed
+            ))
+        ),
+        "{view:?}"
+    );
     leader.stop().await;
 }
 
@@ -1729,7 +1880,7 @@ async fn an_add_is_not_made_for_a_node_that_no_longer_holds_the_role() {
     membership::apply(s, Step::Add(2), membership, OffsetDateTime::now_utc())
         .await
         .unwrap();
-    let (raft, _) = RaftView::of(s);
+    let (raft, _) = RaftView::confirmed(s).await.unwrap();
     assert_eq!(raft.learners, BTreeSet::new());
     leader.stop().await;
 }
@@ -2711,7 +2862,7 @@ async fn the_leader_restarts_after_a_voter_is_taken_out_and_the_removal_complete
     )
     .await
     .unwrap();
-    let (raft, _) = RaftView::of(leader.store());
+    let (raft, _) = RaftView::confirmed(leader.store()).await.unwrap();
     assert_eq!(
         (raft.voters, raft.learners),
         (BTreeSet::from([1]), BTreeSet::from([2]))

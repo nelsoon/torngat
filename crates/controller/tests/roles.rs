@@ -978,6 +978,11 @@ async fn compute_being_removed_is_said_while_what_runs_cannot_be_listed() {
 /// fails is not taken for their end.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_instance_whose_process_ended_is_started_again() {
+    // For a failure (#139): the agent's sessions, and the passes whose list failed.
+    tracing_subscriber::fmt()
+        .with_env_filter("torngat_agent=info")
+        .with_test_writer()
+        .init();
     let g = Guests::new().await;
     let running = g.agent();
     let uid = g.runs("vm-1").await;
@@ -1001,7 +1006,15 @@ async fn an_instance_whose_process_ended_is_started_again() {
     g.runtime.unlisted(false);
 
     g.runtime.ends(uid);
-    let vm = in_phase(&g.api, "vm-1", "starting").await;
+    let (api, looks, ended) = (g.api.clone(), g.runtime.looks(), Instant::now());
+    let vm = tokio::spawn(async move { in_phase(&api, "vm-1", "starting").await }).await;
+    let vm = vm.unwrap_or_else(|_| {
+        let (starts, looks) = (g.runtime.starts(uid), g.runtime.looks() - looks);
+        panic!(
+            "{:?} after its end: {starts} starts, {looks} looks since",
+            ended.elapsed()
+        )
+    });
     let why = vm["status"]["message"].as_str();
     assert_eq!(why, Some(torngat_agent::runtime::PROCESS_ENDED));
     g.started(uid, 2).await;

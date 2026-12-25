@@ -374,8 +374,8 @@ impl Passes {
 }
 
 /// A node that does not know the freezes starts no instance whose process ended (#701): it waits
-/// for the controllers, and says so. One told more since the instance's view leaves its hold as it
-/// is.
+/// for the controllers, and says so; told them, it says that the process ended. One told more since
+/// the instance's view leaves its hold as it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_instance_that_ended_waits_for_the_freezes() {
     let mut p = Passes::new().await;
@@ -386,6 +386,7 @@ async fn an_instance_that_ended_waits_for_the_freezes() {
         (Standing::Free, "starting", Some(PROCESS_ENDED)),
         (Standing::Unknown, "starting", Some(NOT_TOLD)),
         (Standing::Unknown, "starting", Some(NOT_TOLD)),
+        (Standing::Free, "starting", Some(PROCESS_ENDED)),
     ] {
         let now = p.pass(|| standing).await;
         assert_eq!((now.0.as_str(), now.1.as_deref()), (phase, why));

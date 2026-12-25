@@ -16,7 +16,7 @@ use crate::agent_holds::{put, session, until};
 use crate::fake::{Fake, Pki, instance};
 
 /// Puts instance `uid` again, with `change` made to it.
-fn change(a: &Fake, uid: Uuid, revision: u64, change: impl FnOnce(&mut Value)) {
+pub(super) fn change(a: &Fake, uid: Uuid, revision: u64, change: impl FnOnce(&mut Value)) {
     let name = format!("i-{uid}");
     let mut json: Value = serde_json::from_slice(&instance("n1", &name, uid)).unwrap();
     change(&mut json);
@@ -25,18 +25,18 @@ fn change(a: &Fake, uid: Uuid, revision: u64, change: impl FnOnce(&mut Value)) {
 }
 
 /// What the node said of `uid`: each phase, generation and message.
-fn told(a: &Fake, uid: Uuid) -> Vec<(String, u64, String)> {
+pub(super) fn told(a: &Fake, uid: Uuid) -> Vec<(String, u64, String)> {
     let told = a.told(uid).into_iter();
     told.map(|r| (r.phase, r.observed_generation, r.message))
         .collect()
 }
 
-fn says(phase: &str, generation: u64, message: &str) -> (String, u64, String) {
+pub(super) fn says(phase: &str, generation: u64, message: &str) -> (String, u64, String) {
     (phase.into(), generation, message.into())
 }
 
 /// Waits until `f`, for which the node may need some passes that nothing but time brings.
-async fn in_time(what: &str, f: impl Fn() -> bool) {
+pub(super) async fn in_time(what: &str, f: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(15) + 3 * STORAGE_RETRY;
     while !f() {
         assert!(Instant::now() < deadline, "not in time: {what}");
