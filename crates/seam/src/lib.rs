@@ -85,8 +85,9 @@ use torngat_members::leader::{Read, ReadIndexError, ReadIndexed};
 use torngat_members::level::Stored as LevelStored;
 use torngat_pki::ServerRole;
 use torngat_store::{
-    GroupView, Key, KeyError, Kv, LeadToken, Leadership, NodeId, Operation, Precondition, Prefix,
-    ReadSet, Rows, SetRead, Store, StoreError, Transaction, TypeConfig, Unconfirmed, Versioned,
+    Condition, GroupView, Key, KeyError, Kv, LeadToken, Leadership, NodeId, Operation,
+    Precondition, Prefix, ReadSet, Rows, SetRead, Store, StoreError, Transaction, TypeConfig,
+    Unconfirmed, Versioned,
 };
 use uuid::Uuid;
 
@@ -95,11 +96,14 @@ pub use on_node::{compute_removal, on_node};
 pub use operations::{
     AdminKey, AdminKeys, AskLeader, BACKUP_BUSY, BackupFuture, BackupOperations, BootQuote,
     Certificate, Challenge, EndWait, FileKeyJoin, FirstCertificates, FromLeader, KeyFuture,
-    OpError, OpFuture, Operations, PlatformKeyOperations, SealedBackup, Secret, ServerCertificates,
-    TpmAnswer, TpmJoin, VolumeKeyAnswer, VolumeKeyRecord,
+    OpError, OpFuture, Operations, PlatformKeyOperations, Proof, SealedBackup, Secret,
+    ServerCertificates, TpmAnswer, TpmJoin, VolumeKeyAnswer, VolumeKeyRecord,
 };
 pub use remove_instance::remove_instance;
 pub use watch::Watch;
+
+/// Most conditions of a [`Proof`]: those of a write but one, the operation's own.
+const MOST_PROOF: usize = torngat_store::MAX_CONDITIONS - 1;
 
 /// Where the operation `id` ([`torngat_api::Operation`]) is stored: under its owner `scope`, a
 /// project or the platform. The API and the controller both take the key from here.
@@ -1035,6 +1039,21 @@ impl Seam {
             .map_err(OpError::Store)
     }
 
+    /// `Ok` when `proof` leaves room in one write for the operation's own condition
+    /// ([`MOST_PROOF`]), and each of its keys is on the caller's read list, as those of its
+    /// transactions are: an operation's answer tells whether they are as the caller says.
+    fn may_rest_on(&self, proof: &Proof) -> Result<(), OpError> {
+        let count = proof.conditions().len();
+        if count > MOST_PROOF {
+            return Err(OpError::Internal(format!(
+                "a proof of {count} conditions: an operation takes {MOST_PROOF} at most"
+            )));
+        }
+        let mut keys = proof.conditions().iter().map(Condition::key);
+        keys.try_for_each(|key| self.may_read_key(key))
+            .map_err(OpError::Store)
+    }
+
     /// `Get`: as [`Store::get`]; an image of the platform is cut for the customers' caller
     /// ([`platform_images`]), here and in [`Seam::list`].
     pub async fn get(&self, key: &Key) -> Result<Option<Versioned>, StoreError> {
@@ -1451,11 +1470,14 @@ impl Seam {
     }
 
     /// `Level.Hold` ([`operations::set_level_hold`]): what is stored after.
-    pub async fn set_level_hold(&self, hold: bool) -> Result<LevelStored, OpError> {
+    pub async fn set_level_hold(&self, hold: bool, proof: Proof) -> Result<LevelStored, OpError> {
         self.may_operate("LevelHold")?;
         match &self.form {
-            Form::Here(h) => operations::set_level_hold(&h.store, hold).await,
-            Form::There(c) => c.set_level_hold(hold).await,
+            Form::Here(h) => {
+                self.may_rest_on(&proof)?;
+                operations::set_level_hold(&h.store, hold, &proof).await
+            }
+            Form::There(c) => c.set_level_hold(hold, proof).await,
         }
     }
 
@@ -1495,13 +1517,16 @@ impl Seam {
         &self,
         node: &Name,
         record: torngat_pki::RenewalTokenRecord,
+        proof: Proof,
     ) -> Result<bool, OpError> {
         self.may_operate("NodeRenewalToken")?;
         match &self.form {
             Form::Here(h) => {
-                operations::set_renewal_token(&h.store, h.node.as_ref(), node, record).await
+                self.may_rest_on(&proof)?;
+                let own = h.node.as_ref();
+                operations::set_renewal_token(&h.store, own, node, record, &proof).await
             }
-            Form::There(c) => c.renewal_token(node, record).await,
+            Form::There(c) => c.renewal_token(node, record, proof).await,
         }
     }
 

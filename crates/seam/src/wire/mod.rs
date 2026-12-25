@@ -423,6 +423,7 @@ impl Wire for OpError {
             OpError::Store(e) => Kind::Store(e.to_wire()),
             OpError::Internal(m) => Kind::Internal(m),
             OpError::Lost(m) => Kind::Lost(m),
+            OpError::ProofMoved => Kind::ProofMoved(v1::Unit {}),
         };
         v1::OpFailure { kind: Some(kind) }
     }
@@ -458,6 +459,7 @@ impl Wire for OpError {
                 Kind::Store(e) => OpError::Store(StoreError::from_wire(e)?),
                 Kind::Internal(m) => OpError::Internal(m),
                 Kind::Lost(m) => OpError::Lost(m),
+                Kind::ProofMoved(_) => OpError::ProofMoved,
             },
         )
     }

@@ -65,6 +65,7 @@ pub mod cleared;
 pub mod leader;
 pub mod level;
 pub mod peerkeys;
+pub mod proved;
 pub mod recovery;
 pub mod removal;
 

@@ -686,7 +686,10 @@ async fn a_renewal_token_is_recorded_only_for_an_enrolled_node() {
     let (nk, ik) = (key("platform/nodes/n1"), key("platform/nodeidentities/n1"));
     let is_refused = |r: Result<bool, OpError>| matches!(r, Err(OpError::Refused(_)));
     assert!(
-        is_refused(seam.renewal_token(&n("n1"), token()).await),
+        is_refused(
+            seam.renewal_token(&n("n1"), token(), crate::Proof::default())
+                .await
+        ),
         "no record"
     );
     store
@@ -694,7 +697,10 @@ async fn a_renewal_token_is_recorded_only_for_an_enrolled_node() {
         .await
         .unwrap();
     assert!(
-        is_refused(seam.renewal_token(&n("n1"), token()).await),
+        is_refused(
+            seam.renewal_token(&n("n1"), token(), crate::Proof::default())
+                .await
+        ),
         "no identity"
     );
     store
@@ -704,18 +710,29 @@ async fn a_renewal_token_is_recorded_only_for_an_enrolled_node() {
     let mut bad = token();
     bad.secret_sha256 = "not a hash".into();
     assert!(
-        is_refused(seam.renewal_token(&n("n1"), bad).await),
+        is_refused(
+            seam.renewal_token(&n("n1"), bad, crate::Proof::default())
+                .await
+        ),
         "a bad hash"
     );
     let mut long = token();
     long.expire_time =
         long.create_time + time::Duration::seconds(torngat_api::join::MAX_TTL_SECONDS as i64 + 1);
     assert!(
-        is_refused(seam.renewal_token(&n("n1"), long).await),
+        is_refused(
+            seam.renewal_token(&n("n1"), long, crate::Proof::default())
+                .await
+        ),
         "too long"
     );
     let first = token();
-    assert!(!seam.renewal_token(&n("n1"), first.clone()).await.unwrap());
+    assert!(
+        !seam
+            .renewal_token(&n("n1"), first.clone(), crate::Proof::default())
+            .await
+            .unwrap()
+    );
     let stored: torngat_pki::NodeIdentity =
         serde_json::from_slice(&store.get(&ik).await.unwrap().unwrap().value).unwrap();
     let mut without = stored.clone();
@@ -724,7 +741,9 @@ async fn a_renewal_token_is_recorded_only_for_an_enrolled_node() {
     assert_eq!(without, before, "only the token field changes");
     assert_eq!(stored.renewal_token, Some(first));
     assert!(
-        seam.renewal_token(&n("n1"), token()).await.unwrap(),
+        seam.renewal_token(&n("n1"), token(), crate::Proof::default())
+            .await
+            .unwrap(),
         "replaced"
     );
     store
@@ -732,9 +751,83 @@ async fn a_renewal_token_is_recorded_only_for_an_enrolled_node() {
         .await
         .unwrap();
     assert!(
-        is_refused(seam.renewal_token(&n("n1"), token()).await),
+        is_refused(
+            seam.renewal_token(&n("n1"), token(), crate::Proof::default())
+                .await
+        ),
         "being removed"
     );
+    store.shutdown().await.unwrap();
+}
+
+/// The two operations that take what their request was decided from (#556) write only while it
+/// holds: with a condition that does not, alone or beside one that does, they answer `ProofMoved`
+/// and write nothing; with all that hold they write, and a change of the key they write is still a
+/// `Conflict`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_operation_writes_only_while_its_proof_holds() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let seam = Seam::serving(store.clone(), None);
+    let put = async |at: &str, value: Vec<u8>| {
+        let done = store.put(key(at), value, Precondition::None).await;
+        done.unwrap()
+    };
+    let uid = Uuid::new_v4();
+    let (state, identity_at) = ("iam/platform/state", "platform/nodeidentities/n1");
+    put("platform/nodes/n1", node(uid, "active")).await;
+    put(identity_at, identity(uid)).await;
+    let level = torngat_members::level::Level::new(2026, 1).unwrap();
+    torngat_members::level::write_first(&store, level)
+        .await
+        .unwrap();
+    let old = put(state, b"1".to_vec()).await;
+    let now = put(state, b"1".to_vec()).await;
+    let at = |revision| Condition::Revision {
+        key: key(state),
+        revision,
+    };
+    let absent = |k: &str| Condition::Absent { key: key(k) };
+    let written = async || {
+        let keys = [identity_at, "platform/settings/level"];
+        let mut revisions = Vec::new();
+        for k in keys {
+            revisions.push(store.get(&key(k)).await.unwrap().unwrap().revision);
+        }
+        revisions
+    };
+    let before = written().await;
+    let gone = || absent("iam/orgs/o/state");
+    for moved in [vec![at(old)], vec![absent(state)], vec![gone(), at(old)]] {
+        let proof = crate::Proof::new(moved);
+        let token = seam.renewal_token(&n("n1"), token(), proof.clone()).await;
+        assert!(matches!(token, Err(OpError::ProofMoved)), "{token:?}");
+        let held = seam.set_level_hold(true, proof).await;
+        assert!(matches!(held, Err(OpError::ProofMoved)), "{held:?}");
+    }
+    assert_eq!(written().await, before);
+    let proof = crate::Proof::new(vec![gone(), at(now)]);
+    // The identity changes between the operation's read and its write: no reason to decide again.
+    let (read, go) = store.pause_after_next_get(key(identity_at));
+    let meanwhile = async {
+        read.await.unwrap();
+        put(identity_at, identity(uid)).await;
+        go.send(()).unwrap();
+    };
+    let node = n("n1");
+    let asked = seam.renewal_token(&node, token(), proof.clone());
+    let (r, ()) = tokio::join!(asked, meanwhile);
+    assert!(matches!(r, Err(OpError::Conflict(_))), "{r:?}");
+    let before = written().await;
+    assert!(
+        !seam
+            .renewal_token(&n("n1"), token(), proof.clone())
+            .await
+            .unwrap()
+    );
+    assert!(seam.set_level_hold(true, proof).await.unwrap().hold);
+    let after = written().await;
+    assert!(after.iter().zip(&before).all(|(a, b)| a > b), "{after:?}");
     store.shutdown().await.unwrap();
 }
 
@@ -924,12 +1017,19 @@ async fn no_renewal_token_for_the_controller_s_own_node() {
         .unwrap();
     let own = Seam::serving(store.clone(), Some(n("n1")));
     assert_eq!(own.node(), Some(&n("n1")));
-    let r = own.renewal_token(&n("n1"), token()).await;
+    let r = own
+        .renewal_token(&n("n1"), token(), crate::Proof::default())
+        .await;
     assert!(matches!(r, Err(OpError::Refused(_))), "{r:?}");
     assert_eq!(store.get(&ik).await.unwrap().unwrap().revision, rev);
     // Another node, through the same handle: recorded.
     let seam = Seam::serving(store.clone(), Some(n("n2")));
-    assert!(!seam.renewal_token(&n("n1"), token()).await.unwrap());
+    assert!(
+        !seam
+            .renewal_token(&n("n1"), token(), crate::Proof::default())
+            .await
+            .unwrap()
+    );
     store.shutdown().await.unwrap();
 }
 

@@ -156,20 +156,20 @@ async fn a_hold_stops_a_rise() {
     node(s, "c1", Some("2026.2.0")).await;
     node(s, "s1", Some("2026.2.0")).await;
     let own = lv(2026, 2);
-    level::set_hold(s, true).await.unwrap();
+    level::set_hold(s, true, &[]).await.unwrap();
     let held = stored(s).await;
     assert!(held.0.hold);
     assert_eq!(level_once(s, own).await.unwrap(), None);
     assert_eq!(stored(s).await, held);
 
     // A rise that read the value before the hold was set is refused by its revision.
-    level::set_hold(s, false).await.unwrap();
+    level::set_hold(s, false, &[]).await.unwrap();
     let (read, rev) = stored(s).await;
-    level::set_hold(s, true).await.unwrap();
+    level::set_hold(s, true, &[]).await.unwrap();
     assert!(!level::raise(s, read, rev, own).await.unwrap());
     assert_eq!(stored(s).await.0.level, lv(2026, 1));
 
-    level::set_hold(s, false).await.unwrap();
+    level::set_hold(s, false, &[]).await.unwrap();
     assert_eq!(level_once(s, own).await.unwrap(), Some(own));
     e.store.shutdown().await.unwrap();
 }

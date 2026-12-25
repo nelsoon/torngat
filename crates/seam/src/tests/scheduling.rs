@@ -1071,7 +1071,10 @@ pub(super) async fn every_operation(seam: &Seam, source: &Counted) -> Vec<(&'sta
             "replace_admin_keys",
             text(seam.replace_admin_keys(&keys, 0).await),
         ),
-        ("set_level_hold", text(seam.set_level_hold(true).await)),
+        (
+            "set_level_hold",
+            text(seam.set_level_hold(true, crate::Proof::default()).await),
+        ),
         (
             "destroy_volume_key",
             text(
@@ -1085,7 +1088,10 @@ pub(super) async fn every_operation(seam: &Seam, source: &Counted) -> Vec<(&'sta
         ),
         (
             "renewal_token",
-            text(seam.renewal_token(&name(), token).await),
+            text(
+                seam.renewal_token(&name(), token, crate::Proof::default())
+                    .await,
+            ),
         ),
         ("remove_node", text(seam.remove_node(&n("n2")).await)),
         (

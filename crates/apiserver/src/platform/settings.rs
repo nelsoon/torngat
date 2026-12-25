@@ -378,10 +378,10 @@ pub async fn get_level(State(st): State<AppState>) -> Result<Json<LevelSettings>
 
 pub async fn put_level(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     b: Result<Json<LevelHold>, JsonRejection>,
 ) -> Result<Json<LevelSettings>, ApiError> {
     let req = body(b)?;
-    let stored = st.seam.set_level_hold(req.hold).await?;
-    tracing::info!(level = %stored.level, hold = stored.hold, "cluster level hold changed");
-    Ok(level_answer(stored))
+    let ask = |proof| st.seam.set_level_hold(req.hold, proof);
+    Ok(level_answer(by.operate(ask).await?))
 }

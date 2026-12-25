@@ -2431,13 +2431,15 @@ fn wait_applied_is_called_only_where_allowed() {
 /// key's tombstone put, on the condition that the state key and the key record are as read and that
 /// no freeze is on it), and the writes of the API's requests
 /// (`crates/apiserver/src/auth/proof.rs`, #556: each on what its request was decided from), with
-/// the tests of these, and the freeze's tests (`crates/controller/tests/freeze.rs`, #552: an
-/// instance placed in the change that freezes it). A change that adds a caller adds its file here by
-/// name.
+/// the tests of these, the freeze's tests (`crates/controller/tests/freeze.rs`, #552: an instance
+/// placed in the change that freezes it), and the writes of the controller program's operations that
+/// rest on a request's decision (`crates/members/src/proved.rs`, #556: one key, as read, and what the
+/// request was decided from). A change that adds a caller adds its file here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 37] = [
+    const ALLOWED: [&str; 38] = [
         "crates/store/src/lib.rs",
+        "crates/members/src/proved.rs",
         // It names the function of `auth/proof.rs`, as a string, and calls nothing.
         "crates/torngatd/tests/store_sides.rs",
         "crates/apiserver/src/auth/proof.rs",
@@ -2532,7 +2534,8 @@ fn transact_is_called_only_where_allowed() {
 /// (`crates/controller/src/volume_keys.rs`, #555, likewise), `Project.End`
 /// (`crates/seam/src/operations/project.rs`, #555, likewise), the API's plain writes made on the
 /// proof of their request (`crates/apiserver/src/auth/proof.rs`, #556, likewise), with its tests,
-/// and the freeze's tests (`crates/controller/tests/freeze.rs`, #552). (A struct literal or a decoded
+/// the freeze's tests (`crates/controller/tests/freeze.rs`, #552) and the operations' writes on a
+/// request's decision (`crates/members/src/proved.rs`, #556, likewise). (A struct literal or a decoded
 /// entry is not caught by a name: those are for tests and the decoders.)
 #[test]
 fn a_transaction_entry_is_made_only_where_allowed() {
@@ -2572,6 +2575,7 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/apiserver/src/auth/proof.rs"
             || f == "crates/apiserver/src/load/tests/proof.rs"
             || f == "crates/controller/tests/freeze.rs"
+            || f == "crates/members/src/proved.rs"
     };
     for ident in ["Command::Transaction", "Transaction::new"] {
         let found = files_using(ident);

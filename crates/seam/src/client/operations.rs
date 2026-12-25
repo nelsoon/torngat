@@ -35,8 +35,8 @@ use crate::wire::{BackupFirst, Wire, backup_first};
 use crate::{AdminKeys, EndWait};
 use crate::{
     BackupFuture, BackupOperations, Certificate, Challenge, FileKeyJoin, FirstCertificates,
-    KeyFuture, OpError, OpFuture, Operations, PlatformKeyOperations, Secret, TpmAnswer, TpmJoin,
-    VolumeKeyAnswer,
+    KeyFuture, OpError, OpFuture, Operations, PlatformKeyOperations, Proof, Secret, TpmAnswer,
+    TpmJoin, VolumeKeyAnswer,
 };
 
 /// What a request over its bound is refused with, unsent.
@@ -104,8 +104,9 @@ impl Client {
         &self,
         node: &Name,
         record: RenewalTokenRecord,
+        proof: Proof,
     ) -> Result<bool, OpError> {
-        let request = (node.clone(), record).to_wire();
+        let request = (node.clone(), record, proof).to_wire();
         self.operation(request, |mut rpc, r| async move {
             rpc.node_renewal_token(r).await
         })
@@ -203,11 +204,10 @@ impl Client {
     }
 
     /// `Level.Hold`, as [`crate::Seam::set_level_hold`]: what is stored after.
-    pub async fn set_level_hold(&self, hold: bool) -> Result<LevelStored, OpError> {
-        self.operation(v1::LevelHoldRequest { hold }, |mut rpc, r| async move {
-            rpc.level_hold(r).await
-        })
-        .await
+    pub async fn set_level_hold(&self, hold: bool, proof: Proof) -> Result<LevelStored, OpError> {
+        let request = (hold, proof).to_wire();
+        self.operation(request, |mut rpc, r| async move { rpc.level_hold(r).await })
+            .await
     }
 }
 

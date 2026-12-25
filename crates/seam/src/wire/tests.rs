@@ -137,6 +137,7 @@ fn every_operation_error_crosses_as_itself() {
         OpError::Store(StoreError::NotLeader { leader: Some(4) }),
         OpError::Internal("encoding".into()),
         OpError::Lost("the volume's key is lost".into()),
+        OpError::ProofMoved,
     ];
     for e in all {
         match &e {
@@ -153,7 +154,8 @@ fn every_operation_error_crosses_as_itself() {
             | OpError::Member(_)
             | OpError::Store(_)
             | OpError::Internal(_)
-            | OpError::Lost(_) => {}
+            | OpError::Lost(_)
+            | OpError::ProofMoved => {}
         }
         let (text, debug) = (e.to_string(), format!("{e:?}"));
         let back = round(e);
@@ -845,8 +847,8 @@ mod operations {
     use crate::SealedBackup;
     use crate::wire::{BackupFirst, backup_first, backup_parts};
     use crate::{
-        BootQuote, Certificate, Challenge, FileKeyJoin, FirstCertificates, Secret, TpmAnswer,
-        TpmJoin, VolumeKeyAnswer,
+        BootQuote, Certificate, Challenge, FileKeyJoin, FirstCertificates, Proof, Secret,
+        TpmAnswer, TpmJoin, VolumeKeyAnswer,
     };
 
     fn n(s: &str) -> Name {
@@ -905,11 +907,21 @@ mod operations {
             create_time: at(1),
             expire_time: at(2),
         };
-        let (node, back) = round((n("n1"), record.clone()));
+        let key = |k: &str| torngat_store::Key::new("platform", [k]).unwrap();
+        let proof = Proof::new(vec![
+            Condition::Absent { key: key("a") },
+            Condition::Revision {
+                key: key("b"),
+                revision: 7,
+            },
+        ]);
+        let (node, back, rests) = round((n("n1"), record.clone(), proof.clone()));
         assert_eq!(
             (node, back.secret_sha256, back.create_time, back.expire_time),
             (n("n1"), record.secret_sha256, at(1), at(2))
         );
+        assert_eq!(rests, proof);
+        assert_eq!(round((true, proof.clone())), (true, proof));
         assert_eq!(
             round((n("n1"), uid, vec![1, 2])),
             (n("n1"), uid, vec![1, 2])
@@ -1113,8 +1125,23 @@ mod operations {
             secret_sha256: String::new(),
             create_time: None,
             expire_time: Some(at(1).to_wire()),
+            proof: Some(v1::Proof::default()),
         };
-        assert!(<(Name, RenewalTokenRecord)>::from_wire(token).is_err());
+        type Token = (Name, RenewalTokenRecord, Proof);
+        assert!(Token::from_wire(token.clone()).is_err());
+        // Without its proof, which is never taken for an empty one.
+        let whole = |proof| v1::RenewalTokenRequest {
+            create_time: Some(at(1).to_wire()),
+            proof,
+            ..token.clone()
+        };
+        assert!(Token::from_wire(whole(Some(v1::Proof::default()))).is_ok());
+        assert!(Token::from_wire(whole(None)).is_err());
+        let hold = v1::LevelHoldRequest {
+            hold: true,
+            proof: None,
+        };
+        assert!(<(bool, Proof)>::from_wire(hold).is_err());
         assert!(Certificate::from_wire(v1::Certificate::default()).is_err());
         assert!(FirstCertificates::from_wire(v1::FirstCertificates::default()).is_err());
         let role = v1::ServerCertificateRequest {

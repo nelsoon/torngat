@@ -966,8 +966,14 @@ Only the API writes a type's record; the controller's passes read it, whether it
   is the delete of the absent record, which writes nothing but takes the proof. What the request writes
   after its first commit (`finishing`) is not proved, so that a role taken away in between leaves nothing
   half done. So whoever changes what a decision reads (a role binding, a provider, a project's record) puts
-  the state key of that place again in the same transaction. The controller program's named operations
-  (members, the level's hold, a node's removal, renewal tokens) take no such condition yet (#556); a change
+  the state key of that place again in the same transaction. A renewal token and the
+  level's hold, which the controller program writes (`Node.RenewalToken`, `Level.Hold`), are asked with these
+  conditions (`Authorized::operate`, `torngat_seam::Proof`): the operation adds them to
+  its write, and when one fails it answers `ProofMoved`, nothing written, and the request is decided again as
+  above. Each key must be on the serving program's read list. An answer that writes nothing does not look at
+  the proof: a hold already as asked, a refusal of a renewal token. The other named operations
+  (members, a node's removal) take no such condition yet (#556), and the
+  end of a project (`Project.End`) takes none for good: it ends what a proved mark began. A change
   of the list of administrator keys is made on the revision at which the caller's key was still on it. A
   delete of a project or an organization that goes on from the mark of an earlier one is decided at the gate
   only: it does what that mark decided, and the mark was proved.
@@ -1748,7 +1754,7 @@ of S2-3a-1, the join's five of S2-3a-2, a voter's `Server.Certificate` (Q364 c),
 `Volume.Key` (S2-3b), and the six on member records, `AdminKeys.Replace` and `Level.Hold`
 (S2-3c) through it. Since S2-3c the handle gives the store to nothing: no method of `Seam`
 answers the store or Raft. The seam's contract exists since S2-5a
-(`crates/proto/proto/seam.proto`, protocol 11 since #571, which gives this member's peer address in `Describe`, with its conversions in
+(`crates/proto/proto/seam.proto`, protocol 12 since #556 R3-5e, and since #571 with this member's peer address in `Describe`; its conversions are in
 `torngat_seam::wire`), and since S2-5b a server and a client of its store calls, since S2-5c of
 its operations and `Backup.Make`, since S2-5d of the eight of S2-3c (`torngat_seam::server`,
 `torngat_seam::client`); since S2-6d the controller program runs the server, and since S2-6e

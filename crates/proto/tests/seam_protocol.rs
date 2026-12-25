@@ -717,3 +717,45 @@ fn seam_peer_address_encodes_as_known_answers() {
     };
     assert_eq!(described.encode_to_vec(), [0x5a, 3, b'a', b':', b'1']);
 }
+
+/// #556 R3-5e: the encoding of what a request was decided from, in the two operations
+/// that take it, and of the failure that says it changed. Added beside the vectors above, which are
+/// never edited.
+#[test]
+fn seam_proof_encodes_as_known_answers() {
+    use v1::condition::Kind;
+    let condition = |key: &str, kind| v1::Condition {
+        key: key.into(),
+        kind: Some(kind),
+    };
+    let proof = v1::Proof {
+        conditions: vec![
+            condition("a", Kind::Revision(300)),
+            condition("b", Kind::Absent(v1::Unit {})),
+        ],
+    };
+    let bytes = [
+        0x0a, 6, 0x0a, 1, b'a', 0x20, 0xac, 0x02, // conditions[0] { key, revision: 300 }
+        0x0a, 5, 0x0a, 1, b'b', 0x1a, 0, // conditions[1] { key, absent {} }
+    ];
+    assert_eq!(proof.encode_to_vec(), bytes);
+    let hold = v1::LevelHoldRequest {
+        hold: true,
+        proof: Some(proof.clone()),
+    };
+    let mut want = vec![0x08, 1, 0x12, 15]; // hold, proof
+    want.extend(bytes);
+    assert_eq!(hold.encode_to_vec(), want);
+    let token = v1::RenewalTokenRequest {
+        node: "n".into(),
+        proof: Some(proof),
+        ..Default::default()
+    };
+    let mut want = vec![0x0a, 1, b'n', 0x2a, 15]; // node, proof
+    want.extend(bytes);
+    assert_eq!(token.encode_to_vec(), want);
+    let moved = v1::OpFailure {
+        kind: Some(v1::op_failure::Kind::ProofMoved(v1::Unit {})),
+    };
+    assert_eq!(moved.encode_to_vec(), [0x7a, 0]);
+}
