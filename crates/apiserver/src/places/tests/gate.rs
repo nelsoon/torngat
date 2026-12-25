@@ -322,6 +322,7 @@ async fn a_create_cut_while_it_is_refused_a_taken_name_loses_no_uid() {
             let made = st.seam.put(key.clone(), new, Precondition::Absent);
             async move { made.await.map_err(ApiError::from) }
         };
+        let cut_before = cut;
         for _ in 0..5 {
             let given = gives.uids_unspent();
             let until = tokio::time::Instant::now() + Duration::from_millis(200);
@@ -337,8 +338,8 @@ async fn a_create_cut_while_it_is_refused_a_taken_name_loses_no_uid() {
             assert!(next.is_err(), "{next:?}");
             until_all_free(&st.places).await;
         }
+        assert!(cut > cut_before, "none of the {kind} was cut");
     }
-    assert!(cut > 0, "none was cut");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while gives.uids_unspent() != st.seam.uids_spare() {
         let (given, spare) = (gives.uids_unspent(), st.seam.uids_spare());
