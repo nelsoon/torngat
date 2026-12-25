@@ -11,7 +11,7 @@ such a key can do everything. Roles can be given already: they count from the da
 |---|---|
 | `viewer` | read the projects and what is in them; no console, and no console output |
 | `editor` | all of that, and create projects; create, change and delete what is in them; use consoles |
-| `admin` | all that an editor can do, and change and delete projects, manage the identity providers and the [tag](tags.md) keys, attach tags and take them off, give and take back roles, and make and delete deny rules. An `admin` of one project alone can neither make tag keys nor attach tags |
+| `admin` | all that an editor can do, and change and delete projects, manage the identity providers and the [tag](tags.md) keys, attach tags and take them off, set the [limits](projects.md#limits-of-the-organization) of the organization, give and take back roles, and make and delete deny rules. An `admin` of one project alone can neither make tag keys nor attach tags |
 | `auditor` | read the projects' settings, the identity providers, who has which role and the deny rules; not what is in the projects |
 
 Every one of these roles, on the organization, also reads its tag keys and their descriptions; on a project, the tags that
@@ -70,7 +70,8 @@ torngat role delete acme/night-shift
 ```
 
 - `torngat role show acme/admin` lists the names of the permissions. A few of them are only in the roles above, as they
-  would let a person take over others' access: managing the identity providers is one. The answer names the one that is.
+  would let a person take over others' access, or lift what holds for everybody: managing the identity providers is one, and
+  setting the limits of the organization another. The answer names the one that is.
 - **`--role-owner organization` says that the role is one of yours.** Without it, `grant` gives the role above of that name,
   or is refused when there is none.
 - A change counts at once for everyone who has the role, wherever it was given to them. Nobody is told.

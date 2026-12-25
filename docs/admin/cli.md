@@ -108,7 +108,8 @@ Errors go to standard error as `error: <status>: <message>`, with exit code 1. F
 not reachable, the answer is not JSON, a timeout) also print `error: ...` and exit with 1. A change (create,
 update, delete) answered `503` without `Retry-After`, or with no answer at all, may have been made: the error says
 so. Read before you send it again; a `409` (`ALREADY_EXISTS`, or a changed object) or a `404` right after you run a
-create or a delete again may mean that the first one was done. A wrong command line
+create or a delete again may mean that the first one was done. When the limits of an organization cannot be read, the
+`503` says that nothing was made. A wrong command line
 exits with 2. Hidden characters in what the server says (control, bidi and zero-width characters) are shown as
 `^X` or `\u{XXXX}` in tables, errors and console output, and as JSON escapes in JSON.
 
@@ -499,6 +500,9 @@ torngat org list
 torngat org show acme
 torngat org update acme --display-name "Acme Group"
 torngat org delete acme [--confirm acme]
+torngat org constraints show acme
+torngat org constraints set acme [--max-vcpus N] [--max-memory-mib N] [--max-volume-gib N]
+                                 [--project-images any|uploads_only|none] [--external-networks true|false] [--replace]
 
 torngat project create acme/web [--display-name TEXT] [--description TEXT]
 torngat project list --org acme
@@ -515,6 +519,9 @@ torngat project delete acme/web [--uid UID]
 - `--request-id` takes a UUID that you make: the same command sent again with it makes nothing twice, and prints the
   organization the first one made. With another name or other texts, the same id is refused.
 - `update` changes the texts given and keeps the other. An empty text (`--description ""`) clears it.
+- `org constraints` shows and changes the [limits](../user/projects.md#limits-of-the-organization) on what may be made in an
+  organization. `set` changes the limits given and keeps the others; with `--replace` those not given are taken away.
+  `none` in the place of a number is no limit.
 - The customer can read and change the description and labels of its organization and its projects, once there are
   accounts for customers: write nothing there that it should not see.
 
