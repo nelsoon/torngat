@@ -2007,7 +2007,7 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   `Store.ReadSet` (protocol 7, #556 R3-5b; not the scheduling caller's, `Seam::read_set`) reads up to
   16 keys and every key under up to 8 prefixes from one view, behind a read index of the leader
   asked after the call, on any replica: every key and prefix checked against the caller's read list
-  before anything is asked, at most 256 rows under each prefix and 2 MiB of keys and values in
+  before anything is asked, at most 256 rows under each prefix and 2.25 MiB of keys and values in
   all, one message, whole or an error that names the bound passed. It is a call among the calls in
   flight, not a full reading. The API's gate reads with it what a decision needs.
   `Backup.Make` is a stream: its length, then chunks of at most 1 MiB that must add up to it; one

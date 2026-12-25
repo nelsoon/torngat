@@ -100,7 +100,7 @@ pub const MAX_PREFIXES: usize = 64;
 pub const MAX_SET_KEYS: usize = 16;
 pub const MAX_SET_PREFIXES: usize = 8;
 pub const MAX_SET_ROWS: usize = 256;
-pub const MAX_SET_BYTES: usize = 2 << 20;
+pub const MAX_SET_BYTES: usize = (2 << 20) + (256 << 10);
 
 /// `ReadSet`'s answer at its bounds: the keys and values, 32 bytes at most of numbers, tags and
 /// lengths for each row or key, and the rest of the message.
