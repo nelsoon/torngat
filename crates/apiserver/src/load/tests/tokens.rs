@@ -580,7 +580,8 @@ async fn a_side_reads_no_token_for_an_organization_of_the_other() {
     use crate::routes::Side;
     let s = SignedIn::new().await;
     let ann = s.token("ann");
-    let fetched = s.idp.requests();
+    // Those for the keys that are held: the list is empty from here.
+    assert_eq!(s.idp.requests().len(), 2);
     let of = |side, tokens| {
         let state = testing::given_to(side, s.e.st.clone());
         crate::gated(Some(side), state, Arc::new(Roles::default()), tokens)
@@ -630,7 +631,7 @@ async fn a_side_reads_no_token_for_an_organization_of_the_other() {
     assert_eq!(answer, ask(&app, "system", false).await);
     told.push((app, "system", answer));
     s.keys.settled().await;
-    assert_eq!(s.idp.requests(), fetched);
+    assert_eq!(s.idp.requests(), Vec::<String>::new());
     // Whoever reads now is told to try again.
     s.e.store.shutdown().await.unwrap();
     for (app, org, answer) in told {
