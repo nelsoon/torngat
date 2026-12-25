@@ -825,6 +825,12 @@ Only the API writes a type's record; the controller's passes read it, whether it
   absent: when only that fails they read and check again. The gate does not read the record, and a change of
   it leaves the organization's state key as it is. What the controllers write is not asked.
 
+  **Custom limits** (#561, being built): formulas in CEL that an organization's administrator writes, each true for
+  an object of one kind to be made or changed. `api/src/custom_limit.rs` has the limit, its bounds and the plain scan
+  of a formula before any parser, and `api/src/custom_limit/views.rs` the fields that a formula reads, a numbered view
+  for each kind (`limit/instance/1`). The program that will run the formulas knows the fields and their types from
+  `formulas/views/*.json`, which a test of `api/` makes from the types and compares. No route takes a custom limit yet.
+
   `GET /v1/roles` and `GET /v1/roles/{role}` (`crates/apiserver/src/roles.rs`) answer the predefined roles from
   the catalogue, the same for every caller; nothing is read.
 

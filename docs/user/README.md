@@ -363,7 +363,7 @@ POST /v1/orgs/acme/projects/web/images?image_id=debian-13
           "volume_type": "fast", "description": "Debian 13"}}
 ```
 
-- `source.url` is an `https://` URL, without a user name, password or `#`. `checksum` is `sha256` or `sha512`, in lowercase
+- `source.url` is an `https://` URL, without a user name, password or `#`; an IPv4 address in it is written `a.b.c.d`. `checksum` is `sha256` or `sha512`, in lowercase
   hex: an image whose download does not match is refused. qcow2 and raw images are accepted, told apart by their content.
 - `volume_type` is where the image is kept, and its space is counted like any volume's. The image's name must be at most 55
   characters, and the volumes `<image>-staging` (the download, while it is imported) and `<image>-image` must not exist:

@@ -1,0 +1,48 @@
+{
+  "fields": {
+    "old": {
+      "object": {
+        "labels": {
+          "map": "string"
+        },
+        "name": "string",
+        "spec": {
+          "object": {
+            "delete_protection": "bool",
+            "size_gib": "int",
+            "volume_type": "string"
+          }
+        }
+      }
+    },
+    "project": {
+      "object": {
+        "name": "string",
+        "tags": {
+          "map": "string"
+        }
+      }
+    },
+    "request": {
+      "object": {
+        "method": "string"
+      }
+    },
+    "resource": {
+      "object": {
+        "labels": {
+          "map": "string"
+        },
+        "name": "string",
+        "spec": {
+          "object": {
+            "delete_protection": "bool",
+            "size_gib": "int",
+            "volume_type": "string"
+          }
+        }
+      }
+    }
+  },
+  "view": "limit/volume/1"
+}

@@ -1,0 +1,108 @@
+{
+  "fields": {
+    "old": {
+      "object": {
+        "labels": {
+          "map": "string"
+        },
+        "name": "string",
+        "spec": {
+          "object": {
+            "boot_disk": {
+              "object": {
+                "image": {
+                  "object": {
+                    "name": "string",
+                    "platform": "bool"
+                  }
+                },
+                "keep": "bool",
+                "size_gib": "int",
+                "volume_type": "string"
+              }
+            },
+            "capabilities": {
+              "list": "string"
+            },
+            "disks": {
+              "list": {
+                "object": {
+                  "volume": "string"
+                }
+              }
+            },
+            "interfaces": {
+              "list": {
+                "object": {
+                  "network": "string"
+                }
+              }
+            },
+            "memory_mib": "int",
+            "power_state": "string",
+            "vcpus": "int"
+          }
+        }
+      }
+    },
+    "project": {
+      "object": {
+        "name": "string",
+        "tags": {
+          "map": "string"
+        }
+      }
+    },
+    "request": {
+      "object": {
+        "method": "string"
+      }
+    },
+    "resource": {
+      "object": {
+        "labels": {
+          "map": "string"
+        },
+        "name": "string",
+        "spec": {
+          "object": {
+            "boot_disk": {
+              "object": {
+                "image": {
+                  "object": {
+                    "name": "string",
+                    "platform": "bool"
+                  }
+                },
+                "keep": "bool",
+                "size_gib": "int",
+                "volume_type": "string"
+              }
+            },
+            "capabilities": {
+              "list": "string"
+            },
+            "disks": {
+              "list": {
+                "object": {
+                  "volume": "string"
+                }
+              }
+            },
+            "interfaces": {
+              "list": {
+                "object": {
+                  "network": "string"
+                }
+              }
+            },
+            "memory_mib": "int",
+            "power_state": "string",
+            "vcpus": "int"
+          }
+        }
+      }
+    }
+  },
+  "view": "limit/instance/1"
+}

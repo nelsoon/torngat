@@ -3,7 +3,7 @@
 //! An image is imported once, into a read-only, encrypted volume of the image's volume type. The
 //! operator publishes *platform* images that every project can use; a project can import its own.
 
-use std::net::Ipv6Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 
@@ -21,7 +21,7 @@ const STAGING_SUFFIX: &str = "-staging";
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ImageError {
     #[error(
-        "source.url must be an https:// URL of at most {MAX_URL_LEN} printable ASCII characters, with a host and no user name, password or fragment"
+        "source.url must be an https:// URL of at most {MAX_URL_LEN} printable ASCII characters, with a host and no user name, password or fragment; an IPv4 address is written a.b.c.d"
     )]
     Url,
     #[error("the checksum must be lowercase hex: 64 digits for sha256, 128 for sha512")]
@@ -106,6 +106,36 @@ fn is_host(host: &str) -> bool {
     !host.is_empty() && host.bytes().all(of_name)
 }
 
+/// Whether an image may be asked for at `url`, a [`valid_url`]: its host has no other spelling than
+/// those that [`host`] folds. An IPv4 address is written `a.b.c.d` (not `3221225991`, `0xc0.0.2.7`,
+/// which some readers take: what ends in a number is an address), and a name has one dot at its end
+/// at most. The node does not ask it: it looks at the address that a host leads to.
+fn has_plain_host(url: &str) -> bool {
+    let host = host_and_port(url).map_or("", |(host, _)| host);
+    let name = host.strip_suffix('.').unwrap_or(host);
+    let last = name.rsplit('.').next().unwrap_or_default();
+    let hex = last.strip_prefix("0x").or(last.strip_prefix("0X"));
+    let is_number = last.bytes().all(|b| b.is_ascii_digit())
+        || hex.is_some_and(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
+    !is_number || name.parse::<Ipv4Addr>().is_ok()
+}
+
+/// The host of `url`, a [`valid_url`], in one spelling of those that name it: small letters, no dot
+/// at the end, an IPv6 address in its short form and without its brackets, or as the IPv4 address
+/// that it stands for (`::ffff:a.b.c.d`). `None` for any other address: a part of it could be a
+/// user's name.
+pub(crate) fn host(url: &str) -> Option<String> {
+    if !valid_url(url) {
+        return None;
+    }
+    let (host, _) = host_and_port(url)?;
+    let address = host.strip_prefix('[').and_then(|h| h.strip_suffix(']'));
+    if let Some(address) = address.and_then(|a| a.parse::<Ipv6Addr>().ok()) {
+        return Some(address.to_canonical().to_string());
+    }
+    Some(host.strip_suffix('.').unwrap_or(host).to_ascii_lowercase())
+}
+
 /// Whether `url` can be the address of an identity provider's document: a [`valid_url`] whose host
 /// is alone or with port 443, so that no fetch is aimed at another service (the platform's own API
 /// among them).
@@ -125,7 +155,8 @@ pub struct ImageSpec {
 
 impl ImageSpec {
     pub fn validate(&self) -> Result<(), ImageError> {
-        if self.source.url.as_deref().is_some_and(|u| !valid_url(u)) {
+        let taken = |url: &str| valid_url(url) && has_plain_host(url);
+        if self.source.url.as_deref().is_some_and(|url| !taken(url)) {
             return Err(ImageError::Url);
         }
         self.source.checksum.validate()?;
@@ -290,6 +321,9 @@ mod tests {
             "https://CLOUD.example./x",
             "https://[::ffff:192.0.2.1]/x",
             "https://cloud.example/a:b@c/[x]?u=https://d:1",
+            "https://192.0.2.7./x",
+            "https://7.example/x",
+            "https://192.0.2.0xyz/x",
         ] {
             assert_eq!(spec(ok).validate(), Ok(()), "{ok}");
         }
@@ -312,6 +346,15 @@ mod tests {
             "https://[fe80::1%25eth0]/x",
             "https://cloud.example/\u{e9}",
             "HTTPS://cloud.example/x",
+            // 192.0.2.7 and a name, spelled otherwise.
+            "https://3221225991/x",
+            "https://0xc0.0.2.7/x",
+            "https://0300.0.2.7/x",
+            "https://192.0.519/x",
+            "https://192.0.2.0X7/x",
+            "https://192.0.2.0x/x",
+            "https://cloud.example../x",
+            "https://./x",
             &long,
         ] {
             assert_eq!(spec(bad).validate(), Err(ImageError::Url), "{bad}");

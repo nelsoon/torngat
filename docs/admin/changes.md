@@ -122,6 +122,13 @@ seconds after the update. It cannot be deleted. It is on the operators' API only
 itself, and the customers' API answers as if there were no such organization. A program that reads the list of organizations sees one more: leave it out of
 what you bill. See [Your own workloads](organizations.md#your-own-workloads).
 
+## An image's address names its host in one way
+
+An image whose `source.url` has an IPv4 address in another form than `a.b.c.d` (`https://3221225991/x`, `https://0xc0.0.2.7/x`),
+or a host name with more than one dot at its end, is refused. None could be downloaded before either, as no certificate is
+for such a name. An image that was made with one is still shown and can be deleted, and is not changed any more: delete it
+and make it again.
+
 ## Instances with claims are refused
 
 `claims` in the spec of an instance is refused, at a create and at a change: `claims are not available yet`. It was
