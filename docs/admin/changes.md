@@ -502,6 +502,7 @@ of its reads, lists, creates and changes:
   says otherwise, and after 366 at most.
 - An organization can have 256 accounts and 2,048 keys, an account 2 keys, ended ones among them: enough to put a
   new one in the old one's place, then remove the old one.
+- Under a [freeze](organizations.md#freeze-a-customer), a key can still be removed, and nothing else of an account changed.
 - One that cannot be read is in the list with `unreadable`. None of its keys works; delete it and make it again.
 
 ## The log names the administrator key that changed a node

@@ -11,6 +11,7 @@ use torngat_pki::admin::AdminFingerprint;
 
 use tokio::sync::oneshot;
 
+use super::freeze::LEVELS;
 use super::grants::parsed;
 use super::*;
 use crate::tenancy::race_tests::{Meanwhile, change_state};
@@ -623,6 +624,55 @@ async fn a_change_that_leaves_disabled_out_enables_no_account() {
     }
     assert_eq!(e.moved().await, before);
     assert!(e.accounts().await["app"].disabled);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Q754: an administrator of a frozen organization, and an administrator's key, take a key from an
+/// account at each level, also by a request that was let in before the freeze, and change nothing else
+/// of an account: they add no key, make, change or delete no account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frozen_customer_can_still_remove_an_account_s_key() {
+    let e = Env::new().await;
+    e.grant(&org(), "admin", "ann").await;
+    let account = format!("{ALL}/app");
+    let keys = format!("{account}/keys");
+    for (n, level) in (1_u8..).zip(LEVELS) {
+        e.new_account("app").await;
+        for (name, n) in [("ci", n), ("old", 10 + n)] {
+            e.new_key("app", name, n).await;
+        }
+        let was_let_in = (
+            "DELETE",
+            "/v1/orgs/acme/serviceAccounts/app/keys/ci",
+            json!({}),
+            "iam/orgs/acme/serviceaccounts/app",
+        );
+        let mut freeze = String::new();
+        let frozen = async || freeze = e.freeze_to(&org(), level).await;
+        let (status, body) = e.call_then(e.user("ann"), was_let_in, frozen).await;
+        assert_eq!(status, StatusCode::OK, "{level}: {body}");
+        e.keys_follow_their_accounts().await;
+
+        let before = e.store.export().await.unwrap();
+        for (method, uri, body) in [
+            ("POST", keys.clone(), key("new", 20 + n)),
+            ("PATCH", account.clone(), is_disabled(true)),
+            ("DELETE", account.clone(), json!({})),
+            ("POST", format!("{ALL}?service_account_id=new"), json!({})),
+        ] {
+            let by_ann = e.call(e.user("ann"), method, &uri, body.clone()).await;
+            let by_key = e.call(Roles::default(), method, &uri, body).await;
+            for (status, _, body) in [by_ann, by_key] {
+                assert_eq!(status, StatusCode::FORBIDDEN, "{level} {method}: {body}");
+                assert!(body.contains("FROZEN"), "{level} {method}: {body}");
+            }
+        }
+        assert_eq!(e.store.export().await.unwrap(), before, "{level}");
+        e.done("DELETE", &format!("{keys}/old"), json!({})).await;
+        assert!(e.accounts().await["app"].keys.is_empty(), "{level}");
+        e.lift(&freeze).await;
+        e.done("DELETE", &account, json!({})).await;
+    }
     e.store.shutdown().await.unwrap();
 }
 

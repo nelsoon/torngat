@@ -2047,7 +2047,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Delete,
         ACCOUNT_KEY,
         Writes,
-        organization(IamServiceAccountKeysDelete),
+        organization(IamServiceAccountKeysDelete).with_past_a_freeze(&[""]),
         service_accounts::delete_service_account_key,
     )
     .add(
@@ -2665,9 +2665,10 @@ mod tests {
     /// away and nothing else, but for the taking away of a role. Every read goes through.
     #[test]
     fn what_passes_a_freeze_known_answer() {
-        const KNOWN: [&str; 2] = [
+        const KNOWN: [&str; 3] = [
             "GET /v1/orgs/{org}/projects/{project}/images/{image}/upload",
             "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
+            "DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}",
         ];
         // Of no permission, so no class says it: the gate looks for no freeze there, and each of them
         // passes. A change that comes here is decided as one of `KNOWN`: the two that are here make a
