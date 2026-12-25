@@ -1330,11 +1330,7 @@ fn calls(t: &[Tok]) -> Vec<Vec<String>> {
         let Some(Tok::Ident(name)) = t.get(i) else {
             continue;
         };
-        let called = is_punct(t.get(i + 1), '(')
-            || (is_punct(t.get(i + 1), ':')
-                && is_punct(t.get(i + 2), ':')
-                && is_punct(t.get(i + 3), '<'));
-        if !called || is_punct(t.get(i + 1), ':') && !turbofish_call(t, i + 3) {
+        if !is_called(t, i + 1) {
             continue;
         }
         let mut path = vec![name.clone()];
@@ -1354,12 +1350,12 @@ fn calls(t: &[Tok]) -> Vec<Vec<String>> {
     out
 }
 
-/// The methods and associated functions called in `t` (`x.f(..)`, `Type::f(..)`), each with
+/// The methods and associated functions called in `t` (`x.f(..)`, `x.f::<T>(..)`, `Type::f(..)`), each with
 /// whether it is called on a constant of `consts` (`NETWORKS.create(..)`).
 fn method_calls(t: &[Tok], consts: &BTreeMap<String, BTreeSet<String>>) -> Vec<(String, bool)> {
     let mut out = Vec::new();
     for j in 2..t.len() {
-        let (Some(Tok::Ident(m)), true) = (t.get(j), is_punct(t.get(j + 1), '(')) else {
+        let (Some(Tok::Ident(m)), true) = (t.get(j), is_called(t, j + 1)) else {
             continue;
         };
         if is_punct(t.get(j - 1), '.') {
@@ -1374,6 +1370,15 @@ fn method_calls(t: &[Tok], consts: &BTreeMap<String, BTreeSet<String>>) -> Vec<(
         }
     }
     out
+}
+
+/// Whether the name before `at` is called there: `(..)`, or `::<T>(..)`.
+fn is_called(t: &[Tok], at: usize) -> bool {
+    is_punct(t.get(at), '(')
+        || (is_punct(t.get(at), ':')
+            && is_punct(t.get(at + 1), ':')
+            && is_punct(t.get(at + 2), '<')
+            && turbofish_call(t, at + 2))
 }
 
 /// Whether the `<` at `open` closes and a `(` follows.
@@ -3352,6 +3357,14 @@ fn the_scan_sees_what_it_must() {
             vec!["crate".into(), "a".into(), "b".into()],
             vec!["g".into()],
         ]
+    );
+    // Methods: plain and turbofish, on a constant or not.
+    let t = lex("fn f() { VOLUMES.update::<View, _>(&st, n); x.put(k); K::at(1); x.len; }");
+    let consts = BTreeMap::from([("VOLUMES".to_string(), BTreeSet::new())]);
+    let called = [("update", true), ("put", false), ("at", false)];
+    assert_eq!(
+        method_calls(&t, &consts),
+        called.map(|(m, on)| (m.to_string(), on))
     );
     // Makers: by what they return.
     let t = lex(
