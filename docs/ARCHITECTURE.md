@@ -830,6 +830,10 @@ Only the API writes a type's record; the controller's passes read it, whether it
   of a formula before any parser, and `api/src/custom_limit/views.rs` the fields that a formula reads, a numbered view
   for each kind (`limit/instance/1`). The program that will run the formulas knows the fields and their types from
   `formulas/views/*.json`, which a test of `api/` makes from the types and compares. No route takes a custom limit yet.
+  `crates/formula-client` is how the API will ask that program: over a local socket, version 1 of a protocol of ours
+  (four bytes of length, a JSON body of at most 192 KiB), at most four requests at once and 250 ms for each. One that
+  was sent is followed to its end also when its caller is gone. Whatever is not an answer in the protocol fails every
+  formula of the request, and only a clear `true` passes.
 
   `GET /v1/roles` and `GET /v1/roles/{role}` (`crates/apiserver/src/roles.rs`) answer the predefined roles from
   the catalogue, the same for every caller; nothing is read.

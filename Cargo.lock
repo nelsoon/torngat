@@ -3518,6 +3518,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "torngat-formula-client"
+version = "2026.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "torngat-api",
+]
+
+[[package]]
 name = "torngat-hostupdate"
 version = "2026.1.0"
 dependencies = [

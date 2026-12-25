@@ -1,0 +1,205 @@
+//! The messages, version 1. A change of one raises [`PROTOCOL`].
+
+use std::collections::BTreeSet;
+
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use serde_json::value::RawValue;
+use torngat_api::custom_limit::views::declaration;
+use torngat_api::custom_limit::{LimitedKind, MAX_PER_KIND};
+
+/// The version this release speaks, and the only one it takes.
+pub const PROTOCOL: u32 = 1;
+/// Most formulas of one request.
+pub const MAX_FORMULAS: usize = MAX_PER_KIND;
+/// Largest input of a request, as JSON, in bytes.
+pub const MAX_INPUT: usize = 128 * 1024;
+/// Longest name that a program gives itself.
+const MAX_IMPLEMENTATION_LEN: usize = 64;
+
+/// The first message of each side.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hello {
+    pub protocol: u32,
+    /// The views it knows (`limit/instance/1`).
+    pub views: Vec<String>,
+    /// Which program and version it is: what a formula was checked with. For the operator, never for
+    /// a customer.
+    pub implementation: String,
+}
+
+impl Hello {
+    /// Whether formulas on every view of this release can be asked of the program that says this.
+    pub(crate) fn serves_all(&self) -> bool {
+        let name = &self.implementation;
+        self.protocol == PROTOCOL
+            && LimitedKind::ALL
+                .iter()
+                .all(|k| self.views.iter().any(|v| v == k.view()))
+            && (1..=MAX_IMPLEMENTATION_LEN).contains(&name.len())
+            && name.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Op {
+    /// Parse, check the types against the view and the allowed part of the language. Runs nothing.
+    Check,
+    /// Run on an input.
+    Evaluate,
+}
+
+#[derive(Debug, Serialize)]
+pub struct Request<'a> {
+    pub id: u64,
+    pub op: Op,
+    /// The view that the formulas are written for.
+    pub env: &'a str,
+    pub formulas: &'a [&'a str],
+    /// For [`Op::Evaluate`] alone.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<&'a RawValue>,
+}
+
+/// One result for each formula, in their order.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Answer<T> {
+    pub id: u64,
+    pub results: Vec<T>,
+}
+
+/// Why a formula has no answer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Reason {
+    /// It is no CEL.
+    Syntax,
+    /// It names something that its view does not have.
+    UnknownName,
+    /// Two types that do not go together, or its result is not true or false.
+    Type,
+    /// A part of CEL that is not allowed here.
+    NotAllowed,
+    /// Too deep or too long once parsed.
+    TooComplex,
+    /// It read a key that the map does not have.
+    MissingKey,
+    /// An overflow, or a division by zero.
+    Arithmetic,
+    /// It passed the bound of its cost or its time.
+    TooSlow,
+    /// Another error when it ran.
+    Other,
+}
+
+/// A formula without an answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Failed {
+    #[serde(rename = "failed")]
+    pub reason: Reason,
+    /// Where in the formula, in characters from its start, when it is known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Truth {
+    pub value: bool,
+}
+
+/// What a formula gave.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Evaluated {
+    Truth(Truth),
+    Failed(Failed),
+}
+
+impl Evaluated {
+    /// Only a clear `true`.
+    pub fn passes(&self) -> bool {
+        matches!(self, Self::Truth(Truth { value: true }))
+    }
+}
+
+/// What a formula that can be kept is like.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Measured {
+    /// The fields it reads ([`names`]).
+    pub names: Vec<String>,
+    /// Of the parsed formula.
+    pub depth: u32,
+    pub nodes: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Checked {
+    Measured(Measured),
+    Failed(Failed),
+}
+
+/// A result, against the formula it is said to be of, for a limit on `kind`.
+pub(crate) trait Of {
+    fn can_be_of(&self, formula: &str, kind: LimitedKind) -> bool;
+}
+
+impl Of for Failed {
+    fn can_be_of(&self, formula: &str, _: LimitedKind) -> bool {
+        self.at
+            .is_none_or(|at| at as usize <= formula.chars().count())
+    }
+}
+
+impl Of for Evaluated {
+    fn can_be_of(&self, formula: &str, kind: LimitedKind) -> bool {
+        match self {
+            Self::Truth(_) => true,
+            Self::Failed(f) => f.can_be_of(formula, kind),
+        }
+    }
+}
+
+impl Of for Checked {
+    /// Every name is of a field of the view, once.
+    fn can_be_of(&self, formula: &str, kind: LimitedKind) -> bool {
+        match self {
+            Self::Measured(m) => {
+                let mut fields = names(kind);
+                m.names.iter().all(|n| fields.remove(n))
+            }
+            Self::Failed(f) => f.can_be_of(formula, kind),
+        }
+    }
+}
+
+/// The names that a formula on `kind` can be said to read: every field of the view and every object
+/// in it (`resource`, `resource.spec`, `resource.spec.disks`). What is in a list or a map goes by
+/// the name of the list or the map.
+pub fn names(kind: LimitedKind) -> BTreeSet<String> {
+    fn under(fields: &Value, at: &str, all: &mut BTreeSet<String>) {
+        for (name, declared) in fields.as_object().into_iter().flatten() {
+            let name = format!("{at}{name}");
+            under(&declared["object"], &format!("{name}."), all);
+            all.insert(name);
+        }
+    }
+    let mut all = BTreeSet::new();
+    under(&declaration(kind)["fields"], "", &mut all);
+    all
+}
+
+/// A message, only as this version writes it: no other field, none left out or twice, no part as an
+/// array of its fields. The error is not kept, as it can repeat what was sent.
+pub(crate) fn decode<T: DeserializeOwned + Serialize>(body: &[u8]) -> Option<T> {
+    let read: T = serde_json::from_slice(body).ok()?;
+    let as_is: Value = serde_json::from_slice(body).ok()?;
+    (serde_json::to_value(&read).ok()? == as_is).then_some(read)
+}
