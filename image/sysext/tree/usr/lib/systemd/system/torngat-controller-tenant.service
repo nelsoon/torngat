@@ -1,10 +1,9 @@
 [Unit]
 # The customers' API in a process of its own (#571): what reads customers' requests holds no link to
-# a node and no operation of an administrator. It serves no customer yet: the serving program does.
-# Started and stopped by systemd with the controller program (its unit's Wants= starts this one,
-# PartOf= below stops and restarts it): no [Install] section, nothing enables it, and the agent never
-# names it.
-Description=Torngat customers' program (serves no customer yet)
+# a node and no operation of an administrator. Started and stopped by systemd with the controller
+# program (its unit's Wants= starts this one, PartOf= below stops and restarts it): no [Install]
+# section, nothing enables it, and the agent never names it.
+Description=Torngat customers' API
 Documentation=https://github.com/nelsoon/torngat
 # After=: started after the controller and the serving program, so stopped before them; at the same
 # time as the scheduling program, neither waiting for the other
@@ -13,35 +12,38 @@ Documentation=https://github.com/nelsoon/torngat
 After=torngat-controller.service torngat-controller-serve.service network-online.target systemd-sysext.service
 PartOf=torngat-controller.service
 # It lives as long as one run of the controller program and ends with a failure when that run
-# does: started again every 2 s (RestartSec=), never given up on but without its user (below).
+# does: started again every 2 s (RestartSec=), never given up on, whatever its status.
 StartLimitIntervalSec=0
+# Not started on a host image from before its user, which every try would fail on (217/USER): the
+# controller program's root step makes this directory for that user's group, so it is there exactly
+# when the user is. The controller program's log says what to do; looked at again at that program's
+# next start, so at the latest when the node starts from the new image.
+ConditionPathExists=/run/torngat-controller/tenant
 
 [Service]
 # Never root: the program refuses to start as root. The user is made by sysusers.d, in the host
-# image: on one from before it this unit alone fails (status 217/USER) and is not started again
-# (RestartPreventExitStatus= below) before the controller program's next start, so at the latest
-# when the node starts from the new image. The controller program's log says what to do.
+# image (ConditionPathExists= above).
 User=torngat-tenant
 Group=torngat-tenant
 # Its directory, its own: the customers' API's key and certificate (tls/) and image uploads
-# (uploads/), once customers' requests come here.
+# (uploads/).
 StateDirectory=torngat-controller-tenant
 StateDirectoryMode=0700
 ExecStart=/usr/bin/torngatd tenant
 Restart=on-failure
-RestartPreventExitStatus=217
 RestartSec=2s
 # Within the scheduling program's, beside which it stops.
 TimeoutStopSec=8s
 # The first of the controller's programs to be killed when the machine is short of memory: it is the
 # one whose load customers decide, and only this score decides that between units. Its share of the
-# processor and its number of tasks are bounded; its memory is not yet (#571: measured by a load run
-# before customers use it).
+# processor and its number of tasks are bounded; its memory is not yet (#571: the limit comes from a
+# load run).
 OOMScoreAdjust=300
 CPUWeight=100
 TasksMax=1024
 LimitCORE=0
-# Open files (soft and hard), as the serving program's: for its listeners and connections to come.
+# Open files (soft and hard), as the serving program's: 256 TLS handshakes and 1024 connections on
+# each of its two listeners.
 LimitNOFILE=65536
 MemorySwapMax=0
 UMask=0077

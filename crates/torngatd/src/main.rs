@@ -17,8 +17,8 @@
 //!
 //! State directory layout. The root is 0711 (others may traverse, not list: the unprivileged QEMU
 //! user must reach `instances/`); everything secret is in 0700 directories as 0600 files. The
-//! controller program's part (`pki` to `member` below) is in a directory of its own, and so is the
-//! serving program's (`tls`, `uploads`):
+//! controller program's part (`pki` to `member` below) is in a directory of its own, and so are the
+//! serving program's and the customers' program's (a `tls` and an `uploads` in each):
 //! ```text
 //! node.json           role, node name, controller address, membership of the store (written last:
 //!                     marks setup done)
@@ -29,9 +29,10 @@
 //! store/              replicated store, and its cluster uid (`cluster`) — members of the store only
 //! member/             peer.pem, a non-voting member's peer certificate — those members only
 //! instances/          workload runtime state
-//! tls/                controller.pem, api.pem, platform-api.pem (chains) and their keys — the
-//!                     serving program's
-//! uploads/            image uploads — the serving program's
+//! tls/                controller.pem, platform-api.pem (chains) and their keys — the serving
+//!                     program's; api.pem and its key — the customers' program's
+//! uploads/            image uploads: the platform's — the serving program's; projects' — the
+//!                     customers' program's
 //! ```
 
 use std::collections::BTreeMap;
@@ -104,10 +105,15 @@ fn parse_loopback(s: &str) -> Result<SocketAddr, String> {
     Ok(addr)
 }
 
-/// Where the API's network listener goes: as given, or by default on the control endpoint's
-/// address (the same reachability as the endpoints nodes use) at [`API_TLS_PORT`].
-fn api_tls_addr(flag: Option<SocketAddr>, control: SocketAddr) -> SocketAddr {
-    flag.unwrap_or(SocketAddr::new(control.ip(), API_TLS_PORT))
+/// Refuses a flag of the customers' listeners given to `serve`, which had them before #571: an
+/// address that an operator chose must not silently stop being used.
+fn moved_to_tenant(_: &str) -> Result<std::convert::Infallible, String> {
+    Err(
+        "the customers' API has a program of its own: give --api and --api-tls to `torngatd \
+         tenant`, in a drop-in of torngat-controller-tenant.service, and take them out of the one \
+         of torngat-controller-serve.service"
+            .into(),
+    )
 }
 
 /// What `run` logs when the customers' API's network listener, at `api_tls`, is not where the other
@@ -147,22 +153,6 @@ fn off_the_leader_s_address(
              controllers send its callers when this one leads: with several controllers, \
              listen on this controller's peer address at port {port} ({flag} {want}), or \
              requests sent on to it fail"
-        )
-    })
-}
-
-/// What `run` logs when the customers' API and the operators' API answer on one network address
-/// (Q573 a): `platform` is the operators' listener's.
-fn shared_address_warning(api_tls: SocketAddr, platform: SocketAddr) -> Option<String> {
-    let at = |a: SocketAddr| SocketAddr::new(a.ip(), 0);
-    let (customers, operators) = (at(api_tls), at(platform));
-    (covers(customers, operators) || covers(operators, customers)).then(|| {
-        format!(
-            "the customers' API ({api_tls}) and the operators' API ({platform}) answer on one \
-             network address: only their ports, names and keys keep them apart. With one controller \
-             and a management network, give each its own (--api-tls, --platform-api-tls); with \
-             several, both must stay on this controller's peer address, where the others send \
-             their callers"
         )
     })
 }
@@ -454,10 +444,10 @@ enum Cmd {
         /// a child, and serves the socket beside --data.
         #[arg(long, hide = true, conflicts_with = "controller_child")]
         controller_external: bool,
-        /// With --controller-child only: the program's --api.
+        /// With --controller-child only: the customers' program's --api.
         #[arg(long, value_parser = parse_loopback, requires = "controller_child", hide = true)]
         api: Option<SocketAddr>,
-        /// With --controller-child only: the program's --api-tls.
+        /// With --controller-child only: the customers' program's --api-tls.
         #[arg(long, value_name = "ADDR", requires = "controller_child", hide = true)]
         api_tls: Option<SocketAddr>,
         /// With --controller-child only: the program's --platform-api.
@@ -503,24 +493,21 @@ enum Cmd {
         #[arg(long, value_name = "DIR", hide = true)]
         seam_dir: Option<PathBuf>,
     },
-    /// The serving program (#144 S2-6e): the API, the control and join endpoints of a controller,
-    /// or the API of a member of the store that does not run the controller's services. Run by
-    /// `torngat-controller-serve.service` as the user torngat-serving, never as root; it asks the
-    /// controller program over its sockets, and opens nothing until that one answers.
+    /// The serving program (#144 S2-6e): the operators' API, the control and join endpoints of a
+    /// controller, or the operators' API of a member of the store that does not run the controller's
+    /// services. Run by `torngat-controller-serve.service` as the user torngat-serving, never as
+    /// root; it asks the controller program over its sockets, and opens nothing until that one
+    /// answers.
     Serve {
-        /// Its state directory: its server keys and certificates, image uploads.
+        /// Its state directory: its server keys and certificates, the platform's image uploads.
         #[arg(long, default_value = "/var/lib/torngat-controller-serve")]
         data: PathBuf,
-        /// The customers' API's listener on this machine (`/v1/orgs/...`), with TLS: a loopback
-        /// address only, with no limit on refused requests.
-        #[arg(long, default_value = "127.0.0.1:8080", value_parser = parse_loopback)]
-        api: SocketAddr,
-        /// The customers' API's listener for clients on other machines, with TLS; it cannot be
-        /// turned off.
-        /// Default: the control endpoint's address, port 8443. Both listeners present
-        /// `tls/api.pem`, from the cluster CA, for `api.torngat` (made at start if missing).
-        #[arg(long, value_name = "ADDR")]
-        api_tls: Option<SocketAddr>,
+        /// Moved to `torngatd tenant`: refused here.
+        #[arg(long, hide = true, value_parser = moved_to_tenant)]
+        api: Option<std::convert::Infallible>,
+        /// Moved to `torngatd tenant`: refused here.
+        #[arg(long, hide = true, value_parser = moved_to_tenant)]
+        api_tls: Option<std::convert::Infallible>,
         /// The operators' API's listener on this machine (`/v1/platform/...`), with TLS: a loopback
         /// address only, with no limit on refused requests.
         #[arg(long, default_value = "127.0.0.1:8081", value_parser = parse_loopback)]
@@ -558,13 +545,22 @@ enum Cmd {
         seam_dir: Option<PathBuf>,
     },
     /// The customers' program (#571): the customers' API in a process of its own, on a controller.
-    /// It serves nothing yet: the serving program does. Run by `torngat-controller-tenant.service`
-    /// as the user torngat-tenant, never as root; it asks the controller program over its socket,
-    /// and opens nothing until that one answers.
+    /// Run by `torngat-controller-tenant.service` as the user torngat-tenant, never as root; it asks
+    /// the controller program over its socket, and opens nothing until that one answers.
     Tenant {
         /// Its state directory: its server key and certificate, image uploads.
         #[arg(long, default_value = tenant::DATA)]
         data: PathBuf,
+        /// The customers' API's listener on this machine (`/v1/orgs/...`), with TLS: a loopback
+        /// address only, with no limit on refused requests.
+        #[arg(long, default_value = "127.0.0.1:8080", value_parser = parse_loopback)]
+        api: SocketAddr,
+        /// The customers' API's listener for clients on other machines, with TLS; it cannot be
+        /// turned off. Both listeners present `tls/api.pem`, from the cluster CA, for `api.torngat`
+        /// (made at start if missing).
+        #[arg(long, value_name = "ADDR",
+              default_value_t = SocketAddr::from(([0, 0, 0, 0], API_TLS_PORT)))]
+        api_tls: SocketAddr,
         /// Ends when its standard input closes (the agent that started it as a child is gone).
         #[arg(long, hide = true)]
         with_parent: bool,
@@ -1981,14 +1977,12 @@ fn child_flags(
     flags
 }
 
-/// Where the serving program listens ([`serve`]): the customers' API (`api`, `api_tls`), the
-/// operators' (`platform_api`, `platform_api_tls`; no network one given: this member's peer
-/// address, [`platform_address`]) and the nodes' endpoints; on a member that does not run the
-/// controller's services, the operators' two only.
+/// Where the serving program listens ([`serve`]): the operators' API (`platform_api`,
+/// `platform_api_tls`; no network one given: this member's peer address, [`platform_address`]) and
+/// the nodes' endpoints; on a member that does not run the controller's services, the operators'
+/// two only.
 #[derive(Clone, Copy)]
 struct Addresses {
-    api: SocketAddr,
-    api_tls: SocketAddr,
     platform_api: SocketAddr,
     platform_api_tls: Option<SocketAddr>,
     control: SocketAddr,
@@ -3616,8 +3610,8 @@ async fn main_async() -> Res<()> {
         }
         Cmd::Serve {
             data,
-            api,
-            api_tls,
+            api: _,
+            api_tls: _,
             platform_api,
             platform_api_tls,
             control,
@@ -3626,8 +3620,6 @@ async fn main_async() -> Res<()> {
             seam_dir,
         } => {
             let at = Addresses {
-                api,
-                api_tls: api_tls_addr(api_tls, control),
                 platform_api,
                 platform_api_tls,
                 control,
@@ -3655,11 +3647,15 @@ async fn main_async() -> Res<()> {
         Cmd::ServeWipe { data } => serve_wipe::wipe(&data),
         Cmd::Tenant {
             data,
+            api,
+            api_tls,
             with_parent,
             seam_dir,
         } => {
             tenant::tenant(tenant::Args {
                 data,
+                api,
+                api_tls,
                 with_parent,
                 seam_dir,
             })
@@ -4809,32 +4805,25 @@ mod tests {
         assert!(torngat_controller::STOP_GRACE + store < STOP_LIMIT);
     }
 
-    /// `torngatd serve ARGS`'s API listeners, or the parse error.
+    /// `torngatd tenant ARGS`'s listeners, the customers' API's, or the parse error.
     fn api_listeners(args: &[&str]) -> Result<(SocketAddr, SocketAddr), String> {
-        let cli = Cli::try_parse_from(["torngatd", "serve"].iter().chain(args))
+        let cli = Cli::try_parse_from(["torngatd", "tenant"].iter().chain(args))
             .map_err(|e| e.to_string())?;
-        let Cmd::Serve {
-            api,
-            api_tls,
-            control,
-            ..
-        } = cli.cmd
-        else {
+        let Cmd::Tenant { api, api_tls, .. } = cli.cmd else {
             unreachable!()
         };
-        Ok((api, api_tls_addr(api_tls, control)))
+        Ok((api, api_tls))
     }
 
+    /// The network listener's default is every address (it followed `serve --control` while the
+    /// serving program had it, #571).
     #[test]
-    fn the_api_listens_with_tls_by_default_where_the_control_endpoint_does() {
+    fn the_api_listens_with_tls_by_default_on_the_network() {
         let addr = |s: &str| s.parse::<SocketAddr>().unwrap();
         let lo = addr("127.0.0.1:8080");
         // As the unit runs it: no flag.
         assert_eq!(api_listeners(&[]), Ok((lo, addr("0.0.0.0:8443"))));
-        assert_eq!(
-            api_listeners(&["--control", "192.0.2.10:7443"]),
-            Ok((lo, addr("192.0.2.10:8443")))
-        );
+        assert!(api_listeners(&["--control", "192.0.2.10:7443"]).is_err());
         assert_eq!(
             api_listeners(&["--api-tls", "[fd00::1]:9443"]),
             Ok((lo, addr("[fd00::1]:9443")))
@@ -4845,13 +4834,46 @@ mod tests {
         }
     }
 
-    /// `torngatd serve` has no flag that serves the API without TLS: its flags are these, the
-    /// addresses of four listeners among them, all with TLS. A flag added is looked at here.
+    /// #571: a drop-in from before the customers' API had a program of its own does not lose the
+    /// address its operator chose without a word: `serve` refuses the flag, whatever its value, and
+    /// says where it goes. Neither flag is shown by its `--help`.
+    #[test]
+    fn a_flag_of_the_customers_listeners_stops_the_serving_program_with_its_new_place() {
+        for flag in tenant::FLAGS {
+            for value in ["192.0.2.10:8443", "127.0.0.1:8080", "x"] {
+                let given = Cli::try_parse_from(["torngatd", "serve", flag, value]);
+                let e = given.err().expect(flag).to_string();
+                for says in [flag, "torngat-controller-tenant.service", "drop-in"] {
+                    assert!(e.contains(says), "{flag} {value}: {e}");
+                }
+            }
+        }
+        let cli = <Cli as clap::CommandFactory>::command();
+        let serve = cli.find_subcommand("serve").unwrap();
+        let moved = serve
+            .get_arguments()
+            .filter(|a| tenant::FLAGS.contains(&&*format!("--{}", a.get_long().unwrap())));
+        assert_eq!(moved.filter(|a| a.is_hide_set()).count(), 2);
+    }
+
+    /// `torngatd serve` and `torngatd tenant` have no flag that serves an API without TLS: their
+    /// flags are these, the addresses of their listeners among them, all with TLS (`serve` refuses
+    /// `--api` and `--api-tls`). A flag added is looked at here.
     #[test]
     fn serve_has_no_flag_for_an_api_without_tls() {
         let cli = <Cli as clap::CommandFactory>::command();
-        let serve = cli.find_subcommand("serve").unwrap();
-        let flags: Vec<&str> = serve.get_arguments().map(|a| a.get_id().as_str()).collect();
+        let flags = |program| -> Vec<&str> {
+            let program = cli.find_subcommand(program).unwrap();
+            program
+                .get_arguments()
+                .map(|a| a.get_id().as_str())
+                .collect()
+        };
+        assert_eq!(
+            flags("tenant"),
+            ["data", "api", "api_tls", "with_parent", "seam_dir"]
+        );
+        let flags = flags("serve");
         let want = [
             "data",
             "api",
@@ -4909,19 +4931,10 @@ mod tests {
         assert_eq!(platform_api_tls_warning(addr("127.0.0.1:1"), None), None);
     }
 
-    /// #571, Q573 a: `serve` says at its start when customers and operators reach it on one network
-    /// address, which the defaults do; not when each has its own.
+    /// #571, Q573 a: the operators' network address, where none is given: the peer address at 8444.
     #[test]
-    fn a_network_address_shared_by_customers_and_operators_is_warned_about() {
+    fn the_operators_network_address_is_the_peer_address_by_default() {
         let addr = |s: &str| s.parse::<SocketAddr>().unwrap();
-        let shared = |api, platform| shared_address_warning(addr(api), addr(platform)).is_some();
-        assert!(shared("0.0.0.0:8443", "192.0.2.10:8444"));
-        assert!(shared("[::]:8443", "192.0.2.10:8444"));
-        assert!(shared("192.0.2.10:8443", "192.0.2.10:8444"));
-        assert!(shared("192.0.2.10:8443", "0.0.0.0:8444"));
-        assert!(!shared("198.51.100.7:8443", "192.0.2.10:8444"));
-        assert!(!shared("0.0.0.0:8443", "[fd00::1]:8444"));
-        // The operators' network address, where none is given: the peer address at 8444.
         assert_eq!(
             platform_address(addr("[fd00::1]:7445")),
             addr("[fd00::1]:8444")
@@ -5568,9 +5581,18 @@ mod tests {
         let follow = item(&code, "\nasync fn follow(");
         assert!(follow.contains("torngat_members::leader::follow_leader(current, every)"));
         assert!(follow.contains("torngat_members::leader::FOLLOW_EVERY"));
-        // Nowhere else: one recorder per member.
+        // Nowhere else: one recorder for each program's `Current`.
         assert_eq!(code.matches("follow_leader(").count(), 1);
         let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        // The customers' program's (#571), for its API's.
+        let tenant = std::fs::read_to_string(src.join("tenant.rs")).unwrap();
+        let services = item(code_of(&tenant), "\nasync fn services(");
+        let at = |s: &str| services.find(s).expect(s);
+        let source = at("current.read_from(Arc::new(client.clone()));");
+        let shown = at("current: current.clone(),");
+        let recorded = at("follow_leader(followed, FOLLOW_EVERY).await;");
+        assert!(source < shown && shown < recorded);
+        assert!(services.contains("let followed = current.clone();"));
         for f in ["main.rs", "member.rs", "standby_api.rs"] {
             let text = std::fs::read_to_string(src.join(f)).unwrap();
             assert_eq!(code_of(&text).matches("follow_leader(").count(), 0, "{f}");
@@ -5719,28 +5741,41 @@ mod tests {
     /// `Server.Certificate` on the controller's own handle (`ctl.seam`, which `with_ca` gave the
     /// operations), at load and at the hourly check, and gives neither load the CA. Since #144
     /// S2-6e the serving program does, on its client's handle, with the CA's certificate `Describe`
-    /// gave. A scan of the source, so a signal (the certificates themselves: `certs.rs`'s tests).
+    /// gave; since #571 the customers' program does so for the customers' API's, before anything of
+    /// its own listens. A scan of the source, so a signal (the certificates themselves: `certs.rs`'s
+    /// tests).
     #[test]
     fn start_services_asks_its_server_certificates_on_the_controller_s_handle() {
+        let load = |role| {
+            format!(
+                "certs::ServerCert::load_or_issue(&tls, ServerRole::{role}, &asker, now).await?"
+            )
+        };
+        let asks = "let asker = certs::Asker::on_handle(seam.clone(), ca_der.clone());";
         let code = serve_code();
         let services = item(&code, "\nasync fn services(");
         let at = |s: &str| services.find(s).expect(s);
         assert!(services.contains("client.ca_certificate_pem()"));
-        let asker = at("let asker = certs::Asker::on_handle(seam.clone(), ca_der.clone());");
-        let loads = [
-            at(
-                "certs::ServerCert::load_or_issue(&tls, ServerRole::Controller, &asker, now).await?",
-            ),
-            at("certs::ServerCert::load_or_issue(&tls, ServerRole::Api, &asker, now).await?"),
-            at("certs::ServerCert::load_or_issue(&tls, ServerRole::Platform, &asker, now).await?"),
-        ];
+        let asker = at(asks);
+        let loads = [at(&load("Controller")), at(&load("Platform"))];
         assert!(loads.iter().all(|l| asker < *l));
-        assert_eq!(services.matches("load_or_issue(").count(), 3);
+        assert_eq!(services.matches("load_or_issue(").count(), 2);
+        let text =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tenant.rs"))
+                .unwrap();
+        let customers = item(code_of(&text), "\nasync fn services(");
+        let its = |s: &str| customers.find(s).expect(s);
+        assert!(customers.contains("client.ca_certificate_pem()"));
+        assert!(its(asks) < its(&load("Api")));
+        assert_eq!(customers.matches("load_or_issue(").count(), 1);
+        assert_eq!(customers.matches("Asker::").count(), 1);
+        for opened in ["bind_uploads(", "api_listeners((a.api, a.api_tls),"] {
+            assert!(its(&load("Api")) < its(opened), "{opened}");
+        }
         // S6-N3: it says that it serves only with its pairs loaded and its listeners open (the
         // operators' are kept up beside: one that cannot open holds nothing back).
         let says = at("client.report_serving(");
         for opened in [
-            at("api_listeners((at.api, at.api_tls),"),
             at("torngat_controller::tls::listen(at.control,"),
             at("torngat_controller::tls::listen(at.join,"),
         ] {
@@ -5781,8 +5816,9 @@ mod tests {
     /// #443 (S1, owner's decisions Q375 a, Q378 a): a controller removes the uploads' temporary
     /// files before the API's listeners are made, and runs the clean-up of its uploads once its
     /// `Current` has a source, at the period stated to operators, as a task whose end ends the
-    /// services. Since #144 S2-6e the serving program does all of it. A scan of the source, so a
-    /// signal: the clean-up itself is tested in the controller.
+    /// services. Since #144 S2-6e the serving program does all of it, and since #571 the customers'
+    /// program for projects' images. A scan of the source, so a signal: the clean-up itself is
+    /// tested in the controller.
     #[test]
     fn start_services_cleans_up_the_uploads() {
         let code = serve_code();
@@ -5793,9 +5829,19 @@ mod tests {
         let at = |s: &str| services.find(s).expect(s);
         let temporary = at("let uploads = uploads(data).await?;");
         let source = at("current.read_from(");
-        let listeners = at("api_listeners(");
+        let listeners = at("standby_api::serve(");
         let runs = at("torngat_controller::uploads::run(swept, uploads, every).await;");
         assert!(temporary < listeners && source < runs && listeners < runs);
+        let text =
+            std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tenant.rs"))
+                .unwrap();
+        let customers = item(code_of(&text), "\nasync fn services(");
+        let its = |s: &str| customers.find(s).expect(s);
+        let temporary = its("let uploads = crate::serve::uploads(&a.data).await?;");
+        let (source, listeners) = (its("current.read_from("), its("api_listeners("));
+        let runs = its("run_for_projects(seam, current, uploads, UPLOADS_EVERY).await;");
+        assert!(temporary < listeners && source < runs && listeners < runs);
+        its("\"upload clean-up stopped\"");
         assert!(services.contains("let every = torngat_controller::uploads::UPLOADS_EVERY;"));
         assert!(
             services.contains("\"upload clean-up stopped\""),

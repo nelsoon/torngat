@@ -86,9 +86,7 @@ fn the_customers_unit_runs_it_as_its_own_user_with_its_own_directory_only() {
         ("PrivateIPC", "yes"),
         ("ExecStart", "/usr/bin/torngatd tenant"),
         ("ReadWritePaths", "-/run/torngat-controller/uploads-tenant"),
-        // Restarted after each failure, never given up on, but while its user is missing: only a new
-        // host image, so a new start of the node, brings it.
-        ("RestartPreventExitStatus", "217"),
+        // Restarted after each failure, whatever its status, and never given up on.
         ("Restart", "on-failure"),
         ("RestartSec", "2s"),
         ("StartLimitIntervalSec", "0"),
@@ -146,11 +144,36 @@ fn the_customers_unit_runs_it_as_its_own_user_with_its_own_directory_only() {
     }
 }
 
+/// #571 (P4, D3): on a host image without its user the customers' program is not started, so it does
+/// not fail and is not tried again every 2 s: its unit waits for the directory that the controller
+/// program's root step makes for that user's group, which cannot be made without it (seen on systemd
+/// 257). With the user no failure is the last one, one that ends with 217 as the others.
+#[test]
+fn the_customers_unit_is_not_started_without_its_user_and_else_always_started_again() {
+    let dir = format!("{SEAM_DIR}/{TENANT}");
+    assert_eq!(values(UNIT, "ConditionPathExists"), [&dir]);
+    let steps = values(unit!("torngat-controller"), "ExecStartPre");
+    let made: Vec<_> = steps.iter().filter(|s| s.ends_with(&dir)).collect();
+    // "-": without the user the step fails and the controller program starts all the same.
+    let step =
+        format!("-+/usr/bin/install -d -m 2750 -o torngat-controller -g {TENANT_USER} {dir}");
+    assert_eq!(made, [&step]);
+    assert!(words(UNIT, "After").contains("torngat-controller.service"));
+    for no in ["RestartPreventExitStatus", "SuccessExitStatus"] {
+        assert!(values(UNIT, no).is_empty(), "{no}");
+    }
+    // The one condition: nothing else keeps it from starting.
+    let mut other = settings(UNIT).into_iter().map(|(k, _)| k);
+    assert!(!other.any(
+        |k| k.starts_with("Assert") || k.starts_with("Condition") && k != "ConditionPathExists"
+    ));
+}
+
 /// #571 (plan 8.3, 16): when the machine is short of memory only `OOMScoreAdjust=` decides between
 /// units, so the customers' program goes first and the controller program last. The serving program
-/// has no score of its own while customers' requests are held in it: what they make it hold must not
-/// outlive the instances or the agent. Of the processor the customers' program is given half of the
-/// serving program's share. Its memory is not bounded yet: it serves nobody.
+/// outlives the instances, as the scheduling program: it holds no customer's request. Of the
+/// processor the customers' program is given half of the serving program's share. Its memory is not
+/// bounded yet: the limit comes from a load run.
 #[test]
 fn the_customers_unit_is_bounded_and_killed_first() {
     let number = |unit, key| values(unit, key)[0].parse::<i32>().unwrap();
@@ -164,7 +187,7 @@ fn the_customers_unit_is_bounded_and_killed_first() {
     assert_eq!(others.map(|u| number(u, "CPUWeight")), [400, 200, 100]);
     assert_eq!(values(UNIT, "OOMScoreAdjust"), ["300"]);
     let scores = others.map(|u| values(u, "OOMScoreAdjust"));
-    assert_eq!(scores, [vec!["-900"], vec![], vec!["-500"]]);
+    assert_eq!(scores, [["-900"], ["-500"], ["-500"]]);
     assert!(!UNIT.lines().any(|l| l.starts_with("Memory")
         && !l.starts_with("MemorySwapMax=")
         && !l.starts_with("MemoryDenyWriteExecute=")));

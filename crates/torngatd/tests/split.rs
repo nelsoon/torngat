@@ -222,6 +222,17 @@ impl Program {
     }
 }
 
+/// The two listeners of a side of the API, each with the name its certificate has.
+type Listeners<'a> = [(&'a String, &'static str); 2];
+
+/// What starts a program that has a side of the API, with that side's listeners.
+type OfSide<'a> = (fn(&Node) -> Running, Listeners<'a>);
+
+/// Whether both of `apis` accept.
+fn accept(apis: &Listeners<'_>) -> bool {
+    apis.iter().all(|(a, _)| TcpStream::connect(a).is_ok())
+}
+
 /// Where the programs of node `a` listen.
 #[derive(Clone)]
 struct Node {
@@ -308,7 +319,6 @@ impl Node {
         Running::new(
             Command::new(env!("CARGO_BIN_EXE_torngatd"))
                 .args(["serve", "--control", &self.control, "--join", &self.join])
-                .args(["--api", &self.api.customers, "--api-tls", &self.api_tls])
                 .args(["--platform-api", &self.api.operators])
                 .args(["--platform-api-tls", &self.platform_api_tls])
                 .arg("--data")
@@ -351,7 +361,8 @@ impl Node {
     fn customers(&self) -> Running {
         Running::new(
             Command::new(env!("CARGO_BIN_EXE_torngatd"))
-                .args(["tenant", "--seam-dir"])
+                .args(["tenant", "--api", &self.api.customers])
+                .args(["--api-tls", &self.api_tls, "--seam-dir"])
                 .arg(self.seam())
                 .arg("--data")
                 .arg(self.tenant_dir())
@@ -377,28 +388,38 @@ impl Node {
         }
     }
 
+    /// Whether both sides of the API accept.
     fn api_up(&self) -> bool {
-        self.apis()
-            .iter()
-            .all(|(a, _)| TcpStream::connect(a).is_ok())
+        accept(&self.customers_apis()) && self.operators_up()
     }
 
-    /// The API's four listeners, each with the name its certificate has.
-    fn apis(&self) -> [(&String, &'static str); 4] {
-        let (customers, operators) = (torngat_pki::API_NAME, torngat_pki::PLATFORM_NAME);
+    fn operators_up(&self) -> bool {
+        accept(&self.operators_apis())
+    }
+
+    /// The customers' program's two listeners, each with the name its certificate has.
+    fn customers_apis(&self) -> Listeners<'_> {
+        [&self.api.customers, &self.api_tls].map(|a| (a, torngat_pki::API_NAME))
+    }
+
+    /// The operators' two, the serving program's.
+    fn operators_apis(&self) -> Listeners<'_> {
+        [&self.api.operators, &self.platform_api_tls].map(|a| (a, torngat_pki::PLATFORM_NAME))
+    }
+
+    fn sides(&self) -> [OfSide<'_>; 2] {
         [
-            (&self.api.customers, customers),
-            (&self.api_tls, customers),
-            (&self.api.operators, operators),
-            (&self.platform_api_tls, operators),
+            (Self::serve, self.operators_apis()),
+            (Self::customers, self.customers_apis()),
         ]
     }
 
-    /// Whether one of the serving program's six listeners accepts.
+    /// Whether one of the two programs' six listeners accepts.
     fn serves(&self) -> bool {
-        let apis = self.apis().map(|(a, _)| a);
+        let apis = [self.customers_apis(), self.operators_apis()].concat();
         apis.iter()
-            .chain([&&self.control, &&self.join])
+            .map(|(a, _)| *a)
+            .chain([&self.control, &self.join])
             .any(|a| TcpStream::connect(a).is_ok())
     }
 
@@ -444,10 +465,20 @@ impl Node {
         }
     }
 
-    /// Waits for the API's listeners: the controller's services run.
+    /// Waits for the listeners of both sides of the API: the controller's services run.
     fn wait_api(&self, program: &mut Running) {
+        self.wait_operators(program);
+        self.wait_up(program, &self.customers_apis());
+    }
+
+    /// Waits for the operators', which the serving program has alone.
+    fn wait_operators(&self, program: &mut Running) {
+        self.wait_up(program, &self.operators_apis());
+    }
+
+    fn wait_up(&self, program: &mut Running, apis: &Listeners<'_>) {
         let end = Instant::now() + Duration::from_secs(60);
-        while !self.api_up() {
+        while !accept(apis) {
             assert!(program.running(), "the program ended: {}", program.stderr());
             assert!(Instant::now() < end, "the API never came up");
             std::thread::sleep(Duration::from_millis(100));
@@ -554,8 +585,66 @@ fn a_serving_program_without_its_controller_program_opens_nothing() {
     let mut agent = n.agent();
     n.wait_socket(&mut agent);
     let _controller = n.controller();
-    n.wait_api(&mut serving);
-    assert_eq!(server_keys(&n), 3);
+    n.wait_operators(&mut serving);
+    assert_eq!(server_keys(&n), 2);
+}
+
+/// #571: the customers' API is the customers' program's. The serving program at work opens neither
+/// of its listeners, and has removed the key and the certificate it had for them before.
+#[test]
+fn the_serving_program_opens_no_customers_listener() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = Node::new(init(dir.path()));
+    let old = ["tls/api.key", "tls/api.pem"].map(|f| common::serving(&n.a).join(f));
+    std::fs::create_dir_all(old[0].parent().unwrap()).unwrap();
+    for f in &old {
+        std::fs::write(f, "of the release before").unwrap();
+    }
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let _controller = n.controller();
+    let mut serving = n.serve();
+    n.wait_operators(&mut serving);
+    // It opens all of its listeners before it says that it serves.
+    until_said(&mut serving, "torngatd serving");
+    for (api, _) in n.customers_apis() {
+        assert!(TcpStream::connect(api).is_err(), "{api}");
+    }
+    assert!(old.iter().all(|f| !f.exists()), "the old pair is kept");
+    let said = plain(&serving.stderr());
+    assert!(said.contains("another program has its own"), "{said}");
+}
+
+/// #571: the customers' program answers on both of the customers' listeners, under `api.torngat`,
+/// with a key and a certificate that it asked for itself; so it does without the serving program.
+#[test]
+fn the_customers_program_serves_the_customers_listeners() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = Node::new(init(dir.path()));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let _controller = n.controller();
+    let mut serving = n.serve();
+    n.wait_operators(&mut serving);
+    let mut tenant = n.customers();
+    n.wait_up(&mut tenant, &n.customers_apis());
+    let ca = std::fs::read(n.a.join("identity/ca.pem")).unwrap();
+    let answers = || {
+        for (api, name) in n.customers_apis() {
+            let tcp = TcpStream::connect(api).unwrap();
+            let ask = b"GET /v1/version HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+            let got = common::over(tcp, name, &ca, Some(&KEY.0), ask).unwrap();
+            let got = String::from_utf8_lossy(&got).into_owned();
+            assert!(got.starts_with("HTTP/1.1 200 OK"), "{api}: {got}");
+        }
+    };
+    answers();
+    for f in ["tls/api.key", "tls/api.pem"] {
+        assert!(n.tenant_dir().join(f).exists(), "{f}");
+    }
+    serving.kill();
+    answers();
+    assert!(tenant.running(), "{}", tenant.stderr());
 }
 
 /// The term of the store of `n`, once `program` is stopped as systemd stops the four units.
@@ -644,7 +733,7 @@ fn the_serving_program_ends_when_its_controller_program_is_another_run() {
     n.wait_socket(&mut agent);
     let controller = n.controller();
     let mut serving = n.serve();
-    n.wait_api(&mut serving);
+    n.wait_operators(&mut serving);
     controller.kill();
     let status = serving.exit_within(Duration::from_secs(30));
     assert!(!status.success(), "a clean exit is not started again");
@@ -653,13 +742,13 @@ fn the_serving_program_ends_when_its_controller_program_is_another_run() {
     std::thread::sleep(Duration::from_secs(2));
     assert!(!n.serves() && serving.running(), "{}", serving.stderr());
     let _controller = n.controller();
-    n.wait_api(&mut serving);
+    n.wait_operators(&mut serving);
     assert!(serving.running());
 }
 
 /// #144 S2-6e, review round 1: the serving program told to stop refuses new connections at once,
 /// answers the API's requests under way, then ends with 0; one that never comes to its end holds
-/// the stop no longer than the servers' grace.
+/// the stop no longer than the servers' grace. So does the customers' program (#571).
 #[test]
 fn the_serving_program_answers_the_requests_under_way_before_it_ends() {
     let dir = tempfile::tempdir().unwrap();
@@ -667,10 +756,20 @@ fn the_serving_program_answers_the_requests_under_way_before_it_ends() {
     let mut agent = n.agent();
     n.wait_socket(&mut agent);
     let _controller = n.controller();
-    let mut serving = n.serve();
-    n.wait_api(&mut serving);
+    let started = n.sides().map(|(start, apis)| {
+        let mut program = start(&n);
+        n.wait_up(&mut program, &apis);
+        (program, apis)
+    });
     // Its connection to the control endpoint has a grace of its own, which would hide the API's.
     agent.kill();
+    for (program, apis) in started {
+        answers_the_requests_under_way(&n, program, apis);
+    }
+}
+
+/// `program`, which has the listeners `apis`, told to stop.
+fn answers_the_requests_under_way(n: &Node, mut program: Running, apis: Listeners<'_>) {
     let ca = std::fs::read(n.a.join("identity/ca.pem")).unwrap();
     let begun = |(api, name): (&String, _)| {
         let tcp = TcpStream::connect(api).unwrap();
@@ -680,15 +779,14 @@ fn the_serving_program_answers_the_requests_under_way_before_it_ends() {
             .unwrap();
         tls
     };
-    let mut requests = n.apis().map(begun);
-    let _never_end = [n.apis()[1], n.apis()[3]].map(begun);
+    let mut requests = apis.map(begun);
+    let _never_ends = begun(apis[1]);
     // Read by the server.
     std::thread::sleep(Duration::from_millis(500));
     let stopped = Instant::now();
-    let pid = rustix::process::Pid::from_raw(i32::try_from(serving.0.id()).unwrap()).unwrap();
-    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    program.term();
     let accepts = |(a, _): &(&String, _)| TcpStream::connect(a).is_ok();
-    while n.apis().iter().any(accepts) {
+    while apis.iter().any(accepts) {
         assert!(stopped.elapsed() < Duration::from_millis(800), "accepting");
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -700,9 +798,9 @@ fn the_serving_program_answers_the_requests_under_way_before_it_ends() {
         let got = String::from_utf8_lossy(&got).into_owned();
         assert!(got.starts_with("HTTP/1.1 200 OK"), "{got:?}");
     }
-    let status = serving.exit_within(Duration::from_secs(10));
-    assert!(status.success(), "{}", serving.stderr());
-    assert!(!serving.stderr().contains("the stop took too long"));
+    let status = program.exit_within(Duration::from_secs(10));
+    assert!(status.success(), "{}", program.stderr());
+    assert!(!program.stderr().contains("the stop took too long"));
 }
 
 /// Who can write a node's local state owns the node, so `init` leaves `node.json`, `identity/` and
@@ -782,7 +880,7 @@ fn the_serving_program_serves_the_liveness_socket_in_mode_services_only() {
     bound(&mut serving);
 
     let node: uuid::Uuid = {
-        n.wait_api(&mut serving);
+        n.wait_operators(&mut serving);
         let record = n.record();
         let uid = record["metadata"]["uid"].as_str().expect("the node's uid");
         uid.parse().unwrap()
@@ -846,7 +944,8 @@ fn a_serving_program_that_cannot_bind_the_liveness_socket_fails() {
 /// A connection whose TLS handshake is in progress when the serving program is told to stop is
 /// served: the handshake ends and the request sent with it is answered, on each of the API's
 /// listeners (it was dropped before). Then the program ends with 0. The time given is short
-/// (`STOP_HANDSHAKES`) and a loaded machine may be late: one of several rounds must be answered.
+/// (`STOP_HANDSHAKES`) and a loaded machine may be late: one of several rounds must be answered. So
+/// for the customers' program (#571).
 #[test]
 fn the_serving_program_serves_a_handshake_under_way_at_its_stop() {
     let dir = tempfile::tempdir().unwrap();
@@ -855,17 +954,17 @@ fn the_serving_program_serves_a_handshake_under_way_at_its_stop() {
     n.wait_socket(&mut agent);
     let _controller = n.controller();
     let ca = std::fs::read(n.a.join("identity/ca.pem")).unwrap();
-    let answered = |_| {
-        let mut serving = n.serve();
-        n.wait_api(&mut serving);
-        let mut begun = n.apis().map(|(api, name)| {
+    let answered = |(start, apis): OfSide<'_>| {
+        let mut program = start(&n);
+        n.wait_up(&mut program, &apis);
+        let mut begun = apis.map(|(api, name)| {
             let tcp = TcpStream::connect(api).unwrap();
             tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
             let mut tls = common::tls_over(tcp, name, &ca, Some(&KEY.0));
             common::all_but_the_last_flight(&mut tls);
             tls
         });
-        serving.term();
+        program.term();
         // Told. (A probe of the port could wait a second for the kernel's retry.)
         std::thread::sleep(Duration::from_millis(50));
         for tls in &mut begun {
@@ -876,11 +975,14 @@ fn the_serving_program_serves_a_handshake_under_way_at_its_stop() {
             let _ = tls.read_to_end(&mut got);
             String::from_utf8_lossy(&got).into_owned()
         });
-        let status = serving.exit_within(Duration::from_secs(10));
-        assert!(status.success(), "{}", serving.stderr());
+        let status = program.exit_within(Duration::from_secs(10));
+        assert!(status.success(), "{}", program.stderr());
         got.iter().all(|got| got.starts_with("HTTP/1.1 200 OK"))
     };
-    assert!((0..5).any(answered), "dropped at every stop");
+    for side in n.sides() {
+        let name = side.1[0].1;
+        assert!((0..5).any(|_| answered(side)), "{name}: dropped each time");
+    }
 }
 
 /// The stop's second counts from the stop, not from the end of the handshakes: a client silent in
@@ -894,11 +996,11 @@ fn a_silent_client_and_an_unfinished_request_hold_the_stop_for_one_grace() {
     n.wait_socket(&mut agent);
     let _controller = n.controller();
     let ca = std::fs::read(n.a.join("identity/ca.pem")).unwrap();
-    let took = |_| {
-        let mut serving = n.serve();
-        n.wait_api(&mut serving);
-        let _silent = n.apis().map(|(a, _)| TcpStream::connect(a).unwrap());
-        let _unfinished = n.apis().map(|(a, name)| {
+    let took = |(start, apis): OfSide<'_>| {
+        let mut program = start(&n);
+        n.wait_up(&mut program, &apis);
+        let _silent = apis.map(|(a, _)| TcpStream::connect(a).unwrap());
+        let _unfinished = apis.map(|(a, name)| {
             let mut tls = common::tls_over(TcpStream::connect(a).unwrap(), name, &ca, Some(&KEY.0));
             tls.write_all(b"GET /v1/version HTTP/1.1\r\nHost: x\r\n")
                 .unwrap();
@@ -907,16 +1009,16 @@ fn a_silent_client_and_an_unfinished_request_hold_the_stop_for_one_grace() {
         // Read by the server.
         std::thread::sleep(Duration::from_millis(300));
         let told = Instant::now();
-        serving.term();
-        let status = serving.exit_within(Duration::from_secs(10));
-        assert!(status.success(), "{}", serving.stderr());
+        program.term();
+        let status = program.exit_within(Duration::from_secs(10));
+        assert!(status.success(), "{}", program.stderr());
         told.elapsed()
     };
     let one_after_the_other = torngat_controller::STOP_HANDSHAKES + torngat_controller::STOP_GRACE;
-    assert!(
-        (0..5).map(took).any(|took| took < one_after_the_other),
-        "held for both"
-    );
+    for side in n.sides() {
+        let in_time = (0..5).any(|_| took(side) < one_after_the_other);
+        assert!(in_time, "{}: held for both", side.1[0].1);
+    }
 }
 
 /// Q521 a (#144 S2-6e): a controller whose serving program is away does not report that it runs
@@ -934,7 +1036,7 @@ fn a_controller_whose_serving_program_is_away_does_not_report_its_services() {
     assert!(controller.running(), "{}", controller.stderr());
     assert_eq!(said(&controller, serves), 0, "{}", controller.stderr());
     let mut serving = n.serve();
-    n.wait_api(&mut serving);
+    n.wait_operators(&mut serving);
     n.until("reported", |r| r["status"]["runs_controller"] == true);
     assert_eq!(said(&controller, serves), 1, "{}", controller.stderr());
     serving.kill();
@@ -982,6 +1084,9 @@ fn a_switch_cut_before_the_restart_is_finished_at_the_next_start() {
     std::thread::sleep(A_REPORT);
     assert!(program.running(), "{}", program.stderr());
     assert!(!n.api_up(), "the API runs without the controller's role");
+    for (api, _) in n.customers_apis() {
+        assert!(TcpStream::connect(api).is_err(), "{api}: customers' API");
+    }
     // The switch: the role written, then the agent killed before the restart.
     n.set_role("controller");
     agent.kill();
@@ -1094,7 +1199,7 @@ fn a_leave_cut_before_the_program_is_told_is_finished_at_the_next_start() {
 }
 
 /// A node that was a controller and served, its programs stopped: its serving program's directory
-/// holds the three server keys that program made and an upload.
+/// holds the two server keys that program made and an upload, the customers' program's its one.
 fn served_then_stopped(dir: &Path) -> Node {
     let n = Node::new(init(dir));
     let mut agent = n.agent();
@@ -1106,11 +1211,12 @@ fn served_then_stopped(dir: &Path) -> Node {
     let upload = common::serving(&n.a).join("uploads/an-image");
     std::fs::create_dir_all(&upload).unwrap();
     std::fs::write(upload.join("part"), "bytes").unwrap();
-    assert_eq!(server_keys(&n), 3, "not made by the serving program");
+    assert_eq!(server_keys(&n), 2, "not made by the serving program");
+    assert!(n.tenant_dir().join("tls/api.key").exists());
     n
 }
 
-/// How many of the serving program's three server keys are there.
+/// How many server keys the serving program has: its two, or more if it had one that is not its own.
 fn server_keys(n: &Node) -> usize {
     ["tls/api.key", "tls/platform-api.key", "tls/controller.key"]
         .iter()
@@ -1155,7 +1261,7 @@ fn the_start_wipes_the_serving_directory_s_leftovers_too() {
     until_said(&mut agent, "reason=no_evidence");
     not_cleared(&agent);
     agent.kill();
-    assert_eq!(server_keys(&n), 3, "wiped without evidence");
+    assert_eq!(server_keys(&n), 2, "wiped without evidence");
 
     let mut copy: serde_json::Value =
         serde_json::from_slice(&std::fs::read(copy_of(&n)).unwrap()).unwrap();
@@ -1169,7 +1275,7 @@ fn the_start_wipes_the_serving_directory_s_leftovers_too() {
     for gone in ["store", "member", "keys/platform.key"] {
         assert!(!common::ctl(&n.a).join(gone).exists(), "{gone}");
     }
-    assert_eq!(server_keys(&n), 3);
+    assert_eq!(server_keys(&n), 2);
     drop(held);
 
     std::fs::remove_dir_all(common::ctl(&n.a)).unwrap();
@@ -1213,7 +1319,7 @@ fn member_reset_empties_the_serving_directory() {
     let (done, said) = reset(&["--controller", &n.control]);
     assert!(!done && said.contains("is not emptied"), "{said}");
     assert!(!common::ctl(&n.a).join("store").exists());
-    assert_eq!(server_keys(&n), 3);
+    assert_eq!(server_keys(&n), 2);
     drop(held);
     // A plain node now: neither asked nor given an address.
     let (done, said) = reset(&[]);
@@ -1408,9 +1514,10 @@ impl Worker {
                     torngat_agent::Kept::with_host_root(root.clone()),
                     cfg.clone(),
                     runs.clone(),
-                    torngat_agent::storage::NoDriver,
+                    // Pools are the directories of `host/pools`: there is none before a test makes one.
+                    torngat_agent::storage::FileDriver::new(root.join("pools"), 1 << 33, false),
                     torngat_agent::storage::FakeCrypt::default(),
-                    torngat_agent::import::QemuImg::default(),
+                    torngat_agent::import::FakeImageTool::default(),
                     torngat_agent::net::Off,
                 )
                 .await;
@@ -1596,6 +1703,8 @@ fn a_leader_without_its_scheduling_program_says_so_and_keeps_the_lead() {
     n.wait_socket(&mut agent);
     let mut controller = n.controller();
     let mut serving = n.serve();
+    // For the instance asked for below.
+    let _tenant = n.tenant();
     n.wait_api(&mut serving);
     let away = |r: &serde_json::Value| scheduler_of(r) == ("paused", "scheduler_not_running");
     let up = Instant::now();
@@ -1676,7 +1785,7 @@ fn a_scheduling_program_without_its_controller_program_opens_nothing() {
     n.wait_socket(&mut agent);
     let controller = n.controller();
     let mut serving = n.serve();
-    n.wait_api(&mut serving);
+    n.wait_operators(&mut serving);
     n.until("the scheduler's state", |r| {
         ["placing", "paused"].contains(&scheduler_of(r).0)
             && scheduler_of(r).1 != "scheduler_not_running"
@@ -1697,7 +1806,7 @@ fn a_scheduling_program_ends_once_another_took_its_liveness_call() {
     n.wait_socket(&mut agent);
     let _controller = n.controller();
     let mut serving = n.serve();
-    n.wait_api(&mut serving);
+    n.wait_operators(&mut serving);
     let mut first = n.schedule();
     n.until("placing", |r| scheduler_of(r).0 == "placing");
     let mut second = n.schedule();
@@ -1765,39 +1874,58 @@ fn neither_client_program_killed_shows_a_node_offline() {
     }
 }
 
-/// #571: the customers' program started with no controller program waits, and writes nothing in its
-/// directory. Beside one it is connected to its own socket and makes its empty uploads directory,
-/// nothing else: it serves no customer yet
-/// (`the_customers_program_names_only_its_uploads_and_no_tcp`). It lives for one run of that
-/// program: killed, it ends with a failure, for its unit to start it again; told to stop, it ends
-/// with 0.
+/// #571: the customers' program started with no controller program waits: no listener, and nothing in
+/// its directory. Beside one it makes its key and certificate and its empty uploads directory,
+/// nothing else, and serves customers. It lives for one run of that program: killed, it ends with a
+/// failure, its listeners closed, for its unit to start it again; told to stop, it ends with 0. One
+/// that cannot have an address of its own (here another program's) ends too and names it.
 #[test]
-fn the_customers_program_waits_for_its_controller_program_and_serves_nothing() {
+fn the_customers_program_waits_for_its_controller_program_and_opens_nothing() {
     let dir = tempfile::tempdir().unwrap();
     let n = Node::new(init(dir.path()));
     let mut tenant = n.customers();
     let holds_only = |tenant: &mut Running, what: &[&str], why: &str| {
         assert!(tenant.running(), "{why}: {}", tenant.stderr());
-        let files = std::fs::read_dir(n.tenant_dir()).unwrap();
-        let files: Vec<_> = files.map(|f| f.unwrap().file_name()).collect();
-        assert_eq!(files, what, "{why}");
+        let files = |dir: &Path| {
+            let files = std::fs::read_dir(dir).unwrap();
+            let mut files: Vec<_> = files.map(|f| f.unwrap().file_name()).collect();
+            files.sort();
+            files
+        };
+        assert_eq!(files(&n.tenant_dir()), what, "{why}");
+        if !what.is_empty() {
+            let tls = files(&n.tenant_dir().join("tls"));
+            assert_eq!(tls, ["api.key", "api.pem"], "{why}");
+        }
     };
     until_said(&mut tenant, "waiting for the controller program");
     std::thread::sleep(Duration::from_secs(2));
     holds_only(&mut tenant, &[], "no socket");
     assert!(!plain(&tenant.stderr()).contains("connected"));
+    assert!(!n.serves(), "a listener");
 
     let mut agent = n.agent();
     n.wait_socket(&mut agent);
     let controller = n.controller();
     until_said(&mut tenant, "customers' program: connected");
     std::thread::sleep(Duration::from_secs(2));
-    holds_only(&mut tenant, &["uploads"], "connected");
+    holds_only(&mut tenant, &["tls", "uploads"], "connected");
     let uploads = n.tenant_dir().join("uploads");
     assert_eq!(std::fs::read_dir(uploads).unwrap().count(), 0);
+    assert!(accept(&n.customers_apis()));
     controller.kill();
     let status = tenant.exit_within(Duration::from_secs(30));
     assert!(!status.success(), "a clean exit is not started again");
+    assert!(!n.serves(), "a listener left");
+
+    let controller = n.controller();
+    let _taken = std::net::TcpListener::bind(&n.api_tls).unwrap();
+    let mut tenant = n.customers();
+    let status = tenant.exit_within(Duration::from_secs(60));
+    assert!(!status.success(), "a clean exit is not started again");
+    let said = plain(&tenant.stderr());
+    assert!(said.contains(&format!("API on {}", n.api_tls)), "{said}");
+    controller.kill();
 
     let mut tenant = n.customers();
     until_said(&mut tenant, "waiting for the controller program");
@@ -1807,9 +1935,9 @@ fn the_customers_program_waits_for_its_controller_program_and_serves_nothing() {
 }
 
 /// #571: the customers' program killed on the leader, several times, touches no other program: each
-/// goes on as the process it was, the API, the control and the join endpoint answer all along, and
-/// the term is what a run without a kill gives. The controller program stopped leaves no socket of
-/// it.
+/// goes on as the process it was, the operators' API, the control and the join endpoint answer all
+/// along, and the term is what a run without a kill gives. Customers are answered again each time.
+/// The controller program stopped leaves no socket of it.
 #[test]
 fn the_customers_program_killed_changes_no_term_and_stops_no_other_program() {
     let dir = tempfile::tempdir().unwrap();
@@ -1837,10 +1965,14 @@ fn the_customers_program_killed_changes_no_term_and_stops_no_other_program() {
         let end = Instant::now() + Duration::from_secs(30);
         while program.tenant.pid() == pid {
             assert!(Instant::now() < end, "{}", program.tenant.stderr());
-            assert!(n.api_up() && TcpStream::connect(&n.join).is_ok());
+            for endpoint in [&n.control, &n.join] {
+                assert!(TcpStream::connect(endpoint).is_ok());
+            }
+            assert!(n.operators_up());
             std::thread::sleep(Duration::from_millis(50));
         }
     }
+    n.wait_api(&mut program);
     assert!(program.running(), "{}", program.stderr());
     assert_eq!(others(&program), before);
     n.until("active", |r| r["status"]["phase"] == "active");
@@ -1949,6 +2081,148 @@ fn the_customers_and_the_serving_program_serve_each_other_s_socket() {
     assert!(!theirs.path.exists() && !ours.path.exists(), "left");
 }
 
+/// #571: an image of a customer's project, uploaded through the customers' API, is imported by a node:
+/// the bytes lie with the customers' program, in its directory alone, and the node, which reaches
+/// only the serving program, reads them through both. They go once the image is ready.
+#[test]
+fn a_project_s_upload_is_read_by_a_node_through_the_customers_program() {
+    const GIB: u64 = 1 << 30;
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let n = Node::new(init_with(dir.path(), &["--roles", "controller"]));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let mut program = n.program();
+    n.wait_api(&mut program);
+    let worker = Worker::join(&rt, dir.path(), &n, "w1");
+    ask_for(&n, 0..0);
+    std::fs::create_dir_all(worker.root.join("pools/data")).unwrap();
+    let make = |uri: &str, spec: serde_json::Value| {
+        let (s, v) = n.call("POST", uri, Some(serde_json::json!({"spec": spec})));
+        assert_eq!(s, 200, "{uri}: {v}");
+    };
+    make(
+        "/v1/platform/storagePools?storage_pool_id=data",
+        serde_json::json!({"node": "w1", "driver": "lvm", "source": "data"}),
+    );
+    make(
+        "/v1/platform/volumeTypes?volume_type_id=fast",
+        serde_json::json!({"pools": ["data"]}),
+    );
+    let pool = eventually(&n, "/v1/platform/storagePools/data", "ready", |p| {
+        p["status"]["ready"] == true
+    });
+    assert!(
+        pool["status"]["capacity_bytes"].as_u64() > Some(GIB),
+        "{pool}"
+    );
+
+    let disk: Vec<u8> = (0..3u32 << 20).map(|i| (i % 251) as u8).collect();
+    let sha = torngat_pki::hex_sha256(&disk);
+    const UP: &str = "/v1/orgs/acme/projects/web/images/up";
+    make(
+        "/v1/orgs/acme/projects/web/images?image_id=up",
+        serde_json::json!({"source": {"checksum": {"sha256": sha}}, "volume_type": "fast"}),
+    );
+    let mut put = format!(
+        "PUT {UP}/upload/parts/1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+        disk.len()
+    )
+    .into_bytes();
+    put.extend(&disk);
+    let ca = std::fs::read(n.a.join("identity/ca.pem")).unwrap();
+    let got = n.api.exchange(&ca, Some(&KEY.0), &put);
+    let got = String::from_utf8_lossy(&got).into_owned();
+    assert!(got.starts_with("HTTP/1.1 200 OK"), "{got}");
+    let kept = |of: &Path| std::fs::read_dir(of.join("uploads")).unwrap().count();
+    let (theirs, ours) = (n.tenant_dir(), common::serving(&n.a));
+    assert_eq!((kept(&theirs), kept(&ours)), (1, 0));
+    let (s, v) = n.call("POST", &format!("{UP}/upload:finish"), None);
+    assert_eq!(s, 200, "{v}");
+
+    let image = eventually(&n, UP, "imported", |i| i["status"]["phase"] == "ready");
+    assert_eq!(image["status"]["size_bytes"], disk.len(), "{image}");
+    let end = Instant::now() + Duration::from_secs(90);
+    while kept(&theirs) != 0 {
+        assert!(Instant::now() < end, "the upload is kept");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert_eq!(kept(&ours), 0);
+}
+
+/// #571: a console asked of the customers' program is served by the node through the serving
+/// program, which alone has a link to it: the output, and a session, both ways. With the serving
+/// program away the instance's console cannot be reached; customers are answered all the same.
+#[test]
+fn a_console_crosses_the_two_programs() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let n = Node::new(init_with(dir.path(), &["--roles", "controller"]));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let mut controller = n.controller();
+    let mut serving = n.serve();
+    let _others = (n.schedule(), n.customers());
+    n.wait_api(&mut serving);
+    let _worker = Worker::join(&rt, dir.path(), &n, "w1");
+    ask_for(&n, 0..1);
+    let vm = format!("{INSTANCES}/vm-0");
+    let vm = |of: &str| format!("{vm}{of}");
+    let got = eventually(&n, &vm(""), "running", |i| {
+        i["status"]["phase"] == "running"
+    });
+    let says = format!("console of {}", got["metadata"]["uid"].as_str().unwrap());
+
+    let ca = std::fs::read(n.a.join("identity/ca.pem")).unwrap();
+    let output = || {
+        let ask = format!(
+            "GET {} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+            vm("/consoleOutput")
+        );
+        let got = n.api.exchange(&ca, Some(&KEY.0), ask.as_bytes());
+        String::from_utf8_lossy(&got).into_owned()
+    };
+    let got = output();
+    assert!(
+        got.starts_with("HTTP/1.1 200 OK") && got.contains(&says),
+        "{got}"
+    );
+
+    let tcp = TcpStream::connect(&n.api.customers).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let mut ws = common::tls_over(tcp, torngat_pki::API_NAME, &ca, Some(&KEY.0));
+    let ask = format!(
+        "GET {} HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        vm("/console?mode=interactive")
+    );
+    ws.write_all(ask.as_bytes()).unwrap();
+    let mut shown = String::new();
+    let mut until_shown = |ws: &mut dyn Read, what: &str| {
+        while !shown.contains(what) {
+            let mut buf = [0; 1024];
+            let read = ws.read(&mut buf);
+            let read = read.unwrap_or_else(|e| panic!("no {what}: {e}: {shown}"));
+            assert_ne!(read, 0, "closed without {what}: {shown}");
+            shown.push_str(&String::from_utf8_lossy(&buf[..read]));
+        }
+    };
+    until_shown(&mut ws, "HTTP/1.1 101 ");
+    until_shown(&mut ws, &says);
+    // A binary message of a client, its mask zero.
+    let typed = b"uname\r";
+    let head = [0x82, 0x80 | typed.len() as u8, 0, 0, 0, 0];
+    ws.write_all(&[&head[..], typed].concat()).unwrap();
+    until_shown(&mut ws, "uname");
+
+    serving.kill();
+    let got = output();
+    assert!(got.starts_with("HTTP/1.1 503 "), "{got}");
+    let (s, v) = n.call("GET", &vm(""), None);
+    assert_eq!(s, 200, "{v}");
+    assert!(controller.running(), "{}", controller.stderr());
+}
+
 /// #571 (fails first: the start failed): a consoles' socket that cannot be bound is said, and the
 /// serving program serves nodes and operators without it. Once it can be (tried again every 30 s) it
 /// is, by the same run (fails first: it stayed away until the program's next start).
@@ -1988,8 +2262,6 @@ fn member_reset_empties_the_customers_directory() {
     let dir = tempfile::tempdir().unwrap();
     let n = served_then_stopped(dir.path());
     let key = n.tenant_dir().join("tls/api.key");
-    std::fs::create_dir_all(key.parent().unwrap()).unwrap();
-    std::fs::write(&key, "a key").unwrap();
     let reset = |args: &[&str]| member_reset(&n, args);
     let held = std::fs::File::open(n.tenant_dir()).unwrap();
     held.try_lock().unwrap();

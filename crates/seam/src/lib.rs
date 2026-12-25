@@ -189,15 +189,11 @@ impl Caller {
     }
 
     /// The server certificates it may ask for ([`Seam::server_certificate`]): those of the
-    /// listeners its program has. The serving program has the node-facing endpoints and, until each
-    /// API has a program, the listeners of both sides of the API (#571).
+    /// listeners its program has. The serving program has the node-facing endpoints and, until the
+    /// operators' API has a program, its listeners (#571).
     pub fn server_roles(self) -> &'static [ServerRole] {
         match self {
-            Caller::Serving => &[
-                ServerRole::Controller,
-                ServerRole::Api,
-                ServerRole::Platform,
-            ],
+            Caller::Serving => &[ServerRole::Controller, ServerRole::Platform],
             Caller::Scheduling => &[],
             Caller::Tenant => &[ServerRole::Api],
             Caller::Platform => &[ServerRole::Platform],

@@ -421,13 +421,14 @@ const ROLES: [torngat_pki::ServerRole; 3] = [
     torngat_pki::ServerRole::Platform,
 ];
 
-/// The handle of the caller that may ask the certificate of `role`: the operators' (#571) for
-/// theirs, else the serving program's.
+/// The handle of the caller that may ask the certificate of `role`: the operators' and the
+/// customers' (#571) for theirs, else the serving program's.
 fn asks(e: &Env, role: torngat_pki::ServerRole) -> torngat_seam::Seam {
     let seam = e.ctl.seam.clone();
     match role {
         torngat_pki::ServerRole::Platform => seam.of_caller(torngat_seam::Caller::Platform),
-        _ => seam,
+        torngat_pki::ServerRole::Api => seam.of_caller(torngat_seam::Caller::Tenant),
+        torngat_pki::ServerRole::Controller => seam,
     }
 }
 
@@ -571,16 +572,15 @@ async fn the_server_certificate_s_refusals() {
 async fn the_operation_signs_for_any_key_its_caller_proves() {
     let e = env().await;
     let (first, second) = (fresh_csr(), fresh_csr());
-    let seam = &e.ctl.seam;
     let role = torngat_pki::ServerRole::Controller;
     for (role, csr) in [
         (role, &first),
         (role, &second),
         (torngat_pki::ServerRole::Api, &first),
     ] {
-        let got = seam.server_certificate(role, csr.clone()).await.unwrap();
+        let got = asks(&e, role).server_certificate(role, csr.clone()).await;
         assert_eq!(
-            torngat_pki::spki_der(&leaf_of(&got.chain_pem)).unwrap(),
+            torngat_pki::spki_der(&leaf_of(&got.unwrap().chain_pem)).unwrap(),
             torngat_pki::ca::csr_spki_der(csr).unwrap()
         );
     }

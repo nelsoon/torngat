@@ -387,17 +387,23 @@ fn backup_and_restore() {
     assert!(same("pki/ca.pem") && same("pki/ca.key"));
     assert!(!same("identity/node.key"));
     // Neither the backup nor the restore has a server key (#144 S2-6e): they are the serving
-    // program's, which makes them at its first start.
+    // program's and the customers' program's (`api`), which make them at their first start.
     let pairs = ["api", "platform-api", "controller"];
     let pairs = pairs.map(|of| [format!("{of}.key"), format!("{of}.pem")]);
     for f in pairs.as_flattened() {
         assert!(!common::ctl(&b).join("pki").join(f).exists(), "{f}");
     }
-    assert!(!common::serving(&b).exists());
+    assert!(!common::serving(&b).exists() && !common::tenant(&b).exists());
 
     let r = run_as(&b, &new_key);
     // The restored controller has a new API key, and a certificate for it from the same CA.
-    let tls = |of: &Path, f: &str| std::fs::read(common::serving(of).join("tls").join(f)).unwrap();
+    let tls = |of: &Path, f: &str| {
+        let whose = match f.starts_with("api.") {
+            true => common::tenant(of),
+            false => common::serving(of),
+        };
+        std::fs::read(whose.join("tls").join(f)).unwrap()
+    };
     for f in pairs.as_flattened() {
         assert_ne!(tls(&a, f), tls(&b, f), "{f}");
     }

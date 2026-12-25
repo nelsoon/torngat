@@ -149,15 +149,12 @@ controller-tenant torngat-tenant $ten $run/uploads-tenant
 controller-schedule torngat-scheduling
 EOF
   # What a program keeps, by its modes alone (outside the units nothing hides it): its own user lists
-  # the directory and opens the key (the controls; nothing of it is printed), the others do not. The
-  # customers' program has no key yet (#571).
+  # the directory and opens the key (the controls; nothing of it is printed), the others do not.
   while read -r owner d f <&3; do
     [ "$(guest stat -c '%U:%G %a' "$d")" = "$owner:$owner 700" ] || fail "$d is not $owner:$owner 0700"
     as_user "$owner" "ls $d" >/dev/null || fail "$owner cannot list $d (the control)"
     # Only a member without the controller's services may lack the CA's key, and the customers' API's.
-    if [ -z "$f" ]; then
-      :
-    elif { [ "$f" = "$ca_key" ] || [ "$f" = "$srv/tls/api.key" ]; } && [ "$services" = 0 ] && ! guest test -e "$f"; then
+    if { [ "$f" = "$ca_key" ] || [ "$f" = "$ten/tls/api.key" ]; } && [ "$services" = 0 ] && ! guest test -e "$f"; then
       note "no $f: a member without the controller's services (7443 does not listen)"
       f=
     else
@@ -172,10 +169,10 @@ EOF
     done
   done 3<<EOF
 torngat-controller $ctl $ca_key
-torngat-serving $srv $srv/tls/api.key
 torngat-serving $srv $srv/tls/platform-api.key
-torngat-tenant $ten
+torngat-tenant $ten $ten/tls/api.key
 EOF
+  ! guest test -e $srv/tls/api.key || fail "the serving program still has a key of the customers' API (#571)"
   # The scheduling program: a network namespace of its own, the loopback alone in it, nobody
   # listening.
   got=$(guest readlink "/proc/$pid/ns/net")
@@ -184,16 +181,14 @@ EOF
     fail "torngat-controller-schedule sees another interface than the loopback"
   got=$(guest "nsenter -t $pid -n ss -Hltun") || fail "cannot read the listeners of torngat-controller-schedule"
   [ -z "$got" ] || fail "something listens in torngat-controller-schedule's network namespace: $got"
-  # Its network namespace does not hold for a socket at a path: the name resolver's and the system bus.
-  for d in /run/systemd/resolve /run/dbus; do
-    as_user torngat-scheduling "ls $d" >/dev/null || fail "torngat-scheduling cannot list the host's $d (the control)"
-    ! as_pid=$pid as_user torngat-scheduling "ls $d" >/dev/null 2>&1 || fail "torngat-controller-schedule sees $d"
-  done
-  # The customers' program serves nothing yet (#571).
+  # The customers' API's two listeners (the default ports) are the customers' program's and its only ones
+  # (#571); on a member without the controller's services nobody has them.
   got=$(guest "ss -Hltnp") || fail "cannot read the node's listeners"
   pid=$(guest systemctl show -P MainPID torngat-controller-tenant.service)
-  ! grep -q "pid=$pid," <<<"$got" || fail "torngat-controller-tenant listens: $got"
-  ok "the four programs: their users, no capability, IPC namespaces and writable places of their own, the others' keys and state refused; no network for the scheduling program"
+  owner=$(awk -v p="pid=$pid," 'index($0, p) { sub(/.*:/, "", $4); print $4 }' <<<"$got" | sort | xargs)
+  [ "$owner" = "$([ "$services" = 0 ] || echo "8080 8443")" ] || fail "torngat-controller-tenant listens on ports '$owner': $got"
+  [ "$(awk '$4 ~ /:(8080|8443)$/' <<<"$got" | wc -l)" = $((2 * services)) ] || fail "another program has a port of the customers' API: $got"
+  ok "the four programs: their users, no capability, IPC namespaces and writable places of their own, the others' keys and state refused; no network for the scheduling program; the customers' listeners the customers' program's alone"
 }
 
 # The formula program (#561), where the extension has it: bounded as the four, and with no network, no

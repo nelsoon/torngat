@@ -140,6 +140,26 @@ impl Reach {
     }
 }
 
+/// How this program reaches the socket `name` that another program, of the user `user`, binds beside
+/// the seam's in `dir` ([`bind_beside`]). On a base image without that user there is no such program,
+/// so the server is asked to be a user that no process is: nobody answers. A failed look-up is an
+/// error.
+pub(crate) fn channel(
+    test: Option<&Path>,
+    dir: &str,
+    name: &str,
+    user: &str,
+) -> Res<torngat_seam::channel::Config> {
+    let server_uid = match test {
+        Some(_) => server_uid(user, true)?,
+        None => ids_on_a_node(user)?.map_or(u32::MAX, |(uid, _)| uid),
+    };
+    Ok(torngat_seam::channel::Config {
+        path: test.unwrap_or(Path::new(SEAM_DIR)).join(dir).join(name),
+        server_uid,
+    })
+}
+
 /// Once `client` met a fault: what it is.
 pub(crate) async fn fault(client: Client) -> String {
     let mut faulted = client.faulted();

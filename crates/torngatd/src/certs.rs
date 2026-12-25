@@ -1,8 +1,9 @@
 //! The controller's own server certificates, their serving half (#144 Q364 c): the control and
-//! join endpoints' (`controller.pem`, for `controller.key`), the customers' API's, which both of
-//! its listeners present (`api.pem`, for `api.key`), and the operators' API's, for its two
-//! (`platform-api.pem`, for `platform-api.key`, #571) ([`ServerCert`]), in the `tls/` of the
-//! serving program's directory ([`crate::serve`], #144 S2-6e). A controller that stood down makes
+//! join endpoints' (`controller.pem`, for `controller.key`) and the operators' API's, for its two
+//! listeners (`platform-api.pem`, for `platform-api.key`, #571), in the `tls/` of the serving
+//! program's directory ([`crate::serve`], #144 S2-6e); and the customers' API's, for its two
+//! (`api.pem`, for `api.key`), in the customers' program's ([`crate::tenant`], #571)
+//! ([`ServerCert`]). A controller that stood down makes
 //! the first pair in its own directory, for its pointing endpoint (`crate::run_void`).
 //!
 //! This half makes and keeps their keys and names no CA: it asks the controller program for each
@@ -85,6 +86,20 @@ pub(crate) fn drop_other_clusters(dir: &Path, cluster_der: &[u8]) -> Res<()> {
             "the {} certificate is of another cluster's CA: removed with its key", label(role));
         crate::remove_if_any(&dir.join(key))?;
         crate::remove_if_any(&dir.join(chain))?;
+    }
+    Ok(())
+}
+
+/// Removes `role`'s pair from `dir`, one that its program no longer serves with, and says so. The key
+/// goes first: a removal cut between the two is finished at the next start.
+pub(crate) fn remove(dir: &Path, role: ServerRole) -> Res<()> {
+    let (chain, key) = files(role);
+    let key = crate::remove_if_any(&dir.join(key))?;
+    let chain = crate::remove_if_any(&dir.join(chain))?;
+    if key || chain {
+        std::fs::File::open(dir)?.sync_all()?;
+        tracing::info!(dir = %dir.display(),
+            "the {} certificate and its key are removed: another program has its own", label(role));
     }
     Ok(())
 }
@@ -344,25 +359,20 @@ fn label(role: ServerRole) -> &'static str {
     }
 }
 
-/// Keeps the controller's three server certificates renewed.
+/// Keeps a program's server certificates renewed.
 pub(crate) struct Renewer {
     /// Where the pairs are.
     pub dir: PathBuf,
     /// How the server certificates are asked for.
     pub asker: Asker,
-    /// The control and join endpoints', and the slot they present it from.
-    pub cert: ServerCert,
-    pub slot: Arc<CertSlot>,
-    /// The customers' API's and the operators', each with the slot its two listeners present it
-    /// from.
-    pub apis: [(ServerCert, Arc<CertSlot>); 2],
+    /// Each with the slot its listeners present it from.
+    pub certs: Vec<(ServerCert, Arc<CertSlot>)>,
 }
 
 impl Renewer {
     /// Each at `now`; failures are logged, and tried again at the next check.
     pub async fn check(&mut self, now: OffsetDateTime) {
-        renew(&mut self.cert, &self.slot, &self.dir, &self.asker, now).await;
-        for (cert, slot) in &mut self.apis {
+        for (cert, slot) in &mut self.certs {
             renew(cert, slot, &self.dir, &self.asker, now).await;
         }
     }
@@ -544,28 +554,13 @@ mod tests {
             .unwrap();
         std::fs::write(ident.join("node.pem"), &issued.chain_pem).unwrap();
         let cert = load(&pki, &ca, controller.not_before).await.unwrap();
-        let apis = [
-            api_pair(
-                &pki,
-                &ca,
-                ServerRole::Api,
-                controller,
-                controller.not_before,
-            )
-            .await,
-            api_pair(
-                &pki,
-                &ca,
-                ServerRole::Platform,
-                controller,
-                controller.not_before,
-            )
-            .await,
-        ];
+        let slot = cert.slot().unwrap();
+        let mut certs = vec![(cert, slot)];
+        for role in [ServerRole::Api, ServerRole::Platform] {
+            certs.push(api_pair(&pki, &ca, role, controller, controller.not_before).await);
+        }
         let renewer = Renewer {
-            slot: cert.slot().unwrap(),
-            cert,
-            apis,
+            certs,
             dir: pki,
             asker: signing(&ca, None).0,
         };
@@ -603,7 +598,8 @@ mod tests {
         now: OffsetDateTime,
         present: impl FnOnce(&[u8], &[u8]) -> Res<()>,
     ) -> Res<bool> {
-        r.cert.renew(&r.dir, &by(ca, now), now, present).await
+        let cert = &mut r.certs[0].0;
+        cert.renew(&r.dir, &by(ca, now), now, present).await
     }
 
     #[tokio::test]
@@ -613,14 +609,14 @@ mod tests {
         let start = now();
         let v = Validity::starting(start, LEAF_LIFETIME);
         let (mut r, own) = renewer(dir.path(), ca, v, v).await;
-        let before = r.cert.chain_pem.clone();
+        let before = r.certs[0].0.chain_pem.clone();
         let ok = |_: &[u8], _: &[u8]| Ok(());
         assert!(
             !renew_controller(&mut r, &own.ca, start + LEAF_LIFETIME / 2, ok)
                 .await
                 .unwrap()
         );
-        assert_eq!(r.cert.chain_pem, before, "not due");
+        assert_eq!(r.certs[0].0.chain_pem, before, "not due");
         let due = start + LEAF_LIFETIME * 2 / 3;
         // Presenting it fails: not taken as current, so tried again.
         let refused = |_: &[u8], _: &[u8]| Err("refused".into());
@@ -629,16 +625,16 @@ mod tests {
                 .await
                 .is_err()
         );
-        assert_eq!(r.cert.chain_pem, before);
+        assert_eq!(r.certs[0].0.chain_pem, before);
         let presented = std::cell::RefCell::new(Vec::new());
         let take = |c: &[u8], _: &[u8]| {
             presented.replace(c.to_vec());
             Ok(())
         };
         assert!(renew_controller(&mut r, &own.ca, due, take).await.unwrap());
-        assert_eq!(*presented.borrow(), r.cert.chain_pem);
+        assert_eq!(*presented.borrow(), r.certs[0].0.chain_pem);
         assert_eq!(
-            validity(&r.cert.chain_pem).unwrap(),
+            validity(&r.certs[0].0.chain_pem).unwrap(),
             Validity::starting(due, LEAF_LIFETIME)
         );
         assert!(
@@ -688,15 +684,16 @@ mod tests {
         let now = now();
         let (mut r, own) = renewer(dir.path(), ca.clone(), late(now), expired(now)).await;
         // The APIs', as `run` loads them.
-        r.apis = [
-            api_pair(&r.dir, &ca, ServerRole::Api, late(now), now - DAY * 2).await,
-            api_pair(&r.dir, &ca, ServerRole::Platform, late(now), now - DAY * 2).await,
-        ];
-        let apis = r.apis.each_ref().map(|(cert, slot)| {
+        r.certs.truncate(1);
+        for role in [ServerRole::Api, ServerRole::Platform] {
+            let pair = api_pair(&r.dir, &ca, role, late(now), now - DAY * 2).await;
+            r.certs.push(pair);
+        }
+        let apis = [&r.certs[1], &r.certs[2]].map(|(cert, slot)| {
             let spki = torngat_pki::spki_sha256(&leaf(&cert.chain_pem).unwrap()).unwrap();
             (cert.role, slot.clone(), spki)
         });
-        let slot = r.slot.clone();
+        let slot = r.certs[0].1.clone();
         // The node's certificate cannot be written this time (as after a failure at start).
         let ident = dir.path().join("identity");
         let node_pem = ident.join("node.pem");

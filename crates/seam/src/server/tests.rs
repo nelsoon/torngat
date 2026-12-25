@@ -2003,7 +2003,7 @@ async fn every_operation_crosses_the_socket_with_its_arguments_and_answer() {
         .await;
         for role in [
             torngat_pki::ServerRole::Controller,
-            torngat_pki::ServerRole::Api,
+            torngat_pki::ServerRole::Platform,
         ] {
             alike(
                 Some(&f),

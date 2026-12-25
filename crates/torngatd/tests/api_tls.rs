@@ -1,6 +1,6 @@
 //! The API's listeners, both TLS only, with the real programs: a controller without an API
 //! certificate (as `init` leaves it since #144 S2-6e) gets one at start and serves it on both;
-//! half a pair stops the serving program.
+//! half a pair stops the customers' program, which has them (#571), and no other.
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
@@ -229,9 +229,10 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
     let dir = tempfile::tempdir().unwrap();
     let a = init(dir.path());
     let pki = common::ctl(&a).join("pki");
-    let tls = common::serving(&a).join("tls");
-    // `init` makes none: they are the serving program's (#144 S2-6e).
-    assert!(!tls.exists() && !pki.join("api.pem").exists());
+    let tls = common::tenant(&a).join("tls");
+    let servings = common::serving(&a).join("tls");
+    // `init` makes none: they are the customers' program's (#144 S2-6e, #571).
+    assert!(!tls.exists() && !servings.exists() && !pki.join("api.pem").exists());
     // The certificate a leader issued this node before it ran the services goes at the first
     // "serving" the controller program hears: what shows below that it heard none.
     let issued = common::ctl(&a).join("member/controller.pem");
@@ -279,6 +280,7 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
         );
     }
     assert!(tls.join("api.pem").exists() && tls.join("api.key").exists());
+    assert!(!servings.join("api.pem").exists() && !servings.join("api.key").exists());
     let end = Instant::now() + Duration::from_secs(20);
     while issued.exists() {
         assert!(Instant::now() < end, "never taken as serving");
@@ -286,14 +288,16 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
     }
     drop(r);
 
-    // Half a pair: refused, naming both files, and nothing served. (#144 S2-6e: the serving
-    // program refuses and ends with a failure, for its unit to start it again; the agent and the
-    // controller program run on. The programs are run here as their units run them, beside an
-    // agent that leaves them to the test.) Its controller program never takes it as serving.
+    // Half a pair: refused, naming both files, and nothing served to customers. (#144 S2-6e, #571:
+    // the customers' program refuses and ends with a failure, for its unit to start it again; the
+    // agent and the other programs run on. The programs are run here as their units run them, beside
+    // an agent that leaves them to the test.) The same of the serving program's pair for the
+    // operators' API: its controller program never takes it as serving then.
     std::fs::remove_file(tls.join("api.key")).unwrap();
+    std::fs::remove_file(servings.join("platform-api.key")).unwrap();
     std::fs::write(&issued, "issued by a leader").unwrap();
     let log = dir.path().join("controller.log");
-    let (api, api_tls, control) = (free(), free(), free());
+    let (api, api_tls, control, platform_api) = (free(), free(), free(), free());
     let seam = common::ctl(&a).with_extension("seam");
     let mut agent = Running(
         Command::new(env!("CARGO_BIN_EXE_torngatd"))
@@ -324,52 +328,64 @@ fn a_controller_without_an_api_certificate_gets_one_and_serves_it() {
             .spawn()
             .unwrap(),
     );
-    let program = Command::new(env!("CARGO_BIN_EXE_torngatd"))
-        .args(["serve", "--control", &control, "--join", &free()])
-        .args(["--api", &api, "--api-tls", &api_tls])
-        .args(["--platform-api", &free(), "--data"])
-        .arg(common::serving(&a))
-        .arg("--seam-dir")
-        .arg(&seam)
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut program = Running(program);
-    let end = Instant::now() + Duration::from_secs(60);
-    let status = loop {
-        if let Some(s) = program.0.try_wait().unwrap() {
-            break s;
-        }
-        assert!(Instant::now() < end, "still running with half a pair");
-        assert!(
-            TcpStream::connect(&api).is_err() && TcpStream::connect(&api_tls).is_err(),
-            "an API listener with half a pair"
-        );
-        std::thread::sleep(Duration::from_millis(50));
+    let refused = |args: &[&str], data: &Path, closed: &[&String], says: &str| {
+        let program = Command::new(env!("CARGO_BIN_EXE_torngatd"))
+            .args(args)
+            .arg("--data")
+            .arg(data)
+            .arg("--seam-dir")
+            .arg(&seam)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut program = Running(program);
+        let end = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(s) = program.0.try_wait().unwrap() {
+                break s;
+            }
+            assert!(Instant::now() < end, "still running with half a pair");
+            for a in closed {
+                assert!(TcpStream::connect(a).is_err(), "{a} with half a pair");
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let mut err = String::new();
+        let stderr = program.0.stderr.as_mut().unwrap();
+        stderr.read_to_string(&mut err).unwrap();
+        assert!(!status.success());
+        assert!(err.contains(says), "{err}");
     };
-    let mut err = String::new();
-    program
-        .0
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_string(&mut err)
-        .unwrap();
-    assert!(!status.success());
+    refused(
+        &["tenant", "--api", &api, "--api-tls", &api_tls],
+        &common::tenant(&a),
+        &[&api, &api_tls],
+        "tls/api.pem is there without tls/api.key",
+    );
+    refused(
+        &[
+            "serve",
+            "--control",
+            &control,
+            "--join",
+            &free(),
+            "--platform-api",
+            &platform_api,
+        ],
+        &common::serving(&a),
+        &[&platform_api, &control],
+        "tls/platform-api.pem is there without tls/platform-api.key",
+    );
     assert!(
         agent.0.try_wait().unwrap().is_none(),
         "the agent ended with the program"
     );
     assert!(
         controller.0.try_wait().unwrap().is_none(),
-        "the controller program ended with the serving program"
+        "the controller program ended with one of the two"
     );
-    assert!(
-        err.contains("tls/api.pem is there without tls/api.key"),
-        "{err}"
-    );
-    assert!(!tls.join("api.key").exists());
+    assert!(!tls.join("api.key").exists() && !servings.join("platform-api.key").exists());
     // The state's call ended with its program: what it said has come by now.
     std::thread::sleep(Duration::from_millis(500));
     assert!(issued.exists(), "taken as serving with half a pair");
@@ -434,15 +450,16 @@ fn a_platform_path_on_the_customers_listener_is_an_unknown_path() {
     }
     let served = ask(&platform_api_tls, operators, key, nodes).unwrap();
     assert_eq!(served.0, "200", "{}", served.1);
-    let tls = common::serving(&a).join("tls");
-    let read = |f| std::fs::read(tls.join(f)).unwrap();
-    assert_ne!(read("api.key"), read("platform-api.key"));
+    // Each key in the directory of the program that serves with it.
+    let read = |of: std::path::PathBuf, f| std::fs::read(of.join("tls").join(f)).unwrap();
+    let customers = read(common::tenant(&a), "api.key");
+    assert_ne!(customers, read(common::serving(&a), "platform-api.key"));
 }
 
 /// The two listeners are the right way round: `--api-tls` is the network listener, which limits
 /// refused requests per source (programs on the node are one source, 127.0.0.1, there), and
 /// `--api` the loopback one, which has no limit. Swapping the two `Listener` values in
-/// `torngatd serve` fails this. The loopback listener is tried first: its refusals do not count
+/// `torngatd tenant` fails this. The loopback listener is tried first: its refusals do not count
 /// towards the network listener's, which has its own limit and its own table.
 #[test]
 fn the_listeners_are_wired_the_right_way_round() {
