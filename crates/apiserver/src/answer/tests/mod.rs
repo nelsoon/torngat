@@ -88,6 +88,11 @@ struct Stored {
     volumes: Vec<Volume>,
     images: Vec<Image>,
     networks: Vec<Network>,
+    /// The platform's, two of each: the first an item of the catalog, the other none, with a name
+    /// that no answer may say.
+    platform_images: Vec<Image>,
+    volume_types: Vec<VolumeType>,
+    provider_networks: Vec<ProviderNetwork>,
     /// Whether there are role bindings, which name the provider, and tags, which name the tag key.
     bindings: bool,
 }

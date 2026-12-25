@@ -577,8 +577,8 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         removals, settings, volume_types,
     };
     use crate::{
-        console, custom_roles, identity_providers, images, networks, role_bindings, roles, storage,
-        tag_bindings, tags, tenancy,
+        catalog, console, custom_roles, identity_providers, images, networks, role_bindings, roles,
+        storage, tag_bindings, tags, tenancy,
     };
     use Group::*;
     use Verb::*;
@@ -1934,6 +1934,7 @@ mod tests {
                 || r.path == "/v1/orgs/{org}/roles"
                 || r.path == "/v1/orgs/{org}/roles/{role}"
                 || r.path.starts_with("/v1/orgs/{org}/tagKeys")
+                || r.path.starts_with("/v1/orgs/{org}/catalog/")
                 || r.path.starts_with("/v1/orgs/{org}/tagBindings")
                 // Who attaches a tag to a project, or takes one off, is asked on the organization:
                 // a rule on the project could otherwise be lifted by its own administrator.

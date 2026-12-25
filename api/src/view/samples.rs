@@ -27,8 +27,14 @@ use crate::identity::{
 };
 use crate::image::{Checksum, Image, ImageFormat, ImagePhase, ImageSource, ImageSpec, ImageStatus};
 use crate::meta::Cell;
-use crate::network::{Cidr, InterfaceRef, InterfaceStatus, Network, NetworkSpec, NetworkStatus};
-use crate::storage::{Fill, PoolRef, Volume, VolumeOwner, VolumePhase, VolumeSpec, VolumeStatus};
+use crate::network::{
+    Cidr, InterfaceRef, InterfaceStatus, IpPool, Network, NetworkSpec, NetworkStatus, PoolScope,
+    ProviderNetwork, ProviderNetworkSpec,
+};
+use crate::storage::{
+    Burst, DiskLimits, Fill, Limit, PoolRef, Volume, VolumeOwner, VolumePhase, VolumeSpec,
+    VolumeStatus, VolumeType, VolumeTypeSpec,
+};
 use crate::tag::{TagBinding, TagKey, TagValue};
 use crate::tenancy::{
     Folder, FolderSpec, FolderStatus, Organization, OrganizationSpec, OrganizationStatus, Project,
