@@ -54,4 +54,4 @@ MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
 SystemCallFilter=@system-service
 RestrictAddressFamilies=AF_UNIX
-InaccessiblePaths=-/var/lib/torngat-controller -/run/torngat -/var/lib/torngat -/var/lib/torngat-vm -/run/torngat-vm-control -/efi -/boot -/dev/shm -/dev/mqueue
+InaccessiblePaths=-/var/lib/torngat-controller -/var/lib/torngat-controller-tenant -/run/torngat-controller/tenant -/run/torngat -/var/lib/torngat -/var/lib/torngat-vm -/run/torngat-vm-control -/efi -/boot -/dev/shm -/dev/mqueue

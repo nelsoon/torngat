@@ -30,6 +30,30 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
+## A controller has a fourth program (breaking)
+
+**For this update, install the host image first, then the platform extension**: the other way round than
+[usual](#updating-the-platform). One controller at a time, with [`torngatd host-update
+stage`](#updating-a-nodes-operating-system), which keeps the node's data.
+
+- The new program is the customers' program, `torngatd tenant`, unit `torngat-controller-tenant.service`, as the user
+  `torngat-tenant`, with its data in `/var/lib/torngat-controller-tenant`. The customers' API moves into it in a later
+  version. **It serves nothing yet**: addresses, ports and options stay as they are.
+- It starts, stops and restarts with the controller program: do not enable or start it yourself. Its log is
+  `journalctl -u torngat-controller-tenant`.
+- The host image makes its user, and one more, `torngat-platform`, that nothing uses yet (`getent passwd torngat-tenant
+  torngat-platform` on the node shows both).
+- With the extension installed first, the controller works as before: only `torngat-controller-tenant` fails and is
+  tried again every 2 seconds, and the controller program's log says that the user `torngat-tenant` is missing. Install
+  the host image.
+- **If `systemctl cat torngat-controller-schedule` finds no such unit on the node, install the extension first there**: the new
+  host image waits at its first start for [the scheduling program](#the-scheduling-runs-in-a-program-of-its-own-breaking),
+  which only the extension has.
+- Once both are installed, a later host update's trial boot is marked good on a controller or a standby controller only
+  when this program, too, has run for 30 seconds without restarting.
+- When a node's membership ends, and at `torngatd member reset`, its directory is emptied too.
+- When a controller runs out of memory, the customers' program is stopped first and the controller program last.
+
 ## The operators' API has its own port, name and certificate (breaking)
 
 **Update all controllers together, and `torngat` on every machine that uses it, at the same time.** Do not update one
@@ -1916,8 +1940,8 @@ release say otherwise: the new system's check at its first start may wait for a 
 Update one controller at a time, and wait until it is back (`torngat node list` shows it connected, and `confirmed
 <version>` after the operating system's update) before the next. Installing an extension is not a trial: the previous
 one is not put back if a program of the new one fails once it is started. On a controller, check afterwards that
-`systemctl is-active torngat-controller torngat-controller-serve torngat-controller-schedule` prints `active` three
-times, and still does a minute later.
+`systemctl is-active torngat-controller torngat-controller-serve torngat-controller-schedule torngat-controller-tenant`
+prints `active` four times, and still does a minute later.
 
 Which platform version a node runs: `PLATFORM` in `torngat node list` (`status.host.platform_version` in
 `torngat node get NAME`; `-` while none runs), or on the node `torngatd --version`.

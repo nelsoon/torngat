@@ -123,7 +123,7 @@ fn a_serving_wipe_that_cannot_remove_a_part_fails() {
 }
 
 /// The settings of `unit`, in order.
-fn settings(unit: &str) -> Vec<(&str, &str)> {
+pub(crate) fn settings(unit: &str) -> Vec<(&str, &str)> {
     unit.lines()
         .map(str::trim)
         .filter(|l| !l.starts_with('#'))
@@ -132,18 +132,18 @@ fn settings(unit: &str) -> Vec<(&str, &str)> {
 }
 
 /// The values of `key` in `unit`, in order.
-fn values<'a>(unit: &'a str, key: &str) -> Vec<&'a str> {
+pub(crate) fn values<'a>(unit: &'a str, key: &str) -> Vec<&'a str> {
     let found = settings(unit).into_iter().filter(|(k, _)| *k == key);
     found.map(|(_, v)| v).collect()
 }
 
 /// The words of the values of `key` in `unit`.
-fn words<'a>(unit: &'a str, key: &str) -> std::collections::BTreeSet<&'a str> {
+pub(crate) fn words<'a>(unit: &'a str, key: &str) -> std::collections::BTreeSet<&'a str> {
     let values = values(unit, key).into_iter();
     values.flat_map(str::split_whitespace).collect()
 }
 
-/// S6-N5: the two units the agent starts by name are files of the platform extension, and each runs
+/// S6-N5: the units the agent starts by name are files of the platform extension, and each runs
 /// the wipe it stands for: a wrong name would be a wipe that never runs, or the other one twice.
 #[test]
 fn each_wipe_unit_the_agent_starts_runs_its_own_wipe() {
@@ -164,6 +164,10 @@ fn each_wipe_unit_the_agent_starts_runs_its_own_wipe() {
     assert!(matches!(
         runs(crate::agent_side::SERVE_WIPE_UNIT),
         Cmd::ServeWipe { .. }
+    ));
+    assert!(matches!(
+        runs(crate::agent_side::TENANT_WIPE_UNIT),
+        Cmd::TenantWipe { .. }
     ));
 }
 

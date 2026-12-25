@@ -131,9 +131,9 @@ pub enum Caller {
     /// leader's passes over resources.
     Scheduling,
     /// The customers' API (#571): a program of its own later, until then the serving program's
-    /// work. Nothing connects as it yet.
+    /// work. The customers' program connects as it and asks nothing yet.
     Tenant,
-    /// The operators' API (#571), as [`Caller::Tenant`].
+    /// The operators' API (#571): as [`Caller::Tenant`], but nothing connects as it yet.
     Platform,
 }
 
@@ -741,6 +741,20 @@ impl Seam {
                 held: Arc::default(),
             })),
         }
+    }
+
+    /// The customers' program's handle (#571) on what this one, of the first form, is on: under
+    /// that caller's lists, with the operations it was given but the backup's and the platform
+    /// key's, which no call of those lists asks. In the second form it is returned as it is, for its own
+    /// caller, which [`server::Server::new`] refuses.
+    pub fn for_customers(&self) -> Self {
+        let mut seam = self.clone();
+        if let Some(h) = seam.here_mut() {
+            h.platform = None;
+            h.backup = None;
+            seam.caller = Caller::Tenant;
+        }
+        seam
     }
 
     /// The scheduling program's handle on `store` (#144 S2-4): its own lists, no local get, no

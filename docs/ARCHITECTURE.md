@@ -427,15 +427,15 @@ Only the API writes a type's record; the controller's passes read it, whether it
   `Register` as a malformed node status. A restore or a recovery drops it. The node is told a
   removal forced only from the leader's stored start of its force (below, RR-6).
 - A controller stops (SIGINT or SIGTERM) in this order: its scheduling program, which ends at once,
-  within its unit's 10 s (#144 S2-8c); its serving program (S2-6e), whose API listeners and
+  within its unit's 10 s (#144 S2-8c), and beside it the customers' program (#571), within its unit's 8 s; its serving program (S2-6e), whose API listeners and
   control and join endpoints stop together (`Stop`: listening sockets closed at once, requests and
   calls in progress given `STOP_GRACE`, 1 s; connections accepted or queued before the socket closed
   are served in it too, their handshake given `STOP_HANDSHAKES`, 500 ms, and an API connection's first
   request `STOP_FIRST_REQUEST`, 250 ms: `tls::incoming_diverted`), within 5 s and its unit's 8 s
-  (systemd stops both first and in this order, by their units' `After=`); then the controller
+  (systemd stops these first and in this order, by their units' `After=`); then the controller
   program: the seam's two servers (their calls and running writes given `CALL_WITHIN`, 30 s; a
   connection with no running call is cut after 1 s), then the peer listener and the store, within
-  `STOP_LIMIT` (112 s; the agent's stop, which waits for the three programs, has the same one) or
+  `STOP_LIMIT` (112 s; the agent's stop, which waits for all of them, has the same one) or
   until a second signal. The bounded parts are the scheduling unit's 10 s, the serving unit's 8 s, that
   second, that grace and the store's two waits (30 s each), 109 s (109.3 s measured)
   (`the_stop_fits_in_the_units_stop_timeout`); the peer listener's graceful close and Raft's stop
@@ -1699,7 +1699,8 @@ Binding the keys to the controller program through the TPM is issue 223.
 
 ### The controller's three programs (step 2)
 
-**Status: the three programs run; the rest of step 2 is being built.** A member node runs
+**Status: the three programs run, and a fourth, the customers' (#571), which serves nothing yet ([below](#the-customers-program));
+the rest of step 2 is being built.** A member node runs
 `torngatd controller` (the store and the keys), since S2-6e `torngatd serve` (the API's listeners,
 the control and join endpoints, the node index), and since S2-8c `torngatd schedule` (the leader's
 passes). Since S2-2 the serving code (the API, the control service, the
@@ -1730,8 +1731,9 @@ connects to it. Since protocol 10 (#571) the handle knows two more callers, for 
 the customers' (`Caller::Tenant`) and the operators' (`Caller::Platform`), each with its own lists
 of keys to read, to write and to delete only, its own calls (`TENANT_CALLS`, `PLATFORM_CALLS`), its
 own bounds and the one server certificate it may ask for. The customers' puts an organization's
-state key again as it is and changes it in no other way, and the operators' a project's, beside a
-freeze of it (`organization_state.rs`). Nothing connects as either yet: both sides run in the serving program, on its handle. The API's tests give each side's routes that
+state key again as it is and changes it in no other way (`organization_state.rs`). The customers'
+program connects as the first and asks nothing yet ([below](#the-customers-program)); both sides
+run in the serving program, on its handle. The API's tests give each side's routes that
 side's handle, so a route that needs a key off its side's list fails there; two do and are refused,
 an instance's console and its console output, which read the node's record (the node-facing side
 will). Since S2-4b
@@ -1830,6 +1832,31 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
 | Holds | Raft, the state machine, both keys, the member roster | the node index, the links to nodes, the administrator-key cache, the per-address limits, the clean-up of its uploads | the leader's passes (scheduler, deletes, disks, storage, interfaces, images, operations, the removal of compute, reachability) and the liveness table |
 | Never | a listener a client or a node can reach | a store file, a Raft vote, the CA key, the platform key | any key, any store file, any listener, any network socket |
 | Started by | the agent | the controller program's unit | the controller program's unit |
+
+#### The customers' program
+
+`torngatd tenant` (`crates/torngatd/src/tenant.rs`, #571), unit `torngat-controller-tenant.service`, user
+`torngat-tenant`, directory `/var/lib/torngat-controller-tenant`. The customers' API moves into it, so that what reads
+customers' requests holds no link to a node, no administrator's operation and no key but its own server's. **It
+serves nothing yet**: the customers' listeners, consoles and uploads are still the serving program's.
+
+- *Its socket* is `/run/torngat-controller/tenant/seam.sock`, bound by the controller program with the other two
+  once the controller's services run, under the customers' lists (`Seam::for_customers`: `Caller::Tenant`, without the
+  backup and `Volume.Key`). A member without the services has none, and the program waits for good.
+- *Its life* is one run of the controller program, as the scheduling program's: it opens nothing before the first
+  `Describe`, ends with a failure on a fault of its client, and its unit starts it again. Only the controller
+  program's unit starts it, and nothing waits for it.
+- *A host image without its user* (from before this release) keeps nothing else from running: the root step that makes its
+  socket directory may fail (`ExecStartPre=-+`), the controller program then binds no such socket and logs what to do,
+  and the customers' unit alone fails (217/USER).
+- *Its end*: the agent and `member reset` empty its directory last, by `torngat-controller-tenant-wipe.service`
+  (`torngatd tenant-wipe`); the membership is `cleared` only once all wipes exited 0. Where the directory was never made,
+  that wipe is not run.
+- *Its limits*: the first of the programs to be killed when memory is short (`OOMScoreAdjust=300`; the serving and the
+  scheduling program -500, the controller program -900), the least share of the processor (`CPUWeight=100`; 200 for the
+  serving, 400 for the controller program) and 1,024 tasks. Its memory has no limit of its own yet.
+- *The operators' program* comes later; its user `torngat-platform` is in the base image already, so that it needs no
+  other host image.
 
 - **The seam.** The serving and scheduling programs reach the store only through the controller
   program, over gRPC on a Unix socket of their own, the version of the three matched exactly

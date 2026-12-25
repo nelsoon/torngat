@@ -126,7 +126,7 @@ ProtectHome=yes
 # administrator runs, not from this service.) The controller's directory and its
 # serving program's: not the agent's (a second line of defence only, which CAP_SYS_ADMIN can undo;
 # it hides only a directory there at the start).
-InaccessiblePaths=-/efi -/boot -/var/lib/torngat-controller -/var/lib/torngat-controller-serve
+InaccessiblePaths=-/efi -/boot -/var/lib/torngat-controller -/var/lib/torngat-controller-serve -/var/lib/torngat-controller-tenant
 PrivateTmp=yes
 ProtectKernelTunables=yes
 # Except the network's (owner's decision Q160 a, a widening of ProtectKernelTunables): the agent

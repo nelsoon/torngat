@@ -33,6 +33,10 @@ RestartSec=2s
 # It closes its listeners and ends within 5 s. This and the controller program's own stop are
 # waited for by the agent within its limit (the_stop_fits_in_the_units_stop_timeout).
 TimeoutStopSec=8s
+# Killed after the customers' program when the machine is short of memory (see its unit): nodes and
+# operators are served here.
+OOMScoreAdjust=-500
+CPUWeight=200
 # It holds the private keys of its three server certificates.
 LimitCORE=0
 # Open files (soft and hard): the bounds on TLS handshakes in progress (1024 control + 256 join +
@@ -76,6 +80,7 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 # None of it is this program's: the node's own state (its key and identity), the instances', the
-# boot partition, the controller program's directory (the store, the cluster CA, the platform key)
-# and the agent's socket. It asks the controller program, over the serving socket only.
-InaccessiblePaths=-/var/lib/torngat-controller -/run/torngat -/var/lib/torngat -/var/lib/torngat-vm -/run/torngat-vm-control -/efi -/boot -/dev/shm -/dev/mqueue
+# boot partition, the controller program's directory (the store, the cluster CA, the platform key),
+# the agent's socket, the customers' program's directory and socket. It asks the controller program,
+# over the serving socket only.
+InaccessiblePaths=-/var/lib/torngat-controller -/var/lib/torngat-controller-tenant -/run/torngat-controller/tenant -/run/torngat -/var/lib/torngat -/var/lib/torngat-vm -/run/torngat-vm-control -/efi -/boot -/dev/shm -/dev/mqueue

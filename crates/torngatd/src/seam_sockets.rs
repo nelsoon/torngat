@@ -1,11 +1,15 @@
-//! The seam's two sockets of the controller program (#144 S2-6d; spec-144-s2-6 3.2, 3.3, S6-N2):
+//! The seam's sockets of the controller program (#144 S2-6d; spec-144-s2-6 3.2, 3.3, S6-N2):
 //! where it binds them and for whom. On a node they are in `/run/torngat-controller`, a directory
 //! of root's, in two directories root steps of its unit make (`serve` and `schedule`, its own
 //! user's, mode 2750, each of the group of the one user its socket admits: `torngat-serving`,
-//! `torngat-scheduling`); it makes none of them. In the test form (`--seam-dir`) it makes the two
+//! `torngat-scheduling`), and since #571 in a third (`tenant`, for the customers' program's
+//! `torngat-tenant`); it makes none of them. In the test form (`--seam-dir`) it makes the three
 //! directories itself, of its own user and group, and admits its own user. Nothing here holds a
 //! store or a key: the servers on these sockets are made by the keys' half (`start_keys_side`), or
 //! by the member that serves the first one only ([`ServingSocket`]).
+//!
+//! On a base image from before `torngat-tenant` the customers' socket is not bound, which is said,
+//! and all else goes on: nodes and operators do not wait for that program.
 //!
 //! And the liveness stream's socket, which the serving program binds beside them ([`bind_heard`],
 //! #144 S2-8b), in a directory a root step of its own unit makes; and how the serving and the
@@ -21,7 +25,7 @@ use torngat_seam::server::{DIRECTORY_MODE, Server, Socket};
 
 use crate::Res;
 
-/// The directory of root's that holds the two socket directories on a node: made by the first
+/// The directory of root's that holds the socket directories on a node: made by the first
 /// root step of `torngat-controller.service` (root, 0755), so that only root can replace what is
 /// in it (GNU `install -d` follows a link and changes its target).
 pub(crate) const SEAM_DIR: &str = "/run/torngat-controller";
@@ -29,6 +33,11 @@ pub(crate) const SEAM_DIR: &str = "/run/torngat-controller";
 pub(crate) const SERVE: &str = "serve";
 /// The scheduling caller's socket directory, beside [`SERVE`].
 pub(crate) const SCHEDULE: &str = "schedule";
+/// The customers' program's socket directory, beside [`SERVE`] (#571).
+pub(crate) const TENANT: &str = "tenant";
+/// The user the customers' program's socket admits on a node, and the group of its directory
+/// (made by `sysusers.d`).
+pub(crate) const TENANT_USER: &str = "torngat-tenant";
 /// The user the serving socket admits on a node, and the group of its directory: the serving
 /// program's (made by `sysusers.d`).
 pub(crate) const SERVING_USER: &str = "torngat-serving";
@@ -59,7 +68,7 @@ pub(crate) fn server_uid(user: &str, test: bool) -> Res<u32> {
 /// The least and the most time between two attempts to reach the controller program's socket.
 const WAIT: (Duration, Duration) = (Duration::from_millis(200), Duration::from_secs(1));
 
-/// How the serving and the scheduling program reach their controller program: the directory of its
+/// How the serving, the scheduling and the customers' program reach their controller program: the directory of its
 /// sockets, and the user that program must be.
 pub(crate) struct Reach {
     dir: PathBuf,
@@ -139,38 +148,49 @@ pub(crate) fn bind_heard(test: Option<&Path>) -> Res<Socket> {
         .map_err(|e| format!("{}: {e}", dir.display()).into())
 }
 
-/// Where the controller program binds its two sockets, and for whom.
+/// Where the controller program binds its sockets, and for whom.
 #[derive(Debug, Clone)]
 pub(crate) enum SeamAt {
-    /// A node: in [`SEAM_DIR`]'s two directories, made by root steps of its unit, for the users
-    /// [`SERVING_USER`] and [`SCHEDULING_USER`], whose groups they have.
+    /// A node: in [`SEAM_DIR`]'s three directories, made by root steps of its unit, for the users
+    /// [`SERVING_USER`], [`SCHEDULING_USER`] and [`TENANT_USER`], whose groups they have.
     Node,
-    /// The test form: in this directory's two, made by the program itself (mode 2750, its own
+    /// The test form: in this directory's three, made by the program itself (mode 2750, its own
     /// group), for its own user.
     Test(PathBuf),
 }
 
-/// The uid and gid of the one user each of the two sockets admits.
+/// The uid and gid of the one user each of the sockets admits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Clients {
     serving: (u32, u32),
     scheduling: (u32, u32),
+    /// `None`: the base image has no such user, and its socket is not bound.
+    tenant: Option<(u32, u32)>,
 }
 
 impl Clients {
-    /// On a node: `ids` of the serving program's user and of the scheduling program's.
+    /// On a node: `ids` of each program's user. The customers' program's may be missing (a base
+    /// image from before it): said, and only that program is without its socket.
     fn on_a_node(ids: impl Fn(&str) -> Res<(u32, u32)>) -> Res<Self> {
         Ok(Self {
             serving: ids(SERVING_USER)?,
             scheduling: ids(SCHEDULING_USER)?,
+            tenant: ids(TENANT_USER)
+                .inspect_err(|e| {
+                    tracing::error!(error = %e,
+                        "the customers' program has no socket here and does not serve: write this \
+                         release's host image to this node and restart it (nodes, operators and \
+                         the scheduler are served)");
+                })
+                .ok(),
         })
     }
 }
 
 impl SeamAt {
-    /// The directory of the two socket directories, and their clients. In the test form both
+    /// The directory of the socket directories, and their clients. In the test form the
     /// directories are made here, and the group each was made with is its client's: the test's
-    /// user is the client of both.
+    /// user is the client of each.
     fn place(&self) -> Res<(PathBuf, Clients)> {
         match self {
             Self::Node => Ok((SEAM_DIR.into(), Clients::on_a_node(node_user)?)),
@@ -179,18 +199,19 @@ impl SeamAt {
                 let clients = Clients {
                     serving: own_client_dir(&dir.join(SERVE))?,
                     scheduling: own_client_dir(&dir.join(SCHEDULE))?,
+                    tenant: Some(own_client_dir(&dir.join(TENANT))?),
                 };
                 Ok((dir.clone(), clients))
             }
         }
     }
 
-    /// Binds both sockets, the serving one first: each in its directory, once that is a
+    /// Binds the sockets, the serving one first: each in its directory, once that is a
     /// directory, not a link, of this user, of its client's group, mode 2750
     /// ([`Socket::bind`]). A socket bound here and not served is removed when dropped.
     pub(crate) fn bind(&self) -> Res<Sockets> {
         let (dir, clients) = self.place()?;
-        bind_both(&dir, clients)
+        bind_all(&dir, clients)
     }
 
     /// Binds the serving socket alone, as [`SeamAt::bind`] does: a member that does not run the
@@ -201,14 +222,17 @@ impl SeamAt {
     }
 }
 
-/// Binds both sockets in `dir`'s two directories, the serving one first, each for its client:
-/// each directory must have its client's group ([`Socket::bind`]).
-fn bind_both(dir: &Path, clients: Clients) -> Res<Sockets> {
+/// Binds the sockets in `dir`'s directories, the serving one first, each for its client: each
+/// directory must have its client's group ([`Socket::bind`]).
+fn bind_all(dir: &Path, clients: Clients) -> Res<Sockets> {
     let serving = Armed::bind(&dir.join(SERVE), clients.serving)?;
     let scheduling = Armed::bind(&dir.join(SCHEDULE), clients.scheduling)?;
+    let tenant = clients.tenant;
+    let tenant = tenant.map(|c| Armed::bind(&dir.join(TENANT), c));
     Ok(Sockets {
         serving,
         scheduling,
+        tenant: tenant.transpose()?,
     })
 }
 
@@ -225,11 +249,12 @@ fn own_client_dir(dir: &Path) -> Res<(u32, u32)> {
     Ok((rustix::process::geteuid().as_raw(), group))
 }
 
-/// The two sockets, bound and not served yet.
+/// The sockets, bound and not served yet.
 #[derive(Debug)]
 pub(crate) struct Sockets {
     pub(crate) serving: Armed,
     pub(crate) scheduling: Armed,
+    pub(crate) tenant: Option<Armed>,
 }
 
 /// A socket bound and not served yet: its file is removed when it is dropped, unless it was
@@ -281,27 +306,29 @@ impl Drop for Unserved {
     }
 }
 
-/// The seam's two servers, each with its socket bound: made by the keys' half
+/// The seam's servers, each with its socket bound: made by the keys' half
 /// (`KeysSide::seam`), served at once ([`SeamServers::serve`]). Dropped
 /// unserved, their sockets' files go ([`Armed`]).
 #[derive(Debug)]
 pub(crate) struct SeamServers {
     pub(crate) serving: (Server, Armed),
     pub(crate) scheduling: (Server, Armed),
+    pub(crate) tenant: Option<(Server, Armed)>,
 }
 
 /// A server's task: its error as text (the transport's).
-type Served = tokio::task::JoinHandle<Result<(), String>>;
+pub(crate) type Served = tokio::task::JoinHandle<Result<(), String>>;
 
-/// The seam's two servers serving ([`SeamServers::serve`]), until [`SeamTasks::stop`].
+/// The seam's servers serving ([`SeamServers::serve`]), until [`SeamTasks::stop`].
 pub(crate) struct SeamTasks {
     pub(crate) serving: Served,
     pub(crate) scheduling: Served,
+    pub(crate) tenant: Option<Served>,
     stop: tokio::sync::watch::Sender<bool>,
 }
 
 impl SeamServers {
-    /// Serves both sockets, each in a task of its own, until [`SeamTasks::stop`] (or until the
+    /// Serves the sockets, each in a task of its own, until [`SeamTasks::stop`] (or until the
     /// tasks are dropped with their stop's sender).
     pub(crate) fn serve(self) -> SeamTasks {
         let (stop, stopped) = tokio::sync::watch::channel(false);
@@ -315,20 +342,22 @@ impl SeamServers {
         SeamTasks {
             serving: serve(self.serving),
             scheduling: serve(self.scheduling),
+            tenant: self.tenant.map(serve),
             stop,
         }
     }
 }
 
 impl SeamTasks {
-    /// Stops both servers and waits for them: each lets its calls end and waits for the writes
+    /// Stops the servers and waits for them: each lets its calls end and waits for the writes
     /// and operations still running, [`torngat_seam::bounds::CALL_WITHIN`] at most, then cuts its
     /// connections and removes its socket's file. Called before the peer listener and the store
     /// stop: the store must outlive the servers. A task that ended has been awaited by
     /// `Services::serve`.
     pub(crate) async fn stop(self) {
         let _ = self.stop.send(true);
-        for server in [self.serving, self.scheduling] {
+        let servers = [self.serving, self.scheduling];
+        for server in servers.into_iter().chain(self.tenant) {
             if !server.is_finished() {
                 let _ = server.await;
             }
@@ -396,7 +425,7 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
     use super::*;
 
-    /// Test form: both directories are made 2750 and both sockets bound 0660 in them; dropped
+    /// Test form: the directories are made 2750 and the sockets bound 0660 in them; dropped
     /// unserved (a serving half that failed after the keys' half bound them), their files go.
     #[tokio::test]
     async fn sockets_bound_and_not_served_are_removed_when_dropped() {
@@ -404,14 +433,14 @@ mod tests {
         let dir = root.path().join("seam");
         let at = SeamAt::Test(dir.clone());
         let sockets = at.bind().unwrap();
-        for which in [SERVE, SCHEDULE] {
+        for which in [SERVE, SCHEDULE, TENANT] {
             let d = std::fs::symlink_metadata(dir.join(which)).unwrap();
             assert_eq!(d.permissions().mode() & 0o7777, DIRECTORY_MODE, "{which}");
             let s = std::fs::symlink_metadata(socket_in(&dir, which)).unwrap();
             assert_eq!(s.permissions().mode() & 0o777, 0o660, "{which}");
         }
         drop(sockets);
-        for which in [SERVE, SCHEDULE] {
+        for which in [SERVE, SCHEDULE, TENANT] {
             assert!(!socket_in(&dir, which).exists(), "{which} left");
         }
         // Bound again in the same directories (a start tried again).
@@ -424,11 +453,12 @@ mod tests {
         drop(serving);
     }
 
-    /// The same user and group for both sockets.
+    /// The same user and group for each socket.
     fn both(uid: u32, gid: u32) -> Clients {
         Clients {
             serving: (uid, gid),
             scheduling: (uid, gid),
+            tenant: Some((uid, gid)),
         }
     }
 
@@ -442,11 +472,13 @@ mod tests {
         let ids = |user: &str| match user {
             "torngat-serving" => Ok((991, 981)),
             "torngat-scheduling" => Ok((992, 982)),
+            "torngat-tenant" => Ok((993, 983)),
             _ => Err("another user".into()),
         };
         let clients = Clients::on_a_node(ids).unwrap();
         assert_eq!(clients.serving, (991, 981));
         assert_eq!(clients.scheduling, (992, 982));
+        assert_eq!(clients.tenant, Some((993, 983)));
 
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("seam");
@@ -457,16 +489,18 @@ mod tests {
         let clients = Clients {
             serving: (uid, group),
             scheduling: (uid, group.wrapping_add(1)),
+            tenant: None,
         };
-        let e = bind_both(&dir, clients).unwrap_err().to_string();
+        let e = bind_all(&dir, clients).unwrap_err().to_string();
         assert!(e.contains("client's group") && e.contains(SCHEDULE), "{e}");
 
         // This user is the serving socket's client and not the scheduling one's.
         let clients = Clients {
             serving: (uid, group),
             scheduling: (uid.wrapping_add(1), group),
+            tenant: None,
         };
-        let sockets = bind_both(&dir, clients).unwrap();
+        let sockets = bind_all(&dir, clients).unwrap();
         let store_dir = tempfile::tempdir().unwrap();
         let net = torngat_store::testnet::TestNet::default();
         let config = torngat_store::default_config();
@@ -494,6 +528,7 @@ mod tests {
                 server(torngat_seam::Seam::scheduling(store.clone())),
                 sockets.scheduling,
             ),
+            tenant: None,
         }
         .serve();
         let answered = |which: &'static str, caller| {
@@ -513,6 +548,37 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 
+    /// #571: on a base image from before the customers' program's user (its root step made no
+    /// directory), its socket alone is not bound: nodes and operators keep the controller. The
+    /// other users stay needed. With the user there, a directory that is not its is refused as any.
+    #[tokio::test]
+    async fn without_the_customers_user_only_its_socket_is_missing() {
+        let without = |missing: &'static str| {
+            Clients::on_a_node(move |user| match user {
+                u if u == missing => Err("the user is missing".into()),
+                _ => Ok((991, 981)),
+            })
+        };
+        assert_eq!(without(TENANT_USER).unwrap().tenant, None);
+        assert!(without(SERVING_USER).is_err() && without(SCHEDULING_USER).is_err());
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("seam");
+        drop(SeamAt::Test(dir.clone()).bind().unwrap());
+        std::fs::remove_dir(dir.join(TENANT)).unwrap();
+        let group = std::fs::symlink_metadata(dir.join(SERVE)).unwrap().gid();
+        let uid = rustix::process::geteuid().as_raw();
+        let clients = Clients {
+            tenant: None,
+            ..both(uid, group)
+        };
+        let sockets = bind_all(&dir, clients).unwrap();
+        assert!(sockets.tenant.is_none());
+        assert!(socket_in(&dir, SERVE).exists() && socket_in(&dir, SCHEDULE).exists());
+        drop(sockets);
+        assert!(bind_all(&dir, both(uid, group)).is_err());
+    }
+
     /// A directory of another group than the client's is refused, the sockets' files are not
     /// left, and nothing is bound in the other directory: the node form's check (the client's
     /// group from `/etc/passwd`, not the directory's own).
@@ -524,13 +590,13 @@ mod tests {
         drop(SeamAt::Test(dir.clone()).bind().unwrap());
         let group = std::fs::symlink_metadata(dir.join(SERVE)).unwrap().gid();
         let uid = rustix::process::geteuid().as_raw();
-        let e = bind_both(&dir, both(uid, group.wrapping_add(1))).unwrap_err();
+        let e = bind_all(&dir, both(uid, group.wrapping_add(1))).unwrap_err();
         assert!(e.to_string().contains("client's group"), "{e}");
-        for which in [SERVE, SCHEDULE] {
+        for which in [SERVE, SCHEDULE, TENANT] {
             assert!(!socket_in(&dir, which).exists(), "{which} left");
         }
         // The client's own group is admitted.
-        drop(bind_both(&dir, both(uid, group)).unwrap());
+        drop(bind_all(&dir, both(uid, group)).unwrap());
     }
 
     /// The second socket's bind fails (its directory is a file): the first, bound, is removed.

@@ -27,6 +27,9 @@ RestartSec=2s
 # program's own stop are waited for by the agent within its limit
 # (the_stop_fits_in_the_units_stop_timeout).
 TimeoutStopSec=10s
+# Killed after the customers' program when the machine is short of memory (see its unit).
+OOMScoreAdjust=-500
+CPUWeight=100
 # It holds no key, but reads every project's instances.
 LimitCORE=0
 MemorySwapMax=0
@@ -64,8 +67,8 @@ SystemCallFilter=@system-service
 PrivateNetwork=yes
 IPAddressDeny=any
 RestrictAddressFamilies=AF_UNIX
-# None of it is this program's: the other two programs' directories (the store, the cluster CA, the
-# platform key; the server keys, the uploads), the serving program's socket directory, the agent's
+# None of it is this program's: the other programs' directories (the store, the cluster CA, the
+# platform key; the server keys, the uploads), the other two's socket directories, the agent's
 # socket, the node's own state, the instances', the boot partition. It asks the controller program
 # on its scheduling socket, and hears of the nodes on the serving program's liveness socket.
-InaccessiblePaths=-/var/lib/torngat-controller -/var/lib/torngat-controller-serve -/run/torngat-controller/serve -/run/torngat -/var/lib/torngat -/var/lib/torngat-vm -/run/torngat-vm-control -/efi -/boot -/dev/shm -/dev/mqueue
+InaccessiblePaths=-/var/lib/torngat-controller -/var/lib/torngat-controller-tenant -/run/torngat-controller/tenant -/var/lib/torngat-controller-serve -/run/torngat-controller/serve -/run/torngat -/var/lib/torngat -/var/lib/torngat-vm -/run/torngat-vm-control -/efi -/boot -/dev/shm -/dev/mqueue

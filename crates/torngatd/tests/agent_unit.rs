@@ -91,6 +91,7 @@ fn the_agent_is_root_bounded_to_four_capabilities() {
         "-/boot",
         "-/var/lib/torngat-controller",
         "-/var/lib/torngat-controller-serve",
+        "-/var/lib/torngat-controller-tenant",
     ] {
         assert!(hidden.contains(&p), "{p}");
     }
@@ -666,6 +667,12 @@ fn only_the_controller_program_s_unit_starts_the_serving_program() {
 #[test]
 fn only_the_controller_program_s_unit_starts_the_scheduling_program() {
     only_the_controller_program_s_unit_starts("torngat-controller-schedule");
+}
+
+/// #571: the same of the customers' program's unit.
+#[test]
+fn only_the_controller_program_s_unit_starts_the_customers_program() {
+    only_the_controller_program_s_unit_starts("torngat-controller-tenant");
 }
 
 /// The rule of `only_the_controller_program_s_unit_starts_the_serving_program` for the unit

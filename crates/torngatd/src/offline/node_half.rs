@@ -295,7 +295,7 @@ pub(crate) fn reset_prompt(what: &str, dials: &str, cfg: &NodeConfig) -> String 
 /// the controller's only). The controller half first says what its directory holds and holds it;
 /// this half then decides, asks, and writes `node.json` (an agent's role, no section, the mark),
 /// and only then lets the half wipe; it then removes the admin token files, and has the serving
-/// program's directory emptied last ([`Launch::empty_serving`]).
+/// program's directory and the customers' program's emptied last ([`Launch::empty_programs`]).
 pub(crate) fn reset(
     data: &Path,
     controller: Option<&str>,
@@ -348,7 +348,7 @@ pub(crate) fn reset(
         && dials.is_none()
         && !found.dirs
         && !tokens.iter().any(|p| p.exists())
-        && super::serving_left(data)?.is_empty()
+        && !super::programs_left(data)?
     {
         return Err(
             "nothing to reset: node.json has no member section, and there is no store \
@@ -405,7 +405,7 @@ pub(crate) fn reset(
     std::fs::File::open(data)?.sync_all()?;
     // Last, once the controller half wiped. A failure fails the reset; run again, it finds what is
     // left there.
-    wiped.extend(launch.empty_serving(data)?);
+    wiped.extend(launch.empty_programs(data)?);
     Ok(Reset {
         section,
         wiped,

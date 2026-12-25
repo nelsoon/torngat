@@ -187,9 +187,19 @@ pub fn ctl(data: &Path) -> PathBuf {
 /// (#144 S2-6e): beside the controller program's ([`ctl`]), `<its name>-serve`.
 #[allow(dead_code)]
 pub fn serving(data: &Path) -> PathBuf {
+    beside_ctl(data, "serve")
+}
+
+/// The customers' program's directory, as [`serving`] is the serving program's: `<its name>-tenant`.
+#[allow(dead_code)]
+pub fn tenant(data: &Path) -> PathBuf {
+    beside_ctl(data, "tenant")
+}
+
+fn beside_ctl(data: &Path, program: &str) -> PathBuf {
     let ctl = ctl(data);
     let name = ctl.file_name().unwrap().to_string_lossy();
-    ctl.with_file_name(format!("{name}-serve"))
+    ctl.with_file_name(format!("{name}-{program}"))
 }
 
 /// `args` of a `torngatd` command, with `--controller-child` for those that run in two halves

@@ -4,10 +4,11 @@
 Description=Torngat controller program (store, cluster keys, peer listener)
 Documentation=https://github.com/nelsoon/torngat
 After=network-online.target systemd-sysext.service
-# Its serving program (#144 S2-6) and its scheduling program (S2-8): started by this unit only,
+# Its serving program (#144 S2-6), its scheduling program (S2-8) and the customers' program (#571):
+# started by this unit only,
 # never by the agent; their units name this one under PartOf= and After= only (N11). Wants=, not
 # Requires=: one of them that cannot start does not keep the store from starting.
-Wants=torngat-controller-serve.service torngat-controller-schedule.service
+Wants=torngat-controller-serve.service torngat-controller-schedule.service torngat-controller-tenant.service
 # Started again every 2 s after a failure (RestartSec=), never given up on: a refusal it
 # cannot get past (a recovery cut short) keeps it trying until an operator acts.
 StartLimitIntervalSec=0
@@ -23,16 +24,23 @@ StateDirectoryMode=0700
 # The seam's socket directories (#144 S2-6d, Q410 b): made by root steps (+: as root, outside the
 # sandbox below), each for its client's group, in /run/torngat-controller, a directory of root's.
 # GNU install -d follows a link and changes its target: with the parent root's, only root can put
-# one at serve or schedule. The program binds seam.sock (0660) in each itself, and checks the
+# one at serve, schedule or tenant. The program binds seam.sock (0660) in each itself, and checks the
 # directory (its own user, the client's group, 2750, not a link) before it does.
 ExecStartPre=+/usr/bin/install -d -m 0755 -o root -g root /run/torngat-controller
 ExecStartPre=+/usr/bin/install -d -m 2750 -o torngat-controller -g torngat-serving /run/torngat-controller/serve
 ExecStartPre=+/usr/bin/install -d -m 2750 -o torngat-controller -g torngat-scheduling /run/torngat-controller/schedule
+# "-": on a host image from before the user torngat-tenant this step fails and the program starts
+# without that socket: nodes, operators and the scheduler do not wait for the customers' program.
+ExecStartPre=-+/usr/bin/install -d -m 2750 -o torngat-controller -g torngat-tenant /run/torngat-controller/tenant
 ExecStart=/usr/bin/torngatd controller
 Restart=on-failure
 RestartSec=2s
 # Its stop sequence ends within this (the seam's grace, the store's stop).
 TimeoutStopSec=120s
+# The last of the controller's programs to be killed when the machine is short of memory: the others
+# do nothing without it (see torngat-controller-tenant.service).
+OOMScoreAdjust=-900
+CPUWeight=400
 # It holds keys.
 LimitCORE=0
 # Open files (soft and hard): the store, the other controllers' connections and the seam's.
@@ -48,14 +56,14 @@ PrivateTmp=yes
 # torngat-controller-schedule.service.
 PrivateIPC=yes
 ProtectSystem=strict
-# /run read-only but for the seam's two socket directories. ProtectSystem=strict alone does not
+# /run read-only but for the seam's socket directories. ProtectSystem=strict alone does not
 # keep it so: ProtectProc=, ProtectKernelTunables= or ProtectControlGroups= below each mount /run
 # writable again (systemd 257). Connecting to the agent's socket needs no writable mount.
 ReadOnlyPaths=/run
-# "-": systemd sets up this namespace for the root steps above too, before they made the two
+# "-": systemd sets up this namespace for the root steps above too, before they made the
 # directories; without it the first start of each boot fails at that step (status 226). The
-# program's own start gets the namespace again, with both there and writable.
-ReadWritePaths=-/run/torngat-controller/serve -/run/torngat-controller/schedule
+# program's own start gets the namespace again, with them there and writable.
+ReadWritePaths=-/run/torngat-controller/serve -/run/torngat-controller/schedule -/run/torngat-controller/tenant
 ProtectHome=yes
 ProtectProc=invisible
 ProtectKernelTunables=yes
