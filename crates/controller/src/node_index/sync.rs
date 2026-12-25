@@ -1126,10 +1126,9 @@ pub(crate) type WantedObjects = (BTreeMap<ObjectKey, Vec<u8>>, BTreeSet<PKind>);
 /// failed or did not answer within [`STORE_CALL`] (making it is safe to repeat: it writes only
 /// where there is none). Past that it is logged, and made at the next reason.
 pub(super) async fn make_history(shared: Arc<Shared>) {
-    let wait = shared.hooks.history_wait().unwrap_or(HISTORY_WAIT);
     loop {
         shared.make_history.notified().await;
-        let deadline = Instant::now() + wait;
+        let deadline = Instant::now() + shared.hooks.history_wait().unwrap_or(HISTORY_WAIT);
         let failed = loop {
             let serving = {
                 let st = shared.read();
