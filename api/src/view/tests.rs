@@ -309,6 +309,15 @@ fn policy_shown_fields() {
 }
 
 #[test]
+fn deny_rule_shown_fields() {
+    fn is_shown(_: &impl Shown) {}
+    let rule = samples::deny_rule();
+    is_shown(&rule);
+    let seen = paths(&to_json(&rule));
+    assert!(seen.iter().eq(samples::DENY_RULE_SHOWN), "{seen:?}");
+}
+
+#[test]
 fn role_shown_fields() {
     fn is_shown(_: &impl Shown) {}
     let role = samples::role();

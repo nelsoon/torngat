@@ -52,6 +52,7 @@ fn world() -> World {
             provider(org("umbrella"), OTHER),
             provider(Node::Platform {}, OPERATORS),
         ],
+        rules: Vec::new(),
     }
 }
 
@@ -60,7 +61,7 @@ fn user(owner: Owner, provider: u128, id: &str) -> Who {
         owner,
         provider_uid: uid(provider),
         id: id.to_owned(),
-        groups: Vec::new(),
+        groups: Groups::NotStated,
     })
 }
 
@@ -531,7 +532,7 @@ fn a_refusal_names_no_custom_role_to_a_stranger() {
     let mut w = world();
     let named = |w: &World, who: &Who, on: &Node| {
         let refused = ask(w, &catalogue, who, WRITE, on);
-        let Outcome::Deny { held_by } = refused else {
+        let Outcome::Deny { held_by, .. } = refused else {
             panic!("{refused:?}");
         };
         assert_eq!(held_by, [role("editor"), role("admin")]);

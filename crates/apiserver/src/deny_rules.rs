@@ -1,0 +1,381 @@
+//! An organization's deny rules (#560): their routes and their writes.
+//!
+//! In the keyspace `iam`, `orgs/<org>/denyrules/<name>` ([`DenyRuleRecord`]), those on a project of
+//! it among them. A rule is made and deleted, never changed. Both put the organization's state key
+//! again, as it is, on the condition that it is the one that was read before the rules were. So
+//! their number is exact, and whatever was decided without a rule, or by one, is decided again
+//! ([`crate::auth::proof`]), which sees a rule by that key alone.
+//!
+//! Who may list, read and delete the rules is decided without them ([`Permission::deniable`]), and
+//! nothing that does so here needs a rule to be readable, or their number to be one there can be: the
+//! organization's administrator can repair them, whatever is stored.
+
+use std::collections::BTreeMap;
+
+use axum::extract::{Extension, Path, State};
+use serde::Deserialize;
+use torngat_api::deny::{
+    CreateDenyRuleRequest, DenyPrincipal, DenyRule, DenyRuleError, DenyRuleMeta, DenyRuleState,
+    DenyRuleStatus, MAX_DENY_RULES_PER_ORGANIZATION, NewDenyRuleSpec,
+};
+use torngat_api::iam::Node;
+use torngat_api::tenancy::State as Life;
+use torngat_api::view::Empty;
+use torngat_api::{Etag, Name, Scope};
+use torngat_iam::{DenyRuleRecord, Format, Permission, Principal, StoredDenyRule};
+use torngat_store::{Condition, Key, Operation, Prefix, Versioned};
+use uuid::Uuid;
+
+use crate::answer::Show;
+use crate::auth::Authorized;
+use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
+use crate::custom_roles::as_read;
+use crate::handlers::{
+    DEFAULT_PAGE, DeleteQuery, ListQuery, ListResponse, MAX_PAGE, body, in_own_task, last_segment,
+    name, now, query,
+};
+use crate::identity_providers::nameable;
+use crate::load::{NodeRead, node};
+use crate::revision::{check_etag, etag};
+use crate::role_bindings::{shown_author, some_of, still_there, write_on};
+use crate::tenancy::{Body, changed, log_change, path, resolved, state_key, state_now};
+use crate::{ApiError, AppState};
+
+impl From<DenyRuleError> for ApiError {
+    fn from(e: DenyRuleError) -> Self {
+        invalid(e)
+    }
+}
+
+// Both written out from the keyspace on, for the scan of what a program may touch
+// (`crates/torngatd/tests/store_sides.rs`).
+
+/// `rule` is any that a key can have, not a [`Name`] alone: what another program stored is deleted
+/// too.
+fn rule_key(org: &Name, rule: &str) -> Result<Key, ApiError> {
+    Key::new("iam", ["orgs", org.as_str(), "denyrules", rule])
+        .map_err(|_| invalid("invalid deny rule name"))
+}
+
+fn rules_of(org: &Name) -> Result<Prefix, ApiError> {
+    Prefix::new("iam", ["orgs", org.as_str(), "denyrules"])
+        .map_err(|e| ApiError::Internal(e.to_string()))
+}
+
+fn rule_path(org: &Name, rule: &str) -> String {
+    format!("orgs/{org}/denyRules/{rule}")
+}
+
+/// The project that a rule is on; `None`: it is on the organization itself.
+fn project_of(on: &Node) -> Option<Scope> {
+    match on.clone() {
+        Node::Project { org, project } => Some(Scope::Project { org, project }),
+        _ => None,
+    }
+}
+
+const KIND: &str = "deny rule";
+
+/// The rule stored as `v` under the name `rule` of the organization `on`, as it is answered. Of one
+/// that cannot be used, that alone is said, with what deletes it.
+async fn shown(st: &AppState, on: &NodeRead, rule: &str, v: &Versioned) -> DenyRule {
+    let mut metadata = DenyRuleMeta {
+        name: rule.to_owned(),
+        etag: Some(etag(st.cluster, v.revision)),
+        uid: None,
+        node: None,
+        node_uid: None,
+        create_time: None,
+        created_by: None,
+    };
+    let stored = StoredDenyRule::decode(rule, &v.value);
+    let Some(read) = stored.of(&node(&on.of), on.state.map(|s| s.uid)) else {
+        let state = Some(DenyRuleState::Unreadable);
+        return DenyRule {
+            metadata,
+            spec: None,
+            status: DenyRuleStatus { state },
+        };
+    };
+    let record = read.record().clone();
+    let state = match project_of(&record.node) {
+        None => Some(DenyRuleState::Active),
+        // Not said when it cannot be read, which is in the log: that holds up no list.
+        Some(of) => state_now(st, &of).await.ok().map(|now| {
+            let is_it = now.is_some_and(|(s, _)| {
+                s.uid == record.node_uid && !matches!(s.state, Life::Gone(_))
+            });
+            if is_it {
+                DenyRuleState::Active
+            } else {
+                DenyRuleState::NodeGone
+            }
+        }),
+    };
+    metadata.uid = Some(record.uid);
+    metadata.node = Some(record.node);
+    metadata.node_uid = Some(record.node_uid);
+    metadata.create_time = Some(record.create_time);
+    metadata.created_by = Some(shown_author(record.created_by));
+    DenyRule {
+        metadata,
+        spec: Some(record.spec),
+        status: DenyRuleStatus { state },
+    }
+}
+
+// ---------- the routes ----------
+
+pub async fn list_deny_rules(
+    State(st): State<AppState>,
+    Extension(authorized): Extension<Authorized>,
+    Path(org): Path<String>,
+    q: Params<ListQuery>,
+) -> Result<Show<ListResponse<DenyRule>>, ApiError> {
+    let q = query(q)?;
+    let org = name("organization", &org)?;
+    authorized.there()?;
+    let after = q.page_token.map(|t| rule_key(&org, &t)).transpose()?;
+    let size = q.page_size.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
+    let rows = st.seam.list(&rules_of(&org)?, after.as_ref(), size).await?;
+    let on = authorized.node()?;
+    let mut items = Vec::with_capacity(rows.len());
+    for (key, v) in &rows {
+        items.push(shown(&st, on, last_segment(key), v).await);
+    }
+    let last = rows.last().filter(|_| rows.len() == size);
+    let next_page_token = last.map(|(key, _)| last_segment(key).to_owned());
+    Ok(Show(ListResponse {
+        items,
+        next_page_token,
+    }))
+}
+
+pub async fn get_deny_rule(
+    State(st): State<AppState>,
+    Extension(authorized): Extension<Authorized>,
+    Path((org, rule)): Path<(String, String)>,
+) -> Result<Show<DenyRule>, ApiError> {
+    let org = name("organization", &org)?;
+    authorized.there()?;
+    let found = st.seam.get(&rule_key(&org, &rule)?).await?;
+    let found = found.ok_or_else(|| ApiError::NotFound(rule_path(&org, &rule)))?;
+    Ok(Show(shown(&st, authorized.node()?, &rule, &found).await))
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateDenyRuleQuery {
+    deny_rule_id: String,
+}
+
+pub async fn create_deny_rule(
+    State(st): State<AppState>,
+    Extension(by): Extension<Principal>,
+    Extension(authorized): Extension<Authorized>,
+    Path(org): Path<String>,
+    q: Params<CreateDenyRuleQuery>,
+    b: Body<CreateDenyRuleRequest>,
+) -> Result<Show<DenyRule>, ApiError> {
+    let id = name(KIND, &query(q)?.deny_rule_id)?;
+    let org = name("organization", &org)?;
+    let asked = body(b)?;
+    asked.validate()?;
+    let on = authorized.node()?.clone();
+    let within = authorized.within()?;
+    if asked.node.org() != Some(&org) {
+        return Err(invalid("node: it is not in this organization"));
+    }
+    for (at, name) in asked.spec.permissions.iter().enumerate() {
+        let why = match Permission::from_name(name) {
+            None => "there is no such permission",
+            Some(p) if !p.deniable() => "no deny rule can take this permission away",
+            Some(_) => continue,
+        };
+        return Err(invalid(format!("permissions[{at}]: {why}")));
+    }
+    in_own_task(async move { create_in(&st, &by, &within.by, &on, (&org, id), asked).await }).await
+}
+
+/// The rest of [`create_deny_rule`]. Its write has at most as many conditions as the store takes
+/// (`the_largest_deny_rule_is_made`).
+async fn create_in(
+    st: &AppState,
+    by: &Principal,
+    authorized: &Authorized,
+    on: &NodeRead,
+    (org, id): (&Name, Name),
+    asked: CreateDenyRuleRequest,
+) -> Result<Show<DenyRule>, ApiError> {
+    let (key, what) = (rule_key(org, id.as_str())?, rule_path(org, id.as_str()));
+    let project = project_of(&asked.node);
+    let mut record = DenyRuleRecord {
+        v: Format,
+        uid: Uuid::now_v7(),
+        name: id,
+        node: asked.node,
+        node_uid: Uuid::nil(),
+        spec: asked.spec,
+        create_time: now(),
+        created_by: by.author(),
+    };
+    for failed in 0..CAS_RETRIES {
+        if failed > 0 {
+            retry_wait(failed).await;
+        }
+        let at = still_there(st, on).await?;
+        record.node_uid = resolved(&on.of, Some(at.0))?;
+        // Each that is stored counts, whether it can be read or not.
+        let most = MAX_DENY_RULES_PER_ORGANIZATION;
+        let rows = st.seam.list(&rules_of(org)?, None, most).await?;
+        if rows.iter().any(|(k, _)| *k == key) {
+            return Err(ApiError::AlreadyExists(what));
+        }
+        if rows.len() >= most {
+            return Err(ApiError::FailedPrecondition(format!(
+                "{} has {most} deny rules, the most there can be: delete one",
+                path(&on.of)
+            )));
+        }
+        let mut was = vec![Condition::Absent { key: key.clone() }];
+        if let Some(of) = &project {
+            let now = state_now(st, of).await?;
+            record.node_uid = resolved(of, now.map(|(state, _)| state))?;
+            let key = state_key(of)?;
+            was.extend(now.map(|(_, at)| as_read(key, at)));
+        }
+        was.extend(with_uids(st, org, &mut record.spec).await?);
+        let value = record.encode().map_err(invalid)?;
+        let put = Operation::Put {
+            key: key.clone(),
+            value: value.clone(),
+        };
+        let log = |done: &_| log_change(by, KIND, &what, record.uid, "made", done);
+        if let Some(revision) = write_on(authorized, &on.of, at, was, put, log).await? {
+            let made = Versioned { value, revision };
+            return Ok(Show(shown(st, on, record.name.as_str(), &made).await));
+        }
+    }
+    Err(changed(&on.of))
+}
+
+/// Gives each principal of `spec` the uid of what has its name now: the conditions that it still has.
+async fn with_uids(
+    st: &AppState,
+    org: &Name,
+    spec: &mut NewDenyRuleSpec,
+) -> Result<Vec<Condition>, ApiError> {
+    let mut providers = BTreeMap::new();
+    for p in spec.principals.iter_mut().chain(&mut spec.except) {
+        match p {
+            DenyPrincipal::User(who) | DenyPrincipal::Group(who) => {
+                if !providers.contains_key(&who.provider) {
+                    let read = nameable(st, org, &who.provider).await?;
+                    providers.insert(who.provider.clone(), read);
+                }
+                who.provider_uid = providers.get(&who.provider).map(|(uid, _)| *uid);
+            }
+            // No route makes one yet (#558).
+            DenyPrincipal::ServiceAccount(a) => {
+                let name = a.owner.full_name(&a.account);
+                return Err(invalid(format!("there is no service account {name}")));
+            }
+            DenyPrincipal::All {} | DenyPrincipal::Users {} | DenyPrincipal::ServiceAccounts {} => {
+            }
+        }
+    }
+    Ok(providers.into_values().map(|(_, read)| read).collect())
+}
+
+pub async fn delete_deny_rule(
+    State(st): State<AppState>,
+    Extension(by): Extension<Principal>,
+    Extension(authorized): Extension<Authorized>,
+    Path((org, rule)): Path<(String, String)>,
+    q: Params<DeleteQuery>,
+) -> Result<Show<Empty>, ApiError> {
+    let org = name("organization", &org)?;
+    let asked = query(q)?.etag.map(Etag);
+    let on = authorized.node()?.clone();
+    let within = authorized.within()?;
+    in_own_task(async move { delete_in(&st, &by, &within.by, &on, (&org, &rule), asked).await })
+        .await
+}
+
+/// The rest of [`delete_deny_rule`]: of any that is stored, whether it can be read or not.
+async fn delete_in(
+    st: &AppState,
+    by: &Principal,
+    authorized: &Authorized,
+    on: &NodeRead,
+    (org, rule): (&Name, &str),
+    asked: Option<Etag>,
+) -> Result<Show<Empty>, ApiError> {
+    let (key, what) = (rule_key(org, rule)?, rule_path(org, rule));
+    for failed in 0..CAS_RETRIES {
+        if failed > 0 {
+            retry_wait(failed).await;
+        }
+        let at = still_there(st, on).await?;
+        resolved(&on.of, Some(at.0))?;
+        let old = st.seam.get(&key).await?;
+        let old = old.ok_or_else(|| ApiError::NotFound(what.clone()))?;
+        check_etag(st.cluster, asked.as_ref(), &old)?;
+        let read = StoredDenyRule::decode(rule, &old.value);
+        let uid = read.rule.map_or(Uuid::nil(), |r| r.record().uid);
+        let was = vec![as_read(key.clone(), old.revision)];
+        let gone = Operation::Delete { key: key.clone() };
+        let log = |done: &_| log_change(by, KIND, &what, uid, "deleted", done);
+        let done = write_on(authorized, &on.of, at, was, gone, log).await?;
+        if done.is_some() {
+            return Ok(Show(Empty {}));
+        }
+    }
+    Err(changed(&on.of))
+}
+
+/// Refuses the delete of the identity provider `name`, `what`, while a deny rule is about a user or a
+/// group of it: signed in through another one, they would no longer be who the rule names. An
+/// exception for one does not hold it back: it then lets nobody through. A rule that cannot be read
+/// could name it, and does hold it back.
+///
+/// As for role bindings ([`crate::role_bindings::none_names`]), the provider was read disabled, or
+/// damaged, before this, and no rule is made that names one of those: so none is made after this
+/// search that the delete does not see.
+pub(crate) async fn none_names(
+    st: &AppState,
+    org: &Name,
+    name: &Name,
+    what: &str,
+) -> Result<(), ApiError> {
+    let most = MAX_DENY_RULES_PER_ORGANIZATION;
+    let rows = st.seam.list(&rules_of(org)?, None, most + 1).await?;
+    let refused = |why| Err(ApiError::FailedPrecondition(why));
+    if rows.len() > most {
+        return refused(format!(
+            "orgs/{org} has more than {most} deny rules: delete some first"
+        ));
+    }
+    let mut found = Vec::new();
+    for (key, v) in &rows {
+        let rule = last_segment(key);
+        let Ok(read) = StoredDenyRule::decode(rule, &v.value).rule else {
+            let rule = rule_path(org, rule);
+            return refused(format!("{rule} cannot be read: delete it first"));
+        };
+        // A provider's name is never another one's in the organization.
+        let of_it = |p: &DenyPrincipal| match p {
+            DenyPrincipal::User(who) | DenyPrincipal::Group(who) => who.provider == *name,
+            _ => false,
+        };
+        if read.record().spec.principals.iter().any(of_it) {
+            found.push(rule_path(org, rule));
+        }
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    refused(format!(
+        "{what} has users or groups that deny rules name, delete these rules first: {}",
+        some_of(found)
+    ))
+}

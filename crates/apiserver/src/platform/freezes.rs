@@ -233,8 +233,8 @@ pub async fn create_freeze(
 }
 
 /// How long a freeze is tried while others move the state key that it is written on. Whoever may
-/// change a role, a provider, a tag key or a tag, or the project does, and that can be whom the
-/// freeze is for.
+/// change a role, a provider, a tag key, a tag, a deny rule or the project does, and that can be whom
+/// the freeze is for.
 const LAND_WITHIN: Duration = Duration::from_secs(30);
 
 /// The rest of [`create_freeze`], tried for `within`. The same freeze asked for again answers the

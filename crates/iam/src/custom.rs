@@ -19,7 +19,9 @@ use uuid::Uuid;
 use crate::{CatalogueError, Class, Permission, Role, Scope};
 
 /// What each permission that was split gives beside itself: a permission's meaning never narrows,
-/// so a role stored before the split goes on giving what it gave. In the order of the splits.
+/// so a role stored before the split goes on giving what it gave, and a deny rule denying what it
+/// denied. In the order of the splits. Whoever splits off a part that is a `get` or a `list` decides
+/// whether the set `changes` of a deny rule is to deny that read: with the part here, it does.
 pub(crate) type Implies = &'static [(Permission, &'static [Permission])];
 pub(crate) const IMPLIES: Implies = &[];
 
@@ -321,13 +323,14 @@ mod tests {
                 uid: corp,
                 disabled: false,
             }],
+            rules: Some(Vec::new()),
             now: None,
         };
         let who = Who::User(User {
             owner: Owner::Organization(acme),
             provider_uid: corp,
             id: "ann".into(),
-            groups: Vec::new(),
+            groups: torngat_api::identity::Groups::NotStated,
         });
         (who, facts)
     }
@@ -377,6 +380,8 @@ mod tests {
         for (split, parts) in IMPLIES.iter().chain(TEST_IMPLIES) {
             for part in *parts {
                 assert_eq!(part.is_platform(), split.is_platform(), "{split}: {part}");
+                // Or a rule that denies the split one would let its part through.
+                assert!(part.deniable() || !split.deniable(), "{split}: {part}");
                 assert!(
                     split.class() != Class::Open || part.class() == Class::Open,
                     "{split}: {part}"

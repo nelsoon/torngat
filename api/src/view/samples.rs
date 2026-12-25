@@ -18,12 +18,16 @@ use crate::compute::{
     BootDisk, Capability, DiskRef, ImageRef, Instance, InstancePhase, InstanceSpec, InstanceStatus,
     PowerState, Runtime,
 };
+use crate::deny::{
+    DenyPrincipal, DenyRule, DenyRuleMeta, DenyRuleState, DenyRuleStatus, NewDenyRuleSpec,
+    PermissionSet,
+};
 use crate::freeze::{
     ENFORCED, Freeze, FreezeDeletes, FreezeLevel, FrozenInstances, Lifted, NOT_ENFORCED_YET,
 };
 use crate::iam::{
-    Identity, Node, NodeKind, NotApplied, Origin, Policy, Principal, Role, RoleBinding,
-    RoleBindingMeta, RoleBindingSpec, RoleBindingStatus, RoleName, RoleOwner,
+    AccountOwner, AccountRef, Identity, Node, NodeKind, NotApplied, Origin, Policy, Principal,
+    Role, RoleBinding, RoleBindingMeta, RoleBindingSpec, RoleBindingStatus, RoleName, RoleOwner,
 };
 use crate::identity::{
     IdentityProvider, IdentityProviderSpec, IdentityProviderStatus, SubjectClaim, TokenAlgorithm,
@@ -251,6 +255,40 @@ pub const POLICY_SHOWN: &[&str] = &[
     "node.kind",
     "node.org",
     "node.project",
+];
+
+/// The fields of a deny rule ([`deny_rule`]), all shown.
+pub const DENY_RULE_SHOWN: &[&str] = &[
+    "metadata.create_time",
+    "metadata.created_by",
+    "metadata.etag",
+    "metadata.name",
+    "metadata.node.kind",
+    "metadata.node.org",
+    "metadata.node.project",
+    "metadata.node_uid",
+    "metadata.uid",
+    "spec.except[].account",
+    "spec.except[].account_uid",
+    "spec.except[].id",
+    "spec.except[].kind",
+    "spec.except[].owner.kind",
+    "spec.except[].owner.org",
+    "spec.except[].owner.project",
+    "spec.except[].provider",
+    "spec.except[].provider_uid",
+    "spec.permissions[]",
+    "spec.principals[].account",
+    "spec.principals[].account_uid",
+    "spec.principals[].id",
+    "spec.principals[].kind",
+    "spec.principals[].owner.kind",
+    "spec.principals[].owner.org",
+    "spec.principals[].owner.project",
+    "spec.principals[].provider",
+    "spec.principals[].provider_uid",
+    "spec.sets[]",
+    "status.state",
 ];
 
 /// The fields of a tag key ([`tag_key`]), all shown.
@@ -943,6 +981,44 @@ pub fn policy() -> Policy {
         etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),
         bindings: vec![binding],
         inherited_hidden: true,
+    }
+}
+
+/// A deny rule on a project, about a group and an account that it also lets through.
+pub fn deny_rule() -> DenyRule {
+    let (org, project) = (name("acme"), name("web"));
+    let group = DenyPrincipal::Group(Identity {
+        provider: name("corp"),
+        provider_uid: Some(Uuid::from_u128(9)),
+        id: "ops".to_owned(),
+    });
+    let account = DenyPrincipal::ServiceAccount(AccountRef {
+        owner: AccountOwner::Project {
+            org: org.clone(),
+            project: project.clone(),
+        },
+        account: name("deploy"),
+        account_uid: Some(Uuid::from_u128(14)),
+    });
+    DenyRule {
+        metadata: DenyRuleMeta {
+            name: "freeze".to_owned(),
+            uid: Some(Uuid::from_u128(15)),
+            etag: serde_json::from_str(r#""opaque""#).ok(),
+            node: Some(Node::Project { org, project }),
+            node_uid: Some(Uuid::from_u128(8)),
+            create_time: Some(time(1)),
+            created_by: Some("test".to_owned()),
+        },
+        spec: Some(NewDenyRuleSpec {
+            principals: vec![group.clone(), account.clone()],
+            except: vec![group, account],
+            permissions: vec!["storage.volumes.delete".to_owned()],
+            sets: vec![PermissionSet::Changes],
+        }),
+        status: DenyRuleStatus {
+            state: Some(DenyRuleState::Active),
+        },
     }
 }
 

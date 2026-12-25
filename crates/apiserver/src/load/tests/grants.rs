@@ -74,7 +74,7 @@ impl Env {
     }
 
     /// [`Env::grant`]'s id.
-    async fn given(&self, on: &Scope, role: &str, id: &str) -> String {
+    pub(super) async fn given(&self, on: &Scope, role: &str, id: &str) -> String {
         let key = self.grant(on, role, id).await;
         key.rsplit('/').next().unwrap().to_owned()
     }
@@ -86,7 +86,7 @@ impl Env {
     }
 
     /// A provider `off` of the organization, disabled.
-    async fn disabled_provider(&self) -> Uuid {
+    pub(super) async fn disabled_provider(&self) -> Uuid {
         let uid = Uuid::from_u128(9);
         let mut off = provider(&org(), uid);
         off["metadata"]["name"] = json!("off");
@@ -95,7 +95,7 @@ impl Env {
         uid
     }
 
-    async fn state(&self, on: &Scope) -> Versioned {
+    pub(super) async fn state(&self, on: &Scope) -> Versioned {
         let read = self.store.get(&state_key(on).unwrap()).await;
         read.unwrap().unwrap()
     }

@@ -37,6 +37,7 @@ mod console;
 mod creates;
 mod crud;
 mod custom_roles;
+mod deny_rules;
 mod error;
 mod freezes;
 mod handlers;
