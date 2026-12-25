@@ -2567,11 +2567,10 @@ mod tests {
         }
     }
 
-    /// Of one address 16 refused credentials are remembered, and none is forgotten for another: the
-    /// 17th counts each time it is refused, one that ended too, so whoever has many of those has no more
-    /// tries than with 16 and ten.
+    /// Of one address 16 refused credentials are remembered, and none is forgotten for another. A 17th
+    /// that nobody knows counts each time it is refused; one that ended never does.
     #[test]
-    fn past_the_credentials_remembered_each_refusal_counts() {
+    fn past_the_credentials_remembered_only_guesses_count() {
         let t0 = Instant::now();
         for guess in [true, false] {
             let l = RefusalLimit::at(t0);
@@ -2586,7 +2585,7 @@ mod tests {
                 assert!((0..bounds::MAX_REMEMBERED).all(|key| is_spent(&l, a, key, t0)));
                 refuse_named(&l, a, (bounds::MAX_REMEMBERED, guess), t0);
             }
-            assert!(l.full(a, t0));
+            assert_eq!(l.full(a, t0), guess);
         }
     }
 

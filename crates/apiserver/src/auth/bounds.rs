@@ -25,7 +25,8 @@ pub const PROVIDER_READS_EACH: usize = 4;
 /// How often a credential is refused for one address in [`REFUSAL_WINDOW`] before it is not looked at.
 pub const MAX_ASKS: u32 = 120;
 /// Refused credentials remembered for one address at once. Past it nothing is forgotten to make
-/// room: each refusal of one more counts against the address, whatever it was refused for.
+/// room: one more that nobody knows counts at each refusal, and one that ended has only the share as
+/// its bound, as many people behind one address have sessions that end in the same minute.
 pub const MAX_REMEMBERED: usize = 16;
 
 /// Places for one kind of read, in all and for each address; shared by its clones.
@@ -134,22 +135,21 @@ impl Remembered {
         self.0.iter().any(is_it)
     }
 
-    /// `what` is refused. Whether that counts against its address: the first time for a `guess`, and
-    /// always when there is no room to remember it.
+    /// `what` is refused. Whether that counts against its address: only for a `guess`, the first
+    /// time, and each time when there is no room to remember it.
     pub(super) fn refused(&mut self, what: Named, guess: bool, now: Instant) -> bool {
         self.0.retain(|r| r.open(now));
         if let Some(r) = self.0.iter_mut().find(|r| r.what == what) {
             r.times = r.times.saturating_add(1);
             return false;
         }
-        if self.0.len() >= MAX_REMEMBERED {
-            return true;
+        if self.0.len() < MAX_REMEMBERED {
+            self.0.push(Refused {
+                what,
+                since: now,
+                times: 1,
+            });
         }
-        self.0.push(Refused {
-            what,
-            since: now,
-            times: 1,
-        });
         guess
     }
 }

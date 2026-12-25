@@ -1,5 +1,6 @@
 //! What the credentials that come from one address can make the API read (`crate::auth::bounds`).
 
+use torngat_api::session::SESSION_ENDED;
 use torngat_members::leader::{Current, Leader};
 
 use super::super::accounts::{ALL, is_disabled};
@@ -182,6 +183,30 @@ async fn a_refused_credential_that_comes_back_is_held_back_alone() {
             assert_eq!(s.told(&from, good).await.0, 200);
         }
     }
+    s.end().await;
+}
+
+/// The sessions of an office end in one minute, more than are remembered: whoever sends one is told that it
+/// ended, each time, and the good ones behind that address go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn many_sessions_that_ended_hold_nobody_back() {
+    let s = SignedIn::new().await;
+    let ann = s.signed("ann").await;
+    let from = an_address();
+    let (hour, lasted) = (Duration::from_secs(3600), Duration::from_secs(600));
+    for n in 0..40 {
+        let (ended, stored) = s.made_with_token(&format!("person-{n}"), hour, lasted);
+        let ended = ended.encode();
+        s.e.put_raw(&key_of(&ended), stored).await;
+        for _ in 0..2 {
+            let sent = sent_from(&from, request("GET", WHOAMI, &ended, json!(null)));
+            let (status, _, v) = s.send(sent).await;
+            assert_eq!(status, 401, "{n}: {v}");
+            assert_eq!(reason(&v), &json!(SESSION_ENDED), "{n}");
+        }
+    }
+    let good = request("GET", WHOAMI, &ann, json!(null));
+    assert_eq!(s.told(&from, good).await.0, 200);
     s.end().await;
 }
 
