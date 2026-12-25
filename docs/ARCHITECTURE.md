@@ -1833,31 +1833,6 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
 | Never | a listener a client or a node can reach | a store file, a Raft vote, the CA key, the platform key | any key, any store file, any listener, any network socket |
 | Started by | the agent | the controller program's unit | the controller program's unit |
 
-#### The customers' program
-
-`torngatd tenant` (`crates/torngatd/src/tenant.rs`, #571), unit `torngat-controller-tenant.service`, user
-`torngat-tenant`, directory `/var/lib/torngat-controller-tenant`. The customers' API moves into it, so that what reads
-customers' requests holds no link to a node, no administrator's operation and no key but its own server's. **It
-serves nothing yet**: the customers' listeners, consoles and uploads are still the serving program's.
-
-- *Its socket* is `/run/torngat-controller/tenant/seam.sock`, bound by the controller program with the other two
-  once the controller's services run, under the customers' lists (`Seam::for_customers`: `Caller::Tenant`, without the
-  backup and `Volume.Key`). A member without the services has none, and the program waits for good.
-- *Its life* is one run of the controller program, as the scheduling program's: it opens nothing before the first
-  `Describe`, ends with a failure on a fault of its client, and its unit starts it again. Only the controller
-  program's unit starts it, and nothing waits for it.
-- *A host image without its user* (from before this release) keeps nothing else from running: the root step that makes its
-  socket directory may fail (`ExecStartPre=-+`), the controller program then binds no such socket and logs what to do,
-  and the customers' unit alone fails (217/USER).
-- *Its end*: the agent and `member reset` empty its directory last, by `torngat-controller-tenant-wipe.service`
-  (`torngatd tenant-wipe`); the membership is `cleared` only once all wipes exited 0. Where the directory was never made,
-  that wipe is not run.
-- *Its limits*: the first of the programs to be killed when memory is short (`OOMScoreAdjust=300`; the serving and the
-  scheduling program -500, the controller program -900), the least share of the processor (`CPUWeight=100`; 200 for the
-  serving, 400 for the controller program) and 1,024 tasks. Its memory has no limit of its own yet.
-- *The operators' program* comes later; its user `torngat-platform` is in the base image already, so that it needs no
-  other host image.
-
 - **The seam.** The serving and scheduling programs reach the store only through the controller
   program, over gRPC on a Unix socket of their own, the version of the three matched exactly
   (Q288 a). The controller program binds each socket itself, in a directory a root step of its
@@ -2369,6 +2344,31 @@ no pass module names the platform key, the CA, `torngat_pki`, `torngat_attest`,
 `torngat_boottrust` or the links to nodes (since S2-4b a test,
 `the_scheduling_side_names_no_key_no_ca_and_no_link`); and `crates/controller/src/node_refs.rs` is called
 by passes only, so it is the scheduling program's alone (the spec had it shared).
+
+#### The customers' program
+
+`torngatd tenant` (`crates/torngatd/src/tenant.rs`, #571), unit `torngat-controller-tenant.service`, user
+`torngat-tenant`, directory `/var/lib/torngat-controller-tenant`. The customers' API moves into it, so that what reads
+customers' requests holds no link to a node, no administrator's operation and no key but its own server's. **It
+serves nothing yet**: the customers' listeners, consoles and uploads are still the serving program's.
+
+- *Its socket* is `/run/torngat-controller/tenant/seam.sock`, bound by the controller program with the other two
+  once the controller's services run, under the customers' lists (`Seam::for_customers`: `Caller::Tenant`, without the
+  backup and `Volume.Key`). A member without the services has none, and the program waits for good.
+- *Its life* is one run of the controller program, as the scheduling program's: it opens nothing before the first
+  `Describe`, ends with a failure on a fault of its client, and its unit starts it again. Only the controller
+  program's unit starts it, and nothing waits for it.
+- *A host image without its user* (from before this release) keeps nothing else from running: the root step that makes its
+  socket directory may fail (`ExecStartPre=-+`), the controller program then binds no such socket and logs what to do,
+  and the customers' unit alone fails (217/USER).
+- *Its end*: the agent and `member reset` empty its directory last, by `torngat-controller-tenant-wipe.service`
+  (`torngatd tenant-wipe`); the membership is `cleared` only once all wipes exited 0. Where the directory was never made,
+  that wipe is not run.
+- *Its limits*: the first of the programs to be killed when memory is short (`OOMScoreAdjust=300`; the serving and the
+  scheduling program -500, the controller program -900), the least share of the processor (`CPUWeight=100`; 200 for the
+  serving, 400 for the controller program) and 1,024 tasks. Its memory has no limit of its own yet.
+- *The operators' program* comes later; its user `torngat-platform` is in the base image already, so that it needs no
+  other host image.
 
 ### The requirement and the threats
 
