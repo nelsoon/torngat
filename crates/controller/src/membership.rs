@@ -2,8 +2,8 @@
 //! member records (`torngat_members`), one step at a time.
 //!
 //! Each pass reads the records (a linearizable read), Raft's committed membership and, on the
-//! leader, how far each member has replicated ([`RaftView`]), and plans ([`plan`]) what each
-//! member's next step is. Every step starts from what the store and Raft say then, and is
+//! leader, how far each member has replicated ([`RaftView::confirmed`]: never older than a change
+//! this replica was sent before), and plans ([`plan`]) what each member's next step is. Every step starts from what the store and Raft say then, and is
 //! idempotent: a record moves only by compare-and-swap from the state it was planned from
 //! (`torngat_members::set_state`), and a change of Raft's membership is made only while the
 //! effective membership is the committed one (no change in progress) and only if it still is the
@@ -90,6 +90,10 @@ pub(crate) fn caught_up(matched: Option<u64>, last_log: u64) -> bool {
 /// be committed: the next pass reads what Raft says).
 const CHANGE_TIMEOUT: Duration = torngat_store::WRITE_TIMEOUT;
 
+/// How long [`RaftView::confirmed`] waits for Raft's core and its metrics, both together: as long
+/// as a linearizable read.
+pub const VIEW_WAIT: Duration = torngat_store::READ_TIMEOUT;
+
 /// Raft's membership as the reconciler plans from it, read on the leader.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RaftView {
@@ -108,8 +112,48 @@ pub struct RaftView {
 }
 
 impl RaftView {
-    /// What `store`'s Raft says now, with the log id of its effective membership (the
-    /// precondition of a change).
+    /// [`RaftView::of`], once it shows every change of the membership that this replica's Raft
+    /// was sent before this call, answered or not (one that timed out may still be queued): what
+    /// the steps of a pass are planned from. Raft's core takes its messages in order and publishes
+    /// its metrics only between two rounds of them, so it can answer a change, and linearizable
+    /// reads made after one, before the metrics show it. The core is asked, behind what is queued,
+    /// which memberships it holds, and the metrics are awaited until they show those: both within
+    /// [`VIEW_WAIT`], else [`ReconcileError::ViewLate`] (a stalled core, or one that dropped that
+    /// membership since because it no longer leads: a later call asks again). No lock is held
+    /// while it waits.
+    pub async fn confirmed(
+        store: &Store,
+    ) -> Result<(Self, Option<openraft::alias::LogIdOf<TypeConfig>>), ReconcileError> {
+        let raft = store.raft();
+        let stopped = |e: &dyn std::fmt::Display| ReconcileError::Raft(e.to_string());
+        let shown = async {
+            let (effective, committed) = raft
+                .with_raft_state(|st| {
+                    let m = &st.membership_state;
+                    (*m.effective().log_id(), *m.committed().log_id())
+                })
+                .await
+                .map_err(|e| stopped(&e))?;
+            raft.wait(None)
+                .metrics(
+                    |m| {
+                        *m.membership_config.log_id() >= effective
+                            && *m.committed_membership_config.log_id() >= committed
+                    },
+                    "the memberships the core holds",
+                )
+                .await
+                .map_err(|e| stopped(&e))
+        };
+        tokio::time::timeout(VIEW_WAIT, shown)
+            .await
+            .map_err(|_| ReconcileError::ViewLate)??;
+        Ok(Self::of(store))
+    }
+
+    /// What the metrics of `store`'s Raft say now, with the log id of its effective membership
+    /// (the precondition of a change). They can be older than a change already answered: no step is
+    /// planned from this ([`RaftView::confirmed`]).
     pub fn of(store: &Store) -> (Self, Option<openraft::alias::LogIdOf<TypeConfig>>) {
         use openraft::Instant as _;
         let m = store.raft().metrics();
@@ -427,6 +471,8 @@ pub enum ReconcileError {
     Raft(String),
     #[error("the change of Raft's membership did not answer in time (it may still be committed)")]
     Timeout,
+    #[error("Raft did not show its current membership in time: nothing was planned")]
+    ViewLate,
 }
 
 /// The value of `key`, if it is there and decodes as `T`.
@@ -661,7 +707,7 @@ pub async fn reconcile_once(
 ) -> Result<Vec<Step>, ReconcileError> {
     confirm(store).await?;
     let members = torngat_members::read(store).await?;
-    let (raft, membership) = RaftView::of(store);
+    let (raft, membership) = RaftView::confirmed(store).await?;
     // The nodes that may be added, read only for the records that would be.
     let mut joinable = BTreeSet::new();
     // The adds that wait, and those the last pass logged.
