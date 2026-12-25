@@ -30,8 +30,9 @@ use torngat_api::identity::IdentityProvider;
 use torngat_api::tenancy::{Project, StateKey};
 use torngat_api::{Name, Scope};
 use torngat_iam::{
-    CustomOwner, Facts, NodeFacts, Owner, Permission, Provider, StoredBinding, StoredDenyRule,
-    StoredRoles, Tags, Undecided, Who, decode_node_tags, decode_roles, unusable_rules,
+    CustomOwner, Facts, Frozen, NodeFacts, Owner, Permission, Provider, StoredBinding,
+    StoredDenyRule, StoredRoles, Tags, Undecided, Who, decode_node_tags, decode_roles,
+    unusable_rules,
 };
 use torngat_seam::Seam;
 use torngat_seam::holds::Hold;
@@ -126,7 +127,8 @@ pub(crate) struct Loaded {
     earlier_tags: Vec<Scope>,
     /// What the caller was checked against, as it is now; `None` when it was not looked at.
     pub(crate) checked: Option<Stamp>,
-    /// The first node of the chain that is frozen, with its record if that can be read.
+    /// The first node of the chain whose freeze refuses deletes, or else the first that is frozen;
+    /// with its record if that can be read. So a refusal names a freeze that makes it.
     pub(crate) freeze: Option<(Scope, Option<Hold>)>,
     /// Given back with the facts: the memory they take is bounded too.
     _permit: Option<OwnedSemaphorePermit>,
@@ -509,8 +511,16 @@ impl Plan {
         // A stranger is refused without it.
         let frozen = self.holds.into_iter().zip(values).filter(|_| !stranger);
         let mut frozen = frozen.filter_map(|((of, _), v)| Some((of, freezes::read(&v?))));
-        found.freeze = frozen.next();
-        found.facts.frozen = found.freeze.is_some();
+        let allows = |f: &(Scope, Option<Hold>)| f.1.as_ref().is_some_and(Hold::allows_deletes);
+        found.freeze = match frozen.next() {
+            Some(first) if allows(&first) => frozen.find(|f| !allows(f)).or(Some(first)),
+            first => first,
+        };
+        found.facts.frozen = match &found.freeze {
+            None => Frozen::No,
+            Some(freeze) if allows(freeze) => Frozen::ExceptDeletes,
+            Some(_) => Frozen::Whole,
+        };
         if stranger {
             rows = Vec::new().into_iter();
         }

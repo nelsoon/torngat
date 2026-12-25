@@ -35,6 +35,14 @@ impl Env {
         assert_eq!(status, StatusCode::OK, "{body}");
     }
 
+    /// Makes the freeze `freeze` say `deletes`, as the operator does.
+    async fn say(&self, freeze: &str, deletes: &str) {
+        let uri = format!("{FREEZES}/{freeze}");
+        let body = json!({"deletes": deletes, "reason": "cleaning up"});
+        let (status, _, body) = self.call(Roles::default(), "PATCH", &uri, body).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
     async fn everything(&self) -> Vec<(Key, torngat_store::Versioned)> {
         self.store.export().await.unwrap()
     }
@@ -628,5 +636,141 @@ async fn a_side_tells_of_no_freeze_of_an_organization_it_does_not_serve() {
     e.freeze(&Scope::Organization { org: system }).await;
     e.freeze(&org()).await;
     assert_eq!(ask().await, before);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A freeze that allows deletes lets those through, of whoever may make them, and nothing else. With
+/// another over the same thing that refuses them, or that cannot be read, they are refused, and the
+/// refusal names that one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_freeze_that_allows_deletes_lets_only_those_through() {
+    for (on, other, other_key) in [
+        (web(), org(), "holds/orgs/acme"),
+        (org(), web(), "holds/orgs/acme/projects/web"),
+    ] {
+        let e = Env::filled().await;
+        e.grant(&org(), "admin", "ann").await;
+        e.grant(&org(), "viewer", "vera").await;
+        let freeze = e.freeze(&on).await;
+        e.say(&freeze, "allowed").await;
+        let before = e.values().await;
+        let refused = async |deletes: Option<(&Scope, Option<&str>)>| {
+            for (method, uri, body, _) in in_project() {
+                if method == "DELETE" && deletes.is_none() {
+                    let status = e.call(e.user("vera"), method, uri, body).await.0;
+                    assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+                    continue;
+                }
+                let (status, _, body) = e.call(e.user("ann"), method, uri, body).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {body}");
+                let told: Value = serde_json::from_str(&body).unwrap();
+                let about = &told["error"]["details"][0];
+                assert_eq!(about["reason"], "FROZEN", "{method} {uri}: {body}");
+                if let Some((by, id)) = deletes {
+                    let about = &about["metadata"];
+                    assert_eq!(about["resource"], crate::tenancy::path(by), "{body}");
+                    assert_eq!(about["freeze"].as_str(), id, "{body}");
+                }
+            }
+            assert_eq!(e.values().await, before, "{on:?}");
+        };
+        refused(None).await;
+        let second = e.freeze(&other).await;
+        refused(Some((&other, Some(&second)))).await;
+        e.put(other_key, json!({"v": 2})).await;
+        refused(Some((&other, None))).await;
+        e.store
+            .delete(at(other_key), torngat_store::Precondition::None)
+            .await
+            .unwrap();
+        let second = e.freeze(&other).await;
+        e.say(&second, "allowed").await;
+        for (method, uri, body, _) in in_project().into_iter().filter(|a| a.0 == "DELETE") {
+            let (status, _, body) = e.call(e.user("ann"), method, uri, body).await;
+            assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        }
+        e.store.shutdown().await.unwrap();
+    }
+}
+
+/// A delete let in while deletes were allowed, then the operator refuses them, then its write: it is
+/// refused and writes nothing, under the freeze of its project or of its organization. So is the
+/// mark of a project's delete, under its organization's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_racing_the_end_of_deletes_is_refused() {
+    for on in [web(), org()] {
+        for asked in in_project().into_iter().filter(|a| a.0 == "DELETE") {
+            let what = format!("{} on {on:?}", asked.1);
+            let e = Env::filled().await;
+            e.grant(&on, "editor", "eddy").await;
+            let freeze = e.freeze(&on).await;
+            e.say(&freeze, "allowed").await;
+            let before = e.values().await;
+            let refuse = async || e.say(&freeze, "refused").await;
+            let (status, body) = e.call_then(e.user("eddy"), asked, refuse).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {body}");
+            assert!(body.contains("FROZEN"), "{what}: {body}");
+            assert_eq!(e.values().await, before, "{what}");
+            e.store.shutdown().await.unwrap();
+        }
+    }
+    const WEB_STATE: &str = "tenancy/state/orgs/acme/projects/web";
+    let e = Env::new().await;
+    e.grant(&org(), "admin", "ann").await;
+    let freeze = e.freeze(&org()).await;
+    e.say(&freeze, "allowed").await;
+    let before = e.value(WEB_STATE).await;
+    let uri = format!(
+        "/v1/orgs/acme/projects/web?uid={}",
+        uid(&e.store, &web()).await
+    );
+    let asked = ("DELETE", &*uri.leak(), json!({}), WEB_STATE);
+    let refuse = async || e.say(&freeze, "refused").await;
+    let (status, body) = e.call_then(e.user("ann"), asked, refuse).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("FROZEN"), "{body}");
+    assert_eq!(e.value(WEB_STATE).await, before);
+    e.store.shutdown().await.unwrap();
+}
+
+/// What is frozen itself is never deleted, whatever its freeze allows, so the freeze is never left
+/// for another object of the name. A project that only its organization's freeze is over can be, and
+/// none is made of its name before the lift.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_freeze_that_allows_deletes_keeps_what_it_is_on() {
+    const PROJECTS: &str = "/v1/orgs/acme/projects?project_id=web";
+    let e = Env::new().await;
+    e.grant(&org(), "admin", "ann").await;
+    let of = uid(&e.store, &web()).await;
+    let project = format!("/v1/orgs/acme/projects/web?uid={of}");
+    let on_web = e.freeze(&web()).await;
+    e.say(&on_web, "allowed").await;
+    let on_org = e.freeze(&org()).await;
+    e.say(&on_org, "allowed").await;
+    let before = e.everything().await;
+    let refused = |(status, _, body): (StatusCode, axum::http::HeaderMap, String)| {
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("is frozen by"), "{body}");
+    };
+    refused(e.call(e.user("ann"), "DELETE", &project, json!({})).await);
+    for uri in [project.as_str(), "/v1/platform/organizations/acme"] {
+        refused(e.call(Roles::default(), "DELETE", uri, json!({})).await);
+    }
+    assert_eq!(e.everything().await, before);
+
+    e.lift(&on_web).await;
+    let (status, _, body) = e.call(e.user("ann"), "DELETE", &project, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let make = async || {
+        let spec = json!({"spec": {"display_name": "Web"}});
+        let (status, _, body) = e.call(e.user("ann"), "POST", PROJECTS, spec).await;
+        (status, body)
+    };
+    let (status, body) = make().await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(body.contains("FROZEN"), "{body}");
+    e.lift(&on_org).await;
+    let (status, body) = make().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     e.store.shutdown().await.unwrap();
 }

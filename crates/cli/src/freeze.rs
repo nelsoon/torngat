@@ -1,7 +1,7 @@
 //! `torngat freeze`: stops a customer's instances and keeps them stopped, and lifts that again. For
 //! the operator.
 
-use clap::{Args, Subcommand};
+use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 use torngat_api::Name;
 
@@ -13,7 +13,34 @@ use crate::{Cli, output};
 
 const FREEZES: &str = "/v1/platform/freezes";
 
-/// The texts of a freeze.
+/// What the customer may still delete.
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Deletes {
+    /// Nothing
+    Refused,
+    /// What is in the organization or the project, not that itself. Its disks are erased
+    Allowed,
+}
+
+impl Deletes {
+    /// As the API has it.
+    fn as_sent(self) -> &'static str {
+        match self {
+            Self::Refused => "refused",
+            Self::Allowed => "allowed",
+        }
+    }
+
+    /// What the freeze leaves to the customer.
+    fn leaves(self) -> &'static str {
+        match self {
+            Self::Refused => output::STILL_ALLOWED,
+            Self::Allowed => output::STILL_ALLOWED_WITH_DELETES,
+        }
+    }
+}
+
+/// What a freeze says.
 #[derive(Args, Debug)]
 pub(crate) struct Why {
     /// Why, at most 500 bytes. The customer reads it
@@ -23,6 +50,9 @@ pub(crate) struct Why {
     /// reads it
     #[arg(long)]
     note: Option<String>,
+    /// Whether the customer may delete what is in it, disks and what they hold included
+    #[arg(long, value_enum, default_value = "refused")]
+    deletes: Deletes,
 }
 
 #[derive(Subcommand, Debug)]
@@ -49,6 +79,18 @@ pub(crate) enum FreezeCmd {
         /// Confirm without a terminal: the project's name again, without its organization
         #[arg(long, value_parser = parse_name)]
         confirm: Option<Name>,
+    },
+    /// Change what a freeze refuses. Its instances stay stopped
+    Change {
+        /// The freeze's id, or what it is on: ORG or ORG/PROJECT
+        #[arg(value_parser = parse_target)]
+        freeze: Target,
+        /// Whether the customer may delete what is in it, disks and what they hold included
+        #[arg(long, value_enum)]
+        deletes: Deletes,
+        /// Why, at most 500 bytes. Kept with the freeze, for the operator
+        #[arg(long)]
+        reason: String,
     },
     /// Lift a freeze: the instances that should run start again, unless another freeze is on them, of
     /// the organization or of the project
@@ -117,10 +159,11 @@ async fn make(
     };
     eprintln!(
         "Freezing {stops} until the freeze is lifted. The customer reads the reason. {}",
-        output::STILL_ALLOWED
+        why.deletes.leaves()
     );
     confirm(named, confirmed)?;
-    let mut body = json!({"organization": org, "level": "stopped", "reason": why.reason});
+    let mut body = json!({"organization": org, "level": "stopped",
+        "deletes": why.deletes.as_sent(), "reason": why.reason});
     if let Some(p) = project {
         body["project"] = json!(p);
     }
@@ -157,6 +200,23 @@ async fn listed(c: &Client, org: &Name, project: Option<&Name>) -> Result<Value,
 /// The id in `freeze`; `None`: its record cannot be read.
 fn id_of(freeze: &Value) -> Result<Option<String>, &'static str> {
     freeze["uid"].as_str().map(parse_uuid).transpose()
+}
+
+/// Changes the freeze that `target` names.
+async fn change(c: &Client, target: &Target, deletes: Deletes, reason: &str) -> Result<(), String> {
+    let id = match target {
+        Target::Id(id) => id.clone(),
+        Target::Of(org, project) => {
+            let found = listed(c, org, project.as_ref()).await?;
+            id_of(&found)?.ok_or("its record cannot be read, so it cannot be changed: lift it")?
+        }
+    };
+    let body = json!({"deletes": deletes.as_sent(), "reason": reason});
+    let body = body.to_string().into_bytes();
+    let one = format!("{FREEZES}/{id}");
+    show(&parse(&c.request("PATCH", &one, Some(body)).await?)?);
+    eprintln!("{}", deletes.leaves());
+    Ok(())
 }
 
 /// Lifts the freeze that `target` names, by its id, which it prints first: sent again by the names
@@ -200,6 +260,11 @@ pub(crate) async fn freeze(c: &Client, cli: &Cli, cmd: &FreezeCmd) -> Result<(),
             let ProjectName { org, project } = name;
             make(c, org, Some(project), why, confirm.as_ref()).await
         }
+        FreezeCmd::Change {
+            freeze,
+            deletes,
+            reason,
+        } => change(c, freeze, *deletes, reason).await,
         FreezeCmd::Lift { freeze, reason } => lift(c, freeze, reason).await,
         FreezeCmd::List { org, lifted } => {
             let state = if *lifted { "lifted" } else { "in_force" };

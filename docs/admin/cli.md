@@ -531,15 +531,18 @@ See [organizations and projects](organizations.md).
 ## Freezes
 
 ```sh
-torngat freeze org acme --reason TEXT [--note TEXT] [--confirm acme]
-torngat freeze project acme/web --reason TEXT [--note TEXT] [--confirm web]
+torngat freeze org acme --reason TEXT [--note TEXT] [--deletes allowed] [--confirm acme]
+torngat freeze project acme/web --reason TEXT [--note TEXT] [--deletes allowed] [--confirm web]
 torngat freeze list [--org acme] [--lifted]
 torngat freeze show ID|ORG|ORG/PROJECT
+torngat freeze change ID|ORG|ORG/PROJECT --deletes allowed|refused --reason TEXT
 torngat freeze lift ID|ORG|ORG/PROJECT --reason TEXT
 ```
 
-- A freeze stops the instances of the organization or the project, and none starts until it is lifted. Nothing is deleted.
-- The customer reads the `--reason` of a freeze. It never reads the `--note`, nor the reason of a lift.
+- A freeze stops the instances of the organization or the project, and none starts until it is lifted. It deletes nothing.
+- With `--deletes allowed`, what is in the organization or project can be deleted while it is frozen, by its people too,
+  unless another freeze on it refuses. A deleted disk is erased for good, with any evidence on it.
+- The customer reads the `--reason` of a freeze. It never reads the `--note`, nor the reason of a change or a lift.
 - `freeze org` and `freeze project` ask you to type the name again before they send anything; `--confirm` gives it, and
   is needed without a terminal.
 - After a freeze, and with `show`, the last line counts the instances that their nodes have not reported stopped, and
@@ -547,8 +550,7 @@ torngat freeze lift ID|ORG|ORG/PROJECT --reason TEXT
 - `lift` with a name finds the freeze's id and prints it. If no answer comes, send the lift again with that id: by the
   name, it would lift a later freeze.
 - `lift` says when what was frozen stays frozen by another freeze, of the organization or of a project.
-- Until a later version refuses it, the customer's people can still change and delete what is frozen: instances, disks
-  and, when an organization is frozen, projects.
+- Every change by the customer's people is refused; they can still read, and disable an identity provider.
 
 See [Freeze a customer](organizations.md#freeze-a-customer).
 

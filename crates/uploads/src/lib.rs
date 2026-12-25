@@ -355,9 +355,10 @@ impl Uploads {
     }
 
     /// Removes, of the uploads `listed`, those whose image's `verdict` is [`Verdict::Done`], and
-    /// those [`Verdict::InProgress`] never finished and untouched for `stale`. Only those listed:
-    /// an upload made since the listing (one the caller's read may not know of) is not looked at.
-    /// One that cannot be looked at or removed does not hold back the others.
+    /// those [`Verdict::InProgress`] never finished and untouched for `stale`. One that is
+    /// [`Verdict::Held`] stays, and counts as touched now. Only those listed: an upload made since
+    /// the listing (one the caller's read may not know of) is not looked at. One that cannot be
+    /// looked at or removed does not hold back the others.
     pub async fn sweep(
         &self,
         listed: &[Uuid],

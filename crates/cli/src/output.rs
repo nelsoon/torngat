@@ -759,9 +759,16 @@ pub const ORG_PROJECTS: Columns = ORGS;
 pub const STILL_ALLOWED: &str = "Its people can still read what is in it, and disable an identity \
     provider; every other change is refused.";
 
+/// The same, of a freeze that allows deletes.
+pub const STILL_ALLOWED_WITH_DELETES: &str = "Its people can still read what is in it, disable an \
+    identity provider, and, unless another freeze on it refuses, delete what is in it: a deleted \
+    disk is erased for good, with any evidence on it. Every other change is refused.";
+
 /// Freezes (`torngat freeze list`).
 pub const FREEZES: Columns = Columns {
-    headers: &["ON", "ID", "LEVEL", "SINCE", "BY", "LIFTED", "REASON"],
+    headers: &[
+        "ON", "ID", "LEVEL", "DELETES", "SINCE", "BY", "LIFTED", "REASON",
+    ],
     row: |v| {
         vec![
             frozen(v),
@@ -770,6 +777,7 @@ pub const FREEZES: Columns = Columns {
                 uid => uid,
             },
             field(v, "/level"),
+            field(v, "/deletes"),
             field(v, "/time"),
             field(v, "/by"),
             field(v, "/lifted/time"),

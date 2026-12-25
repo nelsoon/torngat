@@ -29,7 +29,7 @@ use torngat_api::iam::{RoleName, RoleOwner};
 use torngat_api::tenancy::State as Life;
 use torngat_api::{Name, Scope};
 use torngat_iam::{
-    By, Evaluator, Facts, Give, Outcome, Permission, Principal, StoredRoles, Undecided, Who,
+    By, Evaluator, Facts, Frozen, Give, Outcome, Permission, Principal, StoredRoles, Undecided, Who,
 };
 use torngat_members::leader::{Follow, Leading};
 use torngat_pki::admin::AdminFingerprint;
@@ -938,7 +938,9 @@ async fn decide(
     {
         return Ok(None);
     }
-    read.facts.frozen &= !matches!(on, On::PastAFreeze(_));
+    if let On::PastAFreeze(_) = on {
+        read.facts.frozen = Frozen::No;
+    }
     let scope = on.scope();
     let unchecked = |e: &dyn std::fmt::Display| {
         tracing::error!(%permission, error = %e, "a permission could not be checked: refused");

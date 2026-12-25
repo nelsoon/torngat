@@ -236,7 +236,7 @@ impl World {
         Facts {
             chain,
             providers,
-            frozen: false,
+            frozen: torngat_iam::Frozen::No,
             rules: Some(self.rules.clone()),
             now: None,
             answers: Default::default(),

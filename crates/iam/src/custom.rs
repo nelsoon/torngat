@@ -324,7 +324,7 @@ mod tests {
                 uid: corp,
                 disabled: false,
             }],
-            frozen: false,
+            frozen: crate::Frozen::No,
             rules: Some(Vec::new()),
             now: None,
             answers: Default::default(),

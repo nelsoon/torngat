@@ -8305,6 +8305,58 @@ async fn a_freeze_and_its_lift_are_logged() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A change of a freeze is logged as the freeze is, with what it changed and never the reason; one
+/// that changes nothing is not. On one thread, so that the capture sees the task the write runs in.
+#[tokio::test]
+async fn a_change_of_a_freeze_is_logged() {
+    const FREEZES: &str = "/v1/platform/freezes";
+    let e = env().await;
+    let logs = LogCapture::start();
+    let body = json!({"organization": "acme", "level": "stopped", "deletes": "allowed",
+                      "reason": "secret one"});
+    let (s, made) = call(&e.app, "POST", FREEZES, Some(body), true).await;
+    assert_eq!(s, StatusCode::OK, "{made}");
+    let uid = made["uid"].as_str().unwrap();
+    let one = format!("{FREEZES}/{uid}");
+    let say = async |deletes| {
+        let to = json!({"deletes": deletes, "reason": "secret two"});
+        let (s, v) = call(&e.app, "PATCH", &one, Some(to), true).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+    };
+    for deletes in ["allowed", "refused", "allowed"] {
+        say(deletes).await;
+    }
+    let text = logs.text();
+    let lines: Vec<_> = text
+        .lines()
+        .filter(|l| l.contains("operator_freeze"))
+        .collect();
+    let said = [
+        "freeze made, with deletes allowed",
+        "freeze changed: deletes refused",
+        "freeze changed: deletes allowed",
+    ];
+    assert_eq!(lines.len(), said.len(), "{text}");
+    for (line, said) in lines.iter().zip(said) {
+        for part in [said, "WARN", "orgs/acme", uid, "by_name=test"] {
+            assert!(line.contains(part), "{part}: {line}");
+        }
+    }
+    // The change that its history has no room for is in the log, which says that it is there alone.
+    for _ in 1..torngat_seam::holds::MAX_CHANGES / 2 {
+        say("refused").await;
+        say("allowed").await;
+    }
+    let lacks = "its history lacks it";
+    assert!(!logs.text().contains(lacks));
+    say("refused").await;
+    let text = logs.text();
+    let line = text.lines().find(|l| l.contains(lacks)).unwrap();
+    assert!(line.contains("orgs/acme") && line.contains(uid), "{line}");
+    assert!(!text.contains("secret"), "{text}");
+    e.store.shutdown().await.unwrap();
+}
+
 /// A freeze whose record can be read but has no room left for its end is lifted all the same, without
 /// history, as one that cannot be read: nothing stays frozen for good. The log says so, with nothing
 /// of the record. On one thread, so that the capture sees the task the write runs in.

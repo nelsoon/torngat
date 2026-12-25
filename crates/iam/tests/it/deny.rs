@@ -608,7 +608,7 @@ fn a_rule_is_told_before_a_freeze() {
     let refused = refused_by(&["all"]);
     for (rules, told) in [(vec![all], refused), (Vec::new(), Ok(Outcome::Frozen))] {
         let mut facts = with(rules).facts(&acme);
-        facts.frozen = true;
+        facts.frozen = torngat_iam::Frozen::Whole;
         assert_eq!(
             decide(&catalogue, &facts, &ann(), WRITE, scope(&acme)),
             told
@@ -638,7 +638,7 @@ fn a_condition_is_asked_before_a_freeze() {
     given.bindings[0].condition = Some(condition("grant"));
     let ask = |w: &World, text: &str, answer: Option<bool>, p| {
         let mut facts = w.facts(&acme);
-        facts.frozen = true;
+        facts.frozen = torngat_iam::Frozen::Whole;
         let formula = condition(text).formula;
         facts.answers.extend(answer.map(|a| (formula, a)));
         decide(&catalogue, &facts, &ann(), p, scope(&acme))

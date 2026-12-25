@@ -94,8 +94,8 @@ pub struct Facts {
     pub chain: Vec<NodeFacts>,
     /// The identity providers of the first node of the chain, the organization or the platform.
     pub providers: Vec<Provider>,
-    /// Whether the operator froze a node of the chain, by a record that can be read or not.
-    pub frozen: bool,
+    /// What the operator froze of the chain.
+    pub frozen: Frozen,
     /// Every deny rule stored for that organization, those on its projects and one that does not
     /// decode too. `None`: they were not read, which is not that there are none: nobody they could
     /// be about is allowed anything.
@@ -106,6 +106,18 @@ pub struct Facts {
     /// Whether each of the formulas that [`formulas_asked`] names is true, for the node asked about,
     /// with its tags and at `now`. One that is not here has no answer, which is not that it is false.
     pub answers: BTreeMap<Formula, bool>,
+}
+
+/// What the freezes on a chain refuse, by records that can be read or not.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Frozen {
+    /// None is on it.
+    #[default]
+    No,
+    /// Every one of them allows deletes.
+    ExceptDeletes,
+    /// One refuses deletes, or cannot be read.
+    Whole,
 }
 
 /// One node of a chain.
@@ -696,7 +708,12 @@ impl Steps {
         if let Some(refused) = q.refused_by(&rules)? {
             return Ok(refused);
         }
-        let stays = !q.facts.frozen || q.permission.under_a_freeze() == UnderFreeze::Stays;
+        let stays = match (q.facts.frozen, q.permission.under_a_freeze()) {
+            (Frozen::No, _)
+            | (_, UnderFreeze::Stays)
+            | (Frozen::ExceptDeletes, UnderFreeze::RefusedUnlessDeletes) => true,
+            (Frozen::ExceptDeletes | Frozen::Whole, _) => false,
+        };
         Ok(if stays { outcome } else { Outcome::Frozen })
     }
 }
@@ -928,7 +945,7 @@ mod tests {
                 uid: provider_uid,
                 disabled: false,
             }],
-            frozen: false,
+            frozen: Frozen::No,
             rules: Some(Vec::new()),
             now: None,
             answers: BTreeMap::new(),
@@ -1048,7 +1065,7 @@ mod tests {
                 disabled: false,
             }],
             rules: None,
-            frozen: false,
+            frozen: Frozen::No,
             now: None,
             answers: BTreeMap::new(),
         };

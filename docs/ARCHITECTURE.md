@@ -381,7 +381,10 @@ Only the API writes a type's record; the controller's passes read it, whether it
   the grants (`crates/apiserver/src/load.rs`), and refuses under one what
   `Permission::under_a_freeze` (`crates/iam/src/freeze.rs`) says, to a caller who may do it
   otherwise; a route's exception is in the route table (`Needs::past_a_freeze`). The scheduling code
-  removes no instance under a freeze (`crates/controller/src/deletes.rs`).
+  removes no instance under a freeze (`crates/controller/src/deletes.rs`). A freeze can allow
+  deletes (`deletes` in the record, changed in place by `PATCH`, which writes the state key again as
+  the freeze did): the gate and the delete pass then let deletes through where every freeze over the
+  object says so.
 - When the agent cannot list what runs (systemd does not answer), any instance assigned to it may
   run: it starts none, and an instance that is to run keeps the state last told
   (`Runtime::unlisted_for`, `reconcile` in `crates/agent/src/lib.rs`). A stop that fails is reported

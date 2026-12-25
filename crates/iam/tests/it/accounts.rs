@@ -7,9 +7,9 @@ use torngat_api::iam::{
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
-    Account, Catalogue, Custom, CustomOwner, Facts, Give, KEY_ONLY, Outcome, Owner, Permission,
-    Provider, Role, Undecided, UnderFreeze, User, Who, custom_roles_for, damaged, decide,
-    is_last_administrator, may_give, standing,
+    Account, Catalogue, Custom, CustomOwner, Facts, Frozen, Give, KEY_ONLY, Outcome, Owner,
+    Permission, Provider, Role, Undecided, UnderFreeze, User, Who, custom_roles_for, damaged,
+    decide, is_last_administrator, may_give, standing,
 };
 use uuid::Uuid;
 
@@ -478,7 +478,7 @@ fn a_freeze_holds_for_every_caller() {
             let ask =
                 |facts: &Facts| decide(&Catalogue::predefined(), facts, caller, *p, scope(on));
             let before = ask(&facts).unwrap();
-            facts.frozen = true;
+            facts.frozen = Frozen::Whole;
             let after = ask(&facts).unwrap();
             let may = matches!(before, Outcome::Allow { .. });
             if may && p.under_a_freeze() != UnderFreeze::Stays {
@@ -487,6 +487,12 @@ fn a_freeze_holds_for_every_caller() {
             } else {
                 assert_eq!(after, before, "{caller:?} {p} on {on}");
             }
+            // One that allows deletes lets those through, to whom may make them, and nothing else.
+            facts.frozen = Frozen::ExceptDeletes;
+            let a_delete = p.under_a_freeze() == UnderFreeze::RefusedUnlessDeletes;
+            let but_deletes = ask(&facts).unwrap();
+            let want = if a_delete { &before } else { &after };
+            assert_eq!(&but_deletes, want, "{caller:?} {p} on {on}");
         }
     }
     let [key, admin, viewer, account, stranger] = told;
