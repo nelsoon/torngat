@@ -278,8 +278,19 @@ fn level(asked: FreezeLevel) -> Level {
     }
 }
 
-/// The rest of [`create_freeze`]. The same freeze asked for again answers the one there is.
-async fn create(st: &AppState, by: &Authorized, asked: NewFreeze) -> Result<Freeze, ApiError> {
+/// How long a freeze, or a change of one, is tried while others move the state key that it is written
+/// on. Whoever may change a role, a provider, a tag key, a tag, a deny rule or the project does, and
+/// that can be whom the freeze is for.
+const LAND_WITHIN: Duration = Duration::from_secs(30);
+
+/// The rest of [`create_freeze`], tried for `within`. The same freeze asked for again answers the
+/// one there is.
+pub(crate) async fn create(
+    st: &AppState,
+    by: &Authorized,
+    asked: NewFreeze,
+    within: Duration,
+) -> Result<Freeze, ApiError> {
     let of = scope(asked.organization, asked.project);
     let uid = resolved(&of, state_now(st, &of).await?.map(|(s, _)| s))?;
     let hold = Hold {

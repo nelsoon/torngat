@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::iam::present;
 use crate::{Etag, Name};
 
 /// Longest reason, and longest note, in bytes.
@@ -77,19 +78,32 @@ pub struct NewFreeze {
 }
 
 /// Body of `PATCH /v1/platform/freezes/{id}`: the freeze says this from then on. One that says it
-/// already is not changed. What is left out stays as it is; one of `level` and `deletes` must be
-/// there.
+/// already is not changed. What is left out stays as it is, and `null` is refused; one of `level` and
+/// `deletes` must be there. The other fields of a [`Freeze`] may be sent as it has them: they change
+/// nothing, and refuse the change if they are not.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChangeFreeze {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub level: Option<FreezeLevel>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub deletes: Option<FreezeDeletes>,
     /// Why. For the operator: the customer goes on reading the freeze's own.
     pub reason: String,
     /// If given, the freeze must still be as it was read with this etag.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
     pub etag: Option<Etag>,
 }
 
@@ -349,6 +363,15 @@ mod tests {
             assert_eq!(change(asked.clone()), Ok(()), "{asked}");
         }
         assert_eq!(change(json!({"reason": "x"})), Err(FreezeError::NoChange));
+        // Not taken for one left out.
+        for field in ["level", "deletes", "etag"] {
+            let mut asked = json!({"level": "changes", "deletes": "allowed", "reason": "x"});
+            asked[field] = Value::Null;
+            assert!(
+                serde_json::from_value::<ChangeFreeze>(asked).is_err(),
+                "{field}"
+            );
+        }
     }
 
     /// Only a freeze that stops says that the instances are stopped, and only one that refuses

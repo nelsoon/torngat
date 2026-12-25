@@ -150,6 +150,25 @@ impl Loaded {
         // The last of equals is taken: from the end, that is the first.
         self.freezes.into_iter().rev().max_by_key(strictness)
     }
+
+    /// The custom roles of these names. What allows a request reads those that a role binding names,
+    /// and only a refusal all of them: a record is long.
+    pub(crate) fn roles(&self, named: impl Fn(&str) -> bool) -> StoredRoles {
+        let Some(root) = self.nodes.first() else {
+            return StoredRoles::default();
+        };
+        let rows = self.roles.iter();
+        custom_roles(&root.of, rows.filter(|(key, _)| named(last_segment(key))))
+    }
+
+    /// Whether a role binding that was read names a custom role of this name.
+    pub(crate) fn binds(&self, role: &str) -> bool {
+        let mut bindings = self.facts.chain.iter().flat_map(|on| &on.bindings);
+        bindings.any(|b| {
+            let binding = b.binding.as_ref();
+            binding.is_some_and(|b| b.role_owner.is_some() && b.role.as_str() == role)
+        })
+    }
 }
 
 impl Loads {

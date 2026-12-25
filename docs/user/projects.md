@@ -99,7 +99,8 @@ Your settings stay: the instances that should run start again by themselves then
 
 - `GET /v1/orgs/{org}/freezes` lists the freezes on your organization and its projects: what is frozen (`project`; without
   it, the whole organization), since when (`time`), and the operator's `reason`. A freeze whose record is damaged has no
-  `reason` and no `time`; it freezes all the same.
+  `reason` and no `time`; it freezes all the same. The list is asked on the organization: with a role on one project alone
+  you see in the `status.message` of its instances that it is frozen, and not why. Ask an administrator of your organization.
 - `level` says how far it goes. `stopped`: the instances are off. `changes`: they run, and one that should run is started, but
   you cannot change, start or stop any. When both a project and its organization are frozen, the stricter one counts. The
   operator can change the level.
