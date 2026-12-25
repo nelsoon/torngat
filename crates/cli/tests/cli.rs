@@ -1334,7 +1334,7 @@ async fn tags_are_defined_attached_and_taken_off() {
     let of_variable = async |args: &str| {
         let args: Vec<_> = args.split(' ').collect();
         let ca = e.dir.path().join(CA);
-        let mut cmd = command(e.dir.path(), &args, "key", &e.api, Some(&ca));
+        let mut cmd = command(e.dir.path(), &args, "key", [&e.api, &e.api], Some(&ca));
         cmd.env("TORNGAT_PROJECT", "acme/web");
         output(cmd).await
     };
@@ -4416,7 +4416,7 @@ async fn a_delete_in_the_project_of_the_variable_is_careful() {
     let of_variable = async |args: &str| {
         let args: Vec<_> = args.split(' ').collect();
         let ca = e.dir.path().join(CA);
-        let mut cmd = command(e.dir.path(), &args, "key", &e.api, Some(&ca));
+        let mut cmd = command(e.dir.path(), &args, "key", [&e.api, &e.api], Some(&ca));
         cmd.env("TORNGAT_PROJECT", "acme/web");
         output(cmd).await
     };
