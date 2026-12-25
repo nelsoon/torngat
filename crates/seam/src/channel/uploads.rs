@@ -7,8 +7,10 @@
 //! reader and a server of two releases end a read for good ([`ReadError::Version`]).
 
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -16,6 +18,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{Stream, StreamExt};
 use tonic::{Code, Request, Response, Status};
 use torngat_api::image::Checksum;
 use torngat_proto::console::{UPLOAD_CHUNK, v1};
@@ -385,15 +388,25 @@ impl Reading {
         self.task.clone()
     }
 
-    /// The next bytes; `None` only once every byte was given, never after a part or an error.
+    /// The next bytes, as the stream gives them.
     pub async fn next(&mut self) -> Option<Result<Vec<u8>, ReadError>> {
-        if let Some(data) = self.rx.recv().await {
+        StreamExt::next(self).await
+    }
+}
+
+/// The bytes; it ends only once every byte was given, never after a part or an error.
+impl Stream for Reading {
+    type Item = Result<Vec<u8>, ReadError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if let Some(data) = ready!(self.rx.poll_recv(cx)) {
             self.left = self.left.saturating_sub(data.len() as u64);
-            return Some(Ok(data));
+            return Poll::Ready(Some(Ok(data)));
         }
         let why = self.why.try_recv().ok();
         self.failed |= why.is_some() || self.left > 0;
-        self.failed.then(|| Err(why.unwrap_or(ReadError::Broken)))
+        let failed = self.failed;
+        Poll::Ready(failed.then(|| Err(why.unwrap_or(ReadError::Broken))))
     }
 }
 

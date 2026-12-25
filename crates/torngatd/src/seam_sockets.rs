@@ -11,9 +11,10 @@
 //! On a base image from before `torngat-tenant` the customers' socket is not bound, which is said,
 //! and all else goes on: nodes and operators do not wait for that program.
 //!
-//! And the liveness stream's socket, which the serving program binds beside them ([`bind_heard`],
-//! #144 S2-8b), in a directory a root step of its own unit makes; and how the serving and the
-//! scheduling program reach their controller program ([`Reach`]).
+//! And the sockets the other programs bind beside them, each in a directory a root step makes:
+//! the serving program's of the liveness stream ([`bind_heard`], #144 S2-8b) and of the consoles
+//! ([`bind_consoles`], #571), the customers' program's of its finished uploads ([`bind_uploads`],
+//! #571); and how the client programs reach their controller program ([`Reach`]).
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -44,6 +45,13 @@ pub(crate) const SERVING_USER: &str = "torngat-serving";
 /// The liveness stream's socket directory, beside [`SERVE`]: the serving program's own user's, of
 /// the group [`SCHEDULING_USER`], made by the root step of its unit (#144 S2-8b).
 pub(crate) const HEARD: &str = "heard";
+/// The consoles' socket directory, beside [`SERVE`] (#571): the serving program's own user's, of the
+/// group [`TENANT_USER`], made by a root step of its unit.
+pub(crate) const CONSOLES: &str = "console";
+/// The socket directory of the customers' program's finished uploads, beside [`SERVE`] (#571): that
+/// program's own user's, of the group [`SERVING_USER`], made by a root step of the controller
+/// program's unit.
+pub(crate) const TENANT_UPLOADS: &str = "uploads-tenant";
 /// The user the scheduling socket and the liveness stream's admit on a node, and the group of
 /// their directories: the scheduling program's (made by `sysusers.d`, #144 S2-8c).
 pub(crate) const SCHEDULING_USER: &str = "torngat-scheduling";
@@ -140,19 +148,40 @@ pub(crate) async fn fault(client: Client) -> String {
     }
 }
 
-/// Binds the liveness stream's socket ([`torngat_seam::heard`], #144 S2-8b): on a node in
-/// [`SEAM_DIR`]'s [`HEARD`], made by the root step of the serving program's unit, for
-/// [`SCHEDULING_USER`]; in the test form in the `HEARD` of `test` (the controller program's
+/// Binds the socket `name` of this program's own: on a node in [`SEAM_DIR`]'s `dir`, made by a root
+/// step, for `user`; in the test form in the `dir` of `test` (the controller program's
 /// `--seam-dir`), made here, for this process's own user. The directory is checked and the socket
 /// made as the seam's are ([`Socket::bind_named`]).
-pub(crate) fn bind_heard(test: Option<&Path>) -> Res<Socket> {
-    let dir = test.unwrap_or(Path::new(SEAM_DIR)).join(HEARD);
+fn bind_beside(test: Option<&Path>, dir: &str, name: &str, user: &str) -> Res<Socket> {
+    let dir = test.unwrap_or(Path::new(SEAM_DIR)).join(dir);
     let (uid, gid) = match test {
-        None => node_user(SCHEDULING_USER)?,
+        None => node_user(user)?,
         Some(_) => own_client_dir(&dir)?,
     };
-    Socket::bind_named(&dir, torngat_seam::heard::SOCKET_NAME, gid, uid)
-        .map_err(|e| format!("{}: {e}", dir.display()).into())
+    Socket::bind_named(&dir, name, gid, uid).map_err(|e| format!("{}: {e}", dir.display()).into())
+}
+
+/// Binds the liveness stream's socket ([`torngat_seam::heard`], #144 S2-8b) in [`HEARD`].
+pub(crate) fn bind_heard(test: Option<&Path>) -> Res<Socket> {
+    let name = torngat_seam::heard::SOCKET_NAME;
+    bind_beside(test, HEARD, name, SCHEDULING_USER)
+}
+
+/// Binds the consoles' socket ([`torngat_seam::channel::consoles`], #571) in [`CONSOLES`]. `None`,
+/// said, if it cannot: on a base image from before [`TENANT_USER`], or for any other reason. Nothing
+/// asks on it yet, and nodes and operators do not lose this program for it.
+pub(crate) fn bind_consoles(test: Option<&Path>) -> Option<Socket> {
+    let name = torngat_seam::channel::CONSOLE_SOCKET;
+    bind_beside(test, CONSOLES, name, TENANT_USER)
+        .inspect_err(|e| tracing::error!(error = %e, "no consoles for the customers' program"))
+        .ok()
+}
+
+/// Binds the socket of the customers' program's finished uploads
+/// ([`torngat_seam::channel::uploads`], #571) in [`TENANT_UPLOADS`].
+pub(crate) fn bind_uploads(test: Option<&Path>) -> Res<Socket> {
+    let name = torngat_seam::channel::UPLOADS_SOCKET;
+    bind_beside(test, TENANT_UPLOADS, name, SERVING_USER)
 }
 
 /// Where the controller program binds its sockets, and for whom.

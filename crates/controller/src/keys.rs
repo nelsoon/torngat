@@ -112,6 +112,11 @@ pub fn all_images() -> Result<Prefix, KeyError> {
     Prefix::new("images", [])
 }
 
+/// Prefix of every project's images (`images/orgs`): no platform image.
+pub fn project_images() -> Result<Prefix, KeyError> {
+    Prefix::new("images", ["orgs"])
+}
+
 pub fn all_keys() -> Result<Prefix, KeyError> {
     Prefix::new("keys", [])
 }

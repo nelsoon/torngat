@@ -1,10 +1,10 @@
 [Unit]
 # The customers' API in a process of its own (#571): what reads customers' requests holds no link to
-# a node and no operation of an administrator. It serves nothing yet: the serving program does.
+# a node and no operation of an administrator. It serves no customer yet: the serving program does.
 # Started and stopped by systemd with the controller program (its unit's Wants= starts this one,
 # PartOf= below stops and restarts it): no [Install] section, nothing enables it, and the agent never
 # names it.
-Description=Torngat customers' program (serves nothing yet)
+Description=Torngat customers' program (serves no customer yet)
 Documentation=https://github.com/nelsoon/torngat
 # After=: started after the controller and the serving program, so stopped before them; at the same
 # time as the scheduling program, neither waiting for the other
@@ -24,7 +24,7 @@ StartLimitIntervalSec=0
 User=torngat-tenant
 Group=torngat-tenant
 # Its directory, its own: the customers' API's key and certificate (tls/) and image uploads
-# (uploads/), once it serves them.
+# (uploads/), once customers' requests come here.
 StateDirectory=torngat-controller-tenant
 StateDirectoryMode=0700
 ExecStart=/usr/bin/torngatd tenant
@@ -54,10 +54,13 @@ PrivateTmp=yes
 # queues), and /dev/shm and /dev/mqueue hidden below, which PrivateDevices= leaves the host's.
 PrivateIPC=yes
 ProtectSystem=strict
-# /run read-only. ProtectSystem=strict alone does not keep it so: ProtectProc=,
+# /run read-only but for the directory below. ProtectSystem=strict alone does not keep it so: ProtectProc=,
 # ProtectKernelTunables= or ProtectControlGroups= below each mount /run writable again
 # (systemd 257). Connecting to its socket needs no writable mount.
 ReadOnlyPaths=/run
+# Where it binds the socket of its finished uploads, for the serving program: made by a root step of
+# the controller program's unit (After= above), which says why not here.
+ReadWritePaths=-/run/torngat-controller/uploads-tenant
 ProtectHome=yes
 ProtectProc=invisible
 ProtectKernelTunables=yes

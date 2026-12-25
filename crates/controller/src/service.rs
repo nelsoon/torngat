@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use time::OffsetDateTime;
-use tokio_stream::Stream;
+use tokio_stream::{Stream, StreamExt as _};
 use tonic::{Request, Response, Status};
 use torngat_api::compute::{Instance, InstancePhase, Runtime};
 use torngat_api::image::ImageFormat;
@@ -18,6 +18,7 @@ use torngat_proto::API_VERSION;
 use torngat_proto::protocol::{NOT_OF_FORM, Speaks};
 use torngat_proto::v1::control_server::Control;
 use torngat_proto::v1::*;
+use torngat_seam::channel::uploads::ReadError;
 use torngat_seam::{OpError, Seam};
 use torngat_store::{Kv, Precondition, StoreError};
 use uuid::Uuid;
@@ -660,6 +661,22 @@ pub(crate) fn another_enrollment() -> Status {
     Status::permission_denied("node is not enrolled")
 }
 
+/// Why a node gets no more of an upload read from the program that keeps it: `RESOURCE_EXHAUSTED`
+/// and `UNAVAILABLE` may work later, the rest does not.
+fn upload_unread(e: ReadError) -> Status {
+    match e {
+        ReadError::Busy => Status::resource_exhausted(e.to_string()),
+        ReadError::Broken | ReadError::Version | ReadError::WrongServer => {
+            Status::unavailable(e.to_string())
+        }
+        ReadError::TooLarge
+        | ReadError::Offset
+        | ReadError::NotThere
+        | ReadError::Size
+        | ReadError::Checksum => Status::failed_precondition(e.to_string()),
+    }
+}
+
 type UploadStream = Pin<Box<dyn Stream<Item = Result<UploadChunk, Status>> + Send>>;
 type SyncDownStream = Pin<Box<dyn Stream<Item = Result<SyncDown, Status>> + Send>>;
 type ConsoleStream = Pin<Box<dyn Stream<Item = Result<ConsoleDown, Status>> + Send>>;
@@ -1098,22 +1115,34 @@ impl Control for ControlService {
         let me = identity::authenticate(&self.ctl.seam, &req).await?;
         let r = req.into_inner();
         let (scope, name, uid) = scoped_object(r.org, r.project, r.name, &r.uid)?;
-        let uploads = self
-            .ctl
-            .uploads
-            .clone()
-            .ok_or_else(|| Status::unavailable("this controller keeps no uploads"))?;
         let key = keys::image(&scope, &name).map_err(internal)?;
         let image: Option<torngat_api::image::Image> =
             match self.ctl.seam.get(&key).await.map_err(store_err)? {
                 Some(v) => Some(serde_json::from_slice(&v.value).map_err(internal)?),
                 None => None,
             };
-        if !image.is_some_and(|i| images::may_read_upload(&i, &me, uid)) {
-            return Err(Status::permission_denied(
-                "the image is not imported by this node",
-            ));
+        let may = |i: &torngat_api::image::Image| images::may_read_upload(i, &me, uid);
+        let image = image
+            .filter(may)
+            .ok_or_else(|| Status::permission_denied("the image is not imported by this node"))?;
+        if let (Some(from), Scope::Project { .. }) = (&self.ctl.project_uploads, &scope) {
+            let limits = images::settings(&self.ctl.seam).await.map_err(internal)?;
+            let most = limits.max_image_gib.saturating_mul(1 << 30);
+            // Answered at once: the wait for a turn is the stream's, which no limit of the call
+            // cuts.
+            let reading = from.read(me.uid, &scope, &image, r.offset, most);
+            return Ok(Response::new(Box::pin(
+                reading.map_err(upload_unread)?.map(|part| {
+                    let chunk = part.map(|data| UploadChunk { data });
+                    chunk.map_err(upload_unread)
+                }),
+            )));
         }
+        let uploads = self
+            .ctl
+            .uploads
+            .clone()
+            .ok_or_else(|| Status::unavailable("this controller keeps no uploads"))?;
         let mut file = uploads.open(uid, r.offset).await.map_err(|e| {
             tracing::warn!(image = %uid, error = %e, "cannot open an upload");
             Status::failed_precondition("the upload is not there")

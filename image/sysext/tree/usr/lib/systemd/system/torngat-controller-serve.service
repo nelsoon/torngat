@@ -27,6 +27,9 @@ StateDirectoryMode=0700
 # link there. The program binds heard.sock (0660) in it itself, on a controller only, and checks
 # the directory (its own user, the client's group, 2750, not a link) before it does.
 ExecStartPre=+/usr/bin/install -d -m 2750 -o torngat-serving -g torngat-scheduling /run/torngat-controller/heard
+# The consoles' socket directory (#571), likewise, for the customers' program's group. "-": on a host
+# image from before the user torngat-tenant this step fails and the program serves without it.
+ExecStartPre=-+/usr/bin/install -d -m 2750 -o torngat-serving -g torngat-tenant /run/torngat-controller/console
 ExecStart=/usr/bin/torngatd serve
 Restart=on-failure
 RestartSec=2s
@@ -54,14 +57,14 @@ PrivateTmp=yes
 # torngat-controller-schedule.service.
 PrivateIPC=yes
 ProtectSystem=strict
-# /run read-only but for that directory. ProtectSystem=strict alone does not keep it so: ProtectProc=,
+# /run read-only but for those directories. ProtectSystem=strict alone does not keep it so: ProtectProc=,
 # ProtectKernelTunables= or ProtectControlGroups= below each mount /run writable again
 # (systemd 257). Connecting to the controller program's sockets needs no writable mount.
 ReadOnlyPaths=/run
-# "-": systemd sets up this namespace for the root step above too, before it made the directory;
-# without it the first start of each boot fails at that step (status 226). The program's own
-# start gets the namespace again, with it there and writable.
-ReadWritePaths=-/run/torngat-controller/heard
+# "-": systemd sets up this namespace for the root steps above too, before they made the directories;
+# without it the first start of each boot fails at the first step (status 226). The program's own
+# start gets the namespace again, with them there and writable.
+ReadWritePaths=-/run/torngat-controller/heard -/run/torngat-controller/console
 ProtectHome=yes
 ProtectProc=invisible
 ProtectKernelTunables=yes

@@ -15,6 +15,7 @@ use std::sync::Arc;
 use torngat_proto::protocol::Speaks;
 use torngat_seam::Seam;
 
+use crate::local_channel::FinishedUploads;
 use crate::{Liveness, leader, links};
 
 /// The serving code's value: built from a handle alone ([`Serving::new`]), of either form.
@@ -33,6 +34,9 @@ pub struct Serving {
     pub links: links::Links,
     /// Image uploads, if this controller keeps them.
     pub uploads: Option<torngat_uploads::Uploads>,
+    /// The customers' program's finished uploads (#571), if projects' images are read from that
+    /// program; `None`: from [`Serving::uploads`], as the platform's.
+    pub project_uploads: Option<FinishedUploads>,
     /// Who leads the store's group, as this replica sees it ([`leader::Leader`]).
     pub leader: leader::Leader,
     /// Whether this controller is current as the leader ([`leader::Current`]): recorded by its
@@ -88,6 +92,7 @@ impl Serving {
             live: Liveness::default(),
             links: links::Links::default(),
             uploads: None,
+            project_uploads: None,
             leader: leader::Leader::unnamed(seam.clone()),
             current: leader::Current::new(seam.clone()),
             cluster: None,
@@ -107,6 +112,12 @@ impl Serving {
     /// Keeps image uploads in `uploads`.
     pub fn with_uploads(mut self, uploads: torngat_uploads::Uploads) -> Self {
         self.uploads = Some(uploads);
+        self
+    }
+
+    /// Reads the uploads of projects' images from the customers' program with `from`.
+    pub fn with_project_uploads(mut self, from: FinishedUploads) -> Self {
+        self.project_uploads = Some(from);
         self
     }
 
