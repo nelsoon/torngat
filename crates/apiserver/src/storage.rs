@@ -339,6 +339,7 @@ pub async fn update_volume(
     b: Body<Update<VolumeSpec>>,
 ) -> Result<Show<VolumeView>, ApiError> {
     let n = name("volume", &volume)?;
+    let scope = project_scope(&org, &project)?;
     let check = async |old: Volume, new: VolumeSpec| {
         if let Some(e) = image_volume(&old) {
             return Err(e);
@@ -346,14 +347,7 @@ pub async fn update_volume(
         Ok(old.spec.validate_update(&old.status, &new)?)
     };
     VOLUMES
-        .update(
-            &st,
-            &by,
-            &project_scope(&org, &project)?,
-            &n,
-            body(b)?,
-            check,
-        )
+        .update::<VolumeView, _, _, _>(&st, &by, (&scope, &n), body(b)?, check)
         .await
         .map(Into::into)
 }

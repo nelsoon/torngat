@@ -46,6 +46,8 @@ and times as they are. It is a rule of the API that nothing sent in a body is ig
 type does not have, at any depth, and a name sent twice are refused, at a create and at an update alike. (A parameter of
 the query that the request does not have is still ignored.) A create of an object takes its `labels` and its `spec`:
 there is no object yet that a `metadata`, a `status`, a `uid` or an `etag` could match, so one is refused, by its name.
+An update may have the `metadata` and the `status` that the object has, so that it can be sent back as it was read: each
+is compared with what a `GET` answers this caller, on every attempt, and one that differs refuses the update (`400`).
 Every create is read through `merge.rs`: `Input` for those, `Only` for a body of another form (a custom role has no
 `spec`), `Tagged` where a part of it is tagged. A custom role's `PATCH` names its fields themselves too
 (`UpdateRoleRequest`), by the same rules, and none of them can be cleared.

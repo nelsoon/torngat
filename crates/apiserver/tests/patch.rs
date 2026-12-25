@@ -174,10 +174,16 @@ async fn a_patch_with_an_unknown_or_server_set_field_is_refused() {
             assert!(!answer.1.to_string().contains("s3cret"), "{}", answer.1);
             refused(answer, "INVALID_ARGUMENT", "invalid request body");
         }
-        for field in ["metadata", "status", "uid"] {
-            let answer = e.patch(uri, json!({ field: before[field] })).await;
-            refused(answer, "INVALID_ARGUMENT", "set by the platform");
+        for field in ["metadata", "status"] {
+            for forged in [json!({"s3cret": 1}), json!(null)] {
+                let answer = e.patch(uri, json!({ field: forged })).await;
+                assert!(!answer.1.to_string().contains("s3cret"), "{}", answer.1);
+                refused(answer, "INVALID_ARGUMENT", "is not what the object has now");
+            }
         }
+        let uid = &before["metadata"]["uid"];
+        let answer = e.patch(uri, json!({ "uid": uid })).await;
+        refused(answer, "INVALID_ARGUMENT", "set by the platform");
         assert_eq!(e.get(uri).await, before);
     }
     let disk = json!({"volume_type": "fast", "size_gib": 10, "s3cret": 1});

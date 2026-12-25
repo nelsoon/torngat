@@ -21,7 +21,7 @@ use uuid::Uuid;
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::creates::{NotMade, RequestId, create_in};
-use crate::crud::{CAS_RETRIES, Input, Kind, invalid, new_object, retry_wait};
+use crate::crud::{CAS_RETRIES, Input, Kind, invalid, new_object, retry_wait, update_object};
 use crate::merge::{Update, server_set_in};
 use crate::revision::{check_etag, etag};
 use crate::tenancy::delete::is_under_a_freeze;
@@ -303,10 +303,17 @@ pub async fn get_instance(
     Path((org, project, instance)): Path<(String, String, String)>,
 ) -> Result<Show<InstanceView>, ApiError> {
     let i = load_instance(&st, &org, &project, &instance).await?;
+    read_as(&st, &project_scope(&org, &project)?, i)
+        .await
+        .map(Show)
+}
+
+/// An instance of the project `of` as a `GET` answers it, which is what an update compares with.
+async fn read_as(st: &AppState, of: &Scope, i: Instance) -> Result<InstanceView, ApiError> {
     let mut i = [shown(i)];
-    say_frozen(&st, &project_scope(&org, &project)?, &mut i).await?;
+    say_frozen(st, of, &mut i).await?;
     let [i] = i;
-    Ok(Show(i.into()))
+    Ok(i.into())
 }
 
 /// What an instance that is on no node says while a freeze keeps it from starting. One on a node
@@ -449,9 +456,16 @@ pub async fn update_instance(
 ) -> Result<Show<InstanceView>, ApiError> {
     let scope = project_scope(&org, &project)?;
     let n = name("instance", &instance)?;
-    update_then(&st, &by, &scope, &n, body(b)?, async || {})
-        .await
-        .map(Into::into)
+    let Json(changed) = update_then(&st, &by, &scope, &n, body(b)?, async || {}).await?;
+    let mut changed = [shown(changed)];
+    // The change is made: a freeze that cannot be read now is no error of it. Then nothing is said of
+    // why the instance waits, as what is stored may be older than the freeze.
+    if let Err(e) = say_frozen(&st, &scope, &mut changed).await {
+        tracing::warn!(error = %e, "whether a changed instance waits under a freeze is not known");
+        changed[0].status.message = None;
+    }
+    let [changed] = changed;
+    Ok(Show(changed.into()))
 }
 
 /// [`update_instance`] of the instance `n` in `scope`, with `between` run in each attempt after its
@@ -472,9 +486,9 @@ async fn update_then(
         Ok(by.put(key, value, Precondition::Revision(rev)).await)
     };
     let read = |v| decode(st, v);
-    INSTANCES
-        .update_writing(st, (scope, n), upd, read, check, write)
-        .await
+    let show = |vm| read_as(st, scope, vm);
+    let at = INSTANCES.at(scope, n)?;
+    update_object(st, at, upd, (&by, show), read, check, write).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -811,6 +825,50 @@ mod tests {
             let left: serde_json::Value = serde_json::from_slice(&left.value).unwrap();
             assert_eq!(left["status"].get("owner"), None, "{left}");
             assert_eq!(left["status"]["size_bytes"], 7);
+        }
+        store.shutdown().await.unwrap();
+    }
+
+    /// What only the platform sets is compared at each attempt with the object as it is read for that
+    /// one: when a report came first, the status sent is not the object's any more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_attempt_made_again_compares_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let scope = project_scope("acme", "web").unwrap();
+        let vm = Name::new("vm").unwrap();
+        let key = instance_key(&scope, &vm).unwrap();
+        let uid = Uuid::now_v7();
+        let instance = |phase: &str| {
+            let meta = json!({"name": "vm", "scope": scope, "uid": uid, "generation": 1});
+            let spec = json!({"vcpus": 1, "memory_mib": 64});
+            let status = json!({"phase": phase});
+            serde_json::to_vec(&json!({"metadata": meta, "spec": spec, "status": status})).unwrap()
+        };
+        let put = async |v| store.put(key.clone(), v, Precondition::None).await.unwrap();
+        for reported in ["running", "pending"] {
+            put(instance("pending")).await;
+            let body = json!({"labels": {"env": "dev"}, "status": {"phase": "pending"}});
+            let upd = serde_json::from_value(body).unwrap();
+            let tries = std::sync::atomic::AtomicUsize::new(0);
+            let by = let_in(&st, &scope).await.unwrap();
+            let r = update_then(&st, &by, &scope, &vm, upd, async || {
+                if tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    put(instance(reported)).await;
+                }
+            })
+            .await;
+            let stored = store.get(&key).await.unwrap().unwrap().value;
+            if reported == "running" {
+                let Err(ApiError::InvalidArgument(said)) = r else {
+                    panic!("{r:?}");
+                };
+                assert!(said.starts_with("status.phase is not what"), "{said}");
+                assert_eq!((tries.into_inner(), stored), (1, instance(reported)));
+            } else {
+                assert_eq!((tries.into_inner(), r.unwrap().metadata.uid), (2, uid));
+            }
         }
         store.shutdown().await.unwrap();
     }

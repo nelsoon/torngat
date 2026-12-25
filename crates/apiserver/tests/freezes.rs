@@ -524,13 +524,62 @@ async fn a_freeze_says_what_may_still_run() {
         let made = e.ok("POST", FREEZES, Some(asked(project))).await;
         assert_eq!(made["instances"], want);
         assert_eq!(message("waits").await, why);
+        // Sent back as it was read, it is taken: the message is in both.
+        let uri = format!("{WEB}/instances/waits");
+        let read = e.ok("GET", &uri, None).await;
+        e.ok("PATCH", &uri, Some(read.clone())).await;
+        // So is what a change answers.
+        let labels = json!({"labels": {"project": project.to_string()}});
+        let answered = e.ok("PATCH", &uri, Some(labels)).await;
+        assert_eq!(answered["status"]["message"], why);
+        let read = e.ok("PATCH", &uri, Some(answered)).await;
         assert_eq!(message("unwanted").await, Value::Null);
         assert_eq!(message("runs").await, Value::Null);
         let lift = format!("{FREEZES}/{}:lift", made["uid"].as_str().unwrap());
         e.ok("POST", &lift, Some(json!({"reason": "x"}))).await;
         assert_eq!(message("waits").await, Value::Null);
+        let (s, v) = e.call("PATCH", &uri, Some(read)).await;
+        let said = v["error"]["message"].as_str().unwrap();
+        assert!(
+            s == 400 && said.starts_with("status is not what the object has now"),
+            "{s} {said}"
+        );
     }
     e.store.shutdown().await.unwrap();
+}
+
+/// A change of an instance that waits is made before the freeze is read for its answer: when that
+/// cannot be read, it is answered as made, and without the older message that is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_is_answered_when_the_freeze_cannot_be_read_after_it() {
+    let e = Env::new().await;
+    let scope = json!({"kind": "project", "org": "acme", "project": "web"});
+    let stored = json!({
+        "metadata": {"name": "vm", "scope": scope, "uid": Uuid::now_v7(), "generation": 1},
+        "spec": {"vcpus": 1, "memory_mib": 64}, "status": {"message": "older"},
+    });
+    let vm = key("compute", "orgs/acme/projects/web/instances/vm");
+    e.put(vm.clone(), stored.to_string()).await;
+    let uri = format!("{WEB}/instances/vm");
+    let read = e.ok("GET", &uri, None).await;
+    assert_eq!(read["status"]["message"], "older");
+    let (reached, release) = e.store.pause_next_get(holds::org_key(&n("acme")).unwrap());
+    let meanwhile = async {
+        reached.await.unwrap();
+        let made = e.store.get(&vm).await.unwrap().unwrap().value;
+        let made: Value = serde_json::from_slice(&made).unwrap();
+        assert_eq!(made["metadata"]["labels"], json!({"a": "1"}));
+        e.store.shutdown().await.unwrap();
+        release.send(()).unwrap();
+    };
+    let labels = json!({"labels": {"a": "1"}});
+    let ((s, v), ()) = tokio::join!(e.call("PATCH", &uri, Some(labels)), meanwhile);
+    assert_eq!(
+        (s, &v["metadata"]["labels"]["a"]),
+        (200, &json!("1")),
+        "{v}"
+    );
+    assert_eq!(v["status"]["message"], Value::Null);
 }
 
 /// There are at most 6,000 freezes: what a node is told of them has room for no more. The refusal

@@ -105,6 +105,9 @@ impl<So> StatusAfter<So> for NewStatus<So> {
     }
 }
 
+/// Who asks for a change, and what makes of the object as stored what they read of it.
+pub(crate) type Reads<'a, F> = (&'a Authorized, F);
+
 /// Where one object lives: its key in the store, and its path for messages.
 pub(crate) struct At {
     pub(crate) key: Key,
@@ -180,7 +183,7 @@ impl Kind {
         resource_path(scope, self.path, n)
     }
 
-    fn at(&self, scope: &Scope, n: &Name) -> Result<At, ApiError> {
+    pub(crate) fn at(&self, scope: &Scope, n: &Name) -> Result<At, ApiError> {
         Ok(At {
             key: self.key(scope, n)?,
             path: self.full_name(scope, n),
@@ -399,46 +402,28 @@ impl Kind {
 
     /// `check` sees the object and its new spec. Without an etag, a change by the platform or by
     /// another client in between is not an error: the patch is applied to the object as it is then.
-    pub(crate) async fn update<S, So, F>(
+    /// `V` is what the caller reads of the object.
+    pub(crate) async fn update<V, S, So, F>(
         &self,
         st: &AppState,
         by: &Authorized,
-        scope: &Scope,
-        n: &Name,
+        (scope, n): (&Scope, &Name),
         upd: Update<S>,
         check: impl Fn(Object<S, So>, S) -> F,
     ) -> Result<Json<Object<S, So>>, ApiError>
     where
+        V: Serialize + From<Object<S, So>>,
         S: Serialize + DeserializeOwned + PartialEq + Clone,
         So: Serialize + DeserializeOwned + Default + PartialEq + Clone,
         F: Future<Output = Result<(), ApiError>>,
     {
         let by = by.changing()?;
+        let show = async |o: Object<S, So>| Ok(V::from(o));
         let put = async |key: Key, value: Vec<u8>, rev: u64| {
             Ok(by.put(key, value, Precondition::Revision(rev)).await)
         };
         let read = |v| decode(st, v);
-        self.update_writing(st, (scope, n), upd, read, check, put)
-            .await
-    }
-
-    /// [`update_object`] of the object `n` of this kind.
-    pub(crate) async fn update_writing<S, So, F, W>(
-        &self,
-        st: &AppState,
-        (scope, n): (&Scope, &Name),
-        upd: Update<S>,
-        read: impl Fn(Versioned) -> Result<Object<S, So>, ApiError>,
-        check: impl Fn(Object<S, So>, S) -> F,
-        write: impl Fn(Key, Vec<u8>, u64) -> W,
-    ) -> Result<Json<Object<S, So>>, ApiError>
-    where
-        S: Serialize + DeserializeOwned + PartialEq + Clone,
-        So: Serialize + DeserializeOwned + Default + PartialEq + Clone,
-        F: Future<Output = Result<(), ApiError>>,
-        W: Future<Output = Result<Result<u64, StoreError>, ApiError>>,
-    {
-        update_object(st, self.at(scope, n)?, upd, read, check, write).await
+        update_object(st, self.at(scope, n)?, upd, (&by, show), read, check, put).await
     }
 
     /// The object to delete, if it is still what the client saw.
@@ -498,30 +483,34 @@ impl Kind {
     }
 }
 
-/// [`Kind::update`] with its own read and write: the one place where a `PATCH` is applied, on every
-/// attempt to the object as read for it. `read` decodes the value found, on every
-/// attempt, and may refuse it, before anything is answered from it. `check` may answer the
+/// [`Kind::update`] with its own view, read and write: the one place where a `PATCH` is applied, on every
+/// attempt to the object as read for it. `reads` says who asks, and gives the object as they read
+/// it: what they sent of the server's part is compared with that. `read` decodes the value found, on
+/// every attempt, and may refuse it, before anything is answered from it. `check` may answer the
 /// status that comes with the new spec ([`StatusAfter`]). `write`, given the key, the
 /// new value and the revision read, writes the value only if the key is still at that revision
 /// (a compare-and-swap, or a store transaction with that condition among others), and answers
 /// what the store answered, `PreconditionFailed` for "changed: read again" (tried again as the
 /// plain write is), or an error that is the request's answer.
-pub(crate) async fn update_object<S, So, A, F, W>(
+pub(crate) async fn update_object<V, R, S, So, A, F, W>(
     st: &AppState,
     at: At,
     upd: Update<S>,
+    (by, show): Reads<'_, impl Fn(Object<S, So>) -> R>,
     read: impl Fn(Versioned) -> Result<Object<S, So>, ApiError>,
     check: impl Fn(Object<S, So>, S) -> F,
     write: impl Fn(Key, Vec<u8>, u64) -> W,
 ) -> Result<Json<Object<S, So>>, ApiError>
 where
+    V: Serialize,
+    R: Future<Output = Result<V, ApiError>>,
     S: Serialize + DeserializeOwned + PartialEq + Clone,
     So: Serialize + DeserializeOwned + Default + PartialEq + Clone,
     A: StatusAfter<So>,
     F: Future<Output = Result<A, ApiError>>,
     W: Future<Output = Result<Result<u64, StoreError>, ApiError>>,
 {
-    upd.check()?;
+    let compares = upd.compares(by).await?;
     // An object made again under the name is not the one asked for.
     let mut first: Option<Uuid> = None;
     let mut attempts = if upd.etag().is_some() { 1 } else { CAS_RETRIES };
@@ -536,6 +525,9 @@ where
         }
         if old.metadata.delete_time.is_some() {
             return Err(ApiError::FailedPrecondition("being deleted".into()));
+        }
+        if compares {
+            upd.compare(&show(old.clone()).await?)?;
         }
         let mut new = old.clone();
         if upd.relabel(&mut new.metadata.labels) {
@@ -741,7 +733,9 @@ mod tests {
                 Ok(())
             };
             let by = let_in(&st, &scope).await.unwrap();
-            let r = VOLUMES.update(&st, &by, &scope, &v1, upd, check).await;
+            let r = VOLUMES
+                .update::<Volume, _, _, _>(&st, &by, (&scope, &v1), upd, check)
+                .await;
             let stored = store.get(&key).await.unwrap().unwrap().value;
             let tries = tries.into_inner();
             if made_again {

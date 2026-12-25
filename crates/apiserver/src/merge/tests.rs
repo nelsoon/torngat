@@ -422,19 +422,40 @@ fn labels_are_merged_by_key() {
     }
 }
 
-/// What the platform sets is refused, `null` too, and said so; another field at the top is not the
-/// body of a change.
+/// What the platform sets is refused when it is not what the object has, `null` too, and said so;
+/// another field at the top is not the body of a change. The same is taken.
 #[test]
 fn a_patch_of_server_set_fields_is_refused() {
     let read = |field: &str, v: Value| {
         serde_json::from_value::<Update<VolumeSpec>>(json!({"labels": {}, field: v}))
     };
-    for field in ["metadata", "status", "uid"] {
-        for v in [json!(null), json!({"labels": {}}), json!("x")] {
-            let said = read(field, v).unwrap().check().unwrap_err().to_string();
-            assert!(said.contains("set by the platform"), "{said}");
+    let part = json!({"labels": {"a": "1"}, "n": 1, "in": {"list": [{"x": 1}]}});
+    let shown = json!({"metadata": part, "status": part});
+    let compare = |field: &str, v: Value| {
+        let answer = read(field, v).unwrap().compare(&shown);
+        answer.map_err(|e| e.to_string())
+    };
+    for field in ["metadata", "status"] {
+        for (v, at) in [
+            (json!(null), ""),
+            (json!("x"), ""),
+            (json!({"other": 1}), ""),
+            (json!({"n": "1"}), ".n"),
+            (json!({"n": null}), ".n"),
+            (json!({"n": 1, "in": {"list": []}}), ".in.list"),
+            (json!({"in": {"list": [{}]}}), ".in.list"),
+            (json!({"in": {"list": [{"x": 1}], "other": 1}}), ".in"),
+        ] {
+            let said = compare(field, v).unwrap_err();
+            let want = format!("{field}{at} is not what the object has now: ");
+            assert!(said.contains(&want), "{said}");
+        }
+        for v in [part.clone(), json!({}), json!({"n": 1, "other": null})] {
+            assert_eq!(compare(field, v), Ok(()));
         }
     }
-    assert!(read("etag", json!(null)).unwrap().check().is_ok());
+    assert!(compare("metadata", json!({"labels": {}})).is_err());
+    assert!(read("uid", json!(null)).unwrap().sent.uid.is_some());
+    assert_eq!(compare("etag", json!(null)), Ok(()));
     assert!(read("label", json!({})).is_err());
 }
