@@ -176,9 +176,6 @@ pub async fn update_node(
         Ok(done)
     };
     let read = |v| {
-        fn empty<T>(m: &std::sync::Mutex<Option<T>>) {
-            *m.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        }
         empty(&changed);
         empty(&before);
         empty(&compute);
@@ -242,6 +239,11 @@ pub async fn update_node(
     let records = NodeRecords::read(&st, &[&node.metadata.name]).await?;
     with_server_status(&st, &mut node, &members, &records, &mut None).await?;
     Ok(Json(node))
+}
+
+/// Forgets what an earlier attempt of an update found.
+fn empty<T>(found: &std::sync::Mutex<Option<T>>) {
+    *found.lock().unwrap_or_else(PoisonError::into_inner) = None;
 }
 
 /// The placement rules of a node update (#167 PR 5; owner's decisions Q257 a, Q264, the
