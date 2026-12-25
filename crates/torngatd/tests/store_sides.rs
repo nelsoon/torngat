@@ -3086,6 +3086,20 @@ const API_OFF_LIST: &[(&str, &str, &str, &str, &str)] = &[
         "by the function that names any scope's: only an organization or a project is cleared",
     ),
     (
+        "crates/apiserver/src/tenancy/delete.rs",
+        "clear",
+        "Tenant",
+        "holds/ended",
+        "of the delete of an organization, the operators': a project's clears no freeze",
+    ),
+    (
+        "crates/apiserver/src/tenancy/delete.rs",
+        "clear",
+        "Tenant",
+        "platform/holdnotes",
+        "of the delete of an organization, the operators': a project's clears no freeze",
+    ),
+    (
         "crates/apiserver/src/platform/pools.rs",
         "delete_pool",
         "Platform",
