@@ -234,6 +234,12 @@ impl Authorized {
     /// that the request rests on: when a node both read, or what the caller was checked against, has
     /// changed in between, `503` to try again. It is then part of the proof.
     pub(crate) async fn also(&self, permission: Permission, on: &Scope) -> Result<(), ApiError> {
+        let asked = self.also_as_decided(permission, on).await;
+        asked.map_err(|e| self.as_answer(e))
+    }
+
+    /// [`Authorized::also`], a refusal as it was decided.
+    async fn also_as_decided(&self, permission: Permission, on: &Scope) -> Result<(), ApiError> {
         let on = On::Node(on.clone());
         let decided = self.proof.now().decided.clone();
         let nodes = self.second(&decided, permission, &on).await?;
@@ -271,12 +277,12 @@ impl Authorized {
         permission: Permission,
         on: &Scope,
     ) -> Result<(), ApiError> {
-        match self.also(permission, on).await {
+        match self.also_as_decided(permission, on).await {
             Err(ApiError::PermissionUnchecked) => {
                 self.decide_again().await?;
                 self.also(permission, on).await
             }
-            asked => asked,
+            asked => asked.map_err(|e| self.as_answer(e)),
         }
     }
 

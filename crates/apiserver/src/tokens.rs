@@ -175,13 +175,17 @@ impl Presented {
         };
         let checked = self.check_against(&known, &token);
         checked.map_err(|e| match e {
-            ApiError::Unauthenticated | ApiError::TokenRefused(_) if known.old => {
-                ApiError::SignInUnchecked
+            ApiError::TokenRefused(_) if known.old => ApiError::SignInRefusedForNow,
+            ApiError::Unauthenticated if known.old => ApiError::SignInUnchecked,
+            ApiError::TokenRefused(refusal) if refusal.public_reason().is_none() => {
+                ApiError::Unauthenticated
             }
             e => e,
         })
     }
 
+    /// [`ApiError::TokenRefused`] whenever the signature was checked, also when its sender is not to
+    /// be told why.
     fn check_against(
         &self,
         known: &Known,
@@ -211,18 +215,13 @@ impl Presented {
         };
         let signed = token.verify(&by.provider, &held).map_err(|e| match e {
             Refusal::KeysOfAnotherSource => ApiError::SignInUnchecked,
-            Refusal::UnknownKey => {
-                keys.unknown_key(record, asked);
-                ApiError::Unauthenticated
-            }
+            Refusal::UnknownKey if keys.unknown_key(record, asked) => ApiError::SignInUnchecked,
+            Refusal::Signature => ApiError::TokenRefused(e),
             _ => ApiError::Unauthenticated,
         })?;
         let identity = signed.check(now()).map_err(|refusal| {
             tracing::info!(%org, provider = %by.name, %refusal, "a token was refused");
-            match refusal.public_reason() {
-                Some(_) => ApiError::TokenRefused(refusal),
-                None => ApiError::Unauthenticated,
-            }
+            ApiError::TokenRefused(refusal)
         })?;
         let subject = Subject::new(identity.subject());
         let person = Person {

@@ -137,6 +137,11 @@ pub enum ApiError {
     /// `Retry-After` as [`ApiError::NoLeader`].
     #[error("a sign-in cannot be checked now: retry")]
     SignInUnchecked,
+    /// The same answer, to a token whose signature was checked and which was refused by a list of
+    /// providers that may be out of date: that check is work, so it is counted against the caller's
+    /// address as a refusal.
+    #[error("a sign-in cannot be checked now: retry")]
+    SignInRefusedForNow,
     /// The caller, authenticated, does not have the permission its request needs. Names the
     /// permission and what it was asked on, both from the request itself.
     #[error("{}", .roles.says(*.permission, .resource))]
@@ -237,6 +242,7 @@ impl ApiError {
             | ApiError::NotCaughtUp
             | ApiError::KeyUnchecked
             | ApiError::SignInUnchecked
+            | ApiError::SignInRefusedForNow
             | ApiError::PermissionUnchecked
             | ApiError::DenyRulesUnreadable
             | ApiError::NotCleared(_) => (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE"),
@@ -252,6 +258,7 @@ impl ApiError {
                 | ApiError::NotCaughtUp
                 | ApiError::KeyUnchecked
                 | ApiError::SignInUnchecked
+                | ApiError::SignInRefusedForNow
                 | ApiError::PermissionUnchecked
                 | ApiError::NotCleared(_)
                 | ApiError::TooManyInFlight

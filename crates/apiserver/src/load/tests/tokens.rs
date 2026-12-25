@@ -2,7 +2,7 @@
 
 use axum::http::{HeaderMap, HeaderValue};
 use torngat_oidc::ProviderKeys;
-use torngat_oidc::testing::Double;
+use torngat_oidc::testing::{Answer as Sends, DISCOVERY, Double};
 use torngat_store::Operation;
 
 use super::custom::give_own;
@@ -216,6 +216,101 @@ async fn a_person_who_signed_in_gives_an_own_role_and_takes_it_back() {
     let (status, _, v) = s.send(request("DELETE", &one, &ann, json!({}))).await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(s.get(NETWORKS, &bob).await.0, 403);
+    s.end().await;
+}
+
+/// Everyone who signed in to an organization reads its roles, also without any, and who may makes
+/// one of what they hold; its record names them. A write of a role by somebody whose provider was
+/// stopped since it was decided is refused. Nobody else reads any of it, and is not told whether
+/// there is such an organization; nor does a person read the platform's list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_who_signed_in_reads_and_makes_the_organization_s_roles() {
+    let s = SignedIn::new().await;
+    s.e.grant(&org(), "admin", "ann").await;
+    let (ann, bob) = (s.token("ann"), s.token("bob"));
+    let make = |by: &str| {
+        let body = json!({"title": "Operations", "permissions": ROLE_READS});
+        request("POST", NEW_OPS, by, body)
+    };
+    assert_eq!(s.send(make(&bob)).await.0, 403);
+    let (status, _, made) = s.send(make(&ann)).await;
+    assert_eq!(status, 200, "{made}");
+    let stored = async || s.e.store.get(&at(OPS_KEY)).await.unwrap().unwrap();
+    let was = stored().await;
+    let record: Value = serde_json::from_slice(&was.value).unwrap();
+    let by = record["created_by"].as_str().unwrap();
+    assert!(by.contains("\"ann\""), "{by}");
+
+    let (status, _, all) = s.get(ROLES, &bob).await;
+    assert_eq!(status, 200, "{all}");
+    assert_eq!(all["items"].as_array().unwrap().last(), Some(&made));
+    let (status, _, one) = s.get(OPS, &bob).await;
+    assert_eq!((status.as_u16(), one), (200, made));
+
+    let stop = async || s.change(|r| r["spec"]["disabled"] = json!(true)).await;
+    for (method, body) in [("PATCH", json!({"title": "New"})), ("DELETE", json!({}))] {
+        let req = request(method, OPS, &ann, body);
+        let (status, v) = s.write(req, OPS_KEY, stop).await;
+        assert_eq!(status, 401, "{method}: {v}");
+        assert_eq!(stored().await, was, "{method}");
+        s.change(|r| r["spec"]["disabled"] = json!(false)).await;
+    }
+
+    testing::write_project(&s.e.store, "beta", "web").await;
+    for path in ["roles", "roles/ops", "roles/viewer"] {
+        let there = s.get(&format!("/v1/orgs/beta/{path}"), &ann).await;
+        let nowhere = s.get(&format!("/v1/orgs/none/{path}"), &ann).await;
+        assert_eq!((there.0.as_u16(), &there.2), (401, &nowhere.2), "{path}");
+        assert_eq!(there.0, nowhere.0, "{path}");
+    }
+    for platform in ["/v1/roles", "/v1/roles/viewer"] {
+        assert_eq!(s.get(platform, &ann).await.0, 401, "{platform}");
+    }
+    s.end().await;
+}
+
+/// A decision about somebody who signed in reads the tags and their provider's record together: who
+/// may attaches a value, and not once their provider was stopped. Tags that cannot be read refuse who
+/// belongs to the organization, and are no news to who does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_who_signed_in_attaches_a_tag() {
+    const TAGS: &str = "/v1/orgs/acme/tagBindings";
+    const STORED: &str = "iam/orgs/acme/tags";
+    let s = SignedIn::new().await;
+    s.e.grant(&org(), "admin", "ann").await;
+    let ann = s.token("ann");
+    let key = json!({"name": "env", "values": [{"name": "prod"}, {"name": "dev"}]});
+    let made = request("POST", "/v1/orgs/acme/tagKeys", &ann, key);
+    let (status, _, v) = s.send(made).await;
+    assert_eq!(status, 200, "{v}");
+    let attach = |value: &str| request("POST", TAGS, &ann, json!({"key": "env", "value": value}));
+    let (status, _, v) = s.send(attach("prod")).await;
+    assert_eq!(status, 200, "{v}");
+    let stored = async || s.e.store.get(&at(STORED)).await.unwrap();
+    let was = stored().await;
+    assert!(was.is_some());
+
+    let stop = async || s.change(|r| r["spec"]["disabled"] = json!(true)).await;
+    let tag_key = "iam/orgs/acme/tag-keys/env";
+    let (status, v) = s.write(attach("dev"), tag_key, stop).await;
+    assert_eq!(status, 401, "{v}");
+    assert_eq!(stored().await, was);
+    s.change(|r| r["spec"]["disabled"] = json!(false)).await;
+    let (status, _, v) = s.send(attach("dev")).await;
+    assert_eq!(status, 200, "{v}");
+
+    s.e.put(STORED, json!({"v": 9, "text": "secret-text"}))
+        .await;
+    for uri in [TAGS, WHOAMI, ROLES] {
+        let (status, _, v) = s.get(uri, &ann).await;
+        assert_eq!(status, 503, "{uri}: {v}");
+        assert!(!v.to_string().contains("secret-text"), "{v}");
+    }
+    testing::write_project(&s.e.store, "beta", "web").await;
+    s.e.put("iam/orgs/beta/tags", json!({"v": 9})).await;
+    let there = s.get("/v1/orgs/beta/tagBindings", &ann).await;
+    let nowhere = s.get("/v1/orgs/none/tagBindings", &ann).await;
+    assert_eq!((there.0.as_u16(), &there.2), (401, &nowhere.2));
     s.end().await;
 }
 
@@ -556,20 +651,101 @@ async fn a_token_is_nobody_s_where_no_organization_is_named() {
     s.end().await;
 }
 
+/// An address that nothing was refused yet, on a listener that limits refusals.
+fn an_address() -> Limited {
+    Limited {
+        limit: RefusalLimit::default(),
+        source: Source::of([192, 0, 2, 1].into()),
+    }
+}
+
+/// The status that `app` answers `token` with, sent from `from`.
+async fn asked_from(app: &axum::Router, from: &Limited, token: &str) -> u16 {
+    let mut req = request("GET", WHOAMI, token, json!(null));
+    req.extensions_mut().insert(from.clone());
+    app.clone().oneshot(req).await.unwrap().status().as_u16()
+}
+
+/// While no read of the list of providers can begin, a token whose signature was checked and which is
+/// refused is told to come again, and counts all the same: such checks are not to be had for
+/// nothing. One that needed no such check does not count, as its provider may be a new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_refused_by_the_last_list_is_counted() {
+    let s = SignedIn::new().await;
+    let by = SignIn::new(s.keys.clone());
+    let side = Some(crate::routes::Side::Tenant);
+    let roles = Arc::new(Roles::default());
+    let app = crate::gated(side, s.e.st.clone(), roles, Some(by.clone()));
+    let ann = s.token("ann");
+    let other = s.token_with(json!({"iss": "https://other.example"}));
+    let expired = s.token_with(json!({"exp": now().unix_timestamp() - 61}));
+    let (of_ann, _) = ann.rsplit_once('.').unwrap();
+    let (_, signature) = expired.rsplit_once('.').unwrap();
+    let forged = format!("{of_ann}.{signature}");
+    for refused in [&forged, &expired] {
+        let from = an_address();
+        assert_eq!(asked_from(&app, &from, &ann).await, 200);
+        let full = by.reads().try_acquire_many(READS as u32).unwrap();
+        tokio::time::sleep(crate::tokens::KEPT).await;
+        for _ in 0..12 {
+            assert_eq!(asked_from(&app, &from, &other).await, 503);
+        }
+        for _ in 0..crate::auth::MAX_REFUSALS {
+            assert_eq!(asked_from(&app, &from, refused).await, 503);
+        }
+        assert_eq!(asked_from(&app, &from, &ann).await, 429);
+        drop(full);
+    }
+    s.end().await;
+}
+
+/// People whose provider signs with a new key are told to come again while it is fetched, or while the
+/// provider does not answer, and their address is not held back for it. A key that is not there once
+/// the provider was asked, less than a minute ago, is taken for made up: refused, and counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_key_of_a_provider_holds_no_address_back() {
+    let s = SignedIn::new().await;
+    let from = an_address();
+    let ask = async |token: &str| asked_from(&s.app, &from, token).await;
+    s.idp.rotate("k2");
+    let ann = s.token("ann");
+    let (status, head, _) = s.get(WHOAMI, &ann).await;
+    let again = &head["retry-after"];
+    assert_eq!((status.as_u16(), again), (503, &"1".parse().unwrap()));
+    s.keys.settled().await;
+    assert_eq!(ask(&ann).await, 200);
+    let elsewhere = Double::start().await;
+    elsewhere.rotate("made-up");
+    let made_up = elsewhere.token(&SignedIn::claims("ann"));
+    for _ in 0..crate::auth::MAX_REFUSALS {
+        assert_eq!(ask(&made_up).await, 401);
+    }
+    assert_eq!(ask(&ann).await, 429);
+    s.end().await;
+
+    let s = SignedIn::new().await;
+    let from = an_address();
+    let ask = async |token: &str| asked_from(&s.app, &from, token).await;
+    let before = s.token("ann");
+    s.idp.rotate("k2");
+    let after = s.token("ann");
+    let down = b"HTTP/1.1 503 Down\r\nContent-Length: 0\r\n\r\n".to_vec();
+    s.idp.answer(DISCOVERY, Some(Sends::Raw(down)));
+    for _ in 0..crate::auth::MAX_REFUSALS + 2 {
+        assert_eq!(ask(&after).await, 503);
+        s.keys.settled().await;
+    }
+    assert_eq!(ask(&before).await, 200);
+    s.end().await;
+}
+
 /// A refused token counts against its address as a refused key does, and an answer that only says to
 /// come again does not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_token_is_counted_and_a_later_is_not() {
     let s = SignedIn::without_keys().await;
-    let limited = Limited {
-        limit: RefusalLimit::default(),
-        source: Source::of([192, 0, 2, 1].into()),
-    };
-    let send = async |token: &str| {
-        let mut req = request("GET", WHOAMI, token, json!(null));
-        req.extensions_mut().insert(limited.clone());
-        s.send(req).await.0.as_u16()
-    };
+    let from = an_address();
+    let send = async |token: &str| asked_from(&s.app, &from, token).await;
     // Its keys cannot be fetched, so each is answered so.
     s.change(|r| r["spec"]["ca"] = json!(null)).await;
     let ann = s.token("ann");
@@ -708,10 +884,11 @@ async fn the_last_list_lets_on_and_refuses_nobody() {
     let full = by.reads().try_acquire_many(READS as u32).unwrap();
     later().await;
     assert!(check(&ann).await.is_ok());
-    for token in [&other, &expired] {
-        let told = check(token).await;
-        assert!(matches!(told, Err(ApiError::SignInUnchecked)), "{told:?}");
-    }
+    let told = check(&other).await;
+    assert!(matches!(told, Err(ApiError::SignInUnchecked)), "{told:?}");
+    let told = check(&expired).await;
+    let counted = matches!(told, Err(ApiError::SignInRefusedForNow));
+    assert!(counted, "{told:?}");
     drop(full);
     let told = check(&other).await;
     assert!(matches!(told, Err(ApiError::Unauthenticated)), "{told:?}");

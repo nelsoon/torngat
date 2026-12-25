@@ -508,6 +508,17 @@ mod stored {
             assert!(!told.says_nothing_was_done());
             assert_eq!(stored().await, once);
         }
+        // Nor by one more permission asked for the request, when the store moved since its decision.
+        for wrote in [false, true] {
+            let by = let_in(&st, &acme).await.unwrap();
+            if wrote {
+                let put = by.put(key.clone(), b"{}".to_vec(), Precondition::None);
+                put.await.unwrap();
+            }
+            moves().await;
+            let asked = by.also(Permission::TenancyOrganizationsGet, &acme).await;
+            assert_eq!(asked.unwrap_err().says_nothing_was_done(), !wrote);
+        }
         store.shutdown().await.unwrap();
     }
 }

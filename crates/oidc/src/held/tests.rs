@@ -224,6 +224,37 @@ fn a_refresh_is_due_from_30_to_36_minutes() {
     assert!(ages.len() > 50);
 }
 
+/// A key that is not held may still come while a fetch runs or waits, and not once the provider has
+/// answered: until the next fetch, one that is not there then is taken for made up.
+#[tokio::test]
+async fn an_unknown_key_may_come_until_the_provider_has_answered() {
+    let mut bench = Bench::new().await;
+    let provider = provider(1, 1);
+    bench.after(&provider).await.unwrap();
+    let may_come = |bench: &Bench| bench.keys.unknown_key(bench.record(&provider), bench.now);
+    assert!(may_come(&bench), "a fetch begins");
+    assert!(may_come(&bench), "and runs");
+    bench.keys.settled().await;
+    assert!(!may_come(&bench));
+    bench.now += Duration::from_secs(59);
+    assert!(!may_come(&bench));
+    bench.down(true);
+    bench.now += Duration::from_secs(1);
+    assert!(may_come(&bench));
+    bench.keys.settled().await;
+    assert!(may_come(&bench), "it failed");
+    bench.pass(1);
+    assert!(may_come(&bench));
+    bench.keys.settled().await;
+    bench.down(false);
+    bench.pass(1);
+    assert!(may_come(&bench), "the next one waits two minutes");
+    bench.pass(1);
+    assert!(may_come(&bench));
+    bench.keys.settled().await;
+    assert!(!may_come(&bench));
+}
+
 #[tokio::test]
 async fn unknown_key_ids_cost_one_fetch_a_minute() {
     let mut bench = Bench::new().await;

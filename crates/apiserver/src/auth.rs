@@ -563,9 +563,11 @@ async fn identify(
         Credential::Token(token) => token,
     };
     let person = signed_in(state, token, false).await;
-    if let (Err(ApiError::Unauthenticated | ApiError::TokenRefused(_)), Some(c)) =
-        (&person, in_check)
-    {
+    let refused = matches!(
+        person,
+        Err(ApiError::Unauthenticated | ApiError::TokenRefused(_) | ApiError::SignInRefusedForNow)
+    );
+    if let (true, Some(c)) = (refused, in_check) {
         c.refused(Instant::now());
     }
     person
