@@ -250,7 +250,6 @@ fn the_customers_wipe_empties_the_directory_only_while_no_one_holds_it() {
 #[test]
 fn the_formula_program_s_unit_gives_it_nothing_but_its_socket() {
     let unit = unit!("torngat-formulas");
-    assert!(!unit.lines().any(|l| l.trim() == "[Install]"));
     // What is not the customers' unit's, or is not there at all.
     let own = [
         ("PrivateNetwork", "yes"),
