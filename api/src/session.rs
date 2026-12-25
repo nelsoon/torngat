@@ -10,7 +10,7 @@ use time::OffsetDateTime;
 use crate::Name;
 use crate::whoami::WhoAmI;
 
-/// The reason in a `401`: the session is over, and a new sign-in or renewal gives another.
+/// The reason in a `401`: the session is over, and a new sign-in gives another.
 pub const SESSION_ENDED: &str = "SESSION_ENDED";
 /// The reason in a `429`: the organization has as many sessions as it can.
 pub const ORGANIZATION_SESSIONS_FULL: &str = "ORGANIZATION_SESSIONS_FULL";
