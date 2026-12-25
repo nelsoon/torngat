@@ -7,12 +7,15 @@
 //! In doubt a rule applies. So no word of one is ever passed over: a kind of principal, a set or a
 //! field that is not known is refused, in a request and in what is stored.
 //!
-//! This module has the request and its bounds; no route takes one yet (#560).
+//! This module has the request with its bounds, and the answer.
 
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use uuid::Uuid;
 
+use crate::Etag;
 use crate::iam::{AccountRef, Identity, Node, NodeKind, valid_principal_id};
 
 /// Most deny rules of an organization, those on its projects among them.
@@ -73,7 +76,8 @@ pub enum DenyPrincipal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionSet {
-    /// Whatever does more than get or list, a console among them.
+    /// Whatever does more than get or list, a console among them; but for deleting a deny rule, which no
+    /// rule denies.
     Changes,
 }
 
@@ -103,8 +107,7 @@ pub struct CreateDenyRuleRequest {
 
 impl CreateDenyRuleRequest {
     pub fn validate(&self) -> Result<(), DenyRuleError> {
-        let of =
-            |uid: Option<uuid::Uuid>| uid.is_none().then_some(()).ok_or(DenyRuleError::ServerSet);
+        let of = |uid: Option<Uuid>| uid.is_none().then_some(()).ok_or(DenyRuleError::ServerSet);
         for p in self.spec.principals.iter().chain(&self.spec.except) {
             match p {
                 DenyPrincipal::User(who) | DenyPrincipal::Group(who) => {
@@ -160,11 +163,72 @@ impl NewDenyRuleSpec {
     }
 }
 
+/// What the server says of a deny rule beside what was asked. Of one that cannot be used
+/// ([`DenyRuleState::Unreadable`]) only the name and the etag are there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DenyRuleMeta {
+    /// In paths too, and in the refusals it makes. Not always a [`crate::Name`], when it is no rule
+    /// that this server made.
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<Etag>,
+    /// The organization, or a project of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<Node>,
+    /// The uid the node had when the rule was made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_uid: Option<Uuid>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub create_time: Option<OffsetDateTime>,
+    /// Who made it, as a role binding says who gave the role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
+}
+
+/// Whether a deny rule holds anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DenyRuleState {
+    Active,
+    /// It is on a project that is gone: it refuses nothing any more, also when another project has
+    /// the name, and still counts among the organization's.
+    NodeGone,
+    /// What is stored is no rule that this version can use. Until it is deleted, every caller of the
+    /// organization is refused all that a rule can deny.
+    Unreadable,
+    /// Any word this version does not know, one of a later release: in an answer alone.
+    #[serde(other)]
+    Other,
+}
+
+/// Computed when a rule is read, never stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DenyRuleStatus {
+    /// Absent while what it is on cannot be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<DenyRuleState>,
+}
+
+/// A deny rule as an answer shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DenyRule {
+    pub metadata: DenyRuleMeta,
+    /// With the uids that the server set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<NewDenyRuleSpec>,
+    pub status: DenyRuleStatus,
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use serde_json::{Value, json};
-    use uuid::Uuid;
 
     use super::*;
 

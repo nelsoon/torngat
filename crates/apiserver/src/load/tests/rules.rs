@@ -1,5 +1,6 @@
-//! The deny rules of an organization, as the gate reads them for a decision and tells of them. No
-//! route makes one yet: they are written into the store by hand, with the organization's state key.
+//! The deny rules of an organization, as the gate reads them for a decision and tells of them. They
+//! are written into the store by hand, with the organization's state key; the routes are in
+//! `rule_routes`.
 
 use torngat_api::deny::MAX_DENY_RULES_PER_ORGANIZATION;
 use torngat_store::{Operation, Prefix};
@@ -11,13 +12,13 @@ const ORG: &str = "/v1/orgs/acme";
 const NETWORK: &str = "/v1/orgs/acme/projects/web/networks/n1";
 const NETWORK_KEY: &str = "network/orgs/acme/projects/web/networks/n1";
 
-fn rule_key(name: &str) -> String {
+pub(super) fn rule_key(name: &str) -> String {
     format!("iam/orgs/acme/denyrules/{name}")
 }
 
 impl Env {
     /// The rule `name` on `on`, about every user, on what changes something.
-    async fn rule_on(&self, on: &Scope, name: &str) -> Value {
+    pub(super) async fn rule_on(&self, on: &Scope, name: &str) -> Value {
         json!({
             "v": 1, "uid": Uuid::now_v7(), "name": name, "node": node(on),
             "node_uid": uid(&self.store, on).await,
@@ -30,7 +31,7 @@ impl Env {
     }
 
     /// Writes `value` as the rule `name`, as every writer of one is to.
-    async fn put_rule(&self, name: &str, value: Vec<u8>) {
+    pub(super) async fn put_rule(&self, name: &str, value: Vec<u8>) {
         let key = at(&rule_key(name));
         self.moves(&org(), vec![Operation::Put { key, value }])
             .await;
@@ -41,19 +42,25 @@ impl Env {
         self.put_rule(name, rule.into_bytes()).await;
     }
 
-    async fn no_rule(&self, name: &str) {
+    pub(super) async fn no_rule(&self, name: &str) {
         let key = at(&rule_key(name));
         self.moves(&org(), vec![Operation::Delete { key }]).await;
     }
 
-    async fn asked(&self, who: As, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
+    pub(super) async fn asked(
+        &self,
+        who: As,
+        method: &str,
+        uri: &str,
+        body: Value,
+    ) -> (StatusCode, Value) {
         let (status, _, body) = self.call(who, method, uri, body).await;
         (status, parsed(&body))
     }
 }
 
 /// What a refusal by these rules has for details.
-fn denied_by(permission: &str, on: &str, rules: &[&str]) -> Value {
+pub(super) fn denied_by(permission: &str, on: &str, rules: &[&str]) -> Value {
     let rules = rules.iter().map(|r| format!("orgs/acme/denyRules/{r}"));
     json!([{
         "@type": "api.torngat/PermissionDenied",
@@ -380,9 +387,16 @@ async fn deny_rules_past_the_bound_of_a_read_stop_everybody_but_the_key() {
                 .await;
         read.map(|read| read.facts.rules)
     };
-    // None can be denied on the platform; those that repair the rules come with their routes (#560).
+    // None can be denied on the platform; nor can those that repair the rules.
     let left_out = read(Some(Permission::PlatformNodesGet)).await.unwrap();
     assert_eq!(left_out, None);
+    for repairs in [
+        Permission::IamDenyRulesList,
+        Permission::IamDenyRulesGet,
+        Permission::IamDenyRulesDelete,
+    ] {
+        assert_eq!(read(Some(repairs)).await.unwrap(), None, "{repairs}");
+    }
     assert_eq!(read(None).await.unwrap(), None);
     assert!(read(Some(Permission::IamProvidersGet)).await.is_err());
     e.store.shutdown().await.unwrap();

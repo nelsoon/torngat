@@ -760,11 +760,11 @@ Only the API writes a type's record; the controller's passes read it, whether it
   first and the third empty for now), the administrator's key, grants, else refused. `may_give` says whether someone holds all of a role they want to
   give, and `standing` why a stored grant gives nothing.
 
-  A **deny rule** (`api/src/deny.rs`, `crates/iam/src/deny.rs`; #560, being built: no route makes one
-  yet) says what an organization's callers may not do in it, whatever their roles give. It is on the organization or
+  A **deny rule** (`api/src/deny.rs`, `crates/iam/src/deny.rs`; #560) says what an organization's callers may not do in it, whatever their roles give. It is on the organization or
   on one of its projects and reaches all that is below; it names up to 4 principals (all, every user, every service
   account, or one user, group or account), up to 4 it lets through, and up to 16 permissions, or the set `changes` (each
-  that is not a `get` or a `list`). An organization has 32 at most. As stored (`DenyRuleRecord`, version 1, at most 8 KiB)
+  that is not a `get` or a `list`, but for `iam.denyRules.delete`, as no rule denies what repairs the rules). An
+  organization has 32 at most. As stored (`DenyRuleRecord`, version 1, at most 8 KiB)
   it is read whole or not at all. `decide` is given every rule of the organization (`Facts::rules`): it keeps those on
   the nodes of the chain that are about the caller, once for all the permissions of a request. One that cannot be read is
   an error for every caller of the organization, unlike a damaged role binding, which gives nothing. A caller whom a grant
@@ -773,6 +773,13 @@ Only the API writes a type's record; the controller's passes read it, whether it
   user in an organization with the rest, in one view; not for a permission that no rule can deny. A refusal names up to four
   (`PermissionDenied::decided_by`, reason `DENIED_BY_RULE`); rules that cannot be read are `503`, reason
   `DENY_RULES_UNREADABLE`.
+
+  Rules are made, listed, read and deleted at `/v1/orgs/{org}/denyRules` (`crates/apiserver/src/deny_rules.rs`), those on a
+  project too: a permission on the project alone does not do. None is changed. The server puts the uid of the node and of each
+  provider in what is stored. Every write is made on the revision of the organization's state key, read before the rules, and puts
+  that key again as it is: so the bound of 32 is exact, and what was decided before is decided again. An identity provider that a
+  rule is about is not deleted (`none_names`); one that only an exception names is. The rules on a project that is deleted stay, as
+  `node_gone`, and hold nothing.
 
   The **role bindings of an organization and of a project** (`crates/apiserver/src/role_bindings.rs`) are
   created, listed, read and deleted at `/v1/orgs/{org}/roleBindings` and

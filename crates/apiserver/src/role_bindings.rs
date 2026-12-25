@@ -37,7 +37,7 @@ use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::handlers::{
     DEFAULT_PAGE, ListResponse, MAX_PAGE, body, in_own_task, last_segment, now, query, store_key,
 };
-use crate::identity_providers::whole_record;
+use crate::identity_providers::{no_such_provider, uid_to_name, whole_record};
 use crate::load::{NodeRead, SearchTurn, custom_roles, decoded, given_on, node};
 use crate::revision::etag;
 use crate::tenancy::delete::state_as;
@@ -223,14 +223,7 @@ impl Given {
         let spec = read.map(|b| {
             metadata.node_uid = b.node_uid;
             metadata.create_time = Some(b.create_time);
-            // The name of an administrator key, alone without a `:`, is the operators' own.
-            let by_key = !b.created_by.contains(':');
-            let by = if by_key {
-                "platform".into()
-            } else {
-                b.created_by
-            };
-            metadata.created_by = Some(by);
+            metadata.created_by = Some(shown_author(b.created_by));
             metadata.origin = Some(b.origin);
             RoleBindingSpec {
                 role: b.role,
@@ -290,17 +283,8 @@ impl Given {
         };
         let name = &who.provider;
         let found = self.providers.iter().find(|p| p.name == name.as_str());
-        let found =
-            found.ok_or_else(|| invalid(format!("there is no identity provider {name}")))?;
-        let refused = |why| {
-            let why = format!("identity provider {name} {why}");
-            Err(ApiError::FailedPrecondition(why))
-        };
-        let uid = match &found.record {
-            None => return refused("has a record that cannot be read"),
-            Some(p) if p.spec.disabled => return refused("is disabled"),
-            Some(p) => p.metadata.uid,
-        };
+        let found = found.ok_or_else(|| no_such_provider(name))?;
+        let uid = uid_to_name(name, found.record.as_ref())?;
         let who = Identity {
             provider_uid: Some(uid),
             ..who.clone()
@@ -390,6 +374,16 @@ pub(crate) async fn write_on(
         Ok(revision) => Ok(Some(revision)),
         Err(StoreError::ConditionFailed { .. }) => Ok(None),
         Err(e) => Err(e.into()),
+    }
+}
+
+/// Who made something, as an organization is told it: the name of an administrator key, alone without
+/// a `:`, is the operators' own.
+pub(crate) fn shown_author(by: String) -> String {
+    if by.contains(':') {
+        by
+    } else {
+        "platform".to_owned()
     }
 }
 
@@ -544,7 +538,8 @@ pub(crate) fn turn(st: &AppState, root: &Scope) -> Result<SearchTurn, ApiError> 
     })
 }
 
-fn some_of(mut found: Vec<String>) -> String {
+/// `found` for a message, at most [`NAMED`] of them.
+pub(crate) fn some_of(mut found: Vec<String>) -> String {
     let more = if found.len() > NAMED {
         ", and more"
     } else {
