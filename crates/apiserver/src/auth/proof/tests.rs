@@ -319,7 +319,7 @@ fn every_create_and_resize_is_checked() {
         "crud.rs delete_later: .put",
         "handlers.rs delete_then: .transact",
         "images.rs finish: .put",
-        "storage.rs create_requested: .put",
+        "storage.rs create_or_find: .put",
         // The limits themselves, the organizations, the projects, their providers, role bindings, custom
         // roles, deny rules and tags.
         "constraints.rs put_constraints: transact_within",

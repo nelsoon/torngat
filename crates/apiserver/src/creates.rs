@@ -62,21 +62,21 @@ fn parts(
     (conditions, writes)
 }
 
-/// Makes something with a uid for it, by `make`, which says so with [`NewUid::used`] once it is made.
+/// Makes something with a uid for it, by `attempt`, which says so with [`NewUid::used`] once it is made.
 /// The controller program gives the uids of what the customers' API makes and may not know this one
-/// any more (another leader, or 10 minutes): `make` is then run once more, with a new one.
+/// any more (another leader, or 10 minutes): `attempt` is then run once more, with a new one.
 pub(crate) async fn with_new_uid<T, F>(
     st: &AppState,
-    make: impl Fn(NewUid) -> F,
+    attempt: impl Fn(NewUid) -> F,
 ) -> Result<T, ApiError>
 where
     F: Future<Output = Result<T, ApiError>>,
 {
     let uid = st.seam.new_uid().await.map_err(no_uid)?;
-    match make(uid.clone()).await {
+    match attempt(uid.clone()).await {
         Err(ApiError::NoUid) => {
             uid.used();
-            make(st.seam.fresh_uid().await.map_err(no_uid)?).await
+            attempt(st.seam.fresh_uid().await.map_err(no_uid)?).await
         }
         made => made,
     }
