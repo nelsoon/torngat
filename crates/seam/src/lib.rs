@@ -52,6 +52,7 @@
 
 pub mod allocations;
 pub mod bounds;
+pub mod channel;
 pub mod client;
 mod fence;
 pub mod heard;

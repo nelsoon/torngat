@@ -70,6 +70,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .build_client(true)
         .codec_path("crate::heard::HeardCodec")
         .compile_protos(&["proto/heard.proto"], &["proto"])?;
+    // The local channel (#571 AS-4), between the customers' and the node-facing program: a bound
+    // per message type (`src/console.rs`). Content and names are never shown.
+    tonic_prost_build::configure()
+        .build_server(true)
+        .build_client(true)
+        .codec_path("crate::console::ConsoleCodec")
+        .skip_debug([
+            "torngat.console.v1.Instance",
+            "torngat.console.v1.OutputPart",
+            "torngat.console.v1.OutputPart.part",
+            "torngat.console.v1.Typed",
+            "torngat.console.v1.Typed.message",
+            "torngat.console.v1.Shown",
+            "torngat.console.v1.Shown.message",
+            "torngat.console.v1.FinishedPart",
+            "torngat.console.v1.FinishedPart.part",
+        ])
+        .compile_protos(&["proto/console.proto"], &["proto"])?;
     // Last: it replaces what the step above wrote for the imported file.
     tonic_prost_build::configure()
         .build_server(true)

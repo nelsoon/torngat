@@ -371,3 +371,38 @@ impl HeardOverSocket {
         }
     }
 }
+
+/// A directory as a root step makes it for a socket of the local channel ([`crate::channel`],
+/// #571 AS-4): mode 2750, the test's own user and group.
+#[derive(Debug)]
+pub struct ChannelDir {
+    dir: PathBuf,
+    _root: tempfile::TempDir,
+}
+
+impl Default for ChannelDir {
+    fn default() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("channel");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(DIRECTORY_MODE)).unwrap();
+        Self { dir, _root: root }
+    }
+}
+
+impl ChannelDir {
+    /// Where a client finds the socket `name`, served by the test's own user.
+    pub fn config(&self, name: &str) -> crate::channel::Config {
+        crate::channel::Config {
+            path: self.dir.join(name),
+            server_uid: rustix::process::geteuid().as_raw(),
+        }
+    }
+
+    /// Binds `name` for the user `uid`; the test's own if `None`.
+    pub fn bind(&self, name: &str, uid: Option<u32>) -> Socket {
+        let me = rustix::process::geteuid().as_raw();
+        let group = rustix::process::getegid().as_raw();
+        Socket::bind_named(&self.dir, name, group, uid.unwrap_or(me)).unwrap()
+    }
+}

@@ -1,0 +1,145 @@
+// The local channel between the program that serves customers and the node-facing one (#571 AS-4;
+// docs/ARCHITECTURE.md, "The controller's three programs"): two services, each on a Unix socket
+// of its own. `Consoles`: the node-facing program binds the socket and admits the customers'
+// program's user only. `Uploads`: an API program binds it and admits the node-facing program's
+// user only. A contract of its own, beside the seam (`seam.proto`) and the liveness stream
+// (`heard.proto`): the controller program never sees it.
+//
+// Version rule. `torngat_proto::console::CONSOLE_PROTOCOL` is the only number accepted, and the
+// release (the workspace's version) is matched exactly: the programs are one executable. Each
+// call carries both in its metadata (`CONSOLE_PROTOCOL_HEADER`, `CONSOLE_RELEASE_HEADER`);
+// another number or release, or none, is refused before the body is decoded, with
+// `FAILED_PRECONDITION`. Every change of this file raises the number (`console.proto.hashes`,
+// `crates/proto/tests/console_protocol.rs`); a change of meaning without a change of the file
+// raises it too.
+//
+// Decoding. Unknown fields are skipped. Nothing this version does not know, or the sender left
+// out, is taken as a default: a `oneof` left unset, a name that is not one, an id that is not 16
+// bytes, is refused. Each message has a size bound, checked on its encoded bytes before decoding
+// (`torngat_proto::console::max_bytes`).
+//
+// What is never logged: a console's content, an upload's, and the names in a request. The `Debug`
+// of the messages that carry them shows lengths only (`crates/proto/src/console.rs`).
+syntax = "proto3";
+
+package torngat.console.v1;
+
+// Served by the node-facing program. It takes nothing the caller says about a node: it reads the
+// instance's record and its node's itself. It does not know for whom the caller asks.
+service Consoles {
+  // The end of an instance's console log: `size` or `refused`, then as many bytes as `size` said;
+  // fewer or more is no answer. At most 16 at once on the socket: one more is refused (`BUSY`).
+  rpc Output(OutputRequest) returns (stream OutputPart);
+  // A console session. `Typed` first says `open`, within 5 s; the answer is `opened` or `refused`
+  // (then the call ends); then data each way, until either side ends the call. At most 64 at once
+  // on the socket: one more is refused at once (`BUSY`). A piece that a side does not take within
+  // 60 s ends the call.
+  rpc Session(stream Typed) returns (stream Shown);
+}
+
+// Served by an API program, of its own uploads.
+service Uploads {
+  // The finished upload of an image, from an offset: `opening`, then its bytes. The head of the
+  // answer comes at once. 8 at once on the socket: one more waits for its place, at most 12
+  // minutes, before its `opening`. A chunk not taken within 30 s ends the call (`UNAVAILABLE`):
+  // the reader asks again at its offset. One that takes each chunk just in time keeps its place:
+  // the node-facing program bounds what one node holds. `NOT_FOUND`: there is no finished upload,
+  // or it is not a regular file of the program's own.
+  rpc Finished(FinishedRequest) returns (stream FinishedPart);
+}
+
+// A variant without data.
+message Unit {}
+
+// An instance, by its project's path and its name.
+message Instance {
+  string org = 1;
+  string project = 2;
+  string name = 3;
+  // The instance's id (its uid, 16 bytes), if the caller knows which one it means: another one of
+  // the same names, made since, is refused (`NOT_FOUND`).
+  optional bytes uid = 4;
+}
+
+message OutputRequest {
+  Instance instance = 1;
+  // From 1 to 1,048,576 (`torngat_proto::console::MAX_OUTPUT`).
+  uint32 max_bytes = 2;
+}
+
+message OutputPart {
+  oneof part {
+    // The first message of a call that was not refused: how many bytes follow, at most
+    // `max_bytes`.
+    uint32 size = 1;
+    Refusal refused = 2;
+    // At most 4,096 bytes.
+    bytes data = 3;
+  }
+}
+
+enum Refusal {
+  REFUSAL_UNSPECIFIED = 0;
+  // The node is not connected, busy or slow: may work later.
+  REFUSAL_UNREACHABLE = 1;
+  // As many sessions or outputs as the socket takes: may work later.
+  REFUSAL_BUSY = 2;
+  // Another session types on the console.
+  REFUSAL_TAKEN = 3;
+  // Too many sessions on this console.
+  REFUSAL_FULL = 4;
+  // The instance has no interactive console.
+  REFUSAL_NO_CONSOLE = 5;
+  // No such instance, or not the one of the `uid` asked for.
+  REFUSAL_NOT_FOUND = 6;
+  // The instance is not on a node yet.
+  REFUSAL_NOT_PLACED = 7;
+  // The instance's node no longer exists, or another node has its name.
+  REFUSAL_NO_NODE = 8;
+  // The node, or the node-facing program, could not answer.
+  REFUSAL_FAILED = 9;
+}
+
+message Open {
+  Instance instance = 1;
+  bool may_type = 2;
+}
+
+message Typed {
+  oneof message {
+    // The first message of a call, and only the first.
+    Open open = 1;
+    // At most 4,096 bytes (`torngat_proto::console::CHUNK`).
+    bytes data = 2;
+  }
+}
+
+message Shown {
+  oneof message {
+    // The first message of a call that was not refused.
+    Unit opened = 1;
+    Refusal refused = 2;
+    // At most 4,096 bytes.
+    bytes data = 3;
+  }
+}
+
+message FinishedRequest {
+  // The image's id (its uid): 16 bytes.
+  bytes image = 1;
+  uint64 offset = 2;
+}
+
+message FinishedPart {
+  oneof part {
+    // The first message of a call.
+    Opening opening = 1;
+    // Exactly 1 MiB (`torngat_proto::console::UPLOAD_CHUNK`), less only at the end of the file.
+    bytes data = 2;
+  }
+}
+
+message Opening {
+  // The whole file's.
+  uint64 size = 1;
+}
