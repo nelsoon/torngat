@@ -15,8 +15,9 @@ use torngat_api::iam::{
 };
 use torngat_api::tenancy::MAX_FOLDER_DEPTH;
 use torngat_iam::{
-    CatalogueError, Evaluator, MAX_DENY_RULE_RECORD_LEN, MAX_NODE_TAGS_RECORD_LEN, Outcome,
-    Permission, Principal, Roles, Undecided, User,
+    CatalogueError, Evaluator, MAX_CONDITION_BYTES_PER_NODE, MAX_CONDITIONS_PER_NODE,
+    MAX_DENY_RULE_RECORD_LEN, MAX_FORMULAS_ASKED, MAX_NODE_TAGS_RECORD_LEN, Outcome, Permission,
+    Principal, Roles, Undecided, User,
 };
 use torngat_members::leader::{Answer, ReadIndexed};
 use torngat_store::{MAX_SET_BYTES, MAX_SET_ROWS, Precondition, Store};
@@ -100,6 +101,16 @@ impl Evaluator for As {
         scope: torngat_iam::Scope<'_>,
     ) -> Result<Option<Permission>, Undecided> {
         self.1.first_lacking(facts, who, permissions, scope)
+    }
+
+    fn decide_for_giving(
+        &self,
+        facts: &Facts,
+        who: &Who,
+        permission: Permission,
+        scope: torngat_iam::Scope<'_>,
+    ) -> Result<Outcome, Undecided> {
+        self.1.decide_for_giving(facts, who, permission, scope)
     }
 
     fn with_stored(
@@ -1035,8 +1046,13 @@ fn the_load_s_worst_case_fits_its_bound() {
     let rules = MAX_DENY_RULES_PER_ORGANIZATION * rule;
     let tags = MAX_NODE_TAGS_RECORD_LEN;
     assert_eq!(plan.tags.len(), nodes);
-    let worst = nodes * (STATE + rows * row + tags) + RECORD + providers + roles + rules;
+    // The conditions of its role bindings, beside the rest of each (#559).
+    let of_node = STATE + rows * row + MAX_CONDITION_BYTES_PER_NODE + tags;
+    let worst = nodes * of_node + RECORD + providers + roles + rules;
     assert!(worst <= MAX_SET_BYTES, "{worst}");
+    // And every formula stored on them can be asked in one decision.
+    let formulas = nodes * MAX_CONDITIONS_PER_NODE + MAX_DENY_RULES_PER_ORGANIZATION;
+    assert_eq!(formulas, MAX_FORMULAS_ASKED);
 }
 
 /// The largest read there is to be, once projects are in folders (#555), from the store: as many role

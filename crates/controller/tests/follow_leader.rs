@@ -1743,9 +1743,20 @@ async fn a_hinted_leader_that_served_is_dialed_first_after() {
 
 /// D3: a served node whose leader moves follows the hint of its last refusal at once: the next
 /// round starts at the new leader, and the old one is not dialed again.
+///
+/// The refusal names the new leader only if the old one learns of it within its longest election
+/// timeout, the bound of that wait (Q9). At the default 1.2 s a loaded machine can pass it: the
+/// refusal then names nobody, and the node rightly starts at its last controller, the old leader
+/// (#139). The election timeouts are 15 to 20 s here, so that the refusal names the new leader.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_served_node_follows_the_new_leader_at_once() {
-    let three = Three::form().await;
+    let three = Three::form_with(|_| {
+        let mut c = torngat_store::default_config();
+        c.election_timeout_min = 15_000;
+        c.election_timeout_max = 20_000;
+        c
+    })
+    .await;
     let dir = TempDir::new().unwrap();
     let cfg = three.node("n1", 1, dir.path()).await;
     let runtime = FakeRuntime::default();
