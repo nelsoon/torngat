@@ -15,7 +15,7 @@ base64 = "0.23"
 serde.workspace = true
 serde_json.workspace = true
 time.workspace = true
-# Only for `NoSubscriber`: the library logs what a stranger sends, and is kept from it.
+# Only for `Dispatch::none`: the library logs what a stranger sends, and is kept from it.
 tracing = "0.1"
 uuid.workspace = true
 zeroize = "1.9"

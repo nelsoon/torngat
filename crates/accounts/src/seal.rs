@@ -10,18 +10,17 @@ use std::sync::{Mutex, PoisonError};
 
 use aws_lc_rs::hmac;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use time::OffsetDateTime;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
-use crate::passkey::State;
 use crate::{Passkey, Refused, base64url};
 
 /// How long a challenge can be answered.
 pub const LIFETIME: time::Duration = time::Duration::seconds(60);
 /// Longest sealed challenge. One that names 8 passkeys with ids of the longest size fits.
 const MAX_BYTES: usize = 32 * 1024;
-const VERSION: u32 = 1;
 /// So that no other use of such a code could hold here.
 const DOMAIN: &[u8] = b"torngat/accounts/challenge/v1\0";
 
@@ -46,12 +45,12 @@ pub(crate) struct Bound {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Body {
-    version: u32,
     id: String,
     /// Unix seconds.
     end: i64,
     bound: Bound,
-    state: State,
+    /// The library's.
+    state: Value,
     /// The passkey that a confirming sign-in is to prove.
     pending: Option<Passkey>,
 }
@@ -63,7 +62,10 @@ pub(crate) struct Opened {
 }
 
 pub(crate) struct Seal {
+    /// Dies with the program, and every challenge with it, so what is sealed has no version. A key
+    /// that programs share would need one.
     key: hmac::Key,
+    /// The ids of the challenges that were used, and their ends.
     used: Mutex<HashMap<String, i64>>,
 }
 
@@ -79,13 +81,12 @@ impl Seal {
     pub fn close(
         &self,
         bound: Bound,
-        state: State,
+        state: Value,
         pending: Option<Passkey>,
         now: OffsetDateTime,
     ) -> Result<String, Refused> {
         let id = torngat_pki::random::<16>().map_err(|_| Refused::Unusable)?;
         let body = Body {
-            version: VERSION,
             id: torngat_pki::hex(&id),
             end: (now + LIFETIME).unix_timestamp(),
             bound,
@@ -107,7 +108,7 @@ impl Seal {
         text: &str,
         bound: &Bound,
         now: OffsetDateTime,
-    ) -> Result<(Opened, State, Option<Passkey>), Refused> {
+    ) -> Result<(Opened, Value, Option<Passkey>), Refused> {
         if text.len() > MAX_BYTES {
             return Err(Refused::Malformed);
         }
@@ -116,7 +117,7 @@ impl Seal {
         let (body, tag) = (decode(body)?, decode(tag)?);
         hmac::verify(&self.key, &[DOMAIN, &body].concat(), &tag).map_err(|_| Refused::AskAgain)?;
         let body: Body = serde_json::from_slice(&body).map_err(|_| Refused::AskAgain)?;
-        if body.version != VERSION || body.end <= now.unix_timestamp() {
+        if body.end <= now.unix_timestamp() {
             return Err(Refused::AskAgain);
         }
         if body.bound != *bound {
@@ -130,9 +131,13 @@ impl Seal {
     }
 
     /// Marks a challenge as used. Last of all checks: of two answers to one challenge, one passes.
+    ///
+    /// An id is kept for one [`LIFETIME`] after its challenge's end: another request may have read a
+    /// later time than one that is still being checked, and a clock can be set back.
     pub fn spend(&self, opened: Opened, now: OffsetDateTime) -> Result<(), Refused> {
         let mut used = self.used.lock().unwrap_or_else(PoisonError::into_inner);
-        used.retain(|_, end| *end > now.unix_timestamp());
+        let ended = (now - LIFETIME).unix_timestamp();
+        used.retain(|_, end| *end > ended);
         match used.insert(opened.id, opened.end) {
             None => Ok(()),
             Some(_) => Err(Refused::Challenge),

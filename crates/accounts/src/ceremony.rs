@@ -54,6 +54,9 @@ fn sign_in(organization: Uuid) -> Bound {
 
 /// The checks of one site. One for the whole program: it holds the key of the challenges it gave out
 /// and the ids of those that were used.
+///
+/// A challenge is used up when its answer holds, before the caller has written anything: a write that
+/// then fails on a conflict means "ask again", not a second try with the same answer.
 pub struct Passkeys {
     pub(crate) library: Library,
     pub(crate) seal: Seal,
@@ -70,7 +73,8 @@ impl Passkeys {
     }
 
     /// The challenge of an enrolment. `label` is what the device shows; `has` are the account's
-    /// passkeys, which are not enrolled a second time.
+    /// passkeys, which are not enrolled a second time; none at a recovery, whose person may hold one of
+    /// them still. The caller bounds the length of `label` and the number of `has`.
     pub fn begin_enrolment(
         &self,
         who: &Enrolling,
@@ -115,7 +119,8 @@ impl Passkeys {
         self.signed_in(&bound, sealed, answer, who.account, None, now)
     }
 
-    /// The challenge of a sign-in. It is the same for everybody and names nobody.
+    /// The challenge of a sign-in. It names nobody, but whoever reads the sealed text finds the
+    /// organization's uid in it: a route must not tell by it whether an organization exists.
     pub fn begin_sign_in(&self, organization: Uuid, now: OffsetDateTime) -> Result<Asked, Refused> {
         let (options, state) = self.library.begin_sign_in()?;
         let sealed = self.seal.close(sign_in(organization), state, None, now)?;
@@ -124,7 +129,11 @@ impl Passkeys {
 
     /// Whether `account`, one of `organization` whose passkeys are `has`, signed in. The caller finds
     /// the account by the answer's `user_handle`. The passkey it gives is to be written over the one
-    /// of the same credential id: its counter may have risen.
+    /// of the same credential id, on the condition that this is still as it was read: its counter may
+    /// have risen.
+    ///
+    /// An answer that is refused does not use its challenge up, so one with [`Refused::CounterBack`]
+    /// can be sent again and again until the challenge ends: not one record for each.
     pub fn sign_in(
         &self,
         organization: Uuid,

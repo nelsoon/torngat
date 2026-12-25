@@ -18,7 +18,9 @@ pub struct Passkey {
     #[serde(deserialize_with = "whole")]
     pub(crate) key: Key,
     pub(crate) counter: u32,
+    /// The device may copy the passkey to others (a synced passkey). It never changes.
     pub(crate) backup_eligible: bool,
+    /// It was copied, as of the last sign-in.
     pub(crate) backed_up: bool,
 }
 
@@ -27,16 +29,6 @@ shows_nothing!(Passkey);
 impl Passkey {
     pub fn credential_id(&self) -> &[u8] {
         &self.credential_id
-    }
-
-    /// The device may copy the passkey to others (a synced passkey). It never changes.
-    pub fn backup_eligible(&self) -> bool {
-        self.backup_eligible
-    }
-
-    /// It was copied, as of the last sign-in.
-    pub fn backed_up(&self) -> bool {
-        self.backed_up
     }
 }
 
@@ -67,8 +59,8 @@ pub(crate) enum Key {
         #[serde(with = "base64url")]
         y: Vec<u8>,
     },
-    /// RSASSA-PKCS1-v1_5 with SHA-256; a modulus of 2,048 bits, an exponent of 3 bytes (the
-    /// library takes no other size).
+    /// RSASSA-PKCS1-v1_5 with SHA-256; a modulus of 2,048 bits, an exponent of 3 whole bytes: the
+    /// library takes no other size, and FIPS 186-5 none of 65,536 or less.
     #[serde(rename = "RS256")]
     Rs256 {
         #[serde(with = "base64url")]

@@ -5,49 +5,20 @@
 //! logs the bytes of an answer it cannot read, as an error, so it is only ever called with no log to
 //! write to ([`quietly`]).
 
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use uuid::Uuid;
 use webauthn_rs::prelude::*;
 use webauthn_rs_core::proto::{
-    AuthenticatorAssertionResponseRaw, AuthenticatorAttestationResponseRaw, RegisteredExtensions,
-    ResidentKeyRequirement, UserVerificationPolicy,
+    AuthenticatorAssertionResponseRaw, AuthenticatorAttestationResponseRaw, PubKeyCredParams,
+    RegisteredExtensions, ResidentKeyRequirement, UserVerificationPolicy,
 };
 
 use crate::answer::{EnrolmentAnswer, SignInAnswer};
 use crate::stored::{Key, VERSION};
 use crate::{LIFETIME, Passkey as Stored, Refused};
 
-/// The library's state of a ceremony, as it writes it. That form is no promise of the library's: it
-/// has a version of ours, and one that cannot be read means "ask again".
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct State {
-    pub form: u32,
-    pub library: Value,
-}
-
-/// Raised with every version of the library that writes its state in another form.
-const FORM: u32 = 1;
-
-impl State {
-    fn of(state: &impl Serialize) -> Result<Self, Refused> {
-        let library = to_json(state)?;
-        Ok(Self {
-            form: FORM,
-            library,
-        })
-    }
-
-    fn read<T: DeserializeOwned>(self) -> Result<T, Refused> {
-        match self.form {
-            FORM => serde_json::from_value(self.library).map_err(|_| Refused::AskAgain),
-            _ => Err(Refused::AskAgain),
-        }
-    }
-}
-
-/// The two algorithms we take: ES256, and RS256 for Windows Hello.
+/// The two algorithms we take, the preferred one first: ES256, and RS256 for Windows Hello.
 const ACCEPTED: [COSEAlgorithm; 2] = [COSEAlgorithm::ES256, COSEAlgorithm::RS256];
 
 /// The Web Authentication text's own bound.
@@ -61,9 +32,11 @@ pub(crate) struct Library {
 }
 
 /// Calls the library with nothing it could log to, whatever the program's filter lets through.
+/// `Dispatch::none` registers nothing: a new subscriber at each call would take a lock of the whole
+/// program and have every place that logs looked at again.
 fn quietly<T>(call: impl FnOnce() -> Result<T, WebauthnError>) -> Result<T, Refused> {
-    let none = tracing::subscriber::NoSubscriber::default();
-    tracing::subscriber::with_default(none, call).map_err(|e| refused(&e))
+    let none = tracing::dispatcher::Dispatch::none();
+    tracing::dispatcher::with_default(&none, call).map_err(|e| refused(&e))
 }
 
 /// The library's error, which can quote what was sent, goes no further.
@@ -90,6 +63,11 @@ fn to_json(value: &impl Serialize) -> Result<Value, Refused> {
     serde_json::to_value(value).map_err(|_| Refused::Unusable)
 }
 
+/// The library's state of a ceremony. Its form is no promise of the library's.
+fn read<T: DeserializeOwned>(state: Value) -> Result<T, Refused> {
+    serde_json::from_value(state).map_err(|_| Refused::AskAgain)
+}
+
 impl Library {
     /// The site is its name (a domain name) and that one origin, `https`, written as a browser does.
     pub fn new(name: &str, origin: &str) -> Result<Self, Refused> {
@@ -112,7 +90,7 @@ impl Library {
         account: Uuid,
         label: &str,
         has: &[Stored],
-    ) -> Result<(Value, State), Refused> {
+    ) -> Result<(Value, Value), Refused> {
         let has = has.iter().map(|p| p.credential_id.clone()).collect();
         let (mut asked, state) = quietly(|| {
             self.webauthn
@@ -124,21 +102,24 @@ impl Library {
             s.resident_key = Some(ResidentKeyRequirement::Required);
             s.require_resident_key = true;
         }
-        options
-            .pub_key_cred_params
-            .retain(|p| ACCEPTED.iter().any(|a| *a as i64 == p.alg));
+        options.pub_key_cred_params = ACCEPTED
+            .map(|a| PubKeyCredParams {
+                alg: a as i64,
+                type_: "public-key".into(),
+            })
+            .into();
         options.extensions = None;
         options.timeout = Some(TIMEOUT_MS);
-        Ok((to_json(&asked)?, State::of(&state)?))
+        Ok((to_json(&asked)?, to_json(&state)?))
     }
 
     /// The new passkey. It is not known yet whether a sign-in can find it.
     pub fn finish_enrolment(
         &self,
         answer: &EnrolmentAnswer,
-        state: State,
+        state: Value,
     ) -> Result<Stored, Refused> {
-        let state: PasskeyRegistration = state.read()?;
+        let state: PasskeyRegistration = read(state)?;
         let answer = RegisterPublicKeyCredential {
             // The library does not read these two: the id is the one in the authenticator data.
             id: String::new(),
@@ -156,23 +137,23 @@ impl Library {
     }
 
     /// A challenge that lists no credential: it says nothing of who has an account.
-    pub fn begin_sign_in(&self) -> Result<(Value, State), Refused> {
+    pub fn begin_sign_in(&self) -> Result<(Value, Value), Refused> {
         let (mut asked, state) = quietly(|| self.webauthn.start_discoverable_authentication())?;
         // A sign-in somebody asked for, not the browser's filling in of a form.
         asked.mediation = None;
         asked.public_key.extensions = None;
         asked.public_key.timeout = Some(TIMEOUT_MS);
-        Ok((to_json(&asked)?, State::of(&state)?))
+        Ok((to_json(&asked)?, to_json(&state)?))
     }
 
     /// `passkey` as it is after the sign-in, with its new counter.
     pub fn finish_sign_in(
         &self,
         answer: &SignInAnswer,
-        state: State,
+        state: Value,
         passkey: &Stored,
     ) -> Result<Stored, Refused> {
-        let state: DiscoverableAuthentication = state.read()?;
+        let state: DiscoverableAuthentication = read(state)?;
         answer.check(&self.origin)?;
         let answer = PublicKeyCredential {
             id: String::new(),

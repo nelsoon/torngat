@@ -69,9 +69,9 @@ fn accounts_reaches_nothing() {
         ] {
             assert!(!text.contains(word), "{} names {word}", path.display());
         }
-        // `tracing` is there for `NoSubscriber` alone.
+        // `tracing` is there to be silenced alone.
         for line in text.lines().filter(|l| l.contains("tracing::")) {
-            assert!(line.contains("tracing::subscriber::"), "{line}");
+            assert!(line.contains("tracing::dispatcher::"), "{line}");
         }
     }
 }

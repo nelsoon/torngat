@@ -152,8 +152,7 @@ impl Device {
     pub fn signed(&self, asked: &Asked) -> SignInAnswer {
         let client_data_json = self.client("webauthn.get", asked);
         let authenticator_data = self.head(self.flags);
-        let hash = digest(&SHA256, &client_data_json);
-        let signature = self.sign(&[&authenticator_data, hash.as_ref()].concat());
+        let signature = self.sign_data(&authenticator_data, &client_data_json);
         SignInAnswer {
             credential_id: self.id.clone(),
             client_data_json,
@@ -163,7 +162,9 @@ impl Device {
         }
     }
 
-    fn sign(&self, message: &[u8]) -> Vec<u8> {
+    pub fn sign_data(&self, authenticator_data: &[u8], client_data_json: &[u8]) -> Vec<u8> {
+        let hash = digest(&SHA256, client_data_json);
+        let message = &[authenticator_data, hash.as_ref()].concat();
         let rng = SystemRandom::new();
         match &self.private {
             Private::Ec(pair) => pair.sign(&rng, message).unwrap().as_ref().to_vec(),

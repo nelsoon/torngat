@@ -88,7 +88,7 @@ fn a_stored_passkey_of_another_form_is_refused() {
 }
 
 #[test]
-fn a_challenge_in_another_form_means_ask_again() {
+fn a_challenge_that_cannot_be_read_means_ask_again() {
     let s = site();
     let d = Device::es256();
     let has = [passkey(&s, &d)];
@@ -96,20 +96,28 @@ fn a_challenge_in_another_form_means_ask_again() {
     let body = asked.sealed.split_once('.').unwrap().0;
     let body: Value = serde_json::from_slice(&base64url::decode(body).unwrap()).unwrap();
     let answer = d.signed(&asked);
-    let with = |body: &Value| {
-        let sealed = s.seal.sealed(body.to_string().as_bytes());
-        answered(&s, &sealed, &answer, &has).err()
-    };
-    for (at, to) in [
-        ("/version", json!(2)),
-        ("/state/form", json!(2)),
-        ("/state/library", json!({"ast": {}})),
-    ] {
-        let mut changed = body.clone();
-        *changed.pointer_mut(at).unwrap() = to;
-        assert_eq!(with(&changed), Some(Refused::AskAgain), "{at}");
+    let with = |body: String| answered(&s, &s.seal.sealed(body.as_bytes()), &answer, &has).err();
+    let mut changed = body.clone();
+    changed["state"] = json!({"ast": {}});
+    assert_eq!(with(changed.to_string()), Some(Refused::AskAgain));
+    // Sealed by us and read with ease, but too long.
+    let long = body.to_string() + &" ".repeat(32 * 1024);
+    assert_eq!(with(long), Some(Refused::Malformed));
+    assert_eq!(with(body.to_string()), None);
+}
+
+#[test]
+fn a_challenge_for_eight_passkeys_of_the_longest_id_fits() {
+    let s = site();
+    let mut d = Device::es256();
+    let mut has = vec![passkey(&s, &d); 8];
+    for (i, p) in (0..).zip(&mut has) {
+        p.credential_id = vec![i; 1023];
     }
-    assert_eq!(with(&body), None);
+    d.id = vec![8; 1023];
+    let asked = enrol(&s, &d, &has).unwrap();
+    s.confirm(&who(), &asked.sealed, &d.signed(&asked), now())
+        .unwrap();
 }
 
 #[test]

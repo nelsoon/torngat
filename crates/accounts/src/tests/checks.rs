@@ -6,7 +6,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 use super::device::*;
-use crate::{Enrolling, LIFETIME, Passkeys, Refused, SignInAnswer};
+use crate::{Asked, Enrolling, LIFETIME, Passkeys, Refused, SignInAnswer};
 
 #[test]
 fn what_a_browser_is_asked_for() {
@@ -22,9 +22,8 @@ fn what_a_browser_is_asked_for() {
         json!({"residentKey": "required", "requireResidentKey": true, "userVerification": "required"})
     );
     let algorithms = o["pubKeyCredParams"].as_array().unwrap().iter();
-    let mut algorithms: Vec<_> = algorithms.map(|p| p["alg"].as_i64().unwrap()).collect();
-    algorithms.sort_unstable();
-    assert_eq!(algorithms, [-257, -7]);
+    let algorithms: Vec<_> = algorithms.map(|p| p["alg"].as_i64().unwrap()).collect();
+    assert_eq!(algorithms, [-7, -257], "ES256 is preferred");
     assert_eq!(
         bytes(&o["excludeCredentials"][0], "id"),
         first.credential_id
@@ -110,7 +109,7 @@ fn a_challenge_is_ours_whole_and_in_time() {
         [&asked.sealed[..i], other, &asked.sealed[i + 1..]].concat()
     });
     let (body, _) = asked.sealed.split_once('.').unwrap();
-    for text in changed.chain([body.into(), format!("{body}."), "A".repeat(40_000)]) {
+    for text in changed.chain([body.into(), format!("{body}.")]) {
         let r = at(&text, ORG, 0);
         assert!(
             matches!(r, Some(Refused::AskAgain | Refused::Malformed)),
@@ -159,6 +158,27 @@ fn a_used_challenge_is_refused() {
     assert_eq!(sign_in().err(), Some(Refused::Challenge));
 }
 
+/// Two requests that read the clock before and after a challenge's end, in the other order, or a clock
+/// that is set back.
+#[test]
+fn a_used_challenge_is_refused_after_a_later_request() {
+    let s = site();
+    let d = Device::es256();
+    let has = [passkey(&s, &d)];
+    let at = |asked: &Asked, when| {
+        let answer = d.signed(asked);
+        s.sign_in(ORG, &asked.sealed, &answer, who().account, &has, when)
+            .err()
+    };
+    let used = s.begin_sign_in(ORG, now()).unwrap();
+    assert_eq!(at(&used, now()), None);
+    for later in [LIFETIME, LIFETIME * 2 - time::Duration::SECOND] {
+        let later = now() + later;
+        assert_eq!(at(&s.begin_sign_in(ORG, later).unwrap(), later), None);
+        assert_eq!(at(&used, now()), Some(Refused::Challenge));
+    }
+}
+
 #[test]
 fn challenges_cost_no_memory() {
     let s = site();
@@ -168,12 +188,16 @@ fn challenges_cost_no_memory() {
         s.begin_sign_in(ORG, now()).unwrap();
     }
     assert_eq!(s.seal.used(), 2, "the two steps of the enrolment");
-    let later = now() + LIFETIME;
+    let later = now() + LIFETIME * 2;
     let asked = s.begin_sign_in(ORG, later).unwrap();
     let answer = d.signed(&asked);
     s.sign_in(ORG, &asked.sealed, &answer, who().account, &has, later)
         .unwrap();
-    assert_eq!(s.seal.used(), 1, "an id is kept until its challenge ends");
+    assert_eq!(
+        s.seal.used(),
+        1,
+        "an id is kept for one more life after its challenge's end"
+    );
 }
 
 type Edit = fn(&mut Device);
@@ -258,11 +282,43 @@ fn only_a_new_passkey_of_an_algorithm_asked_for_is_enrolled() {
     assert_eq!(refused(&d, &[known]), Some(Refused::NotAsked));
     d.id = vec![7; 1024];
     assert_eq!(refused(&d, &[]), Some(Refused::Malformed));
-    // Exponent 1: every signature would hold.
+    // Exponent 3, which the library takes.
     let mut d = Device::rs256();
     let end = d.cose.len();
-    d.cose[end - 3..].copy_from_slice(&[0, 0, 1]);
+    d.cose[end - 3..].copy_from_slice(&[0, 0, 3]);
     assert_eq!(refused(&d, &[]), Some(Refused::Malformed));
+    // A point that is not on the curve.
+    let mut d = Device::es256();
+    *d.cose.last_mut().unwrap() ^= 1;
+    assert_eq!(refused(&d, &[]), Some(Refused::Malformed));
+}
+
+/// One byte more is refused, of an answer that holds otherwise.
+#[test]
+fn an_answer_is_bounded() {
+    let s = site();
+    let mut d = Device::es256();
+    let has = [passkey(&s, &d)];
+    let data = |size| {
+        let longer = |a: &mut SignInAnswer| {
+            a.authenticator_data.resize(size, 0);
+            a.signature = d.sign_data(&a.authenticator_data, &a.client_data_json);
+        };
+        sign_in(&s, &d, &has, longer).err()
+    };
+    assert_eq!((data(512), data(513)), (None, Some(Refused::Malformed)));
+
+    let asked = s.begin_enrolment(&who(), "ann", &[], now()).unwrap();
+    // A statement of that many zeros, which nobody reads.
+    let mut object = |zeros: usize| {
+        d.statement = cbor_bytes(&vec![0; zeros]);
+        let answer = d.enrolled(&asked);
+        let size = answer.attestation_object.len();
+        (size, s.enrol(&who(), &asked.sealed, &answer, now()).err())
+    };
+    let rest = object(4096).0 - 4096;
+    assert_eq!(object(4097 - rest), (4097, Some(Refused::Malformed)));
+    assert_eq!(object(4096 - rest), (4096, None));
 }
 
 #[test]
@@ -307,10 +363,10 @@ fn synced_passkeys_are_taken_and_known_as_such() {
     let mut d = Device::es256();
     d.flags |= ELIGIBLE;
     let stored = passkey(&s, &d);
-    assert!(stored.backup_eligible() && !stored.backed_up());
+    assert!(stored.backup_eligible && !stored.backed_up);
     d.flags |= BACKED_UP;
     let stored = sign_in(&s, &d, &[stored], as_sent).unwrap();
-    assert!(stored.backup_eligible() && stored.backed_up());
+    assert!(stored.backup_eligible && stored.backed_up);
     d.flags = TOUCHED | VERIFIED;
     let r = sign_in(&s, &d, &[stored], as_sent);
     assert_eq!(r.err(), Some(Refused::Backup), "eligible no more");

@@ -18,10 +18,6 @@ pub struct EnrolmentCode {
 shows_nothing!(EnrolmentCode);
 
 impl EnrolmentCode {
-    /// Default and longest time a code can be used.
-    pub const DEFAULT_TTL: time::Duration = time::Duration::hours(24);
-    pub const MAX_TTL: time::Duration = time::Duration::days(7);
-
     pub fn generate() -> Result<Self, PkiError> {
         Ok(Self {
             id: hex(&random::<8>()?),
