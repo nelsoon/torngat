@@ -957,7 +957,7 @@ async fn bad_signatures_keep_nobody_out_of_the_exchange() {
 }
 
 /// A replica that sees another leader, or none.
-struct Sees(Option<NodeId>);
+pub(super) struct Sees(pub(super) Option<NodeId>);
 
 impl Leadership for Sees {
     fn id(&self) -> NodeId {
@@ -968,18 +968,21 @@ impl Leadership for Sees {
     }
 }
 
+/// A copy that has applied all there is.
+pub(super) struct Applied;
+
+impl ReadIndexed for Applied {
+    fn apply_read_index(&self, _: Instant) -> Answer<'_, u64> {
+        Box::pin(async { Ok(1) })
+    }
+}
+
 /// Where a bearer cannot be judged, off the leader, it is told to come again, `503` and never `401`,
 /// which the CLI would take for "over": a good one as a bad one, at the exchange and on the routes about
 /// one's own session, and none is counted. One without a
 /// bearer, and a bearer on another route, are refused as before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn off_the_leader_a_bearer_is_told_to_come_again() {
-    struct Applied;
-    impl ReadIndexed for Applied {
-        fn apply_read_index(&self, _: Instant) -> Answer<'_, u64> {
-            Box::pin(async { Ok(1) })
-        }
-    }
     let s = SignedIn::new().await;
     let peer = (
         Name::new("other").unwrap(),

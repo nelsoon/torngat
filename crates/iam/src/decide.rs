@@ -275,14 +275,16 @@ pub fn formulas_asked<'a>(
 
 /// Whether `who` belongs where `scope` is, for what asks them no permission: a user of the
 /// organization (or the platform) that it is or is in, through a provider that is there and is not
-/// disabled, or an administrator's key. Not a service account yet (#558). It says nothing of whether
-/// they have a role there.
+/// disabled, a service account whose owner is there, or an administrator's key. It says nothing of
+/// whether they have a role there.
 pub fn belongs(facts: &Facts, who: &Who, scope: Scope<'_>) -> Result<bool, Undecided> {
-    let Who::User(user) = who else {
-        return Ok(*who == Who::Key);
+    let vouched_for = match who {
+        Who::Key => return Ok(true),
+        Who::User(user) => is_disabled(&facts.providers, user.provider_uid) == Some(false),
+        // By its key, which the gate looked at.
+        Who::Account(_) => true,
     };
-    let at_home = is_at_home(user, root(facts, scope)?);
-    Ok(at_home && is_disabled(&facts.providers, user.provider_uid) == Some(false))
+    Ok(is_somebody(who, root(facts, scope)?, &facts.chain) && vouched_for)
 }
 
 /// Whether someone may give a role to someone.

@@ -463,7 +463,7 @@ const UNCHECKED_AT_MOST: Duration = Duration::from_secs(2 * 60);
 /// Why a session ends when what it was opened with is no good any more, sent with close code 1008
 /// (policy), as [`NOT_ALLOWED`].
 pub(crate) const SIGNED_OUT: &str =
-    "your session has ended, or your key was removed: sign in again";
+    "your session or your key has ended, or your key was removed or disabled: sign in again";
 
 /// Why a session ends when its caller may not use the console any more, or when that cannot be decided
 /// and waiting would not help.
@@ -584,7 +584,15 @@ async fn refused(by: &Authorized, let_in: tokio::time::Instant, within: Within) 
             match tokio::time::timeout_at(held + within.unchecked, check).await {
                 Ok((began, Ok(()))) => (held, wait) = (began, regular()),
                 Ok((_, Err(e))) if e.is_unanswered() => wait = up_to(within.again, 0.5),
-                Ok((_, Err(ApiError::Unauthenticated | ApiError::SessionEnded))) => {
+                Ok((
+                    _,
+                    Err(
+                        ApiError::Unauthenticated
+                        | ApiError::SessionEnded
+                        | ApiError::AccountDisabled
+                        | ApiError::KeyExpired,
+                    ),
+                )) => {
                     return SIGNED_OUT;
                 }
                 Ok((_, Err(_))) => return NOT_ALLOWED,

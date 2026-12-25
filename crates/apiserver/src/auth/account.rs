@@ -1,0 +1,102 @@
+//! A service account's key as the credential of a request (#558): the one that the connection proved
+//! in its handshake, where it is no administrator's.
+//!
+//! It is looked up under the organization in the path, by one read of its record and of that
+//! organization's state ([`session::read`]), before anything is read for a decision. At most
+//! [`READS`] are made at once, apart from those of sessions.
+//!
+//! Its record says whose key it is, and everything that ends the key changes that record: the key's
+//! removal, the account's delete and its stop. The caller's check rests on it, so whatever was let in
+//! with the key before writes nothing after ([`super::proof`]).
+
+use tokio::sync::Semaphore;
+use torngat_api::Name;
+use torngat_iam::{Account, AccountKeyRecord};
+
+use super::*;
+use crate::handlers::now;
+use crate::service_accounts::fingerprint_key;
+
+/// Reads of the records of keys at once in one program: past them, `503` to come again. Chosen, not
+/// measured.
+pub const READS: usize = 64;
+
+/// The key that a request's connection proved, and the organization in its path.
+#[derive(Debug, Clone)]
+pub(super) struct Sent {
+    pub(super) key: AdminFingerprint,
+    pub(super) org: Name,
+    pub(super) reads: Arc<Semaphore>,
+}
+
+impl Sent {
+    /// Whose key it is, as the store has it now: `401` without a reason when it is nobody's there;
+    /// `503` while that cannot be told.
+    pub(super) async fn check(&self, state: &AppState) -> Result<Caller, ApiError> {
+        let key = fingerprint_key(&self.org, &self.key)?;
+        let read = session::read(state, &self.org, key.clone(), &self.reads).await;
+        let (owner, found) = read.map_err(|e| match e {
+            session::Unread::Busy => ApiError::KeyUnchecked,
+            session::Unread::NotNow(why) => {
+                self.unread(&why);
+                ApiError::KeyUnchecked
+            }
+            session::Unread::State => {
+                self.unread("its state cannot be read");
+                ApiError::PermissionUnchecked
+            }
+        })?;
+        let (Some(owner), Some(found)) = (owner, found) else {
+            return Err(ApiError::Unauthenticated);
+        };
+        let record = AccountKeyRecord::decode(&found.value);
+        if record.is_none() {
+            self.damaged();
+        }
+        // One of an earlier organization of the name is nobody's.
+        let record = record.filter(|r| r.organization_uid == owner);
+        let record = record.ok_or(ApiError::Unauthenticated)?;
+        if record.disabled {
+            return Err(ApiError::AccountDisabled);
+        }
+        if record.expire_time <= now() {
+            return Err(ApiError::KeyExpired);
+        }
+        let org = self.org.clone();
+        let account = Account {
+            owner: AccountOwner::Organization { org },
+            owner_uid: Some(record.organization_uid),
+            name: record.account,
+            uid: record.account_uid,
+        };
+        let revision = Some(found.revision);
+        Ok(Caller {
+            principal: Principal::ServiceAccount {
+                account,
+                key: record.key,
+            },
+            checked: Some(Stamp { key, revision }),
+            vouched: None,
+            session: None,
+            key_ends: Some(record.expire_time),
+        })
+    }
+
+    /// Logged at most once every few seconds: every request finds it so while it lasts.
+    fn unread(&self, why: &str) {
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        if due(&LAST) {
+            tracing::error!(org = %self.org, error = why,
+                "a service account's key was not read: refused for now");
+        }
+    }
+
+    /// A stored key that lets nobody in.
+    fn damaged(&self) {
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        if due(&LAST) {
+            tracing::warn!(org = %self.org, key = %self.key,
+                "the stored record of a service account's key lets nobody in");
+        }
+    }
+}

@@ -26,7 +26,7 @@ use super::grants::{ACME, WEB, parsed};
 use super::*;
 use crate::tenancy::race_tests::{Meanwhile, change_state};
 
-const ALL: &str = "/v1/orgs/acme/serviceAccounts";
+pub(super) const ALL: &str = "/v1/orgs/acme/serviceAccounts";
 const COUNT: &str = "iam/orgs/acme/accountkeycount";
 
 fn fingerprint(n: u8) -> String {
@@ -42,7 +42,7 @@ async fn made(reached: oneshot::Receiver<()>) {
 }
 
 /// A request for the key `name` with the fingerprint number `n`.
-fn key(name: &str, n: u8) -> Value {
+pub(super) fn key(name: &str, n: u8) -> Value {
     json!({"name": name, "fingerprint": fingerprint(n)})
 }
 
@@ -52,7 +52,7 @@ fn with_etag(uri: &str, account: &Value) -> String {
     format!("{uri}?etag={}", etag.replace('"', "%22"))
 }
 
-fn is_disabled(disabled: bool) -> Value {
+pub(super) fn is_disabled(disabled: bool) -> Value {
     json!({"spec": {"disabled": disabled}})
 }
 
@@ -64,7 +64,7 @@ impl Env {
     }
 
     /// [`Env::by_key`], done.
-    async fn done(&self, method: &str, uri: &str, body: Value) -> Value {
+    pub(super) async fn done(&self, method: &str, uri: &str, body: Value) -> Value {
         let (status, v) = self.by_key(method, uri, body).await;
         assert_eq!(status, StatusCode::OK, "{method} {uri}: {v}");
         v
@@ -83,12 +83,12 @@ impl Env {
         error["message"].as_str().unwrap().to_owned()
     }
 
-    async fn new_account(&self, name: &str) -> Value {
+    pub(super) async fn new_account(&self, name: &str) -> Value {
         let uri = format!("{ALL}?service_account_id={name}");
         self.done("POST", &uri, json!({})).await
     }
 
-    async fn new_key(&self, account: &str, name: &str, n: u8) -> Value {
+    pub(super) async fn new_key(&self, account: &str, name: &str, n: u8) -> Value {
         let uri = format!("{ALL}/{account}/keys");
         self.done("POST", &uri, key(name, n)).await
     }
@@ -786,7 +786,7 @@ fn give_to(role: &str, owner: Value, name: &str) -> Value {
     json!({"spec": {"role": role, "principal": to}})
 }
 
-fn acme_s(role: &str, name: &str) -> Value {
+pub(super) fn acme_s(role: &str, name: &str) -> Value {
     give_to(role, json!({"kind": "organization", "org": "acme"}), name)
 }
 
@@ -1190,8 +1190,10 @@ async fn role_bindings_are_read_beside_the_most_accounts() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A recorded key is no credential yet: who presents it is refused as with one that nobody knows. The
-/// first gate that takes one takes "Not in use yet" out of the API's description too
+/// A recorded key is no credential yet: on the router that programs serve, who presents it is refused as
+/// with one that nobody knows. Only `customers_router` takes one, which no program serves
+/// (`only_the_api_server_checks_tokens`): the first that does takes "Not in use yet" out of the API's
+/// description too
 /// (`ServiceAccountKey` and `CreateServiceAccountKeyRequest` in `api/src/iam.rs`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recorded_account_key_opens_nothing_yet() {

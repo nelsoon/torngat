@@ -14,15 +14,15 @@
 //! `ABORTED`; and what goes on is written on the new proof. A request is decided [`CAS_RETRIES`]
 //! times at most in all, and then told to come again.
 //!
-//! A person's session can end by its own time while the request's body arrives, which changes nothing
-//! in the store: once its time is over, it is checked again before the write is sent.
+//! A person's session and a service account's key can end by their own time while the request's body
+//! arrives, which changes nothing in the store: once that time is over, the caller is checked again
+//! before the write is sent.
 //!
 //! Only the first commit of a request is proved. A later write that ends what that commit began is
 //! made with [`Authorized::finishing`], or on the store itself: a role taken away in between must
 //! not leave half a change. Each such place is named in this module's test, with the one that goes on
 //! from another request's first commit: the delete of a project or an organization sent again.
 
-use std::pin::Pin;
 use std::sync::{MutexGuard, PoisonError};
 
 use torngat_seam::OpError;
@@ -49,12 +49,16 @@ impl Again {
         Self(Arc::new(move || {
             let (state, presented) = (state.clone(), presented.clone());
             Box::pin(async move {
-                match presented {
-                    Credential::Key(key) => authenticate(&state, key, check, None).await,
-                    Credential::Token(token) => signed_in(&state, &token, true).await,
-                    Credential::Session(sent) => sent.check(&state).await,
-                    Credential::NotHere => Err(ApiError::SignInUnchecked),
-                }
+                // Without its type: with those of a request around it, it is deeper than the
+                // compiler follows.
+                let looking: Pin<Box<dyn Future<Output = _> + Send + '_>> = match &presented {
+                    Credential::Key(key) => Box::pin(authenticate(&state, *key, check, None)),
+                    Credential::KeyThere(sent) => Box::pin(key_there(&state, sent, check)),
+                    Credential::Token(token) => Box::pin(signed_in(&state, token, true)),
+                    Credential::Session(sent) => Box::pin(sent.check(&state)),
+                    Credential::NotHere => return Err(ApiError::SignInUnchecked),
+                };
+                looking.await
             })
         }))
     }
@@ -364,7 +368,7 @@ impl Authorized {
         self.decide_now().await.map_err(|e| self.as_answer(e))
     }
 
-    /// Refuses a write by somebody whose session has ended since it was checked.
+    /// Refuses a write by somebody whose session or key has ended since it was checked.
     async fn not_over(&self) -> Result<(), ApiError> {
         let over = self.proof.now().decided.caller.is_over();
         if self.proof.needs != Needs::NoProof
@@ -393,13 +397,13 @@ impl Authorized {
         self.decide_now().await
     }
 
-    /// Ends when the time of what the caller signed in with does: never, for a key.
+    /// Ends when what the caller came with does by itself: never, for an administrator's key.
     pub(crate) async fn signed_in_until(&self) {
-        let Principal::User(person) = &self.caller.principal else {
+        let Some(end) = self.caller.ends() else {
             return std::future::pending().await;
         };
         // Looked at again after each wait, as a clock can be set.
-        while let Ok(left) = Duration::try_from(person.until - crate::handlers::now()) {
+        while let Ok(left) = Duration::try_from(end - crate::handlers::now()) {
             tokio::time::sleep(left).await;
         }
     }
@@ -680,6 +684,7 @@ impl Authorized {
             checked: None,
             vouched: None,
             session: None,
+            key_ends: None,
         };
         let same = caller.clone();
         let again = Again::answering(move || Ok(same.clone()));
@@ -724,6 +729,7 @@ pub(crate) async fn let_in(st: &AppState, on: &Scope) -> Result<Authorized, ApiE
             checked: None,
             vouched: None,
             session: None,
+            key_ends: None,
         },
     };
     let decided = authorize(&gate, caller, || again.check(), asked.0, &asked.1, None).await?;

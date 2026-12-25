@@ -1085,6 +1085,36 @@ fn the_load_s_worst_case_fits_its_bound() {
     let worst = nodes * of_node + RECORD + providers + roles + rules;
     let worst = worst + session;
     assert!(worst <= MAX_SET_BYTES, "{worst}");
+    // A service account has the same read for it, with its key's record in the session's place.
+    let named = || Name::new(&long).unwrap();
+    let account = Who::Account(torngat_iam::Account {
+        owner: torngat_api::iam::AccountOwner::Organization { org: named() },
+        owner_uid: Some(id),
+        name: named(),
+        uid: id,
+    });
+    let half = "f".repeat(32);
+    let its_key = Stamp {
+        key: Key::new("iam", ["orgs", &long, "accountkeys", &half, &half]).unwrap(),
+        revision: Some(1),
+    };
+    let record = torngat_iam::AccountKeyRecord {
+        v: torngat_iam::Format,
+        owner: torngat_iam::KeyOwner::Organization {},
+        organization_uid: id,
+        account: named(),
+        account_uid: id,
+        key: named(),
+        expire_time: time::OffsetDateTime::UNIX_EPOCH + Duration::from_nanos(123_456_789),
+        disabled: false,
+    };
+    let its = its_key.key.as_str().len() + serde_json::to_vec(&record).unwrap().len();
+    assert!(its <= session, "{its}");
+    let by_account = Plan::new(&account, &on, Some(&its_key), asked).unwrap();
+    assert_eq!(by_account.prefixes, by_session.prefixes);
+    let (its, a_person_s) = (by_account.set().unwrap(), by_session.set().unwrap());
+    assert!(its.keys().contains(&its_key.key));
+    assert_eq!(its.keys().len(), a_person_s.keys().len());
     // And every formula stored on them can be asked in one decision.
     let formulas = nodes * MAX_CONDITIONS_PER_NODE + MAX_DENY_RULES_PER_ORGANIZATION;
     assert_eq!(formulas, MAX_FORMULAS_ASKED);
@@ -1332,8 +1362,9 @@ impl Evaluator for AsAccount {
     }
 }
 
-/// Until its grants are read (#558), a service account is refused `403` whatever it asks, also
-/// where the store cannot be read: never `503`, which would have it try again.
+/// None is recorded for the platform or a project (#558): until their grants are read, a service
+/// account of either is refused `403` whatever it asks, also where the store cannot be read: never
+/// `503`, which would have it try again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_service_account_is_refused_and_not_told_to_retry() {
     let e = Env::new().await;

@@ -16,7 +16,7 @@ use torngat_api::session::SessionInfo;
 use torngat_api::view::Empty;
 use torngat_iam::{Owner, StoredSession, session_path};
 use torngat_pki::SessionToken;
-use torngat_store::ReadSet;
+use torngat_store::{Key, ReadSet, Versioned};
 
 use super::exchange::{Stored, TRIES, organization, session_info};
 use super::*;
@@ -46,6 +46,42 @@ pub(super) struct Open {
     stored: StoredSession,
 }
 
+/// Why nothing was found of a credential.
+pub(super) enum Unread {
+    /// Too many such reads run already.
+    Busy,
+    /// The store did not answer.
+    NotNow(String),
+    /// The organization's state cannot be read.
+    State,
+}
+
+/// The uid of the organization `org`, if it is there, and what `key` holds, a credential's record in
+/// it: as the store has both now, in one view. One of `reads` is held until the read ends.
+pub(super) async fn read(
+    state: &AppState,
+    org: &Name,
+    key: Key,
+    reads: &Arc<Semaphore>,
+) -> Result<(Option<Uuid>, Option<Versioned>), Unread> {
+    let not_now = |e: &dyn std::fmt::Display| Unread::NotNow(e.to_string());
+    let place = reads.clone().try_acquire_owned();
+    let place = place.map_err(|_| Unread::Busy)?;
+    let of = organization(org);
+    let its_state = state_key(&of).map_err(|e| not_now(&e))?;
+    let set = ReadSet::new(vec![its_state, key], Vec::new()).map_err(|e| not_now(&e))?;
+    let (state, by) = (state.clone(), tokio::time::Instant::now() + LOAD_WITHIN);
+    // In a task of its own, with its place: a caller that goes away does not end the read.
+    let read = async move { (state.seam.read_set(set, by).await, place) };
+    let (read, _place) = tokio::spawn(read).await.map_err(|e| not_now(&e))?;
+    let mut values = read.map_err(|e| not_now(&e))?.keys.into_iter();
+    let mut next = || values.next().flatten();
+    let there = next().map(|v| read_state(&of, &v)).transpose();
+    let there = there.map_err(|_| Unread::State)?;
+    let owner = there.filter(|s| !matches!(s.state, Life::Gone(_)));
+    Ok((owner.map(|s| s.uid), next()))
+}
+
 impl Sent {
     pub(super) fn new(token: Option<SessionToken>, org: Name, reads: Arc<Semaphore>) -> Self {
         let token = token.map(Arc::new);
@@ -56,29 +92,20 @@ impl Sent {
     /// `503` while that cannot be told.
     pub(super) async fn check(&self, state: &AppState) -> Result<Caller, ApiError> {
         let token = self.token.as_ref().ok_or(ApiError::Unauthenticated)?;
-        let place = self.reads.clone().try_acquire_owned();
-        let place = place.map_err(|_| ApiError::SignInUnchecked)?;
-        let of = organization(&self.org);
         let (keyspace, path) = session_path(&self.org, token.id());
         let key = store_key(keyspace, &path)?;
-        let set = ReadSet::new(vec![state_key(&of)?, key.clone()], Vec::new())?;
-        let (state, by) = (state.clone(), tokio::time::Instant::now() + LOAD_WITHIN);
-        // In a task of its own, with its place: a caller that goes away does not end the read.
-        let read = async move { (state.seam.read_set(set, by).await, place) };
-        let (read, _place) = tokio::spawn(read).await.map_err(|e| self.unread(e))?;
-        let mut values = read.map_err(|e| self.unread(e))?.keys.into_iter();
-        let mut next = || values.next().flatten();
-
-        let there = next().map(|v| read_state(&of, &v)).transpose();
-        let there = there.map_err(|_| {
-            self.unread("its state cannot be read");
-            ApiError::SignInUnreadable
+        let read = read(state, &self.org, key.clone(), &self.reads).await;
+        let (owner, found) = read.map_err(|e| match e {
+            Unread::Busy => ApiError::SignInUnchecked,
+            Unread::NotNow(why) => self.unread(why),
+            Unread::State => {
+                self.unread("its state cannot be read");
+                ApiError::SignInUnreadable
+            }
         })?;
-        let owner = there.filter(|s| !matches!(s.state, Life::Gone(_)));
-        let found = next();
         let revision = found.as_ref().map(|v| v.revision);
         let stored = owner.zip(found).and_then(|(owner, v)| {
-            let owner = Owner::Organization(owner.uid);
+            let owner = Owner::Organization(owner);
             let read = StoredSession::decode(owner, token.id(), &v.value);
             read.map_err(|e| self.damaged(&e)).ok()
         });
@@ -102,6 +129,7 @@ impl Sent {
                 id: token.id().id().to_owned(),
                 stored,
             })),
+            key_ends: None,
         })
     }
 

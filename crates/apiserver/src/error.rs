@@ -12,7 +12,8 @@ use torngat_api::Scope;
 use torngat_api::constraints::{ConstraintViolated, Violation};
 use torngat_api::error::{ErrorBody, ErrorDetail, ErrorInfo, Status};
 use torngat_api::iam::{
-    DENIED_BY_RULE, MAX_CUSTOM_ROLES_NAMED, MAX_DENY_RULES_NAMED, PermissionDenied, RoleName,
+    ACCOUNT_DISABLED, DENIED_BY_RULE, KEY_EXPIRED, MAX_CUSTOM_ROLES_NAMED, MAX_DENY_RULES_NAMED,
+    PermissionDenied, RoleName,
 };
 use torngat_api::session::{ORGANIZATION_SESSIONS_FULL, SESSION_ENDED};
 use torngat_seam::OpError;
@@ -155,6 +156,13 @@ pub enum ApiError {
     /// made by. `401`: a new sign-in gives another.
     #[error("this session has ended: sign in again")]
     SessionEnded,
+    /// The caller's key, which its connection proved, is of a service account that is disabled: `401`.
+    #[error("this key's service account is disabled")]
+    AccountDisabled,
+    /// The caller's key, which its connection proved, is a service account's and is past its
+    /// `expire_time`: `401`.
+    #[error("this service account's key has ended: use another")]
+    KeyExpired,
     /// As many sign-ins are made at once as may be, in the caller's organization or on this
     /// controller, or the organization changed too often, or it took too long, to end this one, or the
     /// organization is full of sessions that ended and are being removed ([`crate::auth::exchange`]).
@@ -352,6 +360,8 @@ kinds! {
     SignInUnchecked: SERVICE_UNAVAILABLE Unavailable true,
     SignInUnreadable: SERVICE_UNAVAILABLE Unavailable true,
     SessionEnded: UNAUTHORIZED Unauthenticated false,
+    AccountDisabled: UNAUTHORIZED Unauthenticated false,
+    KeyExpired: UNAUTHORIZED Unauthenticated false,
     SignInBusy: SERVICE_UNAVAILABLE Unavailable true,
     SessionNotEnded: SERVICE_UNAVAILABLE Unavailable true,
     SessionsFull: TOO_MANY_REQUESTS ResourceExhausted false,
@@ -438,6 +448,8 @@ impl ApiError {
             ApiError::ApiBusy => ("API_BUSY", place()),
             ApiError::SessionsFull => (ORGANIZATION_SESSIONS_FULL, none),
             ApiError::SessionEnded => (SESSION_ENDED, none),
+            ApiError::AccountDisabled => (ACCOUNT_DISABLED, none),
+            ApiError::KeyExpired => (KEY_EXPIRED, none),
             ApiError::TokenRefused(refusal) => (refusal.public_reason()?, none),
             ApiError::AlreadyGiven { id, .. } => {
                 let id = id.iter().map(|id| ("role_binding".to_owned(), id.clone()));
@@ -771,6 +783,14 @@ mod tests {
                 r#"{"error":{"code":401,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"SESSION_ENDED"}],"message":"this session has ended: sign in again","status":"UNAUTHENTICATED"}}"#,
             ),
             (
+                ApiError::AccountDisabled,
+                r#"{"error":{"code":401,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"ACCOUNT_DISABLED"}],"message":"this key's service account is disabled","status":"UNAUTHENTICATED"}}"#,
+            ),
+            (
+                ApiError::KeyExpired,
+                r#"{"error":{"code":401,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"KEY_EXPIRED"}],"message":"this service account's key has ended: use another","status":"UNAUTHENTICATED"}}"#,
+            ),
+            (
                 ApiError::SignInBusy,
                 r#"{"error":{"code":503,"message":"too many sign-ins are being made at once: retry","status":"UNAVAILABLE"}}"#,
             ),
@@ -947,7 +967,7 @@ mod tests {
                 "NotCleared",
             ]
         );
-        assert_eq!(ApiError::kinds().len(), 44);
+        assert_eq!(ApiError::kinds().len(), 46);
     }
 
     /// What an open console waits for: a store that does not answer, in each form that a check of a
