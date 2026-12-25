@@ -129,7 +129,7 @@ a project made later under the same name never gets the key of an earlier one. K
 
 ## Nodes wait to be told what is frozen before they start instances
 
-- You can now freeze an organization or a project: its instances stop on every node, and
+- You can now freeze an organization or a project, with `torngat freeze`: its instances stop on every node, and
   start again when the freeze is lifted ([Freeze a customer](organizations.md#freeze-a-customer)). Freeze nothing before
   every controller and node is updated: an older node keeps running what is frozen.
 - **Update the controllers first, then the nodes.** The controller now tells each node what is frozen, also when

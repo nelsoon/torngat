@@ -65,9 +65,8 @@ A backup opens only whole and unchanged. Test restoring from time to time, on a 
 ## Restore
 
 If a controller still answers, and customers are [frozen](organizations.md#freeze-a-customer), first save the list of
-the freezes away from the cluster: you need it after the restore. `torngat api GET '/v1/platform/freezes?page_size=1000'`
-gives a page of it. If the answer has a `next_page_token`, there is more: ask again with `&page_token=` and that token, until
-an answer has none, and save each page.
+the freezes, `torngat freeze list -o json` (`GET /v1/platform/freezes`), away from the cluster: you need it after the
+restore.
 
 1. Make sure that the old controllers are all off and never come back: two at once corrupt the cluster. If one was
    stolen, do not restore: its disk may hold the CA and platform keys. Reinstall. Off means powered off for good, or
@@ -192,7 +191,7 @@ The cluster is then as it was at the backup:
   Use the latest backup.
 - **The freezes are those of then.** One that was lifted since is back: the customer's instances stop again. One that was
   made since is gone: **the instances it kept stopped start** as soon as their node connects. Compare
-  the list with the one you saved as soon as the restored controller answers, if you can before the other
+  `torngat freeze list` with the list you saved as soon as the restored controller answers, if you can before the other
   nodes reach it (step 4): freeze again what is missing, and lift what came back. Without a saved list, the logs of the
   old API servers have a line with `operator_freeze` for each freeze and each lift. A later version will compare them
   for you.

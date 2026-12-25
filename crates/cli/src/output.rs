@@ -754,6 +754,29 @@ pub const ORGS: Columns = Columns {
 /// As the organizations': of one organization, so without its name.
 pub const ORG_PROJECTS: Columns = ORGS;
 
+/// What a freeze does not stop yet (`not_enforced_yet` of the API's answer).
+pub const STILL_ALLOWED: &str = "Until a later version refuses it, its people can still change and \
+    delete what is in it: instances, disks and, when an organization is frozen, projects.";
+
+/// Freezes (`torngat freeze list`).
+pub const FREEZES: Columns = Columns {
+    headers: &["ON", "ID", "LEVEL", "SINCE", "BY", "LIFTED", "REASON"],
+    row: |v| {
+        vec![
+            frozen(v),
+            match field(v, "/uid") {
+                none if none == "-" => "unreadable".into(),
+                uid => uid,
+            },
+            field(v, "/level"),
+            field(v, "/time"),
+            field(v, "/by"),
+            field(v, "/lifted/time"),
+            field(v, "/reason"),
+        ]
+    },
+};
+
 pub const IDENTITY_PROVIDERS: Columns = Columns {
     headers: &["NAME", "ISSUER", "CLIENT IDS", "DISABLED"],
     row: |v| {
@@ -765,6 +788,99 @@ pub const IDENTITY_PROVIDERS: Columns = Columns {
         ]
     },
 };
+
+/// The organization or project a freeze is on.
+fn frozen(v: &Value) -> String {
+    match field(v, "/project") {
+        none if none == "-" => field(v, "/organization"),
+        project => format!("{}/{project}", field(v, "/organization")),
+    }
+}
+
+/// What is known of the instances of a freeze, `v` as the API answers it. It never says that they
+/// are off: it says what their nodes reported. Cleaned for the terminal.
+pub fn freeze_line(v: &Value) -> String {
+    let on = frozen(v);
+    let count = |of: &str| v["instances"][of].as_u64().unwrap_or(0);
+    let line = if v["uid"].is_null() {
+        format!(
+            "{on} is frozen by a record that cannot be read. To lift it: torngat freeze lift {on} \
+             --reason TEXT"
+        )
+    } else if v["instances"].is_null() {
+        format!(
+            "{on} is frozen. How many of its instances stopped is not known: torngat freeze show {on}"
+        )
+    } else if count("total") == 0 {
+        format!("{on} is frozen. There is no instance in it.")
+    } else {
+        let running = count("not_reported_stopped");
+        let mut line = format!(
+            "{on} is frozen. Instances: {}, of which {} reported stopped by their nodes, {} on no \
+             node, {running} not reported stopped.",
+            count("total"),
+            count("reported_stopped"),
+            count("not_placed"),
+        );
+        if running > 0 {
+            let nodes = v["instances"]["nodes"].as_array().into_iter().flatten();
+            let nodes: Vec<_> = nodes.filter_map(Value::as_str).collect();
+            line.push_str(&format!(
+                " {running} may still run, on: {}. A full node can take some minutes, as it waits \
+                 for guests that do not shut down; one that is cut off from the controllers, or not \
+                 updated, keeps them running. To look again: \
+                 torngat freeze show {on}",
+                nodes.join(", ")
+            ));
+        }
+        line
+    };
+    sanitize(line.as_bytes())
+}
+
+/// The freeze `v`, whose id is `id`, about to be lifted, and how to send that again. Cleaned for the
+/// terminal.
+pub fn lifting_line(v: &Value, id: &str) -> String {
+    let (on, by, time) = (frozen(v), field(v, "/by"), field(v, "/time"));
+    let why = v["reason"].as_str();
+    let why = why.map_or_else(String::new, |r| format!(", for the reason \"{r}\""));
+    let line = format!(
+        "Lifting the freeze {id} on {on}, made by {by} at {time}{why}. If no answer comes, send it again \
+         by this id, as a later freeze may be there by then: torngat freeze lift {id} --reason TEXT"
+    );
+    sanitize(line.as_bytes())
+}
+
+/// What is still frozen where the freeze `lifted` was, by the freezes `left` on its organization and
+/// projects (`None`: not known). Cleaned for the terminal.
+pub fn lifted_line(lifted: &Value, left: Option<&[Value]>) -> String {
+    let (on, org) = (frozen(lifted), field(lifted, "/organization"));
+    let list = format!("torngat freeze list --org {org}");
+    let project = lifted["project"].as_str();
+    let line = match left {
+        None => format!("The freeze is lifted. Whether another is on {on} is not known: {list}"),
+        Some(left) => {
+            // Of a project: its organization's, or a later one of its own; of an organization: any.
+            let on_it = |f: &&Value| {
+                project.is_none() || f["project"].is_null() || f["project"].as_str() == project
+            };
+            let others: Vec<_> = left.iter().filter(on_it).map(frozen).collect();
+            if others.is_empty() {
+                format!("The freeze is lifted. No other is on {on}: what should run starts again.")
+            } else {
+                format!(
+                    "The freeze is lifted, but {} still frozen by another: what is in it does not \
+                     start. To see why: {list}",
+                    match others.len() {
+                        1 => format!("{} is", others[0]),
+                        n => format!("{} and {} more are", others[0], n - 1),
+                    }
+                )
+            }
+        }
+    };
+    sanitize(line.as_bytes())
+}
 
 /// Who a role is given to, as `torngat access grant` takes it.
 fn given_to(who: Principal) -> String {
@@ -1649,5 +1765,78 @@ mod tests {
             "removal of compute (n1): the removal record platform/roleremovals/n1/compute cannot \
              be read"
         );
+    }
+
+    /// While an instance is not reported stopped, the line names its node and says that it may run;
+    /// it never says that anything is off.
+    #[test]
+    fn the_cli_never_says_off_before_the_nodes_report() {
+        let line = |instances: Value| {
+            let line = freeze_line(
+                &json!({"organization": "acme", "project": "web", "uid": "u",
+                "instances": instances}),
+            );
+            assert!(!line.replace("cut off", "").contains(" off"), "{line}");
+            line
+        };
+        let some = json!({"total": 5, "not_placed": 1, "reported_stopped": 2,
+            "not_reported_stopped": 2, "nodes": ["n1", "n\u{1b}2"]});
+        let said = line(some);
+        assert!(said.contains("2 may still run, on: n1, n^[2."), "{said}");
+        let all = json!({"total": 3, "not_placed": 1, "reported_stopped": 2,
+            "not_reported_stopped": 0, "nodes": []});
+        let said = line(all);
+        assert!(said.ends_with("0 not reported stopped."), "{said}");
+        assert!(line(json!({"total": 0})).ends_with("There is no instance in it."));
+        assert!(line(Value::Null).contains("is not known"));
+        let damaged = freeze_line(&json!({"organization": "acme"}));
+        assert!(
+            damaged.contains("torngat freeze lift acme --reason"),
+            "{damaged}"
+        );
+    }
+
+    /// The line before a lift says why the freeze was made, if that is known, with nothing the
+    /// terminal would act on.
+    #[test]
+    fn the_line_before_a_lift_says_the_reason() {
+        let mut v = json!({"organization": "acme", "by": "admin:ops", "time": "T"});
+        let line = lifting_line(&v, "u1");
+        assert!(line.contains("made by admin:ops at T. If"), "{line}");
+        v["reason"] = "unpaid\u{1b}[2J".into();
+        let line = lifting_line(&v, "u1");
+        assert!(
+            line.contains("at T, for the reason \"unpaid^[[2J\". If"),
+            "{line}"
+        );
+        assert!(line.contains("torngat freeze lift u1 --reason"), "{line}");
+    }
+
+    /// A lift says when what it was on stays frozen by another freeze: a project by its
+    /// organization's, an organization's projects by their own.
+    #[test]
+    fn a_lift_says_what_stays_frozen() {
+        let of = |project: &str| json!({"organization": "acme", "project": project});
+        let org = json!({"organization": "acme"});
+        let free = "No other is on";
+        for (lifted, left, want) in [
+            (&org, vec![], free),
+            (&of("web"), vec![of("db")], free),
+            (&of("web"), vec![of("web")], "but acme/web is still frozen"),
+            (
+                &of("web"),
+                vec![org.clone(), of("db")],
+                "but acme is still frozen",
+            ),
+            (
+                &org,
+                vec![of("a"), of("b")],
+                "but acme/a and 1 more are still",
+            ),
+        ] {
+            let line = lifted_line(lifted, Some(&left));
+            assert!(line.contains(want), "{line}");
+        }
+        assert!(lifted_line(&org, None).contains("is not known"));
     }
 }
