@@ -534,8 +534,19 @@ async fn a_request_over_a_bound_is_not_sent() {
     let over = format!("{at}a");
     assert_eq!(c.evaluate(VM, &["a"], &over).await, Err(CallError::Unasked));
     let nested = "(".repeat(30);
-    for formulas in [&[][..], &["a"; MAX_FORMULAS + 1], &["a", nested.as_str()]] {
-        assert_eq!(c.check(VM, formulas).await, Err(CallError::Unasked));
+    for formulas in [
+        &[][..],
+        &["a"; MAX_FORMULAS + 1],
+        &["a", nested.as_str()],
+        // CEL, which the program itself would take.
+        &["0x10"],
+        &[r"'\u00e9'"],
+        &["'''a'''"],
+    ] {
+        let unasked = CallError::Unasked;
+        assert_eq!(c.check(VM, formulas).await, Err(unasked), "{formulas:?}");
+        let answer = c.evaluate(VM, formulas, &"a").await;
+        assert_eq!(answer, Err(unasked), "{formulas:?}");
     }
     assert_eq!(p.bodies().len(), sent);
 }
