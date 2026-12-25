@@ -540,7 +540,10 @@ async fn a_freeze_says_what_may_still_run() {
         assert_eq!(message("waits").await, Value::Null);
         let (s, v) = e.call("PATCH", &uri, Some(read)).await;
         let said = v["error"]["message"].as_str().unwrap();
-        assert!(s == 400 && said.contains("status.message"), "{s} {said}");
+        assert!(
+            s == 400 && said.starts_with("status is not what the object has now"),
+            "{s} {said}"
+        );
     }
     e.store.shutdown().await.unwrap();
 }
