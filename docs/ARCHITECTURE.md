@@ -66,6 +66,14 @@ fails a test. A handler makes the view from the stored object at its end (`Show`
 request to every one of these routes, on stored objects with every field set, and holds the answers,
 the pages and the errors against the pinned lists (`answer/tests/mod.rs`): a new route needs its request there.
 
+The route table also knows the types of each call, read from the handler in the same way
+(`crates/apiserver/src/shape.rs`): its query, its body and its answer. Only a type named there as one of the API's
+is known, and free JSON is not, so a handler that takes or answers it does not compile into the table. A change
+(`merge::Update`) names the type of its spec, and keeps the spec as it was sent until it is merged and read by that type. A custom method
+that shares a path (`POST {node}:<method>`) is a call of its own with a handler of its own; the table's code picks it by
+the suffix. The API's description will be written from these. The body of every error is
+`torngat_api::error::ErrorBody`, and `ApiError::kinds` is the table of the errors there are, with their HTTP status.
+
 What the platform has for every tenant is read in the catalog of an organization,
 `GET /v1/orgs/{org}/catalog/{images,volumeTypes,networks}` (`crates/apiserver/src/catalog.rs`), by whoever may read the
 organization (`tenancy.organizations.get`, in every predefined role of a tenant), and is the same in each.

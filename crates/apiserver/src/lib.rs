@@ -57,6 +57,7 @@ pub mod revision;
 mod role_bindings;
 mod roles;
 pub mod routes;
+mod shape;
 mod storage;
 mod tag_bindings;
 mod tags;
@@ -86,7 +87,7 @@ pub use auth::{Authorized, ClientKey};
 pub use console::{
     ConsoleError, ConsoleNode, Consoles, LEADS_EVERY, NO_LONGER_LEADS, Session as ConsoleSession,
 };
-pub use error::ApiError;
+pub use error::{ApiError, ErrorKind};
 pub use platform::backup::Backup;
 pub use tenancy::{
     LOOK_EVERY, PlatformOrganization, ensure_platform_organization, ensure_while_leading,

@@ -1006,7 +1006,11 @@ async fn every_route_refuses_a_parameter_it_does_not_take_and_one_twice() {
 #[test]
 fn every_list_is_read_by_the_page_and_every_query_with_the_read_parameters() {
     let table = routes::table();
-    let lists = |r: &&routes::Route| r.output.contains("torngat_api::view::List<");
+    let lists: std::collections::BTreeSet<_> = (table.calls().iter())
+        .filter(|c| c.shape.answer.contains("torngat_api::view::List<"))
+        .map(|c| (c.verb.method().to_string(), c.path))
+        .collect();
+    let lists = |r: &&routes::Route| lists.contains(&(r.verb.method().to_string(), r.path));
     let without: Vec<_> = (table.routes().iter())
         .filter(lists)
         .filter(|r| {

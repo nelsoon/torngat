@@ -5,6 +5,7 @@ use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
 use torngat_api::Scope;
 use torngat_api::storage::{StoragePool, StoragePoolSpec, StoragePoolStatus, Volume, VolumeType};
+use torngat_api::view::Empty;
 use uuid::Uuid;
 
 use crate::auth::Authorized;
@@ -99,7 +100,7 @@ pub async fn delete_pool(
     Extension(by): Extension<Authorized>,
     Path(pool): Path<String>,
     q: Params<DeleteQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<Empty>, ApiError> {
     let n = name("storage pool", &pool)?;
     let cur = POOLS
         .find_for_delete(&st, &Scope::Platform, &n, query(q)?)
@@ -129,5 +130,5 @@ pub async fn delete_pool(
     POOLS
         .delete_later(&by, &Scope::Platform, &n, rev, p)
         .await?;
-    Ok(Json(serde_json::json!({})))
+    Ok(Json(Empty {}))
 }

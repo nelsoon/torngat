@@ -177,6 +177,16 @@ pub enum Level {
     Stopped,
 }
 
+impl Level {
+    /// As it is stored and told.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Changes => "changes",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
 /// Whether the customer may delete what is frozen, the strictest last.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

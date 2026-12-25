@@ -51,6 +51,7 @@ use crate::crud::retry_wait;
 use crate::handlers::{body, now, store_key};
 use crate::load::LOAD_WITHIN;
 use crate::merge::Tagged;
+use crate::shape::Form;
 use crate::tenancy::{Body, read_state, state_key};
 
 /// Exchanges at once in one organization. They end one after another on its count in any case: a few
@@ -641,6 +642,11 @@ impl IntoResponse for NewSession {
 
 impl Answered for NewSession {
     const ANSWER: Answer = Show::<CreateSessionResponse>::ANSWER;
+    const FORM: Form = Show::<CreateSessionResponse>::FORM;
+
+    fn holds() -> &'static str {
+        Show::<CreateSessionResponse>::holds()
+    }
 }
 
 /// `POST /v1/orgs/{org}/sessions`: a session for the person whom the token of their provider names.

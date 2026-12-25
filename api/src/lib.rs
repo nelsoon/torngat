@@ -16,6 +16,7 @@ pub mod compute;
 pub mod constraints;
 pub mod custom_limit;
 pub mod deny;
+pub mod error;
 pub mod freeze;
 pub mod guest;
 pub mod iam;

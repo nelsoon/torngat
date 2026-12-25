@@ -34,6 +34,7 @@ use axum::Json;
 use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
 use torngat_api::network::{Network, NetworkSpec, ProviderNetwork, ProviderNetworkSpec};
+use torngat_api::view::Empty;
 use torngat_api::{Name, Scope};
 use torngat_seam::allocations::{self, Allocations};
 use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Transaction, Versioned};
@@ -166,7 +167,7 @@ pub async fn delete_provider_network(
     Extension(by): Extension<Authorized>,
     Path(p): Path<String>,
     q: Params<DeleteQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<Empty>, ApiError> {
     let n = name("provider network", &p)?;
     let cur = PROVIDER_NETWORKS
         .find_for_delete(&st, &Scope::Platform, &n, query(q)?)
@@ -187,7 +188,7 @@ async fn delete_provider_network_read(
     n: &Name,
     cur: Versioned,
     record: Option<Versioned>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<Empty>, ApiError> {
     let rev = cur.revision;
     let pn: ProviderNetwork = decode(st, cur)?;
     // A record of another uid is of a network deleted since: it goes with this one.
@@ -227,7 +228,7 @@ async fn delete_provider_network_read(
         vec![Operation::Delete { key }, Operation::Delete { key: rkey }],
     );
     match by.transact(txn).await {
-        Ok(_) => Ok(Json(serde_json::json!({}))),
+        Ok(_) => Ok(Json(Empty {})),
         Err(StoreError::ConditionFailed { failed })
             if failed
                 .iter()
@@ -317,7 +318,7 @@ mod tests {
         let Json(done) = delete_provider_network_read(&st, &by, &n, cur, empty)
             .await
             .unwrap();
-        assert_eq!(done, json!({}));
+        assert_eq!(json!(done), json!({}));
         assert!(st.seam.get(&pkey).await.unwrap().is_none());
         assert!(st.seam.get(&rkey).await.unwrap().is_none());
         let given = Transaction::new(

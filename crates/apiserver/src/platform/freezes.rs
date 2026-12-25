@@ -41,6 +41,7 @@ use crate::handlers::{ListResponse, body, in_own_task, name, now, query};
 use crate::merge::{Flat, Only};
 use crate::platform::node_records::read_together;
 use crate::revision::check_etag;
+use crate::routes::Target;
 use crate::tenancy::delete::{freeze_key, state_as};
 use crate::tenancy::{
     Body, changed, changed_nothing, path, resolved, state_key, state_now, write_at,
@@ -79,15 +80,11 @@ const EVENT: &str = "operator_freeze";
 
 /// The level and the deletes that `t` says, for the log.
 fn words(t: Terms) -> (&'static str, &'static str) {
-    let level = match t.level {
-        Level::Changes => "changes",
-        Level::Stopped => "stopped",
-    };
     let deletes = match t.deletes {
         Deletes::Refused => "refused",
         Deletes::Allowed => "allowed",
     };
-    (level, deletes)
+    (t.level.name(), deletes)
 }
 
 /// Logs a freeze of `of`, its change or its lift (`change`), as [`crate::tenancy::log_change`] does
@@ -531,20 +528,18 @@ async fn change(
 // ---------- the lift ----------
 
 /// Of a freeze by its id.
-const LIFT: &str = ":lift";
+pub(crate) const LIFT: &str = ":lift";
 
-pub async fn lift_freeze(
+/// `POST /v1/platform/freezes/{id}:lift`.
+pub(crate) async fn lift_freeze(
     State(st): State<AppState>,
     Extension(by): Extension<Authorized>,
-    Path(id): Path<String>,
+    Extension(Target(id)): Extension<Target>,
     b: Body<Only<LiftFreeze>>,
 ) -> Result<Json<Freeze>, ApiError> {
-    let Some(id) = id.strip_suffix(LIFT) else {
-        return Err(ApiError::NotFound(format!("platform/freezes/{id}")));
-    };
     let Only(asked) = body(b)?;
     asked.validate()?;
-    let (of, hold, _) = by_id(&st, id).await?;
+    let (of, hold, _) = by_id(&st, &id).await?;
     in_own_task(async move { lift(&st, &by, of, Some(hold.uid), asked.reason).await })
         .await
         .map(Json)

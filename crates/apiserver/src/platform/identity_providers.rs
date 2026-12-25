@@ -5,9 +5,11 @@
 //! platform's state key ([`super::state`]).
 
 use axum::Extension;
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, State};
 use torngat_api::Scope;
-use torngat_api::identity::IdentityProviderSpec;
+use torngat_api::identity::{
+    DisableIdentityProvider, EnableIdentityProvider, IdentityProviderSpec,
+};
 use torngat_api::view::{Empty, IdentityProviderView};
 use torngat_iam::Principal;
 use torngat_store::{Key, Prefix};
@@ -15,12 +17,15 @@ use torngat_store::{Key, Prefix};
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::crud::{Input, Params};
-use crate::handlers::{DeleteQuery, ListQuery, ListResponse, body, in_own_task, query, store_key};
+use crate::handlers::{
+    DeleteQuery, ListQuery, ListResponse, OrEmpty, body, in_own_task, query, store_key,
+};
 use crate::identity_providers::{
-    self as providers, CreateIdentityProviderQuery, Owner, Within, action, create_in, set_disabled,
-    to_create, update_in,
+    self as providers, CreateIdentityProviderQuery, Owner, Within, create_in, set_disabled,
+    to_create, to_disable, to_enable, update_in,
 };
 use crate::merge::Update;
+use crate::routes::Target;
 use crate::tenancy::Body;
 use crate::{ApiError, AppState};
 
@@ -80,21 +85,33 @@ pub async fn update_platform_identity_provider(
     in_own_task(async move { update_in(&st, &by, within, p, upd).await }).await
 }
 
-/// `POST /v1/platform/identityProviders/{provider}`: [`action`].
-pub(crate) async fn post_platform_identity_provider(
+/// `POST /v1/platform/identityProviders/{provider}:disable`.
+pub(crate) async fn disable_platform_identity_provider(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
     Extension(authorized): Extension<Authorized>,
-    Path(path): Path<String>,
-    req: Request,
+    Extension(Target(provider)): Extension<Target>,
+    b: OrEmpty<DisableIdentityProvider>,
 ) -> Result<Show<IdentityProviderView>, ApiError> {
-    let owner = Owner::new(Scope::Platform, keys()?);
-    let (p, start) = action(&st, owner, &path, req).await?;
+    let p = to_disable(Owner::new(Scope::Platform, keys()?), &provider, b)?;
     let within = Within::Platform {
         by: authorized,
-        stops: start.is_none(),
+        stops: true,
     };
-    in_own_task(async move { set_disabled(&st, &by, within, p, start).await }).await
+    in_own_task(async move { set_disabled(&st, &by, within, p, None).await }).await
+}
+
+/// `POST /v1/platform/identityProviders/{provider}:enable`.
+pub(crate) async fn enable_platform_identity_provider(
+    State(st): State<AppState>,
+    Extension(by): Extension<Principal>,
+    Extension(authorized): Extension<Authorized>,
+    Extension(Target(provider)): Extension<Target>,
+    b: Body<EnableIdentityProvider>,
+) -> Result<Show<IdentityProviderView>, ApiError> {
+    let (p, etag) = to_enable(Owner::new(Scope::Platform, keys()?), &provider, b)?;
+    let within = within(authorized);
+    in_own_task(async move { set_disabled(&st, &by, within, p, Some(etag)).await }).await
 }
 
 pub async fn delete_platform_identity_provider(

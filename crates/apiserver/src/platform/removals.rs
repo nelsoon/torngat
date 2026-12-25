@@ -24,19 +24,16 @@
 //!   over, of every node, or with `?state=ended` those that ended, records whose node record is
 //!   gone included. Display only: it decides nothing.
 //!
-//! Both custom methods share their path with another (`{node}:renewalToken`, `{node}:renew`):
-//! [`post_node`] and [`post_member`] pick the method by its suffix first, then read the body of
-//! that method, so that an earlier server answers the new methods `404`.
+//! The custom methods share their path with another (`{node}:renewalToken`, `{node}:renew`): the
+//! table picks the handler by its suffix before a body is read ([`crate::routes`]).
 
 use std::collections::BTreeMap;
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::extract::{FromRequest, Path, Query, Request, State};
-use axum::response::{IntoResponse, Response};
+use axum::extract::{Query, State};
 use axum::{Extension, Json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use time::OffsetDateTime;
-use torngat_api::join::CreateRenewalTokenRequest;
 use torngat_api::{Name, Scope};
 
 use time::Duration;
@@ -56,7 +53,7 @@ use super::members::{logged, member_err, nodes};
 use super::node_records::NodeRecords;
 use crate::auth::Authorized;
 use crate::handlers::{body, name, node_key, query};
-use crate::merge::Only;
+use crate::routes::Target;
 use crate::{ApiError, AppState};
 
 /// The custom method on a node: `{node}:forceRemoveRole`.
@@ -65,51 +62,6 @@ pub(crate) const FORCE: &str = ":forceRemoveRole";
 pub(crate) const FORGET: &str = ":forget";
 /// The custom method on a node: `{node}:withdrawForce`.
 pub(crate) const WITHDRAW: &str = ":withdrawForce";
-
-/// `POST /v1/platform/nodes/{node}`: `{node}:forceRemoveRole` ([`force_remove_role`]), else the
-/// renewal token's method (`super::renewal_tokens::post_node`).
-pub(crate) async fn post_node(
-    State(st): State<AppState>,
-    Path(path): Path<String>,
-    Extension(by): Extension<Authorized>,
-    req: Request,
-) -> Response {
-    if let Some(node) = path.strip_suffix(WITHDRAW) {
-        let b = Json::<WithdrawForce>::from_request(req, &st).await;
-        return withdraw_force(&st, node, by, b).await.into_response();
-    }
-    match path.strip_suffix(FORCE) {
-        Some(node) => {
-            let b = Json::<ForceRemoveRole>::from_request(req, &st).await;
-            force_remove_role(&st, node, by, b).await.into_response()
-        }
-        None => {
-            let b = Json::<Only<CreateRenewalTokenRequest>>::from_request(req, &st).await;
-            super::renewal_tokens::post_node(State(st), Path(path), &by, b)
-                .await
-                .into_response()
-        }
-    }
-}
-
-/// `POST /v1/platform/members/{node}`: `{node}:forget` ([`forget`]), else the renewal's method
-/// (`super::members::renew`).
-pub(crate) async fn post_member(
-    State(st): State<AppState>,
-    Path(path): Path<String>,
-    Extension(by): Extension<Authorized>,
-    req: Request,
-) -> Response {
-    match path.strip_suffix(FORGET) {
-        Some(node) => {
-            let b = Json::<ForgetMember>::from_request(req, &st).await;
-            forget(&st, node, &by, b).await.into_response()
-        }
-        None => super::members::renew(State(st), Path(path), &by)
-            .await
-            .into_response(),
-    }
-}
 
 /// Who asked, as the log calls them, and as the record of what they ask keeps them.
 type Asked = (String, Author);
@@ -132,14 +84,14 @@ fn asked(by: &Principal) -> Result<Asked, ApiError> {
 /// ends the wait for member `member` of the node, as forced ([`end`]). `404` for a node that does
 /// not exist (`forget` is the command for a record whose node record is gone). For `compute`,
 /// asks the force of removal `number` with its wait ([`force_compute`]).
-async fn force_remove_role(
-    st: &AppState,
-    node: &str,
-    authorized: Authorized,
+pub(crate) async fn force_remove_role(
+    State(st): State<AppState>,
+    Extension(Target(node)): Extension<Target>,
+    Extension(authorized): Extension<Authorized>,
     b: Result<Json<ForceRemoveRole>, JsonRejection>,
 ) -> Result<Json<RoleRemoval>, ApiError> {
     let by = asked(authorized.principal())?;
-    let n = name("node", node)?;
+    let n = name("node", &node)?;
     let req = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
     if st.seam.get(&node_key(&n)?).await?.is_none() {
@@ -153,12 +105,12 @@ async fn force_remove_role(
                 by: Some(by.1),
                 drop_report_time: req.drop_report_time,
             };
-            end(st, &authorized, &n, id, ending).await
+            end(&st, &authorized, &n, id, ending).await
         }
         _ => {
             let wait = req.wait_seconds.unwrap_or(FORCE_WAIT_DEFAULT_SECONDS);
             let number = req.number.unwrap_or_default();
-            force_compute(st, &n, number, wait, &authorized, by).await
+            force_compute(&st, &n, number, wait, &authorized, by).await
         }
     }
 }
@@ -268,13 +220,13 @@ async fn force_compute(
 /// asked, by label, and the fingerprint of an administrator key: the record keeps no trace of it, so
 /// a service account may withdraw a force, unlike the acts whose author a record names. The answer
 /// is the removal as now written.
-async fn withdraw_force(
-    st: &AppState,
-    node: &str,
-    authorized: Authorized,
+pub(crate) async fn withdraw_force(
+    State(st): State<AppState>,
+    Extension(Target(node)): Extension<Target>,
+    Extension(authorized): Extension<Authorized>,
     b: Result<Json<WithdrawForce>, JsonRejection>,
 ) -> Result<Json<RoleRemoval>, ApiError> {
-    let n = name("node", node)?;
+    let n = name("node", &node)?;
     let req = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
     if st.seam.get(&node_key(&n)?).await?.is_none() {
@@ -292,7 +244,7 @@ async fn withdraw_force(
     let by_key = by.admin_key().map(|(_, key)| tracing::field::display(key));
     tracing::info!(node = %n, number, by = by_key, by_name = %by.author(),
         "the force of a removal of compute was withdrawn: a normal removal again");
-    shown(st, &n, &r, OffsetDateTime::now_utc()).await
+    shown(&st, &n, &r, OffsetDateTime::now_utc()).await
 }
 
 /// Compute removal `r` of node `n` as the API shows it, with the node named, the number its node
@@ -413,14 +365,14 @@ fn unreadable(key: &torngat_store::Key) -> RoleRemoval {
 /// `member` of the node, as forgotten ([`end`]). Also for a record whose node record is gone (a
 /// node deleted under an earlier release, before a removal had to be over first): nothing else
 /// ends such a wait.
-async fn forget(
-    st: &AppState,
-    node: &str,
-    by: &Authorized,
+pub(crate) async fn forget(
+    State(st): State<AppState>,
+    Extension(Target(node)): Extension<Target>,
+    Extension(by): Extension<Authorized>,
     b: Result<Json<ForgetMember>, JsonRejection>,
 ) -> Result<Json<RoleRemoval>, ApiError> {
     let (_, key) = admin_keys::author(by.principal())?;
-    let n = name("node", node)?;
+    let n = name("node", &node)?;
     let req = body(b)?;
     req.validate().map_err(ApiError::InvalidArgument)?;
     let ending = EndWait {
@@ -429,7 +381,7 @@ async fn forget(
         by: Some(key.into()),
         drop_report_time: req.drop_report_time,
     };
-    end(st, by, &n, req.member, ending).await
+    end(&st, &by, &n, req.member, ending).await
 }
 
 /// Ends the wait for member `id` of node `n` as `ending` says (its `by` who asked it), while what
@@ -596,6 +548,7 @@ pub(crate) async fn list(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use axum::http::StatusCode;
+    use axum::response::IntoResponse;
     use serde::de::DeserializeOwned;
     use serde_json::json;
 
@@ -608,6 +561,10 @@ mod tests {
         Ok(Json(serde_json::from_value(body).unwrap()))
     }
 
+    fn n1() -> Extension<Target> {
+        Extension(Target("n1".to_owned()))
+    }
+
     /// A change whose record keeps an administrator key as its author is refused `403` to a service
     /// account, before anything is read; one whose author only the log names is not.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -615,21 +572,22 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = crate::testing::open_store(dir.path()).await;
         let st = crate::testing::state(&store, dir.path());
-        let let_in = || Authorized::of(&st, crate::testing::service_account(1));
+        let let_in = || Extension(Authorized::of(&st, crate::testing::service_account(1)));
+        let state = || State(st.clone());
         let member = sent(json!({"role": "controller", "member": 2}));
         let compute = sent(json!({"role": "compute", "number": 1}));
         for refused in [
-            force_remove_role(&st, "n1", let_in(), member).await,
-            force_remove_role(&st, "n1", let_in(), compute).await,
-            forget(&st, "n1", &let_in(), sent(json!({"member": 2}))).await,
+            force_remove_role(state(), n1(), let_in(), member).await,
+            force_remove_role(state(), n1(), let_in(), compute).await,
+            forget(state(), n1(), let_in(), sent(json!({"member": 2}))).await,
         ] {
             let e = refused.unwrap_err();
             assert!(matches!(e, ApiError::AdminKeyOnly), "{e:?}");
             assert_eq!(e.into_response().status(), StatusCode::FORBIDDEN);
         }
         let withdrawn = withdraw_force(
-            &st,
-            "n1",
+            state(),
+            n1(),
             let_in(),
             sent(json!({"role": "compute", "number": 1})),
         )
@@ -705,9 +663,9 @@ mod tests {
         }
 
         let ann = operator(7, "ann");
-        let by = Authorized::of(&st, ann.clone());
+        let by = Extension(Authorized::of(&st, ann.clone()));
         let force = sent(json!({"role": "standby-controller", "member": id}));
-        let Json(shown) = force_remove_role(&st, "n1", by, force).await.unwrap();
+        let Json(shown) = force_remove_role(State(st), n1(), by, force).await.unwrap();
         assert_eq!(shown.by, Some(ann.author()));
         let key = torngat_members::cleared::mark_key(id).unwrap();
         let stored = store.get(&key).await.unwrap().unwrap().value;
@@ -733,9 +691,10 @@ mod tests {
         .await
         .unwrap();
 
-        let ann = || Authorized::of(&st, operator(7, "ann"));
+        let ann = || Extension(Authorized::of(&st, operator(7, "ann")));
+        let state = || State(st.clone());
         let force = json!({"role": "compute", "number": 1, "wait_seconds": 60});
-        let Json(shown) = force_remove_role(&st, "n1", ann(), sent(force))
+        let Json(shown) = force_remove_role(state(), n1(), ann(), sent(force))
             .await
             .unwrap();
         assert_eq!(shown.by, Some(operator(7, "ann").author()));
@@ -748,12 +707,12 @@ mod tests {
         assert_eq!(read().await.by, Some(by));
 
         let b = sent(json!({"role": "compute", "number": 1}));
-        let Json(shown) = withdraw_force(&st, "n1", ann(), b).await.unwrap();
+        let Json(shown) = withdraw_force(state(), n1(), ann(), b).await.unwrap();
         assert_eq!(shown.by, None);
         assert_eq!(read().await, Removal::open(1, requested));
 
         let b = sent(json!({"member": 1}));
-        let told = forget(&st, "n1", &ann(), b).await;
+        let told = forget(state(), n1(), ann(), b).await;
         assert!(matches!(told, Err(ApiError::AdminKeyOnly)), "{told:?}");
         store.shutdown().await.unwrap();
     }

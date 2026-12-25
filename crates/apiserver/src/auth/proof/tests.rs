@@ -137,7 +137,7 @@ const KNOWN: &[&str] = &[
     "platform/admin_keys.rs replace: replace_admin_keys",
     // Named operations of the controller program that write only while the proof they are given
     // holds (`Authorized::operate`; the proof is made nowhere else, below).
-    "platform/renewal_tokens.rs post_node: renewal_token",
+    "platform/renewal_tokens.rs create_renewal_token: renewal_token",
     "platform/settings.rs put_level: set_level_hold",
     "platform/members.rs renew: member_renew",
     "platform/removals.rs end: member_end_wait",

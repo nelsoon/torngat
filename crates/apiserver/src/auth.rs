@@ -1436,7 +1436,6 @@ mod tests {
             access: Access::AnyCaller,
             handler: "",
             refuses_others: false,
-            output: "",
             answer: crate::routes::Answer::Shown,
             query: &[],
         };
@@ -3136,6 +3135,16 @@ mod tests {
                     Method::POST,
                     member(":forget"),
                     "platform.members.forget platform",
+                ),
+                (
+                    Method::POST,
+                    "/v1/orgs/a/identityProviders/p:disable".into(),
+                    "iam.providers.update orgs/a",
+                ),
+                (
+                    Method::POST,
+                    "/v1/orgs/a/identityProviders/p:enable".into(),
+                    "iam.providers.update orgs/a",
                 ),
                 (Method::GET, "/v1/version".into(), ""),
                 (Method::GET, "/v1/nothing".into(), ""),
