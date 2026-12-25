@@ -8,6 +8,7 @@ use serde::Deserialize;
 use torngat_api::compute::Instance;
 use torngat_api::image::Image;
 use torngat_api::storage::{Volume, VolumeType, VolumeTypeSpec};
+use torngat_api::view::Empty;
 use torngat_api::{Etag, Name, Scope};
 use torngat_store::{Precondition, Prefix, StoreError};
 
@@ -25,6 +26,7 @@ use crate::tenancy::Body;
 use crate::{ApiError, AppState};
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct CreateTypeQuery {
     volume_type_id: String,
 }
@@ -98,7 +100,7 @@ pub async fn delete_type(
     Extension(by): Extension<Authorized>,
     Path(t): Path<String>,
     q: Params<DeleteQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<Empty>, ApiError> {
     let n = name("volume type", &t)?;
     let sent = query(q)?.etag.map(Etag);
     // In a task of its own: a client that goes away must not leave the mark.
@@ -124,7 +126,7 @@ pub(crate) async fn delete_type_then(
     n: &Name,
     sent: Option<Etag>,
     mut at: impl AsyncFnMut(Step),
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<Empty>, ApiError> {
     let key = TYPES.key(&Scope::Platform, n)?;
     let mut asked = None;
     for failed in 0..CAS_RETRIES {
@@ -163,7 +165,7 @@ pub(crate) async fn delete_type_then(
         let Err(refused) = refuse_named(st, n, async || at(Step::Volumes).await).await else {
             match TYPES.delete(&ending, &Scope::Platform, n, revision).await {
                 Err(ApiError::Aborted(_)) if !ending.refused() => continue,
-                done => return done.map(|()| Json(serde_json::json!({}))),
+                done => return done.map(|()| Json(Empty {})),
             }
         };
         t.metadata.delete_time = None;

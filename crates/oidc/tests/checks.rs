@@ -667,14 +667,16 @@ fn the_shown_name_is_the_first_that_can_be_shown() {
 #[test]
 fn a_renewed_token_names_the_same_person() {
     let d = Double::new();
-    let same = |a: Value, b: Value| {
-        let (a, b) = (d.signer.with(a), d.signer.with(b));
-        let parse = |token| Unverified::parse(token).unwrap();
-        parse(a.as_bytes()).same_subject(&parse(b.as_bytes()))
+    let same = |claims: Value| {
+        let token = d.signer.with(claims);
+        Unverified::parse(token.as_bytes())
+            .unwrap()
+            .is_of("alice-1")
     };
-    assert!(same(json!({}), json!({"exp": 1, "oid": "bob-oid"})));
-    assert!(!same(json!({}), json!({"sub": "bob"})));
-    assert!(!same(json!({"sub": null}), json!({"sub": null})));
+    assert!(same(json!({"exp": 1, "oid": "bob-oid"})));
+    for sub in [json!("bob"), json!(null), json!(["alice-1"])] {
+        assert!(!same(json!({ "sub": sub })), "{sub}");
+    }
 }
 
 #[test]

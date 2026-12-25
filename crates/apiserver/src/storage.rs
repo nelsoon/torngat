@@ -109,6 +109,7 @@ fn delete_refusal(v: &Volume) -> Option<ApiError> {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct CreateVolumeQuery {
     volume_id: String,
     request_id: Option<Uuid>,

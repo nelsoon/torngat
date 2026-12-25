@@ -17,8 +17,7 @@
 use std::fmt;
 use std::sync::OnceLock;
 
-use axum::body::Bytes;
-use axum::extract::{Extension, FromRequest, Path, Request, State};
+use axum::extract::{Extension, Path, State};
 use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 use torngat_api::identity::{
@@ -40,13 +39,14 @@ use crate::crud::{
 };
 use crate::custom_roles::as_read;
 use crate::handlers::{
-    DeleteQuery, ListQuery, ListResponse, body, in_own_task, last_segment, name, now, page, query,
-    resource_path, store_key,
+    DeleteQuery, ListQuery, ListResponse, OrEmpty, body, in_own_task, last_segment, name, now,
+    page, query, resource_path, store_key,
 };
 use crate::merge::Update;
 use crate::platform::state;
 use crate::revision::{check_etag, etag};
 use crate::role_bindings::none_names;
+use crate::routes::Target;
 use crate::tenancy::{
     Body, Resolved, log_change, refuse_for_the_platform_s, transact_within, unreadable,
 };
@@ -488,6 +488,7 @@ pub(crate) async fn get(
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct CreateIdentityProviderQuery {
     pub(crate) identity_provider_id: String,
 }
@@ -687,61 +688,63 @@ pub(crate) const DISABLE: &str = ":disable";
 /// The custom method that starts it again: `{provider}:enable`.
 pub(crate) const ENABLE: &str = ":enable";
 
-/// `POST /v1/orgs/{org}/identityProviders/{provider}`: [`action`].
-pub(crate) async fn post_identity_provider(
+/// `POST /v1/orgs/{org}/identityProviders/{provider}:disable`.
+pub(crate) async fn disable_identity_provider(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
     Extension(authorized): Extension<Authorized>,
-    Path((org, path)): Path<(String, String)>,
-    req: Request,
+    Path((org, _)): Path<(String, String)>,
+    Extension(Target(provider)): Extension<Target>,
+    b: OrEmpty<DisableIdentityProvider>,
 ) -> Result<Show<IdentityProviderView>, ApiError> {
     let org = name("organization", &org)?;
-    let owner = organization(&org, keys(&org)?);
-    let (p, start) = action(&st, owner, &path, req).await?;
+    let p = to_disable(organization(&org, keys(&org)?), &provider, b)?;
     let within = Within::organization(&authorized)?;
-    in_own_task(async move { set_disabled(&st, &by, within, p, start).await }).await
+    in_own_task(async move { set_disabled(&st, &by, within, p, None).await }).await
 }
 
-/// What a `POST` on a provider of `owner` asks: `{provider}:disable` ([`DisableIdentityProvider`]) or
-/// `{provider}:enable` ([`EnableIdentityProvider`]), the latter with the etag to enable it at.
-pub(crate) async fn action(
-    st: &AppState,
+/// `POST /v1/orgs/{org}/identityProviders/{provider}:enable`.
+pub(crate) async fn enable_identity_provider(
+    State(st): State<AppState>,
+    Extension(by): Extension<Principal>,
+    Extension(authorized): Extension<Authorized>,
+    Path((org, _)): Path<(String, String)>,
+    Extension(Target(provider)): Extension<Target>,
+    b: Body<EnableIdentityProvider>,
+) -> Result<Show<IdentityProviderView>, ApiError> {
+    let org = name("organization", &org)?;
+    let (p, etag) = to_enable(organization(&org, keys(&org)?), &provider, b)?;
+    let within = Within::organization(&authorized)?;
+    in_own_task(async move { set_disabled(&st, &by, within, p, Some(etag)).await }).await
+}
+
+/// The provider `name` of `owner` that a `:disable` stops. An empty body is `{}`: a stop needs to say
+/// nothing.
+pub(crate) fn to_disable(
     owner: Owner,
-    path: &str,
-    req: Request,
-) -> Result<(ProviderName, Option<Etag>), ApiError> {
-    if let Some(provider) = path.strip_suffix(DISABLE) {
-        // Not asked for until somebody can sign in through a provider (#557 R3-8d2).
-        let DisableIdentityProvider {
-            acknowledge_lock_out: _,
-        } = stop_body(st, req).await?;
-        Ok((owner.provider(provider)?, None))
-    } else if let Some(provider) = path.strip_suffix(ENABLE) {
-        let sent: EnableIdentityProvider = body(axum::Json::from_request(req, st).await)?;
-        let etag = sent.etag.ok_or_else(|| {
-            ApiError::FailedPrecondition(format!(
-                "{owner}/identityProviders/{path} needs the metadata.etag that the provider was \
-                 read with"
-            ))
-        })?;
-        Ok((owner.provider(provider)?, Some(etag)))
-    } else {
-        Err(ApiError::NotFound("resource".into()))
-    }
+    name: &str,
+    OrEmpty(b): OrEmpty<DisableIdentityProvider>,
+) -> Result<ProviderName, ApiError> {
+    // Not asked for until somebody can sign in through a provider (#557 R3-8d2).
+    let DisableIdentityProvider {
+        acknowledge_lock_out: _,
+    } = body(b)?;
+    owner.provider(name)
 }
 
-/// The body of a stop. An empty one, whatever its content type, is `{}`: a stop needs to say nothing.
-async fn stop_body(st: &AppState, req: Request) -> Result<DisableIdentityProvider, ApiError> {
-    let (head, sent) = req.into_parts();
-    // With the request's extensions: the bound on a body's size is one of them.
-    let mut whole = Request::new(sent);
-    *whole.extensions_mut() = head.extensions.clone();
-    let sent = Bytes::from_request(whole, st).await;
-    let sent = body(sent.map(axum::Json).map_err(Into::into))?;
-    if sent.is_empty() {
-        return Ok(DisableIdentityProvider::default());
-    }
-    body(axum::Json::from_request(Request::from_parts(head, sent.into()), st).await)
+/// The provider `name` of `owner` that a `:enable` starts, and the etag to enable it at.
+pub(crate) fn to_enable(
+    owner: Owner,
+    name: &str,
+    b: Body<EnableIdentityProvider>,
+) -> Result<(ProviderName, Etag), ApiError> {
+    let etag = body(b)?.etag.ok_or_else(|| {
+        ApiError::FailedPrecondition(format!(
+            "{owner}/identityProviders/{name}{ENABLE} needs the metadata.etag that the provider was \
+             read with"
+        ))
+    })?;
+    Ok((owner.provider(name)?, etag))
 }
 
 /// Changes `disabled` of the provider `p` and nothing else: enabled if it is still as `start` names

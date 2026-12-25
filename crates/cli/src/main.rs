@@ -306,7 +306,7 @@ async fn version(cli: &Cli) {
         serde_json::from_slice::<VersionInfo>(&body).map_err(|e| e.to_string())
     }
     .await
-    .map_err(|e: String| output::sanitize(e.as_bytes()).replace(['\n', '\t'], " "));
+    .map_err(|e: String| output::one_line(&e));
     if let Err(e) = &server {
         eprintln!("the server's version is not known: {e}");
     }
@@ -748,8 +748,7 @@ async fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             // Error text may echo what a tenant wrote.
-            let text = output::sanitize(e.as_bytes()).replace(['\n', '\t'], " ");
-            eprintln!("error: {text}");
+            eprintln!("error: {}", output::one_line(&e));
             ExitCode::FAILURE
         }
     }

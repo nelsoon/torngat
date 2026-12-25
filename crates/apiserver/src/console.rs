@@ -21,7 +21,7 @@ use serde::Deserialize;
 use torngat_api::Name;
 use uuid::Uuid;
 
-use crate::answer::Stream;
+use crate::answer::{Stream, Upgrade};
 use crate::auth::Authorized;
 use crate::crud::jitter;
 use crate::handlers::load_instance;
@@ -209,6 +209,7 @@ async fn placed(
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct OutputQuery {
     bytes: Option<u32>,
 }
@@ -245,6 +246,8 @@ const INPUT_RATE: usize = 16 << 10;
 const MAX_MESSAGE: usize = 4096;
 
 #[derive(Debug, Deserialize, Default, PartialEq, Eq, Clone, Copy)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "describe", schemars(inline))]
 #[serde(rename_all = "lowercase")]
 pub enum Mode {
     /// May type: one session at a time.
@@ -255,6 +258,7 @@ pub enum Mode {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct SessionQuery {
     #[serde(default)]
     mode: Mode,
@@ -268,7 +272,7 @@ pub async fn console_session(
     Path((org, project, instance)): Path<(String, String, String)>,
     q: Result<Query<SessionQuery>, QueryRejection>,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
-) -> Result<Stream, ApiError> {
+) -> Result<Upgrade, ApiError> {
     let let_in = tokio::time::Instant::now();
     let Query(q) = q.map_err(|e| ApiError::InvalidArgument(e.body_text()))?;
     let ws = ws.map_err(|e| ApiError::InvalidArgument(e.body_text()))?;
@@ -300,7 +304,7 @@ pub async fn console_session(
                 ended(end);
             }
         });
-    Ok(Stream(upgraded))
+    Ok(Upgrade(upgraded))
 }
 
 /// How often a session looks whether its controller still leads.

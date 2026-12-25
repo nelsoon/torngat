@@ -6,6 +6,8 @@ use uuid::Uuid;
 
 use crate::Scope;
 
+/// A change that goes on after its request was answered: read it again until it is done.
+///
 /// Returned by mutating calls that do not complete synchronously. Clients poll or watch it.
 ///
 /// Made by [`Operation::in_project`] or [`Operation::of_platform`] and ended by
@@ -13,12 +15,14 @@ use crate::Scope;
 /// built again, so that no field of it is lost (`non_exhaustive`: no other crate can write it as a
 /// literal).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
 pub struct Operation {
     /// Server-set. A UUID version 7: ids sort by the time they were made.
     pub id: Uuid,
-    /// Server-set. Its resource name: `orgs/<org>/projects/<project>/operations/<id>`, or
-    /// `platform/operations/<id>`.
+    /// Server-set. Its resource name, such as `orgs/<org>/projects/<project>/operations/<id>`.
+    ///
+    /// One of the platform's is `platform/operations/<id>`: this text is in the customers' file too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     /// Full resource path the operation acts on.
@@ -29,12 +33,16 @@ pub struct Operation {
     /// What an operation that is not done waits for, if it says.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message: Option<String>,
+    /// Server-set. The uid of the project the operation was made for: the name in `target` can pass
+    /// to another project once that one is deleted. Absent when it was not recorded.
+    ///
     /// Server-set. The uid of the project the operation was made for: `target` names the project,
     /// and a name can pass to another project once the first is deleted. Absent when the operation
     /// was recorded without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_uid: Option<Uuid>,
     /// Server-set. When it was first recorded.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -42,6 +50,7 @@ pub struct Operation {
     )]
     pub create_time: Option<OffsetDateTime>,
     /// Server-set. When it became done.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -54,6 +63,7 @@ pub struct Operation {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OperationError {
     pub code: String,
     pub message: String,

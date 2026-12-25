@@ -5,11 +5,12 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::http::{HeaderName, header};
-use axum::response::{IntoResponse, Response};
+use axum::response::IntoResponse;
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
 use tokio::sync::Semaphore;
 
+use crate::answer::Bytes;
 use crate::{ApiError, AppState};
 
 /// A backup, `None` without a recovery code, or why it was not made: a store that cannot answer
@@ -69,7 +70,7 @@ fn repr_digest(bytes: &[u8]) -> String {
 
 /// The backup, with its SHA-256 in `Repr-Digest`, taken from the bytes that are sent. It proves
 /// that a copy is what the cluster sent, not that it opens.
-pub async fn get_backup(State(st): State<AppState>) -> Result<Response, ApiError> {
+pub async fn get_backup(State(st): State<AppState>) -> Result<Bytes, ApiError> {
     let one = st
         .backup
         .one
@@ -101,5 +102,5 @@ pub async fn get_backup(State(st): State<AppState>) -> Result<Response, ApiError
         (header::CACHE_CONTROL, "no-store".to_owned()),
         (REPR_DIGEST, digest),
     ];
-    Ok((headers, backup).into_response())
+    Ok(Bytes((headers, backup).into_response()))
 }

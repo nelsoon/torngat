@@ -679,7 +679,13 @@ async fn every_update_takes_the_object_as_it_was_read() {
         let uid = v["uid"].as_str().unwrap();
         tops.insert(top.one.replace("{uid}", uid), top);
     }
+    // It has a spec and no labels, so it is in neither: what else a change of it refuses is in
+    // `an_account_sent_back_as_read_is_taken_and_no_other`.
+    let account = "/v1/orgs/acme/serviceAccounts?service_account_id=app";
+    let (s, v) = call(&e.app, Method::POST, account, Some(&json!({}))).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
     let mut all: Vec<_> = kinds.iter().map(|k| k.one.as_str()).collect();
+    all.push("/v1/orgs/acme/serviceAccounts/app");
     all.extend(tops.keys().map(String::as_str));
     let table = routes::table();
     for r in table
@@ -747,6 +753,7 @@ async fn every_update_takes_the_object_as_it_was_read() {
 /// Every create that takes a body, each after what it names: its address, and a body it takes.
 fn creates() -> Vec<(String, Value)> {
     let key = format!("torngatk1-sha256:{}", "a".repeat(64));
+    let account_key = format!("torngatk1-sha256:{}", "b".repeat(64));
     let without_a_spec = [
         (
             "/v1/platform/nodeRegistrations?node_registration_id=n9",
@@ -795,6 +802,14 @@ fn creates() -> Vec<(String, Value)> {
             json!({"spec": {"role": "viewer", "principal": ann}}),
         ),
         (format!("{PROJECT}/roleBindings"), own),
+        (
+            "/v1/orgs/acme/serviceAccounts?service_account_id=bot".into(),
+            json!({"spec": {"disabled": false}}),
+        ),
+        (
+            "/v1/orgs/acme/serviceAccounts/bot/keys".into(),
+            json!({"name": "ci", "fingerprint": account_key}),
+        ),
         ("/v1/platform/freezes".into(), freeze),
     ];
     let without_a_spec = without_a_spec.map(|(uri, body)| (uri.to_owned(), body));
@@ -847,8 +862,10 @@ async fn a_create_with_an_unknown_field_or_a_name_twice_makes_nothing() {
     let e = env().await;
     for (uri, good) in creates() {
         let collection = uri.split('?').next().unwrap();
-        // A tag key's values are read with it.
-        let collection = collection.strip_suffix("/values").unwrap_or(collection);
+        // A tag key's values are read with it, and a service account's keys.
+        let within = ["/values", "/keys"];
+        let whose = within.iter().find_map(|w| collection.strip_suffix(w));
+        let collection = whose.unwrap_or(collection);
         let list = async || {
             let (s, v) = call(&e.app, Method::GET, collection, None).await;
             assert_eq!(s, StatusCode::OK, "{collection}: {v}");
@@ -1006,7 +1023,11 @@ async fn every_route_refuses_a_parameter_it_does_not_take_and_one_twice() {
 #[test]
 fn every_list_is_read_by_the_page_and_every_query_with_the_read_parameters() {
     let table = routes::table();
-    let lists = |r: &&routes::Route| r.output.contains("torngat_api::view::List<");
+    let lists: std::collections::BTreeSet<_> = (table.calls().iter())
+        .filter(|c| c.shape.answer.contains("torngat_api::view::List<"))
+        .map(|c| (c.verb.method().to_string(), c.path))
+        .collect();
+    let lists = |r: &&routes::Route| lists.contains(&(r.verb.method().to_string(), r.path));
     let without: Vec<_> = (table.routes().iter())
         .filter(lists)
         .filter(|r| {
@@ -1243,7 +1264,7 @@ const FREEZE: &str = "/v1/platform/freezes/{id}";
 /// The kinds above are all of them: every route that changes an object (`PATCH`), and every
 /// collection a client creates one in. Not among them, as they take no object with metadata, a spec
 /// and a status: node registrations, administrator keys, join tokens, role bindings, custom roles, deny
-/// rules, tag keys, tags, freezes, the settings (`PUT`) and the exchange of a token for a session, whose
+/// rules, tag keys, tags, freezes, service accounts (`load/tests/accounts.rs`), the settings (`PUT`) and the exchange of a token for a session, whose
 /// body is a client's name; those with a `validate()` are in
 /// [`every_validate_runs_on_the_other_requests`].
 #[test]
@@ -1280,6 +1301,9 @@ fn the_kinds_checked_are_every_kind_a_client_writes() {
                 | "/v1/orgs/{org}/tagKeys/{key}/values"
                 | "/v1/orgs/{org}/tagBindings"
                 | "/v1/orgs/{org}/projects/{project}/tagBindings"
+                | "/v1/orgs/{org}/serviceAccounts"
+                | "/v1/orgs/{org}/serviceAccounts/{account}"
+                | "/v1/orgs/{org}/serviceAccounts/{account}/keys"
         ) {
             continue;
         }

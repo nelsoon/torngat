@@ -9,21 +9,24 @@ use crate::identity::Groups;
 
 /// The caller, by its `kind`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum WhoAmI {
     /// An administrator key.
     AdminKey { name: Name },
     /// A person who signed in with an identity provider of an organization, or of the platform.
     User {
-        /// `null` for a person of the platform, an operator. Never left out:
-        /// an answer without it is refused, which `Option` alone would read as `null`.
+        /// `null` for a person of the platform. Never left out.
+        ///
+        /// An answer without it is refused, which `Option` alone would read as `null`.
+        #[cfg_attr(feature = "schema", schemars(with = "crate::schema::OrNull<Name>"))]
         #[serde(deserialize_with = "Option::deserialize")]
         organization: Option<Name>,
         /// The provider's name.
         provider: Name,
         provider_uid: Uuid,
         /// The person's identifier at the provider, exactly as it gives it: what a grant to them
-        /// has as its `id` ([`crate::iam::Identity::id`]).
+        /// has as its `id`.
         subject: String,
         groups: Groups,
         /// Whether the provider names groups by a name that another group can have later, not by an
@@ -31,6 +34,7 @@ pub enum WhoAmI {
         groups_are_names: bool,
         /// The end of the session, which is that of the provider's token it was made from: the
         /// token's own, or when it is older than its provider's tokens may be, if that is sooner.
+        #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
         #[serde(with = "time::serde::rfc3339")]
         until: OffsetDateTime,
     },

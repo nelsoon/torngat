@@ -334,6 +334,13 @@ iam.tagKeys.create: changes
 iam.tagKeys.delete: changes
 iam.tagBindings.create: changes
 iam.tagBindings.delete: changes
+iam.serviceAccounts.list: deniable
+iam.serviceAccounts.create: changes
+iam.serviceAccounts.get: deniable
+iam.serviceAccounts.update: changes
+iam.serviceAccounts.delete: changes
+iam.serviceAccountKeys.create: changes
+iam.serviceAccountKeys.delete: changes
 ";
         let mut found = String::new();
         for p in Permission::ALL {

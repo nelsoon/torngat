@@ -26,6 +26,7 @@ use crate::tenancy::{
 use crate::{ApiError, AppState};
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct CreateOrganizationQuery {
     pub(crate) organization_id: String,
     pub(crate) request_id: Option<Uuid>,

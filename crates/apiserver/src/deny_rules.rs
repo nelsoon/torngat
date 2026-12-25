@@ -18,7 +18,7 @@ use torngat_api::deny::{
     CreateDenyRuleRequest, DenyPrincipal, DenyRule, DenyRuleError, DenyRuleMeta, DenyRuleState,
     DenyRuleStatus, MAX_DENY_RULES_PER_ORGANIZATION, NewDenyRuleSpec,
 };
-use torngat_api::iam::Node;
+use torngat_api::iam::{AccountOwner, Node};
 use torngat_api::tenancy::State as Life;
 use torngat_api::view::Empty;
 use torngat_api::{Etag, Name, Scope};
@@ -40,7 +40,7 @@ use crate::merge::Tagged;
 use crate::revision::{check_etag, etag};
 use crate::role_bindings::{shown_author, some_of, still_there, write_on};
 use crate::tenancy::{Body, changed, log_change, path, resolved, state_key, state_now};
-use crate::{ApiError, AppState};
+use crate::{ApiError, AppState, service_accounts};
 
 impl From<DenyRuleError> for ApiError {
     fn from(e: DenyRuleError) -> Self {
@@ -165,6 +165,7 @@ pub async fn get_deny_rule(
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct CreateDenyRuleQuery {
     deny_rule_id: String,
 }
@@ -260,13 +261,15 @@ async fn create_in(
     Err(changed(&on.of))
 }
 
-/// Gives each principal of `spec` the uid of what has its name now: the conditions that it still has.
+/// Gives each principal of `spec`, an exception too, the uid of what has its name now: the conditions
+/// that it still has, one for each, as the store takes no two on one key.
 async fn with_uids(
     st: &AppState,
     org: &Name,
     spec: &mut NewDenyRuleSpec,
 ) -> Result<Vec<Condition>, ApiError> {
     let mut providers = BTreeMap::new();
+    let mut accounts = BTreeMap::new();
     for p in spec.principals.iter_mut().chain(&mut spec.except) {
         match p {
             DenyPrincipal::User(who) | DenyPrincipal::Group(who) => {
@@ -276,16 +279,20 @@ async fn with_uids(
                 }
                 who.provider_uid = providers.get(&who.provider).map(|(uid, _)| *uid);
             }
-            // No route makes one yet (#558).
             DenyPrincipal::ServiceAccount(a) => {
                 let name = a.owner.full_name(&a.account);
-                return Err(invalid(format!("there is no service account {name}")));
+                if !accounts.contains_key(&name) {
+                    let read = service_accounts::nameable(st, org, a).await?;
+                    accounts.insert(name.clone(), read);
+                }
+                a.account_uid = accounts.get(&name).map(|(uid, _)| *uid);
             }
             DenyPrincipal::All {} | DenyPrincipal::Users {} | DenyPrincipal::ServiceAccounts {} => {
             }
         }
     }
-    Ok(providers.into_values().map(|(_, read)| read).collect())
+    let named = providers.into_values().chain(accounts.into_values());
+    Ok(named.map(|(_, read)| read).collect())
 }
 
 pub async fn delete_deny_rule(
@@ -349,6 +356,46 @@ pub(crate) async fn none_names(
     name: &Name,
     what: &str,
 ) -> Result<(), ApiError> {
+    // A provider's name is never another one's in the organization.
+    let of_it = |p: &DenyPrincipal| match p {
+        DenyPrincipal::User(who) | DenyPrincipal::Group(who) => who.provider == *name,
+        _ => false,
+    };
+    let names = format!("{what} has users or groups that deny rules name");
+    none_is_about(st, org, of_it, &names).await
+}
+
+/// Refuses the delete of the organization's own service account `name`, `what`, while a deny rule is
+/// about it: one made again under the name is another, and the rule would not hold it. By its `uid`,
+/// or by its name when its record cannot be read. An exception, and a rule that cannot be read, are as
+/// for a provider ([`none_names`]).
+///
+/// The delete and the create of a rule are both made on the organization's state key as it was read
+/// before, and put it again: whichever comes second is decided again.
+pub(crate) async fn none_names_account(
+    st: &AppState,
+    org: &Name,
+    name: &Name,
+    uid: Option<Uuid>,
+    what: &str,
+) -> Result<(), ApiError> {
+    let owner = AccountOwner::Organization { org: org.clone() };
+    let is_it = |p: &DenyPrincipal| match (p, uid) {
+        (DenyPrincipal::ServiceAccount(a), Some(_)) => a.account_uid == uid,
+        (DenyPrincipal::ServiceAccount(a), None) => a.account == *name && a.owner == owner,
+        _ => false,
+    };
+    none_is_about(st, org, is_it, &format!("deny rules name {what}")).await
+}
+
+/// Refuses while a deny rule of `org` is about a principal that `is_it`, which `names` says, or cannot
+/// be read.
+async fn none_is_about(
+    st: &AppState,
+    org: &Name,
+    is_it: impl Fn(&DenyPrincipal) -> bool,
+    names: &str,
+) -> Result<(), ApiError> {
     let most = MAX_DENY_RULES_PER_ORGANIZATION;
     let rows = st.seam.list(&rules_of(org)?, None, most + 1).await?;
     let refused = |why| Err(ApiError::FailedPrecondition(why));
@@ -364,12 +411,7 @@ pub(crate) async fn none_names(
             let rule = rule_path(org, rule);
             return refused(format!("{rule} cannot be read: delete it first"));
         };
-        // A provider's name is never another one's in the organization.
-        let of_it = |p: &DenyPrincipal| match p {
-            DenyPrincipal::User(who) | DenyPrincipal::Group(who) => who.provider == *name,
-            _ => false,
-        };
-        if read.record().spec.principals.iter().any(of_it) {
+        if read.record().spec.principals.iter().any(&is_it) {
             found.push(rule_path(org, rule));
         }
     }
@@ -377,7 +419,7 @@ pub(crate) async fn none_names(
         return Ok(());
     }
     refused(format!(
-        "{what} has users or groups that deny rules name, delete these rules first: {}",
+        "{names}, delete these rules first: {}",
         some_of(found)
     ))
 }

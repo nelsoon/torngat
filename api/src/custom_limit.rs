@@ -33,6 +33,7 @@ pub const MAX_PER_ORGANIZATION: usize = 32;
 
 /// What a custom limit is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum LimitedKind {
     Instance,
@@ -48,6 +49,7 @@ impl LimitedKind {
 
 /// When a custom limit is looked at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum LimitedMethod {
     Create,
@@ -56,6 +58,7 @@ pub enum LimitedMethod {
 
 /// A custom limit, as it is written. It is not changed: it is deleted and made again.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CustomLimit {
     pub name: Name,
@@ -166,11 +169,13 @@ pub fn validate_all<'a>(
 /// The `details` of a `400 CONSTRAINT_FAILED`: the custom limits that gave no answer for the
 /// request, which is refused for it. An administrator of the organization can delete them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ConstraintFailed {
     pub failures: Vec<Failure>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Failure {
     /// The limit's name, as in [`Violation::constraint`].
     pub constraint: String,

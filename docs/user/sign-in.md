@@ -1,6 +1,6 @@
 # Signing in
 
-**Nobody can sign in yet.** The command-line client can (`torngat login`), but the platform does not read a sign-in
+**Nobody can sign in yet.** The command-line client can (`torngat login`), but the platform does not make a session
 yet: the command ends with its refusal and keeps nothing. This page says how it works once the platform does.
 
 ## Sign in
@@ -86,7 +86,7 @@ None of these was tried with a real provider yet. What an administrator register
 |---|---|
 | See who the platform takes you for, and until when | `torngat whoami` |
 | Choose a session, when you have several | `--session NAME`, or `TORNGAT_SESSION=NAME` |
-| Remove a session from this machine | `torngat logout` |
+| Sign out: end the session and remove it from this machine | `torngat logout` |
 
 - Without `--session`, the client uses a key file if there is one (`--key-file`, or `~/.config/torngat/admin.pem`), else
   the one session there is. If you give both a session and a key file, an option goes before a variable; two options, or
@@ -101,13 +101,19 @@ None of these was tried with a real provider yet. What an administrator register
 
 ## How long it lasts
 
-The platform decides until when it takes your sign-in, often sooner than your identity provider would. The client renews
-the session by itself a minute before, if your provider gave it what it needs for that. When it cannot, the command
-says why and asks you to sign in again.
+When you sign in, the platform gives the client a session of its own. It lasts as long as your identity provider's sign-in
+token would, or less: from a few minutes to some hours, as your administrators set it. The client renews it by itself a minute
+before its end, if your provider gave it what it needs for that. When it cannot, the command says why and asks you to
+sign in again.
 
-- The client compares that time with this machine's clock: keep the clock right. One that is ahead makes the client renew
-  the session at every command, and it tells you so.
-- If the machine stops at the very moment the session is renewed, the session can be lost: sign in again.
+- If a command is stopped, or the connection to your provider is cut, at the very moment the session is renewed, the client does not
+  try again: some providers would end your whole sign-in. The session works to its end; then sign in again.
+- While the platform is too busy to make the next session, the client uses the one it has, or tries for up to 30 seconds when that has
+  ended. It then says `try again later`: you do not have to sign in again.
+- When your organization has as many sessions as it can, the client shows what the platform says and does not try again: sign out where you do
+  not need a session, or ask your administrator.
+- When the session's file cannot be written (a full disk), the command goes on with a note. The note says so if you will have to sign in again.
+- After an update of the client that says that the session's file `has format 1`, sign in again.
 
 ## The session's file
 
@@ -117,6 +123,10 @@ it, send it or put it in a backup that others can read.
 - The client makes it readable by you alone, and refuses a file or a folder that others can open. If it does, somebody
   may have read it: run `torngat logout`, set the modes the message names (`chmod 700 ~/.config/torngat/sessions`) and
   sign in again.
-- `torngat logout` removes the file and does not tell your identity provider. If somebody may have a copy, end the
-  session at the provider too, or ask your administrator to make everybody sign in again.
+- `torngat logout` removes the file and ends the session at the platform. If it cannot reach the platform, the file is removed all
+  the same, and the command says for how many minutes a copy of it would still work. It also ends with an error when it could not read the file: the session
+  may then still work.
+- A new sign-in in place of a session ends the old one too.
+- `torngat logout` does not tell your identity provider. **If somebody may have a copy of the file, end the sign-in at the provider too**:
+  a copy can be used to renew the session until then.
 - The empty file `NAME.lock` beside it stays: it keeps two commands from renewing the session at the same time.

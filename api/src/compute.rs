@@ -12,6 +12,7 @@ use crate::meta::Object;
 pub type Instance = Object<InstanceSpec, InstanceStatus>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
     LiveMigratable,
@@ -25,6 +26,7 @@ pub enum Capability {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum PowerState {
     #[default]
@@ -40,6 +42,7 @@ pub const MAX_DISKS: usize = 16;
 
 /// The instance's own disk, made with it: the volume `<instance>-boot`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct BootDisk {
     pub volume_type: crate::Name,
     pub size_gib: u64,
@@ -53,6 +56,7 @@ pub struct BootDisk {
 
 /// An image of the instance's project, or of the platform.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ImageRef {
     pub name: crate::Name,
     /// The platform's image of that name, not the project's.
@@ -74,11 +78,13 @@ impl ImageRef {
 /// An existing volume of the same project, attached as a data disk. It is never deleted with the
 /// instance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DiskRef {
     pub volume: crate::Name,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InstanceSpec {
     pub vcpus: u32,
     pub memory_mib: u64,
@@ -248,6 +254,7 @@ impl InstanceSpec {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum InstancePhase {
     #[default]
@@ -264,6 +271,7 @@ pub enum InstancePhase {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum Runtime {
     Qemu,
@@ -271,6 +279,7 @@ pub enum Runtime {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct InstanceStatus {
     #[serde(default)]
     pub phase: InstancePhase,

@@ -36,6 +36,7 @@ impl From<ImageError> for ApiError {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct CreateImageQuery {
     image_id: String,
 }

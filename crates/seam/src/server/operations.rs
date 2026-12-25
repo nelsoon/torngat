@@ -337,6 +337,18 @@ impl v1::operations_server::Operations for Ops {
         .await
     }
 
+    async fn scheduler_state(
+        &self,
+        r: Request<v1::SchedulerStateRequest>,
+    ) -> Result<Response<v1::SchedulerStateAnswer>, Status> {
+        self.op(
+            r,
+            |_| Ok(()),
+            |seam, ()| async move { seam.scheduler_state().await.to_wire() },
+        )
+        .await
+    }
+
     type BackupMakeStream = Parts;
 
     async fn backup_make(&self, r: Request<v1::BackupRequest>) -> Result<Response<Parts>, Status> {

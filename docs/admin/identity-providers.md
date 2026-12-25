@@ -70,6 +70,8 @@ application. The browser comes back to a port of the person's own machine. In th
   first, or the second with `--redirect-host localhost`, and any free port. Where the provider compares the port, register
   a few, as `http://127.0.0.1:8250`, and tell people to give them with `--redirect-port`.
 - To let sessions be renewed, allow refresh tokens. Many providers give one only for the scope `offline_access`.
+- A session at the platform ends when the provider's ID token would, and the client renews it by itself: ID tokens of 30 minutes to a few
+  hours are a good choice. Each renewal asks the provider for a new one.
 
 | | At the provider |
 |---|---|

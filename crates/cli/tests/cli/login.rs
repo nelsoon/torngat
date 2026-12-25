@@ -331,12 +331,12 @@ async fn a_person_signs_in_in_a_browser() {
     let mode = std::fs::metadata(s.path("")).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o700);
     let kept = s.kept();
-    let mut whole = s.session(&token, None);
+    let mut whole = s.session(&session_token(1), ahead(0));
     whole["issuer"] = json!(s.issuer());
     whole["refresh"]["scopes"] = json!(["openid", "offline_access"]);
     whole["until"] = kept["until"].clone();
     assert_eq!(kept, whole);
-    assert_eq!(s.sent().len(), 1);
+    assert_eq!(s.sent(), [(EXCHANGE.to_owned(), token, false)]);
     // The session is used as it is.
     let o = s.run(&["whoami"]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
@@ -434,7 +434,7 @@ async fn a_refused_sign_in_keeps_nothing() {
     assert!(!s.path("acme.json").exists());
 
     // A session that was there stays as it was.
-    let session = s.session(&s.token("1", "https://idp.test"), Some(ahead(3600)));
+    let session = s.session(&session_token(0), ahead(3600));
     s.keep(&session);
     let l = s.login(&[]);
     l.visit(&l.answer("error=access_denied"));
@@ -454,8 +454,9 @@ async fn a_session_is_not_replaced_by_another_person_s() {
     // Bob of the same provider; and the one that another provider calls ada too.
     let mut session = Value::Null;
     for (subject, issuer) in [("bob", s.issuer()), ("ada", "https://idp.test".to_owned())] {
-        session = s.session(&s.token_of(subject, "1", &issuer), Some(ahead(3600)));
+        session = s.session(&session_token(0), ahead(3600));
         session["issuer"] = json!(issuer);
+        session["subject"] = json!(subject);
         s.keep(&session);
         let l = s.login(&[]);
         s.signs_in(&l, &json!({}));
@@ -465,6 +466,7 @@ async fn a_session_is_not_replaced_by_another_person_s() {
         assert!(o.stderr.contains("of another person"), "{}", o.stderr);
         assert!(o.stderr.contains("--session acme logout"), "{}", o.stderr);
         assert_eq!(s.kept(), session);
+        assert_eq!(s.sent(), []);
     }
 
     let l = s.login(&["--session", "mine"]);
@@ -474,6 +476,36 @@ async fn a_session_is_not_replaced_by_another_person_s() {
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert!(s.path("mine.json").exists());
     assert_eq!(s.kept(), session);
+}
+
+/// A new sign-in in place of one's own session: that one is ended, also from a file that others could
+/// open. The API may be busy first, and may fail to end it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_sign_in_ends_the_session_it_replaces() {
+    let s = Signed::unsigned().await;
+    let mut session = s.session(&session_token(0), ahead(3600));
+    session["issuer"] = json!(s.issuer());
+    for (n, mode, fails) in [(1, 0o600, false), (2, 0o644, false), (3, 0o600, true)] {
+        s.keep(&session);
+        std::fs::set_permissions(s.path("acme.json"), Permissions::from_mode(mode)).unwrap();
+        s.state().ends_none = fails;
+        s.state().not_yet = [(503, Some("1"))].into();
+        s.state().forms.clear();
+        let l = s.login(&[]);
+        let id = s.signs_in(&l, &json!({}));
+        l.succeed();
+        let o = l.end();
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(o.stderr.contains("did not end"), fails, "{}", o.stderr);
+        // What the API writes does not drive the terminal, nor look like a line of the client's.
+        assert_eq!(o.stderr.contains("^[[2J signed out"), fails, "{}", o.stderr);
+        assert!(!o.stderr.contains('\u{1b}'), "{}", o.stderr);
+        assert_eq!(s.kept()["token"], session_token(n));
+        let exchange = (EXCHANGE.to_owned(), id, false);
+        let end = (END.to_owned(), session_token(0), false);
+        assert_eq!(s.sent(), [exchange.clone(), exchange, end]);
+        assert_eq!(s.state().forms.len(), 1);
+    }
 }
 
 /// RFC 9207: a provider that says that it names itself in its answers must do so.
@@ -665,7 +697,7 @@ async fn login_stops_at_a_document_or_a_session_that_is_not_ours() {
         ("organization", "other", "of the organization other"),
         ("ca", &other, "of another cluster"),
     ] {
-        let mut session = s.session("eyJ", None);
+        let mut session = s.session(&session_token(0), ahead(3600));
         session[field] = json!(value);
         s.keep(&session);
         refused(why).await;
@@ -684,17 +716,17 @@ async fn login_stops_at_a_document_or_a_session_that_is_not_ours() {
     // One that cannot be read is replaced.
     s.keep(&json!("damaged"));
     let l = s.login(&[]);
-    let token = s.signs_in(&l, &json!({}));
+    s.signs_in(&l, &json!({}));
     l.succeed();
     assert_eq!(l.end().code, 0);
-    assert_eq!(s.kept()["token"], token);
+    assert_eq!(s.kept()["token"], session_token(1));
 }
 
 /// The renewal's answer comes after the sign-in's: it must not take the new session's place.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sign_in_waits_for_a_renewal_and_replaces_it() {
     let s = Signed::unsigned().await;
-    let mut session = s.session(&s.token("1", &s.issuer()), Some(ahead(-5)));
+    let mut session = s.session(&session_token(0), ahead(-5));
     session["issuer"] = json!(s.issuer());
     s.keep(&session);
     let renewed = s.token("2", &s.issuer());
@@ -707,18 +739,18 @@ async fn a_sign_in_waits_for_a_renewal_and_replaces_it() {
     let sign_in = async {
         until(|| !s.state().forms.is_empty()).await;
         let mut l = s.login(&[]);
-        let token = s.signs_in(&l, &json!({}));
+        s.signs_in(&l, &json!({}));
         l.succeed();
         while !has_lock(l.child.id()) && l.child.try_wait().unwrap().is_none() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         s.state().hold = false;
-        (l.end(), token)
+        l.end()
     };
-    let (_, (o, token)) = tokio::join!(s.run(&["whoami"]), sign_in);
+    let (_, o) = tokio::join!(s.run(&["whoami"]), sign_in);
     assert_eq!(o.code, 0, "{}", o.stderr);
     let kept = s.kept();
-    assert_eq!(kept["token"], token);
+    assert_eq!(kept["token"], session_token(2));
     assert_eq!(kept["refresh"]["token"], REFRESH);
 }
 
@@ -964,7 +996,7 @@ async fn a_login_file_cannot_replace_the_ca() {
     );
     s.keeps_nothing();
 
-    let mut session = s.session(&s.token("1", &s.issuer()), Some(ahead(3600)));
+    let mut session = s.session(&session_token(0), ahead(3600));
     session["issuer"] = json!(s.issuer());
     session["ca"] = json!(kept_ca(&other));
     s.keep(&session);
@@ -986,7 +1018,7 @@ async fn a_login_file_cannot_replace_the_ca() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_that_a_login_file_cannot_replace_ends_it_before_anything() {
     let s = Signed::unsigned().await;
-    let session = s.session(&s.token("1", "https://idp.test"), Some(ahead(3600)));
+    let session = s.session(&session_token(0), ahead(3600));
     s.keep(&session);
     let listen = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = |l: &std::net::TcpListener| format!("https://{}", l.local_addr().unwrap());
@@ -1026,7 +1058,8 @@ async fn a_new_ca_takes_one_confirmed_sign_in() {
     let s = Signed::unsigned().await;
     let old = torngat_pki::Ca::generate().unwrap();
     for (subject, code) in [("bob", 1), ("ada", 0)] {
-        let mut session = s.session(&s.token_of(subject, "1", &s.issuer()), Some(ahead(3600)));
+        let mut session = s.session(&session_token(0), ahead(3600));
+        session["subject"] = json!(subject);
         session["issuer"] = json!(s.issuer());
         session["ca"] = json!(kept_ca(&old));
         session["apis"] = json!(["https://192.0.2.1:8443"]);

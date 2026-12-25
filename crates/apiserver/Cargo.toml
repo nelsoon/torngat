@@ -11,10 +11,18 @@ publish = false
 [features]
 # `testing`: a store and an `AppState` for tests of this crate and of its clients.
 test-util = ["torngat-store/test-util", "torngat-seam/test-util"]
+# `describe`: the API's description, made from the route table (#562). For tests and for the example
+# that writes `api/openapi/`: never in a release build.
+describe = ["dep:schemars", "torngat-api/schema"]
+
+[[example]]
+name = "describe"
+required-features = ["describe"]
 
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio", "ws"] }
 base64 = "0.23"
+schemars = { version = "=1.2.3", optional = true, features = ["uuid1"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2 = "0.11"

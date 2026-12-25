@@ -66,6 +66,14 @@ fails a test. A handler makes the view from the stored object at its end (`Show`
 request to every one of these routes, on stored objects with every field set, and holds the answers,
 the pages and the errors against the pinned lists (`answer/tests/mod.rs`): a new route needs its request there.
 
+The route table also knows the types of each call, read from the handler in the same way
+(`crates/apiserver/src/shape.rs`): its query, its body and its answer. Only a type named there as one of the API's
+is known, and free JSON is not, so a handler that takes or answers it does not compile into the table. A change
+(`merge::Update`) names the type of its spec, and keeps the spec as it was sent until it is merged and read by that type. A custom method
+that shares a path (`POST {node}:<method>`) is a call of its own with a handler of its own; the table's code picks it by
+the suffix. The API's description will be written from these. The body of every error is
+`torngat_api::error::ErrorBody`, and `ApiError::kinds` is the table of the errors there are, with their HTTP status.
+
 What the platform has for every tenant is read in the catalog of an organization,
 `GET /v1/orgs/{org}/catalog/{images,volumeTypes,networks}` (`crates/apiserver/src/catalog.rs`), by whoever may read the
 organization (`tenancy.organizations.get`, in every predefined role of a tenant), and is the same in each.
@@ -80,6 +88,21 @@ The operator reads where every project's objects are with
 not the stored objects: nothing a customer wrote is in it but the names. A request with a filter reads
 at most 10,000 objects and then answers what it found, so a page can be short, or empty, with a
 token: only a page without one is the last.
+
+**The API's description** (#562; `api/openapi/`): OpenAPI 3.1, one document for the customers' API
+and one for the operators', each with its side's routes and only the types they reach.
+`crates/apiserver/src/describe.rs` makes them from the route table (path, who may call, scope, the
+types a handler takes and answers) and the errors' table, with the feature `describe`, which no release
+build has; a test compares them with the committed files. What is sent is described as strictly as
+the server reads it, what is answered open: a later release may add a field, a value or a kind. A
+type that differs has two schemas, the one that is sent named `...Input`. Every sentence in the files is
+of `api/` (Apache-2.0): the first paragraph of a type's or a field's doc comment, which is
+written for the public, or a text in `api/src/describe.rs`. Nothing serves the files yet.
+
+The types of `api/` say what they are as JSON Schema 2020-12: `schemars::JsonSchema`, only with the feature `schema` of
+`torngat-api`, which no release build has (`scripts/test-no-schemas.sh`). Most schemas are derived
+from the attributes `serde` uses; those of the types read by code of our own, and of the enums that
+read a value they do not know, are in `api/src/schema.rs`. See docs/TESTING.md.
 
 **Organizations and projects** (`crates/apiserver/src/tenancy.rs`, types in `api/src/tenancy.rs`; #555, being built: made,
 read, changed and deleted; no folder yet). Four names are reserved, refused by the function that writes an
@@ -807,7 +830,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   permissions; the roles there are (`Catalogue`: `viewer`, `editor`, `admin`, `auditor` on an
   organization, a folder or a project; `platform.viewer`, `platform.admin` on the platform) are a
   value given to each decision, so that customers' own roles are more entries of it. A role
-  binding (`api/src/iam.rs`; people say *grant*) gives one role to one user or group on one node,
+  binding (`api/src/iam.rs`; people say *grant*) gives one role to one user, group or service account on one node,
   and reaches everything below that node. As stored (`iam/<the node's path>/bindings/<id>`, `BindingRecord` in
   `crates/iam/src/grant.rs`) it has a format of its own, version 1, at most 1,536 bytes beside its condition, which has
   its own 8 KiB, so that the most there can be for one decision fit in one read; the types of the request and the answer are apart from it. `decide` is given the catalogue, the facts the gate read
@@ -816,8 +839,10 @@ Only the API writes a type's record; the controller's passes read it, whether it
   roles would have, for the caller; or that it cannot decide, which is never an allow. A stored
   binding that is damaged, or names a role not known, gives nothing and is passed over (`damaged`
   names it for the log), as a binding only ever gives. The order is
-  fixed: what refuses everyone, the organization's deny rules, the credential's own ceiling (the
-  first and the third empty for now), the administrator's key, grants, else refused. `may_give` says whether someone holds all of a role they want to
+  fixed: what refuses everyone (nothing for now), the organization's deny rules, the credential's own ceiling, the
+  administrator's key, grants, else refused. The ceiling has one rule: `WITHHELD_FROM_ACCOUNTS`, what no service account
+  has whatever its role, `iam.serviceAccountKeys.create` alone. So an account that is `admin` adds no key, and gives
+  `admin` to nobody, as it does not hold all of it. `may_give` says whether someone holds all of a role they want to
   give, and `standing` why a stored grant gives nothing.
 
   A **deny rule** (`api/src/deny.rs`, `crates/iam/src/deny.rs`; #560) says what an organization's callers may not do in it, whatever their roles give. It is on the organization or
@@ -835,21 +860,25 @@ Only the API writes a type's record; the controller's passes read it, whether it
   `DENY_RULES_UNREADABLE`.
 
   Rules are made, listed, read and deleted at `/v1/orgs/{org}/denyRules` (`crates/apiserver/src/deny_rules.rs`), those on a
-  project too: a permission on the project alone does not do. None is changed. The server puts the uid of the node and of each
-  provider in what is stored. Every write is made on the revision of the organization's state key, read before the rules, and puts
+  project too: a permission on the project alone does not do. None is changed. The server puts the uid of the node, of each
+  provider and of each service account in what is stored. Every write is made on the revision of the organization's state key, read before the rules, and puts
   that key again as it is: so the bound of 32 is exact, and what was decided before is decided again. An identity provider that a
-  rule is about is not deleted (`none_names`); one that only an exception names is. The rules on a project that is deleted stay, as
+  rule is about is not deleted (`none_names`), nor is a service account (`none_names_account`); one that only an exception
+  names is. The rules on a project that is deleted stay, as
   `node_gone`, and hold nothing.
 
   The **role bindings of an organization and of a project** (`crates/apiserver/src/role_bindings.rs`) are
   created, listed, read and deleted at `/v1/orgs/{org}/roleBindings` and
   `/v1/orgs/{org}/projects/{project}/roleBindings`; the platform's have no route yet. None is changed. A create
-  names the identity provider, and the server sets its uid. It asks two things of its caller, in one
-  decision: `iam.roleBindings.create`, and that they hold every permission of the role there
-  (`Authorized::giving`). Each write is made on the revision of the node's state key, read before the
-  node's role bindings and the organization's providers, and puts that key again; a create also on the provider's
-  revision. So the bound of 256, the refusal of a second one that gives the same, and that of removing the
-  last `admin` of an organization hold when requests come at once. One is removed while its project is `deleting`
+  names the identity provider, or the service account with its owner, and the server sets its uid. It
+  asks two things of its caller, in one decision: `iam.roleBindings.create`, and that they hold every
+  permission of the role there (`Authorized::giving`). Each write is made on the revision of the node's state key, read before the
+  node's role bindings and the organization's providers, and puts that key again; a create also
+  on the revision of the provider or the account, read in the same view. Only the accounts that are named are
+  read, by key, as all that there can be would not fit in one read; for an answer's `status`, a policy's too, after the
+  role bindings. An account is the organization's own (a project's cannot be recorded yet), and can be disabled; the role binding of one that was deleted stays, with the reason
+  `account_gone`, until it is removed. So the bound of 256, the refusal of a second one that gives the
+  same, and that of removing the last `admin` of an organization hold when requests come at once. One is removed while its project is `deleting`
   too, and the delete goes on after it.
 
   `GET .../policy` answers all that counts on an organization or a project in one list: its own role bindings
@@ -885,6 +914,20 @@ Only the API writes a type's record; the controller's passes read it, whether it
 
   `GET /v1/roles` and `GET /v1/roles/{role}` (`crates/apiserver/src/roles.rs`) answer the predefined roles from
   the catalogue, the same for every caller; nothing is read.
+
+  An organization's **service accounts** (`crates/apiserver/src/service_accounts.rs`, #558) are made, listed, read,
+  disabled and deleted at `/v1/orgs/{org}/serviceAccounts`, and their keys added and removed under
+  `.../{account}/keys`. **A recorded key opens nothing yet**: the gate does not look for one. An account can be given
+  roles before that. A key is recorded by the fingerprint of its public half alone. Stored in `iam`, each value
+  with its version (`crates/iam/src/account.rs`): the account (`orgs/<org>/serviceaccounts/<name>`), each key under
+  its fingerprint (`orgs/<org>/accountkeys/<fingerprint>`, its 64 hex digits in two halves:
+  whose it is, by the uid of the account and of the organization (`organization_uid`), its end, and whether the
+  account is disabled), and how many there are (`orgs/<org>/accountkeycount`).
+  Every write is one transaction on the organization's state key, active, and puts it again; a key's record is
+  written only with its account's. So the limits are exact: 256 accounts and 2,048 keys an organization, 2 keys an
+  account, ended ones among them. An account whose record cannot be read is listed as `unreadable`, and takes no
+  change but its delete, which finds its keys by its name in their records. A `DELETE` of an account or of a key takes
+  the account's etag. The delete of an organization removes all of it.
 
   A **custom role** (`crates/iam/src/custom.rs`) is made by an organization, or by the platform's
   operators, for itself (no route makes one of the platform's yet). It is told from a predefined role by its owner, a
@@ -1278,15 +1321,16 @@ instance's link cleared (one transaction).
   (`status.keys_time`) unless the provider is left disabled; `ProviderKeys` holds keys for one generation only.
   `disabled` is changed by `POST .../{provider}:disable`, on whatever the provider is by then, and `:enable`, with the
   etag read; a `PATCH` that changes it is refused.
-- A person's session at the CLI (`crates/cli/src/session.rs`): a file with the ID
-  token, until when the API takes it (`whoami` says so), the refresh token and the fingerprint of the
+- A person's session at the CLI (`crates/cli/src/session.rs`): a file (format 2) with the token of a session that the
+  API made, until when it lasts, the `sub` of who signed in, the refresh token and the
   cluster's CA (another cluster's API gets nothing). `Client::fetch` reads the
-  file for each request, renews the token a minute before that time, or once in a command after a `401`, under a lock
-  on `<name>.lock`, and sends it with no client certificate. `issuer.rs` is the client for the provider's
+  file for each request and sends the session's token with no client certificate. A minute before the end, or once in a
+  command after a `401`, it renews under a lock on `<name>.lock`: a new ID token from the provider, handed to
+  `POST /v1/orgs/{org}/sessions` for a new session, and the old one is ended (`DELETE .../sessions/current`). `issuer.rs` is the client for the provider's
   documents and token endpoint: the system's certificate authorities or one given, and private addresses
   and any port too, unlike `crates/fetch`, of which it uses the TLS setup and roots.
   `torngat login` (`login.rs`) makes a session: discovery, the browser, a listener on loopback for its
-  answer, the code exchanged, the ID token checked by `torngat_oidc` and its nonce, `whoami`, the file.
+  answer, the code exchanged, the ID token checked by `torngat_oidc` and its nonce, the exchange for a session, the file.
 - The platform's identity providers, those that operators will sign in through (`/v1/platform/identityProviders`,
   on the operators' side only; `crates/apiserver/src/platform/identity_providers.rs`): the same records, rules and code, for
   another `Owner`, at `iam/platform/providers/<name>`, `iam/gone/platform/providers/<name>` and
@@ -1798,7 +1842,7 @@ of S2-3a-1, the join's five of S2-3a-2, a voter's `Server.Certificate` (Q364 c),
 `Volume.Key` (S2-3b), and the six on member records, `AdminKeys.Replace` and `Level.Hold`
 (S2-3c) through it. Since S2-3c the handle gives the store to nothing: no method of `Seam`
 answers the store or Raft. The seam's contract exists since S2-5a
-(`crates/proto/proto/seam.proto`, protocol 15 since #571 (12 to 14 are #556 R3-5e's), with this member's peer address in `Describe`; its conversions are in
+(`crates/proto/proto/seam.proto`, protocol 16 since #571 (12 to 14 are #556 R3-5e's), with this member's peer address in `Describe`; its conversions are in
 `torngat_seam::wire`), and since S2-5b a server and a client of its store calls, since S2-5c of
 its operations and `Backup.Make`, since S2-5d of the eight of S2-3c (`torngat_seam::server`,
 `torngat_seam::client`); since S2-6d the controller program runs the server, and since S2-6e
@@ -1994,9 +2038,15 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   program's own; the controller program makes the relay and gives it to its server,
   `Server::with_relay`, and to its boot proof); and `Serving.State`, a stream on which the
   serving program says whether it serves, `false` once it ends in any way (`Server::serving`).
-  Neither call is bound by the 30 s of a call (the server answers the head at once and a task
-  holds the call), and the server sends HTTP/2 keepalives, so a serving program that hangs ends
-  both. A member without the CA answers `Server.Certificate`'s
+  Since protocol 16 (#571) the scheduling socket has one of the kind too, and the serving socket
+  not: on `Scheduling.State` the scheduling program says its scheduler's state, the controller
+  program keeps the last in memory (`SchedulerSays`, one given to the handles of its sockets with
+  `Seam::with_scheduler_says`), and `Seam::scheduler_state` answers it to the operators' API and the
+  serving program, or that no scheduling program has run for 5 s, since when. No program says or
+  asks it yet: `status.scheduler` still comes from the liveness stream.
+  None of these calls is bound by the 30 s of a call (the server answers the head at once and a task
+  holds the call), and the server sends HTTP/2 keepalives, so a program that hangs ends its
+  calls. A member without the CA answers `Server.Certificate`'s
   role `platform` by asking its leader (`torngat_seam::FromLeader`) and refuses the others; across the
   socket the client always asks the server. `Server::new` refuses a handle of the second form.
   Zero counts and times mean what they mean to the store in

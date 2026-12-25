@@ -1,26 +1,28 @@
 //! What a route answers, read from its handler's type: a type a tenant may read, or a stored
 //! object, which is the operator's.
 //!
-//! [`crate::routes`] takes a handler only if its answer says which ([`Answers`]), and keeps it in
+//! [`crate::routes`] takes a handler only if its answer says which ([`crate::shape::Typed`]), and keeps it in
 //! the table ([`crate::routes::Route::answer`]). A tenant's route answers through [`Show`], which
 //! holds nothing but a type `torngat_api` lets a tenant read ([`Shown`]).
 
-use std::future::Future;
+use std::any::type_name;
 
 use axum::Json;
+use axum::http::header::CACHE_CONTROL;
 use axum::response::{IntoResponse, Response};
+use serde::Serialize;
 use torngat_api::Object;
 use torngat_api::view::{List, Shown, View};
 
 use crate::ApiError;
-use crate::query::Takes;
+use crate::shape::{BYTES, Described, Form, Wire};
 
 /// What a route's answer may hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Answer {
     /// Only what a tenant may read ([`Show`]).
     Shown,
-    /// What a guest wrote on its console ([`Stream`]).
+    /// What a guest wrote on its console ([`Stream`], [`Upgrade`]).
     Stream,
     /// Anything, a stored object too.
     Whole,
@@ -61,101 +63,115 @@ where
     }
 }
 
-/// An instance's console, or its output: the guest's bytes, as they are.
+/// An instance's console output: the guest's bytes, as they are.
 #[derive(Debug)]
 pub struct Stream(pub Response);
 
-impl IntoResponse for Stream {
+/// An instance's console as a session: `101`, then the guest's bytes and what is typed.
+#[derive(Debug)]
+pub struct Upgrade(pub Response);
+
+/// The operators' answer that is not JSON (the backup): bytes, with the headers that describe them.
+#[derive(Debug)]
+pub struct Bytes(pub Response);
+
+/// An answer that holds a secret shown this once (a token): never cached.
+#[derive(Debug)]
+pub struct Once<T>(pub T);
+
+impl<T: Serialize> IntoResponse for Once<T> {
     fn into_response(self) -> Response {
-        self.0
+        ([(CACHE_CONTROL, "no-store")], Json(self.0)).into_response()
     }
 }
 
-/// A type that a handler answers, or the output of a handler.
+/// A type that a handler answers, or the output of a handler. Not axum's `Response`, which says
+/// nothing of what it holds.
 pub trait Answered {
     const ANSWER: Answer;
+    const FORM: Form;
+
+    /// Writes the schema of the type that is sent as JSON.
+    #[cfg(feature = "describe")]
+    const SCHEMA: Option<crate::describe::Write> = None;
+
+    /// The status of the answer.
+    #[cfg(feature = "describe")]
+    const STATUS: &'static str = "200";
+
+    /// The type that is sent as JSON, by its full name; [`BYTES`] for another form.
+    fn holds() -> &'static str;
 }
 
-impl<T: Shown> Answered for Show<T> {
+impl<T: Shown + Described> Answered for Show<T> {
     const ANSWER: Answer = Answer::Shown;
+    const FORM: Form = Form::Json;
+    #[cfg(feature = "describe")]
+    const SCHEMA: Option<crate::describe::Write> = Some(|g| g.subschema_for::<T>());
+
+    fn holds() -> &'static str {
+        type_name::<T>()
+    }
 }
 
-impl Answered for Stream {
-    const ANSWER: Answer = Answer::Stream;
-}
-
-impl<T> Answered for Json<T> {
+impl<T: Wire> Answered for Json<T> {
     const ANSWER: Answer = Answer::Whole;
+    const FORM: Form = Form::Json;
+    #[cfg(feature = "describe")]
+    const SCHEMA: Option<crate::describe::Write> = Some(|g| g.subschema_for::<T>());
+
+    fn holds() -> &'static str {
+        type_name::<T>()
+    }
 }
 
-/// It may hold anything.
-impl Answered for Response {
+impl<T: Wire> Answered for Once<T> {
     const ANSWER: Answer = Answer::Whole;
-}
+    const FORM: Form = Form::Json;
+    #[cfg(feature = "describe")]
+    const SCHEMA: Option<crate::describe::Write> = Some(|g| g.subschema_for::<T>());
 
-impl<T: Answered> Answered for Result<T, ApiError> {
-    const ANSWER: Answer = T::ANSWER;
-}
-
-/// A handler whose answer is known. `T` is what axum's `Handler` takes for the same function: what
-/// it extracts.
-pub trait Answers<T> {
-    const ANSWER: Answer;
-    /// The parameters of the query that it reads: of the first of its parts that reads one.
-    fn query() -> &'static [&'static str];
-    /// Whether the type that it reads its query as refuses every other parameter itself.
-    fn refuses_others() -> bool;
-    /// The type of what it answers, by its full path.
-    fn output() -> &'static str;
-}
-
-/// Without an extractor.
-impl<F, Fut> Answers<((),)> for F
-where
-    F: FnOnce() -> Fut,
-    Fut: Future<Output: Answered>,
-{
-    const ANSWER: Answer = Fut::Output::ANSWER;
-    fn query() -> &'static [&'static str] {
-        &[]
-    }
-    fn refuses_others() -> bool {
-        false
-    }
-    fn output() -> &'static str {
-        std::any::type_name::<Fut::Output>()
+    fn holds() -> &'static str {
+        type_name::<T>()
     }
 }
 
-macro_rules! answers {
-    ($($t:ident)+) => {
-        impl<F, Fut, M, $($t),+> Answers<(M, $($t,)+)> for F
-        where
-            F: FnOnce($($t),+) -> Fut,
-            Fut: Future<Output: Answered>,
-            $($t: Takes),+
-        {
-            const ANSWER: Answer = Fut::Output::ANSWER;
-            fn query() -> &'static [&'static str] {
-                let each = [$($t::parameters()),+];
-                each.into_iter().find(|names| !names.is_empty()).unwrap_or_default()
+/// An answer that holds its response, made by its handler.
+macro_rules! not_json {
+    ($t:ident, $answer:ident, $form:ident) => {
+        impl IntoResponse for $t {
+            fn into_response(self) -> Response {
+                self.0
             }
-            fn refuses_others() -> bool {
-                [$($t::refuses_others()),+].contains(&true)
-            }
-            fn output() -> &'static str {
-                std::any::type_name::<Fut::Output>()
+        }
+
+        impl Answered for $t {
+            const ANSWER: Answer = Answer::$answer;
+            const FORM: Form = Form::$form;
+
+            fn holds() -> &'static str {
+                BYTES
             }
         }
     };
 }
 
-answers!(A);
-answers!(A B);
-answers!(A B C);
-answers!(A B C D);
-answers!(A B C D E);
-answers!(A B C D E G);
+not_json!(Stream, Stream, Bytes);
+not_json!(Upgrade, Stream, Upgrade);
+not_json!(Bytes, Whole, Bytes);
+
+impl<T: Answered> Answered for Result<T, ApiError> {
+    const ANSWER: Answer = T::ANSWER;
+    const FORM: Form = T::FORM;
+    #[cfg(feature = "describe")]
+    const SCHEMA: Option<crate::describe::Write> = T::SCHEMA;
+    #[cfg(feature = "describe")]
+    const STATUS: &'static str = T::STATUS;
+
+    fn holds() -> &'static str {
+        T::holds()
+    }
+}
 
 #[cfg(all(test, feature = "test-util"))]
 mod tests;

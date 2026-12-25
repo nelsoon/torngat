@@ -24,6 +24,7 @@ mod customers_write;
 pub(crate) mod members;
 mod organization_state;
 mod project_end;
+mod scheduler_state;
 mod scheduling;
 
 /// Where an operation is stored, a format at rest: under its project's names, or the platform. Its

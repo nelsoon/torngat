@@ -47,7 +47,9 @@ use crate::codec::BoundedDecoder;
 /// `Members.MakeController` (#556 R3-5e).
 /// 15: `Uid.New`, the uids of what the customers' API makes, and the failure of a create that says
 /// another (#571).
-pub const SEAM_PROTOCOL: u32 = 15;
+/// 16: the scheduler's state, said by the scheduling program on a stream of its socket and asked by
+/// the operators' API and the serving program (#571 AS-3).
+pub const SEAM_PROTOCOL: u32 = 16;
 
 /// The metadata key every seam call carries [`SEAM_PROTOCOL`] in, as decimal text.
 pub const SEAM_PROTOCOL_HEADER: &str = "torngat-seam-protocol";
@@ -210,6 +212,8 @@ bounds! {
     UidNewRequest => FRAME,
     RelayAnswer => MAX_RELAY_ANSWER_BYTES,
     ServingState => FRAME,
+    SchedulerState => FRAME,
+    SchedulerStateRequest => FRAME,
     // Answers.
     Description => FRAME,
     GetAnswer => MAX_STORED_BYTES + FRAME,
@@ -240,6 +244,7 @@ bounds! {
     UidNewAnswer => FRAME,
     RelayRequest => FRAME,
     StateAnswer => FRAME,
+    SchedulerStateAnswer => FRAME,
 }
 
 /// prost's codec, with [`max_bytes`] checked before decoding: the codec of the seam's services.

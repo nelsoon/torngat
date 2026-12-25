@@ -74,10 +74,7 @@ pub(crate) async fn admin_keys(c: &Client) -> Result<Vec<AdminKeyEntry>, http::A
     let body = c.request("GET", ADMIN_KEYS, None).await?;
     serde_json::from_slice::<AdminKeyList>(&body)
         .map(|l| l.keys)
-        .map_err(|e| http::ApiError {
-            status: 0,
-            text: format!("the answer is not a key list: {e}"),
-        })
+        .map_err(|e| http::local(format!("the answer is not a key list: {e}")))
 }
 
 pub(crate) const ADMIN_KEYS: &str = "/v1/platform/adminKeys";

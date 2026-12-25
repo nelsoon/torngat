@@ -26,10 +26,15 @@ pub const CONSISTENCY: &str = "consistency";
 /// The name of the query parameter that asks for a state at least as new as a revision token.
 pub const MIN_REVISION: &str = "min_revision";
 
+/// How a read is served.
+///
 /// What a client may ask of a read with [`CONSISTENCY`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum Consistency {
+    /// From the newest state, never from a copy that may be some seconds old.
+    ///
     /// Served by the leader, current: never from another controller's copy.
     Leader,
 }
@@ -37,6 +42,7 @@ pub enum Consistency {
 /// The parameters [`CONSISTENCY`] and [`MIN_REVISION`] in a query string: what a server reads of
 /// it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ReadParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consistency: Option<Consistency>,

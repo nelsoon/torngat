@@ -12,6 +12,9 @@ repository.workspace = true
 # of what a view shows, for tests of the crates that serve or read the views; never in a release
 # build.
 test-util = []
+# `schemars::JsonSchema` on the wire types, for the API's description (#562). For tests and tools:
+# never in a release build.
+schema = ["dep:schemars"]
 
 [dependencies]
 base64 = "0.23"
@@ -20,6 +23,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 time.workspace = true
+schemars = { version = "=1.2.3", optional = true, features = ["uuid1"] }
 
 [lints]
 workspace = true

@@ -4,7 +4,7 @@ use axum::Json;
 use axum::extract::{Extension, Path, State};
 use torngat_api::Scope;
 use torngat_api::image::{Image, ImageSpec};
-use torngat_api::view::{Upload, UploadPart};
+use torngat_api::view::{Empty, Upload, UploadPart};
 
 use crate::auth::Authorized;
 use crate::crud::{Input, Params};
@@ -51,9 +51,9 @@ pub async fn delete_platform_image(
     Extension(by): Extension<Authorized>,
     Path(image): Path<String>,
     q: Params<DeleteQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<Empty>, ApiError> {
     delete(&st, &by, Scope::Platform, &image, q).await?;
-    Ok(Json(serde_json::json!({})))
+    Ok(Json(Empty {}))
 }
 
 pub async fn put_platform_part(

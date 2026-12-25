@@ -19,14 +19,16 @@ pub const MAX_CHANGES: usize = 16;
 /// What a freeze that stops does while it refuses deletes.
 pub const ENFORCED: [&str; 3] = [
     "nodes are told to stop its instances, and none starts",
-    "changes and deletes are refused; an identity provider can still be disabled",
+    "changes and deletes are refused; an identity provider can still be disabled, and a key of a \
+     service account removed",
     "an instance that was being deleted stays until the freeze is lifted or allows deletes",
 ];
 
 /// What a freeze that stops does while it allows deletes.
 pub const ENFORCED_BUT_DELETES: [&str; 3] = [
     ENFORCED[0],
-    "changes are refused; an identity provider can still be disabled",
+    "changes are refused; an identity provider can still be disabled, and a key of a \
+     service account removed",
     "what is in it can be deleted, with its disks, unless another freeze on it refuses; what is \
      frozen itself cannot",
 ];
@@ -41,6 +43,7 @@ pub const NOT_ENFORCED_YET: [&str; 0] = [];
 
 /// How far a freeze goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum FreezeLevel {
     /// The customer's changes are refused, and the instances run as without it.
@@ -51,6 +54,7 @@ pub enum FreezeLevel {
 
 /// Whether the customer may delete what is in what is frozen.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum FreezeDeletes {
     #[default]
@@ -61,6 +65,8 @@ pub enum FreezeDeletes {
 
 /// Body of `POST /v1/platform/freezes`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "CreateFreezeRequest"))]
 #[serde(deny_unknown_fields)]
 pub struct NewFreeze {
     pub organization: Name,
@@ -82,14 +88,17 @@ pub struct NewFreeze {
 /// `deletes` must be there. The other fields of a [`Freeze`] may be sent as it has them: they change
 /// nothing, and refuse the change if they are not.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ChangeFreeze {
+    #[cfg_attr(feature = "schema", schemars(with = "FreezeLevel"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "present"
     )]
     pub level: Option<FreezeLevel>,
+    #[cfg_attr(feature = "schema", schemars(with = "FreezeDeletes"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -99,6 +108,7 @@ pub struct ChangeFreeze {
     /// Why. For the operator: the customer goes on reading the freeze's own.
     pub reason: String,
     /// If given, the freeze must still be as it was read with this etag.
+    #[cfg_attr(feature = "schema", schemars(with = "Etag"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -109,6 +119,7 @@ pub struct ChangeFreeze {
 
 /// Body of `POST /v1/platform/freezes/{id}:lift`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct LiftFreeze {
     /// Why. For the operator.
@@ -119,6 +130,8 @@ pub struct LiftFreeze {
 /// record cannot be read, so that it has no id to name it by. One that can be read is refused: a
 /// lift sent again must not end a later freeze.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "LiftUnreadableFreezeRequest"))]
 #[serde(deny_unknown_fields)]
 pub struct LiftFreezeOf {
     pub organization: Name,
@@ -177,6 +190,7 @@ impl LiftFreezeOf {
 
 /// A freeze, as the operator reads it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Freeze {
     pub organization: Name,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -197,6 +211,7 @@ pub struct Freeze {
     /// Who froze it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub by: Option<String>,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         with = "time::serde::rfc3339::option",
@@ -206,14 +221,20 @@ pub struct Freeze {
     /// Its later changes, the first one first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changes: Vec<FreezeChange>,
-    /// For a change of it ([`ChangeFreeze::etag`]). Absent once it is lifted.
+    /// For a change of it. Absent once it is lifted.
+    ///
+    /// [`ChangeFreeze::etag`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<Etag>,
     /// Absent while it is in force.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifted: Option<Lifted>,
+    /// What the freeze does, in words.
+    ///
     /// [`FreezeTerms::enforced`].
     pub enforced: Vec<String>,
+    /// What the freeze does not refuse yet, in words.
+    ///
     /// [`NOT_ENFORCED_YET`].
     pub not_enforced_yet: Vec<String>,
     /// Where its instances are. Not in a list.
@@ -223,8 +244,10 @@ pub struct Freeze {
 
 /// A change of a freeze.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FreezeChange {
     pub by: String,
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
     #[serde(with = "time::serde::rfc3339")]
     pub time: OffsetDateTime,
     pub reason: String,
@@ -234,6 +257,7 @@ pub struct FreezeChange {
 
 /// What a freeze says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FreezeTerms {
     pub level: FreezeLevel,
     pub deletes: FreezeDeletes,
@@ -255,17 +279,21 @@ impl FreezeTerms {
 
 /// The end of a freeze.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Lifted {
     pub by: String,
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
     #[serde(with = "time::serde::rfc3339")]
     pub time: OffsetDateTime,
     pub reason: String,
 }
 
 /// The instances under a freeze, as their nodes last reported them. A node cut off from the
-/// controllers, or with an agent of an earlier version, keeps running them and reports nothing: only
-/// `not_reported_stopped` says that it may.
+/// controllers keeps running them and reports nothing: only `not_reported_stopped` says that it may.
+///
+/// So does one with an agent of an earlier version.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FrozenInstances {
     pub total: u64,
     /// On no node. At the level `stopped` none starts; at `changes` one that should run does.

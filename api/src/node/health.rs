@@ -16,9 +16,13 @@ use super::{
 };
 use crate::node::Role;
 
-/// The health of one of a node's roles (`status.roles[].health.state`).
+/// The health of one of a node's roles.
+///
+/// It is `status.roles[].health.state`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", schemars(transform = crate::schema::open))]
 pub enum HealthState {
     /// Given, not working yet: nothing new is placed.
     Starting,
@@ -34,6 +38,7 @@ pub enum HealthState {
     /// Cannot be told: a state of a later release, a removal record that cannot be read. A state
     /// a later release adds reads as this one.
     #[serde(other)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
     Unknown,
 }
 
@@ -123,18 +128,20 @@ pub const PLACEMENT_REASONS: [&str; 5] = [
 
 /// One role of a node in `status.roles`: a role it holds, or one being removed from it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RoleStatus {
     pub role: Role,
     /// For `compute` only (owner's decision Q265 c).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub placement: Option<RolePlacement>,
-    /// Absent for `storage` and `gateway`, which do nothing yet in this release.
+    /// Absent for `storage` and `gateway`, which do nothing yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub health: Option<RoleHealth>,
 }
 
 /// A role's placement: as an administrator set it, and as it is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RolePlacement {
     /// The role's own entry (`eligible` without one).
     pub set: Placement,
@@ -143,6 +150,8 @@ pub struct RolePlacement {
     pub effective: Placement,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<PlacementFrom>,
+    /// With `from: health`: the health's state.
+    ///
     /// With `from: health`: the health's state ([`PLACEMENT_REASONS`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -150,15 +159,22 @@ pub struct RolePlacement {
 
 /// A role's health.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RoleHealth {
     pub state: HealthState,
+    /// Why, as a lowercase token; a later release may add others. Absent when the state says it
+    /// all.
+    ///
     /// A lowercase token ([`HEALTH_REASONS`], or the node's own `error` or `member_fault` token);
     /// absent when the state says it all.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// When it became so. Absent: not known.
+    ///
     /// For `removing`, when the removal entered its state; otherwise when the node's report last
     /// changed (`status.compute_since`, `status.member_fault_since`) or the member record entered
     /// its state. Absent: not known.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -174,12 +190,17 @@ pub struct RoleHealth {
     /// `removing` `compute`: how many instances still hold the node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub holders: Option<u64>,
+    /// The node is offline: the role's health as it was when it was last heard.
+    ///
     /// The node is offline (#167 PR 7): the role's health as its record last gave it (`off`: the
     /// node keeps nothing of a role being removed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last: Option<LastHealth>,
+    /// With `last`: when the node was last heard; absent when it never was.
+    ///
     /// With [`RoleHealth::last`]: when the leader last heard the node (`last_seen` of
     /// `status.reachability`); absent when it never did.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -192,17 +213,22 @@ pub struct RoleHealth {
 
 /// A role's last health while its node is offline: its state and reason.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct LastHealth {
     pub state: HealthState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
 }
 
+/// The removal of `compute` that a `removing` health is about.
+///
 /// The removal of `compute` a `removing` health stands for (`ComputeRemoval`, shown shorter).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct HealthRemoval {
     pub number: u64,
     /// When an administrator asked to force it.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -210,6 +236,7 @@ pub struct HealthRemoval {
     )]
     pub forced: Option<time::OffsetDateTime>,
     /// When that force is due.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -217,6 +244,7 @@ pub struct HealthRemoval {
     )]
     pub force_at: Option<time::OffsetDateTime>,
     /// When the force started.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

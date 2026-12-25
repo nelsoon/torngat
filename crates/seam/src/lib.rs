@@ -68,6 +68,7 @@ pub mod project_key;
 pub mod record;
 pub mod relay;
 mod remove_instance;
+mod scheduler_state;
 pub mod server;
 #[cfg(feature = "test-util")]
 pub mod testing;
@@ -106,6 +107,7 @@ pub use operations::{
     ServerCertificates, TpmAnswer, TpmJoin, VolumeKeyAnswer, VolumeKeyRecord,
 };
 pub use remove_instance::remove_instance;
+pub use scheduler_state::SchedulerSays;
 pub use watch::Watch;
 
 /// Most conditions of a [`Proof`]: those of a write but one, the operation's own.
@@ -656,6 +658,8 @@ struct Here {
     questions: Option<Arc<dyn SchedulingQuestions>>,
     /// The uids given to the customers' caller, shared by this handle's clones.
     issued: Arc<issued::Issued>,
+    /// What the scheduling program says of its scheduler ([`SchedulerSays`]).
+    scheduler: Option<SchedulerSays>,
     /// Tests: the next `Members.MakeController` held ([`Seam::with_held_make_controller`]).
     #[cfg(feature = "test-util")]
     held: Arc<std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
@@ -752,6 +756,7 @@ impl Seam {
                 source: None,
                 questions: None,
                 issued: Arc::default(),
+                scheduler: None,
                 #[cfg(feature = "test-util")]
                 held: Arc::default(),
             })),
@@ -876,6 +881,24 @@ impl Seam {
             h.questions = Some(questions);
         }
         self
+    }
+
+    /// This handle, with what the controller program knows of its scheduling program's state (#571
+    /// AS-3): taken in on the scheduling caller's socket, given out by [`Seam::scheduler_state`].
+    /// In the second form the handle is returned unchanged.
+    pub fn with_scheduler_says(mut self, says: SchedulerSays) -> Self {
+        if let Some(h) = self.here_mut() {
+            h.scheduler = Some(says);
+        }
+        self
+    }
+
+    /// What [`Seam::with_scheduler_says`] gave this handle; `None` without, and in the second form.
+    pub(crate) fn scheduler_says(&self) -> Option<&SchedulerSays> {
+        match &self.form {
+            Form::Here(h) => h.scheduler.as_ref(),
+            Form::There(_) => None,
+        }
     }
 
     /// This handle, its [`Seam::read_set`] made by `source` (the peer transport's), so that it is
@@ -1526,6 +1549,24 @@ impl Seam {
                 operations::set_level_hold(&h.store, hold, &proof).await
             }
             Form::There(c) => c.set_level_hold(hold, proof).await,
+        }
+    }
+
+    /// `Scheduler.State` (#571 AS-3): the scheduler's state on this handle's controller, from the
+    /// controller program's memory, for `status.scheduler` alone. `None`: it does not take itself
+    /// for the leader, or its scheduling program said nothing yet.
+    pub async fn scheduler_state(
+        &self,
+    ) -> Result<Option<torngat_api::node::SchedulerStatus>, OpError> {
+        self.may_operate("SchedulerState")?;
+        match &self.form {
+            Form::Here(h) => {
+                let says = h.scheduler.as_ref().ok_or_else(|| {
+                    OpError::Unimplemented("the scheduler's state is not known here".into())
+                })?;
+                Ok(says.shown().filter(|_| h.store.believes_leader()))
+            }
+            Form::There(c) => c.scheduler_state().await,
         }
     }
 

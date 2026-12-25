@@ -7,6 +7,7 @@ use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::{Extension, Path, Query, State};
 use time::OffsetDateTime;
 use torngat_api::node::{Node, NodePhase, NodeSpec, NodeStatus, Placement, Role};
+use torngat_api::view::Empty;
 use torngat_api::{Etag, Name, Scope};
 use torngat_iam::{Permission, Principal};
 use torngat_seam::OpError;
@@ -791,7 +792,7 @@ pub async fn delete_node(
     Extension(by): Extension<Authorized>,
     Path(node): Path<String>,
     q: Result<Query<DeleteQuery>, QueryRejection>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<Empty>, ApiError> {
     let n = name("node", &node)?;
     let q = query(q)?;
     if st.seam.node() == Some(&n) {
@@ -818,7 +819,7 @@ pub async fn delete_node(
     }
     // From here on in a task of its own: the caller going away does not leave it half done.
     in_own_task(remove_node(st, by, n, key, cur, enrolled)).await?;
-    Ok(Json(serde_json::json!({})))
+    Ok(Json(Empty {}))
 }
 
 pub async fn list_nodes(

@@ -17,3 +17,4 @@
 13 940af28a88a5dcf726b703e42bfe3a77e7cc6684bdf945b1a5d677eee1d12cbc number raised: what a request was decided from in Members.Renew, which has a request of its own, and in Members.EndWait (#556 R3-5e)
 14 9c879f69de02f8f74672cf99e5e60763f3f704a852b5b93e68e25ec60e47dbf9 number raised: what a request was decided from in Members.Create, Members.MarkRemoving, Members.SetAddress and Members.MakeController (#556 R3-5e)
 15 96242af1b0b173bb073860b04cd741175c03faaff85186b508372d41ab4669ce number raised: Uid.New, the uids of what the customers' API makes, and the store failure of a create that says another (#571)
+16 ebcf943738608a2c0944f21edfba8a82ba00d4ec494c8ea11dc77c8981ee1ab1 number raised: the scheduler's state, said by the scheduling program on a stream of its own socket (Scheduling.State) and asked by the operators' API and the serving program (SchedulerState) (#571 AS-3)

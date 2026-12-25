@@ -1,9 +1,10 @@
 //! The API's routes, each registered with its group (spec "follow the leader", 5.2: what the
 //! group needs and where it is served) and what it asks of its caller ([`Access`]: a permission and
 //! the scope it is asked on, or nothing more than to be authenticated). A route is added only
-//! through [`Routes::add`], which takes both, so that no route exists without them
-//! (`every_route_has_a_group`, `every_route_names_its_permission`). What it answers, a type a
-//! tenant may read or a stored object, is read from its handler's type ([`Answer`]).
+//! through [`Routes::add`] or, for the custom methods that share a path, [`Routes::add_methods`],
+//! which take both, so that no route exists without them (`every_route_has_a_group`,
+//! `every_route_names_its_permission`). What it takes and answers is read from its handler's type:
+//! whether a tenant may read it or it is a stored object ([`Answer`]), and the types ([`Shape`]).
 //!
 //! Where a request is served is decided per group ([`Group::served`]), after its caller is
 //! authenticated ([`crate::auth::gate`]). In this version every group but the server's
@@ -22,17 +23,22 @@
 //! ([`crate::auth::gate`]).
 
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::Arc;
 
 use axum::Router;
+use axum::extract::{Path, Request, State};
 use axum::handler::Handler;
 use axum::http::Method;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{MethodFilter, on};
 use torngat_iam::{Permission, Scope};
 use torngat_members::leader::{Known, Leading};
 
-use crate::AppState;
 pub use crate::answer::Answer;
-use crate::answer::Answers;
+use crate::shape::Typed;
+pub use crate::shape::{Form, Shape};
+use crate::{ApiError, AppState};
 
 /// What a route does, and so where it may be served.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -219,11 +225,11 @@ pub struct Needs {
     pub scope: ScopeFrom,
     pub permission: Permission,
     /// The custom methods that share the route (`POST {node}:<method>` is one path to axum), each
-    /// by the suffix its handler tells it by, in the handler's order, and its own permission. A
-    /// request for none of them needs [`Needs::permission`], and its suffix is taken for part of
-    /// the name. So every method of the route is listed, one that needs [`Needs::permission`]
-    /// too, or its scope would be wrong (`every_route_names_its_permission`). `:renewalToken` and
-    /// `:renew` are not: they are on the platform's routes, whose scope has no name.
+    /// by its suffix, and its own permission. A request for none of them needs
+    /// [`Needs::permission`], and its suffix is taken for part of the name. So every method of the
+    /// route is listed, one that needs [`Needs::permission`] too, or its scope would be wrong
+    /// (`every_route_names_its_permission`). `:renewalToken` and `:renew` are not: they are on the
+    /// platform's routes, whose scope has no name.
     pub methods: &'static [(&'static str, Permission)],
     /// The suffixes of those `methods` that go through on what the operator froze (#552), though a
     /// freeze refuses their permission, and `""` for the route without a method: they only read, or
@@ -266,6 +272,22 @@ impl ScopeFrom {
 }
 
 impl Access {
+    /// As [`Route::credential`].
+    pub(crate) fn credential(&self) -> Credential {
+        match self {
+            Self::Needs(Needs {
+                scope: ScopeFrom::Organization | ScopeFrom::Project,
+                ..
+            })
+            | Self::SignedIn {
+                scope: Some(ScopeFrom::Organization | ScopeFrom::Project),
+            }
+            | Self::Exchange
+            | Self::Session => Credential::TenantOrAdministrator,
+            Self::Needs(_) | Self::SignedIn { .. } | Self::AnyCaller => Credential::Administrator,
+        }
+    }
+
     const fn needs(scope: ScopeFrom, permission: Permission) -> Self {
         Self::Needs(Needs {
             scope,
@@ -289,6 +311,24 @@ impl Access {
 
     const fn operation(permission: Permission) -> Self {
         Self::needs(ScopeFrom::Operation, permission)
+    }
+
+    /// The same for one call alone: a custom method with `permission` of its own (`None`: the
+    /// route's), or a route without them. `suffix`: the method's, or empty.
+    fn alone(self, suffix: &str, permission: Option<Permission>) -> Self {
+        match self {
+            Self::AnyCaller | Self::SignedIn { .. } | Self::Exchange | Self::Session => self,
+            Self::Needs(needs) => Self::Needs(Needs {
+                permission: permission.unwrap_or(needs.permission),
+                methods: &[],
+                past_a_freeze: if needs.past_a_freeze.contains(&suffix) {
+                    &[""]
+                } else {
+                    &[]
+                },
+                ..needs
+            }),
+        }
     }
 
     /// The same, for a path that `methods` share ([`Needs::methods`]).
@@ -362,12 +402,10 @@ pub struct Route {
     /// The parameters of the query that its handler reads. Every route takes those of
     /// [`torngat_api::read`] too, and no other ([`crate::query`]).
     pub query: &'static [&'static str],
-    /// The handler, by its full path in the code; only the tests ask, as of the next two.
+    /// The handler, by its full path in the code; only the tests ask, as of the next.
     pub handler: &'static str,
     /// Whether the type of its query refuses other parameters itself ([`crate::query::Takes`]).
     pub refuses_others: bool,
-    /// The type of what the handler answers, by its full path.
-    pub output: &'static str,
 }
 
 impl Route {
@@ -385,20 +423,7 @@ impl Route {
     /// other the administrator's key only (an operation's and the predefined roles', whose paths
     /// name no organization, and for now a folder's). The gate asks it of every person.
     pub fn credential(&self) -> Credential {
-        match self.access {
-            Access::Needs(Needs {
-                scope: ScopeFrom::Organization | ScopeFrom::Project,
-                ..
-            })
-            | Access::SignedIn {
-                scope: Some(ScopeFrom::Organization | ScopeFrom::Project),
-            }
-            | Access::Exchange
-            | Access::Session => Credential::TenantOrAdministrator,
-            Access::Needs(_) | Access::SignedIn { .. } | Access::AnyCaller => {
-                Credential::Administrator
-            }
-        }
+        self.access.credential()
     }
 
     /// How far it may be served from a member's own copy ([`CopyRead`]), which the API gate
@@ -420,13 +445,54 @@ impl Route {
     }
 }
 
-/// Every route of the API, with its group, what it asks of its caller and what it answers.
+/// One call of the API: a route, or one of the custom methods that share a route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Call {
+    pub verb: Verb,
+    pub path: &'static str,
+    /// The custom method's suffix (`:renew`); empty for a route without them.
+    pub suffix: &'static str,
+    /// What the gate asks of its caller, for it alone: a custom method has its own permission, and
+    /// lists no other.
+    pub access: Access,
+    /// As [`Route::answer`].
+    pub answer: Answer,
+    /// The types it takes and answers.
+    pub shape: Shape,
+    /// Its handler refuses everyone but an administrator's key, also with the permission
+    /// ([`ApiError::AdminKeyOnly`]). The gate does not ask it: this is for who reads the table. Not
+    /// every call for the key alone: the gate itself refuses everyone else where no role holds the
+    /// permission (`Class::KeyOnly`), as on a read of the keys.
+    pub key_alone: bool,
+    /// As [`Route::handler`].
+    pub handler: &'static str,
+}
+
+/// Every route of the API, with its group, what it asks of its caller and what it answers; and
+/// every call, with its types.
 #[derive(Debug, Clone, Default)]
-pub struct Table(Vec<Route>);
+pub struct Table {
+    routes: Vec<Route>,
+    calls: Vec<Call>,
+    unserved: Vec<(&'static str, &'static str)>,
+}
 
 impl Table {
     pub fn routes(&self) -> &[Route] {
-        &self.0
+        &self.routes
+    }
+
+    /// The calls: one for each route, but for a path that custom methods share, which has one for
+    /// each of them and none for itself.
+    pub fn calls(&self) -> &[Call] {
+        &self.calls
+    }
+
+    /// The custom methods, path and suffix, that were given a handler and are not served, as their
+    /// route does not list them: a mistake in the table, so none
+    /// (`every_custom_method_given_is_served`).
+    pub fn unserved(&self) -> &[(&'static str, &'static str)] {
+        &self.unserved
     }
 
     /// The route of `method` on the matched `path` (axum's form); `HEAD` is answered as `GET`,
@@ -437,7 +503,7 @@ impl Table {
         } else {
             method
         };
-        self.0
+        self.routes
             .iter()
             .find(|r| r.path == path && r.verb.method() == method)
     }
@@ -591,10 +657,54 @@ pub fn wants_on(runs: crate::Runs, allows: Option<CopyRead>) -> torngat_members:
     }
 }
 
-/// The API's routes as they are added: the router, and the table of their groups.
+/// What `handler` takes and answers. Only a handler whose types are all known has it: with one that
+/// takes or answers free JSON this does not compile ([`crate::shape`]).
+pub fn shape_of<H, T>(_handler: &H) -> Shape
+where
+    H: Handler<T, AppState> + Typed<T>,
+{
+    H::shape()
+}
+
+/// The object a custom method is called on: the path's parameter without the method's suffix, not
+/// yet checked as a name. The table's code gives it to the method's handler.
+#[derive(Debug, Clone)]
+pub(crate) struct Target(pub(crate) String);
+
+type Serve =
+    Arc<dyn Fn(Request, AppState) -> Pin<Box<dyn Future<Output = Response> + Send>> + Send + Sync>;
+
+/// A custom method and its handler.
+struct Custom {
+    suffix: &'static str,
+    answer: Answer,
+    query: &'static [&'static str],
+    refuses_others: bool,
+    shape: Shape,
+    handler: &'static str,
+    serve: Serve,
+}
+
+/// The custom method `suffix`, served by `handler`, which gets its object as [`Target`].
+fn custom<H, T>(suffix: &'static str, handler: H) -> Custom
+where
+    H: Handler<T, AppState> + Typed<T>,
+{
+    Custom {
+        suffix,
+        answer: H::ANSWER,
+        query: H::query(),
+        refuses_others: H::refuses_others(),
+        shape: shape_of(&handler),
+        handler: std::any::type_name::<H>(),
+        serve: Arc::new(move |req, st| Box::pin(handler.clone().call(req, st))),
+    }
+}
+
+/// The API's routes as they are added: the router, and their table.
 struct Routes {
     router: Router<AppState>,
-    table: Vec<Route>,
+    table: Table,
     /// The side whose routes alone are taken; `None`: every route.
     only: Option<Side>,
 }
@@ -603,7 +713,7 @@ impl Routes {
     /// Adds `handler` for `verb` on `path`, in `group`, for the callers `access` says; not a route
     /// of the other side alone.
     fn add<H, T>(
-        mut self,
+        self,
         verb: Verb,
         path: &'static str,
         group: Group,
@@ -611,17 +721,10 @@ impl Routes {
         handler: H,
     ) -> Self
     where
-        H: Handler<T, AppState> + Answers<T>,
+        H: Handler<T, AppState> + Typed<T>,
         T: 'static,
     {
-        if self
-            .only
-            .is_some_and(|side| !sides_of(path).contains(&side))
-        {
-            return self;
-        }
-        self.router = self.router.route(path, on(verb.filter(), handler));
-        self.table.push(Route {
+        let route = Route {
             verb,
             path,
             group,
@@ -630,8 +733,111 @@ impl Routes {
             query: H::query(),
             handler: std::any::type_name::<H>(),
             refuses_others: H::refuses_others(),
-            output: H::output(),
-        });
+        };
+        let call = Call {
+            verb,
+            path,
+            suffix: "",
+            access: access.alone("", None),
+            answer: route.answer,
+            shape: shape_of(&handler),
+            key_alone: false,
+            handler: route.handler,
+        };
+        self.enter(route, vec![call], handler)
+    }
+
+    /// Adds the custom methods of `path`, whose last parameter is the object they are called on:
+    /// `own` and `others`, each under the permission that `access` lists for it
+    /// ([`Needs::methods`]). `own` may be left out of the list, and is then under the permission of
+    /// `access`; not where the object is the one the scope is read from, whose name would keep the
+    /// suffix (`a_custom_method_is_asked_on_its_object`). Another one that is not listed is not
+    /// served ([`Table::unserved`]): the gate would ask the permission of `own` for it. Any other
+    /// suffix, or none, is `404`, before a body is read. The gate lets every one of them have the
+    /// parameters of the query that `own` reads, and no other.
+    fn add_methods(
+        mut self,
+        verb: Verb,
+        path: &'static str,
+        group: Group,
+        access: Access,
+        own: Custom,
+        others: Vec<Custom>,
+    ) -> Self {
+        let route = Route {
+            verb,
+            path,
+            group,
+            access,
+            answer: own.answer,
+            query: own.query,
+            handler: own.handler,
+            refuses_others: own.refuses_others,
+        };
+        let listed = match access {
+            Access::AnyCaller | Access::SignedIn { .. } | Access::Exchange | Access::Session => &[],
+            Access::Needs(needs) => needs.methods,
+        };
+        let listed = |m: &Custom| listed.iter().find(|(s, _)| *s == m.suffix).map(|(_, p)| *p);
+        let (others, unserved): (Vec<_>, Vec<_>) =
+            others.into_iter().partition(|m| listed(m).is_some());
+        let others = others.into_iter().map(|m| (listed(&m), m));
+        let (calls, served): (Vec<_>, Vec<_>) = std::iter::once((listed(&own), own))
+            .chain(others)
+            .map(|(permission, m)| {
+                let call = Call {
+                    verb,
+                    path,
+                    suffix: m.suffix,
+                    access: access.alone(m.suffix, permission),
+                    answer: m.answer,
+                    shape: m.shape,
+                    key_alone: false,
+                    handler: m.handler,
+                };
+                (call, (m.suffix, m.serve))
+            })
+            .unzip();
+        let unserved = unserved.iter().map(|m| (path, m.suffix));
+        self.table.unserved.extend(unserved);
+        let served = Arc::new(served);
+        let pick = async move |State(st): State<AppState>,
+                               Path(params): Path<Vec<(String, String)>>,
+                               mut req: Request| {
+            let object = params.last().map_or("", |(_, last)| last.as_str());
+            let mut served = served.iter();
+            let found = served.find_map(|(suffix, f)| Some((object.strip_suffix(suffix)?, f)));
+            let Some((object, serve)) = found else {
+                return ApiError::NotFound("resource".into()).into_response();
+            };
+            req.extensions_mut().insert(Target(object.to_owned()));
+            serve(req, st).await
+        };
+        self.enter(route, calls, pick)
+    }
+
+    /// Says of a call that was just added that it is for an administrator's key alone
+    /// ([`Call::key_alone`]).
+    fn for_a_key_alone(mut self, verb: Verb, path: &str, suffix: &str) -> Self {
+        let called = |c: &&mut Call| (c.verb, c.path, c.suffix) == (verb, path, suffix);
+        for call in self.table.calls.iter_mut().filter(called) {
+            call.key_alone = true;
+        }
+        self
+    }
+
+    /// Adds `route`, served by `handler`, and its `calls`, unless it is of the other side alone.
+    fn enter<H, T>(mut self, route: Route, calls: Vec<Call>, handler: H) -> Self
+    where
+        H: Handler<T, AppState>,
+        T: 'static,
+    {
+        if self.only.is_none_or(|side| route.sides().contains(&side)) {
+            let on = on(route.verb.filter(), handler);
+            self.router = self.router.route(route.path, on);
+            self.table.routes.push(route);
+            self.table.calls.extend(calls);
+        }
         self
     }
 }
@@ -643,11 +849,12 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     use crate::platform::{
         self, admin_keys, backup, freezes as platform_freezes, host_networks,
         identity_providers as operators, join_tokens, members, nodes, organizations, placement,
-        pools, provider_networks, registrations, removals, settings, volume_types,
+        pools, provider_networks, registrations, removals, renewal_tokens, settings, volume_types,
     };
     use crate::{
         catalog, console, constraints, custom_roles, deny_rules, freezes, identity_providers,
-        images, networks, role_bindings, roles, storage, tag_bindings, tags, tenancy, tokens,
+        images, networks, role_bindings, roles, service_accounts, storage, tag_bindings, tags,
+        tenancy, tokens,
     };
     use Group::*;
     use Verb::*;
@@ -658,7 +865,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     let signed_in_to_it = Access::SignedIn {
         scope: Some(ScopeFrom::Organization),
     };
-    // The methods that share `POST {node}:<method>`: one the handler does not know is `404`.
+    // The methods that share `POST {node}:<method>`: any other is `404`.
     let node_methods = platform(PlatformNodesCreateRenewalToken).with_methods(&[
         (removals::WITHDRAW, PlatformNodesWithdrawForce),
         (removals::FORCE, PlatformNodesForceRemoveRole),
@@ -718,11 +925,15 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const PROJECT_TAG: &str = "/v1/orgs/{org}/projects/{project}/tagBindings/{key}";
     const ORGANIZATION_POLICY: &str = "/v1/orgs/{org}/policy";
     const PROJECT_POLICY: &str = "/v1/orgs/{org}/projects/{project}/policy";
+    const ACCOUNTS: &str = "/v1/orgs/{org}/serviceAccounts";
+    const ACCOUNT: &str = "/v1/orgs/{org}/serviceAccounts/{account}";
+    const ACCOUNT_KEYS: &str = "/v1/orgs/{org}/serviceAccounts/{account}/keys";
+    const ACCOUNT_KEY: &str = "/v1/orgs/{org}/serviceAccounts/{account}/keys/{key}";
     const PROJECTS: &str = "/v1/orgs/{org}/projects";
     const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
     let r = Routes {
         router: Router::new(),
-        table: Vec::new(),
+        table: Table::default(),
         only,
     }
     .add(
@@ -812,8 +1023,20 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         platform(PlatformNodesDelete),
         nodes::delete_node,
     )
-    // `{node}:renewalToken`, `{node}:forceRemoveRole`
-    .add(Post, NODE, Security, node_methods, removals::post_node)
+    .add_methods(
+        Post,
+        NODE,
+        Security,
+        node_methods,
+        custom(
+            renewal_tokens::RENEWAL_TOKEN,
+            renewal_tokens::create_renewal_token,
+        ),
+        vec![
+            custom(removals::WITHDRAW, removals::withdraw_force),
+            custom(removals::FORCE, removals::force_remove_role),
+        ],
+    )
     .add(
         Get,
         "/v1/platform/members",
@@ -824,13 +1047,15 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     // `{node}:renew`, `{node}:forget`: writes (a forget writes a cleared mark). If `Nodes` reads
     // are ever served from any controller's copy (8d), these stay with the leader, as
     // `{node}:forceRemoveRole` does (`Security`).
-    .add(
+    .add_methods(
         Post,
         "/v1/platform/members/{node}",
         Nodes,
         member_methods,
-        removals::post_member,
+        custom(members::RENEW, members::renew),
+        vec![custom(removals::FORGET, removals::forget)],
     )
+    .for_a_key_alone(Post, "/v1/platform/members/{node}", removals::FORGET)
     .add(
         Get,
         "/v1/platform/roleRemovals",
@@ -1013,6 +1238,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         platform(PlatformAdminKeysCreate),
         admin_keys::add_key,
     )
+    .for_a_key_alone(Post, "/v1/platform/adminKeys", "")
     .add(
         Delete,
         "/v1/platform/adminKeys/{name}",
@@ -1020,6 +1246,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         platform(PlatformAdminKeysDelete),
         admin_keys::remove_key,
     )
+    .for_a_key_alone(Delete, "/v1/platform/adminKeys/{name}", "")
     .add(
         Get,
         POOLS,
@@ -1398,7 +1625,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         platform(PlatformIdentityProvidersUpdate),
         operators::update_platform_identity_provider,
     )
-    .add(
+    .add_methods(
         Post,
         PLATFORM_PROVIDER,
         Writes,
@@ -1406,7 +1633,14 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
             (identity_providers::DISABLE, PlatformIdentityProvidersUpdate),
             (identity_providers::ENABLE, PlatformIdentityProvidersUpdate),
         ]),
-        operators::post_platform_identity_provider,
+        custom(
+            identity_providers::DISABLE,
+            operators::disable_platform_identity_provider,
+        ),
+        vec![custom(
+            identity_providers::ENABLE,
+            operators::enable_platform_identity_provider,
+        )],
     )
     .add(
         Delete,
@@ -1451,13 +1685,14 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         platform(PlatformFreezesUpdate),
         platform_freezes::change_freeze,
     )
-    // `{id}:lift`, the one custom method: any other is `404`.
-    .add(
+    .add_methods(
         Post,
         FREEZE,
         Security,
-        platform(PlatformFreezesLift),
-        platform_freezes::lift_freeze,
+        platform(PlatformFreezesLift)
+            .with_methods(&[(platform_freezes::LIFT, PlatformFreezesLift)]),
+        custom(platform_freezes::LIFT, platform_freezes::lift_freeze),
+        vec![],
     )
     .add(
         Get,
@@ -1530,7 +1765,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         organization(IamProvidersUpdate),
         identity_providers::update_identity_provider,
     )
-    .add(
+    .add_methods(
         Post,
         IDENTITY_PROVIDER,
         Writes,
@@ -1540,7 +1775,14 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
                 (identity_providers::ENABLE, IamProvidersUpdate),
             ])
             .with_past_a_freeze(&[identity_providers::DISABLE]),
-        identity_providers::post_identity_provider,
+        custom(
+            identity_providers::DISABLE,
+            identity_providers::disable_identity_provider,
+        ),
+        vec![custom(
+            identity_providers::ENABLE,
+            identity_providers::enable_identity_provider,
+        )],
     )
     .add(
         Delete,
@@ -1796,6 +2038,55 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
+        ACCOUNTS,
+        Reads,
+        organization(IamServiceAccountsList),
+        service_accounts::list_service_accounts,
+    )
+    .add(
+        Post,
+        ACCOUNTS,
+        Writes,
+        organization(IamServiceAccountsCreate),
+        service_accounts::create_service_account,
+    )
+    .add(
+        Get,
+        ACCOUNT,
+        Reads,
+        organization(IamServiceAccountsGet),
+        service_accounts::get_service_account,
+    )
+    .add(
+        Patch,
+        ACCOUNT,
+        Writes,
+        organization(IamServiceAccountsUpdate),
+        service_accounts::update_service_account,
+    )
+    .add(
+        Delete,
+        ACCOUNT,
+        Writes,
+        organization(IamServiceAccountsDelete),
+        service_accounts::delete_service_account,
+    )
+    .add(
+        Post,
+        ACCOUNT_KEYS,
+        Writes,
+        organization(IamServiceAccountKeysCreate),
+        service_accounts::create_service_account_key,
+    )
+    .add(
+        Delete,
+        ACCOUNT_KEY,
+        Writes,
+        organization(IamServiceAccountKeysDelete).with_past_a_freeze(&[""]),
+        service_accounts::delete_service_account_key,
+    )
+    .add(
+        Get,
         PROJECTS,
         Reads,
         organization(TenancyProjectsList),
@@ -1892,7 +2183,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         organization(TenancyOrganizationsGet),
         catalog::get_network,
     );
-    (r.router, Table(r.table))
+    (r.router, r.table)
 }
 
 /// Every route of the API with its group: for tests that go through each one.
@@ -2046,7 +2337,6 @@ mod tests {
                 query: &[],
                 handler: "",
                 refuses_others: false,
-                output: "",
             })
         };
         let organization = Access::needs(ScopeFrom::Organization, MOVE);
@@ -2087,7 +2377,6 @@ mod tests {
                 query: &[],
                 handler: "",
                 refuses_others: false,
-                output: "",
             };
             assert_eq!(route.credential(), want, "{scope:?}");
         }
@@ -2148,6 +2437,7 @@ mod tests {
                 || r.path == "/v1/orgs/{org}/denyRules"
                 || r.path == "/v1/orgs/{org}/denyRules/{rule}"
                 || r.path.starts_with("/v1/orgs/{org}/tagKeys")
+                || r.path.starts_with("/v1/orgs/{org}/serviceAccounts")
                 || r.path.starts_with("/v1/orgs/{org}/catalog/")
                 || r.path.starts_with("/v1/orgs/{org}/tagBindings")
                 // Who attaches a tag to a project, or takes one off, is asked on the organization:
@@ -2156,7 +2446,7 @@ mod tests {
             {
                 // The organization itself, the collection of its projects, the freezes in it, its
                 // identity providers, its limits, its own roles, its deny rules and tag keys, the role
-                // bindings on it, the catalog as it is read in it.
+                // bindings on it, its service accounts, the catalog as it is read in it.
                 Scope::Organization { org: "a-org" }
             } else if r.path == "/v1/orgs/{org}/projects/{project}"
                 || r.path.starts_with("/v1/orgs/{org}/projects/{project}/")
@@ -2255,10 +2545,17 @@ mod tests {
     /// from there.
     #[test]
     fn an_operators_handler_is_in_platform() {
-        for r in table().routes() {
-            assert!(r.handler.starts_with("torngat_apiserver::"), "{r:?}");
-            let there = r.handler.starts_with("torngat_apiserver::platform::");
-            assert_eq!(there, r.sides() == [Side::Platform], "{r:?}");
+        let table = table();
+        let routes = table.routes().iter().map(|r| (r.path, r.handler));
+        let calls = table.calls().iter().map(|c| (c.path, c.handler));
+        for (path, handler) in routes.chain(calls) {
+            assert!(handler.starts_with("torngat_apiserver::"), "{handler}");
+            let there = handler.starts_with("torngat_apiserver::platform::");
+            assert_eq!(
+                there,
+                sides_of(path) == [Side::Platform],
+                "{path}: {handler}"
+            );
         }
     }
 
@@ -2339,6 +2636,10 @@ mod tests {
 /v1/orgs/{org}/tagBindings/{key}
 /v1/orgs/{org}/projects/{project}/tagBindings
 /v1/orgs/{org}/projects/{project}/tagBindings/{key}
+/v1/orgs/{org}/serviceAccounts
+/v1/orgs/{org}/serviceAccounts/{account}
+/v1/orgs/{org}/serviceAccounts/{account}/keys
+/v1/orgs/{org}/serviceAccounts/{account}/keys/{key}
 /v1/roles
 /v1/roles/{role}
 /v1/version
@@ -2424,9 +2725,10 @@ mod tests {
     /// away and nothing else, but for the taking away of a role. Every read goes through.
     #[test]
     fn what_passes_a_freeze_known_answer() {
-        const KNOWN: [&str; 2] = [
+        const KNOWN: [&str; 3] = [
             "GET /v1/orgs/{org}/projects/{project}/images/{image}/upload",
             "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
+            "DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}",
         ];
         // Of no permission, so no class says it: the gate looks for no freeze there, and each of them
         // passes. A change that comes here is decided as one of `KNOWN`: the two that are here make a
@@ -2473,6 +2775,437 @@ mod tests {
         assert_eq!(found, KNOWN);
         assert_eq!(no_permission, NO_PERMISSION);
         assert!(refused > 20, "{refused}");
+    }
+
+    /// #562: every route has its calls with their types: one, or one for each of its custom methods,
+    /// under the permission the gate asks for it. Free JSON does not compile ([`crate::shape`]), so
+    /// what is left to say here is what is not JSON, and what takes no body.
+    #[test]
+    fn every_route_knows_its_types() {
+        let table = table();
+        let mut calls = table.calls().iter();
+        for r in table.routes() {
+            let methods = match r.access {
+                Access::Needs(needs) => needs.methods,
+                Access::AnyCaller
+                | Access::SignedIn { .. }
+                | Access::Exchange
+                | Access::Session => &[],
+            };
+            let own = calls.next().unwrap();
+            assert_eq!((own.verb, own.path), (r.verb, r.path));
+            assert_eq!(own.suffix.is_empty(), methods.is_empty(), "{own:?}");
+            let its = methods.iter().find(|(suffix, _)| *suffix == own.suffix);
+            let access = |suffix: &str, permission: Option<Permission>| match r.access {
+                Access::Needs(needs) => Access::Needs(Needs {
+                    permission: permission.unwrap_or(needs.permission),
+                    methods: &[],
+                    past_a_freeze: if needs.past_a_freeze.contains(&suffix) {
+                        &[""]
+                    } else {
+                        &[]
+                    },
+                    ..needs
+                }),
+                any => any,
+            };
+            let own_access = access(own.suffix, its.map(|(_, p)| *p));
+            assert_eq!(own.access, own_access, "{own:?}");
+            assert_eq!((own.handler, own.answer), (r.handler, r.answer));
+            for (suffix, permission) in methods.iter().filter(|(s, _)| *s != own.suffix) {
+                let call = calls.next().unwrap();
+                assert_eq!((call.verb, call.path), (r.verb, r.path));
+                assert_eq!(
+                    (call.suffix, call.access),
+                    (*suffix, access(suffix, Some(*permission)))
+                );
+                assert!(r.needs_the_platform() || call.answer != Answer::Whole);
+            }
+        }
+        assert_eq!(calls.next(), None);
+        // A caller who is only signed in is said so, never as any caller.
+        let signed_in = |c: &&Call| matches!(c.access, Access::SignedIn { .. });
+        assert_eq!(table.calls().iter().filter(signed_in).count(), 5);
+
+        let named = |of: &dyn Fn(&&Call) -> bool| {
+            let found = table.calls().iter().filter(of);
+            let found = found.map(|c| format!("{} {}{}", c.verb.method(), c.path, c.suffix));
+            found.collect::<BTreeSet<_>>()
+        };
+        let known = |lines: &str| lines.lines().map(str::to_owned).collect::<BTreeSet<_>>();
+        assert_eq!(
+            named(&|c| c.shape.form == Form::Bytes),
+            known(
+                "GET /v1/orgs/{org}/projects/{project}/instances/{instance}/consoleOutput\n\
+                 GET /v1/platform/backup"
+            )
+        );
+        assert_eq!(
+            named(&|c| c.shape.form == Form::Upgrade),
+            known("GET /v1/orgs/{org}/projects/{project}/instances/{instance}/console")
+        );
+        let bytes = Some(crate::shape::BYTES);
+        assert_eq!(
+            named(&|c| c.shape.body == bytes),
+            known(
+                "PUT /v1/orgs/{org}/projects/{project}/images/{image}/upload/parts/{part}\n\
+                 PUT /v1/platform/images/{image}/upload/parts/{part}"
+            )
+        );
+        // A change is a merge patch, but a custom role's and a freeze's, whose body is flat.
+        let merged = |c: &Call| c.shape.media == Some(crate::shape::MERGE_PATCH);
+        let patches = |c: &Call| c.verb == Verb::Patch;
+        assert!(table.calls().iter().any(merged));
+        assert_eq!(
+            named(&|c| patches(c) != merged(c)),
+            known(
+                "PATCH /v1/orgs/{org}/roles/{role}\n\
+                 PATCH /v1/platform/freezes/{id}"
+            )
+        );
+        assert_eq!(
+            named(&|c| c.shape.may_be_empty),
+            known(
+                "POST /v1/orgs/{org}/identityProviders/{provider}:disable\n\
+                 POST /v1/platform/identityProviders/{provider}:disable"
+            )
+        );
+        let reads = |c: &Call| matches!(c.verb, Verb::Get | Verb::Delete);
+        assert_eq!(named(&|c| reads(c) && c.shape.body.is_some()), known(""));
+        assert_eq!(
+            named(&|c| !reads(c) && c.shape.body.is_none()),
+            known(
+                "POST /v1/orgs/{org}/projects/{project}/images/{image}/upload:finish\n\
+                 POST /v1/platform/images/{image}/upload:finish\n\
+                 POST /v1/platform/members/{node}:renew"
+            )
+        );
+    }
+
+    /// Each custom method with its handler and its types, all of them. That a request reaches that
+    /// handler is `a_custom_method_reaches_its_handler_and_any_other_is_404`.
+    #[test]
+    fn a_custom_method_has_a_handler_of_its_own() {
+        let table = table();
+        let last = |name: &'static str| name.rsplit("::").next().unwrap_or(name);
+        let found: Vec<_> = table
+            .calls()
+            .iter()
+            .filter(|c| !c.suffix.is_empty())
+            .map(|c| {
+                let body = c.shape.body.map_or("-", last);
+                (c.suffix, last(c.handler), body, last(c.shape.answer))
+            })
+            .collect();
+        let renewal = "CreateRenewalTokenRequest";
+        // `IdentityProviderView` is a `View<_, IdentityProviderStatusView>`.
+        let provider = "IdentityProviderStatusView>";
+        let want = [
+            (
+                ":renewalToken",
+                "create_renewal_token",
+                renewal,
+                "RenewalTokenInfo",
+            ),
+            (
+                ":withdrawForce",
+                "withdraw_force",
+                "WithdrawForce",
+                "RoleRemoval",
+            ),
+            (
+                ":forceRemoveRole",
+                "force_remove_role",
+                "ForceRemoveRole",
+                "RoleRemoval",
+            ),
+            (":renew", "renew", "-", "MemberStatus"),
+            (":forget", "forget", "ForgetMember", "RoleRemoval"),
+            (
+                ":disable",
+                "disable_platform_identity_provider",
+                "DisableIdentityProvider",
+                provider,
+            ),
+            (
+                ":enable",
+                "enable_platform_identity_provider",
+                "EnableIdentityProvider",
+                provider,
+            ),
+            (":lift", "lift_freeze", "LiftFreeze", "Freeze"),
+            (
+                ":disable",
+                "disable_identity_provider",
+                "DisableIdentityProvider",
+                provider,
+            ),
+            (
+                ":enable",
+                "enable_identity_provider",
+                "EnableIdentityProvider",
+                provider,
+            ),
+        ];
+        assert_eq!(found, want);
+    }
+
+    /// The files of the crate, each by its module, but for those of tests alone.
+    fn sources() -> Vec<(String, String)> {
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let (mut dirs, mut all) = (vec![src.clone()], Vec::new());
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                let module = path.strip_prefix(&src).unwrap().with_extension("");
+                let module = module.to_str().unwrap().replace('/', "::");
+                if !module.split("::").any(|m| m == "tests") {
+                    all.push((module, std::fs::read_to_string(&path).unwrap()));
+                }
+            }
+        }
+        all
+    }
+
+    /// The top-level functions of the crate, tests aside, each by its full path, with its text.
+    fn functions() -> Vec<(String, String)> {
+        const BEFORE: [&str; 6] = [
+            "",
+            "async ",
+            "pub ",
+            "pub async ",
+            "pub(crate) ",
+            "pub(crate) async ",
+        ];
+        let mut all = Vec::new();
+        for (module, code) in sources() {
+            let code = code.split("\n#[cfg(test)]").next().unwrap();
+            let starts = code.match_indices("fn ").map(|(at, _)| at);
+            let before = |at: &usize| code[..*at].rsplit('\n').next().unwrap();
+            let mut starts: Vec<_> = starts.filter(|at| BEFORE.contains(&before(at))).collect();
+            starts.push(code.len());
+            for w in starts.windows(2) {
+                let text = &code[w[0] + "fn ".len()..w[1]];
+                let name = text.split(['(', '<']).next().unwrap();
+                let path = format!("torngat_apiserver::{module}::{name}");
+                all.push((path, text.to_owned()));
+            }
+        }
+        all
+    }
+
+    /// Where the refusal of everyone but an administrator's key is made. A new place is a call, or a
+    /// case of one, that the description must tell of: by the mark ([`Call::key_alone`]) or in a text.
+    #[test]
+    fn the_refusal_for_the_key_alone_is_made_in_three_places() {
+        // In two parts, or this line would be found.
+        let refusal = ["AdminKey", "Only"].concat();
+        let mut found = Vec::new();
+        // `error` defines it.
+        for (module, code) in sources().iter().filter(|(module, _)| module != "error") {
+            let lines = code.lines().map(str::trim);
+            let made = lines.filter(|l| l.contains(&refusal) && !l.starts_with("//"));
+            // A test that looks at an answer.
+            let made = made.filter(|l| !l.starts_with("assert!(matches!("));
+            found.extend(made.map(|_| module.clone()));
+        }
+        found.sort();
+        // The gate, of a role that holds nothing yet and is given by someone else; and `author`,
+        // which the calls with the mark ask; and the removal of all the tags of a node, whose
+        // parameter `all` says it.
+        assert_eq!(found, ["auth", "platform::admin_keys", "tag_bindings"]);
+    }
+
+    /// The mark in the table and the code say the same: a call is marked when its handler asks for
+    /// the administrator's key itself (`admin_keys::author`, or a function that asks it), and no
+    /// other is. The removal of a role by force lets a person in beside the key, by a function that
+    /// is left out by its path. That such a handler refuses everyone else is
+    /// `a_service_account_is_no_administrator_key` and `a_service_account_is_the_author_of_no_removal`.
+    #[test]
+    fn a_call_for_a_key_alone_is_marked_so() {
+        // A method (`by.author()`) is another.
+        let calls = |text: &str, name: &str| {
+            text.match_indices(&format!("{name}(")).any(|(at, _)| {
+                let before = text[..at].chars().next_back();
+                before.is_some_and(|c| !c.is_alphanumeric() && !"._".contains(c))
+            })
+        };
+        let (table, functions) = (table(), functions());
+        const LETS_A_PERSON_IN: &str = "torngat_apiserver::platform::removals::asked";
+        let mut left_out = functions.iter().filter(|(p, _)| p == LETS_A_PERSON_IN);
+        let (_, text) = left_out.next().unwrap();
+        assert!(text.contains("Principal::User(person) =>"), "{text}");
+        assert!(left_out.next().is_none());
+        let is_handler = |path: &str| table.calls().iter().any(|c| c.handler == path);
+        let (mut asks, mut found) = (vec!["author"], BTreeSet::new());
+        while let Some(asked) = asks.pop() {
+            let alone = |path: &str, text: &str| path != LETS_A_PERSON_IN && calls(text, asked);
+            for (path, _) in functions.iter().filter(|(path, text)| alone(path, text)) {
+                if found.insert(path.as_str()) && !is_handler(path) {
+                    asks.push(path.rsplit("::").next().unwrap());
+                }
+            }
+        }
+        let named = |of: &dyn Fn(&&Call) -> bool| {
+            let found = table.calls().iter().filter(of);
+            let found = found.map(|c| format!("{} {}{}", c.verb.method(), c.path, c.suffix));
+            found.collect::<Vec<_>>()
+        };
+        let marked = named(&|c| c.key_alone);
+        assert_eq!(named(&|c| found.contains(c.handler)), marked);
+        assert_eq!(
+            marked,
+            [
+                "POST /v1/platform/members/{node}:forget",
+                "POST /v1/platform/adminKeys",
+                "DELETE /v1/platform/adminKeys/{name}",
+            ]
+        );
+    }
+
+    fn no_routes() -> Routes {
+        Routes {
+            router: Router::new(),
+            table: Table::default(),
+            only: None,
+        }
+    }
+
+    /// What the gate asks for each custom method of `table`, and on what, is what its call says: its
+    /// own permission, on the object without the suffix. Else the path and the suffix.
+    fn asked_wrongly(table: &Table) -> Vec<(&'static str, &'static str)> {
+        let wrong = |c: &&Call| {
+            let of = table.find(&c.verb.method(), c.path).unwrap();
+            let (Access::Needs(needs), Access::Needs(own)) = (of.access, c.access) else {
+                return true;
+            };
+            let params = |suffix: &str| {
+                let names = c.path.split('/').filter_map(|s| s.strip_prefix('{'));
+                let mut params: Vec<_> = names
+                    .map(|n| (n.trim_end_matches('}').to_owned(), "x".to_owned()))
+                    .collect();
+                params.last_mut().unwrap().1.push_str(suffix);
+                params
+            };
+            let (asked, plain) = (params(c.suffix), params(""));
+            let want = needs.of(&plain).map(|(_, scope)| (own.permission, scope));
+            needs.of(&asked) != want
+        };
+        let methods = table.calls().iter().filter(|c| !c.suffix.is_empty());
+        methods.filter(wrong).map(|c| (c.path, c.suffix)).collect()
+    }
+
+    /// Also on a project's own object, on which the table has no method yet: one that is not listed
+    /// is found.
+    #[test]
+    fn a_custom_method_is_asked_on_its_object() {
+        use crate::platform::members::renew;
+        const MOVE: Permission = Permission::TenancyProjectsUpdate;
+        const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
+        assert_eq!(asked_wrongly(&table()), []);
+        let made = |access| {
+            let (own, other) = (custom(":move", renew), custom(":stop", renew));
+            let r = no_routes();
+            r.add_methods(Verb::Post, PROJECT, Group::Writes, access, own, vec![other])
+        };
+        let project = Access::project(MOVE);
+        const STOP: (&str, Permission) = (":stop", Permission::TenancyProjectsDelete);
+        let all = made(project.with_methods(&[(":move", MOVE), STOP]));
+        assert_eq!(asked_wrongly(&all.table), []);
+        let without = made(project.with_methods(&[STOP]));
+        assert_eq!(asked_wrongly(&without.table), [(PROJECT, ":move")]);
+    }
+
+    #[test]
+    fn every_custom_method_given_is_served() {
+        assert_eq!(table().unserved(), []);
+    }
+
+    /// The object is the last of a path's parameters, and a route may list every method it has,
+    /// each with its permission.
+    #[cfg(feature = "test-util")]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn custom_methods_below_an_organization_are_served() {
+        use axum::Extension;
+        use torngat_api::view::Empty;
+        use tower::ServiceExt as _;
+        type Said = Result<axum::Json<Empty>, ApiError>;
+        async fn stop(
+            Path((org, last)): Path<(String, String)>,
+            Extension(Target(x)): Extension<Target>,
+        ) -> Said {
+            Err(ApiError::NotFound(format!("stop {x} ({org}, {last})")))
+        }
+        async fn start(Extension(Target(x)): Extension<Target>) -> Said {
+            Err(ApiError::NotFound(format!("start {x}")))
+        }
+        const PATH: &str = "/v1/orgs/{org}/identityProviders/{provider}";
+        const STOP: Permission = Permission::IamProvidersDelete;
+        const START: Permission = Permission::IamProvidersUpdate;
+        let access = Access::organization(Permission::IamProvidersGet)
+            .with_methods(&[(":start", START), (":stop", STOP)]);
+        let r = no_routes().add_methods(
+            Verb::Post,
+            PATH,
+            Group::Writes,
+            access,
+            custom(":stop", stop),
+            vec![custom(":start", start)],
+        );
+        let calls = r.table.calls().iter().map(|c| (c.suffix, c.access));
+        let calls: Vec<_> = calls.collect();
+        let (stops, starts) = (Access::organization(STOP), Access::organization(START));
+        assert_eq!(calls, [(":stop", stops), (":start", starts)]);
+        assert_eq!(
+            (r.table.unserved(), asked_wrongly(&r.table)),
+            (&[][..], vec![])
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        let app = r
+            .router
+            .with_state(crate::testing::state(&store, dir.path()));
+        for (last, want) in [
+            ("corp:stop", "stop corp (acme, corp:stop) not found"),
+            ("corp:start", "start corp not found"),
+            ("corp:stop:start", "start corp:stop not found"),
+            ("corp", "resource not found"),
+            ("corp:other", "resource not found"),
+        ] {
+            let uri = format!("/v1/orgs/acme/identityProviders/{last}");
+            let request = Request::post(uri).body(axum::body::Body::empty()).unwrap();
+            let answer = app.clone().oneshot(request).await.unwrap();
+            let body = axum::body::to_bytes(answer.into_body(), 4096)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body["error"]["message"], want, "{last}");
+        }
+        store.shutdown().await.unwrap();
+    }
+
+    /// A custom method that the route's access does not list, so that the gate would ask another
+    /// permission for it, is not served, and the table says so.
+    #[test]
+    fn a_custom_method_without_its_permission_is_not_served() {
+        use crate::platform::members::renew;
+        const P: Permission = Permission::PlatformNodesUpdate;
+        let r = no_routes().add_methods(
+            Verb::Post,
+            "/v1/platform/x/{x}",
+            Group::Writes,
+            Access::platform(P).with_methods(&[(":b", P)]),
+            custom(":a", renew),
+            vec![custom(":b", renew), custom(":c", renew)],
+        );
+        let served: Vec<_> = r.table.calls().iter().map(|c| c.suffix).collect();
+        assert_eq!(served, [":a", ":b"]);
+        assert_eq!(r.table.unserved(), [("/v1/platform/x/{x}", ":c")]);
     }
 
     /// A custom method's suffix is in the path's last parameter, which can be the one its scope is
@@ -2604,6 +3337,7 @@ POST /v1/platform/freezes:lift platform.freezes.lift
 GET /v1/platform/freezes/{id} platform.freezes.get
 PATCH /v1/platform/freezes/{id} platform.freezes.update
 POST /v1/platform/freezes/{id} platform.freezes.lift
+POST /v1/platform/freezes/{id}:lift platform.freezes.lift
 GET /v1/orgs/{org}/freezes tenancy.freezes.list
 GET /v1/orgs/{org}/identityProviders iam.providers.list
 POST /v1/orgs/{org}/identityProviders iam.providers.create
@@ -2648,6 +3382,13 @@ GET /v1/orgs/{org}/projects/{project}/roleBindings iam.roleBindings.list
 POST /v1/orgs/{org}/projects/{project}/roleBindings iam.roleBindings.create
 GET /v1/orgs/{org}/projects/{project}/roleBindings/{binding} iam.roleBindings.get
 DELETE /v1/orgs/{org}/projects/{project}/roleBindings/{binding} iam.roleBindings.delete
+GET /v1/orgs/{org}/serviceAccounts iam.serviceAccounts.list
+POST /v1/orgs/{org}/serviceAccounts iam.serviceAccounts.create
+GET /v1/orgs/{org}/serviceAccounts/{account} iam.serviceAccounts.get
+PATCH /v1/orgs/{org}/serviceAccounts/{account} iam.serviceAccounts.update
+DELETE /v1/orgs/{org}/serviceAccounts/{account} iam.serviceAccounts.delete
+POST /v1/orgs/{org}/serviceAccounts/{account}/keys iam.serviceAccountKeys.create
+DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key} iam.serviceAccountKeys.delete
 GET /v1/orgs/{org}/projects tenancy.projects.list
 POST /v1/orgs/{org}/projects tenancy.projects.create
 GET /v1/orgs/{org}/projects/{project} tenancy.projects.get
@@ -2887,6 +3628,7 @@ POST /v1/platform/freezes:lift: platform.admin
 GET /v1/platform/freezes/{id}: platform.viewer, platform.admin
 PATCH /v1/platform/freezes/{id}: platform.admin
 POST /v1/platform/freezes/{id}: platform.admin
+POST /v1/platform/freezes/{id}:lift: platform.admin
 GET /v1/orgs/{org}/freezes: viewer, editor, admin, auditor
 GET /v1/orgs/{org}/identityProviders: admin, auditor
 POST /v1/orgs/{org}/identityProviders: admin
@@ -2931,6 +3673,13 @@ GET /v1/orgs/{org}/projects/{project}/roleBindings: admin, auditor
 POST /v1/orgs/{org}/projects/{project}/roleBindings: admin
 GET /v1/orgs/{org}/projects/{project}/roleBindings/{binding}: admin, auditor
 DELETE /v1/orgs/{org}/projects/{project}/roleBindings/{binding}: admin
+GET /v1/orgs/{org}/serviceAccounts: admin, auditor
+POST /v1/orgs/{org}/serviceAccounts: admin
+GET /v1/orgs/{org}/serviceAccounts/{account}: admin, auditor
+PATCH /v1/orgs/{org}/serviceAccounts/{account}: admin
+DELETE /v1/orgs/{org}/serviceAccounts/{account}: admin
+POST /v1/orgs/{org}/serviceAccounts/{account}/keys: admin
+DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}: admin
 GET /v1/orgs/{org}/projects: viewer, editor, admin, auditor
 POST /v1/orgs/{org}/projects: editor, admin
 GET /v1/orgs/{org}/projects/{project}: viewer, editor, admin, auditor

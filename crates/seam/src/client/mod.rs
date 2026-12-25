@@ -49,7 +49,8 @@
 //!   at [`Client::connect`] (Q288 a: matched exactly).
 //! - **The two services asked the other way** (protocol 6, the serving caller's): the boot
 //!   proof's relay, served with the serving program's own links ([`Client::serve_relay`]), and
-//!   the serving program's state ([`Client::report_serving`]).
+//!   the serving program's state ([`Client::report_serving`]). The scheduling caller's one of the
+//!   kind (protocol 16): the scheduler's state ([`Client::report_scheduler`]).
 //! - **The scheduling caller's calls** (S2-5d-3): its lead, a barrier and a write pinned to the
 //!   lead, each of the last two with its fence, and the question on a volume's key. A barrier or a
 //!   pinned write whose answer is lost is an unknown outcome, never sent again here: the next
@@ -182,6 +183,7 @@ type Rpc = v1::store_client::StoreClient<InterceptedService<Channel, Named>>;
 type OpsRpc = v1::operations_client::OperationsClient<InterceptedService<Channel, Named>>;
 type RelayRpc = v1::relay_client::RelayClient<InterceptedService<Channel, Named>>;
 type ServingRpc = v1::serving_client::ServingClient<InterceptedService<Channel, Named>>;
+type SchedulingRpc = v1::scheduling_client::SchedulingClient<InterceptedService<Channel, Named>>;
 
 /// The view as the last `ViewState` said.
 #[derive(Debug, Clone, Default)]
@@ -267,6 +269,7 @@ struct Inner {
     ops: OpsRpc,
     relay: RelayRpc,
     serving: ServingRpc,
+    scheduling: SchedulingRpc,
     described: Described,
     view: tokio::sync::watch::Receiver<Option<Seen>>,
     /// Whether a view said Raft stopped: it does not start again.
@@ -451,7 +454,11 @@ impl Client {
         let relay = v1::relay_client::RelayClient::with_interceptor(channel.clone(), named.clone())
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_MESSAGE_BYTES);
-        let serving = v1::serving_client::ServingClient::with_interceptor(channel, named)
+        let serving =
+            v1::serving_client::ServingClient::with_interceptor(channel.clone(), named.clone())
+                .max_decoding_message_size(MAX_MESSAGE_BYTES)
+                .max_encoding_message_size(MAX_MESSAGE_BYTES);
+        let scheduling = v1::scheduling_client::SchedulingClient::with_interceptor(channel, named)
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_MESSAGE_BYTES);
         let (seen, view) = tokio::sync::watch::channel(None);
@@ -480,6 +487,7 @@ impl Client {
             ops,
             relay,
             serving,
+            scheduling,
             described,
             view,
             stopped,

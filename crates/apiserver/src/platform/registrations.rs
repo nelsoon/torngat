@@ -12,6 +12,7 @@ use torngat_api::Name;
 use torngat_api::registration::{
     CreateNodeRegistrationRequest, NodeRegistration, NodeRegistrationInfo,
 };
+use torngat_api::view::Empty;
 use torngat_store::{Condition, Key, Operation, Precondition, Prefix, StoreError, Transaction};
 
 use super::nodes::identity_key;
@@ -31,6 +32,7 @@ fn not_found(n: &Name) -> ApiError {
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct CreateQuery {
     node_registration_id: String,
 }
@@ -148,7 +150,7 @@ pub async fn delete_node_registration(
     State(st): State<AppState>,
     Extension(by): Extension<Authorized>,
     Path(node): Path<String>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<Empty>, ApiError> {
     let n = name("node", &node)?;
     let k = key(&n)?;
     let v = st.seam.get(&k).await?.ok_or_else(|| not_found(&n))?;
@@ -159,5 +161,5 @@ pub async fn delete_node_registration(
             e => e.into(),
         })?;
     tracing::info!(node = %n, "node registration deleted");
-    Ok(Json(serde_json::json!({})))
+    Ok(Json(Empty {}))
 }

@@ -10,7 +10,8 @@ pub enum Class {
     /// In predefined roles, and in no custom one: who holds it can become somebody else, let
     /// somebody else in with more than they hold themselves, change how what comes in is checked, or
     /// lift the limits that hold for everybody in the organization, themselves included. Who writes
-    /// an identity provider signs in as any of its users. Who adds a platform image, or changes
+    /// an identity provider signs in as any of its users. Who adds a key to a service account is that
+    /// account, and who changes an account makes a disabled one's keys good again. Who adds a platform image, or changes
     /// where images may come from, gets into the instances that customers start from platform
     /// images. Who deletes a deny rule lifts it, and who makes one takes away what others hold.
     /// Who defines, attaches or removes a tag can lift a rule that reads it. That
@@ -44,6 +45,8 @@ impl Permission {
             | Self::PlatformIdentityProvidersCreate
             | Self::PlatformIdentityProvidersUpdate
             | Self::PlatformIdentityProvidersDelete
+            | Self::IamServiceAccountsUpdate
+            | Self::IamServiceAccountKeysCreate
             | Self::PlatformJoinTokensCreate
             | Self::PlatformNodeRegistrationsCreate
             | Self::PlatformTpmSettingsUpdate
@@ -98,6 +101,11 @@ impl Permission {
             | Self::IamDenyRulesList
             | Self::IamDenyRulesGet
             | Self::IamTagKeysList
+            | Self::IamServiceAccountsList
+            | Self::IamServiceAccountsCreate
+            | Self::IamServiceAccountsGet
+            | Self::IamServiceAccountsDelete
+            | Self::IamServiceAccountKeysDelete
             | Self::PlatformOrganizationsList
             | Self::PlatformOrganizationsCreate
             | Self::PlatformOrganizationsGet
@@ -230,6 +238,13 @@ iam.tagKeys.create: PredefinedOnly
 iam.tagKeys.delete: PredefinedOnly
 iam.tagBindings.create: PredefinedOnly
 iam.tagBindings.delete: PredefinedOnly
+iam.serviceAccounts.list: Open
+iam.serviceAccounts.create: Open
+iam.serviceAccounts.get: Open
+iam.serviceAccounts.update: PredefinedOnly
+iam.serviceAccounts.delete: Open
+iam.serviceAccountKeys.create: PredefinedOnly
+iam.serviceAccountKeys.delete: Open
 platform.organizations.list: Open
 platform.organizations.create: Open
 platform.organizations.get: Open

@@ -6,7 +6,8 @@
 //! the calls in flight. Each handler answers the call's head at once and leaves the call to a
 //! task, so that the 30 s bound of a call does not cut it; the task ends with the call, once
 //! replaced, or when the server stops (its answer stream then ends with no status), and holds
-//! the connection's place for the call until then.
+//! the connection's place for the call until then. On the scheduling socket alone, the
+//! scheduler's state (`Scheduling.State`, [`SchedulerStates`], protocol 16) is held the same way.
 
 use std::sync::Arc;
 
@@ -16,12 +17,62 @@ use tonic::{Request, Response, Status, Streaming};
 use torngat_proto::seam::{REPLACED, v1};
 
 use super::{Server, conn, invalid, place};
+use crate::scheduler_state::TAKEN_EVERY;
 
 /// The `Relay` service: each call attaches to the server's relay ([`Server::relay`]).
 pub(super) struct Relays(pub(super) Arc<Server>);
 
 /// The `Serving` service: each call is the serving program's state ([`Server::serving`]).
 pub(super) struct States(pub(super) Arc<Server>);
+
+/// The `Scheduling` service: each call is the scheduler's state ([`crate::SchedulerSays`]).
+pub(super) struct SchedulerStates(pub(super) Arc<Server>);
+
+#[tonic::async_trait]
+impl v1::scheduling_server::Scheduling for SchedulerStates {
+    type StateStream = ReceiverStream<Result<v1::StateAnswer, Status>>;
+
+    /// The scheduler's state: each message sets it, at most one every [`TAKEN_EVERY`], while this
+    /// call is the one open; its end, of any kind, is "no scheduling program". Its answer stream
+    /// sends nothing and ends as the serving program's state's does.
+    async fn state(
+        &self,
+        r: Request<Streaming<v1::SchedulerState>>,
+    ) -> Result<Response<Self::StateStream>, Status> {
+        let says =
+            self.0.seam.scheduler_says().ok_or_else(|| {
+                Status::unimplemented("this seam server takes no scheduler's state")
+            })?;
+        let place = place(&conn(&r)?.states, "state calls")?;
+        let call = says.came();
+        let mut states = r.into_inner();
+        let mut stopping = self.0.stopping.subscribe();
+        let (end, answers) = mpsc::channel(1);
+        tokio::spawn(async move {
+            let _place = place;
+            let mut next = tokio::time::Instant::now();
+            let status = loop {
+                let state = async {
+                    tokio::time::sleep_until(next).await;
+                    states.message().await
+                };
+                tokio::select! {
+                    state = state => match state {
+                        Ok(Some(s)) => call.said(s),
+                        Ok(None) | Err(_) => break None,
+                    },
+                    () = call.replaced() => break Some(Status::aborted(REPLACED)),
+                    _ = stopping.wait_for(|s| *s) => break None,
+                }
+                next = tokio::time::Instant::now() + TAKEN_EVERY;
+            };
+            if let Some(s) = status {
+                let _ = end.try_send(Err(s));
+            }
+        });
+        Ok(Response::new(ReceiverStream::new(answers)))
+    }
+}
 
 #[tonic::async_trait]
 impl v1::relay_server::Relay for Relays {

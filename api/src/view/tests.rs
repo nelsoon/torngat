@@ -353,6 +353,17 @@ fn tag_binding_shown_fields() {
     assert!(seen.iter().eq(samples::TAG_BINDING_SHOWN), "{seen:?}");
 }
 
+/// So is a service account: its keys are fingerprints.
+#[test]
+fn service_account_shown_fields() {
+    fn is_shown(_: &impl Shown) {}
+    let account = samples::service_account();
+    is_shown(&account);
+    is_shown(&account.status.keys[0]);
+    let seen = paths(&to_json(&account));
+    assert!(seen.iter().eq(samples::SERVICE_ACCOUNT_SHOWN), "{seen:?}");
+}
+
 /// The answers of an upload and of a delete are made for their readers, with no stored object
 /// behind them.
 #[test]
