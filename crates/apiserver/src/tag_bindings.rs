@@ -23,8 +23,12 @@ use uuid::Uuid;
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
-use crate::handlers::{ListResponse, body, in_own_task, last_segment, name, now, query};
+use crate::handlers::{
+    DEFAULT_PAGE, ListQuery, ListResponse, MAX_PAGE, body, in_own_task, last_segment, name, now,
+    query,
+};
 use crate::load::node;
+use crate::merge::Only;
 use crate::role_bindings::{still_there, write_on};
 use crate::tags::{Named, keys_of, tags_at};
 use crate::tenancy::{Body, changed, log_change, path, resolved, state_key, state_now, unreadable};
@@ -50,12 +54,17 @@ fn target(Path(params): &PathOf) -> Result<Scope, ApiError> {
 // ---------- the routes, the same for an organization and a project ----------
 
 /// The tags that count on a node: its own, and for a key that it has none of, its organization's.
-/// Of a key or a value that is not there any more, or cannot be read, the uid alone is said.
+/// Of a key or a value that is not there any more, or cannot be read, the uid alone is said. In the
+/// order of the keys' uids, and a page's token is the last of them.
 pub async fn list_tag_bindings(
     State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
     params: PathOf,
+    q: Params<ListQuery>,
 ) -> Result<Show<ListResponse<TagBinding>>, ApiError> {
+    let q = query(q)?;
+    let after = q.page_token.as_deref().map(str::parse::<Uuid>).transpose();
+    let after = after.map_err(|_| invalid("invalid page_token"))?;
     let (Scope::Organization { org } | Scope::Project { org, .. }) = target(&params)? else {
         return Err(ApiError::Internal("the platform has no tags".into()));
     };
@@ -78,18 +87,22 @@ pub async fn list_tag_bindings(
             all.insert(key_uid, tag);
         }
     }
+    all.retain(|key_uid, _| Some(*key_uid) > after);
+    let size = q.page_size.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
+    let more = all.len() > size;
+    let mut items: Vec<_> = all.into_values().take(size).collect();
     for (at, v) in st.seam.list(&keys_of(&org)?, None, usize::MAX).await? {
         let Ok(key) = StoredTagKey::decode(last_segment(&at), &v.value) else {
             continue;
         };
-        if let Some(tag) = all.get_mut(&key.uid) {
+        if let Some(tag) = items.iter_mut().find(|tag| tag.key_uid == key.uid) {
             let value = key.values.into_iter().find(|v| v.uid == tag.value_uid);
             (tag.key, tag.value) = (Some(key.name), value.map(|v| v.name));
         }
     }
     Ok(Show(ListResponse {
-        items: all.into_values().collect(),
-        next_page_token: None,
+        next_page_token: items.last().filter(|_| more).map(|t| t.key_uid.to_string()),
+        items,
     }))
 }
 
@@ -107,10 +120,10 @@ pub async fn create_tag_binding(
     Extension(by): Extension<Principal>,
     Extension(authorized): Extension<Authorized>,
     params: PathOf,
-    b: Body<CreateTagBindingRequest>,
+    b: Body<Only<CreateTagBindingRequest>>,
 ) -> Result<Show<TagBinding>, ApiError> {
     let of = target(&params)?;
-    let asked = body(b)?;
+    let Only(asked) = body(b)?;
     asked.validate_on(&node(&of))?;
     let (key, value, on) = (asked.key.clone(), asked.value.clone(), node(&of));
     let done = change(st, by, &authorized, of, Some(Edit::Attach(asked))).await?;
@@ -138,9 +151,7 @@ pub async fn delete_tag_binding(
     Ok(Show(Empty {}))
 }
 
-/// A parameter that is not known is refused: one mistyped must not change what is taken off.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DeleteTagsQuery {
     key_uid: Option<Uuid>,
     #[serde(default)]

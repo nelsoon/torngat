@@ -1,13 +1,12 @@
 //! Creating, reading, changing and deleting objects of any kind.
 
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::time::Duration;
 
 use axum::Json;
 use axum::extract::Query;
 use axum::extract::rejection::QueryRejection;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, Error as _};
 use serde::{Deserialize, Deserializer, Serialize};
 use torngat_api::meta::Cell;
 use torngat_api::{Etag, Name, Object, ObjectMeta, Scope};
@@ -21,6 +20,7 @@ use crate::creates::{Claim, NamesType, NotMade, create_in, make};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, decode, list, now, query, resource_path, store_key,
 };
+pub(crate) use crate::merge::Input;
 use crate::merge::Update;
 use crate::revision::{check_etag, etag};
 use crate::tenancy::Resolved;
@@ -69,33 +69,21 @@ pub(crate) fn invalid(e: impl std::fmt::Display) -> ApiError {
     ApiError::InvalidArgument(e.to_string())
 }
 
-/// Refuses fields that this version does not know, in requests and in a record of one that has a
-/// version of its own: stored objects may have been written by a newer one. Top level only;
-/// types must serialize every field they know, and have no aliases.
-fn known_only<S: DeserializeOwned + Serialize>(v: serde_json::Value) -> Result<S, String> {
-    let s = S::deserialize(&v).map_err(|e| e.to_string())?;
-    let known = serde_json::to_value(&s).map_err(|e| e.to_string())?;
-    let fields = v.as_object().ok_or("expected an object")?;
-    match fields.keys().find(|k| known.get(k.as_str()).is_none()) {
-        Some(k) => Err(format!("unknown field {k:?}")),
-        None => Ok(s),
-    }
-}
-
+/// The spec in a stored record that has a version of its own: refuses fields that this version does
+/// not know (stored objects may have been written by a newer one). Top level only; types must
+/// serialize every field they know, and have no aliases. A request's is read by [`crate::merge`].
 pub(crate) fn strict<'de, D: Deserializer<'de>, S: DeserializeOwned + Serialize>(
     d: D,
 ) -> Result<S, D::Error> {
-    known_only(serde_json::Value::deserialize(d)?).map_err(serde::de::Error::custom)
-}
-
-/// Client-writable part of a new object: everything else is server-set and ignored if sent.
-#[derive(Debug, Deserialize)]
-#[serde(bound(deserialize = "S: DeserializeOwned + Serialize"))]
-pub struct Input<S> {
-    #[serde(default)]
-    pub(crate) labels: BTreeMap<String, String>,
-    #[serde(deserialize_with = "strict")]
-    pub(crate) spec: S,
+    let v = serde_json::Value::deserialize(d)?;
+    let s = S::deserialize(&v).map_err(D::Error::custom)?;
+    let known = serde_json::to_value(&s).map_err(D::Error::custom)?;
+    let fields = v.as_object();
+    let fields = fields.ok_or_else(|| D::Error::custom("expected an object"))?;
+    match fields.keys().find(|k| known.get(k.as_str()).is_none()) {
+        Some(k) => Err(D::Error::custom(format!("unknown field {k:?}"))),
+        None => Ok(s),
+    }
 }
 
 /// What the check of a new spec answers of the object's status ([`update_object`]).
@@ -116,6 +104,9 @@ impl<So> StatusAfter<So> for NewStatus<So> {
         *status = self.0;
     }
 }
+
+/// Who asks for a change, and what makes of the object as stored what they read of it.
+pub(crate) type Reads<'a, F> = (&'a Authorized, F);
 
 /// Where one object lives: its key in the store, and its path for messages.
 pub(crate) struct At {
@@ -192,7 +183,7 @@ impl Kind {
         resource_path(scope, self.path, n)
     }
 
-    fn at(&self, scope: &Scope, n: &Name) -> Result<At, ApiError> {
+    pub(crate) fn at(&self, scope: &Scope, n: &Name) -> Result<At, ApiError> {
         Ok(At {
             key: self.key(scope, n)?,
             path: self.full_name(scope, n),
@@ -411,46 +402,28 @@ impl Kind {
 
     /// `check` sees the object and its new spec. Without an etag, a change by the platform or by
     /// another client in between is not an error: the patch is applied to the object as it is then.
-    pub(crate) async fn update<S, So, F>(
+    /// `V` is what the caller reads of the object.
+    pub(crate) async fn update<V, S, So, F>(
         &self,
         st: &AppState,
         by: &Authorized,
-        scope: &Scope,
-        n: &Name,
+        (scope, n): (&Scope, &Name),
         upd: Update<S>,
         check: impl Fn(Object<S, So>, S) -> F,
     ) -> Result<Json<Object<S, So>>, ApiError>
     where
+        V: Serialize + From<Object<S, So>>,
         S: Serialize + DeserializeOwned + PartialEq + Clone,
         So: Serialize + DeserializeOwned + Default + PartialEq + Clone,
         F: Future<Output = Result<(), ApiError>>,
     {
         let by = by.changing()?;
+        let show = async |o: Object<S, So>| Ok(V::from(o));
         let put = async |key: Key, value: Vec<u8>, rev: u64| {
             Ok(by.put(key, value, Precondition::Revision(rev)).await)
         };
         let read = |v| decode(st, v);
-        self.update_writing(st, (scope, n), upd, read, check, put)
-            .await
-    }
-
-    /// [`update_object`] of the object `n` of this kind.
-    pub(crate) async fn update_writing<S, So, F, W>(
-        &self,
-        st: &AppState,
-        (scope, n): (&Scope, &Name),
-        upd: Update<S>,
-        read: impl Fn(Versioned) -> Result<Object<S, So>, ApiError>,
-        check: impl Fn(Object<S, So>, S) -> F,
-        write: impl Fn(Key, Vec<u8>, u64) -> W,
-    ) -> Result<Json<Object<S, So>>, ApiError>
-    where
-        S: Serialize + DeserializeOwned + PartialEq + Clone,
-        So: Serialize + DeserializeOwned + Default + PartialEq + Clone,
-        F: Future<Output = Result<(), ApiError>>,
-        W: Future<Output = Result<Result<u64, StoreError>, ApiError>>,
-    {
-        update_object(st, self.at(scope, n)?, upd, read, check, write).await
+        update_object(st, self.at(scope, n)?, upd, (&by, show), read, check, put).await
     }
 
     /// The object to delete, if it is still what the client saw.
@@ -510,30 +483,34 @@ impl Kind {
     }
 }
 
-/// [`Kind::update`] with its own read and write: the one place where a `PATCH` is applied, on every
-/// attempt to the object as read for it. `read` decodes the value found, on every
-/// attempt, and may refuse it, before anything is answered from it. `check` may answer the
+/// [`Kind::update`] with its own view, read and write: the one place where a `PATCH` is applied, on every
+/// attempt to the object as read for it. `reads` says who asks, and gives the object as they read
+/// it: what they sent of the server's part is compared with that. `read` decodes the value found, on
+/// every attempt, and may refuse it, before anything is answered from it. `check` may answer the
 /// status that comes with the new spec ([`StatusAfter`]). `write`, given the key, the
 /// new value and the revision read, writes the value only if the key is still at that revision
 /// (a compare-and-swap, or a store transaction with that condition among others), and answers
 /// what the store answered, `PreconditionFailed` for "changed: read again" (tried again as the
 /// plain write is), or an error that is the request's answer.
-pub(crate) async fn update_object<S, So, A, F, W>(
+pub(crate) async fn update_object<V, R, S, So, A, F, W>(
     st: &AppState,
     at: At,
     upd: Update<S>,
+    (by, show): Reads<'_, impl Fn(Object<S, So>) -> R>,
     read: impl Fn(Versioned) -> Result<Object<S, So>, ApiError>,
     check: impl Fn(Object<S, So>, S) -> F,
     write: impl Fn(Key, Vec<u8>, u64) -> W,
 ) -> Result<Json<Object<S, So>>, ApiError>
 where
+    V: Serialize,
+    R: Future<Output = Result<V, ApiError>>,
     S: Serialize + DeserializeOwned + PartialEq + Clone,
     So: Serialize + DeserializeOwned + Default + PartialEq + Clone,
     A: StatusAfter<So>,
     F: Future<Output = Result<A, ApiError>>,
     W: Future<Output = Result<Result<u64, StoreError>, ApiError>>,
 {
-    upd.check()?;
+    let compares = upd.compares(by).await?;
     // An object made again under the name is not the one asked for.
     let mut first: Option<Uuid> = None;
     let mut attempts = if upd.etag().is_some() { 1 } else { CAS_RETRIES };
@@ -548,6 +525,9 @@ where
         }
         if old.metadata.delete_time.is_some() {
             return Err(ApiError::FailedPrecondition("being deleted".into()));
+        }
+        if compares {
+            upd.compare(&show(old.clone()).await?)?;
         }
         let mut new = old.clone();
         if upd.relabel(&mut new.metadata.labels) {
@@ -692,6 +672,8 @@ mod retry_tests {
 #[cfg(all(test, feature = "test-util"))]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    use std::collections::BTreeMap;
+
     use serde_json::json;
     use torngat_api::network::{HostNetworkSpec, HostNetworkStatus};
     use torngat_api::storage::{StoragePoolSpec, StoragePoolStatus};
@@ -751,7 +733,9 @@ mod tests {
                 Ok(())
             };
             let by = let_in(&st, &scope).await.unwrap();
-            let r = VOLUMES.update(&st, &by, &scope, &v1, upd, check).await;
+            let r = VOLUMES
+                .update::<Volume, _, _, _>(&st, &by, (&scope, &v1), upd, check)
+                .await;
             let stored = store.get(&key).await.unwrap().unwrap().value;
             let tries = tries.into_inner();
             if made_again {

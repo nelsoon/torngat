@@ -584,7 +584,8 @@ mod tests {
     /// later with a message that names no part of it (`--api`, whose address a message shows only
     /// when it has the shape of one: `Api::is_shown`; `--project`, the fingerprints,
     /// `--sha256`, `--sha512`, `--url`), or sent to the API, whose checks name none either
-    /// (`--description`, `--source`, `--uplink`, a provider's texts). A value the API takes and keeps is printed in its
+    /// (`--description`, `--source`, `--uplink`, `--reason`, `--note`, a provider's texts). A value
+    /// the API takes and keeps is printed in its
     /// answer, like any stored value. PEM armour in any of them is refused before parsing
     /// (`armoured`, `key_armour_is_refused_before_parsing`).
     const FREE_TEXT: &[&str] = &[
@@ -600,6 +601,8 @@ mod tests {
         "source",
         "title",
         "uplink",
+        "reason",
+        "note",
         "issuer",
         "client-id",
         "groups-claim",

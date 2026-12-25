@@ -34,7 +34,7 @@ use uuid::Uuid;
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::auth::proof::{answered, one_failed};
-use crate::crud::{Input, Kind, Params, invalid, new_object};
+use crate::crud::{Input, Kind, Params, invalid, new_object, update_object};
 use crate::handlers::{
     DEFAULT_PAGE, ListQuery, ListResponse, body, decode, in_own_task, last_segment, name, page,
     project_scope, query,
@@ -236,10 +236,11 @@ pub(crate) async fn transact_within(
 
 /// Writes `operations` on the condition that the state key of `of` is at the revision `at`
 /// (`None`: that there is none), and on `more`. The store's own answer. For a delete, which writes
-/// the state key, or writes when there is none any more, and for a role binding, which is made and
-/// removed on what was read of its node at that revision; every other write goes through
-/// [`transact_within`]. `kv`: the request's [`Authorized`], or the store's handle for what an object
-/// that is gone left, which is nobody's.
+/// the state key, or writes when there is none any more; for a role binding, which is made and
+/// removed on what was read of its node at that revision; and for a freeze and its lift, which the
+/// operator makes of an organization or project that their request's path does not name. Every other
+/// write goes through [`transact_within`]. `kv`: the request's [`Authorized`], or the store's handle
+/// for what an object that is gone left, which is nobody's.
 pub(crate) async fn write_at(
     kv: &impl torngat_store::Kv,
     of: &Scope,
@@ -457,18 +458,24 @@ pub(crate) fn log_change<T>(
     let by_name = by.name();
     match done {
         Ok(_) => tracing::info!(%object, %uid, %by_name, "{kind} {change}"),
-        Err(
-            StoreError::ConditionFailed { .. }
+        Err(e) if changed_nothing(e) => {}
+        Err(_) => tracing::warn!(%object, %uid, %by_name,
+            "{kind} not known to be {change}"),
+    }
+}
+
+/// Whether the store refused the write, so that nothing changed. Any other error, `NotLeader` too,
+/// says nothing of it: a leader that lost its place may have proposed the write.
+pub(crate) fn changed_nothing(e: &StoreError) -> bool {
+    matches!(
+        e,
+        StoreError::ConditionFailed { .. }
             | StoreError::PreconditionFailed { .. }
             | StoreError::ValueTooLarge
             | StoreError::InvalidTransaction(_)
             | StoreError::TransactionTooLarge
-            | StoreError::Refused(_),
-        ) => {}
-        // Any other, `NotLeader` too: a leader that lost its place may have proposed the write.
-        Err(_) => tracing::warn!(%object, %uid, %by_name,
-            "{kind} not known to be {change}"),
-    }
+            | StoreError::Refused(_)
+    )
 }
 
 /// The answer to the create that wrote `obj` at `revision`.
@@ -505,15 +512,18 @@ where
     })
 }
 
-/// Changes the record of the object `within` was resolved as, while it is not being deleted.
-async fn update<S, So, F>(
+/// Changes the record of the object `within` was resolved as, while it is not being deleted. `view`
+/// makes of the object, its phase set, what a `GET` answers.
+async fn update<V, S, So, F>(
     st: &AppState,
     by: &Principal,
     within: Resolved,
     upd: Update<S>,
+    view: fn(Object<S, So>) -> V,
     check: impl Fn(Object<S, So>, S) -> F,
 ) -> Result<Json<Object<S, So>>, ApiError>
 where
+    V: Serialize,
     S: Serialize + DeserializeOwned + PartialEq + Clone,
     So: Serialize + DeserializeOwned + Default + PartialEq + Clone + Phased,
     F: Future<Output = Result<(), ApiError>>,
@@ -538,9 +548,12 @@ where
             Err(changed(of))
         }
     };
-    let done = kind
-        .update_writing(st, (&scope, n), upd, read, check, write)
-        .await;
+    let show = |mut o: Object<S, So>| {
+        o.status.set_phase(TenancyPhase::Active);
+        std::future::ready(Ok(view(o)))
+    };
+    let (at, reads) = (kind.at(&scope, n)?, (&within.by, show));
+    let done = update_object(st, at, upd, reads, read, check, write).await;
     let Json(mut obj) = match done {
         // The record is read after the state key: one that is not there, or another object's, was
         // deleted since, or made again, unless the two do not agree.
@@ -583,7 +596,7 @@ pub async fn update_organization(
     let check = async |_: Organization, new: OrganizationSpec| Ok(new.validate()?);
     in_own_task(async move {
         let within = authorized.within()?;
-        update(&st, &by, within, upd, check).await
+        update(&st, &by, within, upd, OrganizationView::from, check).await
     })
     .await
     .map(Into::into)
@@ -649,12 +662,17 @@ pub async fn get_project(
     State(st): State<AppState>,
     Path((org, p)): Path<(String, String)>,
 ) -> Result<Show<ProjectView>, ApiError> {
-    let mut found: Project = find(&st, &project_scope(&org, &p)?).await?;
+    let found: Project = find(&st, &project_scope(&org, &p)?).await?;
+    Ok(Show(project_view(found)))
+}
+
+/// A project as a `GET` answers it.
+fn project_view(mut p: Project) -> ProjectView {
     // Directly under the organization: no folder above it. Not said of a record that names one.
-    if found.spec.parent.is_none() {
-        found.status.ancestors = Some(Vec::new());
+    if p.spec.parent.is_none() {
+        p.status.ancestors = Some(Vec::new());
     }
-    Ok(Show(found.into()))
+    p.into()
 }
 
 pub async fn list_projects(
@@ -694,7 +712,7 @@ pub async fn update_project(
     };
     in_own_task(async move {
         let within = authorized.within()?;
-        update(&st, &by, within, upd, check).await
+        update(&st, &by, within, upd, project_view, check).await
     })
     .await
     .map(Into::into)
@@ -864,7 +882,7 @@ pub(crate) mod race_tests {
             change_state(&st, &web, uid, change).await;
             let upd = serde_json::from_value(json!({"spec": {"display_name": "two"}})).unwrap();
             let check = async |_: Project, _: ProjectSpec| Ok(());
-            let changed = update(&st, &by, within, upd, check).await;
+            let changed = update(&st, &by, within, upd, project_view, check).await;
             let what = format!("orgs/{org}/projects/web");
             assert_eq!(answer(changed), want(&what, "two"));
             let (kind, scope, name) = record_of(&web).unwrap();

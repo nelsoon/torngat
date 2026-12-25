@@ -154,6 +154,14 @@ impl Within {
     fn organization(authorized: &Authorized) -> Result<Self, ApiError> {
         Ok(Self::Organization(authorized.within()?.put_again()))
     }
+
+    /// What the request writes with.
+    fn by(&self) -> &Authorized {
+        match self {
+            Self::Organization(within) => &within.by,
+            Self::Platform { by, .. } => by,
+        }
+    }
 }
 
 /// Writes `operations` on `conditions`, in what `within` says ([`transact_within`]).
@@ -670,7 +678,8 @@ pub(crate) async fn update_in(
         log_change(by, KIND, &what, uid, "changed", &done);
         Ok(done)
     };
-    let changed = update_object(st, at, upd, read, check, write).await;
+    let show = async |p: IdentityProvider| Ok(IdentityProviderView::from(p));
+    let changed = update_object(st, at, upd, (within.by(), show), read, check, write).await;
     changed.map(Into::into)
 }
 

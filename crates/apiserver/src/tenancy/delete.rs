@@ -40,7 +40,7 @@ use tokio::time::Instant;
 use torngat_api::operation::Operation as LongRunning;
 use torngat_api::tenancy::{State as Life, StateKey};
 use torngat_api::view::Deleted;
-use torngat_api::{Etag, Scope};
+use torngat_api::{Etag, Name, Scope};
 use torngat_seam::OpError;
 use torngat_store::{Condition, Key, MAX_OPERATIONS, Operation, Prefix, StoreError, Versioned};
 use uuid::Uuid;
@@ -72,12 +72,13 @@ const LEFT: [(&str, &str); 3] = [
     ("ops", OPERATIONS),
 ];
 const OPERATIONS: &str = "operations";
+const LIFTED: &str = "ended";
 
 /// What `iam` holds of `of`, each with what is there before the object's path. Of a project the
-/// role bindings on it and its tags; of an organization everything: its identity providers, the role bindings on
-/// it and in it, and the names of its deleted providers. It keeps no object from being deleted, and
-/// goes after it, before the rows of [`LEFT`]. Written out for the scan of what the serving program
-/// touches (`crates/torngatd/tests/store_sides.rs`).
+/// role bindings on it and its tags; of an organization everything: its identity providers, the role
+/// bindings on it and in it, and the names of its deleted providers. It keeps no object from being
+/// deleted, and goes after it, before the rows of [`LEFT`]. Written out for the scan of what the
+/// serving program touches (`crates/torngatd/tests/store_sides.rs`).
 fn access_of(of: &Scope) -> Result<Vec<(Prefix, &'static str)>, ApiError> {
     let Scope::Organization { org } = of else {
         // The tags are one record, whose key is the prefix itself.
@@ -89,6 +90,12 @@ fn access_of(of: &Scope) -> Result<Vec<(Prefix, &'static str)>, ApiError> {
     let gone = Prefix::new("iam", ["gone", "orgs", org]).map(|p| (p, "gone"));
     let both = [kept, gone].into_iter().collect::<Result<_, _>>();
     both.map_err(|e| ApiError::Internal(e.to_string()))
+}
+
+/// The freezes on `org` and on its projects that were lifted. They go with the organization, as the
+/// operator's notes are in them.
+fn lifted_of(org: &Name) -> Result<Prefix, ApiError> {
+    torngat_seam::holds::ended_of(org, None).map_err(|e| ApiError::Internal(e.to_string()))
 }
 
 /// How long a delete clears, looked at between pages. What is left then goes with the next delete
@@ -221,6 +228,7 @@ pub(crate) async fn delete(
                 if put_back(st, &by, of, (uid, mark), marked, REFUSED).await? {
                     return Err(ApiError::FailedPrecondition(why));
                 }
+                last = ApiError::FailedPrecondition(why);
                 continue;
             }
             Err(OpError::NotFound(why) | OpError::Conflict(why)) => {
@@ -251,7 +259,7 @@ pub(crate) async fn delete(
 }
 
 /// The key of the freeze on `of` itself.
-fn freeze_key(of: &Scope) -> Result<Key, ApiError> {
+pub(crate) fn freeze_key(of: &Scope) -> Result<Key, ApiError> {
     let key = torngat_seam::holds::key_of(of)
         .ok_or_else(|| ApiError::Internal("the platform has no freeze".into()))?;
     key.map_err(|e| ApiError::Internal(e.to_string()))
@@ -261,6 +269,16 @@ fn freeze_key(of: &Scope) -> Result<Key, ApiError> {
 /// a project's delete back: it is of the organization, and no later project gets it from this one.
 async fn is_frozen(st: &AppState, of: &Scope) -> Result<bool, ApiError> {
     Ok(st.seam.get(&freeze_key(of)?).await?.is_some())
+}
+
+/// Whether what is in `of` is frozen: by its own freeze, or a project's by its organization's.
+pub(crate) async fn is_under_a_freeze(st: &AppState, of: &Scope) -> Result<bool, ApiError> {
+    if let Scope::Project { org, .. } = of
+        && is_frozen(st, &Scope::Organization { org: org.clone() }).await?
+    {
+        return Ok(true);
+    }
+    is_frozen(st, of).await
 }
 
 fn frozen(of: &Scope) -> ApiError {
@@ -416,11 +434,11 @@ pub(super) async fn clear_before_create(st: &AppState, of: &Scope) -> Result<(),
 
 /// Removes what `of` left, now that it is gone: `gone` is an organization's uid and the revision of
 /// its `gone` state key, `None` for a project. The record with an organization's texts goes first,
-/// then what `iam` holds ([`access_of`]), then the rows of [`LEFT`]: by key, whether it decodes or
-/// not, in pages of one transaction, before each of which `more` is asked. Each page is
-/// of one object ([`owner_of`]), on the condition that it is gone: a project, that there is none of
-/// the name (once there is one, the page removes nothing), and an organization, that its state key
-/// is at `gone`'s revision. Whether nothing is left to remove.
+/// then what `iam` holds ([`access_of`]), an organization's lifted freezes ([`lifted_of`]), then the
+/// rows of [`LEFT`]: by key, whether it decodes or not, in pages of one transaction, before each of
+/// which `more` is asked. Each page is of one object ([`owner_of`]), on the condition that it is
+/// gone: a project, that there is none of the name (once there is one, the page removes nothing), and
+/// an organization, that its state key is at `gone`'s revision. Whether nothing is left to remove.
 async fn clear(
     st: &AppState,
     of: &Scope,
@@ -431,17 +449,19 @@ async fn clear(
         clear_request(st, of, uid, at).await?;
     }
     let mut left = access_of(of)?;
+    if let Scope::Organization { org } = of {
+        left.push((lifted_of(org)?, LIFTED));
+    }
     for (keyspace, family) in LEFT {
         let prefix = under(keyspace, [vec![family], of.segments()].concat())?;
         left.push((prefix, family));
     }
     for (prefix, family) in left {
         let mut after = None;
+        // With a lifted freeze goes its note.
+        let most = MAX_OPERATIONS / if family == LIFTED { 2 } else { 1 };
         loop {
-            let rows = st
-                .seam
-                .list(&prefix, after.as_ref(), MAX_OPERATIONS)
-                .await?;
+            let rows = st.seam.list(&prefix, after.as_ref(), most).await?;
             let Some((first, _)) = rows.first() else {
                 break;
             };
@@ -452,6 +472,11 @@ async fn clear(
                     break;
                 }
                 after = Some(key.clone());
+                if family == LIFTED {
+                    let note = torngat_seam::holds::note_key(last_segment(&key));
+                    let key = note.map_err(|e| ApiError::Internal(e.to_string()))?;
+                    page.push(Operation::Delete { key });
+                }
                 if !(family == OPERATIONS && is_waited_for(&v)) {
                     page.push(Operation::Delete { key });
                 }
@@ -536,7 +561,9 @@ mod tests {
     /// Every keyspace that the serving program writes, but the platform's, says what a project's
     /// delete does with it: what is there keeps the project from being deleted, or goes with it
     /// (`ops`: [`LEFT`], and the role bindings in `iam/orgs`: [`access_of`]), or is the project
-    /// itself (`tenancy`), or is of organizations alone (`iam/gone/orgs`). A new one fails here.
+    /// itself (`tenancy`), or is of organizations alone (`iam/gone/orgs`). In `holds`, a freeze keeps
+    /// a project from being deleted, and those lifted go with the organization ([`lifted_of`]). A
+    /// new one fails here.
     #[test]
     fn every_serving_keyspace_says_whether_it_holds_project_content() {
         let written = torngat_seam::SERVING_WRITES.allowed.iter().copied();
@@ -548,7 +575,14 @@ mod tests {
             "iam/platform/providers",
             "iam/platform/state",
         ];
-        let others = ["iam/gone/orgs", "iam/orgs", "ops", "tenancy"];
+        let others = [
+            "holds/ended",
+            "holds/orgs",
+            "iam/gone/orgs",
+            "iam/orgs",
+            "ops",
+            "tenancy",
+        ];
         let known = PROJECT_KEYSPACES.into_iter().chain(others).chain(platform);
         assert_eq!(written, known.collect());
     }

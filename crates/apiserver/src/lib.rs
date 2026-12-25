@@ -12,7 +12,7 @@
 //!   before the body is read ([`auth::gate`]);
 //! - every route has a group, which says where it is served ([`routes`]): on a controller that
 //!   does not lead, the administrator is sent to the leader (`307`) before the body is read;
-//! - server-set fields in request bodies are ignored;
+//! - a create or an update with an unknown field or with what only the server sets is refused;
 //! - all user input is validated at this boundary (names in paths, specs, labels, sizes).
 //!
 //! The API is served over TLS only ([`serve_tls`]), with the API's certificate from the cluster
@@ -39,6 +39,7 @@ mod crud;
 mod custom_roles;
 mod deny_rules;
 mod error;
+mod freezes;
 mod handlers;
 mod identity_providers;
 mod images;
@@ -47,6 +48,7 @@ mod merge;
 mod networks;
 pub mod places;
 mod platform;
+mod query;
 pub mod revision;
 mod role_bindings;
 mod roles;

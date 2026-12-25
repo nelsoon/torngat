@@ -4,7 +4,7 @@
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Path, State};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use torngat_api::Scope;
 use torngat_api::image::{Image, ImageError, ImagePhase, ImageSpec, image_volume, staging_volume};
 use torngat_api::settings::ImageSettings;
@@ -67,7 +67,8 @@ pub(crate) async fn list(
     IMAGES.list(st, scope, q).await
 }
 
-pub(crate) async fn update(
+/// `V` is what the caller reads of an image.
+pub(crate) async fn update<V: Serialize + From<Image>>(
     st: &AppState,
     by: &Authorized,
     scope: Scope,
@@ -76,7 +77,10 @@ pub(crate) async fn update(
 ) -> Result<Json<Image>, ApiError> {
     let n = name("image", image)?;
     let check = async |old: Image, new: ImageSpec| Ok(old.spec.validate_update(&new)?);
-    IMAGES.update(st, by, &scope, &n, body(b)?, check).await
+    let of = (&scope, &n);
+    IMAGES
+        .update::<V, _, _, _>(st, by, of, body(b)?, check)
+        .await
 }
 
 pub(crate) async fn delete(
@@ -144,7 +148,7 @@ pub async fn update_image(
     Path((org, project, image)): Path<(String, String, String)>,
     b: Body<Update<ImageSpec>>,
 ) -> Result<Show<ImageView>, ApiError> {
-    let changed = update(&st, &by, project_scope(&org, &project)?, &image, b).await;
+    let changed = update::<ImageView>(&st, &by, project_scope(&org, &project)?, &image, b).await;
     changed.map(Into::into)
 }
 

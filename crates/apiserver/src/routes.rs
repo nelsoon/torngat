@@ -52,8 +52,8 @@ pub enum Group {
     /// Node and member status, node changes, roles: reads could later be served from any
     /// controller's copy.
     Nodes,
-    /// Security settings, administrator keys, join and renewal tokens: current, and written under
-    /// the leader's checks. Only ever the leader.
+    /// Security settings, administrator keys, join and renewal tokens, what makes and
+    /// lifts a freeze: current, and written under the leader's checks. Only ever the leader.
     Security,
     /// A backup: the platform key, one at a time. Only ever the leader.
     Backup,
@@ -307,8 +307,15 @@ pub struct Route {
     /// Of its handler: only a route under a permission on the platform may answer a stored object
     /// (`a_tenant_route_never_answers_a_stored_object`).
     pub answer: Answer,
-    /// The handler, by its full path in the code; only the tests ask.
+    /// The parameters of the query that its handler reads. Every route takes those of
+    /// [`torngat_api::read`] too, and no other ([`crate::query`]).
+    pub query: &'static [&'static str],
+    /// The handler, by its full path in the code; only the tests ask, as of the next two.
     pub handler: &'static str,
+    /// Whether the type of its query refuses other parameters itself ([`crate::query::Takes`]).
+    pub refuses_others: bool,
+    /// The type of what the handler answers, by its full path.
+    pub output: &'static str,
 }
 
 impl Route {
@@ -561,7 +568,10 @@ impl Routes {
             group,
             access,
             answer: H::ANSWER,
+            query: H::query(),
             handler: std::any::type_name::<H>(),
+            refuses_others: H::refuses_others(),
+            output: H::output(),
         });
         self
     }
@@ -572,12 +582,12 @@ impl Routes {
 pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     use crate::handlers::*;
     use crate::platform::{
-        self, admin_keys, backup, host_networks, identity_providers as operators, join_tokens,
-        members, nodes, organizations, placement, pools, provider_networks, registrations,
-        removals, settings, volume_types,
+        self, admin_keys, backup, freezes as platform_freezes, host_networks,
+        identity_providers as operators, join_tokens, members, nodes, organizations, placement,
+        pools, provider_networks, registrations, removals, settings, volume_types,
     };
     use crate::{
-        catalog, console, custom_roles, deny_rules, identity_providers, images, networks,
+        catalog, console, custom_roles, deny_rules, freezes, identity_providers, images, networks,
         role_bindings, roles, storage, tag_bindings, tags, tenancy,
     };
     use Group::*;
@@ -625,6 +635,8 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const PLATFORM_PROVIDER: &str = "/v1/platform/identityProviders/{provider}";
     const IDENTITY_PROVIDERS: &str = "/v1/orgs/{org}/identityProviders";
     const IDENTITY_PROVIDER: &str = "/v1/orgs/{org}/identityProviders/{provider}";
+    const FREEZES: &str = "/v1/platform/freezes";
+    const FREEZE: &str = "/v1/platform/freezes/{id}";
     const ORGANIZATION_BINDINGS: &str = "/v1/orgs/{org}/roleBindings";
     const ORGANIZATION_BINDING: &str = "/v1/orgs/{org}/roleBindings/{binding}";
     const PROJECT_BINDINGS: &str = "/v1/orgs/{org}/projects/{project}/roleBindings";
@@ -1342,6 +1354,50 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
+        FREEZES,
+        Reads,
+        platform(PlatformFreezesList),
+        platform_freezes::list_freezes,
+    )
+    .add(
+        Post,
+        FREEZES,
+        Security,
+        platform(PlatformFreezesCreate),
+        platform_freezes::create_freeze,
+    )
+    // By the organization's and project's names, which the body has.
+    .add(
+        Post,
+        "/v1/platform/freezes:lift",
+        Security,
+        platform(PlatformFreezesLift),
+        platform_freezes::lift_freeze_of,
+    )
+    .add(
+        Get,
+        FREEZE,
+        Reads,
+        platform(PlatformFreezesGet),
+        platform_freezes::get_freeze,
+    )
+    // `{id}:lift`, the one custom method: any other is `404`.
+    .add(
+        Post,
+        FREEZE,
+        Security,
+        platform(PlatformFreezesLift),
+        platform_freezes::lift_freeze,
+    )
+    .add(
+        Get,
+        "/v1/orgs/{org}/freezes",
+        Reads,
+        organization(TenancyFreezesList),
+        freezes::list_freezes,
+    )
+    .add(
+        Get,
         ORGANIZATION,
         Reads,
         organization(TenancyOrganizationsGet),
@@ -1878,7 +1934,10 @@ mod tests {
                 group: Group::Writes,
                 access,
                 answer: Answer::Shown,
+                query: &[],
                 handler: "",
+                refuses_others: false,
+                output: "",
             })
         };
         let organization = Access::needs(ScopeFrom::Organization, MOVE);
@@ -1916,7 +1975,10 @@ mod tests {
                 group: Group::Reads,
                 access: Access::needs(scope, Permission::ComputeInstancesGet),
                 answer: Answer::Shown,
+                query: &[],
                 handler: "",
+                refuses_others: false,
+                output: "",
             };
             assert_eq!(route.credential(), want, "{scope:?}");
         }
@@ -1956,6 +2018,7 @@ mod tests {
                 Scope::Platform
             } else if r.path == "/v1/orgs/{org}"
                 || r.path == "/v1/orgs/{org}/projects"
+                || r.path == "/v1/orgs/{org}/freezes"
                 || r.path == "/v1/orgs/{org}/identityProviders"
                 || r.path == "/v1/orgs/{org}/identityProviders/{provider}"
                 || r.path == "/v1/orgs/{org}/policy"
@@ -1972,9 +2035,9 @@ mod tests {
                 // a rule on the project could otherwise be lifted by its own administrator.
                 || r.path.contains("/tagBindings") && r.verb != Verb::Get
             {
-                // The organization itself, the collection of its projects, its identity providers,
-                // its own roles, its deny rules and tag keys, the role bindings on it, the catalog as
-                // it is read in it.
+                // The organization itself, the collection of its projects, the freezes in it, its
+                // identity providers, its own roles, its deny rules and tag keys, the role bindings
+                // on it, the catalog as it is read in it.
                 Scope::Organization { org: "a-org" }
             } else if r.path == "/v1/orgs/{org}/projects/{project}"
                 || r.path.starts_with("/v1/orgs/{org}/projects/{project}/")
@@ -2111,6 +2174,7 @@ mod tests {
 /v1/orgs/{org}/catalog/networks/{network}
 /v1/orgs/{org}/catalog/volumeTypes
 /v1/orgs/{org}/catalog/volumeTypes/{type}
+/v1/orgs/{org}/freezes
 /v1/orgs/{org}/identityProviders
 /v1/orgs/{org}/identityProviders/{provider}
 /v1/orgs/{org}/projects
@@ -2157,6 +2221,9 @@ mod tests {
 /v1/platform/adminKeys
 /v1/platform/adminKeys/{name}
 /v1/platform/backup
+/v1/platform/freezes
+/v1/platform/freezes/{id}
+/v1/platform/freezes:lift
 /v1/platform/hostNetworks
 /v1/platform/hostNetworks/{network}
 /v1/platform/identityProviders
@@ -2342,6 +2409,12 @@ POST /v1/platform/identityProviders/{provider}:enable platform.identityProviders
 DELETE /v1/platform/identityProviders/{provider} platform.identityProviders.delete
 GET /v1/orgs/{org} tenancy.organizations.get
 PATCH /v1/orgs/{org} tenancy.organizations.update
+GET /v1/platform/freezes platform.freezes.list
+POST /v1/platform/freezes platform.freezes.create
+POST /v1/platform/freezes:lift platform.freezes.lift
+GET /v1/platform/freezes/{id} platform.freezes.get
+POST /v1/platform/freezes/{id} platform.freezes.lift
+GET /v1/orgs/{org}/freezes tenancy.freezes.list
 GET /v1/orgs/{org}/identityProviders iam.providers.list
 POST /v1/orgs/{org}/identityProviders iam.providers.create
 GET /v1/orgs/{org}/identityProviders/{provider} iam.providers.get
@@ -2608,6 +2681,12 @@ POST /v1/platform/identityProviders/{provider}:enable: platform.admin
 DELETE /v1/platform/identityProviders/{provider}: platform.admin
 GET /v1/orgs/{org}: viewer, editor, admin, auditor
 PATCH /v1/orgs/{org}: admin
+GET /v1/platform/freezes: platform.viewer, platform.admin
+POST /v1/platform/freezes: platform.admin
+POST /v1/platform/freezes:lift: platform.admin
+GET /v1/platform/freezes/{id}: platform.viewer, platform.admin
+POST /v1/platform/freezes/{id}: platform.admin
+GET /v1/orgs/{org}/freezes: viewer, editor, admin, auditor
 GET /v1/orgs/{org}/identityProviders: admin, auditor
 POST /v1/orgs/{org}/identityProviders: admin
 GET /v1/orgs/{org}/identityProviders/{provider}: admin, auditor

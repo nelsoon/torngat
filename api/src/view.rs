@@ -110,6 +110,7 @@ use uuid::Uuid;
 
 use crate::compute::{InstancePhase, InstanceSpec, InstanceStatus};
 use crate::deny::DenyRule;
+use crate::freeze::{Freeze, FreezeDeletes, FreezeLevel};
 use crate::iam::{Policy, Role, RoleBinding};
 use crate::identity::{IdentityProviderSpec, IdentityProviderStatus};
 use crate::image::{ImageFormat, ImagePhase, ImageSpec, ImageStatus};
@@ -154,6 +155,7 @@ shown!(
     FolderView,
     ProjectView,
     IdentityProviderView,
+    FreezeView,
     RoleBinding,
     Policy,
     Role,
@@ -201,6 +203,68 @@ pub struct Deleted {
     /// The object is deleted, but what it left is not all removed yet: what to do about it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleanup: Option<String>,
+}
+
+/// A freeze on an organization or a project, as the customer reads it: with its reason, without who
+/// made it nor the operator's note.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FreezeView {
+    pub organization: Name,
+    /// Absent when the whole organization is frozen.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<Name>,
+    /// Absent when the freeze's record cannot be read, as `object_uid`, `reason` and `time`: it
+    /// freezes all the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub object_uid: Option<Uuid>,
+    pub level: FreezeLevel,
+    /// What was asked for, not what is refused: that is in `not_enforced_yet`.
+    pub deletes: FreezeDeletes,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(
+        default,
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub time: Option<OffsetDateTime>,
+    pub enforced: Vec<String>,
+    pub not_enforced_yet: Vec<String>,
+}
+
+impl From<Freeze> for FreezeView {
+    fn from(f: Freeze) -> Self {
+        let Freeze {
+            organization,
+            project,
+            uid,
+            object_uid,
+            level,
+            deletes,
+            reason,
+            note: _,
+            by: _,
+            time,
+            lifted: _,
+            enforced,
+            not_enforced_yet,
+            instances: _,
+        } = f;
+        Self {
+            organization,
+            project,
+            uid,
+            object_uid,
+            level,
+            deletes,
+            reason,
+            time,
+            enforced,
+            not_enforced_yet,
+        }
+    }
 }
 
 /// The answer of a call that has nothing to say: `{}`.

@@ -6,11 +6,12 @@ use torngat_iam::{DenyRuleRecord, Format, StoredDenyRule};
 
 use super::*;
 
-/// What lists, reads and deletes the rules, which no rule denies.
-const REPAIRS: [&str; 3] = [
+/// What lists, reads and deletes the rules, and what lists the freezes, which no rule denies.
+const NEVER_DENIED: [&str; 4] = [
     "iam.denyRules.list",
     "iam.denyRules.get",
     "iam.denyRules.delete",
+    "tenancy.freezes.list",
 ];
 
 /// Who a rule names, in the words of the plan.
@@ -73,7 +74,7 @@ impl Rule {
                 .filter(|n| !matches!(n, Named::All))
                 .collect(),
             only: match r.below(4) {
-                0 | 1 if !p.is_platform() && !REPAIRS.contains(&p.name()) => Some(p),
+                0 | 1 if !p.is_platform() && !NEVER_DENIED.contains(&p.name()) => Some(p),
                 2 => Some(Permission::NetworkNetworksDelete),
                 _ => None,
             },
@@ -97,7 +98,7 @@ impl Rule {
         };
         let changes = !(p.name().ends_with(".get") || p.name().ends_with(".list"));
         !self.old
-            && !REPAIRS.contains(&p.name())
+            && !NEVER_DENIED.contains(&p.name())
             && plan.is_there(self.spot)
             && plan.reaches(self.spot, target)
             && self.principals.iter().any(|n| names(n, true))
