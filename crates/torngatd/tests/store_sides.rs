@@ -4102,6 +4102,7 @@ const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
         "refuse_for_the_platform_s",
     ),
     ("crates/cli/src/http.rs", "of"),
+    ("crates/cli/src/login.rs", "refuse_the_platform_s"),
     (
         "crates/seam/src/operations/volume.rs",
         "is_a_platform_volume_s",

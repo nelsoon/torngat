@@ -407,6 +407,60 @@ mod tests {
         assert!(held(&uploads).await.contains(&absent));
     }
 
+    /// #552: the upload of an image whose project or organization is frozen stays for as long, and
+    /// has its whole time again after the lift. An image being deleted keeps none, frozen or not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_upload_outlasts_a_freeze() {
+        use crate::node_index::tests::{projects, store};
+        let web = projects()[0].clone();
+        for freeze in holds::keys_over(&web).unwrap() {
+            let (_store_dir, store) = store().await;
+            let key = Arc::new(torngat_keys::PlatformKey::generate().unwrap());
+            let ctl = Serving::from(crate::Controller::new(store.clone(), key));
+            let by = Read {
+                seam: ctl.seam,
+                current: ctl.current,
+                projects: false,
+            };
+            let mut up = image("pending", None, false);
+            up.metadata.scope = web.clone();
+            let uid = up.metadata.uid;
+            let at = keys::image(&web, &up.metadata.name).unwrap();
+            let any = Precondition::None;
+            let put = async |key: &Key, value: Vec<u8>| {
+                store.put(key.clone(), value, any).await.unwrap();
+            };
+            put(&at, serde_json::to_vec(&up).unwrap()).await;
+            let (dir, uploads) = with_parts(&[uid]).await;
+            let days_pass = || {
+                let old = std::time::SystemTime::now() - 3 * UPLOAD_STALE;
+                let of = dir.path().join("uploads").join(uid.to_string());
+                for path in [of.join("part-00001"), of] {
+                    let file = std::fs::File::open(path).unwrap();
+                    file.set_modified(old).unwrap();
+                }
+            };
+            let sweep = async || sweep_once(&uploads, || read_images(&by)).await.unwrap();
+
+            days_pass();
+            put(&freeze, b"no record".to_vec()).await;
+            assert_eq!(sweep().await, 0, "{freeze:?}");
+            store.delete(freeze.clone(), any).await.unwrap();
+            assert_eq!(sweep().await, 0, "just lifted: {freeze:?}");
+            days_pass();
+            let other = Key::new("holds", ["orgs", "acme", "projects", "other"]).unwrap();
+            put(&other, b"no record".to_vec()).await;
+            assert_eq!(sweep().await, 1, "long lifted: {freeze:?}");
+
+            uploads.put_part(uid, 1, &b"a"[..]).await.unwrap();
+            put(&freeze, b"no record".to_vec()).await;
+            up.metadata.delete_time = Some(time::OffsetDateTime::UNIX_EPOCH);
+            put(&at, serde_json::to_vec(&up).unwrap()).await;
+            assert_eq!(sweep().await, 1, "being deleted: {freeze:?}");
+            store.shutdown().await.unwrap();
+        }
+    }
+
     /// #571: an upload stays while two image records say its uid, whichever comes first and whatever they
     /// say.
     #[tokio::test]

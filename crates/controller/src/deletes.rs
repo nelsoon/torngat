@@ -79,6 +79,7 @@ async fn finish_deletes_then(
     let rows = list_all(seam, &keys::all_instances()?).await?;
     between.await;
     let nodes = node_uids(seam).await?;
+    let mut lets = Lets::new();
     // One that does not decode is left: it may be anything.
     let instances: Vec<(Instance, u64)> = rows
         .into_iter()
@@ -95,7 +96,7 @@ async fn finish_deletes_then(
         .iter()
         .filter(|(i, _)| i.metadata.delete_time.is_some() && !unused.has(&i.metadata))
     {
-        match finish_one(seam, *revision, inst, &nodes).await {
+        match finish_one(seam, *revision, inst, &nodes, &mut lets).await {
             Ok(true) => {
                 tracing::info!(instance = %inst.metadata.uid, "deleted instance removed");
                 removed += 1;
