@@ -38,8 +38,9 @@ use torngat_pki::admin::AdminFingerprint;
 use crate::admin_keys::admin_keys_key;
 use crate::error::WouldDo;
 use crate::handlers::{name, project_scope};
-use crate::load::{NodeRead, Stamp};
-use crate::routes::{self, Access, Place, ScopeFrom};
+use crate::load::{Loaded, Loads, NodeRead, Stamp};
+use crate::role_bindings::role_as;
+use crate::routes::{self, Access, Place, ScopeFrom, Side};
 use crate::tenancy::path;
 use crate::tokens::{self, Presented, Vouched};
 use crate::{ApiError, AppState, Gate, Listener, body_time, places, query};
@@ -460,8 +461,9 @@ impl From<Option<AdminFingerprint>> for Credential {
 /// What `req` comes with, taken off it, `Authorization` too, whatever it holds. A bearer is a session,
 /// and at the exchange, there alone, the token of a provider. It is read only
 /// where the gate has what it is checked with ([`Gate::tokens`]), on the network listener, for a
-/// request served here on a route that names an organization, and only when the connection proved no
-/// key: a key beside a bearer is judged alone. Every other request is one without a bearer.
+/// request served here on a route that names an organization which this side serves (#553), and only
+/// when the connection proved no key: a key beside a bearer is judged alone. Every other request is
+/// one without a bearer.
 fn credential(gate: &Gate, admitted: &Admitted<'_>, req: &mut Request) -> Credential {
     let key = req.extensions_mut().remove::<ClientKey>().and_then(|k| k.0);
     let token = tokens::take_token(req.headers_mut());
@@ -738,9 +740,7 @@ enum Asked {
     For(Option<Permission>, On),
     /// To have come with a provider's token, for a session.
     Exchange,
-    /// To be somebody there, with no permission to hold.
-    Belonging(On),
-    /// The same, with a session, which the route is about.
+    /// To belong there, with a session, which the route is about.
     Session(On),
     /// A path parameter does not decode, so on what cannot be told: nothing is decided, and this
     /// answer (the one every handler's own reading of it gives) stands in for the handler's.
@@ -760,22 +760,42 @@ async fn needs_of(route: Option<&routes::Route>, req: &mut Request) -> Result<As
         Ok(Path(params)) => params,
         Err(e) => return Ok(Asked::Undecoded(e.into_response())),
     };
-    let no_scope = || ApiError::Internal(format!("{access:?}: no scope in its path"));
+    let named = |from: ScopeFrom| {
+        let param = |name: &str| Some(params.iter().find(|(n, _)| n == name)?.1.as_str());
+        Some((None, from.of(param)?))
+    };
+    let asked = match access {
+        Access::Needs(needs) => needs.of(&params).map(|(p, scope)| (Some(p), scope)),
+        Access::SignedIn { scope } => scope.and_then(named),
+        Access::Session => named(ScopeFrom::Organization),
+        Access::AnyCaller | Access::Exchange => None,
+    };
+    let (permission, scope) =
+        asked.ok_or_else(|| ApiError::Internal(format!("{access:?}: no scope in its path")))?;
+    let past_a_freeze = matches!(access, Access::Needs(needs) if needs.passes_a_freeze(&params));
+    let on = match On::new(scope)? {
+        On::Node(on) if past_a_freeze => On::PastAFreeze(on),
+        on => on,
+    };
     Ok(match access {
-        Access::AnyCaller => Asked::Nothing,
-        Access::Exchange => Asked::Exchange,
-        Access::SignedIn { scope } => {
-            Asked::Belonging(On::new(scope.named_in(&params).ok_or_else(no_scope)?)?)
-        }
-        Access::Session => {
-            let scope = ScopeFrom::Organization.named_in(&params);
-            Asked::Session(On::new(scope.ok_or_else(no_scope)?)?)
-        }
-        Access::Needs(needs) => {
-            let (permission, scope) = needs.of(&params).ok_or_else(no_scope)?;
-            Asked::For(permission, On::new(scope)?)
-        }
+        Access::Session => Asked::Session(on),
+        _ => Asked::For(permission, on),
     })
+}
+
+/// Whether the path of `req` is of an organization that the operators' side does not serve (#553):
+/// any but the platform's own, also where its name does not decode.
+async fn is_a_customer_s(req: &mut Request) -> bool {
+    let matched = req.extensions().get::<MatchedPath>();
+    if !matched.is_some_and(|p| p.as_str().starts_with("/v1/orgs/")) {
+        return false;
+    }
+    let params = req.extract_parts::<Path<Vec<(String, String)>>>().await;
+    let params = params.map_or_else(|_| Vec::new(), |Path(params)| params);
+    let org = params.iter().find(|(name, _)| name == "org");
+    // A custom method's suffix is no part of the name, which has no `:`.
+    let org = org.and_then(|(_, org)| org.split(':').next());
+    org.is_none_or(|org| Side::of_organization(org) != Side::Platform)
 }
 
 /// The gate's third step ([`gate`]): `caller`, once they have what `route` asks for `req`
@@ -795,6 +815,10 @@ async fn permit(
     if matches!(caller.principal, Principal::User(_)) && !route.is_some_and(takes_people) {
         return Err(ApiError::Unauthenticated);
     }
+    if gate.only == Some(Side::Platform) && is_a_customer_s(req).await {
+        let unknown = crate::not_found().await.into_response();
+        return Ok((caller, Some(unknown)));
+    }
     let asked = needs_of(route, req).await?;
     // As on every route: a key is told of a wrong parameter before it is told that it has no session
     // and needs none.
@@ -810,17 +834,15 @@ async fn permit(
             req.extensions_mut().insert(exchange);
             Ok((caller, None))
         }
-        Asked::Belonging(on) => {
-            let caller = belonging(&gate.state, caller, || again.check(), &on).await?;
-            Ok((caller, None))
-        }
         Asked::Session(on) => {
             if matches!(caller.principal, Principal::AdminKey { .. }) {
                 return Err(ApiError::FailedPrecondition(
                     "an administrator key has no session: it was not signed in with".into(),
                 ));
             }
-            let caller = belonging(&gate.state, caller, || again.check(), &on).await?;
+            let on = on.asked_of(gate.only);
+            let caller = authorize(gate, caller, || again.check(), None, &on, None).await?;
+            let caller = caller.caller;
             let current = session::Current::of(&gate.state, &caller);
             let current = current.ok_or(ApiError::Unauthenticated)?;
             req.extensions_mut().insert(current);
@@ -895,34 +917,18 @@ async fn belongs(
     evaluator: &Arc<dyn Evaluator>,
     caller: &Caller,
     on: &On,
-) -> Result<Caller, ApiError>
-where
-    F: Future<Output = Result<Caller, ApiError>>,
-{
-    for checks in 1..=CALLER_CHECKS {
-        let who = Who::from(&caller.principal);
-        let (user, on) = match (&who, on) {
-            (Who::Key, On::Node(on)) => {
-                let read = state.loads.read(&state.seam, &who, on, None, false);
-                there(last_node(&read.await?.nodes)?)?;
-                return Ok(caller);
-            }
-            (Who::User(user), On::Node(on)) => (user, on),
-            (Who::Account(_), _) | (_, On::Operation(_)) => {
-                return Err(ApiError::Unauthenticated);
-            }
-        };
-        let checked = caller.checked.as_ref();
-        let read = state
-            .loads
-            .read(&state.seam, &who, on, checked, false)
-            .await?;
-        if read.checked.as_ref() == checked {
-            session::still_vouched(&caller, &read)?;
-            return match is_signed_in(&read.facts, user) {
-                true => Ok(caller),
-                false => Err(ApiError::Unauthenticated),
-            };
+) -> Result<Option<Decided>, ApiError> {
+    let who = evaluator.who(&caller.principal);
+    let refused = || {
+        state.places.denied(&caller.principal);
+        ApiError::NotOf(on.scope().to_string())
+    };
+    let node = match on {
+        On::Node(node) | On::PastAFreeze(node) => node,
+        On::Elsewhere(_) if who == Who::Key => return Err(ApiError::OnOperatorsSide),
+        On::Elsewhere(_) => return Err(refused()),
+        On::Operation(_) => {
+            return Err(ApiError::Internal("nobody belongs to an operation".into()));
         }
     };
     // As in [`decide`] (#558).
@@ -937,6 +943,7 @@ where
     if read.checked.is_some() && read.checked.as_ref() != checked {
         return Ok(None);
     }
+    session::still_vouched(caller, &read)?;
     match torngat_iam::belongs(&read.facts, &who, on.scope()) {
         Ok(true) => Ok(Some(Decided {
             caller: caller.clone(),
@@ -1001,7 +1008,9 @@ async fn decide(
         return Ok(None);
     }
     session::still_vouched(caller, &read)?;
-    state.loads.log_damaged(&evaluator.damaged(&read.facts));
+    if let On::PastAFreeze(_) = on {
+        read.facts.frozen = Frozen::No;
+    }
     let scope = on.scope();
     let unchecked = |e: &dyn std::fmt::Display| {
         tracing::error!(%permission, error = %e, "a permission could not be checked: refused");
@@ -1052,8 +1061,66 @@ async fn decide(
             Err(denied(WouldDo::default()))
         }
         Ok(Outcome::Allow { by }) => {
+            let not_held = |lacks| {
+                state.places.denied(&caller.principal);
+                match evaluator.decide_for_giving(&read.facts, &who, lacks, scope) {
+                    Ok(Outcome::Deny { held_by, rules }) => would_do(lacks, held_by, rules),
+                    _ => Err(ApiError::PermissionUnchecked),
+                }
+            };
+            // The administrator's key holds everything, and gives any role there is; no custom role
+            // is read for it here: whether this one is there is what the write is made on.
+            let gives = gives.filter(|_| who != Who::Key);
+            if let Some(Gives::Permissions(added)) = gives {
+                let lacks = evaluator.first_lacking(&read.facts, &who, added, scope);
+                if let Some(lacks) = lacks.map_err(undecided)? {
+                    return Err(ApiError::PermissionNotHeld {
+                        permission: lacks,
+                        resource: scope.to_string(),
+                        roles: not_held(lacks)?,
+                    });
+                }
+            }
+            if let Some(Gives::Role(role, owner)) = gives {
+                let may = |owner| {
+                    let may = evaluator.may_give(&read.facts, &who, role, owner, scope);
+                    may.map_err(undecided)
+                };
+                match may(*owner)? {
+                    Give::Yes => {}
+                    Give::NoSuchRole => {
+                        let own = match may(Some(RoleOwner::Organization))? {
+                            _ if unread => Own::Unreadable,
+                            Give::NoSuchRole => Own::None,
+                            _ => Own::There,
+                        };
+                        return Err(no_such_role(role, *owner, own, scope));
+                    }
+                    Give::NotHeld(Some(lacks)) => {
+                        return Err(ApiError::RoleNotHeld {
+                            role: role_as(role, *owner),
+                            permission: lacks,
+                            resource: scope.to_string(),
+                            roles: not_held(lacks)?,
+                        });
+                    }
+                    Give::InactivePermission => {
+                        return Err(crate::crud::invalid(format!(
+                            "the role {} has a permission that gives nothing on this server: only an \
+                             administrator key can give it",
+                            role_as(role, *owner)
+                        )));
+                    }
+                    // Nobody can show that they hold all of it.
+                    Give::NotHeld(None) => {
+                        state.places.denied(&caller.principal);
+                        return Err(ApiError::AdminKeyOnly);
+                    }
+                }
+            }
             let session = caller.session.as_ref().map(|open| &open.id);
-            tracing::debug!(caller = %caller.principal.name(), session, %permission, ?scope, ?by, "allowed");
+            tracing::debug!(caller = %caller.principal.name(), session, %permission, ?scope,
+                by = allowed_by(&by, &read.facts), "allowed");
             Ok(Some(Decided {
                 caller: caller.clone(),
                 nodes: read.nodes,
@@ -2501,9 +2568,11 @@ mod tests {
                     // What asks for no permission has nothing for an evaluator to refuse.
                     if r.access == Access::AnyCaller {
                         assert_eq!(answer.0.status(), StatusCode::OK, "{r:?}");
-                    } else if matches!(r.access, Access::SignedIn { .. }) {
-                        // There is no organization `org`.
-                        assert_eq!(answer.0.status(), StatusCode::NOT_FOUND, "{r:?}");
+                    } else if let Access::SignedIn { scope } = r.access {
+                        // There is no organization `org`, and no role `role`.
+                        let one = scope.is_some() || r.path.ends_with("/{role}");
+                        let want = if one { 404 } else { 200 };
+                        assert_eq!(answer.0.status(), want, "{r:?}");
                     } else if matches!(r.access, Access::Exchange | Access::Session) {
                         // An administrator's key needs no session, and has none.
                         assert_eq!(answer.0.status(), StatusCode::BAD_REQUEST, "{r:?}");
@@ -2707,6 +2776,7 @@ mod tests {
                     principal,
                     checked: None,
                     vouched: None,
+                    session: None,
                 };
                 let on = On::Node(Scope::Organization {
                     org: torngat_api::Name::new(org).unwrap(),

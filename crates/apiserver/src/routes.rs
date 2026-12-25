@@ -114,8 +114,8 @@ pub fn takes_a_place(route: Option<&Route>) -> bool {
 pub enum Credential {
     /// The administrator's key only.
     Administrator,
-    /// The administrator's key, and the token of a person of the organization the path names
-    /// ([`crate::tokens`]).
+    /// The administrator's key, and a person of the organization the path names: with their session,
+    /// and at the exchange with their provider's token ([`crate::tokens`]).
     TenantOrAdministrator,
 }
 
@@ -303,7 +303,7 @@ impl Access {
     /// ([`Needs::past_a_freeze`]).
     const fn with_past_a_freeze(self, past_a_freeze: &'static [&'static str]) -> Self {
         match self {
-            Self::AnyCaller | Self::SignedIn { .. } | Self::Exchange => self,
+            Self::AnyCaller | Self::SignedIn { .. } | Self::Exchange | Self::Session => self,
             Self::Needs(needs) => Self::Needs(Needs {
                 past_a_freeze,
                 ..needs
@@ -381,7 +381,7 @@ impl Route {
         sides_of(self.path)
     }
 
-    /// Who may call it: an organization's and a project's routes take a person's token too, every
+    /// Who may call it: an organization's and a project's routes take a person's session too, every
     /// other the administrator's key only (an operation's and the predefined roles', whose paths
     /// name no organization, and for now a folder's). The gate asks it of every person.
     pub fn credential(&self) -> Credential {
@@ -390,10 +390,14 @@ impl Route {
                 scope: ScopeFrom::Organization | ScopeFrom::Project,
                 ..
             })
-            | Access::SignedIn { .. }
+            | Access::SignedIn {
+                scope: Some(ScopeFrom::Organization | ScopeFrom::Project),
+            }
             | Access::Exchange
             | Access::Session => Credential::TenantOrAdministrator,
-            Access::Needs(_) | Access::AnyCaller => Credential::Administrator,
+            Access::Needs(_) | Access::SignedIn { .. } | Access::AnyCaller => {
+                Credential::Administrator
+            }
         }
     }
 
@@ -2229,8 +2233,10 @@ mod tests {
                     assert_eq!(r.path, "/v1/version", "both sides serve {r:?}");
                     &[Side::Tenant, Side::Platform]
                 }
-                // A person who signed in belongs to an organization, never to the platform.
-                Access::SignedIn { .. } | Access::Exchange | Access::Session => &[Side::Tenant],
+                // What every platform has: operators ask it too.
+                Access::SignedIn { scope: None } => &[Side::Tenant, Side::Platform],
+                Access::SignedIn { scope: Some(scope) } => side(scope),
+                Access::Exchange | Access::Session => side(ScopeFrom::Organization),
                 Access::Needs(needs) => {
                     let want = side(needs.scope);
                     let methods = needs.methods.iter().map(|(_, p)| *p);
@@ -2423,14 +2429,16 @@ mod tests {
             "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
         ];
         // Of no permission, so no class says it: the gate looks for no freeze there, and each of them
-        // passes. A change that comes here is decided as one of `KNOWN`: the one that is here makes a
-        // session, as a frozen customer's people still sign in and read.
-        const NO_PERMISSION: [&str; 7] = [
+        // passes. A change that comes here is decided as one of `KNOWN`: the two that are here make a
+        // session, as a frozen customer's people still sign in and read, and end one's own.
+        const NO_PERMISSION: [&str; 9] = [
             "GET /v1/version",
             "GET /v1/roles",
             "GET /v1/roles/{role}",
             "GET /v1/orgs/{org}/whoami",
             "POST /v1/orgs/{org}/sessions",
+            "GET /v1/orgs/{org}/sessions/current",
+            "DELETE /v1/orgs/{org}/sessions/current",
             "GET /v1/orgs/{org}/roles",
             "GET /v1/orgs/{org}/roles/{role}",
         ];
@@ -2650,6 +2658,8 @@ GET /v1/orgs/{org}/whoami signed-in
 POST /v1/orgs/{org}/sessions exchange
 GET /v1/orgs/{org}/sessions/current own-session
 DELETE /v1/orgs/{org}/sessions/current own-session
+GET /v1/roles signed-in
+GET /v1/roles/{role} signed-in
 GET /v1/operations/{id} ops.operations.get
 GET /v1/platform/nodes platform.nodes.list
 GET /v1/platform/nodes/{node} platform.nodes.get
@@ -2956,6 +2966,8 @@ GET /v1/orgs/{org}/whoami: who belongs
 POST /v1/orgs/{org}/sessions: a provider's token
 GET /v1/orgs/{org}/sessions/current: whose session it is
 DELETE /v1/orgs/{org}/sessions/current: whose session it is
+GET /v1/roles: who signed in
+GET /v1/roles/{role}: who signed in
 GET /v1/operations/{id}: the administrator's key only
 GET /v1/platform/nodes: platform.viewer, platform.admin
 GET /v1/platform/nodes/{node}: platform.viewer, platform.admin

@@ -7,8 +7,9 @@
 //! Security rules enforced here (see docs/SECURITY-NOTES.md):
 //! - every request is authenticated before routing: the key its connection's client proved in the
 //!   TLS handshake must be one of the administrator keys the store keeps ([`admin_keys`]). A person's
-//!   token is a credential too ([`tokens`]), where the program gives the API the keys to check it
-//!   with ([`customers_router`]): none does yet;
+//!   session is a credential too ([`auth`]), which they have for the token of their organization's
+//!   identity provider ([`tokens`]), where the program gives the API the keys to check that with
+//!   ([`customers_router`]): none does yet;
 //! - every route names the permission it needs and the scope it is asked on, or says that any
 //!   authenticated caller may call it ([`routes::Access`]), checked before its handler runs and
 //!   before the body is read ([`auth::gate`]);
@@ -172,8 +173,9 @@ pub(crate) fn router_with(state: AppState, evaluator: Arc<dyn Evaluator>) -> Rou
     router_for(None, state, evaluator)
 }
 
-/// The customers' side of [`router`], which takes the tokens of the people that organizations'
-/// identity providers sign in ([`tokens`]) on the network listener, checked with `keys`.
+/// The customers' side of [`router`], which takes the sessions of the people that organizations'
+/// identity providers sign in, on the network listener; and at the exchange, which gives them one,
+/// their provider's token ([`tokens`]), checked with `keys`.
 pub fn customers_router(state: AppState, keys: torngat_oidc::ProviderKeys) -> Router {
     let tokens = tokens::SignIn::new(keys);
     let roles = Arc::new(Roles::default());

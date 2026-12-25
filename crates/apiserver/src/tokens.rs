@@ -1,12 +1,13 @@
-//! A person's token as the credential of a request (#557): whose providers are asked, the checks of
-//! `torngat_oidc` against the one that vouches for it, and who the person is.
+//! A provider's token as the credential of one request, the exchange for a session (#557, #558):
+//! whose providers are asked, the checks of `torngat_oidc` against the one that vouches for it, and
+//! who the person is.
 //!
 //! The organization that the path names says whose providers count, so a person is somebody in that
 //! organization alone. Its providers are read once a second at most, and at most [`READS`] such reads
 //! run at once ([`SignIn::providers_of`]): a token that nobody signed names any organization and
-//! costs no more. What was found then only refuses, or is checked again: the decision's own read
-//! finds the provider's record as it is ([`crate::load`]), and when it is another one by then, the
-//! token is checked again against the record of that moment ([`Presented::check`]).
+//! costs no more. What was found then only refuses, or is checked again: the exchange's own read
+//! finds the provider's record as it is, and when it is another one by then, the token is checked
+//! again against the record of that moment ([`Presented::check`]).
 //!
 //! Nothing of a token is logged before its signature held, and after it only the provider's path and
 //! the reason. No program gives the API the keys it checks tokens with yet
@@ -27,7 +28,9 @@ use torngat_api::tenancy::State as Life;
 use torngat_api::whoami::WhoAmI;
 use torngat_api::{Name, Scope};
 use torngat_iam::{Person, PersonOwner, Principal, Subject};
-use torngat_oidc::{Algorithm, KeySource, ProviderKeys, Record, Refusal, Unverified};
+use torngat_oidc::{
+    Algorithm, KeySet, KeySource, ProviderKeys, Record, Refusal, Signed, Unverified,
+};
 use torngat_pki::SessionToken;
 use torngat_seam::Seam;
 use torngat_store::{ReadSet, SetRead};

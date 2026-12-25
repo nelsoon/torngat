@@ -7,6 +7,11 @@ use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use serde_json::{Value, json};
+use torngat_api::Scope;
+use torngat_api::constraints::Violation;
+use torngat_api::iam::{
+    DENIED_BY_RULE, MAX_CUSTOM_ROLES_NAMED, MAX_DENY_RULES_NAMED, PermissionDenied, RoleName,
+};
 use torngat_api::session::{ORGANIZATION_SESSIONS_FULL, SESSION_ENDED};
 use torngat_seam::OpError;
 use torngat_seam::holds::Hold;
@@ -328,6 +333,7 @@ impl ApiError {
             | ApiError::SignInUnchecked
             | ApiError::SignInBusy
             | ApiError::SessionNotEnded
+            | ApiError::SignInRefusedForNow
             | ApiError::PermissionUnchecked
             | ApiError::DenyRulesUnreadable
             | ApiError::NotCleared(_) => (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE"),
@@ -345,6 +351,7 @@ impl ApiError {
                 | ApiError::SignInUnchecked
                 | ApiError::SignInBusy
                 | ApiError::SessionNotEnded
+                | ApiError::SignInRefusedForNow
                 | ApiError::PermissionUnchecked
                 | ApiError::DenyRulesUnreadable
                 | ApiError::NotCleared(_)

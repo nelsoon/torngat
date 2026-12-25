@@ -128,6 +128,8 @@ pub(crate) struct Loaded {
     earlier_tags: Vec<Scope>,
     /// What the caller was checked against, as it is now; `None` when it was not looked at.
     pub(crate) checked: Option<Stamp>,
+    /// The nodes of the chain that are frozen, each with its freeze's record if that can be read.
+    pub(crate) freezes: Vec<(Scope, Option<Hold>)>,
     /// The `metadata.generation` of the record of the caller's provider; `None`: there is none.
     pub(crate) provider_generation: Option<u64>,
     /// Given back with the facts: the memory they take is bounded too.

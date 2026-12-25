@@ -1080,7 +1080,9 @@ fn the_load_s_worst_case_fits_its_bound() {
     let rules = MAX_DENY_RULES_PER_ORGANIZATION * rule;
     let tags = MAX_NODE_TAGS_RECORD_LEN;
     assert_eq!(plan.tags.len(), nodes);
-    let worst = nodes * (STATE + rows * row + tags) + RECORD + providers + roles + rules;
+    // The conditions of its role bindings, beside the rest of each (#559).
+    let of_node = STATE + freeze + rows * row + MAX_CONDITION_BYTES_PER_NODE + tags;
+    let worst = nodes * of_node + RECORD + providers + roles + rules;
     let worst = worst + session;
     assert!(worst <= MAX_SET_BYTES, "{worst}");
     // And every formula stored on them can be asked in one decision.

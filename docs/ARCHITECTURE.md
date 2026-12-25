@@ -770,12 +770,14 @@ Only the API writes a type's record; the controller's passes read it, whether it
      Handlers read the principal; the raw key and the bearer are taken off the request.
   3. *Authorization* (`authorize`): what the route asks of its caller, declared with it in the
      table (`routes::Access`, an argument of `Routes::add`): a permission and where its scope is
-     in the path, or any authenticated caller (`GET /v1/version`), or whoever is signed in there
-     (`SignedIn`: `GET /v1/orgs/{org}/whoami`), or a person with a provider's token, for a session
-     (`Exchange`: `POST /v1/orgs/{org}/sessions`), or a person about the session they came with
-     (`Session`: `GET` and `DELETE /v1/orgs/{org}/sessions/current`). A person calls the routes of an organization and of
-     what is in it, and no other. The gate reads what the
-     decision needs (`load.rs`, below) and the evaluator (`torngat_iam::Evaluator`) decides; only
+     in the path, or any authenticated caller (`GET /v1/version`), or whoever is signed in
+     (`SignedIn`; for reads alone): at all (`GET /v1/roles`), or to the organization in the path
+     (`torngat_iam::belongs`: its own users through a provider that is not disabled, and the
+     administrator's key; `GET /v1/orgs/{org}/whoami`, and its custom roles), or a person with a
+     provider's token, for a session (`Exchange`: `POST /v1/orgs/{org}/sessions`), or a person about
+     the session they came with (`Session`: `GET` and `DELETE /v1/orgs/{org}/sessions/current`). A
+     person calls the routes of an organization and of what is in it, and no other, so not `GET /v1/roles`. The gate
+     reads what the decision needs (`load.rs`, below) and the evaluator (`torngat_iam::Evaluator`) decides; only
      an allow goes on, a denial is `403`, a read or an evaluation that fails `503`. Then the request is served here or sent to the leader. (A path that does
      not decode gives no scope and no decision: `400` where it is served, else sent on.)
 
@@ -925,9 +927,16 @@ Only the API writes a type's record; the controller's passes read it, whether it
   revisions of the organization's state key, which it puts again, of the project's and of the node's tags. The key's
   record needs no condition: its writers put the organization's state key, which is read first.
 
-  A **session** (#558, being built) is what a person who signed in is to send in place of their
+  A **session** (#558, being built) is what a person who signed in sends in place of their
   provider's token, which they exchange for it once; it ends when that token would have. The gate
-  takes none as a credential yet. Its token is in
+  takes a provider's token at the exchange alone, and a session everywhere else
+  (`crates/apiserver/src/auth/session.rs`): it reads the session's record with its organization's
+  state, 64 such reads at once, and compares the secret before anything is read for a decision. The
+  decision then reads the provider's record, whose `metadata.generation` must be the one in the
+  session, so any change of a provider's settings ends its sessions, and undoing it brings none back.
+  The session's record is a condition of the request's first write.
+  `GET` and `DELETE /v1/orgs/{org}/sessions/current` show and end the caller's own. No program reads
+  either credential yet. Its token is in
   `crates/pki/src/session.rs`, beside the join token; its record (the person, their provider and the
   generation of its record, the end; never the secret) in `crates/iam/src/session.rs`, at
   `iam/orgs/<org>/sessions/<2>/<62>/<id>`, the 64 digits being a hash that is the same for all the

@@ -613,8 +613,10 @@ async fn a_side_tells_of_no_freeze_of_an_organization_it_does_not_serve() {
     let table = routes::table();
     let on_an_org = table.routes().iter();
     let on_an_org = on_an_org.filter(|r| r.path.starts_with("/v1/orgs/{org}"));
-    // No role decides the exchange: a key is told the same of every organization, that it needs none.
-    let by_no_role = |r: &routes::Route| r.access == routes::Access::Exchange;
+    // No role decides the exchange nor what is about one's own session: a key is told the same of every
+    // organization, that it needs none.
+    let of_a_session = |a| matches!(a, routes::Access::Exchange | routes::Access::Session);
+    let by_no_role = |r: &routes::Route| of_a_session(r.access);
     let asked = on_an_org.map(|r| (r.verb.method(), r.path, by_no_role(r)));
     let mut asked: Vec<_> = asked.collect();
     asked.push((axum::http::Method::POST, STOP, false));

@@ -77,6 +77,9 @@ pub const ARRIVING: usize = 64;
 const MADE_WITHIN: Duration = Duration::from_secs(10);
 /// Rows of a page of an organization's sessions.
 const PAGE: usize = 100;
+/// Pages read to find sessions that ended before anybody is told that the organization is full. About a
+/// fifth of a full organization, so that who is refused over and over costs no more than that each time.
+const PAGES: usize = 8;
 /// How often one exchange, or the end of one session, is tried while what it rests on changes.
 pub(super) const TRIES: usize = 5;
 
@@ -444,8 +447,37 @@ impl Exchange {
         Ok(made.then_some((token, session)))
     }
 
-    /// Whether the person has a role on the organization itself: one that reads it, as every
-    /// predefined one does. `None`: the organization changed since `found`.
+    /// Sessions of the organization that ended, [`REMOVED`] at most, looked for in [`PAGES`] pages from
+    /// the part `from` on, and from the first again after the last.
+    async fn more_ended(
+        &self,
+        by: &SignedInNow<'_>,
+        from: &str,
+        now: OffsetDateTime,
+    ) -> Result<Vec<Key>, ApiError> {
+        let all = sessions_under(by.org, &[])?;
+        let mut after = Some(store_key(
+            "iam",
+            &["orgs", by.org.as_str(), "sessions", from],
+        )?);
+        for _ in 0..PAGES {
+            let page = self.gate.state.seam.list(&all, after.as_ref(), PAGE).await;
+            let page = page.map_err(|e| unread(by.org, e))?;
+            let more = page.last().filter(|_| page.len() == PAGE);
+            after = more.map(|(key, _)| key.clone());
+            let ended = ended_of(by, page, None, now);
+            if !ended.is_empty() {
+                return Ok(ended);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// Whether the person has a role on the organization itself, a custom one too: one that reads it,
+    /// as every predefined one does. The deny rules are left out: one takes a permission away and not the
+    /// role, and one that cannot be read must not keep out who deletes it. `None`: what they were checked
+    /// against, or the organization, changed since `found`. It refuses nobody a request, so it is neither
+    /// counted nor logged as that.
     async fn has_a_role(
         &self,
         caller: &Caller,
@@ -484,7 +516,7 @@ impl Exchange {
         let (id, client) = (token.id().id(), session.client());
         let (person, source) = (by.name(), self.source);
         tracing::info!(%person, session = id, %client, ?source, "signed in: a session was made");
-        Ok(CreateSessionResponse {
+        Ok(NewSession(CreateSessionResponse {
             token: std::mem::take(&mut *token.encode()),
             session: session_info(id, session),
             who: tokens::who(by),

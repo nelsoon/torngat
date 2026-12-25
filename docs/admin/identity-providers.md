@@ -160,7 +160,11 @@ fetched again as long as the provider lists it.
 - **Any `update`, `disable` or `enable` signs that provider's people out at once**, also a harmless change such as
   another `--max-token-age`, and undoing it signs nobody in again. They sign in again. (The
   command-line client cannot do it for them yet.)
-- A provider can only be deleted when it is disabled.
+- A provider can only be deleted when it is disabled and no role is given to its users or groups any more. The refusal
+  names the first ten of these grants, on the organization or a project: take each back with
+  [`torngat access revoke`](cli.md#roles-and-access), and delete the provider again. **Give `admin` to somebody of
+  another provider before you take these back.** The grants of a disabled provider count for nothing, so nothing refuses
+  to take back the last `admin` among them, and the organization is then left without one.
 - `disable` changes nothing else of the provider, whatever another administrator changes at the same moment. If it fails,
   it says that the provider is NOT stopped, or not known to be: run it again. That does not help when the record is
   damaged (next points), nor when the organization is being deleted: its providers cannot be changed any more.
