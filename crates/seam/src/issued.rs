@@ -152,6 +152,11 @@ impl Issued {
         uid.ok_or_else(|| full("too many are not used yet"))
     }
 
+    #[cfg(feature = "test-util")]
+    pub(crate) fn unspent(&self) -> usize {
+        locked(&self.set).unspent.len()
+    }
+
     /// Takes `uids`, all or none ([`StoreError::UidNotIssued`]), for a write about to be sent.
     pub(crate) fn spend(&self, store: &Store, uids: &[Uuid]) -> Result<Spent, StoreError> {
         if uids.is_empty() {
@@ -174,6 +179,10 @@ impl Issued {
 /// refused after they asked (a name that is taken) do not fill the controller program's set, which
 /// every customer's creates share. One of a create whose answer was lost may be among them: the
 /// controller program does not know it any more and refuses it. So only uids it issued are kept.
+///
+/// A new one is asked for only when none is here, so those given in the last half of [`UID_KEPT`] and
+/// not used are never more than the creates that had one at one moment. One that is too old is dropped,
+/// and the next create that finds none waits for a new one in the line.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Spares(Arc<Mutex<Vec<(Uuid, Instant)>>>);
 
@@ -184,6 +193,11 @@ impl Spares {
         spares.retain(|(_, at)| at.elapsed() < UID_KEPT / 2);
         let (uid, at) = spares.pop()?;
         Some(self.new_uid(uid, at))
+    }
+
+    #[cfg(feature = "test-util")]
+    pub(crate) fn count(&self) -> usize {
+        locked(&self.0).len()
     }
 
     pub(crate) fn new_uid(&self, uid: Uuid, at: Instant) -> NewUid {

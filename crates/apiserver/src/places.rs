@@ -64,9 +64,9 @@ pub const OPERATORS_MAX_PER_PRINCIPAL: u32 = 64;
 /// ([`torngat_seam::bounds::UIDS_A_SECOND`]), so one principal delays the others by about a second at
 /// most. A starting judgement, as the others.
 pub const UID_SHARE: usize = 25;
-/// How long a create waits for a uid, for its principal's share and in the line together: as long as
-/// the line is at its fullest.
-pub const UID_WITHIN: Duration = Duration::from_secs(5);
+/// How long a create waits for a uid, for its principal's share and in the line together: a second
+/// more than the last one of a full line waits for its turn.
+pub const UID_WITHIN: Duration = Duration::from_secs(6);
 /// How often what was held back is logged, at most ([`Places::log_every_minute`]).
 pub const LOG_EVERY: Duration = Duration::from_secs(60);
 
@@ -372,23 +372,33 @@ impl Places {
     /// principal has fewer than [`UID_SHARE`] others that ask, in the order they came; `503`, as when
     /// no uid is given, when both waits together take more than [`UID_WITHIN`]. The request has its
     /// place, and holds nothing else that another one waits for.
-    pub(crate) async fn wait_for_uid<T>(
+    ///
+    /// Once asked it is heard to its end, also when the request is cut or its time is over: a uid that
+    /// nobody waits for any more is then given to the next create ([`torngat_seam::NewUid`]), not
+    /// lost. Until that end it keeps its turn in the share, and the request's place.
+    pub(crate) async fn wait_for_uid<T: Send + 'static>(
         &self,
         principal: &Principal,
-        asked: impl Future<Output = T>,
+        asked: impl Future<Output = T> + Send + 'static,
     ) -> Result<T, ApiError> {
         let share = self.share(principal);
         let answer = tokio::time::timeout(UID_WITHIN, async {
-            // Never closed.
-            let _turn = share.turns.acquire().await;
-            asked.await
+            let turn = share.turns.clone().acquire_owned().await;
+            let ask = async move {
+                let _until_answered = (turn, share);
+                asked.await
+            };
+            tokio::spawn(carry(ask)).await
         });
-        answer.await.map_err(|_| {
-            let mut st = self.lock();
-            st.minute.no_uid += 1;
-            st.minute.refused.add(&self.0.bounds, principal);
-            ApiError::NoUid
-        })
+        match answer.await {
+            Ok(answer) => answer.map_err(|e| ApiError::Internal(e.to_string())),
+            Err(_) => {
+                let mut st = self.lock();
+                st.minute.no_uid += 1;
+                st.minute.refused.add(&self.0.bounds, principal);
+                Err(ApiError::NoUid)
+            }
+        }
     }
 
     fn share(&self, principal: &Principal) -> InShare {
@@ -511,7 +521,8 @@ impl Drop for Held {
     }
 }
 
-/// A create in its principal's [`Share`], until this is dropped: it got a uid, or none, or was cut.
+/// A create in its principal's [`Share`], until this is dropped: its ask for a uid was answered, or it
+/// was cut before it asked.
 #[derive(Debug)]
 struct InShare {
     places: Places,

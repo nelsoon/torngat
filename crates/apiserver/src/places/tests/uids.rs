@@ -1,6 +1,6 @@
 //! The share of one principal in the line that all customers' creates wait in for a uid (#571), on
 //! the customers' own handle, whose controller program gives 50 in a second. The clock stands still
-//! but while every task waits.
+//! but while every task waits, except over the socket.
 
 use std::future::pending;
 use std::pin::Pin;
@@ -8,15 +8,17 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::{Context, Poll, Waker};
 
 use futures_util::future::join_all;
+use tokio::sync::oneshot;
 use tokio::time::Instant;
-use torngat_seam::bounds::{UIDS_A_SECOND, UIDS_WAITED_FOR};
+use torngat_seam::Seam;
+use torngat_seam::bounds::{UIDS_A_SECOND, UIDS_UNSPENT, UIDS_WAITED_FOR};
 use torngat_store::Store;
 
 use super::*;
 use crate::AppState;
 use crate::creates::with_new_uid;
 use crate::routes::Side;
-use crate::testing::{operator, person, service_account, state_of};
+use crate::testing::{operator, person, service_account, state_of, state_over_socket_of};
 
 const SECOND: Duration = Duration::from_secs(1);
 
@@ -52,10 +54,7 @@ impl Env {
     }
 
     fn create<'a>(&'a self, by: &'a Principal) -> Create<'a> {
-        Box::pin(with_new_uid(&self.st, by, |uid| async move {
-            uid.used();
-            Ok(uid.uid())
-        }))
+        create(&self.st, by)
     }
 
     /// `n` creates of `by` that wait for their uids now.
@@ -68,6 +67,13 @@ impl Env {
     fn waiting(&self) -> Vec<u32> {
         waiting(&self.st.places)
     }
+}
+
+fn create<'a>(st: &'a AppState, by: &'a Principal) -> Create<'a> {
+    Box::pin(with_new_uid(st, by, |uid| async move {
+        uid.used();
+        Ok(uid.uid())
+    }))
 }
 
 /// How many creates of each principal wait for a uid, the fewest first.
@@ -84,30 +90,37 @@ fn begin<T>(create: &mut Create<'_, T>) -> Poll<Result<T, ApiError>> {
     create.as_mut().poll(&mut nobody)
 }
 
-/// The whole share of `who`, by creates that get no answer, until they are dropped: they are not run
-/// again, so nor does their time end.
-pub(super) fn whole_share(places: &Places, who: &Principal) -> Vec<Create<'static, ()>> {
+/// Lets the other tasks run until each of them waits, without the clock.
+async fn settle() {
+    for _ in 0..1000 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// Holds the whole share of `who`, by creates that asked: each until what is returned for it is
+/// dropped, its answer.
+pub(super) fn whole_share(places: &Places, who: &Principal) -> Vec<oneshot::Sender<()>> {
     let hold = |_| {
-        let (places, who) = (places.clone(), who.clone());
-        let mut create: Create<'static, ()> =
-            Box::pin(async move { places.wait_for_uid(&who, pending()).await });
+        let (answer, answered) = oneshot::channel();
+        let mut create: Create<'_, _> = Box::pin(places.wait_for_uid(who, answered));
         assert!(begin(&mut create).is_pending());
-        create
+        answer
     };
     (0..UID_SHARE).map(hold).collect()
 }
 
-/// The figures: half of what the line moves in a second, a tenth of the line, and as long as the line
-/// is at its fullest.
+/// The figures: half of what the line moves in a second, a tenth of the line, and a second more than
+/// the last of a full line waits. The uids that creates leave unused, twice as many as there are
+/// requests at most (`Spares` keeps one for half as long as the controller program), are far from as
+/// many as it keeps.
 #[test]
 fn the_share_of_the_uid_line_is_pinned() {
-    assert_eq!((UID_SHARE, UID_WITHIN), (25, 5 * SECOND));
+    assert_eq!((UID_SHARE, UID_WITHIN), (25, 6 * SECOND));
     assert_eq!(2 * UID_SHARE, UIDS_A_SECOND);
     assert_eq!(10 * UID_SHARE, UIDS_WAITED_FOR);
-    assert_eq!(
-        UID_WITHIN,
-        SECOND * (UIDS_WAITED_FOR / UIDS_A_SECOND) as u32
-    );
+    let last = SECOND * (UIDS_WAITED_FOR / UIDS_A_SECOND) as u32;
+    assert_eq!(UID_WITHIN, last + SECOND);
+    assert!(2 * (MAX_REQUESTS as usize) < UIDS_UNSPENT / 4);
 }
 
 /// All that one principal may send at once are made when nobody else waits: past its share they wait,
@@ -128,7 +141,8 @@ async fn as_many_creates_as_one_principal_may_send_all_get_a_uid() {
 }
 
 /// No more than the share ask for a uid at once, whichever of its sessions a person comes with; the
-/// next ones ask in the order they came, each once another has its answer.
+/// next ones ask in the order they came, each once another's ask is over: that its request was cut
+/// does not free its turn.
 #[tokio::test]
 async fn one_principal_holds_at_most_its_share_of_the_uid_line() {
     let p = Places::default();
@@ -139,23 +153,33 @@ async fn one_principal_holds_at_most_its_share_of_the_uid_line() {
     again.until += Duration::from_secs(60);
     again.groups_are_names = true;
     let again = Principal::User(again);
-    let asked = Mutex::new(Vec::new());
-    let mut creates: Vec<Create<'_, ()>> = (0..UID_SHARE + 3)
-        .map(|i| {
-            let (by, p, asked) = ([&ann, &again][i % 2], &p, &asked);
-            let ask = async move {
-                asked.lock().unwrap().push(i);
-                pending().await
-            };
-            Box::pin(p.wait_for_uid(by, ask)) as _
-        })
-        .collect();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let (mut answers, mut creates) = (Vec::new(), Vec::new());
+    for i in 0..UID_SHARE + 3 {
+        let (answer, answered) = oneshot::channel::<()>();
+        let asked = asked.clone();
+        let ask = async move {
+            asked.lock().unwrap().push(i);
+            answered.await
+        };
+        let create: Create<'_, _> = Box::pin(p.wait_for_uid([&ann, &again][i % 2], ask));
+        answers.push(answer);
+        creates.push(create);
+    }
     for ended in 0..=3 {
-        assert!(creates.iter_mut().all(|c| begin(c).is_pending()));
         let all: Vec<_> = (0..UID_SHARE + ended).collect();
-        assert_eq!(*asked.lock().unwrap(), all);
-        assert_eq!(waiting(&p), [(UID_SHARE + 3 - ended) as u32]);
-        drop(creates.remove(0));
+        let wait = [(UID_SHARE + 3 - ended) as u32];
+        for cut in [false, true] {
+            if cut {
+                drop(creates.remove(0));
+            }
+            assert!(creates.iter_mut().all(|c| begin(c).is_pending()));
+            settle().await;
+            assert_eq!(*asked.lock().unwrap(), all, "cut: {cut}");
+            assert_eq!(waiting(&p), wait, "cut: {cut}");
+        }
+        drop(answers.remove(0));
+        settle().await;
     }
 }
 
@@ -185,7 +209,7 @@ async fn another_principal_is_served_meanwhile() {
 }
 
 /// The wait ends at its limit, for the share and for a uid once it is asked for; the log's next line
-/// counts it.
+/// counts it. What was asked keeps its turn until it is answered.
 #[tokio::test(start_paused = true)]
 async fn the_wait_for_a_uid_ends_at_its_limit() {
     let p = Places::default();
@@ -198,34 +222,101 @@ async fn the_wait_for_a_uid_ends_at_its_limit() {
         let took = from.elapsed();
         assert!(took >= UID_WITHIN && took < UID_WITHIN + SECOND, "{took:?}");
     }
-    assert_eq!(waiting(&p), [UID_SHARE as u32], "of bob nothing is left");
+    assert_eq!(waiting(&p), [1, UID_SHARE as u32]);
     let said = p.take_summary().unwrap();
     assert_eq!((said.no_uid, said.over_own, said.busy), (2, 0, 0));
 }
 
-/// A create that is cut while it waits gives back what it had, its turn or its wait for one, and the
-/// last one leaves nothing.
+/// A create that is cut while it waits for its turn gives that back at once; one that asked, once its
+/// ask is over. The last one leaves nothing.
 #[tokio::test]
 async fn a_create_cut_while_it_waits_gives_its_share_back() {
     let e = Env::all_given().await;
     let ann = person(1, "ann");
     let mut hers = e.wait(&ann, UID_SHARE + 3);
-    // One that waits for the share, the last; then one that asks, whose turn is the next one's.
+    // One that waits for its turn, the last; then one that asks.
     hers.pop();
+    assert_eq!(e.waiting(), [UID_SHARE as u32 + 2]);
     drop(hers.remove(0));
-    assert_eq!(e.waiting(), [UID_SHARE as u32 + 1]);
+    assert_eq!(e.waiting(), [UID_SHARE as u32 + 2]);
     for made in join_all(hers).await {
         made.unwrap();
     }
+    settle().await;
     assert_eq!(e.waiting(), [0; 0]);
-    let mut hers = whole_share(&e.st.places, &ann);
+    let answers = whole_share(&e.st.places, &ann);
     let mut late = e.wait(&ann, 2);
-    drop(hers.split_off(1));
     drop(late.pop());
-    drop(hers);
+    drop(answers);
+    settle().await;
     assert_eq!(e.waiting(), [1]);
     drop(late);
     assert_eq!(e.waiting(), [0; 0]);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A create cut at any point between its ask for a uid and the answer, over the socket between the two
+/// programs, loses none: each uid that was given and not used is one the next create gets.
+#[tokio::test]
+async fn a_create_cut_while_its_uid_is_on_its_way_loses_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = crate::testing::open_store(dir.path()).await;
+    let gives = Seam::serving(store.clone(), None);
+    let (st, over) = state_over_socket_of(Side::Tenant, &store, dir.path(), gives.clone()).await;
+    let ann = person(1, "ann");
+    let (mut lost, mut taken) = (Vec::new(), 0);
+    // Two at each point, fewer in all than are given in a second.
+    for point in 0..20 {
+        let mut creates = [create(&st, &ann), create(&st, &ann)];
+        assert!(creates.iter_mut().all(|c| begin(c).is_pending()));
+        for _ in 0..point * 10 {
+            tokio::task::yield_now().await;
+        }
+        drop(creates);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !waiting(&st.places).is_empty() {
+            assert!(Instant::now() < deadline);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        lost.push(gives.uids_unspent() - taken - st.seam.uids_spare());
+        // The next point's creates ask for new ones.
+        while st.seam.uids_spare() > 0 {
+            st.seam.new_uid().await.unwrap().used();
+        }
+        taken = gives.uids_unspent();
+    }
+    assert_eq!(lost, [0; 20]);
+    assert_eq!(taken, 40, "each create asked");
+    drop(over);
+    store.shutdown().await.unwrap();
+}
+
+/// However many creates are cut, one after another, no more uids are given for them than wait at once;
+/// one that comes after its create's time is over is the next one's too.
+#[tokio::test]
+async fn cut_creates_do_not_fill_the_issued_set() {
+    let e = Env::new().await;
+    let ann = person(1, "ann");
+    for _ in 0..100 {
+        drop(e.wait(&ann, UID_SHARE));
+        tokio::time::sleep(SECOND).await;
+        assert_eq!(e.waiting(), [0; 0]);
+        assert_eq!(e.st.seam.uids_spare(), UID_SHARE);
+        assert_eq!(e.st.seam.uids_unspent(), UID_SHARE);
+    }
+    let asks = e.st.clone();
+    let late = async move {
+        let uid = asks.seam.fresh_uid().await;
+        tokio::time::sleep(UID_WITHIN + SECOND).await;
+        uid
+    };
+    let answer = e.st.places.wait_for_uid(&ann, late).await;
+    assert!(matches!(answer, Err(ApiError::NoUid)), "{answer:?}");
+    assert_eq!(e.st.seam.uids_spare(), UID_SHARE);
+    tokio::time::sleep(2 * SECOND).await;
+    assert_eq!(e.waiting(), [0; 0]);
+    assert_eq!(e.st.seam.uids_spare(), UID_SHARE + 1);
+    assert_eq!(e.st.seam.uids_unspent(), UID_SHARE + 1);
     e.store.shutdown().await.unwrap();
 }
 

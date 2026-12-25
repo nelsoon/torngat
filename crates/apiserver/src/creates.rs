@@ -73,14 +73,15 @@ pub(crate) async fn with_new_uid<T, F>(
 where
     F: Future<Output = Result<T, ApiError>>,
 {
-    let places = &st.places;
-    let uid = places.wait_for_uid(by, st.seam.new_uid()).await?;
-    let uid = uid.map_err(no_uid)?;
+    let (places, asks) = (&st.places, st.clone());
+    let uid = places.wait_for_uid(by, async move { asks.seam.new_uid().await });
+    let uid = uid.await?.map_err(no_uid)?;
     match attempt(uid.clone()).await {
         Err(ApiError::NoUid) => {
             uid.used();
-            let fresh = places.wait_for_uid(by, st.seam.fresh_uid()).await?;
-            attempt(fresh.map_err(no_uid)?).await
+            let asks = st.clone();
+            let fresh = places.wait_for_uid(by, async move { asks.seam.fresh_uid().await });
+            attempt(fresh.await?.map_err(no_uid)?).await
         }
         made => made,
     }

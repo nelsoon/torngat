@@ -225,7 +225,7 @@ again after a second. The message says which limit it was, and a program can rea
 - Not yet in this version, but once the customers' API runs in a program of its own: customers' instances, volumes,
   images and networks are made at most 50 a second, all customers together, and the creates past that wait for their
   turn. Of one key, account or person at most 25 are in that line at once, so none keeps the others waiting for long. A
-  create that waited 5 seconds is answered `503 UNAVAILABLE` with `Retry-After: 1`, `nothing new can be made at this
+  create that waited 6 seconds is answered `503 UNAVAILABLE` with `Retry-After: 1`, `nothing new can be made at this
   moment: this request did nothing, retry`: send it again after a second.
 - A create or a node removal whose client went away goes on to its end, and counts until then.
 - A request whose data stops coming for 30 seconds is ended with `408 DEADLINE_EXCEEDED`, and so is one, other than a
@@ -236,7 +236,7 @@ again after a second. The message says which limit it was, and a program can rea
 - When requests were refused, or more than half of the limit on requests at once was in use, in all or by one key, the
   controller's log says so once a minute, in a line `API requests at once` for each API (`side`): the most requests at
   once in all (`peak`) and of one key (`peak_of_one_key`), how many were refused (`refused_busy`, `refused_one_key`, and
-  `refused_no_uid` for creates that waited 5 seconds for their turn), and the three keys refused most, with their
+  `refused_no_uid` for creates that waited 6 seconds for their turn), and the three keys refused most, with their
   fingerprints.
 
 ### Connections from one address

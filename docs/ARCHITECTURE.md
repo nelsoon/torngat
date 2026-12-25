@@ -162,7 +162,7 @@ condition that none has its name; its operation, if it has one; the record of it
 condition of `transact_within` on the project. Its uid comes from the controller program (`creates::with_new_uid`).
 Once the customers' API runs in a program of its own (#571), that is 50 a second for all customers together: at most 25
 creates of one principal then ask for one at once (`Places::wait_for_uid`), its further ones wait, and a create that
-got none within 5 seconds is answered `503` with `Retry-After`. Until then a uid is made without a wait.
+got none within 6 seconds is answered `503` with `Retry-After`. Until then a uid is made without a wait.
 So nothing is made in a project that does not exist, is being deleted, or
 is another one with the same name than the request saw. The record of a request id (`ops/requests/<project's path>/<id>`
 for instances, `ops/volumerequests/...` for volumes; format version 1) says what was asked, and a create that asks for

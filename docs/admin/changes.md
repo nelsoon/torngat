@@ -313,7 +313,7 @@ of its reads, lists, creates and changes:
 - A request must send its data within 30 seconds; a part of an image may take longer, but not stop for 30 seconds.
   Otherwise it is ended with `408 DEADLINE_EXCEEDED`, and nothing was done. Before, there was no limit.
 - Prepared, and in effect once the customers' API runs in a program of its own: customers' creates past 50 a second wait
-  for their turn, at most 25 of one key, account or person in the line at once. One that waited 5 seconds is answered
+  for their turn, at most 25 of one key, account or person in the line at once. One that waited 6 seconds is answered
   `503 UNAVAILABLE` with `Retry-After: 1`, and nothing was done.
 - **Scripts that send more than 128 requests at once with one key** must send fewer, or try again after a `429`.
 
