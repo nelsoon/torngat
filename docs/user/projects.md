@@ -57,6 +57,40 @@ torngat project delete acme/web
 - A list has 100 projects a page, or `page_size` (at most 1000). While the answer has a `next_page_token`, ask again with
   `page_token` set to it.
 
+## Limits of the organization
+
+An `admin` of the organization can limit what is made in all its projects. Everybody with a role on the organization can read the
+limits. With a role on a project only, you cannot (`403`): a refusal then tells you the limit you met. There are none until
+somebody sets them.
+
+| Limit | What it is for |
+|---|---|
+| `compute.max_instance` | the most `vcpus` and `memory_mib` of an instance |
+| `storage.max_volume_gib` | the largest volume, the boot disk of an instance too |
+| `compute.project_images` | where the images of a project may come from: `any`, `uploads_only` (none that is fetched from an address), `none` |
+| `network.external_networks` | whether a project may make a network with external addresses |
+
+```sh
+torngat org constraints show acme
+torngat org constraints set acme --max-vcpus 8 --max-volume-gib 500
+torngat org constraints set acme --max-vcpus none
+```
+
+- They hold for everybody, those who set them too. A request over a limit answers `400 CONSTRAINT_VIOLATED`;
+  `error.details` lists every limit it goes over, with the field and what is allowed. Make it smaller, or ask an `admin`
+  of the organization to change the limit.
+- **What exists stays as it is** when a limit is set: it runs on, can be changed and made smaller. Only making it larger is
+  checked. A new instance can still use an external network that a project has already, and an image that was made
+  before can still be uploaded.
+- They are no quota: none counts what there is in all.
+- In the API: `GET` and `PUT /v1/orgs/{org}/constraints`. The `PUT` replaces all the limits, and one that you leave out is no
+  limit any more: read them, change `spec`, and send `{"spec": ..., "etag": ...}` with the etag you read. What else you read may stay in,
+  as it was: another `update_time` or `unreadable` is refused with `400`. `409 ABORTED`
+  means that they changed since: read them again.
+- `503` "the limits of orgs/acme cannot be read" (reason `LIMITS_UNREADABLE`): what is stored is damaged. Nothing was made or
+  changed, and sending the request again does not help. An
+  `admin` of the organization sets all the limits again, with `--replace`.
+
 ## When the operator froze it
 
 The platform's operator can **freeze** a project, or your whole organization: the instances in it are stopped, and none

@@ -372,6 +372,14 @@ of its reads, lists, creates and changes:
 - Nothing changes for the administrator's key: where there is a key file, it is used unless a session is
   named. Of `--key-file` and `TORNGAT_SESSION`, the option is used.
 
+## An organization can limit what is made in it
+
+- `torngat org constraints set` and `PUT /v1/orgs/{org}/constraints` limit the size of instances and volumes, where images of
+  projects come from, and networks with external addresses ([Limits](organizations.md#limits)). There are none until
+  somebody sets them, and what exists then stays as it is.
+- A create or a change over a limit answers `400` with the new status `CONSTRAINT_VIOLATED`. The limits hold for the
+  administrator's key too.
+
 ## Roles can be given on organizations and projects
 
 - The API gives a user or a group of an organization's identity provider a role, on the organization or on one project:

@@ -20,7 +20,13 @@ again a little later. With a `Retry-After` header, nothing was done: try again a
 change or delete answered `503` without it (or not answered at all) may still have been made: read the object first,
 then repeat only what is missing (a create repeated after it was made answers `409 ALREADY_EXISTS`, a delete `404
 NOT_FOUND`; a change sent with the old `etag` is refused if the first one was made). So a `409` or `404` right after
-you sent a create or delete again may mean that the first one was done.
+you sent a create or delete again may mean that the first one was done. One `503` without the header is an exception: with
+the reason `LIMITS_UNREADABLE` in `error.details` nothing was made or changed, and sending it again does not help. An `admin` of
+the organization [sets its limits again](projects.md#limits-of-the-organization).
+
+`400 CONSTRAINT_VIOLATED` means that the request goes over a [limit of the
+organization](projects.md#limits-of-the-organization). Nothing was done: ask for less, or ask an `admin` of the organization
+to change the limit.
 
 `429 RESOURCE_EXHAUSTED` with a `Retry-After` header means that too many requests are being served at once, yours or
 everyone's. Nothing was done: send the same request again after that many seconds, and fewer at a time if it comes back.

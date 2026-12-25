@@ -828,16 +828,16 @@ impl Client {
             }
             if answer.status != 307 {
                 let (status, after) = (answer.status, answer.retry_after());
-                let text = match answer.bytes().await {
-                    Ok(body) => error_text(status, &body),
+                let (text, nothing_done) = match answer.bytes().await {
+                    Ok(body) => (error_text(status, &body), says_nothing_done(&body)),
                     // A controller that does not lead may close before its refusal is read whole:
                     // the status says enough for a read to go on.
-                    Err(e) if is_read(method) => format!("{status}: {e}"),
+                    Err(e) if is_read(method) => (format!("{status}: {e}"), false),
                     Err(e) => return Err(Failed::Sent(e)),
                 };
                 return Err(match (status, after) {
                     (503 | 429, Some(after)) => Failed::ComeBack(ApiError { status, text }, after),
-                    (503, None) if !is_read(method) => Failed::Sent(ApiError {
+                    (503, None) if !is_read(method) && !nothing_done => Failed::Sent(ApiError {
                         status,
                         text: text + UNKNOWN_OUTCOME,
                     }),
@@ -954,7 +954,7 @@ fn is_read(method: &Method) -> bool {
 
 /// Added to the error of a write answered `503` without `Retry-After`, or sent and not answered
 /// (it timed out, the connection failed, the answer could not be read): the server may have made
-/// the change.
+/// the change. Not when the answer says that nothing was done ([`says_nothing_done`]).
 const UNKNOWN_OUTCOME: &str = " (the change may have been made: read before you send it again)";
 
 /// A TCP connection to `host:port` without Nagle's algorithm: a request's head and body, written
@@ -1065,6 +1065,13 @@ async fn fetch_ca_at(api: &str, want: &torngat_pki::CaHash) -> Result<Vec<u8>, S
                  written (check the address, and the CA line that torngatd init printed)"
             )
         })
+}
+
+/// Whether the API error `body` has the reason of the one `503` without `Retry-After` that is given
+/// before anything is written: the limits of the organization cannot be read.
+fn says_nothing_done(body: &[u8]) -> bool {
+    let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+    v["error"]["details"][0]["reason"] == "LIMITS_UNREADABLE"
 }
 
 /// `<status>: <message>` from an API error body, or from the HTTP status if there is none.

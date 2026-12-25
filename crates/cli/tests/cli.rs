@@ -501,6 +501,128 @@ async fn cli_against_the_api() {
     }
 }
 
+/// The limits of an organization are shown and changed: those not given are kept, or taken away with
+/// `--replace`, which also sets them again when what is stored cannot be read.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_limits_of_an_organization_against_the_api() {
+    let e = Env::new().await;
+    testing::write_project(&e.store, "acme", "web").await;
+    let set = |more: &[&'static str]| [&["org", "constraints", "set", "acme"], more].concat();
+    let show = ["org", "constraints", "show", "acme"];
+    let limits = |vcpus, gib, images, external| {
+        json!({
+            "compute": {
+                "project_images": images,
+                "max_instance": {"vcpus": vcpus, "memory_mib": null},
+            },
+            "storage": {"max_volume_gib": gib},
+            "network": {"external_networks": external},
+        })
+    };
+    let none = limits(json!(null), json!(null), "any", true);
+    assert_eq!(e.ok(&show).await.json()["spec"], none);
+    for (given, want) in [
+        (
+            &["--max-vcpus", "8", "--external-networks", "false"][..],
+            limits(json!(8), json!(null), "any", false),
+        ),
+        (
+            &[
+                "--max-volume-gib",
+                "100",
+                "--project-images",
+                "uploads_only",
+            ],
+            limits(json!(8), json!(100), "uploads_only", false),
+        ),
+        (
+            &["--max-vcpus", "none"],
+            limits(json!(null), json!(100), "uploads_only", false),
+        ),
+        (
+            &["--max-volume-gib", "5", "--replace"],
+            limits(json!(null), json!(5), "any", true),
+        ),
+    ] {
+        assert_eq!(e.ok(&set(given)).await.json()["spec"], want, "{given:?}");
+        assert_eq!(e.ok(&show).await.json()["spec"], want, "{given:?}");
+    }
+    for bad in [
+        &[][..],
+        &["--max-vcpus", "many"],
+        &["--max-vcpus", "-1"],
+        &["--project-images", "mine"],
+        &["--external-networks"],
+    ] {
+        assert_eq!(e.run(&set(bad)).await.code, 2, "{bad:?}");
+    }
+    let o = e.run(&set(&["--max-vcpus", "0"])).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("INVALID_ARGUMENT"), "{}", o.stderr);
+    let key = Key::new("iam", ["orgs", "acme", "constraints"]).unwrap();
+    let damaged = e.store.put(key, b"{}".to_vec(), Precondition::None);
+    damaged.await.unwrap();
+    assert_eq!(e.ok(&show).await.json()["unreadable"], true);
+    let o = e.run(&set(&["--max-vcpus", "8"])).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("--replace"), "{}", o.stderr);
+    // Nothing was made: it is not said that it may have been.
+    let create = "--project acme/web instance create vm --vcpus 1 --memory-mib 64";
+    let o = e.run(&create.split(' ').collect::<Vec<_>>()).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("UNAVAILABLE"), "{}", o.stderr);
+    assert!(o.stderr.contains("nothing was made"), "{}", o.stderr);
+    assert!(!o.stderr.contains("may have been made"), "{}", o.stderr);
+    let o = e.ok(&set(&["--max-vcpus", "8", "--replace"])).await;
+    assert_eq!(o.json()["spec"], limits(json!(8), json!(null), "any", true));
+    let create = "--project acme/web instance create vm --vcpus 9 --memory-mib 64";
+    let o = e.run(&create.split(' ').collect::<Vec<_>>()).await;
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    let why = "CONSTRAINT_VIOLATED: spec.vcpus is 9: orgs/acme allows at most 8";
+    assert!(o.stderr.contains(why), "{}", o.stderr);
+}
+
+/// Limits that somebody else changed after they were read are not written over: the answer is the
+/// `409`, and the change is not sent again.
+#[tokio::test(flavor = "multi_thread")]
+async fn limits_changed_meanwhile_are_not_written_over() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let e = Env::new().await;
+    testing::write_project(&e.store, "acme", "web").await;
+    let set = ["org", "constraints", "set", "acme", "--max-vcpus"];
+    e.ok(&[&set[..], &["8"]].concat()).await;
+    let puts = std::sync::Arc::new(AtomicUsize::new(0));
+    let (store, sent) = (e.store.clone(), puts.clone());
+    let app = torngat_apiserver::router(testing::state(&e.store, e.dir.path())).layer(
+        axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let (store, sent) = (store.clone(), sent.clone());
+                async move {
+                    if req.method() == "PUT" {
+                        sent.fetch_add(1, Ordering::SeqCst);
+                        // The same limits, set again: a new etag.
+                        let key = Key::new("iam", ["orgs", "acme", "constraints"]).unwrap();
+                        let now = store.get(&key).await.unwrap().unwrap();
+                        let again = store.put(key, now.value.clone(), Precondition::None);
+                        again.await.unwrap();
+                    }
+                    next.run(req).await
+                }
+            },
+        ),
+    );
+    let (chain, key) = (e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes());
+    let api = serve_app(app, Listener::Loopback, chain, key).await;
+    // Another address is there to go on to.
+    let both = format!("{api},{}", e.api);
+    let o = e.exec(&[&set[..], &["9"]].concat(), "key", &both).await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(o.stderr.contains("ABORTED"), "{}", o.stderr);
+    assert_eq!(puts.load(Ordering::SeqCst), 1, "sent once");
+    let kept = e.ok(&["org", "constraints", "show", "acme"]).await.json();
+    assert_eq!(kept["spec"]["compute"]["max_instance"]["vcpus"], 8);
+}
+
 /// Organizations and projects are made, listed, shown and changed; a create sent again with its
 /// request id answers the same organization, and a change keeps the text that was not given.
 #[tokio::test(flavor = "multi_thread")]
