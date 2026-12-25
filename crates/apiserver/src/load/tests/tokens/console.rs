@@ -125,7 +125,9 @@ impl Served {
         let (tell, ended) = mpsc::unbounded_channel();
         s.e.st.consoles = consoles
             .with_checks(check, again, unchecked)
-            .with_ended(move |why| drop(tell.send(why)));
+            .with_ended(move |why| {
+                let _ = tell.send(why);
+            });
         s.e.st.leader = Leader::unnamed(Leads);
         let cut = Arc::new(Cut {
             store: s.e.store.clone(),

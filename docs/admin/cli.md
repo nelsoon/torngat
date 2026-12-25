@@ -218,7 +218,9 @@ torngat --key-file ~/.config/torngat/admin.pem admin-key replace \
 - A certificate made again for the same key (other dates, another label) is the same key. Any other certificate (one
   of another key, a node's) is refused like none: `401 UNAUTHENTICATED`.
 - Each request is checked against the keys the cluster keeps: a removed key is refused from its next request, also on
-  a connection already open. A console session already open runs on until it closes, or until the controller that
+  a connection already open. A console session already open is checked again about once a minute, and closes with code
+  1008 once its key is removed. While that cannot be checked it stays open, for 2 minutes at most, and then closes with
+  code 1013: open it again later. It also closes when the controller that
   holds it stops leading (close code 1012: open it again). A key just added is taken at
   once through the controller that added it, and within a second through the others.
 - `remove` never removes the key the call is made with (so never the last key either): remove it with another key.
