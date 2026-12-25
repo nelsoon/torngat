@@ -4,9 +4,10 @@
 //! certificate. The API has no plain HTTP.
 //!
 //! The API has two sides, each with addresses and a name of its own (#571, [`Side`]): a request for
-//! `/v1/platform/...` goes to the operators' (`platform.torngat`), any other to the customers'
-//! (`api.torngat`). Neither name is taken on the other side's address, so that whoever holds one
-//! side's key cannot answer for the other.
+//! `/v1/platform/...`, or for the platform's own organization (`/v1/orgs/system`, #553), goes to the
+//! operators' (`platform.torngat`), any other to the customers' (`api.torngat`); the version and an
+//! operation are asked of the operators' after the customers' ([`Client::either`]). Neither name is taken
+//! on the other side's address, so that whoever holds one side's key cannot answer for the other.
 //!
 //! It takes the API addresses of several controllers and tries them in order: the next one only
 //! when nothing was done at one: nothing could be sent (no connection, no verified handshake, also
@@ -71,6 +72,23 @@ impl ApiError {
     }
 }
 
+/// The failure of a read that both sides failed, the customers' first: both are told, one that is the
+/// same once. The status is the customers', also when the operators' did not answer or does not have it:
+/// a `404` from the operators' alone does not say that a customer has no such thing.
+fn neither(first: ApiError, second: ApiError) -> ApiError {
+    ApiError {
+        status: match second.status {
+            0 | 404 => first.status,
+            other => other,
+        },
+        text: if first.text == second.text {
+            first.text
+        } else {
+            format!("{first}; {second}")
+        },
+    }
+}
+
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.text)
@@ -98,7 +116,13 @@ impl Side {
     /// The side that has `path`, with or without a query.
     fn of(path: &str) -> Self {
         let path = path.split('?').next().unwrap_or_default();
-        if path == "/v1/platform" || path.starts_with("/v1/platform/") {
+        // Without the suffix of a custom method.
+        let org = path.strip_prefix("/v1/orgs/").unwrap_or_default();
+        let org = org.split(['/', ':']).next().unwrap_or_default();
+        if path == "/v1/platform"
+            || path.starts_with("/v1/platform/")
+            || torngat_api::tenancy::is_on_operators_side(org)
+        {
             Self::Operators
         } else {
             Self::Customers
@@ -621,16 +645,23 @@ impl Client {
         if self.session.is_some() {
             return self.request("GET", path, None).await;
         }
-        let ask = async |apis| {
-            let answer = self.rounds_at(apis, &Method::GET, path, None, TIMEOUT, None);
-            Ok(answer.await?.bytes().await?.to_vec())
-        };
+        let answer = self.either(&Method::GET, path, TIMEOUT).await?;
+        Ok(answer.bytes().await?.to_vec())
+    }
+
+    /// A read of `path` from the customers' API or, when no answer came from there or it does not have
+    /// it, from the operators' ([`neither`] says how both fail).
+    async fn either(
+        &self,
+        method: &Method,
+        path: &str,
+        within: Duration,
+    ) -> Result<Answer, ApiError> {
+        let ask = |apis| self.rounds_at(apis, method, path, None, within, None);
         match ask(&self.customers).await {
-            Err(ApiError { status: 0, text }) => {
-                ask(&self.operators).await.map_err(|e: ApiError| ApiError {
-                    status: e.status,
-                    text: format!("{text}; {e}"),
-                })
+            Err(first) if matches!(first.status, 0 | 404) => {
+                let second = ask(&self.operators).await;
+                second.map_err(|e| neither(first, e))
             }
             answered => answered,
         }
@@ -656,6 +687,10 @@ impl Client {
         let body = body.map(Bytes::from);
         let body = body.as_ref();
         let Some(session) = &self.session else {
+            // Its path does not say whose it is: each side finds its own (until #555 R3-4b).
+            if is_read(&method) && path.starts_with("/v1/operations/") {
+                return self.either(&method, path, within).await;
+            }
             return self.rounds(&method, path, body, within, None).await;
         };
         let token = session.token(self, path, None).await.map_err(local)?;
@@ -1396,6 +1431,10 @@ mod tests {
             "/v1/platform/orgs/acme",
             "/v1/platform/nodes?limit=1",
             "/v1/platform",
+            "/v1/orgs/system",
+            "/v1/orgs/system?uid=1",
+            "/v1/orgs/system:undelete",
+            "/v1/orgs/system/projects/tools/instances/vm:stop",
         ] {
             assert_eq!(Side::of(path), Side::Operators, "{path}");
         }
@@ -1403,6 +1442,9 @@ mod tests {
             "/v1/version",
             "/v1/operations/0197",
             "/v1/orgs/acme/projects",
+            "/v1/orgs/acme/projects/system",
+            "/v1/orgs/system2/projects",
+            "/v1/orgs",
             "/v1/platformx",
             "/v1/orgs/a/projects?x=/v1/platform/nodes",
             "/",
@@ -1455,6 +1497,28 @@ mod tests {
             let to = from.redirect("https://192.0.2.2:8444/p", "/p").unwrap();
             assert_eq!((to.side, to.derived), (side, false));
         }
+    }
+
+    /// #553: what is asked of both sides fails with the customers' status, unless the operators'
+    /// refused it.
+    #[test]
+    fn a_read_that_both_sides_fail_keeps_the_customers_status() {
+        let failed = |status, text: &str| ApiError {
+            status,
+            text: text.into(),
+        };
+        for (first, second, status) in [
+            (404, 0, 404),
+            (404, 404, 404),
+            (0, 0, 0),
+            (0, 404, 0),
+            (404, 401, 401),
+            (0, 503, 503),
+        ] {
+            let both = neither(failed(first, "a"), failed(second, "b"));
+            assert_eq!((both.status, both.text.as_str()), (status, "a; b"));
+        }
+        assert_eq!(neither(failed(404, "a"), failed(404, "a")).text, "a");
     }
 
     #[test]

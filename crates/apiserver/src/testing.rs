@@ -168,6 +168,26 @@ pub async fn write_project(store: &Store, org: &str, project: &str) {
     );
 }
 
+/// Writes an operation that is done in the project `web` of the organization `org`: its id.
+pub async fn write_operation(store: &Store, org: &str) -> uuid::Uuid {
+    let id = uuid::Uuid::now_v7();
+    let name = |n: &str| torngat_api::Name::new(n).unwrap();
+    let scope = torngat_api::Scope::Project {
+        org: name(org),
+        project: name("web"),
+    };
+    let target = format!("{}/instances/vm", scope.segments().join("/"));
+    let op = serde_json::json!({"id": id, "target": target, "done": true});
+    let key = torngat_seam::operation_key(&scope, id).unwrap();
+    let put = store.put(
+        key,
+        op.to_string().into_bytes(),
+        torngat_store::Precondition::None,
+    );
+    put.await.unwrap();
+    id
+}
+
 /// Writes `keys` as the administrator keys, whatever was there.
 pub async fn write_keys(store: &Store, keys: &AdminKeys) {
     store
@@ -304,7 +324,8 @@ fn is_console(path: &str) -> bool {
     )
 }
 
-/// Both sides of the API, each request served by the router of its path's side ([`router_of`]): what
+/// Both sides of the API, each request served by the router of the side its path, or the
+/// organization in it, is on ([`router_of`]): what
 /// the tests of the API run on, so that each proves its routes to stay on their caller's lists.
 ///
 /// But for an instance's console and console output, which read their node's record, off the
@@ -318,7 +339,10 @@ pub fn both_sides(state: AppState) -> axum::Router {
     let platform = router_of(Side::Platform, state);
     let by_side = move |req: axum::extract::Request, _: axum::middleware::Next| {
         let path = req.uri().path();
-        let side = if path.starts_with("/v1/platform/") {
+        let org = path.strip_prefix("/v1/orgs/").unwrap_or_default();
+        let org = org.split('/').next().unwrap_or_default();
+        let platform_s = Side::of_organization(org) == Side::Platform;
+        let side = if platform_s || path.starts_with("/v1/platform/") {
             &platform
         } else if is_console(path) {
             &consoles

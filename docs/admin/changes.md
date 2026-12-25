@@ -118,7 +118,8 @@ key refused them, and take them now.
 ## An organization of your own
 
 Every cluster has the organization `system`, for the operators' own machines. A cluster that exists gets it, empty, a few
-seconds after the update. It cannot be deleted. A program that reads the list of organizations sees one more: leave it out of
+seconds after the update. It cannot be deleted. It is on the operators' API only (port 8444): `torngat` goes there by
+itself, and the customers' API answers as if there were no such organization. A program that reads the list of organizations sees one more: leave it out of
 what you bill. See [Your own workloads](organizations.md#your-own-workloads).
 
 ## Instances with claims are refused

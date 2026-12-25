@@ -2953,49 +2953,72 @@ fn the_serving_side_s_keys_are_on_the_seam_s_lists() {
     assert!(!torngat_seam::SERVING_WRITES.holds_prefix("platform/nodeidentities"));
 }
 
+/// Why both sides of the API run a file's functions: the operators' routes of the platform need them.
+const SHARED: &str = "routes of the platform use it";
+/// As [`SHARED`]: only the routes in the platform's own organization, which the operators' side serves.
+const OF_SYSTEM: &str = "the routes in the platform's own organization (#553)";
+
+/// The files outside `platform/` whose functions the operators' side runs too, each with why.
+const OPERATORS_TOO: [(&str, &str); 19] = [
+    ("admin_keys.rs", SHARED),
+    ("auth.rs", SHARED),
+    ("creates.rs", SHARED),
+    ("crud.rs", SHARED),
+    ("custom_roles.rs", OF_SYSTEM),
+    ("deny_rules.rs", OF_SYSTEM),
+    ("freezes.rs", SHARED),
+    ("handlers.rs", SHARED),
+    ("identity_providers.rs", SHARED),
+    ("images.rs", SHARED),
+    ("load.rs", SHARED),
+    ("networks.rs", OF_SYSTEM),
+    ("role_bindings.rs", SHARED),
+    ("storage.rs", SHARED),
+    ("tag_bindings.rs", OF_SYSTEM),
+    ("tags.rs", OF_SYSTEM),
+    ("tenancy.rs", SHARED),
+    ("tenancy/delete.rs", SHARED),
+    ("tenancy/platform.rs", OF_SYSTEM),
+];
+
 /// The sides of the API (#571) that run the functions of each file of the API which reaches the
-/// store: the operators' alone in their directory, both in what is shared, else the customers'. A new
-/// file is taken for the customers' alone, whose reads are the narrower ones; not so their writes, of
-/// which each side has some that the other has not. One that the operators' side runs too belongs in
-/// `SHARED`.
+/// store: the operators' alone in their directory, both in what [`OPERATORS_TOO`] names, else the
+/// customers'. A new file is taken for the customers' alone, whose reads are the narrower ones; not so
+/// their writes, of which each side has some that the other has not. One that the operators' side runs
+/// too belongs in [`OPERATORS_TOO`].
 fn api_sides(file: &str) -> &'static [Caller] {
-    const SHARED: [&str; 13] = [
-        "admin_keys.rs",
-        "auth.rs",
-        "creates.rs",
-        "crud.rs",
-        "freezes.rs",
-        "handlers.rs",
-        "identity_providers.rs",
-        "images.rs",
-        "load.rs",
-        "role_bindings.rs",
-        "storage.rs",
-        "tenancy.rs",
-        "tenancy/delete.rs",
-    ];
     match file.strip_prefix("crates/apiserver/src/") {
         None => &[],
         Some(f) if f.starts_with("platform/") => &[Caller::Platform],
-        Some(f) if SHARED.contains(&f) => &[Caller::Tenant, Caller::Platform],
+        Some(f) if OPERATORS_TOO.iter().any(|(both, _)| *both == f) => {
+            &[Caller::Tenant, Caller::Platform]
+        }
         Some(_) => &[Caller::Tenant],
     }
 }
 
 /// What each side of the API touches, as the scan finds it, is on its caller's lists (#571), but
 /// what [`API_OFF_LIST`] gives with a reason. The scan tells keys apart by keyspace alone where a
-/// list goes by `orgs`: that a request stays there is shown by the API's tests, each side's on its
-/// caller's handle (`testing::both_sides`).
+/// list goes by `orgs`, and an organization from another nowhere: that a request stays there is shown
+/// by the API's tests, each side's on its caller's handle (`testing::both_sides`).
 ///
 /// What `clear` (`tenancy/delete.rs`) deletes counts here as only read, as it goes through `write_at`:
 /// each side's lists of what it may write and delete, and the API's tests, are what holds it.
 #[test]
 fn the_api_s_sides_keys_are_on_their_callers_lists() {
-    // `compute` is on a list that holds any part of it.
+    // `compute` is on a list that holds any part of it but the platform's own organization, `iam/orgs`
+    // on one that leaves out that organization alone. So a write that is the operators' for that
+    // organization only is off the list, and has its line below.
     let on = |list: &torngat_seam::List, family: &str| {
         let f = family.trim_end_matches('/');
+        let below = |b: &&&str| b.starts_with(&format!("{f}/"));
+        let but_one =
+            list.holds_key(f) && (list.but.iter().filter(below)).all(|b| b.ends_with("/system"));
         list.holds_prefix(f)
-            || (!f.contains('/') && list.allowed.iter().any(|a| a.starts_with(&format!("{f}/"))))
+            || but_one
+            || (!f.contains('/')
+                && (list.allowed.iter())
+                    .any(|a| a.starts_with(&format!("{f}/")) && !a.ends_with("/orgs/system")))
     };
     let mut off = BTreeSet::new();
     let mut seen = [0, 0];
@@ -3031,12 +3054,13 @@ fn the_api_s_sides_keys_are_on_their_callers_lists() {
     assert!(seen.iter().all(|n| *n > 10), "{seen:?}");
 }
 
-/// Why the operators' caller may not do what the writes of instances and volumes do: only the
-/// customers' routes of a project call them, though their files are for both sides.
-const ONLY_IN_PROJECTS: &str = "of a project's routes, which are the customers'";
+/// Why the operators' caller does not hold what the writes of instances and volumes name: it writes
+/// them in the platform's own organization alone.
+const ONLY_IN_SYSTEM: &str = "of a project's routes: the operators' are `system`'s projects (#553)";
 
 /// The keys that a function names and its side's caller may not touch so: (file, function, caller,
-/// family, why). `Caller::Platform` here: named in a function that writes, and only read.
+/// family, why). `Caller::Platform` here: named in a function that writes, and only read, or written
+/// in the platform's own organization alone.
 const API_OFF_LIST: &[(&str, &str, &str, &str, &str)] = &[
     (
         "crates/apiserver/src/crud.rs",
@@ -3066,6 +3090,13 @@ const API_OFF_LIST: &[(&str, &str, &str, &str, &str)] = &[
         "Tenant",
         "iam/platform",
         "of a decision on the platform, which no customers' route asks",
+    ),
+    (
+        "crates/apiserver/src/networks.rs",
+        "delete_network",
+        "Platform",
+        "compute",
+        "read only: the instances that use the network",
     ),
     (
         "crates/apiserver/src/load.rs",
@@ -3135,56 +3166,56 @@ const API_OFF_LIST: &[(&str, &str, &str, &str, &str)] = &[
         "create",
         "Platform",
         "compute",
-        ONLY_IN_PROJECTS,
+        ONLY_IN_SYSTEM,
     ),
     (
         "crates/apiserver/src/handlers.rs",
         "delete_then",
         "Platform",
         "compute",
-        ONLY_IN_PROJECTS,
+        ONLY_IN_SYSTEM,
     ),
     (
         "crates/apiserver/src/handlers.rs",
         "update_then",
         "Platform",
         "compute",
-        ONLY_IN_PROJECTS,
+        ONLY_IN_SYSTEM,
     ),
     (
         "crates/apiserver/src/storage.rs",
         "create_requested",
         "Platform",
         "storage",
-        ONLY_IN_PROJECTS,
+        ONLY_IN_SYSTEM,
     ),
     (
         "crates/apiserver/src/storage.rs",
         "create_volume",
         "Platform",
         "storage",
-        ONLY_IN_PROJECTS,
+        ONLY_IN_SYSTEM,
     ),
     (
         "crates/apiserver/src/storage.rs",
         "delete_volume",
         "Platform",
         "storage",
-        ONLY_IN_PROJECTS,
+        ONLY_IN_SYSTEM,
     ),
     (
         "crates/apiserver/src/storage.rs",
         "undo",
         "Platform",
         "storage",
-        ONLY_IN_PROJECTS,
+        ONLY_IN_SYSTEM,
     ),
     (
         "crates/apiserver/src/storage.rs",
         "update_volume",
         "Platform",
         "storage",
-        ONLY_IN_PROJECTS,
+        ONLY_IN_SYSTEM,
     ),
 ];
 
@@ -3856,7 +3887,12 @@ const NAMES_AN_ORGANIZATION: &[(&str, &str, usize, &str)] = &[(
 /// calls the one that refuses something for it. A new one is one more thing in which that
 /// organization is not like any other: it is said in docs/SECURITY-NOTES.md (tenancy).
 const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
+    ("api/src/tenancy.rs", "is_on_operators_side"),
+    ("crates/apiserver/src/auth.rs", "asked_of"),
+    ("crates/apiserver/src/auth.rs", "is_a_customer_s"),
+    ("crates/apiserver/src/handlers.rs", "get_operation"),
     ("crates/apiserver/src/identity_providers.rs", "create_in"),
+    ("crates/apiserver/src/routes.rs", "of_organization"),
     ("crates/apiserver/src/tenancy/delete.rs", "delete"),
     (
         "crates/apiserver/src/tenancy/platform.rs",
@@ -3866,6 +3902,8 @@ const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
         "crates/apiserver/src/tenancy/platform.rs",
         "refuse_for_the_platform_s",
     ),
+    ("crates/cli/src/http.rs", "of"),
+    ("crates/cli/src/login.rs", "refuse_the_platform_s"),
 ];
 
 /// No organization has a right of its own, nor is one treated by its name (#553): the reserved
@@ -3908,7 +3946,12 @@ fn no_code_treats_an_organization_by_its_name() {
 /// The platform's own organization differs from any other only where the list says (#553).
 #[test]
 fn only_these_places_read_the_platform_organization_s_name() {
-    const NAMES: [&str; 2] = ["SYSTEM_ORGANIZATION", "refuse_for_the_platform_s"];
+    const NAMES: [&str; 4] = [
+        "SYSTEM_ORGANIZATION",
+        "refuse_for_the_platform_s",
+        "is_on_operators_side",
+        "of_organization",
+    ];
     let mut found = Vec::new();
     // Beside the functions, only a `use`, the constant and the list of reserved names hold it.
     let mut outside = BTreeMap::new();

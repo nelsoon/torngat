@@ -7,13 +7,14 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use torngat_api::tenancy::{SYSTEM_ORGANIZATION, State, StateKey};
 use torngat_pki::ServerRole;
 use torngat_store::{Condition, Operation, Precondition, ReadSet, Store, Transaction, Versioned};
 
 use super::scheduling::{Counted, every_operation, put_txn, under};
 use super::{key, n, open, prefix, refused};
 use crate::server::{PLATFORM_CALLS, SCHEDULING_CALLS, SERVING_CALLS, TENANT_CALLS};
-use crate::{Caller, OpError, Seam};
+use crate::{Caller, List, OpError, Seam};
 
 /// The operations of `calls`, by their gRPC names.
 fn operations(calls: &'static [&'static [&'static str]]) -> BTreeSet<&'static str> {
@@ -89,6 +90,67 @@ fn the_tenant_lists_hold_no_platform_write() {
     }
 }
 
+/// Of the platform's own organization (#553) the customers' caller writes nothing, wherever it writes
+/// in every other one, and the operators' caller writes, or deletes, all of it. An organization whose
+/// name only begins alike is a customer's.
+#[test]
+fn the_customers_caller_writes_nothing_in_the_platform_organization() {
+    let of = |place: &str, org: &str| {
+        let mut keys = vec![format!("{place}/{org}")];
+        keys.extend((!place.ends_with("organizations")).then(|| format!("{place}/{org}/x/y")));
+        keys
+    };
+    let (tenant, platform) = (Caller::Tenant, Caller::Platform);
+    let mut left_out = BTreeSet::new();
+    for place in tenant.writes().allowed {
+        for k in of(place, SYSTEM_ORGANIZATION) {
+            assert!(!tenant.writes().holds_key(&k), "{k}");
+            assert!(tenant.reads().holds_key(&k), "a stated limit: {k}");
+            let writes = platform.writes().holds_key(&k);
+            assert!(writes || platform.deletes_only().holds_key(&k), "{k}");
+            let but = tenant.writes().but.iter();
+            left_out.extend(but.filter(|b| k.starts_with(**b)));
+        }
+        for k in ["system2", "acme"].iter().flat_map(|org| of(place, org)) {
+            assert!(tenant.writes().holds_key(&k), "{k}");
+        }
+    }
+    assert_eq!(left_out, tenant.writes().but.iter().collect());
+    // Of any other organization the operators' caller writes these alone, wherever the customers' does
+    // and in its freezes (#552), and deletes only what a deleted one left.
+    let places = || std::iter::once(&"holds/orgs").chain(tenant.writes().allowed);
+    let of_acme = |list: &List| -> Vec<_> {
+        let keys = places().flat_map(|place| of(place, "acme"));
+        keys.filter(|k| list.holds_key(k)).collect()
+    };
+    assert_eq!(
+        of_acme(platform.writes()),
+        [
+            "holds/orgs/acme",
+            "holds/orgs/acme/x/y",
+            "tenancy/organizations/acme",
+            "tenancy/state/organizations/acme",
+            "tenancy/state/orgs/acme",
+            "tenancy/state/orgs/acme/x/y",
+        ]
+    );
+    assert_eq!(
+        of_acme(platform.deletes_only()),
+        [
+            "iam/gone/orgs/acme",
+            "iam/gone/orgs/acme/x/y",
+            "iam/orgs/acme",
+            "iam/orgs/acme/x/y",
+            "ops/operations/orgs/acme",
+            "ops/operations/orgs/acme/x/y",
+            "ops/requests/orgs/acme",
+            "ops/requests/orgs/acme/x/y",
+            "ops/volumerequests/orgs/acme",
+            "ops/volumerequests/orgs/acme/x/y",
+        ]
+    );
+}
+
 /// The customers' caller asks one operation beside its own server certificate. An operation is
 /// added here only if it takes no evidence that the controller program does not read again itself,
 /// uses no key, signs nothing and answers no secret.
@@ -99,7 +161,8 @@ fn the_tenant_caller_s_operations_are_a_pinned_list_of_one() {
 }
 
 /// What a node's request asks and what an administrator's does are two lists, with the server
-/// certificate alone in both; the three sides' together are the serving program's, so an
+/// certificate alone in both; each side of the API has the end of its own projects (#553). The
+/// three sides' together are the serving program's, so an
 /// operation added there is given a side here. The serving program itself holds them all until each
 /// side of the API is a program of its own (#571).
 #[test]
@@ -109,7 +172,8 @@ fn the_node_facing_caller_holds_no_administrator_operation() {
     let own = BTreeSet::from(["ServerCertificate"]);
     assert_eq!(&node & &platform, own);
     assert_eq!(&node & &tenant, own);
-    assert_eq!(&tenant & &platform, own);
+    let both = BTreeSet::from(["ProjectEnd", "ServerCertificate"]);
+    assert_eq!(&tenant & &platform, both);
     assert_eq!(&(&node | &platform) | &tenant, operations(SERVING_CALLS));
     assert_eq!(
         &platform - &own,
@@ -125,6 +189,7 @@ fn the_node_facing_caller_holds_no_administrator_operation() {
             "MembersSetAddress",
             "NodeRemove",
             "NodeRenewalToken",
+            "ProjectEnd",
         ])
     );
     assert!(operations(SCHEDULING_CALLS).is_empty());
@@ -195,7 +260,7 @@ async fn the_platform_caller_cannot_ask_a_volume_key() {
         "set_level_hold",
     ]);
     // `every_operation` asks the certificate of `api.torngat`.
-    let platform = &node | &BTreeSet::from(["end_project", "server_certificate"]);
+    let platform = &node | &BTreeSet::from(["server_certificate"]);
     for (caller, want) in [
         (Caller::Platform, platform),
         (Caller::Tenant, &node | &administrator),
@@ -213,6 +278,51 @@ async fn the_platform_caller_cannot_ask_a_volume_key() {
                 Err(OpError::Store(torngat_store::StoreError::Refused(_)))
             ));
             assert_eq!(given.calls(), before, "asked all the same");
+        }
+        drop(over);
+    }
+    store.shutdown().await.unwrap();
+}
+
+/// Each side of the API ends the projects it serves and no other (#553), in both forms: the
+/// operators' caller those of the platform's own organization, the customers' every other one's. A
+/// refusal is made before the store is read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_side_of_the_api_ends_only_its_own_projects() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let given = Arc::new(Counted::default());
+    for (caller, own, others) in [
+        (Caller::Tenant, "acme", SYSTEM_ORGANIZATION),
+        (Caller::Platform, SYSTEM_ORGANIZATION, "acme"),
+    ] {
+        let (here, over) = forms(&store, caller, &given).await;
+        for seam in [&here, &over.seam] {
+            let end = async |org: &str| {
+                let at = format!("orgs/{org}/projects/web");
+                let state = StateKey {
+                    uid: uuid::Uuid::now_v7(),
+                    state: State::Deleting(time::OffsetDateTime::UNIX_EPOCH),
+                };
+                let put = |k: String, value| store.put(key(&k), value, Precondition::None);
+                put(format!("tenancy/{at}"), b"{}".to_vec()).await.unwrap();
+                let marked = put(format!("tenancy/state/{at}"), state.encode().unwrap());
+                let marked = marked.await.unwrap();
+                let scope = torngat_api::Scope::Project {
+                    org: n(org),
+                    project: n("web"),
+                };
+                let ended = seam.end_project(&scope, state.uid, marked).await;
+                let left = store.get(&key(&format!("tenancy/{at}"))).await.unwrap();
+                (ended, left.is_some())
+            };
+            assert!(matches!(end(own).await, (Ok(()), false)), "{caller:?}");
+            let (ended, left) = end(others).await;
+            let refused = matches!(
+                ended,
+                Err(OpError::Store(torngat_store::StoreError::Refused(_)))
+            );
+            assert!(refused && left, "{caller:?}: {ended:?}");
         }
         drop(over);
     }
@@ -363,7 +473,12 @@ async fn a_side_of_the_api_reads_and_writes_only_its_lists() {
                 "holds/ended/orgs/acme/f1",
                 "platform/holdnotes/f1",
             ][..],
-            &["platform/volumetypes/fast", "holds/orgs/acme"][..],
+            &[
+                "platform/volumetypes/fast",
+                "holds/orgs/acme",
+                "compute/orgs/system/projects/ops/instances/vm",
+                "tenancy/organizations/system",
+            ][..],
         ),
         (
             Caller::Platform,

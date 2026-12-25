@@ -37,9 +37,9 @@ use torngat_pki::admin::AdminFingerprint;
 use crate::admin_keys::admin_keys_key;
 use crate::error::WouldDo;
 use crate::handlers::{name, project_scope};
-use crate::load::{NodeRead, Stamp};
+use crate::load::{Loaded, Loads, NodeRead, Stamp};
 use crate::role_bindings::role_as;
-use crate::routes::{self, Access, Place};
+use crate::routes::{self, Access, Place, Side};
 use crate::tenancy::path;
 use crate::{ApiError, AppState, Gate, Listener, body_time, places, query};
 
@@ -340,7 +340,9 @@ pub struct ClientKey(pub Option<AdminFingerprint>);
 ///    permission, the scope in the path and what is read for the decision ([`crate::load`]), also
 ///    on a controller that then sends the request on. A name in that scope that is none is `400`
 ///    before anything is read. The handler gets what was decided on ([`Authorized`]). The body of
-///    a request refused here is dropped as below.
+///    a request refused here is dropped as below. An organization of the other side (#553) is an
+///    unknown path on the operators' side, and on the customers' one that is not there: it is
+///    refused as such a one, on nothing read, and only an administrator's key is told where it is.
 /// 5. Then it is served here, but for a query with a parameter that the route does not take, or one
 ///    twice, which is `400` ([`crate::query`]); or, for the administrator on a controller that does not lead, sent
 ///    `307` to the same path and query on the leader's API, before the body is read (the client
@@ -400,6 +402,7 @@ pub async fn gate(
                 return Err(e);
             }
             req.extensions_mut().insert(caller.principal);
+            req.extensions_mut().insert(gate.only);
             if held.is_none() {
                 return Ok(next.run(req).await);
             }
@@ -551,6 +554,9 @@ async fn authenticate(
 #[derive(Debug, Clone, PartialEq)]
 enum On {
     Node(Scope),
+    /// A node that the operators' side serves, asked of the customers' (#553): answered as one that
+    /// is not there, and nothing of it is read. An administrator's key alone is told where it is.
+    Elsewhere(Scope),
     /// An operation, whose node its path does not say.
     Operation(String),
 }
@@ -572,16 +578,32 @@ impl On {
         }))
     }
 
+    /// The same, as a request to the side `only` asks it ([`On::Elsewhere`]).
+    fn asked_of(self, only: Option<Side>) -> Self {
+        let elsewhere = match &self {
+            Self::Node(Scope::Organization { org } | Scope::Project { org, .. }) => {
+                only == Some(Side::Tenant) && Side::of_organization(org.as_str()) != Side::Tenant
+            }
+            _ => false,
+        };
+        match self {
+            Self::Node(of) if elsewhere => Self::Elsewhere(of),
+            on => on,
+        }
+    }
+
     fn scope(&self) -> torngat_iam::Scope<'_> {
         use torngat_iam::Scope as InPath;
         match self {
-            Self::Node(Scope::Platform) => InPath::Platform,
-            Self::Node(Scope::Organization { org }) => InPath::Organization { org: org.as_str() },
-            Self::Node(Scope::Project { org, project }) => InPath::Project {
-                org: org.as_str(),
-                project: project.as_str(),
-            },
             Self::Operation(id) => InPath::Operation { id },
+            Self::Node(of) | Self::Elsewhere(of) => match of {
+                Scope::Platform => InPath::Platform,
+                Scope::Organization { org } => InPath::Organization { org: org.as_str() },
+                Scope::Project { org, project } => InPath::Project {
+                    org: org.as_str(),
+                    project: project.as_str(),
+                },
+            },
         }
     }
 }
@@ -623,9 +645,25 @@ async fn needs_of(route: Option<&routes::Route>, req: &mut Request) -> Result<As
     Ok(Asked::For(permission, On::new(scope)?))
 }
 
+/// Whether the path of `req` is of an organization that the operators' side does not serve (#553):
+/// any but the platform's own, also where its name does not decode.
+async fn is_a_customer_s(req: &mut Request) -> bool {
+    let matched = req.extensions().get::<MatchedPath>();
+    if !matched.is_some_and(|p| p.as_str().starts_with("/v1/orgs/")) {
+        return false;
+    }
+    let params = req.extract_parts::<Path<Vec<(String, String)>>>().await;
+    let params = params.map_or_else(|_| Vec::new(), |Path(params)| params);
+    let org = params.iter().find(|(name, _)| name == "org");
+    // A custom method's suffix is no part of the name, which has no `:`.
+    let org = org.and_then(|(_, org)| org.split(':').next());
+    org.is_none_or(|org| Side::of_organization(org) != Side::Platform)
+}
+
 /// The gate's third step ([`gate`]): `caller`, once they have what `route` asks for `req`
 /// ([`authorize`]), and what the handler gets of it put on the request. `Some`: the answer that
-/// stands in for the handler's ([`Asked::Undecoded`]).
+/// stands in for the handler's ([`Asked::Undecoded`]; a customer's organization on the operators'
+/// side, which is an unknown path there).
 async fn permit(
     gate: &Gate,
     route: Option<&routes::Route>,
@@ -640,10 +678,15 @@ async fn permit(
     if matches!(caller.principal, Principal::User(_)) {
         return Err(ApiError::Unauthenticated);
     }
+    if gate.only == Some(Side::Platform) && is_a_customer_s(req).await {
+        let unknown = crate::not_found().await.into_response();
+        return Ok((caller, Some(unknown)));
+    }
     match needs_of(route, req).await? {
         Asked::Nothing => Ok((caller, None)),
         Asked::Undecoded(answer) => Ok((caller, Some(answer))),
         Asked::For(permission, on) => {
+            let on = on.asked_of(gate.only);
             let check = || again.check();
             let decided = authorize(gate, caller, check, permission, &on, None).await?;
             let caller = decided.caller.clone();
@@ -713,12 +756,17 @@ async fn belongs(
     on: &On,
 ) -> Result<Option<Decided>, ApiError> {
     let who = evaluator.who(&caller.principal);
-    let On::Node(node) = on else {
-        return Err(ApiError::Internal("nobody belongs to an operation".into()));
-    };
     let refused = || {
         state.places.denied(&caller.principal);
         ApiError::NotOf(on.scope().to_string())
+    };
+    let node = match on {
+        On::Node(node) => node,
+        On::Elsewhere(_) if who == Who::Key => return Err(ApiError::OnOperatorsSide),
+        On::Elsewhere(_) => return Err(refused()),
+        On::Operation(_) => {
+            return Err(ApiError::Internal("nobody belongs to an operation".into()));
+        }
     };
     // As in [`decide`] (#558).
     if matches!(who, Who::Account(_)) {
@@ -773,6 +821,9 @@ async fn decide(
     if matches!(who, Who::Account(_)) {
         return Err(denied(WouldDo::default()));
     }
+    if matches!((&who, on), (Who::Key, On::Elsewhere(_))) {
+        return Err(ApiError::OnOperatorsSide);
+    }
     let checked = caller.checked.as_ref();
     let read = match on {
         On::Node(on) => {
@@ -782,7 +833,8 @@ async fn decide(
                 .read(&state.seam, &who, on, checked, later, asked)
                 .await?
         }
-        On::Operation(_) => crate::load::Loaded::default(),
+        On::Elsewhere(on) => Loads::absent(&who, on, permission)?,
+        On::Operation(_) => Loaded::default(),
     };
     if read
         .checked
@@ -840,6 +892,10 @@ async fn decide(
     let evaluator = with(stored)?;
     state.loads.log_damaged(&evaluator.damaged(&read.facts));
     match evaluator.decide(&read.facts, &who, permission, scope) {
+        // Nobody holds anything on what is not there.
+        Ok(Outcome::Allow { .. }) if matches!(on, On::Elsewhere(_)) => {
+            Err(denied(WouldDo::default()))
+        }
         Ok(Outcome::Allow { by }) => {
             let not_held = |lacks| {
                 state.places.denied(&caller.principal);
@@ -2407,6 +2463,7 @@ mod tests {
                 state: e.state.clone(),
                 table: Arc::default(),
                 evaluator: Arc::new(Records::default()),
+                only: None,
             };
             let caller = Caller {
                 principal,
@@ -2461,6 +2518,7 @@ mod tests {
                 state: e.state.clone(),
                 table: Arc::default(),
                 evaluator: Arc::new(Roles::default()),
+                only: None,
             };
             // The parameters of a path are the router's.
             let told = async |principal| {
@@ -2542,6 +2600,7 @@ mod tests {
                     state: e.state.clone(),
                     table: Arc::default(),
                     evaluator: Arc::new(Roles::default()),
+                    only: None,
                 };
                 let caller = Caller {
                     principal,
@@ -2595,6 +2654,54 @@ mod tests {
             e.store.shutdown().await.unwrap();
         }
 
+        /// #553: on the customers' side nobody belongs to the platform's own organization. They are
+        /// refused as of one that is not there, and the administrator's key is told where it is;
+        /// nothing of it is read.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn nobody_belongs_to_the_platform_organization_on_the_customers_side() {
+            let e = env().await;
+            let ask = async |principal: Principal, org: &str| {
+                let gate = Gate {
+                    state: e.state.clone(),
+                    table: Arc::default(),
+                    evaluator: Arc::new(Roles::default()),
+                    only: Some(Side::Tenant),
+                };
+                let caller = Caller {
+                    principal,
+                    checked: None,
+                };
+                let on = On::Node(Scope::Organization {
+                    org: torngat_api::Name::new(org).unwrap(),
+                });
+                let again = || std::future::ready(Err(ApiError::KeyUnchecked));
+                let on = on.asked_of(gate.only);
+                let decided = authorize(&gate, caller, again, None, &on, None).await;
+                decided.map(|_| ()).unwrap_err()
+            };
+            let everyone = || {
+                [
+                    crate::testing::person(7, "ann"),
+                    crate::testing::operator(7, "ann"),
+                    crate::testing::service_account(1),
+                ]
+            };
+            let mut not_there = Vec::new();
+            for who in everyone() {
+                not_there.push(ask(who, "none").await.to_string());
+            }
+            // Whoever reads now is told to try again.
+            e.store.shutdown().await.unwrap();
+            for (who, not_there) in everyone().into_iter().zip(not_there) {
+                let told = ask(who, "system").await;
+                assert!(matches!(told, ApiError::NotOf(_)), "{told:?}");
+                assert_eq!(told.to_string().replace("system", "none"), not_there);
+            }
+            assert_eq!(e.state.places.denied_so_far(), 6);
+            let key = ask(crate::testing::principal(), "system").await;
+            assert!(matches!(key, ApiError::OnOperatorsSide), "{key:?}");
+        }
+
         /// An authorization of the administrator's `GET` of the organization `acme`, the caller
         /// checked against `checked`.
         async fn of_acme(e: &Env, checked: Option<Stamp>) -> Result<Authorized, ApiError> {
@@ -2613,6 +2720,7 @@ mod tests {
                 state: e.state.clone(),
                 table: Arc::default(),
                 evaluator: Arc::new(Roles::default()),
+                only: None,
             };
             let caller = Caller {
                 principal: crate::testing::principal(),
@@ -2896,6 +3004,7 @@ mod tests {
                 state: e.state.clone(),
                 table: Arc::new(routes::table()),
                 evaluator: Arc::new(Roles::default()),
+                only: None,
             };
             let app = axum::Router::new()
                 .fallback(|req: Request| async move {

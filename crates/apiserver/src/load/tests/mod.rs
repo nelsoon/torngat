@@ -24,6 +24,7 @@ use tower::ServiceExt as _;
 use uuid::Uuid;
 
 use super::*;
+use crate::routes::{self, Side};
 use crate::{AppState, testing};
 
 const IDP: Uuid = Uuid::from_u128(7);
@@ -210,11 +211,30 @@ impl Env {
         uri: &str,
         body: Value,
     ) -> (StatusCode, axum::http::HeaderMap, String) {
-        let app = crate::router_with(self.st.clone(), Arc::new(evaluator));
+        self.call_on(None, true, evaluator, method, uri, body).await
+    }
+
+    /// The answer of the side `only` to the request `method uri body` of the administrator, or of a
+    /// caller without a `key`, decided by `evaluator`.
+    async fn call_on(
+        &self,
+        only: Option<Side>,
+        key: bool,
+        evaluator: impl Evaluator + 'static,
+        method: &str,
+        uri: &str,
+        body: Value,
+    ) -> (StatusCode, axum::http::HeaderMap, String) {
+        let app = crate::router_for(only, self.st.clone(), Arc::new(evaluator));
+        let caller = if key {
+            testing::admin()
+        } else {
+            testing::proved(None)
+        };
         let r = Request::builder().method(method).uri(uri);
         let r = r
             .header(header::CONTENT_TYPE, "application/json")
-            .extension(testing::admin())
+            .extension(caller)
             .body(Body::from(body.to_string()))
             .unwrap();
         let (head, body) = app.oneshot(r).await.unwrap().into_parts();
@@ -557,6 +577,64 @@ async fn a_refusal_does_not_say_whether_the_project_exists() {
         let same = told.iter().find(|t| t.1 == *method).unwrap();
         assert_eq!(*body, same.3, "{what}");
     }
+    e.store.shutdown().await.unwrap();
+}
+
+/// #553: on the customers' side the platform's own organization is answered, on every route, as a
+/// name that nobody made: to a customer, to a person of the platform and to a caller without a key,
+/// byte for byte but for the name each asked (of the same length here). Nothing of it is
+/// read: its records are damaged here, and nobody is told so. An administrator's key alone is told
+/// where it is served.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_customers_side_answers_the_platform_organization_as_a_name_that_is_not_there() {
+    let e = Env::new().await;
+    for at in ["organizations/system", "state/organizations/system"] {
+        e.put_raw(&format!("tenancy/{at}"), b"damaged".to_vec())
+            .await;
+    }
+    e.grant(&org(), "admin", "ada").await;
+    let table = routes::table();
+    let routes = table.routes().iter();
+    let mut asked = 0;
+    for r in routes.filter(|r| r.path.starts_with("/v1/orgs/{org}")) {
+        asked += 1;
+        let method = r.verb.method();
+        let ask = async |org: &str, key: bool, who: Option<As>| {
+            let uri = r.path.replace("{org}", org).replace(['{', '}'], "");
+            let (side, method) = (Some(Side::Tenant), method.as_str());
+            let (status, headers, body) = match who {
+                Some(who) => e.call_on(side, key, who, method, &uri, json!({})).await,
+                None => {
+                    e.call_on(side, key, Roles::default(), method, &uri, json!({}))
+                        .await
+                }
+            };
+            (
+                status,
+                headers,
+                body.replace(&format!("orgs/{org}"), "orgs/*"),
+            )
+        };
+        for who in [e.user("ada"), As::operator("olga")] {
+            let of = async |org| ask(org, true, Some(who.clone())).await;
+            let (system, nobody) = (of("system").await, of("nobody").await);
+            assert_eq!(system.0, StatusCode::FORBIDDEN, "{r:?}: {}", system.2);
+            assert_eq!(system, nobody, "{r:?}");
+        }
+        let keyless = async |org| ask(org, false, None).await;
+        let system = keyless("system").await;
+        assert_eq!(system.0, StatusCode::UNAUTHORIZED, "{r:?}");
+        assert_eq!(system, keyless("nobody").await, "{r:?}");
+        let (status, _, told) = ask("system", true, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{r:?}");
+        assert!(told.contains("under the name platform.torngat"), "{told}");
+        // Its name written another way is its name; one that only begins alike is a customer's.
+        let (_, _, again) = ask("%73ystem", true, None).await;
+        assert_eq!(again, told, "{r:?}");
+        let (_, _, other) = ask("system2", true, None).await;
+        assert!(!other.contains("operators"), "{r:?}: {other}");
+    }
+    assert!(asked > 20, "{asked}");
     e.store.shutdown().await.unwrap();
 }
 

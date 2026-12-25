@@ -185,6 +185,7 @@ pub(crate) fn router_for(
         state: state.clone(),
         table: Arc::new(table),
         evaluator,
+        only,
     };
     routes
         // Unknown paths go through authentication too, so they cannot be used to probe the API.
@@ -200,6 +201,8 @@ pub struct Gate {
     state: AppState,
     table: Arc<routes::Table>,
     evaluator: Arc<dyn Evaluator>,
+    /// The side it is the gate of (`None`: of both, in tests), whose organizations alone it lets in.
+    only: Option<routes::Side>,
 }
 
 #[derive(Debug, thiserror::Error)]

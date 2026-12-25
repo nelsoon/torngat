@@ -81,6 +81,15 @@ pub enum ApiError {
     BodyTooSlow,
     #[error("{0} not found")]
     NotFound(String),
+    /// An administrator asked the customers' API for the platform's own organization
+    /// ([`torngat_api::tenancy::is_on_operators_side`]): `404`, saying where it is. Nobody else is
+    /// told ([`crate::auth`]).
+    #[error(
+        "this organization is not served here: it is the platform's own, on the operators' API \
+         (by default port 8444 of a controller, or 8081 on the controller itself), under the name \
+         platform.torngat"
+    )]
+    OnOperatorsSide,
     #[error("{0} already exists")]
     AlreadyExists(String),
     /// As [`ApiError::AlreadyExists`], for a name that cannot be taken though no live object has
@@ -188,7 +197,9 @@ impl ApiError {
             | ApiError::RoleNotHeld { .. }
             | ApiError::PermissionNotHeld { .. }
             | ApiError::AdminKeyOnly => (StatusCode::FORBIDDEN, "PERMISSION_DENIED"),
-            ApiError::NotFound(_) => (StatusCode::NOT_FOUND, "NOT_FOUND"),
+            ApiError::NotFound(_) | ApiError::OnOperatorsSide => {
+                (StatusCode::NOT_FOUND, "NOT_FOUND")
+            }
             ApiError::AlreadyExists(_) | ApiError::NameTaken(_) | ApiError::AlreadyGiven { .. } => {
                 (StatusCode::CONFLICT, "ALREADY_EXISTS")
             }

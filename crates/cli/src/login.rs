@@ -117,6 +117,9 @@ pub(crate) struct LoginArgs {
 
 /// `torngat login`.
 pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
+    if let Some(organization) = &a.organization {
+        refuse_the_platform_s(organization)?;
+    }
     let (file, cluster_ca, replaced) = match &a.file {
         Some(path) => {
             let (file, ca, replaced) = login_file::confirmed(cli, a, path).await?;
@@ -240,6 +243,19 @@ pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
     }
     if cli.key_file.is_some() || config_file("admin.pem")?.exists() {
         eprintln!("note: there is a key file, which is used first: give --session {name}");
+    }
+    Ok(())
+}
+
+/// Refuses the platform's own organization, which the operators' API serves and has no sign-in yet
+/// (#553 S3): the person's token would go to that API, for nothing.
+pub(crate) fn refuse_the_platform_s(organization: &Name) -> Result<(), String> {
+    if torngat_api::tenancy::is_on_operators_side(organization.as_str()) {
+        return Err(format!(
+            "the organization {organization} is the operators' own: people of the platform will be \
+             able to sign in later, and until then an administrator's key is the way in. Nothing \
+             was contacted"
+        ));
     }
     Ok(())
 }

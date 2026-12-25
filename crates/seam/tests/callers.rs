@@ -70,13 +70,20 @@ fn the_callers_lists_known_answer() {
         "tenancy",
     ];
     let platform_writes = [
+        "compute/orgs/system",
         "holds/ended",
         "holds/orgs",
         "iam/gone/platform",
+        "iam/orgs/system",
         "iam/platform/providerchange",
         "iam/platform/providers",
         "iam/platform/state",
         "images/images",
+        "images/orgs/system",
+        "network/orgs/system",
+        "ops/operations/orgs/system",
+        "ops/requests/orgs/system",
+        "ops/volumerequests/orgs/system",
         "platform/holdnotes",
         "platform/hostnetworks",
         "platform/jointokens",
@@ -87,7 +94,9 @@ fn the_callers_lists_known_answer() {
         "platform/settings",
         "platform/storagepools",
         "platform/volumetypes",
+        "storage/orgs/system",
         "tenancy/organizations",
+        "tenancy/orgs/system",
         "tenancy/requests",
         "tenancy/state/organizations",
         "tenancy/state/orgs",
@@ -135,10 +144,26 @@ fn the_callers_lists_known_answer() {
         "tenancy/state/organizations",
         "tenancy/state/orgs",
     ];
+    let tenant_writes_but = [
+        "compute/orgs/system",
+        "iam/gone/orgs/system",
+        "iam/orgs/system",
+        "images/orgs/system",
+        "network/orgs/system",
+        "ops/operations/orgs/system",
+        "ops/requests/orgs/system",
+        "ops/volumerequests/orgs/system",
+        "storage/orgs/system",
+        "tenancy/organizations/system",
+        "tenancy/orgs/system",
+        "tenancy/state/organizations/system",
+        "tenancy/state/orgs/system",
+    ];
     let t = Caller::Tenant;
     assert_eq!(t.reads().allowed, tenant_reads);
     assert_eq!(t.writes().allowed, tenant_writes);
-    assert!(t.reads().but.is_empty() && t.writes().but.is_empty());
+    assert!(t.reads().but.is_empty());
+    assert_eq!(t.writes().but, tenant_writes_but);
     assert!(t.deletes_only().allowed.is_empty());
     let p = Caller::Platform;
     assert_eq!(p.reads().allowed, platform_reads);
@@ -178,7 +203,7 @@ fn the_callers_lists_known_answer() {
         project_ends,
     };
     assert_eq!(Bounds::of(t), bounds(1024, 4, 0, 1));
-    assert_eq!(Bounds::of(p), bounds(256, 2, 1, 0));
+    assert_eq!(Bounds::of(p), bounds(256, 2, 1, 1));
     for calls in [TENANT_CALLS, PLATFORM_CALLS] {
         let store = calls.iter().flat_map(|l| l.iter());
         let mut store: Vec<_> = store
