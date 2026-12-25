@@ -1,0 +1,76 @@
+[Unit]
+# Checks and runs the formulas that customers write (#561; formulas/). A program of its own, so that
+# what parses customers' text holds nothing: no key, no store, no network. Only the customers' program
+# asks it. Started and stopped by systemd with the controller program (its unit's Wants= starts this
+# one, PartOf= below stops and restarts it): no [Install] section, nothing enables it.
+Description=Torngat formula program
+Documentation=https://github.com/nelsoon/torngat
+# No Requires= or BindsTo= (N11).
+After=torngat-controller.service systemd-sysext.service
+# Its only client starts after it and stops before it; both are down within the scheduling program's
+# time (the_stop_fits_in_the_units_stop_timeout).
+Before=torngat-controller-tenant.service
+PartOf=torngat-controller.service
+# A formula that ends it is no answer for that request, and it comes back: never given up on but
+# without its user (below).
+StartLimitIntervalSec=0
+
+[Service]
+# Made by sysusers.d, in the host image: on one from before it this unit alone fails (217/USER) and is
+# not started again (RestartPreventExitStatus= below) before the controller program's next start.
+User=torngat-formulas
+Group=torngat-formulas
+# The directory of its socket is made by a root step of the controller program's unit, for the
+# customers' program's group. Not by one here: without this unit's user it would fail again and again,
+# as RestartPreventExitStatus= holds for the program itself only. The program refuses a directory that
+# is not as that step makes it.
+ExecStart=/usr/bin/torngat-formulas /run/torngat-formulas/s
+Restart=always
+RestartPreventExitStatus=217
+RestartSec=200ms
+TimeoutStopSec=2s
+# The kernel's limit, over the 200 MiB that the program keeps itself to. Its costliest load was
+# measured at 45 MiB.
+MemoryMax=256M
+MemorySwapMax=0
+OOMScoreAdjust=300
+CPUWeight=50
+TasksMax=64
+LimitNOFILE=256
+LimitCORE=0
+UMask=0077
+# No network, twice: a namespace of its own with nothing in it, and no socket but a local one.
+# systemd goes on without the first where it cannot make it, and only says so in the log:
+# image/test/formulas-unit.sh looks at the running service.
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=yes
+PrivateTmp=yes
+PrivateIPC=yes
+ProtectSystem=strict
+# As in torngat-controller-tenant.service: strict alone leaves /run writable.
+ReadOnlyPaths=/run
+ReadWritePaths=-/run/torngat-formulas
+ProtectHome=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+# What Go's runtime and a local socket need; less than @system-service. image/test/formulas-unit.sh
+# runs the program under it.
+SystemCallFilter=@default @basic-io @io-event @file-system @network-io @signal clone madvise prctl tgkill
+# It is one static file that reads no other: nothing of the node is shown to it.
+InaccessiblePaths=-/var -/etc -/efi -/boot -/run/torngat-controller -/run/torngat -/run/torngat-vm-control -/run/dbus -/dev/shm -/dev/mqueue

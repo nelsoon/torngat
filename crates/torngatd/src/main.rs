@@ -4669,7 +4669,14 @@ mod tests {
             ),
         ];
         let tenant = timeout(units[0]).expect("an explicit TimeoutStopSec in seconds");
-        assert!(tenant <= scheduling, "{tenant:?}");
+        // The formula program's stop comes after the customers' program's, its only client (#561).
+        let formulas = include_str!(
+            "../../../image/sysext/tree/usr/lib/systemd/system/torngat-formulas.service"
+        );
+        let order = "Before=torngat-controller-tenant.service";
+        assert!(formulas.lines().any(|l| l == order), "{order}");
+        let formulas = timeout(formulas).expect("an explicit TimeoutStopSec in seconds");
+        assert!(tenant + formulas <= scheduling, "{tenant:?} {formulas:?}");
         for (unit, other) in units.iter().zip(["schedule", "tenant"]) {
             let named = format!("torngat-controller-{other}.service");
             let names = |l: &str| !l.starts_with('#') && l.contains(&named);
@@ -4749,6 +4756,10 @@ mod tests {
                     "-+/usr/bin/install -d -m {mode} -o torngat-tenant -g torngat-serving {dir}/{}",
                     seam_sockets::TENANT_UPLOADS
                 ),
+                // The formula program's (#561), likewise, in `/run`, which is root's too.
+                format!(
+                    "-+/usr/bin/install -d -m {mode} -o torngat-formulas -g torngat-tenant /run/torngat-formulas"
+                ),
             ],
             "the root steps"
         );
@@ -4780,6 +4791,7 @@ mod tests {
             "torngat-serving",
             "torngat-scheduling",
             "torngat-tenant",
+            "torngat-formulas",
             "torngat-controller",
         ] {
             assert!(

@@ -675,6 +675,12 @@ fn only_the_controller_program_s_unit_starts_the_customers_program() {
     only_the_controller_program_s_unit_starts("torngat-controller-tenant");
 }
 
+/// #561: the same of the formula program's unit.
+#[test]
+fn only_the_controller_program_s_unit_starts_the_formula_program() {
+    only_the_controller_program_s_unit_starts("torngat-formulas");
+}
+
 /// The rule of `only_the_controller_program_s_unit_starts_the_serving_program` for the unit
 /// `<stem>.service`.
 fn only_the_controller_program_s_unit_starts(stem: &str) {

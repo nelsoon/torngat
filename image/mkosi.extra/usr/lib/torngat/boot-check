@@ -72,10 +72,11 @@ waiting_for() {
     # program (#144 S2-6), its scheduling program (S2-8) and the customers' program (#571; without
     # the services both wait for them, active), started again without a limit too. The last is
     # asked for only where the platform extension has it: this image is installed first, and
-    # torngatd of the extension before it goes on without that program.
+    # torngatd of the extension before it goes on without that program. The formula program (#561)
+    # likewise, as an extension can be without it.
     if grep -q '^  "member": {' /var/lib/torngat/node.json 2>/dev/null; then
-      for u in torngat-controller torngat-controller-serve torngat-controller-schedule torngat-controller-tenant; do
-        [ "$u" != torngat-controller-tenant ] ||
+      for u in torngat-controller torngat-controller-serve torngat-controller-schedule torngat-controller-tenant torngat-formulas; do
+        [[ $u != @(torngat-controller-tenant|torngat-formulas) ]] ||
           [ "$(systemctl show -P LoadState "$u.service")" != not-found ] || continue
         systemctl -q is-active "$u.service" || { echo "$u to be active"; return; }
       done
@@ -86,7 +87,8 @@ waiting_for() {
 }
 
 # The runs of the five simple services, which are active as soon as they started, even if they
-# fail right after: a restart of any gives another InvocationID (empty while not running).
+# fail right after: a restart of any gives another InvocationID (empty while not running). Not the
+# formula program's: a customer's formula can end it, and none may keep an image from being marked good.
 runs() {
   systemctl show -P InvocationID torngatd.service torngat-controller.service torngat-controller-serve.service \
     torngat-controller-schedule.service torngat-controller-tenant.service |

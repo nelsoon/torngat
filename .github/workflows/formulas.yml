@@ -18,6 +18,10 @@ on:
       - Cargo.lock
       - rust-toolchain.toml
       - deny.toml
+      - image/test/formulas-unit.sh
+      - image/sysext/tree/usr/lib/systemd/system/torngat-formulas.service
+      - image/sysext/tree/usr/lib/systemd/system/torngat-controller.service
+      - image/mkosi.extra/usr/lib/sysusers.d/torngat.conf
       - scripts/formulas-*
       - scripts/test-formulas-licences.sh
       - .github/workflows/formulas.yml
@@ -34,6 +38,10 @@ on:
       - Cargo.lock
       - rust-toolchain.toml
       - deny.toml
+      - image/test/formulas-unit.sh
+      - image/sysext/tree/usr/lib/systemd/system/torngat-formulas.service
+      - image/sysext/tree/usr/lib/systemd/system/torngat-controller.service
+      - image/mkosi.extra/usr/lib/sysusers.d/torngat.conf
       - scripts/formulas-*
       - scripts/test-formulas-licences.sh
       - .github/workflows/formulas.yml
@@ -59,6 +67,13 @@ jobs:
         with:
           toolchain: "1.98"
       - run: scripts/formulas-check.sh
+      # The program under its own unit, as root on the runner's systemd: that it has no network, no
+      # capability and no more memory than the kernel's limit, and that it comes back.
+      - run: |
+          (cd formulas && CGO_ENABLED=0 GOPROXY=off go build -mod=vendor -trimpath -buildvcs=false -ldflags=-s -o "$RUNNER_TEMP/torngat-formulas" ./cmd/torngat-formulas)
+          sudo install -m 0755 "$RUNNER_TEMP/torngat-formulas" /usr/local/bin/torngat-formulas
+          sudo systemd-sysusers "$PWD/image/mkosi.extra/usr/lib/sysusers.d/torngat.conf"
+          sudo image/test/formulas-unit.sh image/sysext/tree/usr/lib/systemd/system/torngat-formulas.service /usr/local/bin/torngat-formulas
       # vendor/ against the modules themselves, by the hashes of go.sum.
       - run: scripts/formulas-check.sh --vendored
       # Last: an advisory does not hide the other results. It reads Go's own library too, so a Go

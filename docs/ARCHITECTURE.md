@@ -879,9 +879,9 @@ Only the API writes a type's record; the controller's passes read it, whether it
   built static and without cgo. It does the same five steps for a check and before a first run: the parser with its
   own bounds, a walk that refuses what is not in our part of the language (`internal/formula/language.go`), the check
   of types against the view, a look at the types it gave, and the making of the program to run, which it keeps by view
-  and text (4,096 of them). A run has a cost limit and 50 ms, a request 200 ms, and four requests run at once. Nothing
-  starts it yet: its unit and its place in the image come next. `formulas/README.md` has the rules for its tests and
-  for another version of the library.
+  and text (2,048 of them). A run has a cost limit and 50 ms, a request 200 ms, and four requests run at once. It
+  runs on a controller and a standby controller ([the formula program](#the-formula-program)); nothing asks it yet.
+  `formulas/README.md` has the rules for its tests and for another version of the library.
 
   `GET /v1/roles` and `GET /v1/roles/{role}` (`crates/apiserver/src/roles.rs`) answer the predefined roles from
   the catalogue, the same for every caller; nothing is read.
@@ -2450,6 +2450,28 @@ no pass module names the platform key, the CA, `torngat_pki`, `torngat_attest`,
 `torngat_boottrust` or the links to nodes (since S2-4b a test,
 `the_scheduling_side_names_no_key_no_ca_and_no_link`); and `crates/controller/src/node_refs.rs` is called
 by passes only, so it is the scheduling program's alone (the spec had it shared).
+
+#### The formula program
+
+`torngat-formulas` (`formulas/`, #561), unit `torngat-formulas.service`, user `torngat-formulas`, no directory but its
+socket's. It parses what customers write, so it has nothing: no key, no store, no network, no file of the node.
+
+- *Its socket* is `/run/torngat-formulas/s`. A root step of the controller program's unit makes the directory
+  (`torngat-formulas`, group `torngat-tenant`, 2750), for the reason given for the uploads' one below. The program binds
+  nothing in a directory with another owner or mode, or in a link. Only the customers' program's user can reach it,
+  and the serving program, which serves the customers' API until that moves, cannot.
+- *Its life*: only the controller program's unit starts it (`Wants=`), and it stops and restarts with it. It starts
+  before the customers' program and stops after it. Whenever it ends it is started again after 200 ms, without a limit
+  on the number, but not when its user is missing (217/USER).
+- *Its limits*: 256 MiB of memory from the kernel, no swap, 64 tasks, a `CPUWeight=` of 50, and killed as early as the
+  customers' program when memory is short.
+- *The boot check* asks that it is active on a member, where the extension has it. Its restarts do not count, unlike those
+  of the four programs: a customer's formula can end it, and none may keep a good image from being marked good.
+- *An extension without it*: `image/build.sh --formulas PATH` puts it there with the licences of its modules, and the
+  build takes a static program only. Without the option there is neither program nor unit, and the build says so. **A
+  release has none yet**: its build has no Go.
+- *What looks at it*: `image/test/formulas-unit.sh` runs it under its unit as root, in CI (workflow `formulas`), and
+  `image/test/hardening.sh` looks at it on a node.
 
 #### The customers' program
 

@@ -626,7 +626,10 @@ leads it places instances and does the other periodic work on resources. It has 
 is started, stopped and restarted with the other two; its log is `journalctl -u torngat-controller-schedule`. The fourth
 is the **customers' program**, `torngat-controller-tenant.service` (`torngatd tenant`), as the user `torngat-tenant`,
 with its files in `/var/lib/torngat-controller-tenant`: it serves no customer yet, and stops and restarts with the controller
-program. Whether it runs changes nothing for customers, nodes or administrators in this version.
+program. Whether it runs changes nothing for customers, nodes or administrators in this version. Some platform
+extensions also have the **formula program**, `torngat-formulas.service`, as the user `torngat-formulas`, with no files and
+no network: nothing uses it yet. It starts and stops with the controller program too; do not enable or start it
+yourself. Its log is `journalctl -u torngat-formulas`.
 
 - Start a node with `systemctl start torngatd`: the agent starts the controller program when the node holds a copy of
   the store, and that starts the other three. Do not enable or start `torngat-controller`,

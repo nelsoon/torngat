@@ -94,6 +94,25 @@ scenario_tpm() {
 as_user() {
   guest "${as_pid:+nsenter -t $as_pid -m -- }setpriv --reuid $1 --regid $1 --clear-groups /bin/sh -c $(printf %q "$2")"
 }
+# The service NAME runs, as USER and in no other group than its own, with no capability, no new
+# privileges, a system call filter and an IPC namespace of its own: runs_bounded NAME USER. Sets $pid and
+# $uid; $host_ipc is the host's namespace.
+runs_bounded() {
+  local name=$1 user=$2 got
+  pid=$(guest systemctl show -P MainPID "$name.service")
+  [ "$pid" != 0 ] || fail "$name is not running"
+  uid=$(guest id -u "$user")
+  [ "$(guest "awk '/^Uid:/ { print \$2, \$3, \$4, \$5 }' /proc/$pid/status")" = "$uid $uid $uid $uid" ] ||
+    fail "$name does not run as $user"
+  got=$(guest "awk '/^Groups:/ { \$1 = \"\"; print }' /proc/$pid/status" | xargs)
+  [ -z "$got" ] || [ "$got" = "$(guest id -g "$user")" ] || fail "$name is in other groups than its own: $got"
+  [ "$(guest "awk '/^Cap(Inh|Prm|Eff|Bnd|Amb):/ && \$2 ~ /^0+\$/' /proc/$pid/status | wc -l")" = 5 ] ||
+    fail "$name has a capability (not all five sets are there and empty)"
+  guest "grep -q '^NoNewPrivs:[[:space:]]*1' /proc/$pid/status && grep -q '^Seccomp:[[:space:]]*2' /proc/$pid/status" ||
+    fail "$name runs without NoNewPrivs or without its system call filter"
+  got=$(guest readlink "/proc/$pid/ns/ipc")
+  [ -n "$got" ] && [ "$got" != "$host_ipc" ] || fail "$name is in the host's IPC namespace"
+}
 # S6-N1, S8-N1 (#144 S2-6e, S2-8c, S2-8d; #571): the four programs, on every kind of member: each runs as
 # its own user, with no capability, no new privileges, its system call filter, an IPC namespace of
 # its own and no shared memory of the host's; it writes in its own places only, and neither opens
@@ -109,19 +128,7 @@ check_programs() {
   # The lists are read on descriptor 3: ssh takes the standard input. The scheduling program is the
   # last one, $pid after the loop.
   while read -r name user places <&3; do
-    pid=$(guest systemctl show -P MainPID "torngat-$name.service")
-    [ "$pid" != 0 ] || fail "torngat-$name is not running"
-    uid=$(guest id -u "$user")
-    [ "$(guest "awk '/^Uid:/ { print \$2, \$3, \$4, \$5 }' /proc/$pid/status")" = "$uid $uid $uid $uid" ] ||
-      fail "torngat-$name does not run as $user"
-    got=$(guest "awk '/^Groups:/ { \$1 = \"\"; print }' /proc/$pid/status" | xargs)
-    [ -z "$got" ] || [ "$got" = "$(guest id -g "$user")" ] || fail "torngat-$name is in other groups than its own: $got"
-    [ "$(guest "awk '/^Cap(Inh|Prm|Eff|Bnd|Amb):/ && \$2 ~ /^0+\$/' /proc/$pid/status | wc -l")" = 5 ] ||
-      fail "torngat-$name has a capability (not all five sets are there and empty)"
-    guest "grep -q '^NoNewPrivs:[[:space:]]*1' /proc/$pid/status && grep -q '^Seccomp:[[:space:]]*2' /proc/$pid/status" ||
-      fail "torngat-$name runs without NoNewPrivs or without its system call filter"
-    got=$(guest readlink "/proc/$pid/ns/ipc")
-    [ -n "$got" ] && [ "$got" != "$host_ipc" ] || fail "torngat-$name is in the host's IPC namespace"
+    runs_bounded "torngat-$name" "$user"
     # Where it may write, in its own view of the files (/tmp and /var/tmp are its private ones):
     # each place it needs is found (the control), and nothing else.
     got=$(as_pid=$pid as_user "$user" 'find / \( -path /proc -o -path /sys \) -prune -o -type d -writable -print 2>/dev/null; true')
@@ -182,6 +189,43 @@ EOF
   pid=$(guest systemctl show -P MainPID torngat-controller-tenant.service)
   ! grep -q "pid=$pid," <<<"$got" || fail "torngat-controller-tenant listens: $got"
   ok "the four programs: their users, no capability, IPC namespaces and writable places of their own, the others' keys and state refused; no network for the scheduling program"
+}
+
+# The formula program (#561), where the extension has it: bounded as the four, and with no network, no
+# file of the node but its socket's directory, the kernel's limit on its memory, and a socket that the
+# customers' program alone reaches. image/test/formulas-unit.sh has it answer, be killed and come back.
+check_formulas() {
+  local unit=torngat-formulas run=/run/torngat-formulas host_ipc host_net user pid uid gid got
+  if [ "$(guest systemctl show -P LoadState $unit.service)" = not-found ]; then
+    note "no formula program in this extension (built without --formulas)"
+    return
+  fi
+  host_ipc=$(guest readlink /proc/1/ns/ipc) && host_net=$(guest readlink /proc/1/ns/net) ||
+    fail "cannot read the host's namespaces"
+  runs_bounded $unit $unit
+  got=$(guest readlink "/proc/$pid/ns/net")
+  [ -n "$got" ] && [ "$got" != "$host_net" ] || fail "$unit is in the host's network namespace"
+  [ "$(guest "awk -F: 'NR > 2 { print \$1 }' /proc/$pid/net/dev" | xargs)" = lo ] ||
+    fail "$unit sees another interface than the loopback"
+  [ "$(guest "cat /sys/fs/cgroup\$(systemctl show -P ControlGroup $unit.service)/memory.max")" = 268435456 ] ||
+    fail "the kernel's limit on the memory of $unit is not 256 MiB"
+  [ "$(guest stat -c '%U:%G %a' $run)" = "$unit:torngat-tenant 2750" ] || fail "$run is not $unit:torngat-tenant 2750"
+  [ "$(guest stat -c '%F %U:%G %a' $run/s)" = "socket $unit:torngat-tenant 660" ] ||
+    fail "$run/s is not a socket of $unit:torngat-tenant 0660"
+  as_user torngat-tenant "test -S $run/s" || fail "torngat-tenant does not reach $run/s (the control)"
+  for user in torngat-controller torngat-serving torngat-scheduling torngat-platform; do
+    ! as_user "$user" "test -e $run/s" || fail "$user reaches $run/s"
+  done
+  # In its own view of the files, by number: /etc is hidden there. Its directory and its private /tmp (the
+  # control) are all that it may write in.
+  gid=$(guest id -g $unit)
+  got=$(guest "nsenter -t $pid -m -- setpriv --reuid $uid --regid $gid --clear-groups \
+    find / \( -path /proc -o -path /sys \) -prune -o -type d -writable -print 2>/dev/null; true" | sort | xargs)
+  [ "$got" = "$run /tmp" ] || fail "$unit may write in: $got"
+  got=$(guest "nsenter -t $pid -m -- setpriv --reuid $uid --regid $gid --clear-groups \
+    ls /etc /var /run/torngat-controller /run/torngat 2>/dev/null; true")
+  [ -z "$got" ] || fail "$unit lists files of the node: $(xargs <<<"$got")"
+  ok "the formula program: its user, no capability, no network, no file of the node, 256 MiB, its socket for the customers' program alone"
 }
 
 # N7: the agent's unit as shipped, and its process.
@@ -262,6 +306,7 @@ EOF
     fi
   done
   check_programs
+  check_formulas
   # S8-N2 (#144 S2-8b): the liveness stream's directory, made by the serving unit's root step, and
   # its socket, on a controller only.
   [ "$(guest stat -c '%U:%G %a' /run/torngat-controller/heard)" = "torngat-serving:torngat-scheduling 2750" ] ||
