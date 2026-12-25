@@ -78,6 +78,8 @@ impl Served {
         s.e.st.consoles = consoles.with_checks(check, unchecked);
         let cut = Arc::new(Cut(s.e.store.clone(), AtomicBool::new(false)));
         s.e.st.seam = s.e.st.seam.clone().with_read_index(cut.clone());
+        // Not on the customers' own handle, which reads no node: a console does, until the node-facing
+        // side does it (#571).
         s.app = crate::customers_router(s.e.st.clone(), s.keys.clone());
         let from = an_address();
         let mut at = Vec::new();

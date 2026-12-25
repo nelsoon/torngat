@@ -241,7 +241,8 @@ same checks (`api.torngat`, the CA in `ca.pem`), and the same path and query. Fo
 sent to. `503 UNAVAILABLE` there means no session was opened: try again a few seconds later, or another address of
 the API.
 
-A session already open runs on until it closes, even if the key it was opened with is removed meanwhile.
+A session already open is checked again about once a minute: it closes when your key was removed, your sign-in has
+ended, or you may no longer use the console.
 
 - It is a real terminal: text programs (`vim`, `htop`), text installers, GRUB's menu and the firmware's setup
   screen work. A serial line does not carry the window size: after resizing, run `resize` or
@@ -262,8 +263,10 @@ A session already open runs on until it closes, even if the key it was opened wi
   elsewhere in the platform. That close is 1012 when the service stops holding it, also when the guest's node ended the session first; the
   closes above use 1000. A session the guest or node ends now closes up to 1 s later than before. Open it again: the request may be redirected (above), and for a few seconds just after
   it may answer `503`: try again. What the guest wrote in between is in the console output.
-- `409 ABORTED`: another session types, or too many sessions are open (8 on the instance or of the
-  project on its node, or too many on that node): try again later. `400 FAILED_PRECONDITION`: the instance is not on a
+- A session closes with code 1008 when you may no longer use it: "your session has ended, or your key was removed: sign
+  in again", or "you may no longer use this console: open it again to see why" (the answer to the new request says it).
+  It closes with code 1013 when that could not be checked for 5 minutes: open it again later.
+- `409 ABORTED`: another session types, or 8 sessions are open. `400 FAILED_PRECONDITION`: the instance is not on a
   node yet, or has no interactive console.
 - Instances started before this version have no interactive console until they are stopped and started again
   (`400 FAILED_PRECONDITION`).
