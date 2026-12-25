@@ -208,6 +208,12 @@ pub(crate) fn admin_keys_rows(keys: &[AdminKeyEntry]) -> Vec<Vec<String>> {
         .collect()
 }
 
+/// `sha256:<64 lowercase hex>`, as [`torngat_pki::CaHash`] is shown.
+pub(crate) fn parse_fingerprint(text: &str) -> Option<torngat_pki::CaHash> {
+    let hex = text.strip_prefix("sha256:")?;
+    torngat_pki::unhex::<32>(hex).map(torngat_pki::CaHash)
+}
+
 /// `trust`: the CA certificate of the chain the API at the first of `api`, then `platform_api`,
 /// that presents it presents, written to `out` only if its SHA-256 is `fingerprint`. A file `out`
 /// that holds something else (another cluster's CA, or what cannot be read as one certificate) is
@@ -244,18 +250,7 @@ pub(crate) async fn trust(
         }
     };
     check()?;
-    let mut failed = Vec::new();
-    let mut found = None;
-    for api in api.iter().chain(platform_api) {
-        match http::fetch_ca(api, &want).await {
-            Ok(ca) => {
-                found = Some(ca);
-                break;
-            }
-            Err(e) => failed.push(e),
-        }
-    }
-    let ca = found.ok_or_else(|| failed.join("; "))?;
+    let ca = http::fetch_ca(&[api, platform_api].concat(), &want).await?;
     check()?;
     let pem = torngat_pki::cert_pem(&ca);
     let tmp = out.with_path(out.path().with_extension("pem.new"));

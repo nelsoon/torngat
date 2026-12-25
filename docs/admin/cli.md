@@ -84,7 +84,7 @@ no option to skip the check.
   several addresses as `--api` does, and all of the above holds for it, with the name `platform.torngat` in place of
   `api.torngat`. `torngat api METHOD PATH` chooses by the path. The error `cannot connect` names the address it made and
   this option.
-- `--ca-file PATH` (`TORNGAT_CA_FILE`): the cluster's CA certificate. Default: `~/.config/torngat/ca.pem` if that
+- `--ca-file PATH` (`TORNGAT_CA_FILE`): the cluster's CA certificate. Default: with a session, the one kept in it; else `~/.config/torngat/ca.pem` if that
   file exists (`torngat trust` writes it there), else `/var/lib/torngat/identity/ca.pem` (on a node of the cluster,
   readable by root only). If it cannot be read, or the server cannot be verified against it,
   the client stops before it sends any request.
@@ -235,7 +235,7 @@ torngat --key-file ~/.config/torngat/admin.pem admin-key replace \
   `--platform-api`).
 - If a key file, or a line of one, is pasted by mistake into an option, no error or other message of `torngat` repeats
   any part of it. PEM armour (`-----`, the dashes around `BEGIN PRIVATE KEY`) in any argument, or in
-  `TORNGAT_API`, `TORNGAT_PLATFORM_API`, `TORNGAT_PROJECT`, `TORNGAT_KEY_FILE` or `TORNGAT_CA_FILE`, is refused before anything else, with
+  `TORNGAT_API`, `TORNGAT_PLATFORM_API`, `TORNGAT_PROJECT`, `TORNGAT_SESSION`, `TORNGAT_KEY_FILE` or `TORNGAT_CA_FILE`, is refused before anything else, with
   a message that shows none of it, and nothing is sent (exit code 2). Where a
   path or `--label` goes, text that is clearly a key is refused with `this looks like key text, not a file path`: a
   line break or other control character, a space at either end, or more than 1024 bytes. A single line of a

@@ -112,8 +112,8 @@ struct Cli {
     platform_api: Vec<String>,
     /// The cluster CA certificate (PEM, that one alone) that the API is verified against, whatever
     /// its address: the customers' as api.torngat, the operators' as platform.torngat. Default:
-    /// ~/.config/torngat/ca.pem if it exists (`torngat trust` writes it), else the node's own copy,
-    /// /var/lib/torngat/identity/ca.pem
+    /// with a session, the one kept in it; else ~/.config/torngat/ca.pem if it exists (`torngat
+    /// trust` writes it), else the node's own copy, /var/lib/torngat/identity/ca.pem
     #[arg(long, global = true, env = "TORNGAT_CA_FILE", value_parser = path_arg())]
     ca_file: Option<PathBuf>,
     /// The administrator's key file (certificate and private key, PEM), made with `torngat
@@ -295,7 +295,7 @@ enum Command {
 async fn version(cli: &Cli) {
     use torngat_api::version::{NAME, VERSION, VersionInfo};
     let server = async {
-        let c = Client::new(cli.apis(), &key_file(cli)?, &ca_file(cli))?;
+        let c = client(cli)?;
         let body = c.version().await?;
         serde_json::from_slice::<VersionInfo>(&body).map_err(|e| e.to_string())
     }
@@ -364,9 +364,9 @@ fn client(cli: &Cli) -> Result<Client, String> {
             if cli.ca_file.is_some() {
                 ca = ClusterCa::read(&ca_file(cli))?;
             }
-            Client::signed_in(&apis, session, ca)
+            Client::signed_in((&apis, &cli.platform_api), session, ca)
         }
-        None => Client::new(&cli.api, &key_file(cli)?, &ca_file(cli)),
+        None => Client::new(cli.apis(), &key_file(cli)?, &ca_file(cli)),
     }
 }
 
@@ -401,7 +401,7 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
         Command::Logout => return session::logout(cli).await,
         _ => {}
     }
-    let client = Client::new(cli.apis(), &key_file(cli)?, &ca_file(cli))?;
+    let client = client(cli)?;
     let c = &client;
     let project = cli.project.as_deref();
     match &cli.command {

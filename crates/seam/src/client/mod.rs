@@ -584,7 +584,7 @@ impl Client {
     }
 
     /// The peer address of the controller this client is the serving program of, from its member
-    /// record as `Describe` gave it (protocol 10); `None`: that replica had no such record yet. Not
+    /// record as `Describe` gave it (protocol 11); `None`: that replica had no such record yet. Not
     /// followed: a record's address changes only while the member is being added
     /// (`torngat_members::set_address`), or with a new run of the controller program, which ends
     /// this client.

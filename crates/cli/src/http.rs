@@ -1,6 +1,7 @@
 //! A small HTTP/1.1 client for the API, over TLS only, verified against the cluster CA whatever the
 //! address, in which the client proves the administrator's key (its
-//! certificate in the handshake). The API has no plain HTTP, and takes no token.
+//! certificate in the handshake), or sends the token of a session ([`crate::session`]) and no
+//! certificate. The API has no plain HTTP.
 //!
 //! The API has two sides, each with addresses and a name of its own (#571, [`Side`]): a request for
 //! `/v1/platform/...` goes to the operators' (`platform.torngat`), any other to the customers'
@@ -20,7 +21,9 @@
 //! administrator to the leader with a `307`: followed at most [`MAX_REDIRECTS`] times (past them,
 //! nothing was done: the next address), only to `https://` at an IP address and the same path
 //! and query, under the same checks as any address of its side (the cluster CA, the side's name,
-//! the same key proved again).
+//! the same key proved again). A request with a token is never sent on after a `307`, and one that
+//! only reads goes to the next address also when its connection ends before an answer: a controller
+//! that does not lead refuses a token without reading the request.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -165,16 +168,17 @@ pub struct Client {
     customers: Vec<Api>,
     /// The operators', likewise.
     operators: Vec<Api>,
-    /// TLS that trusts only the cluster CA and presents the administrator's key, and the CA's file.
+    /// TLS that trusts only the cluster CA and presents the administrator's key, or nothing with a
+    /// session.
     tls: Arc<rustls::ClientConfig>,
     ca: ClusterCa,
     /// The session whose token is sent.
     session: Option<Place>,
 }
 
-/// `url`, an address of the API, in the one way that it is kept in a file: with its port.
+/// `url`, an address of the customers' API, in the one way that it is kept in a file: with its port.
 pub fn address(url: &str) -> Result<String, String> {
-    Api::parse(url).map(|api| api.url())
+    Api::parse(url, Side::Customers).map(|api| api.url())
 }
 
 /// Where a side of the API is: its host and port, and both as the `Host` header writes them.
@@ -202,6 +206,10 @@ impl Api {
             port,
             authority,
         }
+    }
+
+    fn url(&self) -> String {
+        format!("https://{}", self.authority)
     }
 
     fn parse(url: &str, side: Side) -> Result<Self, String> {
@@ -467,9 +475,56 @@ impl KeyFile {
     }
 }
 
-/// TLS that trusts only the CA certificate in `ca_file` (exactly one PEM certificate, nothing
-/// else in it: the operator checks the fingerprint of one certificate, so a second one added to
-/// the file would be trusted unchecked) and takes only a server certificate for the name asked at
+/// A cluster's CA certificate: exactly one, as the operator checks the fingerprint of one, and a
+/// second one beside it would be trusted unchecked.
+#[derive(Debug)]
+pub struct ClusterCa {
+    pem: String,
+    roots: rustls::RootCertStore,
+    /// Its fingerprint, which names the cluster.
+    cluster: torngat_pki::CaHash,
+    /// Where it was read, for messages.
+    from: FileArg,
+}
+
+impl ClusterCa {
+    /// The one in the file `from`.
+    pub fn read(from: &FileArg) -> Result<Self, String> {
+        let pem = std::fs::read(from.path()).map_err(|e| read_error(from, &e))?;
+        Self::of(&pem, from.clone())
+    }
+
+    /// `pem`, which came `from` there.
+    pub fn of(pem: &[u8], from: FileArg) -> Result<Self, String> {
+        let bad = || format!("{from}: expected the cluster CA certificate (PEM)");
+        let certs = torngat_pki::pem_certs(pem).map_err(|_| bad())?;
+        let [ca] = <[Vec<u8>; 1]>::try_from(certs).map_err(|certs| {
+            format!(
+                "{from}: holds {} certificates; it must hold only the cluster CA's",
+                certs.len()
+            )
+        })?;
+        let (pem, cluster) = (torngat_pki::cert_pem(&ca), torngat_pki::CaHash::of(&ca));
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(CertificateDer::from(ca)).map_err(|_| bad())?;
+        Ok(Self {
+            pem,
+            roots,
+            cluster,
+            from,
+        })
+    }
+
+    pub fn pem(&self) -> &str {
+        &self.pem
+    }
+
+    pub fn cluster(&self) -> &torngat_pki::CaHash {
+        &self.cluster
+    }
+}
+
+/// TLS that trusts only `ca` and takes only a server certificate for the name asked at
 /// each connection ([`Side::name`]) with server authentication: never a node's or the
 /// controller's.
 /// With `key`, it presents the administrator's certificate and proves its key.
@@ -496,22 +551,54 @@ impl Client {
     }
 
     /// [`Client::new`] with a key file already read.
-    pub fn with_key(
+    pub fn with_key(given: Given<'_>, key: KeyFile, ca_file: &FileArg) -> Result<Self, String> {
+        Self::with(given, Some(key), None, ClusterCa::read(ca_file)?)
+    }
+
+    /// For the API at the addresses `given`, as the person signed in with `session`: its token is
+    /// sent, and no certificate.
+    pub fn signed_in(given: Given<'_>, session: Place, ca: ClusterCa) -> Result<Self, String> {
+        Self::with(given, None, Some(session), ca)
+    }
+
+    /// For the customers' API at `apis`, with neither a key nor a session: to be given a token
+    /// ([`Client::rounds`]).
+    pub fn anonymous(apis: &[String], ca: ClusterCa) -> Result<Self, String> {
+        Self::with((apis, &[]), None, None, ca)
+    }
+
+    pub fn session(&self) -> Option<&Place> {
+        self.session.as_ref()
+    }
+
+    /// The customers' API's addresses.
+    pub fn addresses(&self) -> Vec<String> {
+        self.customers.iter().map(Api::url).collect()
+    }
+
+    /// The CA of the cluster that the API is verified to be of.
+    pub fn ca(&self) -> &ClusterCa {
+        &self.ca
+    }
+
+    fn with(
         (api, platform_api): Given<'_>,
-        key: KeyFile,
-        ca_file: &FileArg,
+        key: Option<KeyFile>,
+        session: Option<Place>,
+        ca: ClusterCa,
     ) -> Result<Self, String> {
         let customers = addresses(api, Side::Customers)?;
         if customers.is_empty() {
             return Err("no API address: give one with --api or TORNGAT_API".into());
         }
         let operators = operators(platform_api, &customers)?;
-        let tls = Arc::new(tls_config(ca_file, Some(key))?);
+        let tls = tls_config(&ca, key)?;
         Ok(Self {
             customers,
             operators,
-            tls,
-            ca_file: ca_file.clone(),
+            tls: Arc::new(tls),
+            ca,
+            session,
         })
     }
 
@@ -527,11 +614,15 @@ impl Client {
     }
 
     /// The version of the server, which both sides answer: the customers' API's, or the operators'
-    /// when no answer came from there (a standby controller has no customers' API).
+    /// when no answer came from there (a standby controller has no customers' API). A session is
+    /// refused it as any path that is not of its organization, before anything is sent.
     pub async fn version(&self) -> Result<Vec<u8>, ApiError> {
+        let path = "/v1/version";
+        if self.session.is_some() {
+            return self.request("GET", path, None).await;
+        }
         let ask = async |apis| {
-            let path = "/v1/version";
-            let answer = self.fetch_from(apis, Method::GET, path, None, TIMEOUT);
+            let answer = self.rounds_at(apis, &Method::GET, path, None, TIMEOUT, None);
             Ok(answer.await?.bytes().await?.to_vec())
         };
         match ask(&self.customers).await {
@@ -545,7 +636,9 @@ impl Client {
         }
     }
 
-    /// Sends a request to the side that has its path ([`Client::fetch_from`]).
+    /// Sends a request to the side that has its path ([`Client::rounds`]). With a session, its token
+    /// goes with it: renewed first when it is about to end, and when the API refuses it, as a `401`
+    /// means that nothing was done (one such renewal in a command).
     pub async fn fetch(
         &self,
         method: &str,
@@ -560,26 +653,55 @@ impl Client {
             .ok_or_else(|| {
                 local("not an HTTP method: GET, HEAD, POST, PATCH, PUT or DELETE".into())
             })?;
+        let body = body.map(Bytes::from);
+        let body = body.as_ref();
+        let Some(session) = &self.session else {
+            return self.rounds(&method, path, body, within, None).await;
+        };
+        let token = session.token(self, path, None).await.map_err(local)?;
+        let answer = self.rounds(&method, path, body, within, Some(&token)).await;
+        let refused = match answer {
+            Err(e) if e.status == 401 => e,
+            answer => return answer,
+        };
+        let token = session.token(self, path, Some(&token)).await;
+        let token = token.map_err(|why| ApiError {
+            status: refused.status,
+            text: format!("{refused}; {why}"),
+        })?;
+        self.rounds(&method, path, body, within, Some(&token)).await
+    }
+
+    /// [`Client::rounds_at`] the addresses of the side that has `path`.
+    pub(crate) async fn rounds(
+        &self,
+        method: &Method,
+        path: &str,
+        body: Option<&Bytes>,
+        within: Duration,
+        token: Option<&Secret>,
+    ) -> Result<Answer, ApiError> {
         let apis = match Side::of(path) {
             Side::Customers => &self.customers,
             Side::Operators => &self.operators,
         };
-        self.fetch_from(apis, method, path, body, within).await
+        self.rounds_at(apis, method, path, body, within, token)
+            .await
     }
 
     /// Sends a request; the 2xx answer, begun `within` that time, or the error. To each address of
-    /// `apis`, one side's, in turn while nothing was done at one, following its redirects to
-    /// the leader; one more round, after `Retry-After` (at most [`MAX_RETRY_WAIT`]), when nothing
-    /// was done anywhere and a controller said to come back (see the module's documentation).
-    async fn fetch_from(
+    /// `apis`, one side's, in turn while nothing was done at one, following its redirects to the
+    /// leader; one more round, after `Retry-After` (at most [`MAX_RETRY_WAIT`]), when nothing was
+    /// done anywhere and a controller said to come back (see the module's documentation).
+    async fn rounds_at(
         &self,
         apis: &[Api],
-        method: Method,
+        method: &Method,
         path: &str,
-        body: Option<Vec<u8>>,
+        body: Option<&Bytes>,
         within: Duration,
+        token: Option<&Secret>,
     ) -> Result<Answer, ApiError> {
-        let body = body.map(Bytes::from);
         // A read changes nothing: any `503` of one is passed over.
         let read = is_read(method);
         let mut failed = Vec::new();
@@ -590,7 +712,7 @@ impl Client {
             let mut wait: Option<Duration> = None;
             let mut nothing_done = true;
             for api in apis {
-                match self.follow(api, &method, path, body.as_ref(), within).await {
+                match self.follow(api, method, path, body, within, token).await {
                     Ok(answer) => return Ok(answer),
                     Err(Failed::NothingDone(e)) => failed.push(e),
                     Err(Failed::ComeBack(e, after)) => {
@@ -627,8 +749,7 @@ impl Client {
             let tcp = dial(&api.host, api.port)
                 .await
                 .map_err(|e| format!("cannot connect to {api}: {e}"))?;
-            let name =
-                ServerName::try_from(torngat_pki::API_NAME).map_err(|e| format!("TLS: {e}"))?;
+            let name = ServerName::try_from(api.side.name()).map_err(|e| format!("TLS: {e}"))?;
             tokio_rustls::TlsConnector::from(self.tls.clone())
                 .connect(name, tcp)
                 .await
@@ -642,7 +763,7 @@ impl Client {
                         "TLS with {} failed, verified as {} against the CA in {} (no request was \
                          sent): {e}{hint}",
                         api,
-                        torngat_pki::API_NAME,
+                        api.side.name(),
                         self.ca.from
                     )
                 })
@@ -652,11 +773,11 @@ impl Client {
             .map_err(|_| format!("cannot connect to {api}: timed out"))?
     }
 
-    /// Whether one of the addresses is this cluster's API, by a verified connection alone: a
+    /// Whether one of the customers' addresses is this cluster's API, by a verified connection alone: a
     /// request without a caller would count against this machine's address.
     pub async fn is_there(&self) -> Result<(), String> {
         let mut failed = Vec::new();
-        for api in &self.apis {
+        for api in &self.customers {
             match self.connect(api).await {
                 Ok(_) => return Ok(()),
                 Err(e) => failed.push(e),
@@ -778,28 +899,7 @@ impl Client {
             .body(Full::new(body.cloned().unwrap_or_default()))
             .map_err(|e| not_sent(format!("bad request: {e}")))?;
 
-        let connect = async {
-            let tcp = dial(&api.host, api.port)
-                .await
-                .map_err(|e| not_sent(format!("cannot connect to {api}: {e}")))?;
-            let name =
-                ServerName::try_from(api.side.name()).map_err(|e| not_sent(format!("TLS: {e}")))?;
-            tokio_rustls::TlsConnector::from(self.tls.clone())
-                .connect(name, tcp)
-                .await
-                .map_err(|e| {
-                    not_sent(format!(
-                        "TLS with {} failed, verified as {} against the CA in {} (no request was \
-                         sent): {e}",
-                        api,
-                        api.side.name(),
-                        self.ca_file
-                    ))
-                })
-        };
-        let tls = tokio::time::timeout(CONNECT_TIMEOUT, connect)
-            .await
-            .map_err(|_| not_sent(format!("cannot connect to {api}: timed out")))??;
+        let tls = self.connect(api).await.map_err(not_sent)?;
         let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
             .await
             .map_err(|e| not_sent(format!("cannot talk to {api}: {e}")))?;
@@ -918,7 +1018,18 @@ impl rustls::client::danger::ServerCertVerifier for Presented {
 /// The CA certificate (DER) of the API at `api`: the certificate whose SHA-256 is `want` among
 /// those the server presents in its handshake, which is stopped once they are read. Nothing else
 /// from that connection is used, and nothing is sent on it: of either side, both present the CA.
-pub async fn fetch_ca(api: &str, want: &torngat_pki::CaHash) -> Result<Vec<u8>, String> {
+pub async fn fetch_ca(apis: &[String], want: &torngat_pki::CaHash) -> Result<Vec<u8>, String> {
+    let mut failed = Vec::new();
+    for api in apis {
+        match fetch_ca_at(api, want).await {
+            Ok(ca) => return Ok(ca),
+            Err(e) => failed.push(e),
+        }
+    }
+    Err(failed.join("; "))
+}
+
+async fn fetch_ca_at(api: &str, want: &torngat_pki::CaHash) -> Result<Vec<u8>, String> {
     let api = Api::parse(api, Side::Customers)?;
     let provider = torngat_pki::tls::provider();
     let presented = Arc::new(Presented {

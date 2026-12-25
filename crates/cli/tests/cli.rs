@@ -127,6 +127,17 @@ async fn exec_in(
     apis: [&str; 2],
     ca: Option<&Path>,
 ) -> Out {
+    output(command(dir, args, key_file, apis, ca)).await
+}
+
+/// The command of [`exec_in`], not run yet.
+fn command(
+    dir: &Path,
+    args: &[&str],
+    key_file: &str,
+    apis: [&str; 2],
+    ca: Option<&Path>,
+) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_torngat"));
     // HOME is the test's: no file of the user's (`~/.config/torngat/ca.pem`) is a default.
     // In the test's directory: a path given as a relative one lands there, never in the tree.

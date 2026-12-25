@@ -439,7 +439,8 @@ mod tests {
                 "TORNGAT_CA_FILE",
                 "TORNGAT_KEY_FILE",
                 "TORNGAT_PLATFORM_API",
-                "TORNGAT_PROJECT"
+                "TORNGAT_PROJECT",
+                "TORNGAT_SESSION"
             ]
         );
         let args = argv(&["node".into(), "list".into()]);
@@ -585,8 +586,9 @@ mod tests {
     /// later with a message that names no part of it (`--api` and `--platform-api`, whose address a
     /// message shows only when it has the shape of one: `Api::is_shown`; `--project`, the
     /// fingerprints, `--sha256`, `--sha512`, `--url`), or sent to the API, whose checks name none
-    /// either (`--description`, `--source`, `--uplink`). A value the API takes and keeps is printed
-    /// in its answer, like any stored value. PEM armour in any of them is refused before parsing
+    /// either (`--description`, `--source`, `--uplink`, `--reason`, `--note`, a provider's texts). A
+    /// value the API takes and keeps is printed in its answer, like any stored value. PEM armour in
+    /// any of them is refused before parsing
     /// (`armoured`, `key_armour_is_refused_before_parsing`).
     const FREE_TEXT: &[&str] = &[
         "api",

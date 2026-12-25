@@ -220,8 +220,9 @@ async fn the_platform_caller_cannot_ask_a_volume_key() {
 }
 
 /// Each side of the API is given the certificate of its own name alone, in both forms: another's is
-/// refused before the operation is asked. Of the other two, the serving program is given
-/// the names of the listeners it has, not the operators', and the scheduling program none.
+/// refused before the operation is asked. Of the other two, the serving program, which has the
+/// listeners of both sides and the nodes' endpoints, is given all three, and the scheduling program
+/// none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_caller_gets_only_its_own_server_name() {
     const ROLES: [ServerRole; 3] = [
@@ -235,7 +236,7 @@ async fn each_caller_gets_only_its_own_server_name() {
     for (caller, own) in [
         (Caller::Tenant, &[ServerRole::Api][..]),
         (Caller::Platform, &[ServerRole::Platform]),
-        (Caller::Serving, &[ServerRole::Controller, ServerRole::Api]),
+        (Caller::Serving, &ROLES),
         (Caller::Scheduling, &[]),
     ] {
         assert_eq!(caller.server_roles(), own, "{caller:?}");

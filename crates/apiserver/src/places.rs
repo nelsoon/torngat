@@ -97,6 +97,37 @@ impl Bounds {
     }
 }
 
+/// Whose requests are counted together. Two accounts of one name are two, as are two keys, and as is
+/// one identifier at two providers.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Caller {
+    Key(AdminFingerprint),
+    /// A service account, whichever of its keys it came with.
+    Account(Uuid),
+    /// A person, by the uid of their provider's record and their identifier there.
+    User(Uuid, Subject),
+}
+
+impl From<&Principal> for Caller {
+    fn from(principal: &Principal) -> Self {
+        match principal {
+            Principal::AdminKey { fingerprint, .. } => Self::Key(*fingerprint),
+            Principal::ServiceAccount { account, .. } => Self::Account(account.uid),
+            Principal::User(person) => Self::User(person.provider_uid, person.subject.clone()),
+        }
+    }
+}
+
+impl fmt::Display for Caller {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Key(fingerprint) => fingerprint.fmt(f),
+            // A person's identifier is in the label, which this stands beside.
+            Self::Account(uid) | Self::User(uid, _) => uid.fmt(f),
+        }
+    }
+}
+
 /// The part of the places one is taken from, and goes back to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Part {

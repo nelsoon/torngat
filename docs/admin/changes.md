@@ -56,6 +56,87 @@ controller leads. Instances and nodes are not affected.
   can move the customers' to another network with `--api-tls`. With several, do not: the others send customers to the
   leader's peer address, port 8443.
 
+## A change sends only what changes (breaking)
+
+A `PATCH` of any object with a `spec` is now a JSON merge patch: what it names changes, the rest stays. Before, it
+replaced the whole `spec` and all the labels. (An organization's own role has no `spec`: its `PATCH` names `title`,
+`description` and `permissions` directly.) See [Changing an object](../user/README.md#changing-an-object).
+
+A program that reads an object and sends its whole `spec` back works as before, with these differences:
+
+- **A field left out is no longer cleared, nor put back to its default.** To clear one, send `null`; to turn one off
+  (`delete_protection`, a pool's `unschedulable`), send `false`; for a node's placement, send
+  `eligible`; a volume type's limits are [removed one by one](storage.md#disk-limits).
+- **A label left out is no longer removed**: send it as `null`, or `"labels": null` for all of them. `"labels": {}`
+  changes nothing.
+- **A body whose `metadata` or `status` is not what the object has now is refused** (`400`), and the answer names the
+  field; before, they were ignored, so a label changed in `metadata` was lost without a word. The same values as read are
+  still ignored. Send `spec`, `labels` and `etag` only: the platform changes the rest at any time, so that an object sent
+  back whole can be refused while it starts or is busy. For the node of the controller that leads, leave `status` out:
+  what it says of the scheduler is known to that controller only, so the node read there can be refused by another one.
+- An unknown field is refused at every depth of the `spec`, not only at its top. For an instance it was never refused.
+  A name sent twice in one object is refused too.
+- Without an `etag`, a change made by someone else at the same moment no longer refuses yours with `409`: changes of
+  different fields are both made, and of the same field or list the last one holds. For the roles of a node, the later
+  one is refused (`409`): read the node again.
+- For a node, a body with the roles only keeps the target host version, the placement and `peer_address`; before, it was
+  refused where the node had one of the first two, and cleared the last. `"host_version": null` clears the target. An
+  empty `role_placement` changes nothing.
+
+**Update every controller before you use the `torngat` of this version.** It sends only what changes, and an earlier
+controller takes that for the whole `spec`: `torngat org update --display-name` then empties the description, and
+`torngat node set-roles` drops the node's `peer_address`; other commands, `provider disable` among them, are refused.
+Going back to the previous version: go back to its `torngat` too.
+
+An earlier `torngat` with this version does not remove labels with `node set-labels`, nor reopen a node with
+`node eligible`: its command answers as if it had.
+
+## A create takes only what you can set (breaking)
+
+The create of an object takes its `labels` and its `spec`, and nothing else: any other field, anywhere in the body, is
+now refused (`400`), as a change refuses it, and so is a name sent twice in one object. (An organization's own role
+has no `spec`: its create names `title`, `description` and `permissions` directly.) Before:
+
+- `metadata`, `status`, `etag` and `uid`, which the platform sets, were ignored: remove them. **To make an object from one
+  you read, send its `spec`, and its `metadata.labels` as `labels`.**
+- A misspelt field below the top of the `spec`, any misspelt field of an instance, and a misspelt `labels` were ignored,
+  so that a misspelt `keep` of a boot disk was lost without a word.
+
+After a `400` on a create sent again with its `request_id` across this update, read the object: the first attempt may
+have made it.
+
+## A query takes only what the request has (breaking)
+
+A parameter of the query that the request does not take, or one sent twice, is now refused (`400`), at every address; the
+message names it. Before, one that was not known was ignored: a create with a misspelt `request_id`, or of an object
+whose create takes none, was made, and was not safe to send again. Only the creates of an instance, a volume and an
+organization take a `request_id`.
+
+Every request may still have `consistency` and `min_revision`; the list of role removals and the removal of an administrator
+key refused them, and take them now.
+
+## An organization of your own
+
+Every cluster has the organization `system`, for the operators' own machines. A cluster that exists gets it, empty, a few
+seconds after the update. It cannot be deleted. A program that reads the list of organizations sees one more: leave it out of
+what you bill. See [Your own workloads](organizations.md#your-own-workloads).
+
+## Instances with claims are refused
+
+`claims` in the spec of an instance is refused, at a create and at a change: `claims are not available yet`. It was
+accepted before and did nothing. An instance that was stored with claims keeps running, but no change of its spec is
+taken while they are in it: `torngat instance stop` and `start` fail too. Remove the claims first, with a `PATCH` of the
+API that sends `{"spec": {"claims": []}}`. It can be deleted as it is.
+
+## `torngat volume delete`, `torngat instance delete` and `torngat image delete` need `--project` (breaking)
+
+- A delete that loses data wants the project typed: `torngat volume delete`, `torngat instance delete` and
+  `torngat image delete` no longer take it from `TORNGAT_PROJECT`. Give
+  `--project ORG/PROJECT`, also for an instance whose boot disk stays (`keep`). `torngat image --platform delete` is as before: a
+  platform image is in no project. Without `--project`, nothing is sent and the exit code is 2. Change the scripts that set only the variable.
+- The other deletes in the project of `TORNGAT_PROJECT` work as before, and first print on standard error what goes, with
+  its organization and project. With `--project` nothing more is printed.
+
 ## Projects and organizations can be deleted
 
 - `torngat project delete ORG/PROJECT` and `torngat org delete ORG`, and `DELETE` in the API, delete a project or an
