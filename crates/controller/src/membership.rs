@@ -3,9 +3,10 @@
 //!
 //! Each pass reads the records (a linearizable read), Raft's committed membership and, on the
 //! leader, how far each member has replicated ([`RaftView::confirmed`]: never older than a change
-//! this replica was sent before), and plans ([`plan`]) what each member's next step is. Every step starts from what the store and Raft say then, and is
-//! idempotent: a record moves only by compare-and-swap from the state it was planned from
-//! (`torngat_members::set_state`), and a change of Raft's membership is made only while the
+//! this replica was sent before), and plans ([`plan`]) what each member's next step is. Every step
+//! starts from what the store and Raft say then, and is idempotent: a record moves only by
+//! compare-and-swap from the state it was planned from (`torngat_members::set_state`), and a
+//! change of Raft's membership is made only while the
 //! effective membership is the committed one (no change in progress) and only if it still is the
 //! one planned from (`change_membership_if` with the last membership log id). So a crash or a
 //! leader change anywhere is resumed by the next leader's next pass, and a step that was done
@@ -125,7 +126,6 @@ impl RaftView {
         store: &Store,
     ) -> Result<(Self, Option<openraft::alias::LogIdOf<TypeConfig>>), ReconcileError> {
         let raft = store.raft();
-        let stopped = |e: &dyn std::fmt::Display| ReconcileError::Raft(e.to_string());
         let shown = async {
             let (effective, committed) = raft
                 .with_raft_state(|st| {
@@ -133,7 +133,7 @@ impl RaftView {
                     (*m.effective().log_id(), *m.committed().log_id())
                 })
                 .await
-                .map_err(|e| stopped(&e))?;
+                .map_err(|e| store.stopped(&e))?;
             raft.wait(None)
                 .metrics(
                     |m| {
@@ -143,7 +143,7 @@ impl RaftView {
                     "the memberships the core holds",
                 )
                 .await
-                .map_err(|e| stopped(&e))
+                .map_err(|e| store.stopped(&e))
         };
         tokio::time::timeout(VIEW_WAIT, shown)
             .await

@@ -1104,6 +1104,28 @@ async fn a_confirmed_view_shows_a_change_sent_before_it() {
     assert_eq!(raft.learners, BTreeSet::from([2]));
     leader.stop().await;
 }
+
+/// A store that stops while the view is waited for answers `Closed`, which ends the reconciler's
+/// loop, not a failed pass to log.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_view_asked_of_a_store_that_stops_is_closed() {
+    let c = Cluster::new().await;
+    let mut leader = c.first().await;
+    let s = leader.store().clone();
+    s.stop_raft_as_shutdown_does().await.unwrap();
+    let view = RaftView::confirmed(&s).await;
+    assert!(
+        matches!(
+            view,
+            Err(membership::ReconcileError::Store(
+                torngat_store::StoreError::Closed
+            ))
+        ),
+        "{view:?}"
+    );
+    leader.stop().await;
+}
+
 /// Member 1 restarts (its store and listener, from its directory) right after the reconciler
 /// added the standby to Raft, before its record says so: the next passes start from what the
 /// store and Raft say, and the add completes.
