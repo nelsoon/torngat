@@ -45,6 +45,8 @@ pub enum TagError {
 
 /// A value of a tag key, in a request.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "CreateTagValueRequest"))]
 #[serde(deny_unknown_fields)]
 pub struct NewTagValue {
     pub name: Name,

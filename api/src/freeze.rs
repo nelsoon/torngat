@@ -63,6 +63,8 @@ pub enum FreezeDeletes {
 
 /// Body of `POST /v1/platform/freezes`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "CreateFreezeRequest"))]
 #[serde(deny_unknown_fields)]
 pub struct NewFreeze {
     pub organization: Name,
@@ -121,6 +123,8 @@ pub struct LiftFreeze {
 /// record cannot be read, so that it has no id to name it by. One that can be read is refused: a
 /// lift sent again must not end a later freeze.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "LiftUnreadableFreezeRequest"))]
 #[serde(deny_unknown_fields)]
 pub struct LiftFreezeOf {
     pub organization: Name,

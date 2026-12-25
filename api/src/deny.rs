@@ -83,6 +83,8 @@ pub enum PermissionSet {
 
 /// What a request asks of a deny rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "DenyRuleSpec"))]
 #[serde(deny_unknown_fields)]
 pub struct NewDenyRuleSpec {
     pub principals: Vec<DenyPrincipal>,
