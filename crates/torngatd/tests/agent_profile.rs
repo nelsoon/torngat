@@ -1163,7 +1163,7 @@ fn the_accesses_the_loop_found_stay_allowed() {
 /// `rules/base`): the node's password hashes with their backups, the old passwords `pam_pwhistory`
 /// keeps and the SSH host keys (owner's decision Q222 a; the agent's profile reads `/etc`
 /// otherwise), and the directories of the controller and of its serving program.
-const DENIED_EVERYWHERE: [&str; 19] = [
+const DENIED_EVERYWHERE: [&str; 21] = [
     "/etc/shadow",
     "/etc/shadow-",
     "/etc/shadow.bak",

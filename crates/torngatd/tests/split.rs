@@ -125,7 +125,7 @@ impl Running {
     }
 }
 
-/// The serving or the scheduling program as its unit runs it (`Restart=on-failure`, here after half a second):
+/// A client program as its unit runs it (`Restart=on-failure`, here after half a second):
 /// started again each time it ends, until dropped.
 struct Serving {
     now: Arc<Mutex<Running>>,
@@ -188,8 +188,8 @@ impl Drop for Serving {
     }
 }
 
-/// The controller program with its serving and its scheduling program: systemd starts them in that
-/// order and stops them in the reverse one, the fields' order here.
+/// The controller program with its serving, its scheduling and the customers' program, in the order
+/// systemd stops them (the first two at once); it starts them in the reverse one.
 struct Program {
     tenant: Serving,
     scheduling: Serving,
@@ -1174,32 +1174,36 @@ fn the_start_wipes_the_serving_directory_s_leftovers_too() {
     assert_eq!(left, 0, "left in the serving program's directory");
 }
 
-/// S6-N5 (#144 S2-6f): `member reset` empties the serving program's directory too, last, and says
+/// `torngatd member reset` on the node with `args`, answered `yes`: whether it succeeded, and what it
+/// said.
+fn member_reset(n: &Node, args: &[&str]) -> (bool, String) {
+    use std::io::Write;
+    let mut c = Command::new(env!("CARGO_BIN_EXE_torngatd"))
+        .args(["member", "reset", "--controller-child"])
+        .args(args)
+        .arg("--data")
+        .arg(&n.a)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    c.stdin.take().unwrap().write_all(b"yes\n").unwrap();
+    let out = c.wait_with_output().unwrap();
+    let said = [out.stdout, out.stderr].concat();
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&said).into_owned(),
+    )
+}
+
+/// S6-N5 (#144 S2-6f): `member reset` empties the serving program's directory too, and says
 /// so. When it cannot (here, the directory held), the command fails, and run again it finishes.
 #[test]
 fn member_reset_empties_the_serving_directory() {
     let dir = tempfile::tempdir().unwrap();
     let n = served_then_stopped(dir.path());
-    let reset = |args: &[&str]| {
-        use std::io::Write;
-        let mut c = Command::new(env!("CARGO_BIN_EXE_torngatd"))
-            .args(["member", "reset", "--controller-child"])
-            .args(args)
-            .arg("--data")
-            .arg(&n.a)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        c.stdin.take().unwrap().write_all(b"yes\n").unwrap();
-        let out = c.wait_with_output().unwrap();
-        let said = [out.stdout, out.stderr].concat();
-        (
-            out.status.success(),
-            String::from_utf8_lossy(&said).into_owned(),
-        )
-    };
+    let reset = |args: &[&str]| member_reset(&n, args);
     let held = hold_serving(&n);
     let (done, said) = reset(&["--controller", &n.control]);
     assert!(!done && said.contains("is not emptied"), "{said}");
@@ -1756,28 +1760,9 @@ fn neither_client_program_killed_shows_a_node_offline() {
     }
 }
 
-/// How many listening TCP sockets the process `pid` has.
-fn listeners(pid: u32) -> usize {
-    let listening: Vec<String> = ["tcp", "tcp6"]
-        .iter()
-        .flat_map(|f| {
-            let text = std::fs::read_to_string(format!("/proc/{pid}/net/{f}")).unwrap();
-            let of = |l: &str| {
-                let l: Vec<&str> = l.split_whitespace().collect();
-                (l[3] == "0A").then(|| format!("socket:[{}]", l[9]))
-            };
-            text.lines().skip(1).filter_map(of).collect::<Vec<_>>()
-        })
-        .collect();
-    let fds = std::fs::read_dir(format!("/proc/{pid}/fd")).unwrap();
-    fds.filter_map(|f| std::fs::read_link(f.unwrap().path()).ok())
-        .filter(|l| listening.iter().any(|s| l.as_os_str() == s.as_str()))
-        .count()
-}
-
 /// #571: the customers' program started with no controller program waits, and writes nothing in its
-/// directory. Beside one it is connected to its own socket, and still has no listener and no file:
-/// it serves nothing yet. It lives for one run of that program: killed, it ends with a failure, for
+/// directory. Beside one it is connected to its own socket, and still writes nothing: it serves
+/// nothing yet (`the_customers_program_names_no_listener_no_upload_and_no_tcp`). It lives for one run of that program: killed, it ends with a failure, for
 /// its unit to start it again; told to stop, it ends with 0.
 #[test]
 fn the_customers_program_waits_for_its_controller_program_and_serves_nothing() {
@@ -1786,22 +1771,10 @@ fn the_customers_program_waits_for_its_controller_program_and_serves_nothing() {
     let mut tenant = n.customers();
     let nothing = |tenant: &mut Running, why: &str| {
         assert!(tenant.running(), "{why}: {}", tenant.stderr());
-        assert_eq!(listeners(tenant.0.id()), 0, "{why}: a listener");
         let files = std::fs::read_dir(n.tenant_dir()).unwrap().count();
         assert_eq!(files, 0, "{why}: a file");
     };
-    let until = |tenant: &mut Running, what: &str| {
-        let end = Instant::now() + Duration::from_secs(60);
-        while !plain(&tenant.stderr()).contains(what) {
-            assert!(
-                tenant.running() && Instant::now() < end,
-                "{}",
-                tenant.stderr()
-            );
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    };
-    until(&mut tenant, "waiting for the controller program");
+    until_said(&mut tenant, "waiting for the controller program");
     std::thread::sleep(Duration::from_secs(2));
     nothing(&mut tenant, "no socket");
     assert!(!plain(&tenant.stderr()).contains("connected"));
@@ -1809,7 +1782,7 @@ fn the_customers_program_waits_for_its_controller_program_and_serves_nothing() {
     let mut agent = n.agent();
     n.wait_socket(&mut agent);
     let controller = n.controller();
-    until(&mut tenant, "customers' program: connected");
+    until_said(&mut tenant, "customers' program: connected");
     std::thread::sleep(Duration::from_secs(2));
     nothing(&mut tenant, "connected");
     controller.kill();
@@ -1817,9 +1790,8 @@ fn the_customers_program_waits_for_its_controller_program_and_serves_nothing() {
     assert!(!status.success(), "a clean exit is not started again");
 
     let mut tenant = n.customers();
-    until(&mut tenant, "waiting for the controller program");
-    let pid = rustix::process::Pid::from_raw(i32::try_from(tenant.0.id()).unwrap()).unwrap();
-    rustix::process::kill_process(pid, rustix::process::Signal::TERM).unwrap();
+    until_said(&mut tenant, "waiting for the controller program");
+    tenant.term();
     let status = tenant.exit_within(Duration::from_secs(8));
     assert!(status.success(), "{status}: {}", tenant.stderr());
 }
@@ -1878,26 +1850,7 @@ fn member_reset_empties_the_customers_directory() {
     let key = n.tenant_dir().join("tls/api.key");
     std::fs::create_dir_all(key.parent().unwrap()).unwrap();
     std::fs::write(&key, "a key").unwrap();
-    let reset = |args: &[&str]| {
-        use std::io::Write;
-        let mut c = Command::new(env!("CARGO_BIN_EXE_torngatd"))
-            .args(["member", "reset", "--controller-child"])
-            .args(args)
-            .arg("--data")
-            .arg(&n.a)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        c.stdin.take().unwrap().write_all(b"yes\n").unwrap();
-        let out = c.wait_with_output().unwrap();
-        let said = [out.stdout, out.stderr].concat();
-        (
-            out.status.success(),
-            String::from_utf8_lossy(&said).into_owned(),
-        )
-    };
+    let reset = |args: &[&str]| member_reset(&n, args);
     let held = std::fs::File::open(n.tenant_dir()).unwrap();
     held.try_lock().unwrap();
     let (done, said) = reset(&["--controller", &n.control]);

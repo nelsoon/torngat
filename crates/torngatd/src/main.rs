@@ -2957,10 +2957,13 @@ async fn start_keys_side(
         name: node.clone(),
         cluster: *uid,
     });
-    let handle = ctl.seam.clone().with_node(node.clone());
     let seam = SeamHandles {
-        tenant: handle.for_customers(),
-        serving: handle.with_backup_operations(backups),
+        serving: ctl
+            .seam
+            .clone()
+            .with_node(node.clone())
+            .with_backup_operations(backups),
+        tenant: ctl.seam.clone().with_node(node.clone()).for_customers(),
         scheduling: ctl.scheduling_seam(),
         source: Arc::new(torngat_peer::read::ReadIndexClient::new(
             wired.dialer.clone(),

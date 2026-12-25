@@ -66,6 +66,8 @@ pub(crate) const HALF_UNIT: &[&str] = &[
     "Group=torngat-controller",
     "StateDirectory=torngat-controller",
     "StateDirectoryMode=0700",
+    "OOMScoreAdjust=-900",
+    "CPUWeight=400",
     "LimitCORE=0",
     "LimitNOFILE=65536",
     "MemorySwapMax=0",
@@ -709,7 +711,11 @@ mod tests {
                     .iter()
                     .any(|k| l.starts_with(k))
             })
-            .filter(|l| !l.starts_with("ExecStartPre=+/usr/bin/install -d "))
+            .filter(|l| {
+                let step = l.strip_prefix("ExecStartPre=");
+                let step = step.map(|c| c.strip_prefix('-').unwrap_or(c));
+                !step.is_some_and(|c| c.starts_with("+/usr/bin/install -d "))
+            })
             .filter(|l| {
                 l.strip_prefix("ReadWritePaths=").is_none_or(|paths| {
                     paths.trim().is_empty()

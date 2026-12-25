@@ -1346,6 +1346,7 @@ mod tests {
             controller: process(script),
             serving: process("exec sleep 60".into()),
             scheduling: process("exec sleep 60".into()),
+            tenant: process("exec sleep 60".into()),
         };
         let supervisor = Supervisor::Child(child);
         supervisor.start().await.unwrap();
@@ -1374,6 +1375,7 @@ mod tests {
     /// its own directory and the controller program's sockets; the controller program `--control`
     /// alone of them (where one that stood down points nodes to the leader), its directory and
     /// the agent's socket. #144 S2-8c: the scheduling program, neither listener nor directory.
+    /// #571: the customers' program, its directory alone.
     #[test]
     fn the_child_form_gives_each_program_its_flags() {
         let listeners = [
@@ -1429,6 +1431,17 @@ mod tests {
                 "--with-parent",
                 "--seam-dir",
                 "/x/a-controller.seam",
+            ]
+        );
+        assert_eq!(
+            child.tenant.args,
+            [
+                "tenant",
+                "--with-parent",
+                "--seam-dir",
+                "/x/a-controller.seam",
+                "--data",
+                "/x/a-controller-tenant",
             ]
         );
     }
