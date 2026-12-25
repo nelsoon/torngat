@@ -140,7 +140,7 @@ organization take a `request_id`.
 Every request may still have `consistency` and `min_revision`; the list of role removals and the removal of an administrator
 key refused them, and take them now.
 
-## Image imports see none of the node's sockets
+## Image imports see none of the node's sockets in `/run`
 
 `qemu-img`, which reads the images that customers bring, has no network, but the socket of the node's
 name resolver, in `/run`, was still in its reach: an image that took it over could have sent data out. Its unit now has an
