@@ -127,13 +127,14 @@ impl Env {
     /// A request on the platform, with a list of the administrator keys of its own: one that shared
     /// the create's would wait for the read that [`Env::make_with`] holds, which waits for it.
     async fn on_platform(&self) -> Authorized {
-        let mut st = self.st.clone();
+        let mut st = self.operators();
         st.admin_keys = crate::admin_keys::KeyCache::new().unwrap();
         let_in(&st, &Scope::Platform).await.unwrap()
     }
 
     async fn delete(&self, at: impl AsyncFnMut(Step)) -> String {
-        said(delete_type_then(&self.operators(), &fast(), None, at).await)
+        let by = self.on_platform().await;
+        said(delete_type_then(&self.operators(), &by, &fast(), None, at).await)
     }
 
     /// A delete that stops for ever once it marked the type.
@@ -157,9 +158,10 @@ impl Env {
         let source = json!({"checksum": {"sha256": "0".repeat(64)}});
         let spec = json!({"source": source, "volume_type": "fast"});
         let input: Input<ImageSpec> = serde_json::from_value(json!({"spec": spec})).unwrap();
-        let object = (None, Name::new("new").unwrap(), Uuid::now_v7());
+        let object = (Name::new("new").unwrap(), Uuid::now_v7());
+        let (images, by) = (&crate::images::IMAGES, self.on_platform().await);
         let st = self.operators();
-        let made = crate::images::IMAGES.create_then::<_, ImageStatus>(&st, object, input, between);
+        let made = images.create_then::<_, ImageStatus>(&st, &by, object, input, between);
         said(made.await)
     }
 
@@ -304,7 +306,8 @@ async fn a_delete_cut_short_after_its_mark_is_ended_by_the_next() {
         assert_eq!(e.make(kind).await, deleting(), "{kind}");
     }
     assert_eq!(e.stored().await, Vec::<String>::new());
-    let done = delete_type_then(&e.operators(), &fast(), etag, async |_| {}).await;
+    let by = e.on_platform().await;
+    let done = delete_type_then(&e.operators(), &by, &fast(), etag, async |_| {}).await;
     assert_eq!(said(done), "done");
     assert_eq!(e.fast().await, None);
     e.store.shutdown().await.unwrap();
@@ -510,7 +513,8 @@ async fn a_delete_of_a_type_changed_since_its_etag_is_refused() {
     let edit = |t: &mut Value| t["spec"]["description"] = json!("faster");
     e.put_fast(edit, e.fast().await.unwrap()).await;
     let before = read().await.revision;
-    let refused = delete_type_then(&e.operators(), &fast(), Some(old), async |_| {}).await;
+    let by = e.on_platform().await;
+    let refused = delete_type_then(&e.operators(), &by, &fast(), Some(old), async |_| {}).await;
     assert!(matches!(refused, Err(ApiError::Aborted(_))), "{refused:?}");
     assert_eq!(read().await.revision, before);
     assert!(!e.marked().await);

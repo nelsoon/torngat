@@ -378,6 +378,7 @@ pub const SCHEDULING_WRITES: List = List {
 pub const TENANT_READS: List = List {
     allowed: &[
         "compute/orgs",
+        "holds/orgs",
         "iam/gone/orgs",
         "iam/orgs",
         "images/orgs",
@@ -425,13 +426,17 @@ pub const TENANT_WRITES: List = List {
 pub const PLATFORM_READS: List = List {
     allowed: &[
         "compute",
+        "holds/ended",
+        "holds/orgs",
         "iam/gone/orgs",
+        "iam/gone/platform",
         "iam/orgs",
         "iam/platform",
         "images",
         "network",
         "ops",
         "platform/bootchecks",
+        "platform/holdnotes",
         "platform/hostnetworks",
         "platform/jointokens",
         "platform/nodeidentities",
@@ -453,11 +458,20 @@ pub const PLATFORM_READS: List = List {
 };
 
 /// What the operators' API may write (#571): the platform's records but those the controller
-/// program's operations write, the platform's images, and organizations' own records, states and
-/// creates' request ids. No customer's resource, and no project: those it reads only.
+/// program's operations write, the platform's identity providers with its state key (not its role
+/// bindings, as [`SERVING_WRITES`] says), its images, organizations' own records, states and
+/// creates' request ids, and the freezes with their notes (#552). No customer's resource, and of a
+/// project its state key alone, for a freeze: the rest it reads only.
 pub const PLATFORM_WRITES: List = List {
     allowed: &[
+        "holds/ended",
+        "holds/orgs",
+        "iam/gone/platform",
+        "iam/platform/providerchange",
+        "iam/platform/providers",
+        "iam/platform/state",
         "images/images",
+        "platform/holdnotes",
         "platform/hostnetworks",
         "platform/jointokens",
         "platform/noderegistrations",
@@ -470,6 +484,10 @@ pub const PLATFORM_WRITES: List = List {
         "tenancy/organizations",
         "tenancy/requests",
         "tenancy/state/organizations",
+        // A project's, only to put it again as it is beside a freeze of it (#552). This list alone lets
+        // a taken-over operators' program mark or end any project's state: the rule that closes it
+        // comes before anything connects as this caller (#571 AS-6).
+        "tenancy/state/orgs",
     ],
     but: SERVING_WRITES.but,
 };

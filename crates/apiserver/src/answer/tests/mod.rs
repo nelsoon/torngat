@@ -924,7 +924,7 @@ impl Env {
         let app = if stranger {
             crate::router_with(self.st.clone(), Arc::new(As::of(Uuid::nil(), "ann")))
         } else {
-            crate::router(self.st.clone())
+            crate::testing::both_sides(self.st.clone())
         };
         let request = Request::builder()
             .method(route.verb.method())

@@ -1663,7 +1663,7 @@ of S2-3a-1, the join's five of S2-3a-2, a voter's `Server.Certificate` (Q364 c),
 `Volume.Key` (S2-3b), and the six on member records, `AdminKeys.Replace` and `Level.Hold`
 (S2-3c) through it. Since S2-3c the handle gives the store to nothing: no method of `Seam`
 answers the store or Raft. The seam's contract exists since S2-5a
-(`crates/proto/proto/seam.proto`, protocol 9 since #571, with its conversions in
+(`crates/proto/proto/seam.proto`, protocol 10 since #571, with its conversions in
 `torngat_seam::wire`), and since S2-5b a server and a client of its store calls, since S2-5c of
 its operations and `Backup.Make`, since S2-5d of the eight of S2-3c (`torngat_seam::server`,
 `torngat_seam::client`); since S2-6d the controller program runs the server, and since S2-6e
@@ -1679,7 +1679,7 @@ operation and the read behind the leader check the caller's list of calls (the o
 serves) in both forms, so a scheduling handle is refused each. Since S2-5d-3 (protocol 5) the
 scheduling caller has its socket too: its four calls cross it, and only its socket answers them;
 since S2-6d the controller program binds it (below), and since S2-8c the scheduling program
-connects to it. Since protocol 9 (#571) the handle knows two more callers, for the API's two sides:
+connects to it. Since protocol 10 (#571) the handle knows two more callers, for the API's two sides:
 the customers' (`Caller::Tenant`) and the operators' (`Caller::Platform`), each with its own lists
 of keys to read, to write and to delete only, its own calls (`TENANT_CALLS`, `PLATFORM_CALLS`), its
 own bounds and the one server certificate it may ask for. Nothing connects as either yet: both

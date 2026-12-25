@@ -41,13 +41,17 @@ const STORE_CALLS: [&str; 15] = [
 fn the_callers_lists_known_answer() {
     let platform_reads = [
         "compute",
+        "holds/ended",
+        "holds/orgs",
         "iam/gone/orgs",
+        "iam/gone/platform",
         "iam/orgs",
         "iam/platform",
         "images",
         "network",
         "ops",
         "platform/bootchecks",
+        "platform/holdnotes",
         "platform/hostnetworks",
         "platform/jointokens",
         "platform/nodeidentities",
@@ -66,7 +70,14 @@ fn the_callers_lists_known_answer() {
         "tenancy",
     ];
     let platform_writes = [
+        "holds/ended",
+        "holds/orgs",
+        "iam/gone/platform",
+        "iam/platform/providerchange",
+        "iam/platform/providers",
+        "iam/platform/state",
         "images/images",
+        "platform/holdnotes",
         "platform/hostnetworks",
         "platform/jointokens",
         "platform/noderegistrations",
@@ -79,6 +90,7 @@ fn the_callers_lists_known_answer() {
         "tenancy/organizations",
         "tenancy/requests",
         "tenancy/state/organizations",
+        "tenancy/state/orgs",
     ];
     let platform_deletes = [
         "iam/gone/orgs",
@@ -90,6 +102,7 @@ fn the_callers_lists_known_answer() {
     ];
     let tenant_reads = [
         "compute/orgs",
+        "holds/orgs",
         "iam/gone/orgs",
         "iam/orgs",
         "images/orgs",

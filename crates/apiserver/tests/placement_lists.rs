@@ -46,7 +46,7 @@ impl Env {
         let dir = tempfile::tempdir().unwrap();
         let store = testing::open_store(dir.path()).await;
         let state = testing::state(&store, dir.path());
-        let app = torngat_apiserver::router(state);
+        let app = torngat_apiserver::testing::both_sides(state);
         let e = Self {
             app,
             store,

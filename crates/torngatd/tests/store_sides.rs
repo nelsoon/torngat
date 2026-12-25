@@ -2956,12 +2956,14 @@ fn the_serving_side_s_keys_are_on_the_seam_s_lists() {
 /// which each side has some that the other has not. One that the operators' side runs too belongs in
 /// `SHARED`.
 fn api_sides(file: &str) -> &'static [Caller] {
-    const SHARED: [&str; 12] = [
+    const SHARED: [&str; 13] = [
         "admin_keys.rs",
         "auth.rs",
         "creates.rs",
         "crud.rs",
+        "freezes.rs",
         "handlers.rs",
+        "identity_providers.rs",
         "images.rs",
         "load.rs",
         "role_bindings.rs",

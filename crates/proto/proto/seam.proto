@@ -52,7 +52,7 @@
 // (`torngat_seam::bounds::CALL_WITHIN`): a longer time is cut to it.
 //
 // Callers. Each call says which caller may make it: the serving program, the scheduling program,
-// or both (no word: both). Since protocol 9 (#571) two more, the customers' API and the operators'
+// or both (no word: both). Since protocol 10 (#571) two more, the customers' API and the operators'
 // API, each a part of the serving program until it has a program of its own: they may make the
 // calls with no word, `LocalGet`, `ApplyReadIndex`, `ReadBehindLeader`, `ReadSet` and
 // `Server.Certificate` (each for its own name only), the customers' also `Project.End`, the
@@ -269,7 +269,7 @@ enum Caller {
   CALLER_UNSTATED = 0;
   CALLER_SERVING = 1;
   CALLER_SCHEDULING = 2;
-  // The customers' API and the operators' API (protocol 9). Nothing connects as them yet.
+  // The customers' API and the operators' API (protocol 10). Nothing connects as them yet.
   CALLER_TENANT = 3;
   CALLER_PLATFORM = 4;
 }
@@ -1020,7 +1020,7 @@ enum ServerRole {
   SERVER_ROLE_UNSTATED = 0;
   SERVER_ROLE_CONTROLLER = 1;
   SERVER_ROLE_API = 2;
-  // The operators' API, `platform.torngat` (protocol 9).
+  // The operators' API, `platform.torngat` (protocol 10).
   SERVER_ROLE_PLATFORM = 3;
 }
 

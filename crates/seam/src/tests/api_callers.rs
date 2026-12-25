@@ -259,8 +259,8 @@ async fn each_caller_gets_only_its_own_server_name() {
 }
 
 /// The customers' caller gets an image of the platform cut to what its catalog shows, in both forms:
-/// not its source URL nor its node. Every other read of one is refused, and so is a condition on one,
-/// which would tell when it changes. The operators' caller reads it whole.
+/// not its source URL nor its node. Every other read of one is refused, and so is a condition on one:
+/// no route of theirs needs it. The operators' caller reads it whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_customers_caller_reads_a_platform_image_cut() {
     let dir = TempDir::new().unwrap();
@@ -357,8 +357,10 @@ async fn a_side_of_the_api_reads_and_writes_only_its_lists() {
                 "iam/platform/state",
                 "ops/operations/platform/o1",
                 "tenancy/requests/organizations/r1",
+                "holds/ended/orgs/acme/f1",
+                "platform/holdnotes/f1",
             ][..],
-            &["platform/volumetypes/fast"][..],
+            &["platform/volumetypes/fast", "holds/orgs/acme"][..],
         ),
         (
             Caller::Platform,
@@ -366,9 +368,8 @@ async fn a_side_of_the_api_reads_and_writes_only_its_lists() {
             &[
                 "compute/orgs/acme/x",
                 "storage/orgs/acme/x",
-                "iam/platform/state",
+                "iam/platform/bindings/b1",
                 "tenancy/orgs/acme/projects/web",
-                "tenancy/state/orgs/acme/projects/web",
             ],
         ),
     ] {

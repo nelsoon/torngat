@@ -34,10 +34,11 @@ use crate::codec::BoundedDecoder;
 /// other way, on the serving socket only (#144 S2-6b).
 /// 7: the serving caller's `ReadSet`, several keys and prefixes from one view, within bounds of
 /// rows and bytes, and the failure that says which was passed (#556 R3-5b).
-/// 8: `Project.End`, which ends a project and destroys its key in one write (#555 R3-3c).
-/// 9: the customers' API and the operators' API as callers, each with its own calls, and the
+/// 8: an administrator's end of a wait can name a person (#557 R3-8g3).
+/// 9: `Project.End`, which ends a project and destroys its key in one write (#555 R3-3c).
+/// 10: the customers' API and the operators' API as callers, each with its own calls, and the
 /// operators' API as a server role; a role that is not the caller's is refused (#571).
-pub const SEAM_PROTOCOL: u32 = 9;
+pub const SEAM_PROTOCOL: u32 = 10;
 
 /// The metadata key every seam call carries [`SEAM_PROTOCOL`] in, as decimal text.
 pub const SEAM_PROTOCOL_HEADER: &str = "torngat-seam-protocol";

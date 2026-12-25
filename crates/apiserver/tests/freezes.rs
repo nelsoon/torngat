@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use torngat_api::Name;
 use torngat_api::tenancy::{State, StateKey};
-use torngat_apiserver::{router, testing};
+use torngat_apiserver::testing;
 use torngat_seam::holds::{self, Hold, MAX_FREEZES};
 use torngat_store::{Key, Precondition, Prefix, Store};
 use tower::ServiceExt;
@@ -61,7 +61,7 @@ impl Env {
         let store = testing::open_store(dir.path()).await;
         testing::write_project(&store, "acme", "web").await;
         Self {
-            app: router(testing::state(&store, dir.path())),
+            app: testing::both_sides(testing::state(&store, dir.path())),
             store,
             _dir: dir,
         }

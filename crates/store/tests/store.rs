@@ -2422,7 +2422,7 @@ fn wait_applied_is_called_only_where_allowed() {
 /// the condition that its state key is as read), the platform's own
 /// (`crates/apiserver/src/tenancy/platform.rs`, #553, made in the same way), the platform's state key
 /// (`crates/apiserver/src/platform/state.rs`, #557: a write of what decides who may do what on the
-/// platform, with that key put again on the condition that it is as read), and `Volume.Key`
+/// platform, with that key put again on the condition that it is as read), `Volume.Key`
 /// (`crates/controller/src/volume_keys.rs`, #555: a project's key record and a volume's, on the
 /// condition that the project's state key is as read), and `Project.End`
 /// (`crates/seam/src/operations/project.rs`, #555: a project's record and state key deleted and its
@@ -2434,7 +2434,7 @@ fn wait_applied_is_called_only_where_allowed() {
 /// name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 30] = [
+    const ALLOWED: [&str; 36] = [
         "crates/store/src/lib.rs",
         // It names the function of `auth/proof.rs`, as a string, and calls nothing.
         "crates/torngatd/tests/store_sides.rs",

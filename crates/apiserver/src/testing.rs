@@ -273,15 +273,16 @@ pub(crate) fn given_to(side: Side, mut state: AppState) -> AppState {
     state
 }
 
+/// [`crate::router`] with the routes of `side` alone, and the handle that `state` has.
+fn routes_of(side: Side, state: AppState) -> axum::Router {
+    crate::router_for(Some(side), state, Arc::new(torngat_iam::Roles::default()))
+}
+
 /// [`crate::router`] with the routes of `side` alone and a handle of its caller's, as the program
 /// of one side will serve them (#571): a route that needs a key or a call off its caller's lists is
 /// refused.
 pub fn router_of(side: Side, state: AppState) -> axum::Router {
-    crate::gated(
-        Some(side),
-        given_to(side, state),
-        Arc::new(torngat_iam::Roles::default()),
-    )
+    routes_of(side, given_to(side, state))
 }
 
 /// Whether `path` is an instance's console or console output, not an object of that name.
@@ -312,11 +313,7 @@ fn is_console(path: &str) -> bool {
 /// them refused on their own caller's.
 pub fn both_sides(state: AppState) -> axum::Router {
     use tower::ServiceExt;
-    let consoles = crate::gated(
-        Some(Side::Tenant),
-        state.clone(),
-        Arc::new(torngat_iam::Roles::default()),
-    );
+    let consoles = routes_of(Side::Tenant, state.clone());
     let tenant = router_of(Side::Tenant, state.clone());
     let platform = router_of(Side::Platform, state);
     let by_side = move |req: axum::extract::Request, _: axum::middleware::Next| {

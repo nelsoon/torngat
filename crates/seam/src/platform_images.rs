@@ -2,9 +2,11 @@
 //! (`/v1/orgs/{org}/catalog/images`, owner's decision Q571 a).
 //!
 //! They are not on its list of reads: only a get and a list answer them, each record cut to what the
-//! catalog shows, so that program never holds an image's source URL (its query can be a signature)
-//! nor the node that imported it. Nothing else reads them for that caller: not a read of prefixes or
-//! of a set, a watch, or a condition of a transaction.
+//! catalog shows, so the record gives that program neither the image's source URL (its query can be a
+//! signature) nor the node that imported it. A boot disk made from the image can still tell that node:
+//! it is filled where the image is, and the record of its instance, which that program reads, names
+//! its node. Nothing else reads them for that caller: not a read of prefixes or of a set, a watch, or
+//! a condition of a transaction.
 
 use torngat_api::ObjectMeta;
 use torngat_api::image::{Image, ImageSource, ImageSpec, ImageStatus};
@@ -28,13 +30,18 @@ pub(crate) fn cut(caller: Caller, path: &str) -> bool {
 /// does not decode either.
 pub(crate) fn shown(v: Versioned) -> Versioned {
     let cut = |i: Image| Image {
+        // Each field by name: one added later does not cross by itself.
         metadata: ObjectMeta {
+            name: i.metadata.name,
+            scope: i.metadata.scope,
+            uid: i.metadata.uid,
             cell: None,
             labels: Default::default(),
             generation: 0,
             etag: None,
+            create_time: i.metadata.create_time,
             update_time: None,
-            ..i.metadata
+            delete_time: i.metadata.delete_time,
         },
         spec: ImageSpec {
             source: ImageSource {
