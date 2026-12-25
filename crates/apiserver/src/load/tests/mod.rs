@@ -1003,7 +1003,7 @@ fn the_load_s_worst_case_fits_its_bound() {
     let id = Uuid::max();
     let key = format!("iam/{}/bindings/{id}", on.segments().join("/"));
     let row = key.len() + MAX_ROLE_BINDING_RECORD_LEN;
-    let user = As::of(id, "u").0;
+    let user = Who::User(As::of(id, "u").0);
     let asked = Some(Permission::ComputeInstancesCreate);
     // They signed in: their provider's record is read with the others, and not once more.
     let key = Key::new("iam", ["orgs", &long, "providers", &long]).unwrap();
@@ -1011,7 +1011,7 @@ fn the_load_s_worst_case_fits_its_bound() {
         key,
         revision: Some(1),
     };
-    let plan = Plan::new(&Who::User(user), &on, Some(&signed_in), asked).unwrap();
+    let plan = Plan::new(&user, &on, Some(&signed_in), asked).unwrap();
     assert!(!plan.set().unwrap().keys().contains(&signed_in.key));
     let nodes = plan.nodes.len();
     assert_eq!((nodes, plan.prefixes.len()), (2, 5));
@@ -1020,7 +1020,7 @@ fn the_load_s_worst_case_fits_its_bound() {
         key: Key::new("iam", ["orgs", &long, "sessions", &long, &long]).unwrap(),
         revision: Some(1),
     };
-    let by_session = Plan::new(&Who::User(user), &on, Some(&signed_in), asked).unwrap();
+    let by_session = Plan::new(&user, &on, Some(&signed_in), asked).unwrap();
     assert!(by_session.set().unwrap().keys().contains(&signed_in.key));
     let session = signed_in.key.as_str().len() + torngat_iam::MAX_SESSION_RECORD_LEN;
     let rows = MAX_ROLE_BINDINGS_PER_NODE;
