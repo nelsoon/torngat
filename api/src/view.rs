@@ -109,6 +109,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::compute::{InstancePhase, InstanceSpec, InstanceStatus};
+use crate::deny::DenyRule;
 use crate::iam::{Policy, Role, RoleBinding};
 use crate::identity::{IdentityProviderSpec, IdentityProviderStatus};
 use crate::image::{ImageFormat, ImagePhase, ImageSpec, ImageStatus};
@@ -143,7 +144,7 @@ macro_rules! shown {
 pub mod catalog;
 
 // Each type here has a pinned list in `samples`, except the empty answer, which has no field. An
-// operation and a role binding are their own views: neither has a field that is the operator's.
+// operation, a role binding and a deny rule are their own views: none of them has a field that is the operator's.
 shown!(
     InstanceView,
     VolumeView,
@@ -156,6 +157,7 @@ shown!(
     RoleBinding,
     Policy,
     Role,
+    DenyRule,
     TagKey,
     TagBinding,
     Operation,

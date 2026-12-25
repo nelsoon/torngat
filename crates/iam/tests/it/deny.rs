@@ -502,6 +502,41 @@ fn rules_that_cannot_be_read_stop_the_organization_and_not_the_key() {
     assert!(w.allows(&ann(), WRITE, &org("acme")));
 }
 
+/// An organization repairs its rules itself, whatever is stored of them: its administrator lists, reads
+/// and deletes them where one denies everything there is to deny, and where they cannot be read. That
+/// takes the role as ever, and makes no new rule.
+#[test]
+fn an_organization_s_administrator_can_always_repair_its_rules() {
+    let repairs = [
+        Permission::IamDenyRulesList,
+        Permission::IamDenyRulesGet,
+        Permission::IamDenyRulesDelete,
+    ];
+    let make = Permission::IamDenyRulesCreate;
+    let (catalogue, acme) = (Catalogue::predefined(), org("acme"));
+    let everyone = rule("all", on_acme(), &[DenyPrincipal::All {}], &[]);
+    let refused = refused_by(&["all"]);
+    let mut stored: Vec<_> = damaged().into_iter().map(|(r, e)| (r, Err(e))).collect();
+    stored.push((Some(vec![everyone]), refused));
+    for (rules, told) in stored {
+        let mut facts = world().facts(&acme);
+        facts.rules = rules;
+        let ask = |who: &Who, p| decide(&catalogue, &facts, who, p, scope(&acme));
+        for p in repairs {
+            assert!(matches!(ask(&ann(), p), Ok(Outcome::Allow { .. })), "{p}");
+            let nobody = user("nobody", Groups::NotStated);
+            assert!(matches!(ask(&nobody, p), Ok(Outcome::Deny { .. })), "{p}");
+        }
+        assert_eq!(ask(&ann(), make), told);
+    }
+    // None can be named in a rule.
+    for p in repairs {
+        let mut named = known();
+        named["spec"]["permissions"] = json!([p.name()]);
+        assert_eq!(read(&named), Err(DenyRuleDamage::Permission), "{p}");
+    }
+}
+
 /// A rule of a customer is not about the administrator's key, whoever it names.
 #[test]
 fn a_customer_s_rule_does_not_name_the_key() {

@@ -36,6 +36,8 @@
 //! - With deny rules: other grants than those of [`everybody`] and of the group; more than two rules, of
 //!   which `model/deny.rs` draws up to three; more than one exception; one named permission that is not a
 //!   read. No rule is on a folder. What a stored rule can be, and how it is damaged, is in `deny.rs`.
+//! - With tags: more than one key; other rules than those of the test with two of them, and other grants
+//!   than those of [`everybody`]; a node that is not active, a provider that is not enabled.
 //! - The credential's ceiling, of which there is none yet.
 
 use time::OffsetDateTime;
@@ -46,7 +48,7 @@ use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
     Account, BindingRecord, By, Catalogue, CustomOwner, DenyRuleRecord, Facts, Format, Give,
     NodeFacts, Outcome, Owner, Permission, Provider, StoredBinding, StoredDenyRule, StoredRole,
-    Undecided, User, Who, decide, decode_roles, may_give,
+    Tags, Undecided, User, Who, decide, decode_roles, may_give,
 };
 
 use crate::model::means;
@@ -188,8 +190,36 @@ struct Case {
     grants: Vec<Grant>,
     /// The deny rules of `acme`.
     rules: Vec<Rule>,
+    /// What was read of the tags of each place; of one that is not here, nothing was.
+    tags: Vec<(Place, Tagged)>,
     caller: Caller,
     permission: Permission,
+}
+
+/// What a place has of the one tag key there is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tagged {
+    NotRead,
+    No,
+    Prod,
+    Dev,
+}
+
+/// The uids of the tag key and of its two values.
+const ENV: u128 = 60;
+const PROD: u128 = 61;
+const DEV: u128 = 62;
+
+impl Tagged {
+    fn stored(self) -> Option<Tags> {
+        let of = |value| Some(Tags::from([(uid(ENV), uid(value))]));
+        match self {
+            Self::NotRead => None,
+            Self::No => Some(Tags::new()),
+            Self::Prod => of(PROD),
+            Self::Dev => of(DEV),
+        }
+    }
 }
 
 impl Place {
@@ -241,6 +271,7 @@ impl Case {
             healths: Vec::new(),
             grants,
             rules: Vec::new(),
+            tags: Vec::new(),
             caller: Caller::Key,
             permission: READS[usize::from(asked == Platform)],
         }
@@ -254,6 +285,11 @@ impl Case {
     fn health_of(&self, provider: u128) -> Health {
         let other = self.healths.iter().find(|(p, _)| *p == provider);
         other.map_or(Health::Enabled, |(_, health)| *health)
+    }
+
+    fn tagged(&self, place: Place) -> Tagged {
+        let read = self.tags.iter().find(|(p, _)| *p == place);
+        read.map_or(Tagged::NotRead, |(_, tagged)| *tagged)
     }
 
     /// The object of the name is there, being deleted or not.
@@ -317,7 +353,12 @@ impl Case {
         let name = self.permission.name();
         let denies = match r.denies {
             Denies::Read => self.permission == READS[0],
-            Denies::Changes => !name.ends_with(".get") && !name.ends_with(".list"),
+            // What deletes a rule is never denied.
+            Denies::Changes => {
+                !name.ends_with(".get")
+                    && !name.ends_with(".list")
+                    && name != "iam.denyRules.delete"
+            }
             Denies::Unreadable => false,
         };
         // In doubt it is about the caller, and lets nobody through.
@@ -423,7 +464,7 @@ impl Case {
                 })
             }),
             bindings: Vec::new(),
-            tags: None,
+            tags: self.tagged(place).stored(),
         };
         let ours = PROVIDERS.iter().filter(|p| p.1 == self.asked.home());
         let there = ours.filter(|p| self.health_of(p.0) != Health::Deleted);
@@ -767,6 +808,18 @@ impl Size {
         sets: impl Iterator<Item = (Vec<Grant>, Vec<Rule>)>,
         compared: &mut Compared,
     ) {
+        self.ask_of(Case::new(asked, Vec::new()), states, sets, compared);
+    }
+
+    /// The same in the world of `case`, with its tags.
+    fn ask_of(
+        &self,
+        mut case: Case,
+        states: &[States],
+        sets: impl Iterator<Item = (Vec<Grant>, Vec<Rule>)>,
+        compared: &mut Compared,
+    ) {
+        let asked = case.asked;
         let on_platform = usize::from(asked == Platform);
         let permissions = [READS[on_platform], WRITES[on_platform]];
         let catalogue = catalogue(asked, &[WRITES[on_platform]]);
@@ -776,7 +829,6 @@ impl Size {
             PREDEFINED.into_iter().filter(holds).collect::<Vec<_>>()
         });
         let callers: Vec<_> = self.callers.iter().map(|c| (*c, c.who())).collect();
-        let mut case = Case::new(asked, Vec::new());
         for (grants, rules) in sets {
             (case.grants, case.rules) = (grants, rules);
             for (lives, healths) in states {
@@ -1085,6 +1137,43 @@ fn every_question_with_two_rules() {
         RULED.ask(asked, &states(asked, 0, 0), sets, &mut compared);
     }
     compared.end(413_996, 112_334);
+}
+
+/// With tags: whichever each node has, also where they were not read, every answer is the one without
+/// them, as no rule and no grant reads one. And the tag that counts on a node is its own, or that of the
+/// nearest above it, an error where one of them was not read.
+#[test]
+fn every_question_with_one_rule_and_tags() {
+    let abouts = [Whom::All, Whom::Users, STAFF, ACME_S_APP];
+    let rules = rules(&[Acme, Web], &abouts, &[None, Some(ANN), Some(STAFF)]);
+    let mut compared = Compared::default();
+    for asked in [Acme, Web] {
+        let each = above(asked).iter().map(|p| {
+            let of = [Tagged::NotRead, Tagged::No, Tagged::Prod, Tagged::Dev];
+            of.map(|tagged| (*p, tagged)).to_vec()
+        });
+        let each: Vec<_> = each.collect();
+        for tags in choose(&each, each.len()) {
+            let case = Case {
+                tags,
+                ..Case::new(asked, Vec::new())
+            };
+            let mut counts = Ok(Tagged::No);
+            for place in case.path() {
+                counts = match (counts, case.tagged(*place)) {
+                    (Err(first), _) => Err(first),
+                    (_, Tagged::NotRead) => Err(Undecided::TagsNotRead(place.node())),
+                    (above, Tagged::No) => above,
+                    (_, own) => Ok(own),
+                };
+            }
+            let counts = counts.map(|t| t.stored().unwrap());
+            assert_eq!(case.facts().tags(), counts, "{case:#?}");
+            let sets = rules.iter().map(|r| (everybody(), vec![*r]));
+            RULED.ask_of(case, &states(asked, 0, 0), sets, &mut compared);
+        }
+    }
+    compared.end(145_112, 55_024);
 }
 
 /// Asks in each of these cases, about `asked`, of each caller whether they may give each role there.

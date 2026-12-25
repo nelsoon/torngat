@@ -99,8 +99,14 @@ impl DenyRuleRecord {
 
 impl Permission {
     /// Whether a deny rule can take it away. None of the platform's is asked in an organization.
+    /// What repairs the rules never is denied, whatever is stored of them, or an organization could
+    /// lock itself out for good.
     pub fn deniable(self) -> bool {
-        !self.is_platform()
+        let repairs = matches!(
+            self,
+            Self::IamDenyRulesList | Self::IamDenyRulesGet | Self::IamDenyRulesDelete
+        );
+        !self.is_platform() && !repairs
     }
 
     /// Whether `set` has it. A set has only what a rule can deny.
@@ -135,6 +141,15 @@ impl StoredDenyRule {
             name: name.to_owned(),
             rule: DenyRule::decode(name, value),
         }
+    }
+
+    /// The rule, when it can be used in the organization `root`, which is there with the uid `uid`;
+    /// `None`: nothing can be decided beside it.
+    pub fn of(&self, root: &Node, uid: Option<Uuid>) -> Option<&DenyRule> {
+        self.rule.as_ref().ok().filter(|rule| {
+            let on = rule.record();
+            on.node.org() == root.org() && (on.node != *root || uid == Some(on.node_uid))
+        })
     }
 }
 
@@ -276,6 +291,10 @@ iam.policy.get: deniable
 iam.roles.create: changes
 iam.roles.update: changes
 iam.roles.delete: changes
+iam.denyRules.list: never denied
+iam.denyRules.create: changes
+iam.denyRules.get: never denied
+iam.denyRules.delete: never denied
 iam.tagKeys.list: deniable
 iam.tagKeys.create: changes
 iam.tagKeys.delete: changes

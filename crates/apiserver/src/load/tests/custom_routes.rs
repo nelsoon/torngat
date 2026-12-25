@@ -728,7 +728,7 @@ async fn a_custom_role_is_never_the_last_admin() {
 }
 
 /// The code of this crate and of the roles, without its tests, by file.
-fn sources() -> Vec<(String, String)> {
+pub(super) fn sources() -> Vec<(String, String)> {
     let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut dirs = vec![here.join("src"), here.join("../iam/src")];
     let mut sources = Vec::new();
