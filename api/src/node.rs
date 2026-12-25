@@ -963,6 +963,8 @@ pub struct HeldProject {
 
 /// How far a freeze goes, as a node is told it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(transform = crate::schema::open))]
 #[serde(rename_all = "snake_case")]
 pub enum HoldLevel {
     /// The instances are stopped, and none starts. Any level this release does not know is read

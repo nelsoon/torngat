@@ -36,6 +36,7 @@ mod release_name;
 pub mod scheduling;
 #[cfg(feature = "schema")]
 pub mod schema;
+pub mod session;
 pub mod settings;
 pub mod storage;
 pub mod tag;

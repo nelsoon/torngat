@@ -120,7 +120,8 @@ pub struct IdentityProviderSpec {
     /// How long after its issue a token is accepted, however long the provider made it last.
     #[serde(default = "default_token_age")]
     pub max_token_age_seconds: u32,
-    /// Tokens issued before it, by the provider's clock, are refused: everybody signs in again.
+    /// Tokens issued before it, by the provider's clock, are refused: everybody signs in again. The
+    /// server refuses to set it more than 120 seconds ahead of its own clock.
     #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub tokens_not_before: Option<OffsetDateTime>,
@@ -244,6 +245,7 @@ impl IdentityProviderSpec {
 /// `ABORTED`. While no controller leads, or the store does not answer, it is not made, or not known to
 /// be: send it again.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DisableIdentityProvider {
     /// The caller knows that they may lock themselves out. Taken and not asked for yet, as nobody
@@ -254,6 +256,7 @@ pub struct DisableIdentityProvider {
 
 /// The body of `POST .../identityProviders/{provider}:enable`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct EnableIdentityProvider {
     /// `metadata.etag` as the provider was read. Without it the request is refused: one that comes
@@ -281,6 +284,7 @@ pub struct IdentityProviderStatus {
 /// never the same as none: a rule about a group cannot tell whether the person is in it. In JSON
 /// `null`, or the list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(untagged)]
 pub enum Groups {
     /// The provider's record names no claim to read them from, or the token has no such claim.

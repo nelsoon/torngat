@@ -223,6 +223,7 @@ pub struct Deleted {
 /// A freeze on an organization or a project, as the customer reads it: with its reason, without who
 /// made it nor the operator's note.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FreezeView {
     pub organization: Name,
     /// Absent when the whole organization is frozen.
@@ -238,6 +239,7 @@ pub struct FreezeView {
     pub deletes: FreezeDeletes,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         with = "time::serde::rfc3339::option",

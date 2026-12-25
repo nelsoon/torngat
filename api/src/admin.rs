@@ -31,7 +31,6 @@ pub struct AdminKeyList {
 /// and the parameters that every request may have.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
 pub struct RemoveAdminKey {
     /// When given, the key is removed only if the one under that name has this fingerprint
     /// (`409` otherwise): another key put under the same name since it was read stays.

@@ -9,6 +9,7 @@ use serde::{Serialize, de::DeserializeOwned};
 
 use super::*;
 use crate::validate::{Invalid, validate};
+use crate::view::catalog::*;
 use crate::view::samples;
 use crate::*;
 
@@ -18,13 +19,14 @@ struct Described {
     name: String,
     /// Its schema: a `$ref`, unless it is written where it is used.
     schema: Value,
-    /// Reads a text, and writes back what it read.
+    /// Reads a text, and writes back what it read. What may only be read is refused here, as what
+    /// it stands for is not described.
     read: fn(&str) -> Result<Value, String>,
 }
 
 fn read<T: DeserializeOwned + Serialize>(text: &str) -> Result<Value, String> {
     let read: T = serde_json::from_str(text).map_err(|e| e.to_string())?;
-    Ok(serde_json::to_value(read).unwrap())
+    serde_json::to_value(read).map_err(|e| e.to_string())
 }
 
 macro_rules! described {
@@ -54,11 +56,23 @@ described! {
     crate::admin: AdminKeyEntry, AdminKeyList, RemoveAdminKey;
     crate::compute: Capability, PowerState, BootDisk, ImageRef, DiskRef, InstanceSpec,
         InstancePhase, Runtime, InstanceStatus, Instance;
-    crate::iam: Node, NodeKind, PrincipalKind, Principal, RoleBindingSpec, RoleName,
-        CreateRoleBindingRequest, Origin, RoleBindingMeta, NotApplied, RoleBindingStatus,
-        RoleBinding, Policy, Role, PermissionDenied;
+    crate::constraints: ConstraintsSpec, ComputeConstraints, ProjectImages, MaxInstance,
+        StorageConstraints, NetworkConstraints, Constraints, PutConstraintsRequest,
+        ConstraintViolated, Violation;
+    crate::custom_limit: LimitedKind, LimitedMethod, CustomLimit, ConstraintFailed, Failure;
+    crate::deny: DenyPrincipal, PermissionSet, NewDenyRuleSpec, CreateDenyRuleRequest,
+        DenyRuleMeta, DenyRuleState, DenyRuleStatus, DenyRule;
+    crate::error: ErrorBody, ErrorInfo, Status, ErrorDetail;
+    crate::freeze: FreezeLevel, FreezeDeletes, NewFreeze, ChangeFreeze, LiftFreeze, LiftFreezeOf,
+        Freeze, FreezeChange, FreezeTerms, Lifted, FrozenInstances;
+    crate::iam: Node, NodeKind, Principal, Identity, AccountRef, AccountOwner, RoleBindingSpec,
+        NewRoleBindingSpec, RoleName, RoleOwner, CreateRoleBindingRequest, Origin,
+        RoleBindingMeta, NotApplied, RoleBindingStatus, RoleBinding, Policy, Role,
+        CreateRoleRequest, UpdateRoleRequest, PermissionDenied, ServiceAccountMeta,
+        ServiceAccountSpec, ServiceAccountKey, ServiceAccountStatus, ServiceAccount,
+        CreateServiceAccountRequest, CreateServiceAccountKeyRequest;
     crate::identity: SubjectClaim, TokenAlgorithm, IdentityProviderSpec, IdentityProviderStatus,
-        IdentityProvider;
+        IdentityProvider, DisableIdentityProvider, EnableIdentityProvider, Groups;
     crate::image: Checksum, ImageSource, ImageSpec, ImagePhase, ImageFormat, ImageStatus, Image;
     crate::join: CreateJoinTokenRequest, CreateRenewalTokenRequest, RenewalTokenInfo,
         JoinTokenInfo;
@@ -77,7 +91,7 @@ described! {
         HeldMembership, ClearedMembership, ClearingMembership, ControllerKeys, BootCheck,
         BootResult, BootReason, HostStatus, SlotName, HostSlots, SlotContents, HostUpdate,
         NodeCertificate, Arch, Inventory, NumaNode, DeviceKind, Device, AttrValue, Node,
-        HealthState, RoleStatus, RolePlacement, RoleHealth, LastHealth, HealthRemoval;
+        HealthState, RoleStatus, RolePlacement, RoleHealth, LastHealth, HealthRemoval, HoldLevel;
     crate::operation: Operation, OperationError;
     crate::placement: PlacedKind, Placed<compute::InstancePhase>, Placed<storage::VolumePhase>,
         Placed<image::ImagePhase>;
@@ -85,6 +99,7 @@ described! {
     crate::registration: CreateNodeRegistrationRequest, NodeRegistrationInfo;
     crate::scheduling: ResourceClaimSpec, DeviceRequest, Constraint, ResourceClaimStatus,
         Allocation, ResourceClaim;
+    crate::session: CreateSessionRequest, SessionInfo, CreateSessionResponse;
     crate::settings: TpmSettings, LevelSettings, LevelHold, BootSettings, NodeStreams,
         StreamsFrom, NodeStreamsSettings, BudgetMode, NodeWritesSettings, NodeWritesChange,
         NewNodesSettings, ImageSettings;
@@ -92,19 +107,30 @@ described! {
         PoolHealthState, ScanKind, PoolScan, PoolHealth, VolumeTypeSpec, Limit, Burst, DiskLimits,
         VolumeSpec, VolumePhase, VolumeOwner, Fill, PoolRef, VolumeStatus, StoragePool,
         VolumeType, Volume;
+    crate::tag: NewTagValue, CreateTagKeyRequest, CreateTagBindingRequest, TagKey, TagValue,
+        TagBinding;
     crate::tenancy: OrganizationSpec, FolderSpec, ProjectSpec, TenancyPhase, OrganizationStatus,
         FolderStatus, ProjectStatus, Organization, Folder, Project;
     crate::version: VersionInfo;
     crate::view: List<InstanceView>, Upload, UploadPart, Deleted, Empty, ViewMeta,
         InstanceStatusView, InterfaceStatusView, VolumeStatusView, VolumeOwnerView, FillView,
         ImageStatusView, NetworkStatusView, OrganizationStatusView, FolderStatusView,
-        ProjectStatusView, IdentityProviderStatusView,
+        ProjectStatusView, IdentityProviderStatusView, FreezeView,
         View<compute::InstanceSpec, InstanceStatusView>, InstanceView, VolumeView, ImageView,
-        NetworkView, OrganizationView, FolderView, ProjectView, IdentityProviderView;
+        NetworkView, OrganizationView, FolderView, ProjectView, IdentityProviderView,
+        CatalogMeta, CatalogImage, CatalogImageSpec, CatalogImageStatus, CatalogVolumeType,
+        CatalogVolumeTypeSpec, CatalogNetwork, CatalogNetworkSpec, CatalogPool;
+    crate::whoami: WhoAmI;
 }
 
 /// The types that no client sends or reads, and where they are instead.
-const NOT_DESCRIBED: [(&str, &str); 6] = [
+const NOT_DESCRIBED: [(&str, &str); 12] = [
+    ("constraints::ConstraintsRecord", "the store"),
+    ("custom_limit::Input", "the program that reads formulas"),
+    ("custom_limit::RequestView", "in Input"),
+    ("node::HeldOrg", "in NodeHolds"),
+    ("node::HeldProject", "in NodeHolds"),
+    ("node::NodeHolds", "the control stream, to a node"),
     ("node::NodeRoles", "the control stream, to a node"),
     ("node::RemovalTold", "in NodeRoles"),
     ("registration::NodeRegistration", "the store"),
@@ -145,13 +171,12 @@ fn values(document: &Value, schema: &Value) -> Vec<Value> {
             .into_iter()
             .flatten()
     };
+    let mut chosen: Vec<Value> = each("enum").chain(schema.get("const")).cloned().collect();
     if let Some(to) = schema.get("$ref").and_then(Value::as_str) {
         // A type of its own, tried whole where it is described: two are enough here.
-        let mut all = values(document, document.pointer(&to[1..]).unwrap());
-        all.truncate(2);
-        return all;
+        chosen.extend(values(document, document.pointer(&to[1..]).unwrap()));
+        chosen.truncate(2);
     }
-    let mut chosen: Vec<Value> = each("enum").chain(schema.get("const")).cloned().collect();
     for s in ["oneOf", "anyOf", "allOf"].into_iter().flat_map(each) {
         chosen.extend(values(document, s));
     }
@@ -188,7 +213,7 @@ fn values(document: &Value, schema: &Value) -> Vec<Value> {
             _ => all.extend(objects(document, schema)),
         }
     }
-    // An object with alternatives beside its own fields has the fields of both.
+    // An object with alternatives, or another type, beside its own fields has the fields of both.
     for v in &mut chosen {
         let mut both = all[0].as_object().unwrap().clone();
         both.extend(v.as_object().unwrap().clone());
@@ -433,6 +458,12 @@ fn what_a_name_s_reader_refuses_its_schema_refuses() {
                 long(64),
             ],
         ),
+        // Any word, so that one of a later release is read; never `null`.
+        (
+            "iam::RoleOwner",
+            vec![json!("organization"), json!("platform"), json!("later")],
+            vec![json!(null), json!(1), json!({"organization": null})],
+        ),
         (
             "network::Cidr",
             vec![
@@ -584,12 +615,14 @@ impl<'de> Deserialize<'de> for Own {";
 
 /// The enums that read a value they do not know, and the values of today. One added to an enum is
 /// added here: the description has it.
-const OPEN: [(&str, &[&str]); 6] = [
+const OPEN: [(&str, &[&str]); 10] = [
     ("ComputeState", &["active", "held", "off", "unknown"]),
+    ("DenyRuleState", &["active", "node_gone", "unreadable"]),
     (
         "HealthState",
         &["starting", "ready", "error", "removing", "off", "unknown"],
     ),
+    ("HoldLevel", &["stopped"]),
     ("ListedKind", &["unknown", "controller"]),
     (
         "NotApplied",
@@ -602,6 +635,7 @@ const OPEN: [(&str, &[&str]); 6] = [
             "role_unreadable",
             "misplaced_role",
             "misplaced_account",
+            "account_gone",
             "provider_gone",
         ],
     ),
@@ -651,7 +685,8 @@ fn a_strict_reader_is_described_strict() {
     for name in [
         "CreateNodeRegistrationRequest",
         "NodeWritesChange",
-        "RemoveAdminKey",
+        "PutConstraintsRequest",
+        "CreateDenyRuleRequest",
     ] {
         assert!(closed(name), "{name}");
     }
@@ -661,6 +696,10 @@ fn a_strict_reader_is_described_strict() {
         "Operation",
         "NodeStatus",
         "VersionInfo",
+        // A query, whose reader takes the read parameters too (#145). The server itself refuses any
+        // other name in it: `every_route_refuses_a_parameter_it_does_not_take_and_one_twice` in
+        // `crates/apiserver/tests/boundary.rs`.
+        "RemoveAdminKey",
     ] {
         assert!(!closed(name), "{name}");
     }

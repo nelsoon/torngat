@@ -11,11 +11,13 @@ use crate::iam::PermissionDenied;
 
 /// `{"error": {...}}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ErrorBody {
     pub error: ErrorInfo,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ErrorInfo {
     /// The HTTP status.
     pub code: u16,
@@ -29,6 +31,7 @@ pub struct ErrorInfo {
 
 /// What kind of error it is: what a client decides on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum Status {
     InvalidArgument,
@@ -48,6 +51,7 @@ pub enum Status {
     ConstraintViolated,
     /// One of a later version. Never sent.
     #[serde(other, skip_serializing)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
     Other,
 }
 
@@ -75,6 +79,7 @@ impl Status {
 
 /// One of an error's `details`, told by its `@type`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "@type")]
 pub enum ErrorDetail {
     /// A reason with a name, in the form Google's APIs give it.
@@ -90,6 +95,7 @@ pub enum ErrorDetail {
     ConstraintViolated(ConstraintViolated),
     /// One of a later version. Never sent.
     #[serde(other, skip_serializing)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
     Other,
 }
 

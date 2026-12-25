@@ -131,6 +131,24 @@ impl JsonSchema for NameAndId {
     }
 }
 
+/// A `T` or `null`, never left out. An `Option` is not required.
+#[derive(Debug)]
+pub struct OrNull<T>(PhantomData<T>);
+
+impl<T: JsonSchema> JsonSchema for OrNull<T> {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        format!("{}OrNull", T::schema_name()).into()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        generator.subschema_for::<Option<T>>()
+    }
+}
+
 /// What a [`Name`] is.
 fn name() -> String {
     format!("[a-z]([a-z0-9-]{{0,{}}}[a-z0-9])?", MAX_NAME_LEN - 2)

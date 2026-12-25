@@ -62,6 +62,7 @@ impl NewTagValue {
 
 /// Body of a request that makes a tag key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CreateTagKeyRequest {
     pub name: Name,
@@ -85,6 +86,7 @@ impl CreateTagKeyRequest {
 
 /// A tag key as it is answered, with its values in the order in which they were added.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TagKey {
     pub name: Name,
     /// Absent of one that is `unreadable`.
@@ -97,6 +99,7 @@ pub struct TagKey {
     pub description: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub values: Vec<TagValue>,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -111,6 +114,7 @@ pub struct TagKey {
 
 /// A value of a tag key as it is answered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TagValue {
     pub name: Name,
     pub uid: Uuid,
@@ -120,6 +124,7 @@ pub struct TagValue {
 
 /// A tag that counts on an organization or a project, as it is answered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct TagBinding {
     /// What it is attached to: of a tag of a project that it has from its organization, that one.
     pub node: Node,
@@ -135,6 +140,7 @@ pub struct TagBinding {
 
 /// Body of a request that attaches a value to a node, in place of the one it has of that key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CreateTagBindingRequest {
     pub key: Name,
