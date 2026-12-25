@@ -220,8 +220,9 @@ pub struct Deleted {
     pub cleanup: Option<String>,
 }
 
-/// A freeze on an organization or a project, as the customer reads it: with its reason, without who
-/// made it nor the operator's note.
+/// A freeze on an organization or a project, with its reason.
+///
+/// As the customer reads it: without who made it nor the operator's note.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FreezeView {

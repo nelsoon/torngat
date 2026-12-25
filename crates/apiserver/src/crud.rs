@@ -80,56 +80,14 @@ pub(crate) fn invalid(e: impl std::fmt::Display) -> ApiError {
 pub(crate) fn strict<'de, D: Deserializer<'de>, S: DeserializeOwned + Serialize>(
     d: D,
 ) -> Result<S, D::Error> {
-    known_only(serde_json::Value::deserialize(d)?).map_err(serde::de::Error::custom)
-}
-
-fn strict_option<'de, D: Deserializer<'de>, S: DeserializeOwned + Serialize>(
-    d: D,
-) -> Result<Option<S>, D::Error> {
-    Option::<serde_json::Value>::deserialize(d)?
-        .map(known_only)
-        .transpose()
-        .map_err(serde::de::Error::custom)
-}
-
-/// Client-writable part of a new object: everything else is server-set and ignored if sent.
-#[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "describe", schemars(inline))]
-#[serde(bound(deserialize = "S: DeserializeOwned + Serialize"))]
-pub struct Input<S> {
-    #[serde(default)]
-    pub(crate) labels: BTreeMap<String, String>,
-    #[serde(deserialize_with = "strict")]
-    #[cfg_attr(feature = "describe", schemars(with = "crate::describe::Strict<S>"))]
-    pub(crate) spec: S,
-}
-
-/// Client-writable fields for update. `etag`, if given, must match (AIP-154).
-#[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "describe", schemars(inline))]
-#[serde(bound(deserialize = "S: DeserializeOwned + Serialize"))]
-pub struct Update<S> {
-    etag: Option<Etag>,
-    labels: Option<BTreeMap<String, String>>,
-    #[serde(default, deserialize_with = "strict_option")]
-    #[cfg_attr(
-        feature = "describe",
-        schemars(with = "Option<crate::describe::Strict<S>>")
-    )]
-    spec: Option<S>,
-}
-
-impl<S> Update<S> {
-    /// The spec of the body, if it has one, for a handler that reads an explicit form in it.
-    pub(crate) fn spec_mut(&mut self) -> Option<&mut S> {
-        self.spec.as_mut()
-    }
-
-    /// Whether the body carries an etag.
-    pub(crate) fn has_etag(&self) -> bool {
-        self.etag.is_some()
+    let v = serde_json::Value::deserialize(d)?;
+    let s = S::deserialize(&v).map_err(D::Error::custom)?;
+    let known = serde_json::to_value(&s).map_err(D::Error::custom)?;
+    let fields = v.as_object();
+    let fields = fields.ok_or_else(|| D::Error::custom("expected an object"))?;
+    match fields.keys().find(|k| known.get(k.as_str()).is_none()) {
+        Some(k) => Err(D::Error::custom(format!("unknown field {k:?}"))),
+        None => Ok(s),
     }
 }
 

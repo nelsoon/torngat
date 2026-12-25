@@ -144,19 +144,23 @@ fn the_description_names_the_api_version_not_the_release() {
     }
 }
 
-/// E19, E28: every call of the table, and no other, in the file of the side that serves it; the
-/// version, which both serve, in both.
+/// What both sides serve.
+fn on_both(call: &str) -> bool {
+    !call.contains(" /v1/platform/")
+}
+
+/// E19, E28: every call of the table, and no other, in the file of the side that serves it; what
+/// both serve, in both.
 #[test]
 fn every_route_is_described_once() {
     let table = crate::routes::table();
     let calls = table.calls().iter().map(|c| {
         let call = format!("{} {}{}", c.verb.method(), c.path, c.suffix);
-        let platform = c.path.starts_with("/v1/platform/");
-        (call, (!platform, platform))
+        let both = on_both(&call);
+        (call, (both, true))
     });
-    let mut want: BTreeMap<_, _> = calls.collect();
+    let want: BTreeMap<_, _> = calls.collect();
     assert_eq!(want.len(), table.calls().len());
-    want.insert("GET /v1/version".into(), (true, true));
 
     let sides = both();
     let mut found = BTreeMap::new();
@@ -175,6 +179,7 @@ fn the_customers_description_holds_no_operator_route_or_type() {
     let customer = of(Side::Tenant);
     for (call, operation) in operations(&customer) {
         assert!(!call.contains("/platform/"), "{call}");
+        assert_ne!(operation["x-torngat-access"], "admin-key", "{call}");
         assert_ne!(operation["x-torngat-scope"], "platform", "{call}");
         let permission = operation["x-torngat-permission"].as_str();
         assert!(
@@ -187,7 +192,7 @@ fn the_customers_description_holds_no_operator_route_or_type() {
     // a type is added to it only if a tenant may read all of it.
     let operator = of(Side::Platform);
     let theirs = operations(&operator).into_iter();
-    let theirs = theirs.filter(|(call, _)| call != "GET /v1/version");
+    let theirs = theirs.filter(|(call, _)| !on_both(call));
     let theirs: BTreeSet<_> = theirs
         .flat_map(|(_, o)| reached(&operator, &o["responses"]["200"]))
         .collect();
@@ -203,26 +208,69 @@ fn the_customers_description_holds_no_operator_route_or_type() {
     }
 }
 
-const SHARED_TYPES: [&str; 18] = [
+/// Values without a place of their own (`Burst`, `Cidr`, `Name`, `Time`, ...); specs and phases that
+/// a tenant's own object of the kind shows too (`ImageSpec`, `VolumePhase`, ...); of a freeze, what
+/// the customer is told of it (`FreezeLevel`, `FreezeDeletes`); and the identity providers, which an
+/// organization has of its own and the platform has too, shown alike (`IdentityProviderView` and
+/// what is in it).
+const SHARED_TYPES: [&str; 31] = [
+    "Burst",
     "Checksum",
     "Cidr",
     "Deleted",
+    "DiskLimits",
     "Empty",
     "Etag",
+    "FreezeDeletes",
+    "FreezeLevel",
+    "IdentityProviderSpec",
+    "IdentityProviderStatusView",
+    "IdentityProviderView",
+    "IdentityProviderViewList",
     "ImageFormat",
     "ImagePhase",
     "ImageSource",
     "ImageSpec",
     "InstancePhase",
+    "Limit",
     "Name",
     "OrganizationSpec",
+    "PoolScope",
     "Scope",
+    "SubjectClaim",
     "TenancyPhase",
     "Time",
+    "TokenAlgorithm",
     "Upload",
     "UploadPart",
+    "ViewMeta",
     "VolumePhase",
 ];
+
+/// A customer is told that and why there is a freeze: not who made it, what changed or what the
+/// operator noted.
+#[test]
+fn a_customer_is_not_told_who_made_a_freeze() {
+    let [customer, operator] = both();
+    let fields = |document: &Value, of: &str| -> BTreeSet<String> {
+        let schema = &document["components"]["schemas"][of]["properties"];
+        schema.as_object().unwrap().keys().cloned().collect()
+    };
+    let shown = fields(&customer, "FreezeView");
+    let kept = fields(&operator, "Freeze");
+    let kept: Vec<_> = kept.difference(&shown).collect();
+    assert_eq!(
+        kept,
+        ["by", "changes", "etag", "instances", "lifted", "note"]
+    );
+    let freezes = operation(&customer, "GET /v1/orgs/{org}/freezes");
+    let reached = reached(&customer, &freezes["responses"]["200"]);
+    assert!(reached.contains("FreezeView") && !reached.contains("Freeze"));
+    let named = customer["components"]["schemas"].as_object().unwrap();
+    for theirs in ["Freeze", "FreezeChange", "FrozenInstances", "Lifted"] {
+        assert!(!named.contains_key(theirs), "{theirs}");
+    }
+}
 
 /// Two types that would have one name are refused, whichever of the two lists each is in.
 #[test]
@@ -256,14 +304,20 @@ fn two_types_are_never_given_one_name() {
     assert_eq!(finish(&[], &[long, short]), refused);
     assert_eq!(finish(&[long, short], &[]), refused);
     assert_eq!(finish(&[long], &[short]), refused);
-    assert_eq!(finish(&[long], &[long]), Ok(vec!["PlacedThing".into()]));
+    // Sent, it is closed; answered, it is open.
+    assert_eq!(
+        finish(&[long], &[long]),
+        Ok(vec!["PlacedThing".into(), "PlacedThingInput".into()])
+    );
+    let name: Write = |g| g.subschema_for::<torngat_api::Name>();
+    assert_eq!(finish(&[name], &[name]), Ok(vec!["Name".into()]));
 }
 
 /// Every keyword of a schema is one that `validate.rs` checks, that the web's types are made of,
 /// and that a reader of the file is told of. No example and no default: no value of ours.
 #[test]
 fn the_description_uses_only_known_keywords() {
-    const KNOWN: [&str; 19] = [
+    const KNOWN: [&str; 20] = [
         "type",
         "properties",
         "required",
@@ -283,6 +337,7 @@ fn the_description_uses_only_known_keywords() {
         "maxLength",
         "maxItems",
         "description",
+        "readOnly",
     ];
     for document in both() {
         for schema in schemas(&document) {
@@ -309,7 +364,7 @@ fn no_operation_has_an_untyped_body() {
         for (call, operation) in operations(&document) {
             for part in [&operation["requestBody"], &operation["responses"]] {
                 walk(part, "", &mut |under, fields| {
-                    if under == "application/json" {
+                    if ["application/json", MERGE_PATCH].contains(&under) {
                         assert!(fields.contains_key("schema"), "{call}");
                     }
                 });
@@ -381,18 +436,30 @@ fn unknown_is_not_a_known_value() {
 
 /// The body of `call` with `value`, against the description.
 fn takes(document: &Value, call: &str, value: &Value) -> bool {
-    let body = &operation(document, call)["requestBody"]["content"]["application/json"]["schema"];
-    match torngat_api::validate::validate(document, body, value) {
+    let content = operation(document, call)["requestBody"]["content"].as_object();
+    let body = content.unwrap().values().next().unwrap();
+    match torngat_api::validate::validate(document, &body["schema"], value) {
         Ok(()) => true,
         Err(torngat_api::validate::Invalid::Value { .. }) => false,
         Err(e) => panic!("{call}: {e}"),
     }
 }
 
+/// Whether the server takes `body` as a change of the object `x`, whose spec is `stored`.
+fn changes<S: serde::de::DeserializeOwned + serde::Serialize>(
+    stored: &Value,
+    body: &Value,
+) -> bool {
+    let stored: S = serde_json::from_value(stored.clone()).unwrap();
+    let update: Result<Update<S>, _> = serde_json::from_value(body.clone());
+    let shown = json!({"metadata": {"name": "x"}, "status": {}});
+    update.is_ok_and(|u| u.compare(&shown).is_ok() && u.spec_on(&stored).is_ok())
+}
+
 /// What a reader refuses, the description does; and what it takes, too.
 #[test]
 fn a_body_is_described_as_strict_as_its_reader() {
-    use crate::crud::{Input, Update};
+    use crate::merge::Input;
     use torngat_api::storage::{VolumeSpec, VolumeTypeSpec};
     let [customer, operator] = both();
 
@@ -422,7 +489,7 @@ fn a_body_is_described_as_strict_as_its_reader() {
             read,
             "{body}"
         );
-        let read = serde_json::from_value::<Update<VolumeSpec>>(body.clone()).is_ok();
+        let read = changes::<VolumeSpec>(&good["spec"], body);
         let patch = format!("PATCH {VOLUMES}/{{volume}}");
         assert_eq!(takes(&customer, &patch, body), read, "update: {body}");
     }
@@ -433,14 +500,14 @@ fn a_body_is_described_as_strict_as_its_reader() {
         json!({"spec": {"pools": ["ssd"], "pool": "ssd"}}),
         json!({"etag": null, "labels": null, "spec": null}),
     ] {
-        let read = serde_json::from_value::<Update<VolumeTypeSpec>>(body.clone()).is_ok();
+        let read = changes::<VolumeTypeSpec>(&json!({"pools": ["hdd"]}), &body);
         let call = "PATCH /v1/platform/volumeTypes/{type}";
         assert_eq!(takes(&operator, call, &body), read, "{body}");
     }
 }
 
-/// The one body that the server takes as free JSON at first is described as it is then read, and
-/// has a text of its own.
+/// The body of each change is described as it is read, at every depth, and as what it is: a merge
+/// patch, which is taken as plain JSON too.
 #[test]
 fn a_change_is_described_as_it_is_read() {
     use torngat_api::compute::InstanceSpec;
@@ -662,6 +729,27 @@ fn a_sign_in_that_no_program_serves_is_said_so() {
     }
 }
 
+/// No gate knows a key of a service account (`a_recorded_account_key_opens_nothing_yet`), and the
+/// description says so where one is made and where one is shown, until the first that does.
+#[test]
+fn a_key_of_a_service_account_is_said_to_open_nothing() {
+    let customer = of(Side::Tenant);
+    for name in ["CreateServiceAccountKeyRequest", "ServiceAccountKey"] {
+        let told = &customer["components"]["schemas"][name]["description"];
+        assert!(told.as_str().unwrap().contains("Not in use yet"), "{name}");
+    }
+}
+
+/// The removal of a role by force lets a person in and no service account
+/// (`a_service_account_is_the_author_of_no_removal`), which its permission does not say.
+#[test]
+fn a_force_says_that_a_service_account_is_refused() {
+    let operator = of(Side::Platform);
+    let told = &operator["components"]["schemas"]["ForceRemoveRole"]["description"];
+    let told = told.as_str().unwrap();
+    assert!(told.contains("A service account is refused"), "{told}");
+}
+
 /// The status of a success is the one the server gives: a new session is `201`.
 #[test]
 fn a_new_session_is_told_as_201() {
@@ -698,31 +786,15 @@ fn every_shared_name_is_used() {
     let ids: Vec<_> = table
         .calls()
         .iter()
-        .flat_map(operations)
-        .filter(|(_, o)| !o["requestBody"]["description"].is_null())
-        .map(|(call, o)| (call, o["requestBody"]["description"].clone()))
+        .map(|c| (c, id(&table, c).unwrap()))
         .collect();
-    assert_eq!(told, [(CALL.to_owned(), json!(texts::NODE_UPDATE))]);
-    for (body, want) in [
-        (json!({"spec": {"roles": ["compute"]}}), true),
-        (
-            json!({"spec": {"roles": [], "placement": "eligible"}}),
-            true,
-        ),
-        (json!({"spec": {"roles": [], "role_placement": {}}}), true),
-        (json!({"spec": {"roles": [], "host_version": ""}}), true),
-        (json!({"spec": {"roles": [], "host_version": null}}), false),
-        (json!({"spec": {"roles": [], "host": "x"}}), false),
-        (json!({"spec": {"roles": ["none"]}}), false),
-        (json!({"spec": {}}), false),
-        (json!({"spec": 1}), false),
-    ] {
-        let read = crate::platform::nodes::node_update(body.clone()).is_ok();
-        assert_eq!(
-            (read, takes(&operator, CALL, &body)),
-            (want, want),
-            "{body}"
-        );
+    for (call, name) in SHARED {
+        let of = |c: &Call| format!("{} {}{}", c.verb.method(), c.path, c.suffix);
+        let (found, given) = ids.iter().find(|(c, _)| of(c) == call).unwrap();
+        assert_eq!(*given, name, "{call}");
+        let asked = permission(found);
+        let same = ids.iter().filter(|(c, _)| permission(c) == asked);
+        assert!(asked.is_none() || same.count() > 1, "{call}");
     }
 }
 
@@ -755,13 +827,53 @@ fn the_operation_ids_known_answer() {
     // Every other operation's id is its permission's name, which
     // `the_routes_permissions_known_answer` pins.
     let known = "\
+DELETE /v1/orgs/{org}/projects/{project}/roleBindings/{binding} iam.projectRoleBindings.delete
+DELETE /v1/orgs/{org}/projects/{project}/tagBindings iam.projectTagBindings.deleteMany
+DELETE /v1/orgs/{org}/projects/{project}/tagBindings/{key} iam.projectTagBindings.delete
+DELETE /v1/orgs/{org}/roleBindings/{binding} iam.organizationRoleBindings.delete
+DELETE /v1/orgs/{org}/sessions/current iam.sessions.deleteCurrent
+DELETE /v1/orgs/{org}/tagBindings iam.organizationTagBindings.deleteMany
+DELETE /v1/orgs/{org}/tagBindings/{key} iam.organizationTagBindings.delete
+DELETE /v1/orgs/{org}/tagKeys/{key}/values/{value} iam.tagValues.delete
+GET /v1/orgs/{org}/catalog/images catalog.images.list
+GET /v1/orgs/{org}/catalog/images/{image} catalog.images.get
+GET /v1/orgs/{org}/catalog/networks catalog.networks.list
+GET /v1/orgs/{org}/catalog/networks/{network} catalog.networks.get
+GET /v1/orgs/{org}/catalog/volumeTypes catalog.volumeTypes.list
+GET /v1/orgs/{org}/catalog/volumeTypes/{type} catalog.volumeTypes.get
+GET /v1/orgs/{org}/policy iam.organizationPolicy.get
 GET /v1/orgs/{org}/projects/{project}/images/{image}/upload compute.images.getUpload
+GET /v1/orgs/{org}/projects/{project}/policy iam.projectPolicy.get
+GET /v1/orgs/{org}/projects/{project}/roleBindings iam.projectRoleBindings.list
+GET /v1/orgs/{org}/projects/{project}/roleBindings/{binding} iam.projectRoleBindings.get
+GET /v1/orgs/{org}/projects/{project}/tagBindings iam.projectTagBindings.list
+GET /v1/orgs/{org}/roleBindings iam.organizationRoleBindings.list
+GET /v1/orgs/{org}/roleBindings/{binding} iam.organizationRoleBindings.get
+GET /v1/orgs/{org}/roles iam.roles.list
+GET /v1/orgs/{org}/roles/{role} iam.roles.get
+GET /v1/orgs/{org}/sessions/current iam.sessions.getCurrent
+GET /v1/orgs/{org}/tagBindings iam.organizationTagBindings.list
+GET /v1/orgs/{org}/tagKeys/{key} iam.tagKeys.get
+GET /v1/orgs/{org}/whoami iam.whoami.get
 GET /v1/platform/images/{image}/upload platform.images.getUpload
 GET /v1/platform/placement/images platform.placement.listImages
 GET /v1/platform/placement/instances platform.placement.listInstances
 GET /v1/platform/placement/volumes platform.placement.listVolumes
+GET /v1/roles iam.predefinedRoles.list
+GET /v1/roles/{role} iam.predefinedRoles.get
 GET /v1/version version.get
+POST /v1/orgs/{org}/identityProviders/{provider}:disable iam.providers.disable
+POST /v1/orgs/{org}/identityProviders/{provider}:enable iam.providers.enable
 POST /v1/orgs/{org}/projects/{project}/images/{image}/upload:finish compute.images.finishUpload
+POST /v1/orgs/{org}/projects/{project}/roleBindings iam.projectRoleBindings.create
+POST /v1/orgs/{org}/projects/{project}/tagBindings iam.projectTagBindings.create
+POST /v1/orgs/{org}/roleBindings iam.organizationRoleBindings.create
+POST /v1/orgs/{org}/sessions iam.sessions.create
+POST /v1/orgs/{org}/tagBindings iam.organizationTagBindings.create
+POST /v1/orgs/{org}/tagKeys/{key}/values iam.tagValues.create
+POST /v1/platform/freezes:lift platform.freezes.liftUnreadable
+POST /v1/platform/identityProviders/{provider}:disable platform.identityProviders.disable
+POST /v1/platform/identityProviders/{provider}:enable platform.identityProviders.enable
 POST /v1/platform/images/{image}/upload:finish platform.images.finishUpload
 PUT /v1/orgs/{org}/projects/{project}/images/{image}/upload/parts/{part} compute.images.uploadPart
 PUT /v1/platform/images/{image}/upload/parts/{part} platform.images.uploadPart";
@@ -882,6 +994,17 @@ async fn every_described_read_takes_the_parameters_of_a_read() {
     let store = crate::testing::open_store(dir.path()).await;
     // Without them a list is `404` before its query is looked at.
     crate::testing::write_project(&store, "x", "x").await;
+    crate::ensure_platform_organization(&store).await.unwrap();
+    let made = Request::post("/v1/orgs/system/projects?project_id=x")
+        .extension(crate::testing::admin())
+        .extension(crate::Listener::Network)
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"spec": {}}"#))
+        .unwrap();
+    let state = crate::testing::state(&store, dir.path());
+    let operators = crate::testing::router_of(Side::Platform, state);
+    let made = operators.oneshot(made).await.unwrap();
+    assert_eq!(made.status(), StatusCode::OK);
     let cluster = crate::testing::cluster();
     let token = crate::revision::RevisionToken {
         cluster,
@@ -910,6 +1033,8 @@ async fn every_described_read_takes_the_parameters_of_a_read() {
             };
             // A name, or an id, in place of each `{..}`.
             let parts = path.split('/').map(|part| match part {
+                // Each side serves its own organizations.
+                "{org}" if side == Side::Platform => "system",
                 "{id}" => "00000000-0000-7000-8000-000000000000",
                 part if part.starts_with('{') => "x",
                 part => part,
@@ -939,11 +1064,24 @@ fn an_operation_says_how_it_is_called() {
             let read = call.starts_with("GET ");
             assert_eq!(query("consistency"), read, "{call}");
             assert_eq!(query("min_revision"), read, "{call}");
-            assert_eq!(o["security"], json!([{"adminKey": []}]), "{call}");
             assert_eq!(query("page_token"), o["x-torngat-paged"] == true, "{call}");
-            let any = o["x-torngat-access"] == "any-caller";
-            assert_eq!(any, o["x-torngat-permission"].is_null(), "{call}");
-            assert_eq!(any, o["x-torngat-scope"].is_null(), "{call}");
+            let access = o["x-torngat-access"].as_str();
+            let free = matches!(
+                access,
+                Some("any-caller" | "signed-in" | "provider-token" | "own-session")
+            );
+            assert_eq!(free, o["x-torngat-permission"].is_null(), "{call}");
+            let on = o["x-torngat-scope"].as_str();
+            let text = match (access, on) {
+                (None, Some(_)) | (Some("any-caller"), None) => None,
+                (Some("signed-in"), None) => Some(texts::SIGNED_IN),
+                (Some("signed-in"), Some("organization")) => Some(texts::BELONGS),
+                (Some("provider-token"), Some("organization")) => Some(texts::EXCHANGE),
+                (Some("own-session"), Some("organization")) => Some(texts::OWN_SESSION),
+                (Some("admin-key"), Some("platform")) => Some(texts::KEY_ALONE),
+                other => panic!("{call}: {other:?}"),
+            };
+            assert_eq!(o["description"].as_str(), text, "{call}");
             for p in names {
                 let (name, at) = (p["name"].as_str().unwrap(), p["in"].as_str().unwrap());
                 assert_eq!(
@@ -1046,6 +1184,9 @@ fn the_limits_told_are_the_servers() {
         let limits = format!(": {least} to {most}, {absent} if absent.");
         assert!(told.contains(&limits), "{of}: {told}");
     }
+    let named = torngat_api::iam::MAX_CUSTOM_ROLES_NAMED;
+    let told = field("PermissionDenied", "custom_roles");
+    assert!(told.contains(&format!(", {named} at most.")), "{told}");
     let peer = field("NodeSpec", "peer_address");
     assert!(peer.ends_with(&format!("at port {}.", node::PEER_PORT)));
 }
@@ -1058,11 +1199,38 @@ fn no_text_is_left_over() {
     for document in &sides {
         for (_, o) in operations(document) {
             let all = o["parameters"].as_array().unwrap().iter();
-            used.extend(all.map(|p| p["name"].as_str().unwrap()));
+            used.extend(all.map(|p| [&p["name"], &p["description"]].map(|v| v.as_str().unwrap())));
         }
     }
-    let told: Vec<_> = texts::PARAMETERS.iter().map(|(n, _)| *n).collect();
-    assert_eq!(told, used.into_iter().collect::<Vec<_>>());
+    let names: Vec<_> = texts::PARAMETERS.iter().map(|(n, _)| *n).collect();
+    assert!(names.is_sorted_by(|a, b| a < b), "{names:?}");
+    // One that is told by its place in the path has its name at the end.
+    let name = |n: &'static str| n.rsplit('/').next().unwrap().trim_matches(['{', '}']);
+    let told = texts::PARAMETERS.iter().map(|(n, text)| [name(n), text]);
+    assert_eq!(told.collect::<BTreeSet<_>>(), used);
+    let customer = &sides[0];
+    for (call, text) in [
+        (
+            "DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}",
+            "The name of the service account's key.",
+        ),
+        ("GET /v1/orgs/{org}/tagKeys/{key}", "The tag key's name."),
+        (
+            "DELETE /v1/orgs/{org}/tagKeys/{key}/values/{value}",
+            "The tag key's name.",
+        ),
+        (
+            "DELETE /v1/orgs/{org}/tagBindings/{key}",
+            "The name of the tag's key.",
+        ),
+    ] {
+        let mut all = operation(customer, call)["parameters"]
+            .as_array()
+            .unwrap()
+            .iter();
+        let key = all.find(|p| p["name"] == "key").unwrap();
+        assert_eq!(key["description"], text, "{call}");
+    }
 }
 
 /// The words of every doc comment and text of `api/src`, as [`texts::public`] writes them.
@@ -1103,8 +1271,11 @@ fn every_description_comes_from_api() {
 #[test]
 fn no_description_tells_a_customer_of_the_platforms_inside() {
     const INSIDE: [&str; 5] = ["controller", "leader", "node", "region", "operator"];
-    // The parameter's value.
-    const ALLOWED: [&str; 1] = [
+    // A value of a rule's state, and one of the parameter.
+    const ALLOWED: [&str; 2] = [
+        // Of the tree of an organization and its projects.
+        "Whether a deny rule holds anything. Known values: `active`, `node_gone`, `unreadable`. A \
+         later release may add others.",
         "`leader`: a read is answered from the newest state, never from a copy that may be some \
          seconds old.",
     ];
@@ -1167,7 +1338,9 @@ fn internal(text: &str, types: &BTreeSet<String>) -> Option<String> {
             && !types.contains(*code)
             && *code != "Location";
         let error = ApiError::kinds().iter().any(|k| k.status.name() == *code);
-        word && (of_code || (constant && !error))
+        // The reason in a refusal, which a client compares.
+        let reason = *code == torngat_api::iam::DENIED_BY_RULE;
+        word && (of_code || (constant && !error && !reason))
     });
     codes.map(str::to_owned).next()
 }

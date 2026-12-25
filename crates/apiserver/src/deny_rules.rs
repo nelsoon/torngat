@@ -165,6 +165,7 @@ pub async fn get_deny_rule(
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct CreateDenyRuleQuery {
     deny_rule_id: String,
 }

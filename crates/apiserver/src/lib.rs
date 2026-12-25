@@ -40,6 +40,8 @@ mod console;
 mod constraints;
 mod creates;
 mod crud;
+mod custom_roles;
+mod deny_rules;
 #[cfg(feature = "describe")]
 pub mod describe;
 mod error;

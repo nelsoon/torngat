@@ -288,8 +288,8 @@ cargo run -p torngat-apiserver --features describe --example describe
 `the_committed_description_is_the_generated_one` fails until then and shows the first lines that
 differ. The other tests are in `crates/apiserver/src/describe/tests.rs`
 (`cargo test -p torngat-apiserver --all-features describe`). They pin the names that a client's
-generated code has: the operations' ids (a permission's name, or a method in `SHARED` where several
-calls share one) and the schemas'.
+generated code has: the operations' ids (a permission's name, or the id in `SHARED` where several
+calls ask the same one, or none) and the schemas'.
 
 The first paragraph of a doc comment in `api/` is published: say there what a user of the API needs,
 and after an empty line what is for who changes the code. An issue or decision in parentheses is

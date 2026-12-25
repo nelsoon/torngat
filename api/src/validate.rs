@@ -114,7 +114,7 @@ impl Check<'_> {
             None => bad(format!("{key} is no number")),
         };
         match (key, value) {
-            ("description", _) => Ok(()),
+            ("description" | "readOnly", _) => Ok(()),
             ("$ref", _) => {
                 let to = says.as_str().and_then(|s| s.strip_prefix('#'));
                 match to.and_then(|p| self.document.pointer(p)) {

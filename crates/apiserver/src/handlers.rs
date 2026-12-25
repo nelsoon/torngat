@@ -153,16 +153,6 @@ pub(crate) async fn in_own_task<T: Send + 'static>(
 
 // ---------- instances ----------
 
-/// Client-writable part of an instance: everything else is server-set and ignored if sent.
-#[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "describe", schemars(inline))]
-pub struct InstanceInput {
-    #[serde(default)]
-    labels: BTreeMap<String, String>,
-    spec: InstanceSpec,
-}
-
 #[derive(Debug, Deserialize)]
 #[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct CreateQuery {
@@ -481,14 +471,18 @@ pub(crate) async fn page(
     Ok((rows, next_page_token))
 }
 
-/// Client-writable fields for update. `etag`, if given, must match (AIP-154).
-#[derive(Debug, Deserialize)]
-#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "describe", schemars(inline))]
-pub struct InstanceUpdate {
-    etag: Option<Etag>,
-    labels: Option<BTreeMap<String, String>>,
-    spec: Option<InstanceSpec>,
+/// The key that the page token `token` of a list across projects names: the last one before the page,
+/// without its keyspace, as its name alone does not say its project ([`token_of`]).
+pub(crate) fn key_of_token(prefix: &Prefix, token: &str) -> Result<Key, ApiError> {
+    let keyspace = prefix.as_str().split('/').next().unwrap_or_default();
+    let key = Key::new(keyspace, token.split('/')).ok();
+    key.filter(|k| k.has_prefix(prefix))
+        .ok_or_else(|| invalid("invalid page_token"))
+}
+
+/// The page token to go on after `last` ([`key_of_token`]).
+pub(crate) fn token_of(last: &Key) -> Option<String> {
+    Some(last.as_str().split_once('/')?.1.to_owned())
 }
 
 pub async fn update_instance(

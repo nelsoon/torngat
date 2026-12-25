@@ -11,9 +11,19 @@ pub const OPERATOR: &str = "Torngat operator API";
 pub const ADMIN_KEY: &str = "The key of an administrator, proved by the client's certificate in \
     the TLS handshake.";
 
-/// Of a call that asks no permission, but only who signed in.
-pub const SIGNED_IN: &str = "Asks no permission: for people who are signed in, and for an \
-    administrator's key.";
+pub const PROVIDER_TOKEN: &str = "The token that an identity provider of the organization gave to a \
+    person. Not in use yet: no server takes one.";
+pub const SESSION: &str = "The session of a person who signed in, as its token was given when it was \
+    made. For the calls of the person's own organization alone. Not in use yet: no server takes \
+    one.";
+/// Of a call that asks no permission, whoever the caller is.
+pub const SIGNED_IN: &str = "Asks no permission: for every caller who is known.";
+/// Of the one that gives a session.
+pub const EXCHANGE: &str = "Asks no permission: for people of this organization, with a token of \
+    their identity provider. An administrator's key needs no session.";
+/// Of those about the caller's own session.
+pub const OWN_SESSION: &str = "Asks no permission: about the session that the request is made with. \
+    An administrator's key has none.";
 /// Of one that also asks that they belong to the organization in the path.
 pub const BELONGS: &str = "Asks no permission: for people who are signed in to this organization, \
     whatever their roles, and for an administrator's key.";
@@ -26,7 +36,11 @@ pub const KEY_ALONE: &str = "Only an administrator's key can make this call: any
 pub const MERGE_PATCH: &str = "A JSON merge patch (RFC 7396): what is sent changes, the rest \
     stays. An object is merged field by field, a list is replaced whole. `null` clears a field \
     that can be without a value, and is refused for any other. A field that is not known is \
-    refused. The same body is taken as `application/json` too.";
+    refused. What only the platform sets may be sent as it was read. The same body is taken as \
+    `application/json` too.";
+/// Of `metadata` and `status` in it.
+pub const AS_READ: &str = "Set by the platform. May be sent as it was read: it changes nothing, and \
+    the change is refused if the object has another value now.";
 /// Of the labels in it.
 pub const LABELS: &str = "Merged by key: `null` takes that label away. `null` in place of them all \
     takes every label away.";
@@ -41,8 +55,15 @@ pub const RETRY_AFTER: &str = "Seconds to wait before the request is sent again.
     was done.";
 pub const LOCATION: &str = "Where to send the same request.";
 
-/// What a parameter is, by its name; one name says the same in every path and query.
+/// What a parameter is, by its name, which says the same in every path and query; or, before that, by
+/// the part of the path before it and its name, where two paths mean another thing by one.
 pub const PARAMETERS: &[(&str, &str)] = &[
+    ("account", "The service account's name."),
+    (
+        "all",
+        "`true`: all the tags are taken off, also those that cannot be read. In place of `key_uid`, \
+         and only with an administrator's key.",
+    ),
     ("binding", "The role binding's id: its `metadata.uid`."),
     (
         "bytes",
@@ -53,6 +74,7 @@ pub const PARAMETERS: &[(&str, &str)] = &[
         "`leader`: a read is answered from the newest state, never from a copy that may be some \
          seconds old.",
     ),
+    ("deny_rule_id", "The name of the new deny rule."),
     (
         "etag",
         "The object's `metadata.etag` as it was read: refused if the object has changed since.",
@@ -71,6 +93,11 @@ pub const PARAMETERS: &[(&str, &str)] = &[
     ("image_id", "The name of the new image."),
     ("instance", "The instance's name."),
     ("instance_id", "The name of the new instance."),
+    (
+        "key_uid",
+        "The `key_uid` of the tag to take off, for one whose key has no name any more.",
+    ),
+    ("keys/{key}", "The name of the service account's key."),
     (
         "min_revision",
         "A state at least as new as this one is read: an etag that the server gave, without its \
@@ -123,16 +150,22 @@ pub const PARAMETERS: &[(&str, &str)] = &[
         "role_owner",
         "With `role`, whose role is meant: if absent, the predefined one of that name.",
     ),
+    ("rule", "The deny rule's name."),
+    ("service_account_id", "The name of the new service account."),
     (
         "state",
-        "`running`, also if absent: the removals that are not over. `ended`: those that are.",
+        "Of role removals: `running`, also if absent, those that are not over; `ended`, those that \
+         are. Of freezes: `in_force`, also if absent; `lifted`, those of before.",
     ),
     ("storage_pool_id", "The name of the new storage pool."),
+    ("tagBindings/{key}", "The name of the tag's key."),
+    ("tagKeys/{key}", "The tag key's name."),
     ("type", "The volume type's name."),
     (
         "uid",
         "The object's `metadata.uid`: another object of the same name is not meant.",
     ),
+    ("value", "The tag value's name."),
     ("volume", "The volume's name."),
     ("volume_id", "The name of the new volume."),
     ("volume_type_id", "The name of the new volume type."),

@@ -95,6 +95,10 @@ pub trait Answered {
     #[cfg(feature = "describe")]
     const SCHEMA: Option<crate::describe::Write> = None;
 
+    /// The status of the answer.
+    #[cfg(feature = "describe")]
+    const STATUS: &'static str = "200";
+
     /// The type that is sent as JSON, by its full name; [`BYTES`] for another form.
     fn holds() -> &'static str;
 }
@@ -161,6 +165,8 @@ impl<T: Answered> Answered for Result<T, ApiError> {
     const FORM: Form = T::FORM;
     #[cfg(feature = "describe")]
     const SCHEMA: Option<crate::describe::Write> = T::SCHEMA;
+    #[cfg(feature = "describe")]
+    const STATUS: &'static str = T::STATUS;
 
     fn holds() -> &'static str {
         T::holds()

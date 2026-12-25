@@ -221,14 +221,20 @@ pub struct Freeze {
     /// Its later changes, the first one first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub changes: Vec<FreezeChange>,
-    /// For a change of it ([`ChangeFreeze::etag`]). Absent once it is lifted.
+    /// For a change of it. Absent once it is lifted.
+    ///
+    /// [`ChangeFreeze::etag`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub etag: Option<Etag>,
     /// Absent while it is in force.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lifted: Option<Lifted>,
+    /// What the freeze does, in words.
+    ///
     /// [`FreezeTerms::enforced`].
     pub enforced: Vec<String>,
+    /// What the freeze does not refuse yet, in words.
+    ///
     /// [`NOT_ENFORCED_YET`].
     pub not_enforced_yet: Vec<String>,
     /// Where its instances are. Not in a list.
@@ -283,8 +289,9 @@ pub struct Lifted {
 }
 
 /// The instances under a freeze, as their nodes last reported them. A node cut off from the
-/// controllers, or with an agent of an earlier version, keeps running them and reports nothing: only
-/// `not_reported_stopped` says that it may.
+/// controllers keeps running them and reports nothing: only `not_reported_stopped` says that it may.
+///
+/// So does one with an agent of an earlier version.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FrozenInstances {

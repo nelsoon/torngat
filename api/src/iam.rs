@@ -834,7 +834,7 @@ pub struct ServiceAccountMeta {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ServiceAccountSpec {
-    /// None of its keys works while it is set.
+    /// While it is set, its keys do not work.
     #[serde(default)]
     pub disabled: bool,
 }

@@ -16,19 +16,22 @@ use std::marker::PhantomData;
 
 use axum::http::StatusCode;
 use schemars::generate::Contract;
-use schemars::{JsonSchema, Schema, SchemaGenerator};
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde_json::{Map, Value, json};
 use torngat_api::describe as texts;
 use torngat_api::error::ErrorBody;
+use torngat_api::iam::RoleName;
 use torngat_api::read::ReadParams;
 use torngat_api::{Etag, Name, Operation};
 use torngat_iam::{Class, Permission};
 
+use self::ids::SHARED;
 use crate::ApiError;
-use crate::platform::nodes::NodeUpdateBody;
-use crate::routes::{Access, Call, ScopeFrom, Side, Table, Verb};
-use crate::shape::{BYTES, Form};
+use crate::merge::{Flat, Input, Only, Tagged, Update};
+use crate::routes::{Access, Call, Credential, ScopeFrom, Side, Table, Verb};
+use crate::shape::{BYTES, Form, MERGE_PATCH};
 
+mod ids;
 #[cfg(all(test, feature = "test-util"))]
 mod tests;
 
@@ -42,53 +45,194 @@ pub struct Schemas {
     pub query: Option<Write>,
     pub body: Option<Write>,
     pub answer: Option<Write>,
+    /// The status of the answer.
+    pub status: &'static str,
 }
 
-/// A spec that [`crate::crud`] reads: refused with a field that is not the type's, or with a `null`
-/// that the type itself would leave out.
-#[derive(Debug)]
-pub struct Strict<S>(PhantomData<S>);
+/// A generator of the schemas of what is sent, or of what is answered, that names them at `path`.
+fn writes(contract: Contract, path: &str) -> SchemaGenerator {
+    let settings = torngat_api::schema::generator().settings().clone();
+    let path = path.trim_matches(['#', '/']);
+    let settings = settings.with(|s| {
+        s.contract = contract;
+        s.definitions_path = format!("/{path}").into();
+    });
+    settings.into_generator()
+}
 
-impl<S: JsonSchema> JsonSchema for Strict<S> {
-    fn schema_name() -> Cow<'static, str> {
-        S::schema_name()
+/// Of what [`crate::merge`] reads as a `T`, the schema is that of `T`: that it refuses a field that is
+/// not known is said of all that is sent ([`closed`]).
+macro_rules! as_its_type {
+    ($($reader:ident)+) => { $(
+        impl<T: JsonSchema> JsonSchema for $reader<T> {
+            fn inline_schema() -> bool {
+                T::inline_schema()
+            }
+
+            fn schema_name() -> Cow<'static, str> {
+                T::schema_name()
+            }
+
+            fn schema_id() -> Cow<'static, str> {
+                T::schema_id()
+            }
+
+            fn json_schema(g: &mut SchemaGenerator) -> Schema {
+                T::json_schema(g)
+            }
+        }
+    )+ };
+}
+
+as_its_type!(Only Tagged);
+
+/// What only the server sets is refused in a create, so it is not told.
+impl<S: JsonSchema> JsonSchema for Input<S> {
+    fn inline_schema() -> bool {
+        true
     }
 
-    fn schema_id() -> Cow<'static, str> {
-        format!("Strict<{}>", S::schema_id()).into()
+    fn schema_name() -> Cow<'static, str> {
+        "Input".into()
     }
 
     fn json_schema(g: &mut SchemaGenerator) -> Schema {
-        let answered = g
-            .settings()
-            .clone()
-            .with(|s| s.contract = Contract::Serialize);
-        let written = S::json_schema(&mut answered.into_generator()).to_value();
-        let mut read = S::json_schema(g).to_value();
-        close(&mut read, &written);
-        read.try_into().unwrap_or_default()
+        json_schema!({
+            "type": "object",
+            "properties": {
+                "labels": {"type": "object", "additionalProperties": {"type": "string"}},
+                "spec": g.subschema_for::<S>(),
+            },
+            "required": ["spec"],
+        })
     }
 }
 
-/// Makes `read`, an object or the kinds of one, take what [`Strict`] does; `written` is the same as
-/// the type writes it.
-fn close(read: &mut Value, written: &Value) {
-    if let Some(kinds) = read.get_mut("oneOf").and_then(Value::as_array_mut) {
-        for (kind, written) in kinds
-            .iter_mut()
-            .zip(written["oneOf"].as_array().into_iter().flatten())
-        {
-            close(kind, written);
+/// What may be changed, and the rest of the object as it is answered: that is compared, so a client
+/// may send it as it read it.
+impl<U: JsonSchema, V: JsonSchema> JsonSchema for Flat<U, V> {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        "Flat".into()
+    }
+
+    fn json_schema(g: &mut SchemaGenerator) -> Schema {
+        let mut change = U::json_schema(g).to_value();
+        // The types that the object names are in the document already: the change answers it.
+        let mut read = V::json_schema(&mut writes(Contract::Serialize, SCHEMAS)).to_value();
+        open(&mut read);
+        let own = change.get_mut("properties").and_then(Value::as_object_mut);
+        let read = read.get_mut("properties").and_then(Value::as_object_mut);
+        for (own, read) in own.into_iter().zip(read) {
+            for (name, mut field) in std::mem::take(read) {
+                if !own.contains_key(&name) {
+                    field["readOnly"] = true.into();
+                    own.insert(name, field);
+                }
+            }
         }
+        change.try_into().unwrap_or_default()
+    }
+}
+
+/// Makes the schema of what is sent, every object in it too, refuse a field that is not known: each
+/// reader does, those of [`crate::merge`] at every depth and any other type by itself
+/// (`every_body_is_described_closed`).
+fn closed(schema: &mut Value) {
+    // What may be sent as it was read is compared, not read.
+    if schema["readOnly"] == true {
         return;
     }
-    read["additionalProperties"] = false.into();
-    let always = written["required"].as_array().cloned().unwrap_or_default();
-    let fields = read.get_mut("properties").and_then(Value::as_object_mut);
-    for (name, field) in fields.into_iter().flatten() {
-        if !always.iter().any(|a| a == name) {
-            never_null(field);
+    if schema["properties"].is_object() && schema["additionalProperties"].is_null() {
+        schema["additionalProperties"] = false.into();
+    }
+    within(schema).for_each(closed);
+}
+
+/// As [`crate::merge`] reads it. What only the server sets may be sent as it was read.
+impl<S: JsonSchema> JsonSchema for Update<S> {
+    fn inline_schema() -> bool {
+        true
+    }
+
+    fn schema_name() -> Cow<'static, str> {
+        "Update".into()
+    }
+
+    fn json_schema(g: &mut SchemaGenerator) -> Schema {
+        let as_read = json!({
+            "type": "object",
+            "readOnly": true,
+            "description": texts::AS_READ,
+        });
+        json_schema!({
+            "type": "object",
+            "properties": {
+                "metadata": as_read,
+                "status": as_read,
+                "etag": g.subschema_for::<Option<Etag>>(),
+                "labels": {
+                    "type": ["object", "null"],
+                    "additionalProperties": {"type": ["string", "null"]},
+                    "description": texts::LABELS,
+                },
+                "spec": g.subschema_for::<Patch<S>>(),
+            },
+        })
+    }
+}
+
+/// What a change may have of a spec.
+#[derive(Debug)]
+pub struct Patch<S>(PhantomData<S>);
+
+impl<S: JsonSchema> JsonSchema for Patch<S> {
+    fn schema_name() -> Cow<'static, str> {
+        format!("{}Patch", S::schema_name()).into()
+    }
+
+    fn json_schema(g: &mut SchemaGenerator) -> Schema {
+        let mut patch = S::json_schema(g).to_value();
+        changed(&mut patch, g.definitions(), true);
+        patch.try_into().unwrap_or_default()
+    }
+}
+
+/// Makes `schema` that of a change of it: no field is needed in an object that is `merged`, and
+/// one that is not known is refused at every depth. A list is replaced whole, so what is in it is
+/// not merged. The objects of `named` are written out, as they are not themselves in a change.
+fn changed(schema: &mut Value, named: &Map<String, Value>, merged: bool) {
+    let object = |s: &Value| s["type"] == "object";
+    let of = schema["$ref"].as_str().and_then(|to| to.rsplit('/').next());
+    if let Some(of) = of.and_then(|of| named.get(of))
+        && (object(of) || list(of, "oneOf").iter().any(object))
+    {
+        let about = schema.get("description").cloned();
+        *schema = of.clone();
+        if let Some(about) = about {
+            schema["description"] = about;
         }
+    }
+    let kinds = list(schema, "oneOf");
+    // A choice without its fields is any of them.
+    if merged && kinds.iter().any(object) {
+        without(schema, "oneOf");
+        schema["anyOf"] = kinds.into();
+    }
+    if merged {
+        without(schema, "required");
+    }
+    if schema["properties"].is_object() {
+        schema["additionalProperties"] = false.into();
+    }
+    let in_a_list = schema.get_mut("items").map(Value::take);
+    within(schema).for_each(|s| changed(s, named, merged));
+    if let Some(mut item) = in_a_list {
+        changed(&mut item, named, false);
+        schema["items"] = item;
     }
 }
 
@@ -165,6 +309,16 @@ pub fn document(table: &Table, side: Side) -> Result<Value, String> {
             "responses": refusals?,
             "securitySchemes": {
                 "adminKey": {"type": "mutualTLS", "description": texts::ADMIN_KEY},
+                "providerToken": {
+                    "type": "http",
+                    "scheme": "bearer",
+                    "description": texts::PROVIDER_TOKEN,
+                },
+                "session": {
+                    "type": "http",
+                    "scheme": "bearer",
+                    "description": texts::SESSION,
+                },
             },
         },
     });
@@ -181,18 +335,9 @@ struct Writer {
 
 impl Writer {
     fn new() -> Self {
-        let of = |contract, path: &str| {
-            let settings = torngat_api::schema::generator().settings().clone();
-            let path = path.trim_matches(['#', '/']);
-            let settings = settings.with(|s| {
-                s.contract = contract;
-                s.definitions_path = format!("/{path}").into();
-            });
-            settings.into_generator()
-        };
         Self {
-            sent: of(Contract::Deserialize, SENT),
-            answered: of(Contract::Serialize, SCHEMAS),
+            sent: writes(Contract::Deserialize, SENT),
+            answered: writes(Contract::Serialize, SCHEMAS),
         }
     }
 
@@ -200,7 +345,8 @@ impl Writer {
     fn finish(mut self, document: &mut Value) -> Result<(), String> {
         let mut all = self.answered.take_definitions(true);
         all.values_mut().for_each(open);
-        let sent = self.sent.take_definitions(true);
+        let mut sent = self.sent.take_definitions(true);
+        sent.values_mut().for_each(closed);
         let own = differ(&sent, &all);
         let name = |name: &str| {
             let suffix = if own.contains(name) { "Input" } else { "" };
@@ -296,6 +442,11 @@ fn differ(sent: &Map<String, Value>, answered: &Map<String, Value>) -> BTreeSet<
     }
 }
 
+/// The alternatives under `keyword`; none where it has none.
+fn list(schema: &Value, keyword: &str) -> Vec<Value> {
+    schema[keyword].as_array().cloned().unwrap_or_default()
+}
+
 /// Every schema directly in `schema`: of a field, an item, an alternative.
 fn within(schema: &mut Value) -> impl Iterator<Item = &mut Value> {
     let fields = schema.as_object_mut().into_iter().flatten();
@@ -315,7 +466,6 @@ fn open(schema: &mut Value) {
     if schema["additionalProperties"] == false {
         without(schema, "additionalProperties");
     }
-    let list = |s: &Value, keyword: &str| s[keyword].as_array().cloned().unwrap_or_default();
     let one_of = list(schema, "oneOf");
     let values = |s: &Value| s["enum"].is_array() || s["const"].is_string();
     if schema["enum"].is_array() || (!one_of.is_empty() && one_of.iter().all(values)) {
@@ -379,37 +529,40 @@ fn refused(code: StatusCode, writer: &mut Writer) -> Result<Value, String> {
     Ok(answer)
 }
 
-/// The methods of the calls that share a permission or need none, by how their paths end. Every
-/// other call is named after its permission.
-const SHARED: [(&str, &str); 7] = [
-    ("/upload", "getUpload"),
-    ("/upload/parts/{part}", "uploadPart"),
-    ("/upload:finish", "finishUpload"),
-    ("/placement/images", "listImages"),
-    ("/placement/instances", "listInstances"),
-    ("/placement/volumes", "listVolumes"),
-    ("/version", "version.get"),
-];
+/// The permission that a call asks, if it asks one.
+fn permission(call: &Call) -> Option<Permission> {
+    match call.access {
+        Access::Needs(needs) => Some(needs.permission),
+        Access::AnyCaller | Access::SignedIn { .. } | Access::Exchange | Access::Session => None,
+    }
+}
 
 /// The operation's id: its permission's name, unless other calls ask for the same one.
-fn id(table: &Table, call: &Call) -> Result<String, String> {
-    let calls = table.calls().iter();
-    let same = calls.filter(|c| c.permission == call.permission).count();
-    if let Some(p) = call.permission
-        && same == 1
+fn id(table: &Table, call: &Call) -> Result<&'static str, String> {
+    let asked = permission(call);
+    let same = table.calls().iter().filter(|c| permission(c) == asked);
+    if let Some(p) = asked
+        && same.count() == 1
     {
-        return Ok(p.name().to_owned());
+        return Ok(p.name());
     }
-    let path = format!("{}{}", call.path, call.suffix);
-    let method = SHARED.iter().find(|(end, _)| path.ends_with(end));
-    let (_, method) = method.ok_or("shares its permission, and has no name in `SHARED`")?;
-    let of = call.permission.and_then(|p| p.name().rsplit_once('.'));
-    Ok(of.map_or_else(|| (*method).to_owned(), |(of, _)| format!("{of}.{method}")))
+    let name = format!("{} {}{}", call.verb.method(), call.path, call.suffix);
+    let shared = SHARED.iter().find(|(call, _)| *call == name);
+    let (_, id) = shared.ok_or("shares its permission, and has no name in `SHARED`")?;
+    Ok(id)
+}
+
+fn scope(of: ScopeFrom) -> &'static str {
+    match of {
+        ScopeFrom::Platform => "platform",
+        ScopeFrom::Organization => "organization",
+        ScopeFrom::Folder => "folder",
+        ScopeFrom::Project => "project",
+        ScopeFrom::Operation => "operation",
+    }
 }
 
 fn operation(table: &Table, call: &Call, writer: &mut Writer) -> Result<Value, String> {
-    let route = table.find(&call.verb.method(), call.path);
-    let route = route.ok_or("is not in the table")?;
     let mut responses = Map::new();
     for code in refusals() {
         let to = format!("#/components/responses/{}", refusal(code));
@@ -422,23 +575,32 @@ fn operation(table: &Table, call: &Call, writer: &mut Writer) -> Result<Value, S
         "operationId": id(table, call)?,
         "parameters": parameters(call, &mut writer.sent)?,
         "responses": responses,
-        "security": [{"adminKey": []}],
+        "security": security(call),
     });
     if let Some(body) = body(call, &mut writer.sent) {
         operation["requestBody"] = body;
     }
-    match route.access {
+    match call.access {
         Access::AnyCaller => operation["x-torngat-access"] = "any-caller".into(),
-        Access::Needs(needs) => {
-            operation["x-torngat-permission"] = call.permission.map(|p| p.name()).into();
-            operation["x-torngat-scope"] = match needs.scope {
-                ScopeFrom::Platform => "platform",
-                ScopeFrom::Organization => "organization",
-                ScopeFrom::Folder => "folder",
-                ScopeFrom::Project => "project",
-                ScopeFrom::Operation => "operation",
+        Access::SignedIn { scope: on } => {
+            operation["x-torngat-access"] = "signed-in".into();
+            operation["description"] = match on {
+                Some(on) => {
+                    operation["x-torngat-scope"] = scope(on).into();
+                    texts::BELONGS
+                }
+                None => texts::SIGNED_IN,
             }
             .into();
+        }
+        Access::Exchange | Access::Session => {
+            let (access, text) = match call.access {
+                Access::Exchange => ("provider-token", texts::EXCHANGE),
+                _ => ("own-session", texts::OWN_SESSION),
+            };
+            operation["x-torngat-access"] = access.into();
+            operation["x-torngat-scope"] = scope(ScopeFrom::Organization).into();
+            operation["description"] = text.into();
         }
         Access::Needs(needs) => {
             operation["x-torngat-permission"] = needs.permission.name().into();
@@ -459,6 +621,16 @@ fn operation(table: &Table, call: &Call, writer: &mut Writer) -> Result<Value, S
     Ok(operation)
 }
 
+/// What a caller proves who they are with: one of these.
+fn security(call: &Call) -> Value {
+    match (call.access, call.access.credential()) {
+        (Access::Exchange, _) => json!([{"providerToken": []}]),
+        (Access::Session, _) => json!([{"session": []}]),
+        (_, Credential::TenantOrAdministrator) => json!([{"adminKey": []}, {"session": []}]),
+        (_, Credential::Administrator) => json!([{"adminKey": []}]),
+    }
+}
+
 /// Those of the path, of the call's query, and on a read those that every read takes.
 fn parameters(call: &Call, g: &mut SchemaGenerator) -> Result<Vec<Value>, String> {
     let mut all: Vec<_> = path_parameters(call.path, g).collect();
@@ -469,14 +641,28 @@ fn parameters(call: &Call, g: &mut SchemaGenerator) -> Result<Vec<Value>, String
         all.extend(query_parameters(ReadParams::json_schema, g));
     }
     for p in &mut all {
-        let text = texts::PARAMETERS
-            .iter()
-            .find(|(name, _)| p["name"] == *name);
-        let (_, text) =
+        let text = parameter_text(call.path, p);
+        let text =
             text.ok_or_else(|| format!("{} has no text in torngat_api::describe", p["name"]))?;
-        p["description"] = (*text).into();
+        p["description"] = text.into();
     }
     Ok(all)
+}
+
+/// By its place in the path where that says more than its name ([`texts::PARAMETERS`]).
+fn parameter_text(path: &str, p: &Value) -> Option<&'static str> {
+    let name = p["name"].as_str()?;
+    let text = |of: &str| {
+        let mut all = texts::PARAMETERS.iter();
+        all.find(|(n, _)| *n == of).map(|(_, text)| *text)
+    };
+    let segments: Vec<_> = path.split('/').collect();
+    let own = format!("{{{name}}}");
+    let mut placed = segments
+        .windows(2)
+        .filter(|w| p["in"] == "path" && w[1] == own);
+    let placed = placed.find_map(|w| text(&w.join("/")));
+    placed.or_else(|| text(name))
 }
 
 /// The `{name}` segments of a path, in order.
@@ -489,7 +675,9 @@ fn path_parameters(path: &str, g: &mut SchemaGenerator) -> impl Iterator<Item = 
                 "minimum": 1,
                 "maximum": torngat_uploads::MAX_PARTS,
             }),
-            "id" => json!({"type": "string"}),
+            // One that cannot be read may have any id.
+            "id" | "binding" => json!({"type": "string"}),
+            "role" => g.subschema_for::<RoleName>().to_value(),
             _ => g.subschema_for::<Name>().to_value(),
         };
         json!({"name": name, "in": "path", "required": true, "schema": schema})
@@ -551,12 +739,19 @@ fn body(call: &Call, g: &mut SchemaGenerator) -> Option<Value> {
         }));
     };
     let mut schema = here(write, g);
-    if !name.starts_with("torngat_api::") {
+    closed(&mut schema);
+    let media = call.shape.media?;
+    let change = media == MERGE_PATCH;
+    // The texts of a change are those of `torngat_api` ([`Update`]).
+    if !change && !name.starts_with("torngat_api::") {
         without_texts(&mut schema);
     }
-    let mut body = json!({"required": true, "content": {"application/json": {"schema": schema}}});
-    if name == std::any::type_name::<NodeUpdateBody>() {
-        body["description"] = texts::NODE_UPDATE.into();
+    let mut body = json!({
+        "required": !call.shape.may_be_empty,
+        "content": {media: {"schema": schema}},
+    });
+    if change {
+        body["description"] = texts::MERGE_PATCH.into();
     }
     Some(body)
 }
@@ -574,13 +769,13 @@ fn answer(call: &Call, writer: &mut Writer) -> (&'static str, Value) {
         (Form::Json, Some(write)) => {
             let content = json!({"application/json": {"schema": write(&mut writer.answered)}});
             (
-                "200",
+                call.shape.schemas.status,
                 json!({"description": texts::DONE, "content": content}),
             )
         }
         (Form::Json | Form::Bytes, _) => {
             let mut answer = json!({"description": texts::DATA, "content": {BYTES: {}}});
-            if call.permission == Some(torngat_iam::Permission::PlatformBackupDownload) {
+            if permission(call) == Some(Permission::PlatformBackupDownload) {
                 let header = json!({"description": texts::DIGEST, "schema": {"type": "string"}});
                 answer["headers"] = json!({"Repr-Digest": header});
             }

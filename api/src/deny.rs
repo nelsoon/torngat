@@ -53,7 +53,7 @@ pub enum DenyRuleError {
 }
 
 /// Who a rule is about, or lets through. `all` means the organization's own callers: never an
-/// administrator's key, nor the platform's operators.
+/// administrator's key, nor the people of the platform.
 ///
 /// Of a user or a group the provider's uid and the identifier count, of a service account its uid:
 /// one deleted and made again under its name is another, which the rule does not name.
@@ -61,7 +61,8 @@ pub enum DenyRuleError {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DenyPrincipal {
-    /// Braces, as serde lets a variant without them take any field.
+    // Braces, as serde lets a variant without them take any field.
+    /// Every caller of the organization.
     All {},
     /// Every person, of any provider of the organization.
     Users {},
@@ -169,12 +170,15 @@ impl NewDenyRuleSpec {
 }
 
 /// What the server says of a deny rule beside what was asked. Of one that cannot be used
-/// ([`DenyRuleState::Unreadable`]) only the name and the etag are there.
+/// (`unreadable`) only the name and the etag are there.
+///
+/// [`DenyRuleState::Unreadable`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DenyRuleMeta {
-    /// In paths too, and in the refusals it makes. Not always a [`crate::Name`], when it is no rule
-    /// that this server made.
+    /// In paths too, and in the refusals it makes.
+    ///
+    /// Not always a [`crate::Name`], when it is no rule that this server made.
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uid: Option<Uuid>,
@@ -183,7 +187,7 @@ pub struct DenyRuleMeta {
     /// The organization, or a project of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<Node>,
-    /// The uid the node had when the rule was made.
+    /// The uid that the organization or the project had when the rule was made.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_uid: Option<Uuid>,
     #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]

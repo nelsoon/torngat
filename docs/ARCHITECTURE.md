@@ -91,7 +91,7 @@ token: only a page without one is the last.
 
 **The API's description** (#562; `api/openapi/`): OpenAPI 3.1, one document for the customers' API
 and one for the operators', each with its side's routes and only the types they reach.
-`crates/apiserver/src/describe.rs` makes them from the route table (path, permission, scope, the
+`crates/apiserver/src/describe.rs` makes them from the route table (path, who may call, scope, the
 types a handler takes and answers) and the errors' table, with the feature `describe`, which no release
 build has; a test compares them with the committed files. What is sent is described as strictly as
 the server reads it, what is answered open: a later release may add a field, a value or a kind. A

@@ -1190,7 +1190,9 @@ async fn role_bindings_are_read_beside_the_most_accounts() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A recorded key is no credential yet: who presents it is refused as with one that nobody knows.
+/// A recorded key is no credential yet: who presents it is refused as with one that nobody knows. The
+/// first gate that takes one takes "Not in use yet" out of the API's description too
+/// (`ServiceAccountKey` and `CreateServiceAccountKeyRequest` in `api/src/iam.rs`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_recorded_account_key_opens_nothing_yet() {
     let e = Env::new().await;
