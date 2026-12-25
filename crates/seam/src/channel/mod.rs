@@ -1,11 +1,14 @@
 //! The local channel between the program that serves customers and the node-facing one (#571 AS-4;
-//! `console.proto`), over Unix sockets bound as the seam's are ([`crate::server::Socket`]).
+//! `console.proto`), over two Unix sockets bound as the seam's are ([`crate::server::Socket`]).
 //! Only tests run it: the customers' program that uses it is not built yet.
 //!
 //! - **Consoles** ([`consoles`]): the node-facing program serves them, on [`CONSOLE_SOCKET`], to
 //!   the customers' program. The server is told an instance's names and nothing of its node: what
 //!   it serves ([`consoles::Consoles`]) reads the records itself. A session ends on both sides when
 //!   either ends it, stops or is gone.
+//! - **Finished uploads** ([`uploads`]): an API program serves its own, on [`UPLOADS_SOCKET`], to
+//!   the node-facing one, whose reader goes on at its offset after a break and never gives a part
+//!   of a file as the whole.
 //!
 //! Both sides check the other: the server admits one user, by the kernel's credentials
 //! (`Socket::admit`); the client connects only to a socket of the user it was told, of the
@@ -16,6 +19,7 @@
 //! nobody reads does not stop the others.
 
 pub mod consoles;
+pub mod uploads;
 
 #[cfg(test)]
 mod tests;
@@ -40,6 +44,9 @@ use crate::server::SOCKET_MODE;
 
 /// The consoles' socket in its directory (the node-facing program's, of the customers' group).
 pub const CONSOLE_SOCKET: &str = "console.sock";
+
+/// The finished uploads' socket in its directory (an API program's, of the node-facing group).
+pub const UPLOADS_SOCKET: &str = "uploads.sock";
 
 /// What a call names, and how its server says what it speaks.
 const NAMES: Names = Names {

@@ -1,15 +1,20 @@
 //! The node-facing program's side of the local channel (#571 AS-4; `torngat_seam::channel`): the
-//! consoles it serves to the customers' program. Only tests use it: the customers' program is
-//! not built yet, and until then the API's consoles stay in this process (`service.rs`,
-//! `torngatd`'s `serve.rs`).
+//! consoles it serves to the customers' program, and which program it reads a finished upload
+//! from. Only tests use it: the customers' program is not built yet, and until then the API's
+//! consoles and uploads stay in this process (`service.rs`, `torngatd`'s `serve.rs`).
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError};
 
+use tokio::sync::Semaphore;
+use tokio::task::AbortHandle;
 use torngat_api::compute::Instance;
+use torngat_api::image::Image;
 use torngat_api::node::Node;
 use torngat_api::{Name, Scope};
 use torngat_seam::Seam;
 use torngat_seam::channel::consoles::{Answer, InstancePath, Refused, Session};
+use torngat_seam::channel::uploads::{ReadError, Reader, Reading, Recorded};
 use uuid::Uuid;
 
 use crate::links::{LinkError, Links};
@@ -101,6 +106,80 @@ impl torngat_seam::channel::consoles::Consoles for Consoles {
                 output: session.output,
             })
         })
+    }
+}
+
+/// Finished uploads read at once for one node; one more waits for its turn. Of the 8 places of
+/// each program that keeps them, so that one slow node leaves the others most.
+pub const NODE_READS: usize = 2;
+
+/// The programs that keep finished uploads, by whose images they are, and what nodes read of
+/// them. Cheap to clone: clones share the reads under way.
+#[derive(Debug, Clone)]
+pub struct FinishedUploads {
+    customers: Reader,
+    operators: Option<Reader>,
+    reads: Arc<Mutex<Reads>>,
+}
+
+/// The reads under way.
+#[derive(Debug, Default)]
+struct Reads {
+    /// The last read of each image, by its id.
+    images: HashMap<Uuid, AbortHandle>,
+    /// The turns of each node, by its id.
+    nodes: HashMap<Uuid, Arc<Semaphore>>,
+}
+
+impl FinishedUploads {
+    /// `customers`: the customers' program's, the projects' images. `operators`: the operators'
+    /// program's, the platform's images; `None` while no such program keeps them.
+    pub fn new(customers: Reader, operators: Option<Reader>) -> Self {
+        Self {
+            customers,
+            operators,
+            reads: Arc::default(),
+        }
+    }
+
+    /// Reads for the node `node` (its id) the finished upload of `image`, whose record is in
+    /// `scope`, from `offset`; nothing over `most` bytes (the operator's bound). A platform image
+    /// is never asked of the customers' program. Whether the node may read it is checked before
+    /// (`images::may_read_upload`: only the node that imports it), so a newer read of an image
+    /// ends the older. At most [`NODE_READS`] of a node are served at once; one more waits, as a
+    /// node imports all its images at once.
+    pub fn read(
+        &self,
+        node: Uuid,
+        scope: &Scope,
+        image: &Image,
+        offset: u64,
+        most: u64,
+    ) -> Result<Reading, ReadError> {
+        let reader = match scope {
+            Scope::Project { .. } => &self.customers,
+            Scope::Platform | Scope::Organization { .. } => {
+                self.operators.as_ref().ok_or(ReadError::NotThere)?
+            }
+        };
+        let finished = image.status.uploaded.then_some(image.status.download_bytes);
+        let uid = image.metadata.uid;
+        let upload = Recorded {
+            image: uid,
+            size: finished.flatten().ok_or(ReadError::NotThere)?,
+            checksum: image.spec.source.checksum.clone(),
+        };
+        let mut reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
+        reads.images.retain(|_, read| !read.is_finished());
+        // A turn nobody holds or waits for is this map's alone.
+        reads.nodes.retain(|_, turn| Arc::strong_count(turn) > 1);
+        let turn = reads.nodes.entry(node);
+        let turn = turn.or_insert_with(|| Arc::new(Semaphore::new(NODE_READS)));
+        let reading = reader.read_in_turn(upload, offset, most, turn.clone())?;
+        if let Some(older) = reads.images.insert(uid, reading.ender()) {
+            older.abort();
+        }
+        Ok(reading)
     }
 }
 

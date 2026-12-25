@@ -3,14 +3,17 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
+use torngat_api::image::Checksum;
 use torngat_proto::v1::{ConsoleOpened, ConsoleOutput, NodeAnswer, node_answer, node_request};
-use torngat_seam::channel::CONSOLE_SOCKET;
 use torngat_seam::channel::consoles::{Client, Server};
+use torngat_seam::channel::{CONSOLE_SOCKET, UPLOADS_SOCKET, uploads};
 use torngat_seam::testing::ChannelDir;
 use torngat_store::{Precondition, Store};
+use torngat_uploads::Uploads;
 
 use super::*;
 use crate::links::ConsoleSession;
@@ -149,4 +152,153 @@ async fn a_console_is_refused_unless_the_node_holds_the_instance() {
     let _ = stop.send(());
     served.await.unwrap().unwrap();
     store.shutdown().await.unwrap();
+}
+
+/// A program that keeps uploads: its reader, and its directories.
+struct Program {
+    reader: Reader,
+    _dirs: (tempfile::TempDir, ChannelDir),
+}
+
+/// One that keeps `data` finished as the upload of each of `images`.
+async fn program(images: &[Image], data: &[u8]) -> Program {
+    let root = tempfile::TempDir::new().unwrap();
+    let kept = Uploads::new(root.path());
+    for i in images {
+        let (uid, checksum) = (i.metadata.uid, &i.spec.source.checksum);
+        kept.put_part(uid, 1, data).await.unwrap();
+        kept.finish(uid, checksum, u64::MAX).await.unwrap();
+    }
+    let dir = ChannelDir::default();
+    let socket = dir.bind(UPLOADS_SOCKET, None);
+    tokio::spawn(uploads::Server::new(kept).serve(socket, std::future::pending()));
+    Program {
+        reader: Reader::new(&dir.config(UPLOADS_SOCKET)),
+        _dirs: (root, dir),
+    }
+}
+
+/// An image being imported, its upload `data` finished.
+fn image(data: &[u8]) -> Image {
+    serde_json::from_value(json!({
+        "metadata": {"name": "m", "scope": Scope::Platform, "uid": Uuid::now_v7(),
+                     "generation": 1},
+        "spec": {"source": {"checksum": Checksum::Sha256(torngat_pki::hex_sha256(data))},
+                 "volume_type": "t0"},
+        "status": {"phase": "importing", "uploaded": true, "download_bytes": data.len()},
+    }))
+    .unwrap()
+}
+
+fn project() -> Scope {
+    Scope::Project {
+        org: n("acme"),
+        project: n("web"),
+    }
+}
+
+/// What `reading` gives, to its end.
+async fn whole(mut reading: Reading) -> Result<Vec<u8>, ReadError> {
+    let mut got = Vec::new();
+    let soon = Duration::from_secs(10);
+    while let Some(d) = tokio::time::timeout(soon, reading.next())
+        .await
+        .expect("in time")
+    {
+        got.extend(d?);
+    }
+    Ok(got)
+}
+/// E13: a project's image is read from the customers' program, a platform image from the
+/// operators' and never from the customers', which holds here a file under its id too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_platform_image_is_never_read_from_the_customers_socket() {
+    let data = b"an image";
+    let image = image(data);
+    let node = node_uid("n1");
+    let read = async |from: &FinishedUploads, scope: &Scope| {
+        whole(from.read(node, scope, &image, 0, 100)?).await
+    };
+    let holds = program(std::slice::from_ref(&image), data).await;
+    let without = program(&[], data).await;
+    let from = |customers: &Program, operators: Option<&Program>| {
+        FinishedUploads::new(
+            customers.reader.clone(),
+            operators.map(|o| o.reader.clone()),
+        )
+    };
+    let alone = from(&holds, None);
+    assert_eq!(read(&alone, &project()).await.unwrap(), data);
+    let r = read(&alone, &Scope::Platform).await;
+    assert_eq!(r, Err(ReadError::NotThere), "no operators' program");
+    let r = read(&from(&holds, Some(&without)), &Scope::Platform).await;
+    assert_eq!(r, Err(ReadError::NotThere), "asked of the customers'");
+    let from = from(&without, Some(&holds));
+    assert_eq!(read(&from, &Scope::Platform).await.unwrap(), data);
+    assert_eq!(read(&from, &project()).await, Err(ReadError::NotThere));
+
+    // Nor one whose record does not say it is finished, and how large it is.
+    for unfinished in [json!({"uploaded": true}), json!({"download_bytes": 8})] {
+        let mut image = image.clone();
+        let mut status = unfinished;
+        status["phase"] = json!("importing");
+        image.status = serde_json::from_value(status).unwrap();
+        let r = from.read(node, &Scope::Platform, &image, 0, 100);
+        assert_eq!(r.unwrap_err(), ReadError::NotThere);
+    }
+}
+
+/// More than waits between the two programs, so that a read not taken keeps its place.
+fn large() -> Vec<u8> {
+    vec![7; 9 << 20]
+}
+
+/// A node that asks for one image again and again has one place for it: each read ends the one
+/// before, and another node's image is read meanwhile.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_node_that_reads_one_image_twice_has_one_place() {
+    let data = large();
+    let images = [image(&data), image(&data)];
+    let program = program(&images, &data).await;
+    let from = FinishedUploads::new(program.reader.clone(), None);
+    let read = |node, i: &Image| from.read(node_uid(node), &project(), i, 0, u64::MAX);
+    let mut older = read("n1", &images[0]).unwrap();
+    older.next().await.unwrap().unwrap();
+    let mut newer = read("n1", &images[0]).unwrap();
+    assert_eq!(whole(older).await, Err(ReadError::Broken), "it goes on");
+    // With two turns, a third would wait if the older ones kept theirs.
+    for _ in 0..uploads::MAX_STREAMS {
+        newer = read("n1", &images[0]).unwrap();
+        newer.next().await.unwrap().unwrap();
+    }
+    assert!(whole(read("n2", &images[1]).unwrap()).await.unwrap() == data);
+    // The last is untouched by the others' ends.
+    assert_eq!(whole(newer).await.unwrap().len(), data.len() - (1 << 20));
+}
+
+/// A node that takes nothing of many images holds two places of the eight: another's is read at
+/// once. Its own third image waits for its turn, and is not refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_slow_node_leaves_places_for_the_others() {
+    let data = large();
+    let images: Vec<_> = (0..=uploads::MAX_STREAMS).map(|_| image(&data)).collect();
+    let program = program(&images, &data).await;
+    let from = FinishedUploads::new(program.reader.clone(), None);
+    let read = |node, i: &Image| from.read(node_uid(node), &project(), i, 0, u64::MAX);
+    let (other, its) = images.split_first().unwrap();
+    let mut held = Vec::new();
+    for i in &its[..NODE_READS] {
+        let mut r = read("n1", i).unwrap();
+        r.next().await.unwrap().unwrap();
+        held.push(r);
+    }
+    let mut waiting: Vec<_> = its[NODE_READS..]
+        .iter()
+        .map(|i| read("n1", i).unwrap())
+        .collect();
+    assert!(whole(read("n2", other).unwrap()).await.unwrap() == data);
+    let third = tokio::time::timeout(Duration::from_secs(1), waiting[0].next()).await;
+    assert!(third.is_err(), "more than its turns");
+    drop(held);
+    assert!(whole(waiting.swap_remove(0)).await.unwrap() == data);
 }
