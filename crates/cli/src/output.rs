@@ -755,9 +755,9 @@ pub const ORGS: Columns = Columns {
 /// As the organizations': of one organization, so without its name.
 pub const ORG_PROJECTS: Columns = ORGS;
 
-/// What a freeze does not stop yet (`not_enforced_yet` of the API's answer).
-pub const STILL_ALLOWED: &str = "Until a later version refuses it, its people can still change and \
-    delete what is in it: instances, disks and, when an organization is frozen, projects.";
+/// What a freeze leaves to the customer.
+pub const STILL_ALLOWED: &str = "Its people can still read what is in it, and disable an identity \
+    provider; every other change is refused.";
 
 /// Freezes (`torngat freeze list`).
 pub const FREEZES: Columns = Columns {

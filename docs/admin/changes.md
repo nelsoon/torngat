@@ -229,8 +229,9 @@ a project made later under the same name never gets the key of an earlier one. K
 ## Nodes wait to be told what is frozen before they start instances
 
 - You can now freeze an organization or a project, with `torngat freeze`: its instances stop on every node, and
-  start again when the freeze is lifted ([Freeze a customer](organizations.md#freeze-a-customer)). Freeze nothing before
-  every controller and node is updated: an older node keeps running what is frozen.
+  start again when the freeze is lifted, and its people can read but not change
+  ([Freeze a customer](organizations.md#freeze-a-customer)). Freeze nothing before every controller and node is updated: an
+  older node keeps running what is frozen, and an older controller lets it be changed.
 - **Update the controllers first, then the nodes.** The controller now tells each node what is frozen, also when
   nothing is. A node of this version starts no instance until it was told once since its agent started. Under a
   controller of the previous version it is told nothing: what runs keeps running, but an instance that stops, or is new

@@ -3,7 +3,10 @@
 //!
 //! The order never changes: what refuses everyone, the organization's deny rules, the credential's
 //! own ceiling, the built-in rule of the administrator's key, role bindings; whatever none of them
-//! allows is refused. The first and the third are empty in this version.
+//! allows is refused. The first and the third are empty in this version. Last, the operator's freeze
+//! refuses what they allowed, to every caller ([`Outcome::Frozen`]): it is asked after them because
+//! only someone whom it alone refuses is told of it. Anyone else gets the refusal they would get
+//! without it.
 //!
 //! A fact that is missing where it must be or contradicts another is an error ([`Undecided`]),
 //! never an allow and never left out: what was left out could be what refuses. One kind alone is
@@ -31,7 +34,7 @@ use uuid::Uuid;
 use crate::custom::{IMPLIES, Implies, imply};
 use crate::{
     Account, BindingRecord, Catalogue, DenyRule, Formula, MAX_FORMULAS_ASKED, Permission,
-    PersonOwner, Principal, Scope, StoredBinding, StoredDenyRule, Tags,
+    PersonOwner, Principal, Scope, StoredBinding, StoredDenyRule, Tags, UnderFreeze,
 };
 
 /// Who asks, as a decision sees it.
@@ -91,6 +94,8 @@ pub struct Facts {
     pub chain: Vec<NodeFacts>,
     /// The identity providers of the first node of the chain, the organization or the platform.
     pub providers: Vec<Provider>,
+    /// Whether the operator froze a node of the chain, by a record that can be read or not.
+    pub frozen: bool,
     /// Every deny rule stored for that organization, those on its projects and one that does not
     /// decode too. `None`: they were not read, which is not that there are none: nobody they could
     /// be about is allowed anything.
@@ -143,6 +148,9 @@ pub enum Outcome {
         /// refused anyway is not told of them.
         rules: Vec<Name>,
     },
+    /// Refused by a freeze ([`Facts::frozen`]), and by nothing else: the caller may do it again once
+    /// the freeze is lifted.
+    Frozen,
 }
 
 /// What allowed a request. For the server's log, never for an answer: it says where a grant is.
@@ -180,8 +188,9 @@ pub enum Undecided {
     NoAnswer,
 }
 
-/// Whether `who` has `permission` on `scope`. `facts` are not looked at for an administrator's key.
-/// The formulas are asked before, by [`formulas_asked`] alone, which bounds them.
+/// Whether `who` has `permission` on `scope`. Of `facts`, only whether it is frozen is looked at for
+/// an administrator's key. The formulas are asked before, by [`formulas_asked`] alone, which bounds
+/// them.
 pub fn decide(
     catalogue: &Catalogue,
     facts: &Facts,
@@ -355,7 +364,7 @@ pub(crate) fn first_lacking_implied(
         };
         match STEPS.decide(&question) {
             Ok(Outcome::Allow { .. }) => {}
-            Ok(Outcome::Deny { .. }) => return Ok(Some(permission)),
+            Ok(Outcome::Deny { .. } | Outcome::Frozen) => return Ok(Some(permission)),
             // One of the others may be lacking whatever the answer is.
             Err(Undecided::NoAnswer) => is_open = true,
             Err(e) => return Err(e),
@@ -681,10 +690,14 @@ impl Steps {
             Who::Key => Outcome::Allow { by: By::AdminKey },
             Who::User(_) | Who::Account(_) => q.by_binding()?,
         };
-        match outcome {
-            Outcome::Allow { .. } => Ok(q.refused_by(&rules)?.unwrap_or(outcome)),
-            Outcome::Deny { .. } => Ok(outcome),
+        if !matches!(outcome, Outcome::Allow { .. }) {
+            return Ok(outcome);
         }
+        if let Some(refused) = q.refused_by(&rules)? {
+            return Ok(refused);
+        }
+        let stays = !q.facts.frozen || q.permission.under_a_freeze() == UnderFreeze::Stays;
+        Ok(if stays { outcome } else { Outcome::Frozen })
     }
 }
 
@@ -915,6 +928,7 @@ mod tests {
                 uid: provider_uid,
                 disabled: false,
             }],
+            frozen: false,
             rules: Some(Vec::new()),
             now: None,
             answers: BTreeMap::new(),
@@ -1034,6 +1048,7 @@ mod tests {
                 disabled: false,
             }],
             rules: None,
+            frozen: false,
             now: None,
             answers: BTreeMap::new(),
         };
@@ -1056,6 +1071,8 @@ mod tests {
             Ok(match outcome {
                 Outcome::Allow { .. } => None,
                 Outcome::Deny { rules, .. } => Some(rules.len()),
+                // Nothing is frozen here, so no check below expects it.
+                Outcome::Frozen => Some(usize::MAX),
             })
         };
         let (none, freeze) = (Ok(Vec::new()), Ok(vec![rule.rule.as_ref().unwrap()]));

@@ -26,9 +26,7 @@ use crate::deny::{
     DenyPrincipal, DenyRule, DenyRuleMeta, DenyRuleState, DenyRuleStatus, NewDenyRuleSpec,
     PermissionSet,
 };
-use crate::freeze::{
-    ENFORCED, Freeze, FreezeDeletes, FreezeLevel, FrozenInstances, Lifted, NOT_ENFORCED_YET,
-};
+use crate::freeze::{ENFORCED, Freeze, FreezeDeletes, FreezeLevel, FrozenInstances, Lifted};
 use crate::iam::{
     AccountOwner, AccountRef, Identity, Node, NodeKind, NotApplied, Origin, Policy, Principal,
     Role, RoleBinding, RoleBindingMeta, RoleBindingSpec, RoleBindingStatus, RoleName, RoleOwner,
@@ -769,7 +767,7 @@ pub fn freeze() -> Freeze {
             reason: "marker-message".to_owned(),
         }),
         enforced: vec![ENFORCED[0].to_owned()],
-        not_enforced_yet: vec![NOT_ENFORCED_YET[0].to_owned()],
+        not_enforced_yet: vec!["changes".to_owned()],
         instances: Some(FrozenInstances {
             total: MARKER_BYTES,
             not_placed: MARKER_BYTES,

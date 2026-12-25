@@ -219,6 +219,10 @@ pub struct Needs {
     /// too, or its scope would be wrong (`every_route_names_its_permission`). `:renewalToken` and
     /// `:renew` are not: they are on the platform's routes, whose scope has no name.
     pub methods: &'static [(&'static str, Permission)],
+    /// The suffixes of those `methods` that go through on what the operator froze (#552), though a
+    /// freeze refuses their permission, and `""` for the route without a method: they only read, or
+    /// only take access away (`what_passes_a_freeze_known_answer`).
+    pub past_a_freeze: &'static [&'static str],
 }
 
 /// Where a route's scope is in its path.
@@ -261,6 +265,7 @@ impl Access {
             scope,
             permission,
             methods: &[],
+            past_a_freeze: &[],
         })
     }
 
@@ -287,6 +292,18 @@ impl Access {
             Self::Needs(needs) => Self::Needs(Needs { methods, ..needs }),
         }
     }
+
+    /// The same, where a freeze does not refuse the methods `past_a_freeze`
+    /// ([`Needs::past_a_freeze`]).
+    const fn with_past_a_freeze(self, past_a_freeze: &'static [&'static str]) -> Self {
+        match self {
+            Self::AnyCaller | Self::SignedIn { .. } => self,
+            Self::Needs(needs) => Self::Needs(Needs {
+                past_a_freeze,
+                ..needs
+            }),
+        }
+    }
 }
 
 impl Needs {
@@ -294,21 +311,34 @@ impl Needs {
     /// handler gets them) needs, and on what. `None`: the path lacks a parameter its scope is read
     /// from, which no route of the table does (`every_route_names_its_permission`).
     pub(crate) fn of<'a>(&self, params: &'a [(String, String)]) -> Option<(Permission, Scope<'a>)> {
-        // A custom method's suffix is in the last parameter, and no part of the name before it.
-        let method = params.last().and_then(|(_, last)| {
-            let mut methods = self.methods.iter();
-            methods.find_map(|(suffix, p)| Some((last.strip_suffix(suffix)?, *p)))
-        });
+        let method = self.method(params);
         let param = |name: &str| {
             let mut named = params.iter().enumerate();
             let (at, (_, value)) = named.find(|(_, (n, _))| n == name)?;
             match method {
-                Some((cut, _)) if at + 1 == params.len() => Some(cut),
+                Some((cut, ..)) if at + 1 == params.len() => Some(cut),
                 _ => Some(value.as_str()),
             }
         };
         let scope = self.scope.of(param)?;
-        Some((method.map_or(self.permission, |(_, p)| p), scope))
+        Some((method.map_or(self.permission, |(.., p)| p), scope))
+    }
+
+    /// The custom method that a request asks for: the name before its suffix, which is in the last
+    /// parameter, the suffix, and its permission.
+    fn method<'a>(
+        &self,
+        params: &'a [(String, String)],
+    ) -> Option<(&'a str, &'static str, Permission)> {
+        let (_, last) = params.last()?;
+        let mut methods = self.methods.iter();
+        methods.find_map(|(suffix, p)| Some((last.strip_suffix(suffix)?, *suffix, *p)))
+    }
+
+    /// Whether a freeze does not refuse the request ([`Needs::past_a_freeze`]).
+    pub(crate) fn passes_a_freeze(&self, params: &[(String, String)]) -> bool {
+        let suffix = self.method(params).map_or("", |(_, suffix, _)| suffix);
+        self.past_a_freeze.contains(&suffix)
     }
 }
 
@@ -1152,7 +1182,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Get,
         "/v1/orgs/{org}/projects/{project}/images/{image}/upload",
         Upload,
-        project(ComputeImagesUpload),
+        project(ComputeImagesUpload).with_past_a_freeze(&[""]),
         images::get_upload,
     )
     .add(
@@ -1466,10 +1496,12 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Post,
         IDENTITY_PROVIDER,
         Writes,
-        organization(IamProvidersUpdate).with_methods(&[
-            (identity_providers::DISABLE, IamProvidersUpdate),
-            (identity_providers::ENABLE, IamProvidersUpdate),
-        ]),
+        organization(IamProvidersUpdate)
+            .with_methods(&[
+                (identity_providers::DISABLE, IamProvidersUpdate),
+                (identity_providers::ENABLE, IamProvidersUpdate),
+            ])
+            .with_past_a_freeze(&[identity_providers::DISABLE]),
         identity_providers::post_identity_provider,
     )
     .add(
@@ -1839,7 +1871,8 @@ mod tests {
     use torngat_api::iam::RoleName;
     use torngat_api::tenancy::{State, StateKey};
     use torngat_iam::{
-        Catalogue, Facts, NodeFacts, Outcome, Owner, Provider, StoredBinding, User, Who, decide,
+        Catalogue, Facts, NodeFacts, Outcome, Owner, Provider, StoredBinding, UnderFreeze, User,
+        Who, decide,
     };
 
     use super::*;
@@ -2332,6 +2365,59 @@ mod tests {
         assert!(of(Answer::Shown).len() > 25);
     }
 
+    /// What goes through on what the operator froze (#552) against the class of its permission, and
+    /// every change that goes through, written out. One added is something that a frozen customer
+    /// can do from then on, so it is the owner's decision. The rule (Q754): only what takes access
+    /// away and nothing else, but for the taking away of a role. Every read goes through.
+    #[test]
+    fn what_passes_a_freeze_known_answer() {
+        const KNOWN: [&str; 2] = [
+            "GET /v1/orgs/{org}/projects/{project}/images/{image}/upload",
+            "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
+        ];
+        // Of no permission, so no class says it: the gate looks for no freeze there, and each of them
+        // passes. A change that comes here is decided as one of `KNOWN`.
+        const NO_PERMISSION: [&str; 6] = [
+            "GET /v1/version",
+            "GET /v1/roles",
+            "GET /v1/roles/{role}",
+            "GET /v1/orgs/{org}/whoami",
+            "GET /v1/orgs/{org}/roles",
+            "GET /v1/orgs/{org}/roles/{role}",
+        ];
+        let (mut found, mut refused) = (Vec::new(), 0);
+        let mut no_permission = Vec::new();
+        for r in table().routes() {
+            let Access::Needs(needs) = r.access else {
+                no_permission.push(format!("{} {}", r.verb.method(), r.path));
+                continue;
+            };
+            for suffix in needs.past_a_freeze {
+                let listed = suffix.is_empty() || needs.methods.iter().any(|(s, _)| s == suffix);
+                assert!(listed, "{r:?}: {suffix} is no method of it");
+            }
+            if !r.sides().contains(&Side::Tenant) {
+                continue;
+            }
+            let read = r.verb == Verb::Get;
+            let methods = needs.methods.iter().copied();
+            for (suffix, permission) in [("", needs.permission)].into_iter().chain(methods) {
+                let sent = [("last".to_owned(), format!("x{suffix}"))];
+                let stays = permission.under_a_freeze() == UnderFreeze::Stays;
+                let passes = needs.passes_a_freeze(&sent);
+                assert!(!read || stays || passes, "a read refused: {r:?}");
+                if passes || (stays && !read) {
+                    found.push(format!("{} {}{suffix}", r.verb.method(), r.path));
+                } else if !read {
+                    refused += 1;
+                }
+            }
+        }
+        assert_eq!(found, KNOWN);
+        assert_eq!(no_permission, NO_PERMISSION);
+        assert!(refused > 20, "{refused}");
+    }
+
     /// A custom method's suffix is in the path's last parameter, which can be the one its scope is
     /// read from: the scope is the object's, never one named with the suffix, and the permission is
     /// the method's. Only the last parameter is cut, once, and only a method of the route: anything
@@ -2345,6 +2431,7 @@ mod tests {
                 scope,
                 permission: GET,
                 methods: &[(":move", MOVE)],
+                past_a_freeze: &[],
             };
             let params: Vec<_> = path
                 .iter()
@@ -2680,6 +2767,7 @@ GET /v1/orgs/{org}/catalog/networks/{network} tenancy.organizations.get
             Facts {
                 chain,
                 providers,
+                frozen: false,
                 rules: Some(Vec::new()),
                 now: None,
                 answers: Default::default(),

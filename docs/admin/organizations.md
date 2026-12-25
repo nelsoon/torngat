@@ -83,6 +83,8 @@ torngat project create system/tools
 - **It cannot be deleted**, and **no identity provider can be recorded in it**: the people in it are the platform's own.
   Today that is an administrator's key, the only way in: `torngat login` refuses `system`, before it contacts anything.
 - `torngat org list` shows it, and `GET /v1/platform/organizations` too: leave it out of what you bill.
+- A [freeze](#freeze-a-customer) works on it as on a customer: its machines stop, and changes in it are refused to your
+  key too, until you lift it.
 - Customers' machines and yours share the same nodes. Nothing keeps room for yours: when the nodes are full, yours do not
   start either.
 - Do not run there what you need to repair the platform, such as the only copy of its [backups](backup.md): it is not
@@ -107,8 +109,8 @@ torngat org delete acme
 - **Only what is empty is deleted.** The delete of a project in which there is an instance, a volume, an image or a
   network is refused, and says which of them are there; so is the delete of an organization with a project. Delete them
   first, from the inside out. A project's delete never deletes a volume.
-- What is [frozen](#freeze-a-customer) is not deleted while a freeze is on it. A freeze of an organization does not yet
-  stop the delete of its projects.
+- What is [frozen](#freeze-a-customer) is not deleted while a freeze is on it. While an organization is frozen, neither
+  are its projects.
 - A refused delete changes nothing, and does not disturb what runs in the project.
 - With a project go the records of the creates made in it (the request ids, with the names, `spec`s, SSH keys and labels
   that were sent), its operations and the roles given on it. With an organization go the record of its own request id,
@@ -144,8 +146,8 @@ succeeded and that the caller's role went with the project: an `admin` of the or
 
 ## Freeze a customer
 
-A **freeze** stops the instances of a project, or of all projects of an organization, and lets none start until you lift
-it. For a customer that does not pay, or an abuse report, for example. Nothing is deleted: disks, addresses and settings
+A **freeze** stops the instances of a project, or of all projects of an organization, lets none start, and refuses every
+change that the customer asks for, until you lift it. For a customer that does not pay, or an abuse report, for example. Nothing is deleted: disks, addresses and settings
 stay, and a lift gives back what was.
 
 ```sh
@@ -181,10 +183,27 @@ torngat freeze lift acme/web --reason "paid"
   the name of the administrator key. `torngat freeze list --lifted` shows those that were lifted, until the organization
   is deleted: they go with it, and so do your notes. A later version has an activity log that keeps this history.
 
-**What a freeze does not stop yet.** The customer's people can still use the API on what is frozen: change and create
-things in it (a new instance does not start), and **delete** its instances and disks and, when it is the organization that
-is frozen, its projects. A backup of the cluster does not hold the content of disks: if a disk's data must be kept, copy
-it off yourself. A later version refuses these. The answers say the same, in `not_enforced_yet`.
+**What a freeze refuses.** Every create, change and delete in what is frozen, with `403 PERMISSION_DENIED` and your reason.
+That holds for everyone, also for you with an administrator key on the customer's own routes: to delete something of a
+frozen customer, lift the freeze first. No role is given or taken away there either, and the
+limits of a frozen organization are not changed. Someone who must lose access at once
+is stopped at the customer's identity provider, or by disabling the provider.
+
+**A lift starts everything that should run, at once.** To delete one abusive instance, you must lift the freeze first, and the
+instance runs again until your delete stops it: its `power_state` cannot be set to `stopped` while it is frozen. Have the
+delete ready before you lift.
+
+**What a freeze leaves.**
+
+- The customer's people still sign in, read everything, list the freezes, and open the consoles of instances.
+- They can disable an identity provider of their organization, as that only takes access away. They cannot enable it again
+  before the lift.
+- What was asked for before the freeze goes on: a disk or an image that was being deleted is deleted, an image that was
+  being fetched arrives, and so does the delete of a project that had begun when you froze its organization.
+- **An instance that was being deleted is not removed until the lift**, though it is stopped. Then it goes by itself. Its
+  delete's operation still says "waiting for the instance's node to stop it": it is the lift that it waits for.
+- An image's upload that was not finished is kept. After the lift, the customer has a day again to go on with it.
+- A backup of the cluster does not hold the content of disks. If a disk's data must be kept, copy it off yourself.
 
 | Operation | Request |
 |---|---|

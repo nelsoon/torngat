@@ -378,9 +378,9 @@ pub const SCHEDULING_WRITES: List = List {
 /// keys while its listener takes one. No node, no pool, no member, no join token, no other setting,
 /// and not what the creates of organizations asked (`tenancy/requests`). A platform image it reads cut
 /// to what the catalog shows, by a get and a list alone ([`platform_images`]). The operator's freezes
-/// (`holds/orgs`, #552) too: no project is deleted while one is on it. A read off it is refused, so a
-/// customers' route that needs more is seen in its test, and the list is not widened for it without
-/// the owner.
+/// (`holds/orgs`, #552) too: the gate decides with them, and no project is deleted while one is on it.
+/// A read off it is refused, so a customers' route that needs more is seen in its test, and the list
+/// is not widened for it without the owner.
 pub const TENANT_READS: List = List {
     allowed: &[
         "compute/orgs",

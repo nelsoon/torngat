@@ -12,10 +12,14 @@ use crate::Name;
 pub const MAX_REASON_BYTES: usize = 500;
 
 /// What a freeze does now.
-pub const ENFORCED: [&str; 1] = ["nodes are told to stop its instances, and none starts"];
+pub const ENFORCED: [&str; 3] = [
+    "nodes are told to stop its instances, and none starts",
+    "changes and deletes are refused; an identity provider can still be disabled",
+    "an instance that was being deleted stays until the freeze is lifted",
+];
 
-/// What a freeze does not refuse yet: the customer can still do it.
-pub const NOT_ENFORCED_YET: [&str; 2] = ["changes", "deletes"];
+/// What a freeze does not refuse yet: the customer can still do it. Nothing now.
+pub const NOT_ENFORCED_YET: [&str; 0] = [];
 
 /// How far a freeze goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,8 +29,7 @@ pub enum FreezeLevel {
     Stopped,
 }
 
-/// Whether the customer may delete what is in what is frozen. Not refused yet
-/// ([`NOT_ENFORCED_YET`]).
+/// Whether the customer may delete what is in what is frozen.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FreezeDeletes {
@@ -43,7 +46,6 @@ pub struct NewFreeze {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<Name>,
     pub level: FreezeLevel,
-    /// Nothing refuses a delete yet: [`NOT_ENFORCED_YET`].
     #[serde(default)]
     pub deletes: FreezeDeletes,
     /// Why. The customer reads it.
@@ -122,7 +124,6 @@ pub struct Freeze {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object_uid: Option<Uuid>,
     pub level: FreezeLevel,
-    /// What was asked for, not what is refused: that is in `not_enforced_yet`.
     pub deletes: FreezeDeletes,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,

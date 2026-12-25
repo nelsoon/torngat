@@ -867,7 +867,12 @@ fn row(route: &Route) -> Option<Row> {
         (Verb::Get, "/v1/orgs/{org}/freezes") => {
             let frozen = with(|s| s.freeze = Some(hold()));
             let mut row = Row::new(&[samples::FREEZE_SHOWN], ask(frozen, "", ""));
-            row.all = Some(row.shown.clone());
+            // Nothing is left that a freeze does not do: that list is there, and empty.
+            let empty = |f: &String| match f.as_str() {
+                "not_enforced_yet[]" => "not_enforced_yet".to_owned(),
+                f => f.to_owned(),
+            };
+            row.all = Some(row.shown.iter().map(empty).collect());
             row
         }
         (Verb::Get, "/v1/operations/{id}") => {

@@ -1074,6 +1074,39 @@ async fn a_person_of_a_frozen_organization_signs_in_and_reads() {
     s.end().await;
 }
 
+/// What somebody who signed in may change is decided by the freeze, also when it comes between the
+/// decision and the write: they are told of it, and nothing is written. Stopping their identity provider
+/// passes, and ends their own sign-in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_who_signed_in_changes_nothing_under_a_freeze() {
+    let s = SignedIn::with_network().await;
+    s.e.grant(&org(), "admin", "ada").await;
+    let (ann, ada) = (s.token("ann"), s.token("ada"));
+    let was = s.e.store.get(&at(NETWORK_KEY)).await.unwrap();
+    let freeze = async || {
+        let freeze = json!({"organization": "acme", "level": "stopped", "reason": "unpaid"});
+        let asked = ("POST", "/v1/platform/freezes", freeze);
+        let (status, _, said) = s.e.call(Roles::default(), asked.0, asked.1, asked.2).await;
+        assert_eq!(status, 200, "{said}");
+    };
+    let let_in = s.patch(&ann, freeze).await;
+    for (status, v) in [let_in, s.change_network(&ann).await] {
+        assert_eq!((status, reason(&v)), (403, &json!("FROZEN")), "{v}");
+    }
+    assert_eq!(s.e.store.get(&at(NETWORK_KEY)).await.unwrap(), was);
+
+    const IDP: &str = "/v1/orgs/acme/identityProviders/idp";
+    let stop = |by: &str| request("POST", &format!("{IDP}:disable"), by, json!({}));
+    // Who may not stop it is told so, and not of the freeze.
+    let (status, _, v) = s.send(stop(&ann)).await;
+    assert_eq!(status, 403, "{v}");
+    assert_ne!(reason(&v), "FROZEN", "{v}");
+    let (status, _, v) = s.send(stop(&ada)).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(s.get(WHOAMI, &ada).await.0, 401);
+    s.end().await;
+}
+
 /// A refused token counts against its address as a refused key does, and an answer that only says to
 /// come again does not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

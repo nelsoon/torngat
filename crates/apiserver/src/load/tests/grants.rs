@@ -575,7 +575,8 @@ async fn a_role_is_taken_away_while_a_project_ends() {
     for frozen in [false, true] {
         let e = Env::new().await;
         let web_uid = uid(&e.store, &web()).await;
-        let viewer = e.given(&web(), "viewer", "vera").await;
+        let binding = e.grant(&web(), "viewer", "vera").await;
+        let viewer = binding.rsplit('/').next().unwrap();
         let (marks, mark) = e.store.pause_after_next_put(at(WEB_STATE));
         let meanwhile = async {
             marks.await.unwrap();
@@ -586,8 +587,14 @@ async fn a_role_is_taken_away_while_a_project_ends() {
             drop(mark);
             reached.await.unwrap();
             let marked = e.state(&web()).await;
-            let (status, v) = e.takes(Roles::default(), &web(), &viewer).await;
-            assert_eq!(status, StatusCode::OK, "{v}");
+            let (status, v) = e.takes(Roles::default(), &web(), viewer).await;
+            if frozen {
+                // Refused since the freeze (#552): this one is as if written just before it.
+                assert_eq!(status, StatusCode::FORBIDDEN, "{v}");
+                e.revoke(&web(), &binding).await;
+            } else {
+                assert_eq!(status, StatusCode::OK, "{v}");
+            }
             let now = e.state(&web()).await;
             assert_eq!(now.value, marked.value);
             assert!(now.revision > marked.revision);

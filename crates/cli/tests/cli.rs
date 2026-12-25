@@ -764,8 +764,9 @@ async fn a_customer_is_frozen_and_the_freeze_lifted() {
         ] {
             let o = e.run(&[&args[..], confirm].concat()).await;
             assert_eq!(o.code, 1, "{}", o.stderr);
-            let still = "Until a later version refuses it, its people can still change and delete";
-            for said in ["The customer reads the reason.", still, "projects.", &why] {
+            let still =
+                "Its people can still read what is in it, and disable an identity provider;";
+            for said in ["The customer reads the reason.", still, "is refused.", &why] {
                 assert!(o.stderr.contains(said), "{said}: {}", o.stderr);
             }
         }

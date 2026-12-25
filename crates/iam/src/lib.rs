@@ -15,6 +15,7 @@ mod condition;
 mod custom;
 mod decide;
 mod deny;
+mod freeze;
 mod grant;
 mod permission;
 mod person;
@@ -49,6 +50,7 @@ pub use decide::{
 pub use deny::{
     DenyRule, DenyRuleDamage, DenyRuleRecord, MAX_DENY_RULE_RECORD_LEN, StoredDenyRule,
 };
+pub use freeze::UnderFreeze;
 pub use grant::{BindingRecord, StoredBinding};
 pub use permission::Permission;
 pub use person::{BadSubject, Person, PersonOwner, Subject};

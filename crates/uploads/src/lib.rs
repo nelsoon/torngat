@@ -118,6 +118,9 @@ pub enum Verdict {
     /// The image takes the upload or imports it: its upload stays, unless it was never finished
     /// and nothing in it changed for the stale bound.
     InProgress,
+    /// The same of an image that nobody may upload to for now: its upload stays, and the stale bound
+    /// is counted from the last time that a sweep was told so.
+    Held,
     /// The image's record cannot be read: its upload stays.
     Unknown,
 }
@@ -367,6 +370,10 @@ impl Uploads {
                 let goes = match verdict(uid) {
                     Verdict::Done => true,
                     Verdict::Unknown => false,
+                    Verdict::Held => {
+                        touch(self.dir(uid)).await?;
+                        false
+                    }
                     Verdict::InProgress => {
                         let dir = self.dir(uid);
                         !tokio::fs::try_exists(dir.join(FILE)).await?
@@ -454,6 +461,14 @@ fn ours(regular: bool, owner: u32, names: u64, me: u32) -> bool {
     regular && owner == me && names == 1
 }
 
+/// Makes `dir` look changed now, for [`untouched_for`].
+async fn touch(dir: PathBuf) -> Result<(), UploadError> {
+    let dir = tokio::fs::File::open(dir).await?.into_std().await;
+    let set = tokio::task::spawn_blocking(move || dir.set_modified(SystemTime::now()));
+    set.await.map_err(std::io::Error::other)??;
+    Ok(())
+}
+
 /// How long nothing in `dir` changed.
 async fn untouched_for(dir: &Path) -> Result<Duration, UploadError> {
     let mut newest = tokio::fs::metadata(dir).await?.modified()?;
@@ -531,6 +546,29 @@ mod tests {
         kept.sort_unstable();
         assert_eq!(left, kept);
         assert!(u.open(finished, 0).await.is_ok());
+    }
+
+    /// #552: an upload that is held stays, however old, and once it is not held any more it has the
+    /// whole stale bound again.
+    #[tokio::test]
+    async fn a_held_upload_s_time_begins_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let u = Uploads::new(dir.path());
+        let uid = Uuid::now_v7();
+        u.put_part(uid, 1, &b"a"[..]).await.unwrap();
+        let hour = Duration::from_secs(3600);
+        for (verdict, aged, removed) in [
+            (Verdict::Held, true, 0),
+            (Verdict::InProgress, false, 0),
+            (Verdict::InProgress, true, 1),
+        ] {
+            if aged {
+                age(&dir.path().join(uid.to_string()));
+            }
+            let swept = u.sweep(&[uid], |_| verdict, hour).await;
+            assert!(swept.failed.is_empty(), "{:?}", swept.failed);
+            assert_eq!(swept.removed, removed, "{verdict:?}, aged: {aged}");
+        }
     }
 
     /// #443 (U2): a sweep decides only the uploads it is given, listed before its caller read the

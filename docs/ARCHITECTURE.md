@@ -377,7 +377,11 @@ Only the API writes a type's record; the controller's passes read it, whether it
   and before any instance that comes with them. The agent (`crates/agent/src/holds.rs`) asks at
   each start: it stops what is frozen, reports it `stopped` with a fixed message, and starts
   nothing before it was told. The instance's record is not touched, so a lift alone gives back
-  what the customer wants.
+  what the customer wants. The gate reads the freezes of the request's organization and project with
+  the grants (`crates/apiserver/src/load.rs`), and refuses under one what
+  `Permission::under_a_freeze` (`crates/iam/src/freeze.rs`) says, to a caller who may do it
+  otherwise; a route's exception is in the route table (`Needs::past_a_freeze`). The scheduling code
+  removes no instance under a freeze (`crates/controller/src/deletes.rs`).
 - When the agent cannot list what runs (systemd does not answer), any instance assigned to it may
   run: it starts none, and an instance that is to run keeps the state last told
   (`Runtime::unlisted_for`, `reconcile` in `crates/agent/src/lib.rs`). A stop that fails is reported
@@ -1174,8 +1178,9 @@ instance's link cleared (one transaction).
 - Image uploads (`crates/uploads`) are kept on the disk of the controller that led when each part came, until
   shared storage (R4). Each controller that runs the controller's services removes its own, leader or not, every
   minute and at its start (`crates/controller/src/uploads.rs`, #443): it lists its uploads, then reads every image
-  linearizably (on the leader through the store, elsewhere behind a read index of the leader), and removes the listed
-  uploads of images gone, being deleted, ready, failed or from a URL; a failed read removes nothing. The scheduler's
+  and every freeze linearizably (on the leader through the store, elsewhere behind a read index of the leader), and removes the listed
+  uploads of images gone, being deleted, ready, failed or from a URL; a failed read removes nothing. It removes an
+  unfinished one after 24 hours without a change, which a freeze makes begin again. The scheduler's
   image pass touches no upload.
 
 ## Identity and security

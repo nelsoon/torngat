@@ -642,6 +642,9 @@ async fn authenticate(
 #[derive(Debug, Clone, PartialEq)]
 enum On {
     Node(Scope),
+    /// The same, by a method that a freeze does not refuse though it does refuse its permission
+    /// ([`routes::Needs::past_a_freeze`]).
+    PastAFreeze(Scope),
     /// A node that the operators' side serves, asked of the customers' (#553): answered as one that
     /// is not there, and nothing of it is read. An administrator's key alone is told where it is.
     Elsewhere(Scope),
@@ -668,14 +671,14 @@ impl On {
 
     /// The same, as a request to the side `only` asks it ([`On::Elsewhere`]).
     fn asked_of(self, only: Option<Side>) -> Self {
-        let elsewhere = match &self {
-            Self::Node(Scope::Organization { org } | Scope::Project { org, .. }) => {
+        let elsewhere = |of: &Scope| match of {
+            Scope::Organization { org } | Scope::Project { org, .. } => {
                 only == Some(Side::Tenant) && Side::of_organization(org.as_str()) != Side::Tenant
             }
-            _ => false,
+            Scope::Platform => false,
         };
         match self {
-            Self::Node(of) if elsewhere => Self::Elsewhere(of),
+            Self::Node(of) | Self::PastAFreeze(of) if elsewhere(&of) => Self::Elsewhere(of),
             on => on,
         }
     }
@@ -684,7 +687,7 @@ impl On {
         use torngat_iam::Scope as InPath;
         match self {
             Self::Operation(id) => InPath::Operation { id },
-            Self::Node(of) | Self::Elsewhere(of) => match of {
+            Self::Node(of) | Self::PastAFreeze(of) | Self::Elsewhere(of) => match of {
                 Scope::Platform => InPath::Platform,
                 Scope::Organization { org } => InPath::Organization { org: org.as_str() },
                 Scope::Project { org, project } => InPath::Project {
@@ -730,7 +733,12 @@ async fn needs_of(route: Option<&routes::Route>, req: &mut Request) -> Result<As
     };
     let (permission, scope) =
         asked.ok_or_else(|| ApiError::Internal(format!("{access:?}: no scope in its path")))?;
-    Ok(Asked::For(permission, On::new(scope)?))
+    let past_a_freeze = matches!(access, Access::Needs(needs) if needs.passes_a_freeze(&params));
+    let on = match On::new(scope)? {
+        On::Node(on) if past_a_freeze => On::PastAFreeze(on),
+        on => on,
+    };
+    Ok(Asked::For(permission, on))
 }
 
 /// Whether the path of `req` is of an organization that the operators' side does not serve (#553):
@@ -848,7 +856,7 @@ async fn belongs(
         ApiError::NotOf(on.scope().to_string())
     };
     let node = match on {
-        On::Node(node) => node,
+        On::Node(node) | On::PastAFreeze(node) => node,
         On::Elsewhere(_) if who == Who::Key => return Err(ApiError::OnOperatorsSide),
         On::Elsewhere(_) => return Err(refused()),
         On::Operation(_) => {
@@ -912,8 +920,8 @@ async fn decide(
         return Err(ApiError::OnOperatorsSide);
     }
     let checked = caller.checked.as_ref();
-    let read = match on {
-        On::Node(on) => {
+    let mut read = match on {
+        On::Node(on) | On::PastAFreeze(on) => {
             let loads = &state.loads;
             let asked = Some(permission);
             loads
@@ -930,6 +938,7 @@ async fn decide(
     {
         return Ok(None);
     }
+    read.facts.frozen &= !matches!(on, On::PastAFreeze(_));
     let scope = on.scope();
     let unchecked = |e: &dyn std::fmt::Display| {
         tracing::error!(%permission, error = %e, "a permission could not be checked: refused");
@@ -1049,6 +1058,12 @@ async fn decide(
             }))
         }
         Ok(Outcome::Deny { held_by, rules }) => Err(denied(would_do(permission, held_by, rules)?)),
+        Ok(Outcome::Frozen) => {
+            let (of, hold) = read.freeze.ok_or_else(|| {
+                ApiError::Internal("a refusal by a freeze that was not read".into())
+            })?;
+            Err(ApiError::frozen(&of, hold))
+        }
         Err(e) => Err(undecided(e)),
     }
 }

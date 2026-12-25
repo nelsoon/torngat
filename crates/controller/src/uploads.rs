@@ -6,12 +6,15 @@
 //!
 //! One pass ([`sweep_once`]), in this order, which is its safety rule:
 //! 1. the uploads on this controller's disk are listed (none: the pass ends, nothing is read);
-//! 2. every image is read linearizably, after the listing ([`read_images`]): on the leader through
+//! 2. every image and every freeze is read linearizably, after the listing ([`read_images`]): on the leader through
 //!    the store, on another controller behind a read index of the leader asked now. A read that
 //!    fails removes nothing; this replica's copy as it is is never read;
 //! 3. each upload listed, and only those, is decided from that read ([`verdict`]): its image gone,
 //!    being deleted, ready, failed or downloaded from its URL, it goes; pending or importing, it
 //!    stays (unless never finished and untouched for [`UPLOAD_STALE`]).
+//!
+//! While the operator freezes the image's project or organization (#552), nobody can go on with its
+//! upload: it stays, and has the whole [`UPLOAD_STALE`] again from the last pass that found the freeze.
 //!
 //! Why it never removes an upload in progress: the API makes an upload's directory only after it
 //! read the image linearizably, so the image's creation was committed before the directory was
@@ -19,13 +22,13 @@
 //! twice). An image's phase only goes forward and its source never changes, so one read as taking
 //! no upload never takes one again. An upload made after the listing is not looked at.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 use torngat_api::image::{Image, ImagePhase};
 use torngat_members::leader::Current;
-use torngat_seam::Seam;
-use torngat_store::{Leadership as _, Rows};
+use torngat_seam::{Seam, holds};
+use torngat_store::{Key, Leadership as _, Rows};
 use torngat_uploads::{Uploads, Verdict};
 use uuid::Uuid;
 
@@ -85,9 +88,23 @@ impl Images {
             undecoded: 0,
             blind: 0,
         };
-        for (_, v) in rows {
+        // By its key, whatever its record holds.
+        let is_freeze = |key: &Key| holds::frozen_at(key).is_some();
+        let freezes: BTreeSet<_> = rows
+            .iter()
+            .map(|(k, _)| k)
+            .filter(|k| is_freeze(k))
+            .collect();
+        let frozen = |i: &Image| {
+            let over = holds::keys_over(&i.metadata.scope);
+            over.is_ok_and(|over| over.iter().any(|key| freezes.contains(key)))
+        };
+        for (_, v) in rows.iter().filter(|(k, _)| !is_freeze(k)) {
             let (uid, verdict) = match serde_json::from_slice::<Image>(&v.value) {
-                Ok(i) => (i.metadata.uid, verdict(Some(&i))),
+                Ok(i) => match verdict(Some(&i)) {
+                    Verdict::InProgress if frozen(&i) => (i.metadata.uid, Verdict::Held),
+                    verdict => (i.metadata.uid, verdict),
+                },
                 Err(_) => {
                     images.undecoded += 1;
                     match uid_of(&v.value) {
@@ -115,7 +132,7 @@ impl Images {
     }
 }
 
-/// One clean-up of `uploads`: lists them, then calls `read` for every image record (it must
+/// One clean-up of `uploads`: lists them, then calls `read` for every image record and every freeze (it must
 /// read linearizably, and is called only after the listing, only if there is something listed),
 /// then removes the uploads listed that no image takes any more. Returns how many it removed. A
 /// failed read removes nothing ([`CleanUpError::Read`]); an upload that cannot be removed is
@@ -156,26 +173,24 @@ struct Read {
     projects: bool,
 }
 
-/// The image records of `by`, read linearizably: through the store while this replica takes
-/// itself for the leader (refused if it does not lead), otherwise behind a read index of the
-/// leader asked now ([`torngat_members::leader::Current::read_prefixes`]), by [`READ_WITHIN`].
-/// Never from this replica's copy as it is.
+/// The image records of `by` and every freeze in force, read linearizably: through the store while
+/// this replica takes itself for the leader (refused if it does not lead), otherwise behind a read
+/// index of the leader asked now ([`torngat_members::leader::Current::read_prefixes`]), by
+/// [`READ_WITHIN`]. Never from this replica's copy as it is.
 async fn read_images(by: &Read) -> Result<Rows, String> {
     let images = if by.projects {
         keys::project_images()
     } else {
         keys::all_images()
     };
-    let images = images.map_err(|e| e.to_string())?;
+    let all = [images, holds::prefix()].into_iter();
+    let all: Vec<_> = all.collect::<Result<_, _>>().map_err(|e| e.to_string())?;
     let read = if by.seam.believes_leader() {
-        by.seam
-            .read_prefixes(&[images])
-            .await
-            .map_err(|e| e.to_string())
+        by.seam.read_prefixes(&all).await.map_err(|e| e.to_string())
     } else {
         let deadline = tokio::time::Instant::now() + READ_WITHIN;
         by.current
-            .read_prefixes(vec![images], deadline)
+            .read_prefixes(all, deadline)
             .await
             .map_err(|e| e.to_string())
     };
@@ -235,11 +250,12 @@ async fn clean_up(by: Read, uploads: Uploads, every: Duration) {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 
     use serde_json::json;
     use torngat_api::Scope;
-    use torngat_store::{Key, Versioned};
+    use torngat_store::{Precondition, Versioned};
 
     use super::*;
 
@@ -383,6 +399,60 @@ mod tests {
         let r = sweep_once(&uploads, || async { Ok(read.clone()) }).await;
         assert_eq!(r.unwrap(), 0);
         assert!(held(&uploads).await.contains(&absent));
+    }
+
+    /// #552: the upload of an image whose project or organization is frozen stays for as long, and
+    /// has its whole time again after the lift. An image being deleted keeps none, frozen or not.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_upload_outlasts_a_freeze() {
+        use crate::node_index::tests::{projects, store};
+        let web = projects()[0].clone();
+        for freeze in holds::keys_over(&web).unwrap() {
+            let (_store_dir, store) = store().await;
+            let key = Arc::new(torngat_keys::PlatformKey::generate().unwrap());
+            let ctl = Serving::from(crate::Controller::new(store.clone(), key));
+            let by = Read {
+                seam: ctl.seam,
+                current: ctl.current,
+                projects: false,
+            };
+            let mut up = image("pending", None, false);
+            up.metadata.scope = web.clone();
+            let uid = up.metadata.uid;
+            let at = keys::image(&web, &up.metadata.name).unwrap();
+            let any = Precondition::None;
+            let put = async |key: &Key, value: Vec<u8>| {
+                store.put(key.clone(), value, any).await.unwrap();
+            };
+            put(&at, serde_json::to_vec(&up).unwrap()).await;
+            let (dir, uploads) = with_parts(&[uid]).await;
+            let days_pass = || {
+                let old = std::time::SystemTime::now() - 3 * UPLOAD_STALE;
+                let of = dir.path().join("uploads").join(uid.to_string());
+                for path in [of.join("part-00001"), of] {
+                    let file = std::fs::File::open(path).unwrap();
+                    file.set_modified(old).unwrap();
+                }
+            };
+            let sweep = async || sweep_once(&uploads, || read_images(&by)).await.unwrap();
+
+            days_pass();
+            put(&freeze, b"no record".to_vec()).await;
+            assert_eq!(sweep().await, 0, "{freeze:?}");
+            store.delete(freeze.clone(), any).await.unwrap();
+            assert_eq!(sweep().await, 0, "just lifted: {freeze:?}");
+            days_pass();
+            let other = Key::new("holds", ["orgs", "acme", "projects", "other"]).unwrap();
+            put(&other, b"no record".to_vec()).await;
+            assert_eq!(sweep().await, 1, "long lifted: {freeze:?}");
+
+            uploads.put_part(uid, 1, &b"a"[..]).await.unwrap();
+            put(&freeze, b"no record".to_vec()).await;
+            up.metadata.delete_time = Some(time::OffsetDateTime::UNIX_EPOCH);
+            put(&at, serde_json::to_vec(&up).unwrap()).await;
+            assert_eq!(sweep().await, 1, "being deleted: {freeze:?}");
+            store.shutdown().await.unwrap();
+        }
     }
 
     /// #443 (S2, owner's decision Q377 a): the scheduler's image pass touches no upload; one

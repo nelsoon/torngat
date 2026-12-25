@@ -12,6 +12,9 @@
 //! `boot_disk.keep`: `torngat_seam::remove_instance`), as for any instance that is gone, and the
 //! node gets the instance's `Remove` (`crate::node_index`).
 //!
+//! What the operator froze is not removed, though its node stopped it (#552): the delete waits for
+//! the lift. The write is on the condition that no freeze is there.
+//!
 //! What finishes a delete is the instance's own status, which only its node writes
 //! (`ReportInstance`, refused from any other node): a report from before the delete is at an older
 //! generation, and a node that never reports keeps its own instance deleting, its address and
@@ -20,9 +23,12 @@
 //! and the writes conditional, so only the confirmed leader removes anything, and a new leader
 //! finishes what the last one did not.
 
+use std::collections::BTreeMap;
+
+use torngat_api::Scope;
 use torngat_api::compute::{Instance, InstancePhase};
-use torngat_seam::Seam;
-use torngat_store::StoreError;
+use torngat_seam::{Seam, holds};
+use torngat_store::{Condition, Key, StoreError};
 
 use crate::node_refs::{NodeUids, node_uids, off};
 use crate::scheduler::{ScheduleError, list_all};
@@ -68,6 +74,7 @@ async fn finish_deletes_then(
     let instances = list_all(seam, &keys::all_instances()?).await?;
     between.await;
     let nodes = node_uids(seam).await?;
+    let mut frozen = BTreeMap::new();
     for (_, v) in instances {
         // One that does not decode is left: it may be anything.
         let Ok(inst) = serde_json::from_slice::<Instance>(&v.value) else {
@@ -76,7 +83,7 @@ async fn finish_deletes_then(
         if inst.metadata.delete_time.is_none() {
             continue;
         }
-        match finish_one(seam, v.revision, &inst, &nodes).await {
+        match finish_one(seam, v.revision, &inst, &nodes, &mut frozen).await {
             Ok(true) => {
                 tracing::info!(instance = %inst.metadata.uid, "deleted instance removed");
                 removed += 1;
@@ -103,6 +110,7 @@ async fn finish_one(
     revision: u64,
     inst: &Instance,
     nodes: &NodeUids,
+    frozen: &mut BTreeMap<Key, bool>,
 ) -> Result<bool, ScheduleError> {
     let op = inst.status.pending_operation;
     let decided = confirmed(inst, nodes)
@@ -113,20 +121,51 @@ async fn finish_one(
     if !decided {
         return Ok(false);
     }
+    let Some(unfrozen) = unfrozen(seam, &inst.metadata.scope, frozen).await? else {
+        return Ok(false);
+    };
     let with = async {
         let done = match op {
             Some(id) => ops::finish(seam, inst, id).await?,
             None => None,
         };
-        Ok(done.into_iter().unzip())
+        let (mut conditions, writes): (Vec<_>, Vec<_>) = done.into_iter().unzip();
+        conditions.extend(unfrozen);
+        Ok((conditions, writes))
     };
     match torngat_seam::remove_instance(seam, inst, revision, with).await {
         Ok(_) => Ok(true),
-        // It, its boot volume or its operation changed since it was read: the next pass looks
-        // again.
+        // It, its boot volume, its operation or whether it is frozen changed since it was read: the
+        // next pass looks again.
         Err(ScheduleError::Store(StoreError::PreconditionFailed { .. })) => Ok(false),
         Err(e) => Err(e),
     }
+}
+
+/// The conditions that nothing freezes what is in `of`; `None` when something does. Each freeze's
+/// key is read once in a pass: `frozen` says which were there. One made since fails the condition,
+/// and one lifted since is seen by the next pass.
+async fn unfrozen(
+    seam: &Seam,
+    of: &Scope,
+    frozen: &mut BTreeMap<Key, bool>,
+) -> Result<Option<Vec<Condition>>, ScheduleError> {
+    let mut conditions = Vec::new();
+    for key in holds::keys_over(of)? {
+        let there = match frozen.get(&key) {
+            Some(there) => *there,
+            None => {
+                let there = seam.get(&key).await?.is_some();
+                frozen.insert(key.clone(), there);
+                there
+            }
+        };
+        if there {
+            return Ok(None);
+        }
+        conditions.push(Condition::Absent { key });
+    }
+    Ok(Some(conditions))
 }
 
 #[cfg(test)]
@@ -188,6 +227,68 @@ mod tests {
             Some(v) => serde_json::from_slice::<Operation>(&v.value).unwrap().done,
             None => false,
         }
+    }
+
+    /// F15: what is frozen, by its project's freeze or its organization's, stays though its node
+    /// stopped it, also when the freeze comes between the look for one and the write; it goes once
+    /// the freeze is lifted. One of another project goes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_frozen_instance_is_not_removed_until_the_lift() {
+        let project = Scope::Project {
+            org: Name::new("acme").unwrap(),
+            project: Name::new("web").unwrap(),
+        };
+        let freezes = holds::keys_over(&project).unwrap();
+        assert_eq!(freezes.len(), 2);
+        for freeze in freezes {
+            let (_dir, store) = store().await;
+            n1(&store).await;
+            let ctl = ctl(&store);
+            let op = Uuid::now_v7();
+            let stopped = deleting("a", Some("n1"), "stopped", 2, op);
+            let any = Precondition::None;
+            store.put(ikey("a"), stopped.clone(), any).await.unwrap();
+
+            let (reached, release) = store.pause_after_next_get(freeze.clone());
+            let meanwhile = async {
+                reached.await.unwrap();
+                let made = store.put(freeze.clone(), b"no record".to_vec(), any);
+                made.await.unwrap();
+                release.send(()).unwrap();
+            };
+            let (removed, ()) = tokio::join!(finish_deletes_once(ctl.sched()), meanwhile);
+            assert_eq!(removed.unwrap(), 0, "{freeze:?}, made meanwhile");
+            assert_eq!(finish_deletes_once(ctl.sched()).await.unwrap(), 0);
+            let left = store.get(&ikey("a")).await.unwrap().unwrap();
+            assert_eq!(left.value, stopped);
+            assert!(!op_done(&store, op).await);
+
+            store.delete(freeze, any).await.unwrap();
+            let other = Key::new("holds", ["orgs", "acme", "projects", "other"]).unwrap();
+            store.put(other, b"no record".to_vec(), any).await.unwrap();
+            assert_eq!(finish_deletes_once(ctl.sched()).await.unwrap(), 1);
+            assert!(store.get(&ikey("a")).await.unwrap().is_none());
+            assert!(op_done(&store, op).await);
+        }
+    }
+
+    /// However many instances of a project wait, a pass reads each freeze over them once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pass_reads_a_freeze_once() {
+        let (_dir, store) = store().await;
+        let ctl = ctl(&store);
+        let web = projects()[0].clone();
+        let mut frozen = BTreeMap::new();
+        let conditions = unfrozen(&ctl.sched().seam, &web, &mut frozen).await;
+        assert_eq!(conditions.unwrap().unwrap().len(), 2);
+        // Made since: not looked for again in this pass, and seen by the next.
+        let of_web = holds::key_of(&web).unwrap().unwrap();
+        let made = store.put(of_web, b"no record".to_vec(), Precondition::None);
+        made.await.unwrap();
+        let again = unfrozen(&ctl.sched().seam, &web, &mut frozen).await;
+        assert_eq!(again.unwrap().unwrap().len(), 2);
+        let next = unfrozen(&ctl.sched().seam, &web, &mut BTreeMap::new()).await;
+        assert!(next.unwrap().is_none());
     }
 
     /// The object goes only once its node reported it stopped at the generation that carries the

@@ -219,6 +219,7 @@ fn the_evaluator_agrees_with_an_independent_model_of_deny_rules() {
                 unstated += usize::from(!stated);
             }
             Outcome::Deny { rules, .. } => assert!(rules.is_empty(), "{plan:?}"),
+            Outcome::Frozen => panic!("nothing is frozen"),
         }
         let by_key = decide(&catalogue, &facts, &Who::Key, p, scope(&node));
         assert_eq!(by_key, Ok(Outcome::Allow { by: By::AdminKey }));

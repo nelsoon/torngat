@@ -225,7 +225,6 @@ pub struct FreezeView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub object_uid: Option<Uuid>,
     pub level: FreezeLevel,
-    /// What was asked for, not what is refused: that is in `not_enforced_yet`.
     pub deletes: FreezeDeletes,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,

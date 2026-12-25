@@ -11,9 +11,9 @@ use super::*;
 use crate::admin_keys::{AdminKey, AdminKeys};
 use crate::tenancy::race_tests::{Meanwhile, change_state};
 
-const NETWORK: &str = "/v1/orgs/acme/projects/web/networks/n1";
+pub(super) const NETWORK: &str = "/v1/orgs/acme/projects/web/networks/n1";
 const NETWORK_KEY: &str = "network/orgs/acme/projects/web/networks/n1";
-const INSTANCE: &str = "/v1/orgs/acme/projects/web/instances/vm";
+pub(super) const INSTANCE: &str = "/v1/orgs/acme/projects/web/instances/vm";
 const INSTANCE_KEY: &str = "compute/orgs/acme/projects/web/instances/vm";
 const IMAGE_KEY: &str = "images/orgs/acme/projects/web/images/i1";
 const NEW_IMAGE: &str = "/v1/orgs/acme/projects/web/images?image_id=i1";
@@ -22,9 +22,9 @@ const TYPE_KEY: &str = "platform/volumetypes/fast";
 const NODE: &str = "/v1/platform/nodes/n1";
 const NODE_KEY: &str = "platform/nodes/n1";
 const IDENTITY_KEY: &str = "platform/nodeidentities/n1";
-const UPLOAD_KEY: &str = "images/orgs/acme/projects/web/images/up";
+pub(super) const UPLOAD_KEY: &str = "images/orgs/acme/projects/web/images/up";
 const FINISH: &str = "/v1/orgs/acme/projects/web/images/up/upload:finish";
-const CORP_KEY: &str = "iam/orgs/acme/providers/corp";
+pub(super) const CORP_KEY: &str = "iam/orgs/acme/providers/corp";
 const NEW_OPS: &str = "/v1/platform/identityProviders?identity_provider_id=new";
 const OPS: &str = "/v1/platform/identityProviders/ops";
 const STOP_OPS: &str = "/v1/platform/identityProviders/ops:disable";
@@ -48,7 +48,7 @@ fn admin_key(name: &str, fingerprint: AdminFingerprint) -> AdminKey {
 /// A request: its method and URI, its body, and the first key its handler reads.
 pub(super) type Asked = (&'static str, &'static str, Value, &'static str);
 
-fn labels() -> Value {
+pub(super) fn labels() -> Value {
     json!({"labels": {"env": "dev"}})
 }
 
@@ -63,7 +63,7 @@ fn freeze_of_web() -> Value {
 }
 
 /// A create, changes and deletes in the project `web`, of what [`Env::fill`] made.
-fn in_project() -> [Asked; 5] {
+pub(super) fn in_project() -> [Asked; 5] {
     [
         ("POST", NEW_IMAGE, image(), TYPE_KEY),
         ("PATCH", NETWORK, labels(), NETWORK_KEY),
@@ -88,7 +88,7 @@ pub(super) async fn moves(store: &Store, on: &Scope, and: Vec<Operation>) {
 
 impl Env {
     /// [`Env::new`] with the volume type `fast`, and a network and an instance of `web`.
-    async fn filled() -> Self {
+    pub(super) async fn filled() -> Self {
         let e = Self::new().await;
         let object = |name: &str, scope: Scope, spec: Value| {
             let uid = Uuid::now_v7();
@@ -105,7 +105,7 @@ impl Env {
     }
 
     /// The image `up` of `web`, all of it uploaded, for the finish of its upload.
-    async fn upload(&self) {
+    pub(super) async fn upload(&self) {
         let (disk, uid) = (&b"disk"[..], Uuid::now_v7());
         let source = json!({"checksum": {"sha256": torngat_pki::hex_sha256(disk)}});
         let meta = json!({"name": "up", "scope": web(), "uid": uid, "generation": 1});
@@ -140,7 +140,7 @@ impl Env {
     }
 
     /// Everything a request of these tests could write.
-    async fn values(&self) -> Vec<Option<Vec<u8>>> {
+    pub(super) async fn values(&self) -> Vec<Option<Vec<u8>>> {
         let mut values = Vec::new();
         for key in [IMAGE_KEY, NETWORK_KEY, INSTANCE_KEY, TYPE_KEY, NODE_KEY] {
             values.push(self.value(key).await);
@@ -177,7 +177,7 @@ impl Env {
             .collect()
     }
 
-    async fn value(&self, key: &str) -> Option<Vec<u8>> {
+    pub(super) async fn value(&self, key: &str) -> Option<Vec<u8>> {
         self.store.get(&at(key)).await.unwrap().map(|v| v.value)
     }
 
