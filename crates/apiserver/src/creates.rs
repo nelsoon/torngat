@@ -23,7 +23,6 @@ use uuid::Uuid;
 use crate::constraints::{Asks, held};
 use crate::crud::{CAS_RETRIES, retry_wait};
 use crate::handlers::store_key;
-use crate::places::Places;
 use crate::storage::type_as_read;
 use crate::tenancy::{Resolved, transact_within};
 use crate::{ApiError, AppState};
@@ -64,8 +63,8 @@ fn parts(
 /// Makes something for `by` with a uid for it, by `attempt`, which says so with [`NewUid::used`] once
 /// it is made. The controller program gives the uids of what the customers' API makes and may not know
 /// this one any more (another leader, or 10 minutes): `attempt` is then run once more, with a new one.
-/// Each is waited for in the share of `by` ([`Places::wait_for_uid`]), of which nothing is held while
-/// `attempt` runs.
+/// Each is waited for in the share of `by` ([`crate::places::Places::wait_for_uid`]), of which
+/// nothing is held while `attempt` runs.
 pub(crate) async fn with_new_uid<T, F>(
     st: &AppState,
     by: &Principal,
@@ -74,24 +73,17 @@ pub(crate) async fn with_new_uid<T, F>(
 where
     F: Future<Output = Result<T, ApiError>>,
 {
-    let uid = in_share(&st.places, by, st.seam.new_uid()).await?;
+    let places = &st.places;
+    let uid = places.wait_for_uid(by, st.seam.new_uid()).await?;
+    let uid = uid.map_err(no_uid)?;
     match attempt(uid.clone()).await {
         Err(ApiError::NoUid) => {
             uid.used();
-            attempt(in_share(&st.places, by, st.seam.fresh_uid()).await?).await
+            let fresh = places.wait_for_uid(by, st.seam.fresh_uid()).await?;
+            attempt(fresh.map_err(no_uid)?).await
         }
         made => made,
     }
-}
-
-/// The uid that `asked` waits for, unless too many creates of `by` wait for one.
-async fn in_share(
-    places: &Places,
-    by: &Principal,
-    asked: impl Future<Output = Result<NewUid, StoreError>>,
-) -> Result<NewUid, ApiError> {
-    let _waits = places.wait_for_uid(by)?;
-    asked.await.map_err(no_uid)
 }
 
 /// Why no uid was given. Asking for one changes nothing, so when no answer came nothing was done.

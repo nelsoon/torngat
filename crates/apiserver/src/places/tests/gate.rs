@@ -211,19 +211,16 @@ async fn a_held_back_request_does_nothing() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A create of each kind past its principal's share of the line for uids (#571), from either listener,
-/// is a `503` to send again after a second, and did nothing; another principal's share is not its
-/// own.
+/// A create of each kind that waited too long for its principal's share of the line for uids (#571),
+/// from either listener, is a `503` to send again after a second, and did nothing; its place was held
+/// until then. Another principal's share is not its own.
 #[tokio::test]
-async fn a_create_past_the_share_of_the_uid_line_does_nothing() {
+async fn a_create_that_waits_too_long_for_a_uid_does_nothing() {
     let e = Env::new(Bounds::default()).await;
     let app = e.app();
-    let all_of = |who: &Principal| -> Vec<_> {
-        std::iter::from_fn(|| e.places().wait_for_uid(who).ok()).collect()
-    };
-    let _another = all_of(&testing::person(1, "ann"));
-    let own = all_of(&testing::principal());
-    assert_eq!(own.len(), MAX_WAIT_FOR_UID as usize);
+    let _another = uids::whole_share(e.places(), &testing::person(1, "ann"));
+    let own = uids::whole_share(e.places(), &testing::principal());
+    let mut asked_for = tokio::task::JoinSet::new();
     let volume = json!({"volume_type": "fast", "size_gib": 1});
     let by_id = format!("volumes?request_id={}&volume_id", Uuid::now_v7());
     let source = json!({"checksum": {"sha256": "0".repeat(64)}});
@@ -244,13 +241,29 @@ async fn a_create_past_the_share_of_the_uid_line_does_nothing() {
             let uri = format!("/v1/orgs/acme/projects/web/{asked}=new");
             let body = json!({ "spec": spec }).to_string();
             let r = request("POST", &uri, admin(), from).map(|_| Body::from(body));
-            let (status, headers, v) = send(&app, r).await;
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}: {v}");
-            assert_eq!(headers[header::RETRY_AFTER], "1", "{uri}");
-            let why = ApiError::NoUid.to_string();
-            assert_eq!(v["error"]["message"], why, "{uri}");
+            let app = app.clone();
+            asked_for.spawn(async move { (uri, send(&app, r).await) });
         }
     }
+    let requests = u32::try_from(asked_for.len()).unwrap();
+    let all_wait = [UID_SHARE as u32, UID_SHARE as u32 + requests];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while uids::waiting(e.places()) != all_wait {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(e.places().in_flight(), requests);
+    // Nothing but the clock is left to wait for.
+    tokio::time::pause();
+    while let Some(answer) = asked_for.join_next().await {
+        let (uri, (status, headers, v)) = answer.unwrap();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}: {v}");
+        assert_eq!(headers[header::RETRY_AFTER], "1", "{uri}");
+        let why = ApiError::NoUid.to_string();
+        assert_eq!(v["error"]["message"], why, "{uri}");
+    }
+    tokio::time::resume();
+    assert_eq!(e.places().in_flight(), 0);
     assert_eq!(e.store.op_counts().1, writes, "nothing written");
     drop(own);
     assert_eq!(status(&app, create("vm-1")).await, 200);

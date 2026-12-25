@@ -3,7 +3,8 @@
 //! ([`crate::auth`]); this bounds what a caller that is known can.
 //!
 //! Every request served here takes one place, once its caller is authenticated and before it is
-//! authorized or its body is read ([`crate::auth::gate`]), or is refused at once: nothing waits.
+//! authorized or its body is read ([`crate::auth::gate`]), or is refused at once: nothing waits
+//! for a place.
 //! The version alone takes none ([`crate::routes::takes_a_place`]), nor does a request that is
 //! refused `401`, sent to the leader or told that there is none. A place is a value ([`Held`])
 //! that gives itself back when it is dropped, so every end of the request gives it back: an
@@ -16,8 +17,9 @@
 //! every caller is one, an administrator key); the rest, shared. A principal has at most
 //! [`MAX_PER_PRINCIPAL`] from the network; on the loopback listener it has no bound of its own.
 //!
-//! Of the creates that have a place, at most [`MAX_WAIT_FOR_UID`] of one principal wait for a uid at
-//! once ([`Places::wait_for_uid`], #571): all customers wait for one in the same line.
+//! Of the creates that have a place, at most [`UID_SHARE`] of one principal ask for a uid at once
+//! ([`Places::wait_for_uid`], #571): all customers wait for one in the same line. Its further ones
+//! wait for it with their places held, [`UID_WITHIN`] in all at most.
 //!
 //! Each program counts for itself, in memory: the two listeners of a side share one [`Places`]
 //! through [`crate::AppState`], the operators' side has its own ([`Places::operators`]), nothing is
@@ -28,6 +30,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use tokio::sync::Semaphore;
 use torngat_iam::{PersonOwner, Principal, Subject};
 use torngat_pki::admin::AdminFingerprint;
 use uuid::Uuid;
@@ -56,11 +59,14 @@ pub const MAX_PER_PRINCIPAL: u32 = 128;
 pub const OPERATORS_MAX_REQUESTS: u32 = 128;
 pub const OPERATORS_LOOPBACK_RESERVE: u32 = 32;
 pub const OPERATORS_MAX_PER_PRINCIPAL: u32 = 64;
-/// Creates of one principal that wait for a uid at once, from both listeners of the customers' side
-/// together: half a second of the line that all customers' creates wait in
-/// ([`torngat_seam::bounds::UIDS_A_SECOND`]), so one principal delays the others by no more. A
-/// starting judgement, as the others.
-pub const MAX_WAIT_FOR_UID: u32 = 25;
+/// Creates of one principal that ask for a uid at once, from both listeners of a side together: half
+/// of what the line that all customers' creates wait in moves in a second
+/// ([`torngat_seam::bounds::UIDS_A_SECOND`]), so one principal delays the others by about a second at
+/// most. A starting judgement, as the others.
+pub const UID_SHARE: usize = 25;
+/// How long a create waits for a uid, for its principal's share and in the line together: as long as
+/// the line is at its fullest.
+pub const UID_WITHIN: Duration = Duration::from_secs(5);
 /// How often what was held back is logged, at most ([`Places::log_every_minute`]).
 pub const LOG_EVERY: Duration = Duration::from_secs(60);
 
@@ -76,8 +82,6 @@ struct Bounds {
     /// Of the platform's reserve.
     key_reserve: u32,
     per_principal: u32,
-    /// Creates of one principal that wait for a uid.
-    wait_for_uid: u32,
 }
 
 impl Default for Bounds {
@@ -89,7 +93,6 @@ impl Default for Bounds {
             platform_reserve: PLATFORM_RESERVE,
             key_reserve: KEY_RESERVE,
             per_principal: MAX_PER_PRINCIPAL,
-            wait_for_uid: MAX_WAIT_FOR_UID,
         }
     }
 }
@@ -104,8 +107,6 @@ impl Bounds {
             platform_reserve: KEY_RESERVE,
             key_reserve: KEY_RESERVE,
             per_principal: OPERATORS_MAX_PER_PRINCIPAL,
-            // None is refused: this side makes its uids itself and waits in no line.
-            wait_for_uid: OPERATORS_MAX_REQUESTS,
         }
     }
 }
@@ -169,9 +170,9 @@ struct State {
     /// Requests from the network being served, per principal: none at zero, so never more entries
     /// than places.
     by_key: HashMap<Caller, u32>,
-    /// Creates that wait for a uid, per principal: none at zero, and each has a place, so never more
-    /// entries than places.
-    for_uid: HashMap<Caller, u32>,
+    /// The share of each principal whose creates wait for a uid: none that no create is in, and each
+    /// create has a place, so never more entries than places.
+    for_uid: HashMap<Caller, Share>,
     minute: Minute,
     /// The requests refused since the last line for want of a permission: not one line each.
     denied: Refused,
@@ -193,14 +194,12 @@ impl State {
     }
 }
 
-/// One less for `key`: none is kept at zero.
-fn one_less(counts: &mut HashMap<Caller, u32>, key: &Caller) {
-    if let Some(n) = counts.get_mut(key) {
-        *n -= 1;
-        if *n == 0 {
-            counts.remove(key);
-        }
-    }
+/// One principal's share of the line for uids.
+#[derive(Debug)]
+struct Share {
+    turns: Arc<Semaphore>,
+    /// The creates that have one of its turns or wait for one.
+    creates: u32,
 }
 
 /// What happened since the last [`Summary`].
@@ -212,7 +211,8 @@ struct Minute {
     /// Requests refused, by reason.
     busy: u64,
     over_own: u64,
-    over_uids: u64,
+    /// Creates whose wait for a uid came to its limit.
+    no_uid: u64,
     refused: Refused,
 }
 
@@ -262,7 +262,7 @@ struct Summary {
     peak_of_one: u32,
     busy: u64,
     over_own: u64,
-    over_uids: u64,
+    no_uid: u64,
     /// The three principals refused most, the most first: label, who, refusals.
     most_refused: Vec<(String, Caller, u64)>,
 }
@@ -368,25 +368,42 @@ impl Places {
         })
     }
 
-    /// Counts a create of `principal` as waiting for a uid until what this returns is dropped; or
-    /// `503`, as when no uid is given, and nothing counted. Asked with the request's place held, and
-    /// it waits for nothing itself, so no two requests wait for each other.
-    pub(crate) fn wait_for_uid(&self, principal: &Principal) -> Result<WaitsForUid, ApiError> {
+    /// What `asked`, which asks for a uid for a create of `principal`, answers. It is asked once the
+    /// principal has fewer than [`UID_SHARE`] others that ask, in the order they came; `503`, as when
+    /// no uid is given, when both waits together take more than [`UID_WITHIN`]. The request has its
+    /// place, and holds nothing else that another one waits for.
+    pub(crate) async fn wait_for_uid<T>(
+        &self,
+        principal: &Principal,
+        asked: impl Future<Output = T>,
+    ) -> Result<T, ApiError> {
+        let share = self.share(principal);
+        let answer = tokio::time::timeout(UID_WITHIN, async {
+            // Never closed.
+            let _turn = share.turns.acquire().await;
+            asked.await
+        });
+        answer.await.map_err(|_| {
+            let mut st = self.lock();
+            st.minute.no_uid += 1;
+            st.minute.refused.add(&self.0.bounds, principal);
+            ApiError::NoUid
+        })
+    }
+
+    fn share(&self, principal: &Principal) -> InShare {
         let key = Caller::from(principal);
-        let bounds = &self.0.bounds;
         let mut st = self.lock();
-        let own = st.for_uid.get(&key).copied().unwrap_or(0);
-        if own >= bounds.wait_for_uid {
-            st.minute.over_uids += 1;
-            st.minute.refused.add(bounds, principal);
-            return Err(ApiError::NoUid);
-        }
-        st.for_uid.insert(key.clone(), own + 1);
-        drop(st);
-        Ok(WaitsForUid {
+        let share = st.for_uid.entry(key.clone()).or_insert_with(|| Share {
+            turns: Arc::new(Semaphore::new(UID_SHARE)),
+            creates: 0,
+        });
+        share.creates += 1;
+        InShare {
             places: self.clone(),
             key,
-        })
+            turns: share.turns.clone(),
+        }
     }
 
     /// The places taken: by requests being served, and by tasks that outlived theirs.
@@ -408,7 +425,7 @@ impl Places {
             };
             std::mem::replace(&mut st.minute, from_now)
         };
-        let worth = last.busy + last.over_own + last.over_uids > 0
+        let worth = last.busy + last.over_own + last.no_uid > 0
             || last.peak > bounds.total / 2
             || last.peak_of_one > bounds.per_principal / 2;
         worth.then(|| Summary {
@@ -416,7 +433,7 @@ impl Places {
             peak_of_one: last.peak_of_one,
             busy: last.busy,
             over_own: last.over_own,
-            over_uids: last.over_uids,
+            no_uid: last.no_uid,
             most_refused: last.refused.most(),
         })
     }
@@ -460,7 +477,7 @@ impl Places {
                     of_one_key = self.0.bounds.per_principal,
                     refused_busy = s.busy,
                     refused_one_key = s.over_own,
-                    refused_wait_for_uid = s.over_uids,
+                    refused_no_uid = s.no_uid,
                     most_refused = in_words(&s.most_refused),
                     "API requests at once"
                 );
@@ -483,24 +500,34 @@ impl Drop for Held {
     fn drop(&mut self) {
         let mut st = self.places.lock();
         *st.free(self.part) += 1;
-        if let Some(key) = &self.counted {
-            one_less(&mut st.by_key, key);
+        if let Some(key) = &self.counted
+            && let Some(n) = st.by_key.get_mut(key)
+        {
+            *n -= 1;
+            if *n == 0 {
+                st.by_key.remove(key);
+            }
         }
     }
 }
 
-/// A create that waits for a uid ([`Places::wait_for_uid`]), no longer counted when this is dropped:
-/// it got one, or none, or was cut.
+/// A create in its principal's [`Share`], until this is dropped: it got a uid, or none, or was cut.
 #[derive(Debug)]
-#[must_use]
-pub(crate) struct WaitsForUid {
+struct InShare {
     places: Places,
     key: Caller,
+    turns: Arc<Semaphore>,
 }
 
-impl Drop for WaitsForUid {
+impl Drop for InShare {
     fn drop(&mut self) {
-        one_less(&mut self.places.lock().for_uid, &self.key);
+        let mut st = self.places.lock();
+        if let Some(share) = st.for_uid.get_mut(&self.key) {
+            share.creates -= 1;
+            if share.creates == 0 {
+                st.for_uid.remove(&self.key);
+            }
+        }
     }
 }
 
