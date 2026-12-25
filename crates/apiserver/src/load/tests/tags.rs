@@ -741,6 +741,7 @@ async fn a_value_is_replaced_by_who_may_take_it_off() {
             if permission == Permission::IamTagBindingsDelete {
                 return Ok(Outcome::Deny {
                     held_by: Vec::new(),
+                    rules: Vec::new(),
                 });
             }
             self.0.decide(facts, who, permission, scope)

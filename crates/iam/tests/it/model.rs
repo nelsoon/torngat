@@ -295,15 +295,13 @@ impl Plan {
 
     /// The caller as the principal of a request, of an organization or of the platform.
     fn who(&self) -> Who {
-        Who::User(User {
-            owner: match self.providers[self.provider].0 {
-                Spot::Org(o) => Owner::Organization(uid(100 + o as u128)),
-                _ => Owner::Platform,
-            },
-            provider_uid: uid(300 + self.provider as u128),
-            id: format!("p{}", self.user),
-            groups: Groups::Stated(self.groups.iter().map(|g| format!("p{g}")).collect()),
-        })
+        let owner = match self.providers[self.provider].0 {
+            Spot::Org(o) => of_org(["acme", "umbrella"][o], 100 + o as u128),
+            _ => PersonOwner::Platform,
+        };
+        let groups = self.groups.iter().map(|g| format!("p{g}")).collect();
+        let (provider, id) = (300 + self.provider as u128, format!("p{}", self.user));
+        Who::from(&person_of(owner, provider, &id, Groups::Stated(groups)))
     }
 }
 

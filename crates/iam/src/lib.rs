@@ -42,7 +42,7 @@ pub use deny::{
 };
 pub use grant::{BindingRecord, StoredBinding};
 pub use permission::Permission;
-pub use person::{BadSubject, Person, Subject};
+pub use person::{BadSubject, Person, PersonOwner, Subject};
 pub use record::Misread;
 pub use role::{Catalogue, CatalogueError, KEY_ONLY, Role};
 pub use tag::{

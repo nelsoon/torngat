@@ -28,8 +28,8 @@ use uuid::Uuid;
 
 use crate::custom::{IMPLIES, Implies, imply};
 use crate::{
-    Account, BindingRecord, Catalogue, DenyRule, Permission, Principal, Scope, StoredBinding,
-    StoredDenyRule, Tags,
+    Account, BindingRecord, Catalogue, DenyRule, Permission, PersonOwner, Principal, Scope,
+    StoredBinding, StoredDenyRule, Tags,
 };
 
 /// Who asks, as a decision sees it.

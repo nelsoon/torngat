@@ -272,6 +272,15 @@ iam.roleBindings.list: deniable
 iam.roleBindings.create: changes
 iam.roleBindings.get: deniable
 iam.roleBindings.delete: changes
+iam.policy.get: deniable
+iam.roles.create: changes
+iam.roles.update: changes
+iam.roles.delete: changes
+iam.tagKeys.list: deniable
+iam.tagKeys.create: changes
+iam.tagKeys.delete: changes
+iam.tagBindings.create: changes
+iam.tagBindings.delete: changes
 ";
         let mut found = String::new();
         for p in Permission::ALL {

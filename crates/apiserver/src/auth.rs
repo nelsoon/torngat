@@ -807,7 +807,7 @@ async fn decide(
             let not_held = |lacks| {
                 state.places.denied(&caller.principal);
                 match evaluator.decide(&read.facts, &who, lacks, scope) {
-                    Ok(Outcome::Deny { held_by }) => would_do(lacks, held_by),
+                    Ok(Outcome::Deny { held_by, .. }) => would_do(lacks, held_by),
                     _ => Err(ApiError::PermissionUnchecked),
                 }
             };
@@ -840,11 +840,6 @@ async fn decide(
                         return Err(no_such_role(role, *owner, own, scope));
                     }
                     Give::NotHeld(Some(lacks)) => {
-                        state.places.denied(&caller.principal);
-                        let holding = evaluator.decide(&read.facts, &who, lacks, scope);
-                        let Ok(Outcome::Deny { held_by: roles, .. }) = holding else {
-                            return Err(ApiError::PermissionUnchecked);
-                        };
                         return Err(ApiError::RoleNotHeld {
                             role: role_as(role, *owner),
                             permission: lacks,
