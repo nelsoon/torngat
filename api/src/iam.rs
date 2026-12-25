@@ -504,6 +504,8 @@ pub enum NotApplied {
     MisplacedRole,
     /// The service account is not one that is granted roles on this node.
     MisplacedAccount,
+    /// The service account was deleted; one made again under its name is another.
+    AccountGone,
     /// The identity provider was deleted.
     ProviderGone,
     ProviderDisabled,
@@ -1377,8 +1379,12 @@ mod tests {
             let read: Principal = serde_json::from_str(&known).unwrap();
             assert_eq!(serde_json::to_string(&read).unwrap(), known);
         }
-        let reason = serde_json::to_value(NotApplied::MisplacedAccount).unwrap();
-        assert_eq!(reason, json!("misplaced_account"));
+        for (reason, known) in [
+            (NotApplied::MisplacedAccount, "misplaced_account"),
+            (NotApplied::AccountGone, "account_gone"),
+        ] {
+            assert_eq!(serde_json::to_value(reason).unwrap(), json!(known));
+        }
     }
 
     /// An account without its owner, or with one that cannot own any, is refused and never taken

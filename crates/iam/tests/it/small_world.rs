@@ -28,7 +28,8 @@
 //! - Who may give a role where a node is not active or a provider not enabled.
 //! - With two grants: other roles, grantees and callers than [`TWO`] has, and what is asked on `db` or on
 //!   the platform.
-//! - Other permissions than two of each side ([`READS`], [`WRITES`]), and one asked on the other side.
+//! - Other permissions than two of each side ([`READS`], [`WRITES`]) and what no account has
+//!   ([`WITHHELD`]), and one asked on the other side.
 //!   Which permission is in which role is pinned whole in `roles.rs`, and which a custom role may hold is
 //!   gone through whole in `custom.rs`: here one has a single open one.
 //! - A question about an operation; a grant that states another node than the one it is stored on; a
@@ -40,7 +41,6 @@
 //!   a grant of an earlier object. What a formula says is not asked: it has an answer, or none.
 //! - With tags: more than one key; other rules than those of the test with two of them, and other grants
 //!   than those of [`everybody`]; a node that is not active, a provider that is not enabled.
-//! - The credential's ceiling, of which there is none yet.
 
 use time::OffsetDateTime;
 use torngat_api::deny::{DenyPrincipal, NewDenyRuleSpec, PermissionSet};
@@ -194,6 +194,9 @@ const WRITES: [Permission; 2] = [
     Permission::ComputeInstancesCreate,
     Permission::PlatformNodesUpdate,
 ];
+
+/// What no service account has (Q714 a).
+const WITHHELD: &[Permission] = &[Permission::IamServiceAccountKeysCreate];
 
 /// One question, printed whole when the answers differ.
 #[derive(Debug, Clone)]
@@ -377,7 +380,7 @@ impl Case {
     /// Whether the caller has the permission by a grant with this condition, that aside.
     fn has(&self, when: When) -> bool {
         let is = |g: &Grant| g.when == when && self.counts(g);
-        self.belongs() && self.grants.iter().any(is)
+        self.belongs() && !self.is_withheld() && self.grants.iter().any(is)
     }
 
     /// The formulas to ask: of each grant with a condition that counts, unless one without does; and
@@ -456,6 +459,11 @@ impl Case {
             }
             (Whom::One(_), _) => false,
         }
+    }
+
+    /// Q714 a: an account never adds a key to an account, whatever its role.
+    fn is_withheld(&self) -> bool {
+        matches!(self.caller, Caller::App(..)) && WITHHELD.contains(&self.permission)
     }
 
     /// Whether this grant gives the caller the permission, its condition aside.
@@ -775,7 +783,11 @@ struct Size {
     gives: &'static [Gives],
     to: &'static [To],
     callers: &'static [Caller],
+    /// What is asked in an organization, and on the platform.
+    asks: [&'static [Permission]; 2],
 }
+
+const READ_AND_WRITE: [&[Permission]; 2] = [&[READS[0], WRITES[0]], &[READS[1], WRITES[1]]];
 
 /// With one grant: every role, every form of one, everybody.
 const ONE: Size = Size {
@@ -831,6 +843,7 @@ const ONE: Size = Size {
         Caller::App(Db, false),
         Caller::App(Umbrella, false),
     ],
+    asks: READ_AND_WRITE,
 };
 
 /// With two grants: what can give, and each way of giving nothing that is not a matter of the node.
@@ -850,6 +863,7 @@ const TWO: Size = Size {
         To::Account(Acme, APP),
     ],
     callers: &[Caller::Ann(Acme, true), Caller::App(Acme, false)],
+    asks: READ_AND_WRITE,
 };
 
 impl Size {
@@ -895,13 +909,14 @@ impl Size {
     ) {
         let asked = case.asked;
         let on_platform = usize::from(asked == Platform);
-        let permissions = [READS[on_platform], WRITES[on_platform]];
+        let permissions = self.asks[on_platform];
         let catalogue = catalogue(asked, &[WRITES[on_platform]]);
         let node = asked.node();
-        let known = permissions.map(|p| {
+        let known = permissions.iter().map(|p| {
             let holds = |r: &&str| means(r, p.name(), asked == Platform);
             PREDEFINED.into_iter().filter(holds).collect::<Vec<_>>()
         });
+        let known: Vec<_> = known.collect();
         let callers: Vec<_> = self.callers.iter().map(|c| (*c, c.who())).collect();
         for (grants, rules) in sets {
             (case.grants, case.rules) = (grants, rules);
@@ -1010,9 +1025,9 @@ fn near(asked: Place) -> Vec<States> {
 
 impl Case {
     /// Whether the answer is what it should be. An allow is by the key's rule for the key and by a grant
-    /// that counts for another. A refusal names the roles that would do, the same whatever is stored (I6);
-    /// or, to who a grant allows, the rules that refuse. Only a rule that cannot be read is an error, and then a condition
-    /// without an answer that could make the difference.
+    /// that counts for another. A refusal names the roles that would do, the same whatever is stored
+    /// (I6): none, where no role would; or, to who a grant allows, the rules that refuse. Only a rule that
+    /// cannot be read is an error, and then a condition without an answer that could make the difference.
     fn agrees(&self, got: &Result<Outcome, Undecided>, expected: bool, known: &[&str]) -> bool {
         match got {
             Ok(Outcome::Allow { by }) => {
@@ -1033,6 +1048,7 @@ impl Case {
             }
             Ok(Outcome::Deny { held_by, rules }) => {
                 let told = held_by.iter().map(|r| r.as_str());
+                let known = if self.is_withheld() { &[] } else { known };
                 let refusing = self.refusing().into_iter();
                 let refusing: Vec<_> = refusing.map(|n| name(&format!("r{n}"))).collect();
                 !expected
@@ -1061,6 +1077,21 @@ fn every_question_with_one_grant() {
         ONE.ask_one(asked, &near(asked), &mut compared);
     }
     compared.end(3_169_114, 246_444);
+}
+
+/// Q714 a: what no account has, asked with one grant of every role to everybody. Allowed are the key,
+/// and who is `ann` with `admin`.
+#[test]
+fn no_account_has_what_is_withheld() {
+    let of = Size {
+        asks: [WITHHELD, WITHHELD],
+        ..ONE
+    };
+    let mut compared = Compared::default();
+    for asked in PLACES {
+        of.ask_one(asked, &near(asked), &mut compared);
+    }
+    compared.end(1_584_557, 122_150);
 }
 
 #[test]
@@ -1126,6 +1157,7 @@ const RULED: Size = Size {
         Caller::App(Db, false),
         Caller::App(Platform, false),
     ],
+    asks: READ_AND_WRITE,
 };
 
 /// Every rule on these places, about each of `abouts` but for each of `excepts`; and one that cannot
@@ -1372,7 +1404,7 @@ fn a_role_is_not_given_by_who_holds_it_under_a_condition() {
         let cases = cases.map(|g| Case::new(asked, vec![g]));
         ask_giving(asked, ONE.callers, cases, &mut compared);
     }
-    compared.end(539_448, 25_801);
+    compared.end(539_448, 25_797);
 }
 
 /// Q759 a: the condition of a rule counts as it is, where the role is given: one that is false takes
@@ -1393,7 +1425,7 @@ fn a_role_is_given_as_the_condition_of_a_rule_says() {
         });
         ask_giving(asked, RULED.callers, cases, &mut compared);
     }
-    compared.end(25_872, 6_227);
+    compared.end(25_872, 5_915);
 }
 
 /// Asks in each of these cases, about `asked`, of each caller whether they may give each role there.
@@ -1458,7 +1490,7 @@ fn a_role_is_given_by_who_holds_all_of_it() {
         let one = one.map(|g| Case::new(asked, vec![g]));
         ask_giving(asked, ONE.callers, one, &mut compared);
     }
-    compared.end(134_862, 6_535);
+    compared.end(134_862, 6_531);
 }
 
 /// The same of what is held by two grants together, as `editor` and `auditor`: each has what the other
@@ -1482,7 +1514,7 @@ fn a_role_is_given_by_who_holds_all_of_it_by_two_grants() {
         let cases = twos(&grants).map(|g| Case::new(asked, g));
         ask_giving(asked, of.callers, cases, &mut compared);
     }
-    compared.end(75_000, 11_100);
+    compared.end(75_000, 10_610);
 }
 
 /// I10 with I15: what a rule refuses someone, they do not give to another.
@@ -1496,7 +1528,7 @@ fn a_role_is_not_given_by_who_a_rule_refuses_some_of_it() {
     });
     let mut compared = Compared::default();
     ask_giving(Web, RULED.callers, cases, &mut compared);
-    compared.end(7_986, 1_974);
+    compared.end(7_986, 1_866);
 }
 
 /// I12: a node has at most 256 grants. One more on any node of the chain, not only on the last, and

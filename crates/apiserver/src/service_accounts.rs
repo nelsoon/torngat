@@ -89,7 +89,7 @@ fn accounts(org: &Name) -> Result<Prefix, ApiError> {
         .map_err(|e| ApiError::Internal(e.to_string()))
 }
 
-fn account_key(org: &Name, n: &Name) -> Result<Key, ApiError> {
+pub(crate) fn account_key(org: &Name, n: &Name) -> Result<Key, ApiError> {
     store_key(
         "iam",
         &["orgs", org.as_str(), "serviceaccounts", n.as_str()],
