@@ -112,7 +112,7 @@ use crate::compute::{InstancePhase, InstanceSpec, InstanceStatus};
 use crate::constraints::Constraints;
 use crate::deny::DenyRule;
 use crate::freeze::{Freeze, FreezeDeletes, FreezeLevel};
-use crate::iam::{Policy, Role, RoleBinding};
+use crate::iam::{Policy, Role, RoleBinding, ServiceAccount, ServiceAccountKey};
 use crate::identity::{IdentityProviderSpec, IdentityProviderStatus};
 use crate::image::{ImageFormat, ImagePhase, ImageSpec, ImageStatus};
 use crate::network::{InterfaceStatus, NetworkSpec, NetworkStatus};
@@ -167,6 +167,8 @@ shown!(
     DenyRule,
     TagKey,
     TagBinding,
+    ServiceAccount,
+    ServiceAccountKey,
     Operation,
     WhoAmI,
     CreateSessionResponse,

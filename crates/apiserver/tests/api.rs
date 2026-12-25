@@ -8611,6 +8611,65 @@ async fn a_change_of_a_custom_role_is_logged_without_its_texts() {
     e.store.shutdown().await.unwrap();
 }
 
+/// S-R23: each change of a service account and of its keys is logged once, with who made it and the
+/// account by its full name and its uid. What is refused is not.
+#[tokio::test]
+async fn no_log_field_holds_an_account_s_bare_name() {
+    let e = env().await;
+    let logs = LogCapture::start();
+    let all = "/v1/orgs/acme/serviceAccounts";
+    let (new, one) = (
+        format!("{all}?service_account_id=billing-bot"),
+        format!("{all}/billing-bot"),
+    );
+    let print = format!("torngatk1-sha256:{}", "0f".repeat(32));
+    let key = json!({"name": "ci", "fingerprint": print});
+    let mut uid = String::new();
+    for (method, uri, body, want) in [
+        ("POST", new.clone(), json!({}), StatusCode::OK),
+        ("POST", new, json!({}), StatusCode::CONFLICT),
+        ("POST", format!("{one}/keys"), key.clone(), StatusCode::OK),
+        ("POST", format!("{one}/keys"), key, StatusCode::CONFLICT),
+        (
+            "PATCH",
+            one.clone(),
+            json!({"spec": {"disabled": true}}),
+            StatusCode::OK,
+        ),
+        (
+            "DELETE",
+            format!("{one}/keys/ci"),
+            json!({}),
+            StatusCode::OK,
+        ),
+        ("DELETE", one, json!({}), StatusCode::OK),
+    ] {
+        let (s, v) = call(&e.app, method, &uri, Some(body), true).await;
+        assert_eq!(s, want, "{method} {uri}: {v}");
+        if uid.is_empty() {
+            uid = v["metadata"]["uid"].as_str().unwrap().to_owned();
+        }
+    }
+    let log = logs.text();
+    let at = |l: &str| l.find("service account ").map(|at| l[at..].to_owned());
+    let lines: Vec<String> = log.lines().filter_map(at).collect();
+    let said = [
+        "created",
+        &format!("changed, key ci added: {print}"),
+        "disabled",
+        &format!("changed, key ci removed: {print}"),
+        "deleted",
+    ];
+    let object = format!("object=orgs/acme/serviceAccounts/billing-bot uid={uid} by_name=test");
+    assert_eq!(lines, said.map(|s| format!("service account {s} {object}")));
+    // Nowhere else in the log either.
+    for line in log.lines() {
+        let rest = line.replace("orgs/acme/serviceAccounts/billing-bot", "");
+        assert!(!rest.contains("billing-bot"), "{line}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// #174, first half: the log lines of a change of a node's target host version, of its role
 /// `compute`, and of the end of a role removal's wait name the administrator key that made it
 /// (`by_name`, its label in the store). The host target's line, which named no key before, gets the

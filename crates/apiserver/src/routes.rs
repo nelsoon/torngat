@@ -833,7 +833,8 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     };
     use crate::{
         catalog, console, constraints, custom_roles, deny_rules, freezes, identity_providers,
-        images, networks, role_bindings, roles, storage, tag_bindings, tags, tenancy, tokens,
+        images, networks, role_bindings, roles, service_accounts, storage, tag_bindings, tags,
+        tenancy, tokens,
     };
     use Group::*;
     use Verb::*;
@@ -904,6 +905,10 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const PROJECT_TAG: &str = "/v1/orgs/{org}/projects/{project}/tagBindings/{key}";
     const ORGANIZATION_POLICY: &str = "/v1/orgs/{org}/policy";
     const PROJECT_POLICY: &str = "/v1/orgs/{org}/projects/{project}/policy";
+    const ACCOUNTS: &str = "/v1/orgs/{org}/serviceAccounts";
+    const ACCOUNT: &str = "/v1/orgs/{org}/serviceAccounts/{account}";
+    const ACCOUNT_KEYS: &str = "/v1/orgs/{org}/serviceAccounts/{account}/keys";
+    const ACCOUNT_KEY: &str = "/v1/orgs/{org}/serviceAccounts/{account}/keys/{key}";
     const PROJECTS: &str = "/v1/orgs/{org}/projects";
     const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
     let r = Routes {
@@ -2010,6 +2015,55 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
+        ACCOUNTS,
+        Reads,
+        organization(IamServiceAccountsList),
+        service_accounts::list_service_accounts,
+    )
+    .add(
+        Post,
+        ACCOUNTS,
+        Writes,
+        organization(IamServiceAccountsCreate),
+        service_accounts::create_service_account,
+    )
+    .add(
+        Get,
+        ACCOUNT,
+        Reads,
+        organization(IamServiceAccountsGet),
+        service_accounts::get_service_account,
+    )
+    .add(
+        Patch,
+        ACCOUNT,
+        Writes,
+        organization(IamServiceAccountsUpdate),
+        service_accounts::update_service_account,
+    )
+    .add(
+        Delete,
+        ACCOUNT,
+        Writes,
+        organization(IamServiceAccountsDelete),
+        service_accounts::delete_service_account,
+    )
+    .add(
+        Post,
+        ACCOUNT_KEYS,
+        Writes,
+        organization(IamServiceAccountKeysCreate),
+        service_accounts::create_service_account_key,
+    )
+    .add(
+        Delete,
+        ACCOUNT_KEY,
+        Writes,
+        organization(IamServiceAccountKeysDelete).with_past_a_freeze(&[""]),
+        service_accounts::delete_service_account_key,
+    )
+    .add(
+        Get,
         PROJECTS,
         Reads,
         organization(TenancyProjectsList),
@@ -2360,6 +2414,7 @@ mod tests {
                 || r.path == "/v1/orgs/{org}/denyRules"
                 || r.path == "/v1/orgs/{org}/denyRules/{rule}"
                 || r.path.starts_with("/v1/orgs/{org}/tagKeys")
+                || r.path.starts_with("/v1/orgs/{org}/serviceAccounts")
                 || r.path.starts_with("/v1/orgs/{org}/catalog/")
                 || r.path.starts_with("/v1/orgs/{org}/tagBindings")
                 // Who attaches a tag to a project, or takes one off, is asked on the organization:
@@ -2368,7 +2423,7 @@ mod tests {
             {
                 // The organization itself, the collection of its projects, the freezes in it, its
                 // identity providers, its limits, its own roles, its deny rules and tag keys, the role
-                // bindings on it, the catalog as it is read in it.
+                // bindings on it, its service accounts, the catalog as it is read in it.
                 Scope::Organization { org: "a-org" }
             } else if r.path == "/v1/orgs/{org}/projects/{project}"
                 || r.path.starts_with("/v1/orgs/{org}/projects/{project}/")
@@ -2558,6 +2613,10 @@ mod tests {
 /v1/orgs/{org}/tagBindings/{key}
 /v1/orgs/{org}/projects/{project}/tagBindings
 /v1/orgs/{org}/projects/{project}/tagBindings/{key}
+/v1/orgs/{org}/serviceAccounts
+/v1/orgs/{org}/serviceAccounts/{account}
+/v1/orgs/{org}/serviceAccounts/{account}/keys
+/v1/orgs/{org}/serviceAccounts/{account}/keys/{key}
 /v1/roles
 /v1/roles/{role}
 /v1/version
@@ -2643,9 +2702,10 @@ mod tests {
     /// away and nothing else, but for the taking away of a role. Every read goes through.
     #[test]
     fn what_passes_a_freeze_known_answer() {
-        const KNOWN: [&str; 2] = [
+        const KNOWN: [&str; 3] = [
             "GET /v1/orgs/{org}/projects/{project}/images/{image}/upload",
             "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
+            "DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}",
         ];
         // Of no permission, so no class says it: the gate looks for no freeze there, and each of them
         // passes. A change that comes here is decided as one of `KNOWN`: the two that are here make a
@@ -3182,6 +3242,13 @@ GET /v1/orgs/{org}/projects/{project}/roleBindings iam.roleBindings.list
 POST /v1/orgs/{org}/projects/{project}/roleBindings iam.roleBindings.create
 GET /v1/orgs/{org}/projects/{project}/roleBindings/{binding} iam.roleBindings.get
 DELETE /v1/orgs/{org}/projects/{project}/roleBindings/{binding} iam.roleBindings.delete
+GET /v1/orgs/{org}/serviceAccounts iam.serviceAccounts.list
+POST /v1/orgs/{org}/serviceAccounts iam.serviceAccounts.create
+GET /v1/orgs/{org}/serviceAccounts/{account} iam.serviceAccounts.get
+PATCH /v1/orgs/{org}/serviceAccounts/{account} iam.serviceAccounts.update
+DELETE /v1/orgs/{org}/serviceAccounts/{account} iam.serviceAccounts.delete
+POST /v1/orgs/{org}/serviceAccounts/{account}/keys iam.serviceAccountKeys.create
+DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key} iam.serviceAccountKeys.delete
 GET /v1/orgs/{org}/projects tenancy.projects.list
 POST /v1/orgs/{org}/projects tenancy.projects.create
 GET /v1/orgs/{org}/projects/{project} tenancy.projects.get
@@ -3466,6 +3533,13 @@ GET /v1/orgs/{org}/projects/{project}/roleBindings: admin, auditor
 POST /v1/orgs/{org}/projects/{project}/roleBindings: admin
 GET /v1/orgs/{org}/projects/{project}/roleBindings/{binding}: admin, auditor
 DELETE /v1/orgs/{org}/projects/{project}/roleBindings/{binding}: admin
+GET /v1/orgs/{org}/serviceAccounts: admin, auditor
+POST /v1/orgs/{org}/serviceAccounts: admin
+GET /v1/orgs/{org}/serviceAccounts/{account}: admin, auditor
+PATCH /v1/orgs/{org}/serviceAccounts/{account}: admin
+DELETE /v1/orgs/{org}/serviceAccounts/{account}: admin
+POST /v1/orgs/{org}/serviceAccounts/{account}/keys: admin
+DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}: admin
 GET /v1/orgs/{org}/projects: viewer, editor, admin, auditor
 POST /v1/orgs/{org}/projects: editor, admin
 GET /v1/orgs/{org}/projects/{project}: viewer, editor, admin, auditor

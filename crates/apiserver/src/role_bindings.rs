@@ -378,8 +378,8 @@ pub(crate) async fn write_on(
     }
 }
 
-/// Who made something, as an organization is told it: the name of an administrator key, alone without
-/// a `:`, is the operators' own.
+/// Who made something ([`Principal::author`]), as a tenant is told it: the name of an administrator
+/// key, alone without a `:`, is the operators' own.
 pub(crate) fn shown_author(by: String) -> String {
     if by.contains(':') {
         by

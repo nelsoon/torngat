@@ -894,6 +894,20 @@ Only the API writes a type's record; the controller's passes read it, whether it
   `GET /v1/roles` and `GET /v1/roles/{role}` (`crates/apiserver/src/roles.rs`) answer the predefined roles from
   the catalogue, the same for every caller; nothing is read.
 
+  An organization's **service accounts** (`crates/apiserver/src/service_accounts.rs`, #558) are made, listed, read,
+  disabled and deleted at `/v1/orgs/{org}/serviceAccounts`, and their keys added and removed under
+  `.../{account}/keys`. **A recorded key opens nothing yet**: the gate does not look for one, and no role can be
+  given to an account. A key is recorded by the fingerprint of its public half alone. Stored in `iam`, each value
+  with its version (`crates/iam/src/account.rs`): the account (`orgs/<org>/serviceaccounts/<name>`), each key under
+  its fingerprint (`orgs/<org>/accountkeys/<fingerprint>`, its 64 hex digits in two halves:
+  whose it is, by the uid of the account and of the organization (`organization_uid`), its end, and whether the
+  account is disabled), and how many there are (`orgs/<org>/accountkeycount`).
+  Every write is one transaction on the organization's state key, active, and puts it again; a key's record is
+  written only with its account's. So the limits are exact: 256 accounts and 2,048 keys an organization, 2 keys an
+  account, ended ones among them. An account whose record cannot be read is listed as `unreadable`, and takes no
+  change but its delete, which finds its keys by its name in their records. A `DELETE` of an account or of a key takes
+  the account's etag. The delete of an organization removes all of it.
+
   A **custom role** (`crates/iam/src/custom.rs`) is made by an organization, or by the platform's
   operators, for itself (no route makes one of the platform's yet). It is told from a predefined role by its owner, a
   field beside the name in a grant (`role_owner`, with the role's uid), as the two can have the

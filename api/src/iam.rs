@@ -50,6 +50,10 @@ pub const MAX_ROLE_DESCRIPTION_LEN: usize = 256;
 pub const MAX_ROLE_RECORD_LEN: usize = 8 * 1024;
 /// Most keys of a service account: two, so that one can take the other's place.
 pub const MAX_ACCOUNT_KEYS: usize = 2;
+/// Most service accounts of an organization's own.
+pub const MAX_ACCOUNTS_PER_ORGANIZATION: usize = 256;
+/// Most keys that the service accounts in an organization have in all.
+pub const MAX_ACCOUNT_KEYS_PER_ORGANIZATION: usize = 2048;
 /// How long a service account's key works when its request names no end.
 pub const DEFAULT_ACCOUNT_KEY_LIFETIME: Duration = Duration::days(90);
 /// The longest a service account's key can work.
@@ -750,11 +754,17 @@ pub struct ServiceAccountMeta {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_uid: Option<Uuid>,
     /// An account made again under its name has another uid.
-    pub uid: Uuid,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uid: Option<Uuid>,
     pub etag: Etag,
-    #[serde(with = "time::serde::rfc3339")]
-    pub create_time: OffsetDateTime,
-    pub created_by: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub create_time: Option<OffsetDateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
 }
 
 /// What a client says of a service account.
@@ -787,6 +797,10 @@ pub struct ServiceAccountStatus {
     /// At most [`MAX_ACCOUNT_KEYS`].
     #[serde(default)]
     pub keys: Vec<ServiceAccountKey>,
+    /// What is stored cannot be read: none of its keys works, and only its name, its owner and its
+    /// etag are known. It can be deleted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
 }
 
 /// An identity for a program, granted roles as a person is. Not an [`crate::Object`]: it can belong
@@ -794,9 +808,19 @@ pub struct ServiceAccountStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceAccount {
     pub metadata: ServiceAccountMeta,
-    pub spec: ServiceAccountSpec,
+    /// Absent when what is stored cannot be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<ServiceAccountSpec>,
     #[serde(default)]
     pub status: ServiceAccountStatus,
+}
+
+/// Body of a `POST` that makes a service account.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateServiceAccountRequest {
+    #[serde(default)]
+    pub spec: ServiceAccountSpec,
 }
 
 /// Body of a `POST` that adds a key to a service account. The key is made where it is used: no
@@ -1436,6 +1460,8 @@ mod tests {
         assert_eq!(serde_json::to_value(&read).unwrap(), known);
         let more = json!({"disabled": false, "roles": []});
         assert!(serde_json::from_value::<ServiceAccountSpec>(more).is_err());
+        let empty: CreateServiceAccountRequest = serde_json::from_value(json!({})).unwrap();
+        assert!(!empty.spec.disabled);
     }
 
     /// Q672 a: every key ends, after 90 days when nothing is said, and at most 366.

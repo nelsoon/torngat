@@ -90,6 +90,13 @@ iam.tagKeys.create: admin
 iam.tagKeys.delete: admin
 iam.tagBindings.create: admin
 iam.tagBindings.delete: admin
+iam.serviceAccounts.list: admin, auditor
+iam.serviceAccounts.create: admin
+iam.serviceAccounts.get: admin, auditor
+iam.serviceAccounts.update: admin
+iam.serviceAccounts.delete: admin
+iam.serviceAccountKeys.create: admin
+iam.serviceAccountKeys.delete: admin
 platform.organizations.list: platform.viewer, platform.admin
 platform.organizations.create: platform.admin
 platform.organizations.get: platform.viewer, platform.admin

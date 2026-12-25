@@ -33,6 +33,8 @@ use crate::freeze::{
 use crate::iam::{
     AccountOwner, AccountRef, Identity, Node, NodeKind, NotApplied, Origin, Policy, Principal,
     Role, RoleBinding, RoleBindingMeta, RoleBindingSpec, RoleBindingStatus, RoleName, RoleOwner,
+    ServiceAccount, ServiceAccountKey, ServiceAccountMeta, ServiceAccountSpec,
+    ServiceAccountStatus,
 };
 use crate::identity::{
     IdentityProvider, IdentityProviderSpec, IdentityProviderStatus, SubjectClaim, TokenAlgorithm,
@@ -349,6 +351,26 @@ pub const ROLE_SHOWN: &[&str] = &[
     "unreadable",
     "update_time",
     "updated_by",
+];
+
+/// The fields of a [`ServiceAccount`] of a project.
+pub const SERVICE_ACCOUNT_SHOWN: &[&str] = &[
+    "metadata.create_time",
+    "metadata.created_by",
+    "metadata.etag",
+    "metadata.name",
+    "metadata.owner.kind",
+    "metadata.owner.org",
+    "metadata.owner.project",
+    "metadata.owner_uid",
+    "metadata.uid",
+    "spec.disabled",
+    "status.keys[].create_time",
+    "status.keys[].created_by",
+    "status.keys[].expire_time",
+    "status.keys[].fingerprint",
+    "status.keys[].name",
+    "status.unreadable",
 ];
 
 /// The fields of an operation ([`crate::Operation::sample`]), all shown: it is its own view.
@@ -1135,6 +1157,36 @@ pub fn role() -> Role {
         updated_by: Some("test".to_owned()),
         unreadable: true,
         same_name_as_predefined: true,
+    }
+}
+
+/// A disabled service account with a key.
+pub fn service_account() -> ServiceAccount {
+    let key = ServiceAccountKey {
+        name: name("ci"),
+        fingerprint: format!("torngatk1-sha256:{}", "0f".repeat(32)),
+        create_time: time(1),
+        expire_time: time(2),
+        created_by: "platform".to_owned(),
+    };
+    ServiceAccount {
+        metadata: ServiceAccountMeta {
+            name: name("app"),
+            owner: AccountOwner::Project {
+                org: name("acme"),
+                project: name("web"),
+            },
+            owner_uid: Some(Uuid::from_u128(8)),
+            uid: Some(Uuid::from_u128(12)),
+            etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),
+            create_time: Some(time(1)),
+            created_by: Some("platform".to_owned()),
+        },
+        spec: Some(ServiceAccountSpec { disabled: true }),
+        status: ServiceAccountStatus {
+            keys: vec![key],
+            unreadable: true,
+        },
     }
 }
 

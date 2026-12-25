@@ -57,6 +57,7 @@ pub mod revision;
 mod role_bindings;
 mod roles;
 pub mod routes;
+mod service_accounts;
 mod shape;
 mod storage;
 mod tag_bindings;

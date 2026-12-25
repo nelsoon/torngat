@@ -308,7 +308,7 @@ fn every_create_and_resize_is_checked() {
         "platform/nodes.rs update_node: update_object",
         "tenancy.rs update: update_object",
     ];
-    const DIRECT: [&str; 59] = [
+    const DIRECT: [&str; 61] = [
         // What the ways above write with.
         "auth/proof.rs transact: .transact",
         "auth/proof.rs write_one: .transact",
@@ -353,6 +353,10 @@ fn every_create_and_resize_is_checked() {
         "tenancy/delete.rs put_back: write_at",
         // A person's session, what it takes the place of, and how many there are: no limit is on them.
         "auth/exchange.rs commit: .transact",
+        // An organization's service accounts and their keys: their numbers are bounded where they are
+        // made, and none of the organization's limits is on them.
+        "service_accounts.rs write: write_in",
+        "service_accounts.rs write_in: write_at",
         // The platform's own organization, which no request makes: an organization is under no limit.
         "tenancy/platform.rs ensure_platform_organization: .transact",
         // The operator's freezes: a record of its own, which makes nothing in a project.

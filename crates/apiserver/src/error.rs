@@ -231,6 +231,10 @@ pub enum ApiError {
     /// `id`, which only a caller who may list them there is told.
     #[error("{what} already exists{}", same_as(.id.as_deref()))]
     AlreadyGiven { what: String, id: Option<String> },
+    /// The key is the service account's already, under this name: a request sent again, its first
+    /// answer lost, is done.
+    #[error("this key is recorded for the service account already, as {0}")]
+    KeyRecorded(torngat_api::Name),
     /// Without it, nobody could administer the organization any more: the message says why.
     #[error("{0}")]
     WouldLockOut(String),
@@ -358,6 +362,7 @@ kinds! {
     RoleNotHeld: FORBIDDEN PermissionDenied false,
     PermissionNotHeld: FORBIDDEN PermissionDenied false,
     AlreadyGiven: CONFLICT AlreadyExists false,
+    KeyRecorded: CONFLICT AlreadyExists false,
     WouldLockOut: CONFLICT WouldLockOut false,
     AdminKeyOnly: FORBIDDEN PermissionDenied false,
     PermissionUnchecked: SERVICE_UNAVAILABLE Unavailable true,
@@ -420,7 +425,7 @@ impl ApiError {
 
     /// The one entry of the AIP-193 `details`: which bound on the requests served at once
     /// ([`crate::places`]) refused the request, or why the caller's token was, as the `reason` of an
-    /// `ErrorInfo`, or which role binding gives the same, or that the limits cannot be read; or `FROZEN`
+    /// `ErrorInfo`, or which role binding gives the same, which key of the account it is already, or that the limits cannot be read; or `FROZEN`
     /// as that, with what is frozen, the freeze's id, its level and the operator's reason; or the
     /// permission it lacks and the roles that would do ([`torngat_api::iam::PermissionDenied`]); or the
     /// limits it goes over ([`torngat_api::constraints::ConstraintViolated`]).
@@ -440,6 +445,10 @@ impl ApiError {
             ApiError::DeniedAfter(e) => return e.denied.detail(),
             ApiError::DenyRulesUnreadable => ("DENY_RULES_UNREADABLE", none),
             ApiError::LimitsUnreadable(_) => ("LIMITS_UNREADABLE", none),
+            ApiError::KeyRecorded(name) => {
+                let key = BTreeMap::from([("key".to_owned(), name.to_string())]);
+                ("KEY_ALREADY_RECORDED", key)
+            }
             ApiError::PermissionDenied {
                 permission,
                 resource,
@@ -826,6 +835,10 @@ mod tests {
                 r#"{"error":{"code":409,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"role_binding":"b1"},"reason":"ROLE_ALREADY_GIVEN"}],"message":"x already exists: role binding b1 gives the same","status":"ALREADY_EXISTS"}}"#,
             ),
             (
+                ApiError::KeyRecorded(torngat_api::Name::new("ci").unwrap()),
+                r#"{"error":{"code":409,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"key":"ci"},"reason":"KEY_ALREADY_RECORDED"}],"message":"this key is recorded for the service account already, as ci","status":"ALREADY_EXISTS"}}"#,
+            ),
+            (
                 ApiError::WouldLockOut(s("x")),
                 r#"{"error":{"code":409,"message":"x","status":"WOULD_LOCK_OUT"}}"#,
             ),
@@ -933,7 +946,7 @@ mod tests {
                 "NotCleared",
             ]
         );
-        assert_eq!(ApiError::kinds().len(), 43);
+        assert_eq!(ApiError::kinds().len(), 44);
     }
 
     /// What an open console waits for: a store that does not answer, in each form that a check of a

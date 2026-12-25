@@ -46,7 +46,9 @@ impl Permission {
             | Self::IamPolicyGet
             | Self::IamTagKeysList
             | Self::IamDenyRulesList
-            | Self::IamDenyRulesGet => UnderFreeze::Stays,
+            | Self::IamDenyRulesGet
+            | Self::IamServiceAccountsList
+            | Self::IamServiceAccountsGet => UnderFreeze::Stays,
             Self::ComputeInstancesCreate
             | Self::ComputeInstancesUpdate
             | Self::ComputeImagesCreate
@@ -73,7 +75,12 @@ impl Permission {
             | Self::IamTagKeysCreate
             | Self::IamTagKeysDelete
             | Self::IamTagBindingsCreate
-            | Self::IamTagBindingsDelete => UnderFreeze::Refused,
+            | Self::IamTagBindingsDelete
+            | Self::IamServiceAccountsCreate
+            | Self::IamServiceAccountsUpdate
+            | Self::IamServiceAccountsDelete
+            | Self::IamServiceAccountKeysCreate
+            | Self::IamServiceAccountKeysDelete => UnderFreeze::Refused,
             Self::ComputeInstancesDelete
             | Self::ComputeImagesDelete
             | Self::StorageVolumesDelete
@@ -228,6 +235,13 @@ iam.tagKeys.create: Refused
 iam.tagKeys.delete: Refused
 iam.tagBindings.create: Refused
 iam.tagBindings.delete: Refused
+iam.serviceAccounts.list: Stays
+iam.serviceAccounts.create: Refused
+iam.serviceAccounts.get: Stays
+iam.serviceAccounts.update: Refused
+iam.serviceAccounts.delete: Refused
+iam.serviceAccountKeys.create: Refused
+iam.serviceAccountKeys.delete: Refused
 ";
         let (mut found, mut platform) = (Vec::new(), 0);
         for p in Permission::ALL {

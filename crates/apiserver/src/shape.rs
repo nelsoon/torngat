@@ -54,6 +54,7 @@ use crate::merge::{Flat, Input, Only, Tagged, Update};
 use crate::query::Takes;
 use crate::{
     console, custom_roles, handlers, identity_providers, images, networks, platform, role_bindings,
+    service_accounts,
 };
 
 /// The media type of a body or an answer that is not JSON.
@@ -265,6 +266,7 @@ wire!(
     platform::removals::RemovalsQuery,
     platform::volume_types::CreateTypeQuery,
     role_bindings::BindingsQuery,
+    service_accounts::CreateServiceAccountQuery,
     crate::storage::CreateVolumeQuery,
     crate::tag_bindings::DeleteTagsQuery,
     crate::tenancy::CreateProjectQuery,
@@ -286,6 +288,9 @@ wire!(
     iam::UpdateRoleRequest,
     identity::DisableIdentityProvider,
     identity::EnableIdentityProvider,
+    iam::CreateServiceAccountKeyRequest,
+    iam::CreateServiceAccountRequest,
+    iam::ServiceAccountSpec,
     identity::IdentityProviderSpec,
     image::ImageSpec,
     join::CreateJoinTokenRequest,
