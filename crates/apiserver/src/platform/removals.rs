@@ -84,7 +84,7 @@ pub(crate) async fn post_node(
             force_remove_role(&st, node, by, b).await.into_response()
         }
         None => {
-            let b = Json::<CreateRenewalTokenRequest>::from_request(req, &st).await;
+            let b = Json::<Only<CreateRenewalTokenRequest>>::from_request(req, &st).await;
             super::renewal_tokens::post_node(State(st), Path(path), &by, b)
                 .await
                 .into_response()

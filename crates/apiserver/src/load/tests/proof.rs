@@ -23,7 +23,7 @@ const NODE: &str = "/v1/platform/nodes/n1";
 const NODE_KEY: &str = "platform/nodes/n1";
 const IDENTITY_KEY: &str = "platform/nodeidentities/n1";
 const LEVEL_KEY: &str = "platform/settings/level";
-const UPLOAD_KEY: &str = "images/orgs/acme/projects/web/images/up";
+pub(super) const UPLOAD_KEY: &str = "images/orgs/acme/projects/web/images/up";
 const FINISH: &str = "/v1/orgs/acme/projects/web/images/up/upload:finish";
 pub(super) const CORP_KEY: &str = "iam/orgs/acme/providers/corp";
 const NEW_OPS: &str = "/v1/platform/identityProviders?identity_provider_id=new";

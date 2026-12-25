@@ -30,7 +30,7 @@ pub async fn post_node(
     State(st): State<AppState>,
     Path(path): Path<String>,
     by: &Authorized,
-    b: Result<Json<CreateRenewalTokenRequest>, JsonRejection>,
+    b: Result<Json<Only<CreateRenewalTokenRequest>>, JsonRejection>,
 ) -> Result<impl IntoResponse, ApiError> {
     let Some(node) = path.strip_suffix(METHOD) else {
         return Err(ApiError::NotFound("resource".into()));

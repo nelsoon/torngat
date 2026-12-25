@@ -707,7 +707,18 @@ fn seam_project_end_encodes_as_known_answers() {
     assert_eq!(end.encode_to_vec(), want);
 }
 
-/// Protocol 13 (#556 R3-5e): the encoding of what a request was decided from, in the two operations
+/// Protocol 10 (#571): the encoding of the peer address `Describe` gives. Added beside the vectors
+/// above, which are never edited.
+#[test]
+fn seam_peer_address_encodes_as_known_answers() {
+    let described = v1::Description {
+        peer_address: Some("a:1".into()),
+        ..Default::default()
+    };
+    assert_eq!(described.encode_to_vec(), [0x5a, 3, b'a', b':', b'1']);
+}
+
+/// #556 R3-5e: the encoding of what a request was decided from, in the two operations
 /// that take it, and of the failure that says it changed. Added beside the vectors above, which are
 /// never edited.
 #[test]

@@ -127,8 +127,7 @@ const KNOWN: &[&str] = &[
     "platform/members.rs follow_roles: member_set_address",
     "platform/members.rs write_spec: put",
     "platform/members.rs write_spec: to role_write",
-    // The end of a project, in the controller program, on the revision of its mark (`deleting`), which
-    // was made with proof: to stop it would leave the project half deleted.
+    // The end of a project's delete, begun by a proved write (its mark), on that mark's revision.
     "tenancy/delete.rs end: end_project",
     // What an object that is gone left, on the condition that it is gone.
     "tenancy/delete.rs clear: to write_at",
@@ -513,6 +512,51 @@ mod stored {
         by.delete(key.clone(), at(made)).await.unwrap();
         assert_eq!(current(by.delete(key.clone(), at(made)).await), None);
         assert_eq!(by.proof.now().times, 1, "not decided again");
+        store.shutdown().await.unwrap();
+    }
+
+    /// An operation of the controller program is asked for a person as a write of theirs is made: once
+    /// the time of their token is over it is checked again before, and when that refuses them nothing
+    /// is asked. After an operation was asked the same refusal says no more that nothing was done.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_operation_is_not_asked_for_a_person_whose_token_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let long = crate::handlers::now() + time::Duration::HOUR;
+        // Until when their token is, whether it is accepted when checked again, how often the
+        // operation is asked of two, and whether the second says that nothing was done.
+        for (until, accepted, asks) in [
+            (time::OffsetDateTime::UNIX_EPOCH, false, 0),
+            (time::OffsetDateTime::UNIX_EPOCH, true, 2),
+            (long, false, 2),
+        ] {
+            let Principal::User(mut ann) = crate::testing::operator(7, "ann") else {
+                unreachable!()
+            };
+            ann.until = until;
+            let mut by = Authorized::of(&st, Principal::User(ann));
+            let same = Arc::clone(&by.proof.now);
+            by.proof.again = Again::answering(move || match accepted {
+                true => Ok(same.lock().unwrap().decided.caller.clone()),
+                false => Err(ApiError::Unauthenticated),
+            });
+            let asked = std::sync::atomic::AtomicUsize::new(0);
+            let ask = |_| {
+                asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                std::future::ready(Ok::<_, torngat_seam::OpError>(()))
+            };
+            for _ in 0..2 {
+                let done = by.operate(ask).await;
+                let told = done.map_err(|e| e.says_nothing_was_done());
+                assert_eq!(told, if asks == 0 { Err(true) } else { Ok(()) });
+            }
+            assert_eq!(asked.into_inner(), asks, "{until}, {accepted}");
+            assert_eq!(by.refused(), asks == 0);
+            by.proof.again = Again::answering(|| Err(ApiError::Unauthenticated));
+            let told = by.decide_again().await.unwrap_err();
+            assert_eq!(told.says_nothing_was_done(), asks == 0);
+        }
         store.shutdown().await.unwrap();
     }
 

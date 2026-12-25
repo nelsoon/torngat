@@ -85,8 +85,9 @@ use torngat_members::leader::{Read, ReadIndexError, ReadIndexed};
 use torngat_members::level::Stored as LevelStored;
 use torngat_pki::ServerRole;
 use torngat_store::{
-    Condition, GroupView, Key, KeyError, Kv, LeadToken, Leadership, NodeId, Precondition, Prefix,
-    ReadSet, Rows, SetRead, Store, StoreError, Transaction, TypeConfig, Unconfirmed, Versioned,
+    Condition, GroupView, Key, KeyError, Kv, LeadToken, Leadership, NodeId, Operation,
+    Precondition, Prefix, ReadSet, Rows, SetRead, Store, StoreError, Transaction, TypeConfig,
+    Unconfirmed, Versioned,
 };
 use uuid::Uuid;
 
@@ -1053,7 +1054,8 @@ impl Seam {
             .map_err(OpError::Store)
     }
 
-    /// `Get`: as [`Store::get`].
+    /// `Get`: as [`Store::get`]; an image of the platform is cut for the customers' caller
+    /// ([`platform_images`]), here and in [`Seam::list`].
     pub async fn get(&self, key: &Key) -> Result<Option<Versioned>, StoreError> {
         match &self.form {
             Form::Here(h) => {

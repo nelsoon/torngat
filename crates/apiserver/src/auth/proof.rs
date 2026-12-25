@@ -343,9 +343,12 @@ impl Authorized {
     /// Refuses a write by somebody whose token has ended since it was checked.
     async fn not_over(&self) -> Result<(), ApiError> {
         let over = self.proof.now().decided.caller.is_over();
-        if self.proof.needs != Needs::NoProof && over {
-            let again = self.proof.again.check().await;
-            again.map_err(|e| self.as_answer(e))?;
+        if self.proof.needs != Needs::NoProof
+            && over
+            && let Err(e) = self.proof.again.check().await
+        {
+            self.proof.now().refused = true;
+            return Err(self.as_answer(e));
         }
         Ok(())
     }
@@ -388,10 +391,7 @@ impl Authorized {
         let own = &txn.conditions;
         let mut failures = 0;
         loop {
-            if let Err(e) = self.not_over().await {
-                self.proof.now().refused = true;
-                return Err(refusal(e));
-            }
+            self.not_over().await.map_err(refusal)?;
             let mut proof = self.proof.conditions();
             // A transaction has a key once among its conditions, and a delete of a project has its
             // state key among its own. Where the two differ, one is out of date: the decision's,
@@ -438,9 +438,10 @@ impl Authorized {
     }
 
     /// Asks the controller program an operation that writes only while the proof it is given holds.
-    /// When it does not, nothing was written: the request is decided again, and `ask` called with
-    /// the new proof. Any other answer, a lost one too, is the request's. A decision that gives no
-    /// condition is a fault of this program: without one the operation would write whatever changed.
+    /// As a write, it is not asked for somebody whose token has ended. When the proof does not hold,
+    /// nothing was written: the request is decided again, and `ask` called with the new proof. Any
+    /// other answer, a lost one too, is the request's. A decision that gives no condition is a fault
+    /// of this program: without one the operation would write whatever changed.
     pub(crate) async fn operate<T, F>(
         &self,
         ask: impl Fn(torngat_seam::Proof) -> F,
@@ -456,9 +457,14 @@ impl Authorized {
                     "an operation asked without a proof".into(),
                 ));
             }
+            self.not_over().await?;
             match ask(torngat_seam::Proof::new(conditions)).await {
                 Err(OpError::ProofMoved) => {}
-                done => return Ok(done?),
+                // An error is taken for one that may have written.
+                done => {
+                    self.proof.now().wrote = true;
+                    return Ok(done?);
+                }
             }
             failures += 1;
             self.decide_after(failures).await?;
@@ -598,9 +604,11 @@ pub(super) fn test_gate(st: &AppState) -> Gate {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 impl Authorized {
-    /// What the handler of a request of `principal` on the platform gets, nothing read for it: for
-    /// one whom the gate lets through nowhere yet.
+    /// What the handler of a request of `principal` on the platform gets, as if decided in a store
+    /// where nobody was given a role on the platform yet: for one whom the gate lets through nowhere
+    /// yet.
     pub(crate) fn of(st: &AppState, principal: Principal) -> Self {
         let caller = Caller {
             principal,
@@ -612,9 +620,17 @@ impl Authorized {
             Some(Permission::TenancyOrganizationsGet),
             On::Node(Scope::Platform),
         );
+        let nothing = Stamp {
+            key: torngat_seam::tenancy_state_key(&Scope::Platform).unwrap(),
+            revision: None,
+        };
         let decided = Decided {
             caller,
-            nodes: Vec::new(),
+            nodes: vec![NodeRead {
+                of: Scope::Platform,
+                stamp: nothing,
+                state: None,
+            }],
         };
         Self::new(test_gate(st), again, asked, decided)
     }
