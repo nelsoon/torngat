@@ -387,15 +387,16 @@ async fn deny_rules_past_the_bound_of_a_read_stop_everybody_but_the_key() {
                 .await;
         read.map(|read| read.facts.rules)
     };
-    // None can be denied on the platform; nor can those that repair the rules.
+    // None can be denied on the platform; nor can those that repair the rules, or list the freezes.
     let left_out = read(Some(Permission::PlatformNodesGet)).await.unwrap();
     assert_eq!(left_out, None);
-    for repairs in [
+    for never in [
         Permission::IamDenyRulesList,
         Permission::IamDenyRulesGet,
         Permission::IamDenyRulesDelete,
+        Permission::TenancyFreezesList,
     ] {
-        assert_eq!(read(Some(repairs)).await.unwrap(), None, "{repairs}");
+        assert_eq!(read(Some(never)).await.unwrap(), None, "{never}");
     }
     assert_eq!(read(None).await.unwrap(), None);
     assert!(read(Some(Permission::IamProvidersGet)).await.is_err());

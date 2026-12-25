@@ -133,6 +133,8 @@ Sent to `POST /v1/orgs/acme/denyRules?deny_rule_id=no-prod-deletes`, this lets o
   between the two, nothing is kept from anybody.
 - **You can always take a rule back.** No rule can keep an `admin` of the organization from listing and deleting the rules.
   A rule that denies every change to everyone also keeps you from making another rule until you delete it.
+- No rule hides that the platform's operator [froze](projects.md#when-the-operator-froze-it) your organization or a project,
+  nor stops the operator from doing it.
 - **Who is refused by a rule sees its name**: do not put anything secret in it.
 - **What a rule keeps from you, you cannot give**: a role that allows it, there, is refused.
 - When your provider does not say which groups a person is in, a rule about a group of that provider is about them, and an exception for a

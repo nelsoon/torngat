@@ -1,0 +1,536 @@
+//! The operator freezes an organization or a project, and lifts the freeze (#552 R3-12):
+//! `/v1/platform/freezes`. What a freeze is, and its records: [`torngat_seam::holds`].
+//!
+//! A freeze is written on the condition that the organization or project is the one that was read and
+//! is active, and writes its state key again, as it is: a delete that read it
+//! before does not get its mark. What is being deleted is not frozen: it is empty but for a race,
+//! and the delete that meets a freeze puts it back ([`crate::tenancy::delete`]).
+//!
+//! A lift removes the record that was read, whatever it holds and whatever became of what it froze:
+//! nothing may stay frozen for ever because a record is damaged, or names an object that is gone.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
+
+use axum::extract::{Path, State};
+use axum::{Extension, Json};
+use serde::Deserialize;
+use torngat_api::compute::{Instance, InstancePhase};
+use torngat_api::freeze::{
+    self as api, Freeze, FreezeDeletes, FreezeError, FreezeLevel, FrozenInstances, LiftFreeze,
+    LiftFreezeOf, NewFreeze,
+};
+use torngat_api::tenancy::State as Life;
+use torngat_api::{Name, Scope};
+use torngat_iam::Principal;
+use torngat_seam::holds::{self, Deletes, Hold, Level, Lifted, MAX_FREEZES, Note, VERSION};
+use torngat_store::{Condition, Key, KeyError, Operation, Prefix, StoreError, Versioned};
+use uuid::Uuid;
+
+use crate::auth::Authorized;
+use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
+use crate::freezes::{find_row, page, read, shown};
+use crate::handlers::{ListResponse, body, in_own_task, name, now, query};
+use crate::platform::node_records::read_together;
+use crate::tenancy::delete::{freeze_key, state_as};
+use crate::tenancy::{
+    Body, changed, changed_nothing, path, resolved, state_key, state_now, write_at,
+};
+use crate::{ApiError, AppState};
+
+impl From<FreezeError> for ApiError {
+    fn from(e: FreezeError) -> Self {
+        invalid(e)
+    }
+}
+
+fn internal(e: KeyError) -> ApiError {
+    ApiError::Internal(e.to_string())
+}
+
+fn scope(org: Name, project: Option<Name>) -> Scope {
+    match project {
+        None => Scope::Organization { org },
+        Some(project) => Scope::Project { org, project },
+    }
+}
+
+/// Who a record says made or lifted the freeze.
+fn who(by: &Principal) -> String {
+    match by {
+        Principal::AdminKey { name, .. } => format!("admin:{name}"),
+        Principal::ServiceAccount { .. } | Principal::User(_) => by.author(),
+    }
+}
+
+// ---------- the log ----------
+
+/// The field `event` of every line of a freeze and of a lift, for an alert on it.
+const EVENT: &str = "operator_freeze";
+
+/// Logs a freeze or a lift (`change`) of `of`, as [`crate::tenancy::log_change`] does a write, but
+/// always as a warning: each is rare, and somebody should look. Never a reason or a note.
+fn log(
+    by: &Principal,
+    of: &Scope,
+    uid: Option<Uuid>,
+    change: &str,
+    done: &Result<u64, StoreError>,
+) {
+    let (object, by_name) = (path(of), by.name());
+    let uid = uid.map_or_else(|| "unreadable".to_owned(), |u| u.to_string());
+    let known = match done {
+        Ok(_) => "",
+        Err(e) if changed_nothing(e) => return,
+        Err(_) => "not known to be ",
+    };
+    tracing::warn!(event = EVENT, %object, %uid, level = "stopped", %by_name,
+        "freeze {known}{change}");
+}
+
+// ---------- the reads ----------
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Which {
+    #[default]
+    InForce,
+    Lifted,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FreezesQuery {
+    page_size: Option<usize>,
+    page_token: Option<String>,
+    org: Option<String>,
+    /// Of `org`.
+    project: Option<String>,
+    #[serde(default)]
+    state: Which,
+}
+
+/// The freezes in force, or those that were lifted: all, those of an organization and its projects,
+/// or a project's.
+pub async fn list_freezes(
+    State(st): State<AppState>,
+    q: Params<FreezesQuery>,
+) -> Result<Json<ListResponse<Freeze>>, ApiError> {
+    let q = query(q)?;
+    let named = |kind, n: &Option<String>| n.as_deref().map(|n| name(kind, n)).transpose();
+    let org = named("organization", &q.org)?;
+    let project = named("project", &q.project)?;
+    if org.is_none() && project.is_some() {
+        return Err(invalid("project: give its org too"));
+    }
+    let prefix = match (q.state, org) {
+        (Which::InForce, None) => holds::prefix(),
+        (Which::InForce, Some(org)) => Ok(Prefix::from(&freeze_key(&scope(org, project))?)),
+        (Which::Lifted, None) => holds::ended_prefix(),
+        (Which::Lifted, Some(org)) => holds::ended_of(&org, project.as_ref()),
+    }
+    .map_err(internal)?;
+    let mut page = page(&st, &prefix, q.page_size, q.page_token.as_deref()).await?;
+    let keys: Vec<_> = page.items.iter().map(|f| note_key(f.uid)).collect();
+    let keys = keys.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let mut notes = BTreeMap::new();
+    let all = holds::notes_prefix().map_err(internal)?;
+    read_together(
+        &st,
+        &all,
+        keys.iter().flatten().cloned().collect(),
+        &mut notes,
+    )
+    .await?;
+    for (f, key) in page.items.iter_mut().zip(keys) {
+        f.note = key.and_then(|k| note_in(&k, notes.get(&k)?));
+    }
+    Ok(Json(page))
+}
+
+/// The key of the note on the freeze `uid`; one whose record cannot be read has none.
+fn note_key(uid: Option<Uuid>) -> Result<Option<Key>, ApiError> {
+    let key = uid.map(|u| holds::note_key(&u.to_string()));
+    key.transpose().map_err(internal)
+}
+
+/// The operator's note on the freeze `uid`, if there is one.
+async fn note_of(st: &AppState, uid: Option<Uuid>) -> Result<Option<String>, ApiError> {
+    let Some(key) = note_key(uid)? else {
+        return Ok(None);
+    };
+    let v = st.seam.get(&key).await?;
+    Ok(v.and_then(|v| note_in(&key, &v)))
+}
+
+/// The note stored at `key`. One that cannot be read is in the log and is none: it holds nothing
+/// back.
+fn note_in(key: &Key, v: &Versioned) -> Option<String> {
+    let note = Note::decode(&v.value).inspect_err(|e| {
+        tracing::error!(key = key.as_str(), error = %e, "the note of a freeze cannot be read");
+    });
+    note.ok().map(|n| n.note)
+}
+
+/// The freeze in force whose id is `id`, and what it is on.
+async fn by_id(st: &AppState, id: &str) -> Result<(Scope, Hold), ApiError> {
+    let missing = || ApiError::NotFound(format!("platform/freezes/{id}"));
+    let uid: Uuid = id.parse().map_err(|_| missing())?;
+    let in_force = holds::prefix().map_err(internal)?;
+    let found = find_row(st, &in_force, |key, v| {
+        let hold = read(&v).filter(|h| h.uid == uid)?;
+        Some((holds::frozen_at(&key)?, hold))
+    });
+    found.await?.ok_or_else(missing)
+}
+
+/// A freeze in force, with where its instances are. One that was lifted is in the list only.
+pub async fn get_freeze(
+    State(st): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<Freeze>, ApiError> {
+    let (of, hold) = by_id(&st, &id).await?;
+    let instances = instances_of(&st, &of).await?;
+    let mut freeze = shown(of, Some(hold))?;
+    freeze.note = note_of(&st, freeze.uid).await?;
+    freeze.instances = Some(instances);
+    Ok(Json(freeze))
+}
+
+/// Where the instances under `of` are. One whose record cannot be read is not reported stopped.
+async fn instances_of(st: &AppState, of: &Scope) -> Result<FrozenInstances, ApiError> {
+    let prefix = Prefix::new("compute", of.segments()).map_err(internal)?;
+    let (mut found, mut nodes) = (FrozenInstances::default(), BTreeSet::new());
+    find_row(st, &prefix, |_, v| -> Option<()> {
+        found.total += 1;
+        let status = serde_json::from_slice::<Instance>(&v.value).map(|i| i.status);
+        match status {
+            Ok(s) if s.node.is_none() => found.not_placed += 1,
+            Ok(s) if s.phase == InstancePhase::Stopped => found.reported_stopped += 1,
+            s => {
+                found.not_reported_stopped += 1;
+                nodes.extend(s.ok().and_then(|s| s.node));
+            }
+        }
+        None
+    })
+    .await?;
+    found.nodes = nodes.into_iter().collect();
+    Ok(found)
+}
+
+// ---------- the freeze ----------
+
+pub async fn create_freeze(
+    State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
+    b: Body<NewFreeze>,
+) -> Result<Json<Freeze>, ApiError> {
+    let asked = body(b)?;
+    asked.validate()?;
+    in_own_task(async move { create(&st, &by, asked, LAND_WITHIN).await })
+        .await
+        .map(Json)
+}
+
+/// How long a freeze is tried while others move the state key that it is written on. Whoever may
+/// change a role, a provider, a tag key, a tag, a deny rule or the project does, and that can be whom
+/// the freeze is for.
+const LAND_WITHIN: Duration = Duration::from_secs(30);
+
+/// The rest of [`create_freeze`], tried for `within`. The same freeze asked for again answers the
+/// one there is.
+pub(crate) async fn create(
+    st: &AppState,
+    by: &Authorized,
+    asked: NewFreeze,
+    within: Duration,
+) -> Result<Freeze, ApiError> {
+    let of = scope(asked.organization, asked.project);
+    let uid = resolved(&of, state_now(st, &of).await?.map(|(s, _)| s))?;
+    let hold = Hold {
+        v: VERSION,
+        uid: Uuid::now_v7(),
+        node_uid: uid,
+        level: match asked.level {
+            FreezeLevel::Stopped => Level::Stopped,
+        },
+        deletes: match asked.deletes {
+            FreezeDeletes::Refused => Deletes::Refused,
+        },
+        reason: asked.reason,
+        by: who(by.principal()),
+        time: now(),
+        changes: Vec::new(),
+        lifted: None,
+    };
+    let key = freeze_key(&of)?;
+    let mut writes = vec![
+        Operation::Put {
+            key: key.clone(),
+            value: hold.encode()?,
+        },
+        state_as(&of, uid, Life::Active)?,
+    ];
+    if let Some(note) = &asked.note {
+        let (v, note) = (VERSION, note.clone());
+        writes.push(Operation::Put {
+            key: holds::note_key(&hold.uid.to_string()).map_err(internal)?,
+            value: serde_json::to_vec(&Note { v, note })?,
+        });
+    }
+    let there = async || already(st, &of, &hold, asked.note.as_ref()).await;
+    let give_up = Instant::now() + within;
+    if let Some(there) = there().await? {
+        return Ok(there);
+    }
+    has_room(st).await?;
+    loop {
+        let state = state_now(st, &of).await?;
+        if resolved(&of, state.map(|(s, _)| s))? != uid {
+            return Err(changed(&of));
+        }
+        let unfrozen = Condition::Absent { key: key.clone() };
+        let at = state.map(|(_, at)| at);
+        let done = write_at(by, &of, at, Some(unfrozen), writes.clone()).await?;
+        log(by.principal(), &of, Some(hold.uid), "made", &done);
+        if matches!(done, Err(StoreError::ConditionFailed { .. })) {
+            if Instant::now() >= give_up {
+                return Err(changed(&of));
+            }
+            // Always the shortest wait: each try has the same chance to come between two changes.
+            retry_wait(1).await;
+            if let Some(there) = there().await? {
+                return Ok(there);
+            }
+            continue;
+        }
+        done?;
+        return answer(st, of, hold, asked.note).await;
+    }
+}
+
+/// `hold` as the answer to the request that made it, or asked for it again. The freeze is there
+/// whatever comes of the count of its instances, which is then left out.
+async fn answer(
+    st: &AppState,
+    of: Scope,
+    hold: Hold,
+    note: Option<String>,
+) -> Result<Freeze, ApiError> {
+    let instances = instances_of(st, &of).await;
+    let mut freeze = shown(of, Some(hold))?;
+    freeze.note = note;
+    freeze.instances = instances
+        .inspect_err(|e| tracing::warn!(error = %e, "the instances of a freeze were not counted"))
+        .ok();
+    Ok(freeze)
+}
+
+/// The freeze there is on `of`, if it is the one `asked` for with `note`; another is refused.
+/// `None`: there is none.
+async fn already(
+    st: &AppState,
+    of: &Scope,
+    asked: &Hold,
+    note: Option<&String>,
+) -> Result<Option<Freeze>, ApiError> {
+    let Some(v) = st.seam.get(&freeze_key(of)?).await? else {
+        return Ok(None);
+    };
+    let what = path(of);
+    let Some(there) = read(&v) else {
+        let why = format!("{what} is frozen already, by a record that cannot be read: lift it");
+        return Err(ApiError::NameTaken(why));
+    };
+    let noted = note_of(st, Some(there.uid)).await?;
+    let same = there.node_uid == asked.node_uid
+        && (there.level, there.deletes) == (asked.level, asked.deletes)
+        && there.reason == asked.reason
+        && noted.as_ref() == note;
+    if !same {
+        let id = there.uid;
+        let why = format!("{what} is frozen already, by the freeze {id}: lift it first");
+        return Err(ApiError::NameTaken(why));
+    }
+    answer(st, of.clone(), there, noted).await.map(Some)
+}
+
+/// Refuses one freeze more than [`MAX_FREEZES`]. It is counted, not a condition of the write: what
+/// a node is told has room for the few more that requests at the same time could make.
+async fn has_room(st: &AppState) -> Result<(), ApiError> {
+    let all = holds::prefix().map_err(internal)?;
+    let mut left = MAX_FREEZES;
+    let full = find_row(st, &all, |_, _| {
+        left -= 1;
+        (left == 0).then_some(())
+    });
+    match full.await? {
+        None => Ok(()),
+        Some(()) => Err(ApiError::FailedPrecondition(format!(
+            "there are {MAX_FREEZES} freezes, the most there can be: freeze an organization \
+             rather than each of its projects, or lift some"
+        ))),
+    }
+}
+
+// ---------- the lift ----------
+
+/// Of a freeze by its id.
+const LIFT: &str = ":lift";
+
+pub async fn lift_freeze(
+    State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
+    Path(id): Path<String>,
+    b: Body<LiftFreeze>,
+) -> Result<Json<Freeze>, ApiError> {
+    let Some(id) = id.strip_suffix(LIFT) else {
+        return Err(ApiError::NotFound(format!("platform/freezes/{id}")));
+    };
+    let asked = body(b)?;
+    asked.validate()?;
+    let (of, hold) = by_id(&st, id).await?;
+    in_own_task(async move { lift(&st, &by, of, Some(hold.uid), asked.reason).await })
+        .await
+        .map(Json)
+}
+
+pub async fn lift_freeze_of(
+    State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
+    b: Body<LiftFreezeOf>,
+) -> Result<Json<Freeze>, ApiError> {
+    let asked = body(b)?;
+    asked.validate()?;
+    let of = scope(asked.organization, asked.project);
+    in_own_task(async move { lift(&st, &by, of, None, asked.reason).await })
+        .await
+        .map(Json)
+}
+
+/// Lifts the freeze `uid` on `of`, or, without `uid`, the one there whose record cannot be read: a
+/// record that can moves to those that were lifted, the other goes, and so does one that has no room
+/// left for its end, with its note. On the condition that it is as it was read, and that the state
+/// key of what it froze is. Without `uid`, one that can be read is refused: it can be a later one
+/// than the caller means, whose first try was made and its answer lost.
+async fn lift(
+    st: &AppState,
+    by: &Authorized,
+    of: Scope,
+    uid: Option<Uuid>,
+    reason: String,
+) -> Result<Freeze, ApiError> {
+    let lifted = Lifted {
+        by: who(by.principal()),
+        time: now(),
+        reason,
+    };
+    let key = freeze_key(&of)?;
+    for failed in 0..CAS_RETRIES {
+        if failed > 0 {
+            retry_wait(failed).await;
+        }
+        let missing = || ApiError::NotFound(format!("a freeze of {}", path(&of)));
+        let v = st.seam.get(&key).await?.ok_or_else(missing)?;
+        let mut hold = read(&v);
+        match (uid, hold.as_ref().map(|h| h.uid)) {
+            (None, Some(id)) => {
+                let of = path(&of);
+                let why = format!("{of} is frozen by the freeze {id}: lift it by that id");
+                return Err(ApiError::FailedPrecondition(why));
+            }
+            (asked, there) if asked != there => return Err(missing()),
+            _ => {}
+        }
+        // Not decoded: the lift is made whatever it says.
+        let state = st.seam.get(&state_key(&of)?).await?;
+        let mut writes = vec![Operation::Delete { key: key.clone() }];
+        if let Some(h) = &mut hold {
+            h.lifted = Some(lifted.clone());
+            writes.push(if let Ok(value) = h.encode() {
+                let key = ended_key(&of, h.uid)?;
+                Operation::Put { key, value }
+            } else {
+                tracing::error!(object = %path(&of), uid = %h.uid,
+                    "the record of a freeze cannot take its end: its lift keeps no history");
+                let key = holds::note_key(&h.uid.to_string()).map_err(internal)?;
+                Operation::Delete { key }
+            });
+        }
+        let as_read = Condition::Revision {
+            key: key.clone(),
+            revision: v.revision,
+        };
+        let at = state.map(|s| s.revision);
+        let done = write_at(by, &of, at, Some(as_read), writes).await?;
+        let id = hold.as_ref().map(|h| h.uid);
+        log(by.principal(), &of, id, "lifted", &done);
+        if matches!(done, Err(StoreError::ConditionFailed { .. })) {
+            continue;
+        }
+        done?;
+        let mut freeze = shown(of, hold)?;
+        // Also of a record that could not be read, which has none.
+        freeze.lifted = Some(api::Lifted {
+            by: lifted.by,
+            time: lifted.time,
+            reason: lifted.reason,
+        });
+        freeze.note = note_of(st, id).await.unwrap_or_default();
+        return Ok(freeze);
+    }
+    Err(ApiError::Aborted(format!(
+        "{} changed: lift its freeze again",
+        path(&of)
+    )))
+}
+
+fn ended_key(of: &Scope, uid: Uuid) -> Result<Key, ApiError> {
+    match of {
+        Scope::Organization { org } => holds::ended_key(org, None, uid),
+        Scope::Project { org, project } => holds::ended_key(org, Some(project), uid),
+        Scope::Platform => return Err(ApiError::Internal("the platform has no freeze".into())),
+    }
+    .map_err(internal)
+}
+
+#[cfg(all(test, feature = "test-util"))]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+    use crate::testing;
+    use torngat_iam::PersonOwner;
+
+    /// What a record says of each kind of caller. The longest, a person's, is one that a record can
+    /// hold: a freeze that they ask for is not an internal error.
+    #[test]
+    fn a_record_can_name_every_caller() {
+        let long = Name::new("a".repeat(63)).unwrap();
+        let id = "\"".repeat(torngat_api::iam::MAX_PRINCIPAL_ID_LEN);
+        let mut longest = testing::person(7, &id);
+        if let Principal::User(p) = &mut longest {
+            p.owner = PersonOwner::Organization {
+                name: long.clone(),
+                uid: Uuid::from_u128(1),
+            };
+            p.provider = long;
+        }
+        let mut operator = testing::person(7, "olga");
+        if let Principal::User(p) = &mut operator {
+            p.owner = PersonOwner::Platform;
+        }
+        let ends = "00000000-0000-0000-0000-000000000007)";
+        for (by, start, end) in [
+            (testing::principal(), "admin:test", ""),
+            (testing::service_account(7), "serviceAccount:", ends),
+            (testing::person(7, "vera"), "user:orgs/acme/idp/", ends),
+            (operator, "user:platform/idp/", ends),
+            (longest, "user:orgs/aaa", ends),
+        ] {
+            let who = who(&by);
+            assert!(who.starts_with(start) && who.ends_with(end), "{who}");
+            assert!(who.len() <= holds::MAX_BY_BYTES, "{who}");
+        }
+    }
+}

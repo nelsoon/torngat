@@ -360,6 +360,26 @@ fn upload_and_deleted_shown_fields() {
     assert!(deleted.iter().eq(samples::DELETED_SHOWN), "{deleted:?}");
 }
 
+/// The customer reads that something is frozen and why; who froze it, the note, how it ended and the
+/// nodes are the operator's.
+#[test]
+fn freeze_view_shown_fields() {
+    fn is_shown(_: &impl Shown) {}
+    let freeze = samples::freeze();
+    let view = FreezeView::from(freeze.clone());
+    is_shown(&view);
+    let shown = to_json(&view);
+    let seen = paths(&shown);
+    assert!(seen.iter().eq(samples::FREEZE_SHOWN), "{seen:?}");
+    let whole = paths(&to_json(&freeze));
+    let hidden: Vec<_> = whole.difference(&seen).collect();
+    assert!(hidden.into_iter().eq(samples::FREEZE_HIDDEN));
+    let text = shown.to_string();
+    for marker in MARKERS {
+        assert!(!text.contains(marker), "{marker}: {text}");
+    }
+}
+
 /// Each marker is in a stored object: one that is in none would prove nothing of the views.
 #[test]
 fn every_marker_is_in_a_stored_object() {

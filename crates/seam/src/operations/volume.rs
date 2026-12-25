@@ -11,6 +11,10 @@ use super::OpError;
 
 /// The record of a volume's key, by the volume's uid (`keys/volumes/<uid>`): the key wrapped by
 /// its project's key, until the volume is gone. At-rest format, unchanged.
+///
+/// It has no version. A version that changes what a record needs to be opened (another key than
+/// `project_key`, or one more) must add a field for that: the end of a project of an older
+/// controller does not decode such a record, so it stops and destroys nothing.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VolumeKeyRecord {

@@ -8140,6 +8140,92 @@ async fn a_tenancy_delete_is_logged_with_its_uid() {
     assert_eq!(tenancy_lines(&logs), want);
 }
 
+/// A freeze and its lift are logged with what they are on, the freeze's id and the administrator
+/// key's name, and never with the reason or the note. A refused one, and the same one asked for
+/// again, log nothing. On one thread, so that the capture sees the task the write runs in.
+#[tokio::test]
+async fn a_freeze_and_its_lift_are_logged() {
+    const FREEZES: &str = "/v1/platform/freezes";
+    let e = env().await;
+    let logs = LogCapture::start();
+    let body = json!({"organization": "acme", "level": "stopped", "reason": "secret one",
+                      "note": "secret two"});
+    let (s, made) = call(&e.app, "POST", FREEZES, Some(body.clone()), true).await;
+    assert_eq!(s, StatusCode::OK, "{made}");
+    let (s, v) = call(&e.app, "POST", FREEZES, Some(body.clone()), true).await;
+    assert_eq!((s, &v), (StatusCode::OK, &made));
+    let mut other = body;
+    other["reason"] = json!("secret three");
+    let (s, v) = call(&e.app, "POST", FREEZES, Some(other), true).await;
+    assert_eq!(s, StatusCode::CONFLICT, "{v}");
+    let uid = made["uid"].as_str().unwrap();
+    let lift = format!("{FREEZES}/{uid}:lift");
+    for want in [StatusCode::OK, StatusCode::NOT_FOUND] {
+        let why = json!({"reason": "secret four"});
+        let (s, v) = call(&e.app, "POST", &lift, Some(why), true).await;
+        assert_eq!(s, want, "{v}");
+    }
+    let text = logs.text();
+    let lines: Vec<_> = text
+        .lines()
+        .filter(|l| l.contains("operator_freeze"))
+        .collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    for (line, said) in lines.iter().zip(["freeze made", "freeze lifted"]) {
+        for part in [said, "WARN", "orgs/acme", uid, "by_name=test"] {
+            assert!(line.contains(part), "{part}: {line}");
+        }
+    }
+    assert!(!text.contains("secret"), "{text}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// A freeze whose record can be read but has no room left for its end is lifted all the same, without
+/// history, as one that cannot be read: nothing stays frozen for good. The log says so, with nothing
+/// of the record. On one thread, so that the capture sees the task the write runs in.
+#[tokio::test]
+async fn a_freeze_with_no_room_for_its_end_is_lifted_without_history() {
+    use torngat_seam::holds::{Hold, MAX_HOLD_BYTES, note_key, org_key};
+    const FREEZES: &str = "/v1/platform/freezes";
+    let e = env().await;
+    let body = json!({"organization": "acme", "level": "stopped", "reason": "secret one",
+                      "note": "secret two"});
+    let (s, made) = call(&e.app, "POST", FREEZES, Some(body.clone()), true).await;
+    assert_eq!(s, StatusCode::OK, "{made}");
+    let uid = made["uid"].as_str().unwrap();
+    let key = org_key(&"acme".try_into().unwrap()).unwrap();
+    let mut hold = Hold::decode(&e.store.get(&key).await.unwrap().unwrap().value).unwrap();
+    hold.changes = vec![json!("")];
+    let room = MAX_HOLD_BYTES - hold.encode().unwrap().len();
+    hold.changes = vec![json!("s".repeat(room))];
+    let full = hold.encode().unwrap();
+    assert_eq!(full.len(), MAX_HOLD_BYTES);
+    let put = e.store.put(key, full, torngat_store::Precondition::None);
+    put.await.unwrap();
+
+    let logs = LogCapture::start();
+    let lift = format!("{FREEZES}/{uid}:lift");
+    let why = json!({"reason": "secret three"});
+    let (s, v) = call(&e.app, "POST", &lift, Some(why), true).await;
+    assert_eq!((s, &v["uid"]), (StatusCode::OK, &made["uid"]), "{v}");
+    for state in ["in_force", "lifted"] {
+        let list = format!("{FREEZES}?state={state}");
+        let (s, v) = call(&e.app, "GET", &list, None, true).await;
+        assert_eq!((s, &v["items"]), (StatusCode::OK, &json!([])), "{state}");
+    }
+    let note = e.store.get(&note_key(uid).unwrap()).await.unwrap();
+    assert_eq!(note, None, "its note goes with it");
+    let text = logs.text();
+    let line = text.lines().find(|l| l.contains("keeps no history"));
+    let line = line.unwrap();
+    assert!(line.contains("orgs/acme") && line.contains(uid), "{line}");
+    assert!(text.contains("freeze lifted"), "{text}");
+    assert!(!text.contains("secret") && !text.contains("sss"), "{text}");
+    let (s, v) = call(&e.app, "POST", FREEZES, Some(body), true).await;
+    assert_eq!(s, StatusCode::OK, "it can be frozen again: {v}");
+    e.store.shutdown().await.unwrap();
+}
+
 /// Every write of an identity provider logs its path with its uid and the administrator key's name,
 /// and of a change that it disabled or enabled the provider, if it did; never a text of the request. A refused
 /// one logs no such line. On one thread, so that the capture sees the task the write runs in.

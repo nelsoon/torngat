@@ -57,6 +57,22 @@ torngat project delete acme/web
 - A list has 100 projects a page, or `page_size` (at most 1000). While the answer has a `next_page_token`, ask again with
   `page_token` set to it.
 
+## When the operator froze it
+
+The platform's operator can **freeze** a project, or your whole organization: the instances in it are stopped, and none
+starts until the operator lifts the freeze. Nothing is deleted. Your settings stay: the instances that should run start
+again by themselves then.
+
+- `GET /v1/orgs/{org}/freezes` lists the freezes on your organization and its projects: what is frozen (`project`; without
+  it, the whole organization), since when (`time`), and the operator's `reason`. A freeze whose record is damaged has no
+  `reason` and no `time`; it freezes all the same. The list is asked on the organization: with a role on one project alone
+  you see in the `status.message` of its instances that it is frozen, and not why. Ask an administrator of your organization.
+- A frozen instance does not run, and its `status.message` says that the operator froze it. One that was running becomes
+  `stopped`; one made meanwhile waits in `pending`. A start is accepted, and takes effect when the freeze is lifted.
+- A project with a freeze of its own cannot be deleted: the answer is `400 FAILED_PRECONDITION`. A freeze of the whole
+  organization does not stop the delete of its projects yet.
+- Only the operator can lift a freeze. Ask them, and name what is frozen.
+
 ## Delete a project
 
 Delete what is in it first: instances, then volumes, images and networks. A delete never deletes them for you, nor their
@@ -69,7 +85,8 @@ cannot be read, or that the project's key "still wraps the key of a volume": the
 - Send the project's `uid`. `torngat project delete` reads it for you, and prints it; in a script, give `--uid UID`. If
   another project has the name by then, the answer is `409 ABORTED` and nothing is deleted.
 - `409 ABORTED` with "the delete of a project is being finished" means that another project's delete is at its last step, or
-  that your own, sent before, still goes on: send the same delete again.
+  that your own, sent before, still goes on: send the same delete again. Until you do, your project stays `deleting`, and
+  nothing can be created in it.
 - If no answer comes, or `503`, or an answer with a `cleanup` text (the project is deleted, but not all that was kept of
   it is removed yet), send the same delete again, with the `uid`. `404 NOT_FOUND` then means that it was done. `403 PERMISSION_DENIED`
   after a delete you sent can mean the same, when your role was on the project alone and went with it: an `admin` of the

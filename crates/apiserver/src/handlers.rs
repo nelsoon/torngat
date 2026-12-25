@@ -8,7 +8,7 @@ use axum::extract::{Extension, Path, Query, State};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
-use torngat_api::compute::{Instance, InstancePhase, InstanceSpec, InstanceStatus};
+use torngat_api::compute::{Instance, InstancePhase, InstanceSpec, InstanceStatus, PowerState};
 use torngat_api::node::Node;
 use torngat_api::operation::Operation;
 use torngat_api::view::InstanceView;
@@ -21,9 +21,10 @@ use uuid::Uuid;
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::creates::{NotMade, RequestId, create_in};
-use crate::crud::{CAS_RETRIES, Input, Kind, new_object, retry_wait};
+use crate::crud::{CAS_RETRIES, Input, Kind, invalid, new_object, retry_wait};
 use crate::merge::Update;
 use crate::revision::{check_etag, etag};
+use crate::tenancy::delete::is_under_a_freeze;
 use crate::tenancy::{Resolved, uid_now};
 use crate::{ApiError, AppState};
 
@@ -306,9 +307,33 @@ pub async fn get_instance(
     State(st): State<AppState>,
     Path((org, project, instance)): Path<(String, String, String)>,
 ) -> Result<Show<InstanceView>, ApiError> {
-    load_instance(&st, &org, &project, &instance)
-        .await
-        .map(|i| Show(shown(i).into()))
+    let i = load_instance(&st, &org, &project, &instance).await?;
+    let mut i = [shown(i)];
+    say_frozen(&st, &project_scope(&org, &project)?, &mut i).await?;
+    let [i] = i;
+    Ok(Show(i.into()))
+}
+
+/// What an instance that is on no node says while a freeze keeps it from starting. One on a node
+/// says it by its node's report.
+const NOT_STARTED: &str =
+    "not started: the project or organization is frozen by the platform's operator";
+
+/// Gives those of `instances`, of the project `of`, that wait for a node under a freeze, the message
+/// that says why. The freezes are read only when there is such an instance.
+async fn say_frozen(st: &AppState, of: &Scope, instances: &mut [Instance]) -> Result<(), ApiError> {
+    let waits = |i: &&mut Instance| {
+        i.status.node.is_none()
+            && i.metadata.delete_time.is_none()
+            && i.spec.power_state == PowerState::Running
+    };
+    let mut waiting = instances.iter_mut().filter(waits).peekable();
+    if waiting.peek().is_some() && is_under_a_freeze(st, of).await? {
+        for i in waiting {
+            i.status.message = Some(NOT_STARTED.to_owned());
+        }
+    }
+    Ok(())
 }
 
 /// An instance as the API shows it: `deleting` while its delete waits for its node.
@@ -355,6 +380,7 @@ pub async fn list_instances(
     })
     .await?;
     page.items = page.items.into_iter().map(shown).collect();
+    say_frozen(&st, scope, &mut page.items).await?;
     Ok(Json(page).into())
 }
 
@@ -404,6 +430,20 @@ pub(crate) async fn page(
         .then(|| rows.last().map(|(k, _)| last_segment(k).to_owned()))
         .flatten();
     Ok((rows, next_page_token))
+}
+
+/// The key that the page token `token` of a list across projects names: the last one before the page,
+/// without its keyspace, as its name alone does not say its project ([`token_of`]).
+pub(crate) fn key_of_token(prefix: &Prefix, token: &str) -> Result<Key, ApiError> {
+    let keyspace = prefix.as_str().split('/').next().unwrap_or_default();
+    let key = Key::new(keyspace, token.split('/')).ok();
+    key.filter(|k| k.has_prefix(prefix))
+        .ok_or_else(|| invalid("invalid page_token"))
+}
+
+/// The page token to go on after `last` ([`key_of_token`]).
+pub(crate) fn token_of(last: &Key) -> Option<String> {
+    Some(last.as_str().split_once('/')?.1.to_owned())
 }
 
 pub async fn update_instance(

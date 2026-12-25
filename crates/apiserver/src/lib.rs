@@ -39,6 +39,7 @@ mod crud;
 mod custom_roles;
 mod deny_rules;
 mod error;
+mod freezes;
 mod handlers;
 mod identity_providers;
 mod images;

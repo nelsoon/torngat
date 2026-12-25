@@ -359,7 +359,9 @@ Only the API writes a type's record; the controller's passes read it, whether it
   stays `removing` with the node's last report under `last`. `Node::health_of` and `Node::takes_instances` do not read
   it, and a source check pins its readers (`reachability_decides_nothing`). `node list` shows it as `REACHABLE`.
 - A freeze of an organization or a project (#552 R3-12) is one record under `holds/orgs/`
-  (`crates/seam/src/holds.rs`); nothing writes one yet (g1b's route will). The scheduler's view
+  (`crates/seam/src/holds.rs`), written by the operator's routes under `/v1/platform/freezes`
+  (`crates/apiserver/src/platform/freezes.rs`); lifted, it moves to `holds/ended/` with its id, and
+  the operator's note on it is apart, `platform/holdnotes/<uid>`. The scheduler's view
   and the node index each keep the frozen scopes from their watch: the scheduler places and
   starts nothing under one, and each node is told the frozen scopes of what is on it (`Sync` kind
   `HOLDS`, `torngat_api::node::NodeHolds`, `World::holds_of`), always, also when there is none,
@@ -772,7 +774,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   A **deny rule** (`api/src/deny.rs`, `crates/iam/src/deny.rs`; #560) says what an organization's callers may not do in it, whatever their roles give. It is on the organization or
   on one of its projects and reaches all that is below; it names up to 4 principals (all, every user, every service
   account, or one user, group or account), up to 4 it lets through, and up to 16 permissions, or the set `changes` (each
-  that is not a `get` or a `list`, but for `iam.denyRules.delete`, as no rule denies what repairs the rules). An
+  that is not a `get` or a `list`, but for `iam.denyRules.delete`, as no rule denies what repairs the rules, nor the list of the freezes). An
   organization has 32 at most. As stored (`DenyRuleRecord`, version 1, at most 8 KiB)
   it is read whole or not at all. `decide` is given every rule of the organization (`Facts::rules`): it keeps those on
   the nodes of the chain that are about the caller, once for all the permissions of a request. One that cannot be read is
@@ -2210,7 +2212,8 @@ the planned seam are the step 2 spec's; the scan shows where the code differs fr
 | `compute/`, `storage/`, `images/`, `network/`, `ops/` | read, write | read, write | read, write | read, write |
 | `platform/nodes/`, `platform/storagepools/`, `platform/roleremovals/` | read, write | read, write | read, write | read, write |
 | `tenancy/` | read, write | read, write (#555) | no | no |
-| `holds/orgs/` (the operator's freezes, #552) | read, write | read (g1b's route will write) | read | read |
+| `holds/orgs/` (the operator's freezes, #552) | read, write | read, write | read | read |
+| `holds/ended/`, `platform/holdnotes/` (freezes lifted, the operator's notes) | read, write | read, write | no | no |
 | `iam/orgs/`, `iam/gone/orgs/` | read, write | read, write (#557) | no | no |
 | `iam/platform/`, `iam/gone/platform/` | read, write | read, for the gate's decisions (#556); write of its `providers`, `providerchange` and `state`, for the platform's identity providers (#557) | no | no |
 | `platform/providernetworks/` | read, write | read, write | read | read (since S2-4n an address is given in the network's allocation record, under `network/`; the network's key is only in the transaction's condition) |

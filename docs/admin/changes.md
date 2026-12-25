@@ -129,9 +129,9 @@ a project made later under the same name never gets the key of an earlier one. K
 
 ## Nodes wait to be told what is frozen before they start instances
 
-- The platform's operator will be able to freeze an organization or a project: its instances stop on every node, and
-  start again when the freeze is lifted. This version brings what the controllers and the nodes need for it; the
-  command comes in a later one, so nothing is frozen yet.
+- You can now freeze an organization or a project: its instances stop on every node, and
+  start again when the freeze is lifted ([Freeze a customer](organizations.md#freeze-a-customer)). Freeze nothing before
+  every controller and node is updated: an older node keeps running what is frozen.
 - **Update the controllers first, then the nodes.** The controller now tells each node what is frozen, also when
   nothing is. A node of this version starts no instance until it was told once since its agent started. Under a
   controller of the previous version it is told nothing: what runs keeps running, but an instance that stops, or is new
