@@ -149,9 +149,9 @@ impl Given {
                 parent: None,
                 state: Some(state),
                 bindings,
-                // Not read here, where nothing looks at one. This must end with the first change that
-                // judges the condition of a role binding in `standing`: a project then needs its
-                // organization's tags here too.
+                // Not read here: only the formula of a condition reads one, and none is asked for what
+                // is done with this. `standing` does not judge a condition, and one that is there never
+                // counts for the last administrator, nor for who may give a role.
                 tags: None,
             },
             providers: rows.into_iter().map(provider).collect(),
@@ -771,6 +771,7 @@ async fn create_in(
             create_time: now(),
             created_by: by.author(),
             origin: Origin::Direct,
+            condition: None,
         };
         if let Err(mut refused) = given.takes(&record) {
             if let ApiError::AlreadyGiven { id, .. } = &mut refused {

@@ -129,6 +129,8 @@ torngat deny-rule delete acme/no-prod-deletes
 
 - **Where**: `--project ORG/PROJECT`, on that project; or `--whole-org`, on the organization, and it counts in all of its projects. One of
   the two is needed: the project is never taken from `TORNGAT_PROJECT`. Nothing in a project lifts a rule.
+  To hold the [tags](tags.md) of a project, put the rule on the organization: tags are changed with a permission there, so a rule on the
+  project does not hold them.
 - **Who** (`--for`, 1 to 4 times): `all`, `users`, `service_accounts`, or one `user:PROVIDER/ID` or `group:PROVIDER/ID`, written as in a role.
   `--except` lets up to 4 of them through.
 - **What**: `--permission`, up to 16 by name, or `--changes`: everything that is more than reading, consoles too.

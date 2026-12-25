@@ -4,18 +4,20 @@
 mod custom;
 mod deny;
 
+use std::collections::BTreeSet;
+
 use torngat_api::iam::Node;
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
-    By, Catalogue, Facts, Outcome, Permission, PersonOwner, Provider, Who, decide,
-    is_last_administrator, may_give, standing,
+    By, Catalogue, Facts, Outcome, Permission, PersonOwner, Provider, StoredBinding, Undecided,
+    Who, decide, formulas_asked, is_last_administrator, may_give, standing,
 };
 
 use crate::roles::net_ops;
 use crate::world::{
-    DAMAGES, World, folder, name, of_org, org, person_of, principal, project, role, scope, stored,
-    uid,
+    DAMAGES, World, active, condition, folder, name, of_org, org, person, person_of, principal,
+    project, role, scope, stored, uid,
 };
 
 /// splitmix64: a failure is found again by its seed.
@@ -505,6 +507,105 @@ fn a_damaged_grant_never_widens_a_decision() {
         lost += usize::from(refused && matches!(ask(&intact), Outcome::Allow { .. }));
     });
     assert!(lost > 500, "{lost} would have been allowed");
+}
+
+/// Grants with a condition, each answered with true, with false or not at all: the caller is allowed
+/// when one that is always given or whose condition is true allows them; when none does and one has no
+/// answer, nothing is decided; else the refusal is the one without them. What is asked is those that
+/// could make the difference. None of them counts for giving a role, nor as the last administrator.
+#[test]
+fn a_condition_without_a_clear_answer_never_allows() {
+    let catalogue = catalogue();
+    let (mut met, mut unmet, mut open) = (0, 0, 0);
+    each_case(|r, plan, mut facts, who, p, spot| {
+        let node = plan.node(spot);
+        let role = role(ROLES[r.below(ROLES.len())]);
+        // Of each, whether it has no condition; else the answer, if there is one.
+        let kinds = [Err(()), Ok(None), Ok(Some(false)), Ok(Some(true))];
+        let when: Vec<_> = plan.grants.iter().map(|_| kinds[r.below(4)]).collect();
+        // Some have the same formula, and so the same answer.
+        let text = |g: usize| when[g].ok().map(|answer| format!("{answer:?} {}", g % 3));
+        let of = |b: &StoredBinding| b.binding.as_ref().unwrap().uid.as_u128() as usize - 1000;
+        let mut always = facts.clone();
+        for on in &mut always.chain {
+            on.bindings.retain(|b| when[of(b)].is_err());
+        }
+        for b in facts.chain.iter_mut().flat_map(|on| &mut on.bindings) {
+            let g = of(b);
+            let b = b.binding.as_mut().unwrap();
+            b.condition = text(g).map(|text| condition(&text));
+            if let (Some(formula), Ok(Some(answer))) = (b.formula(), when[g]) {
+                facts.answers.insert(formula.clone(), answer);
+            }
+        }
+        let could = |g: &usize| plan.gives(&plan.grants[*g], p, spot);
+        let could: Vec<_> = (0..plan.grants.len()).filter(could).collect();
+        let any = |w| could.iter().any(|g| when[*g] == w);
+        let got = decide(&catalogue, &facts, who, p, scope(&node));
+        let told = format!("{p} on {node}: {plan:?}, {when:?}");
+        if any(Err(())) || any(Ok(Some(true))) {
+            assert!(matches!(got, Ok(Outcome::Allow { .. })), "{told}: {got:?}");
+            met += usize::from(!any(Err(())));
+        } else if any(Ok(None)) {
+            assert_eq!(got, Err(Undecided::NoAnswer), "{told}");
+            open += 1;
+        } else {
+            let without = decide(&catalogue, &always, who, p, scope(&node));
+            assert_eq!(got, without, "{told}");
+            assert!(matches!(got, Ok(Outcome::Deny { .. })), "{told}: {got:?}");
+            unmet += usize::from(!could.is_empty());
+        }
+
+        let asked = formulas_asked(&catalogue, &facts, who, p, scope(&node)).unwrap();
+        let asked: Vec<_> = asked.iter().map(|f| f.text.clone()).collect();
+        // None when one of them has no condition.
+        let differ: Option<BTreeSet<_>> = could.iter().map(|g| text(*g)).collect();
+        let differ: Vec<_> = differ.unwrap_or_default().into_iter().collect();
+        assert_eq!(asked, differ, "{told}");
+
+        let gives = |facts| may_give(&catalogue, facts, who, &role, scope(&node));
+        assert_eq!(gives(&facts), gives(&always), "{told}");
+        for (on, always) in facts.chain.iter().zip(&always.chain) {
+            for b in &on.bindings {
+                let last = |on| is_last_administrator(&catalogue, on, &facts.providers, &b.id);
+                assert_eq!(last(on), last(always), "{told}");
+            }
+        }
+    });
+    assert!(
+        met > 200 && unmet > 200 && open > 200,
+        "{met}, {unmet}, {open}"
+    );
+}
+
+/// As many formulas as can be stored are asked in one decision, one that several grants have once; of
+/// one more none is asked.
+#[test]
+fn the_formulas_of_a_decision_are_bounded() {
+    let acme = org("acme");
+    let mut w = World {
+        nodes: vec![(acme.clone(), None, active(1))],
+        ..World::default()
+    };
+    let provider = Provider {
+        uid: uid(10),
+        disabled: false,
+    };
+    w.providers.push((acme.clone(), provider));
+    let ann = Who::from(&person(10, "ann", Groups::NotStated));
+    let mut asked = |formulas: u128| {
+        w.bindings.clear();
+        for n in 0..2 * formulas {
+            w.grant(100 + n, &acme, "viewer", principal(10, "ann"));
+            w.bindings.last_mut().unwrap().condition = Some(condition(&(n % formulas).to_string()));
+        }
+        let read = Permission::ComputeInstancesGet;
+        let facts = w.facts(&acme);
+        let asked = formulas_asked(&catalogue(), &facts, &ann, read, scope(&acme));
+        asked.map(|a| a.len())
+    };
+    assert_eq!(asked(96), Ok(96));
+    assert_eq!(asked(97), Err(Undecided::TooManyFormulas));
 }
 
 /// Tags and the time are there for what is to come (#559): whatever they are, each answer is the one

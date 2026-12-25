@@ -9,6 +9,7 @@
 #![forbid(unsafe_code)]
 
 mod class;
+mod condition;
 mod custom;
 mod decide;
 mod deny;
@@ -29,13 +30,18 @@ use torngat_pki::admin::AdminFingerprint;
 use uuid::Uuid;
 
 pub use class::Class;
+pub use condition::{
+    Condition, ConditionBound, Formula, FormulaEnv, MAX_CONDITION_BYTES_PER_NODE,
+    MAX_CONDITION_LEN, MAX_CONDITIONS_PER_NODE, MAX_FORMULA_LEN, MAX_FORMULAS_ASKED, NamedTag,
+    NamedValue, room_for,
+};
 pub use custom::{
     Custom, CustomOwner, DamagedRole, Format, RoleDamage, StoredRole, StoredRoles, decode_roles,
 };
 pub use decide::{
     By, Facts, Give, NodeFacts, Outcome, Owner, Provider, Undecided, User, Who, belongs,
-    custom_roles_for, damaged, decide, first_lacking, is_last_administrator, may_give,
-    may_give_role, standing, unusable_rules,
+    custom_roles_for, damaged, decide, decide_for_giving, first_lacking, formulas_asked,
+    is_last_administrator, may_give, may_give_role, standing, unusable_rules,
 };
 pub use deny::{
     DenyRule, DenyRuleDamage, DenyRuleRecord, MAX_DENY_RULE_RECORD_LEN, StoredDenyRule,
@@ -230,6 +236,21 @@ pub trait Evaluator: fmt::Debug + Send + Sync {
         Ok(permissions.first().copied())
     }
 
+    /// Whether `who` has `permission` on `scope` to give it to others ([`decide_for_giving`]). By an
+    /// evaluator that does not say, nobody has any.
+    fn decide_for_giving(
+        &self,
+        _facts: &Facts,
+        _who: &Who,
+        _permission: Permission,
+        _scope: Scope<'_>,
+    ) -> Result<Outcome, Undecided> {
+        Ok(Outcome::Deny {
+            held_by: Vec::new(),
+            rules: Vec::new(),
+        })
+    }
+
     /// The custom roles to name to `who` in a refusal of `permission` ([`custom_roles_for`]).
     fn custom_roles(&self, _: &Facts, _: &Who, _: Permission, _: Scope<'_>) -> Vec<RoleName> {
         Vec::new()
@@ -296,6 +317,16 @@ impl Evaluator for Roles {
         scope: Scope<'_>,
     ) -> Result<Option<Permission>, Undecided> {
         first_lacking(&self.0, facts, who, permissions, scope)
+    }
+
+    fn decide_for_giving(
+        &self,
+        facts: &Facts,
+        who: &Who,
+        permission: Permission,
+        scope: Scope<'_>,
+    ) -> Result<Outcome, Undecided> {
+        decide_for_giving(&self.0, facts, who, permission, scope)
     }
 
     fn custom_roles(

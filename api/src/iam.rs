@@ -32,7 +32,8 @@ pub const MAX_PRINCIPAL_ID_LEN: usize = 255;
 pub const MAX_CUSTOM_ROLES_NAMED: usize = 16;
 /// Most role bindings on one node (those it inherits are not counted).
 pub const MAX_ROLE_BINDINGS_PER_NODE: usize = 256;
-/// Longest record of a role binding as stored, in bytes. One that names a user by an identifier full
+/// Longest record of a role binding as stored, in bytes, beside its condition, which has a bound of its
+/// own (8 KiB). One that names a user by an identifier full
 /// of characters that JSON escapes, or that such a user makes, can be longer: it is refused.
 pub const MAX_ROLE_BINDING_RECORD_LEN: usize = 1536;
 /// What the name of a role of the platform starts with, and of no other role.
