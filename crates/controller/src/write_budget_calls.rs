@@ -241,6 +241,44 @@ async fn a_volume_deleted_is_never_refused_with_an_empty_bucket() {
     assert_eq!((s.charged, s.exempt, s.over), (0, 3, 0));
 }
 
+/// A node that reports a customers' record deleted, which has the uid of a volume of the platform
+/// (#571): refused, no tombstone is left under the uid, and the record stays.
+#[tokio::test]
+async fn a_deletion_reported_under_a_platform_volume_s_uid_leaves_no_tombstone() {
+    let (_dir, store) = store().await;
+    let (me, b) = (caller("n1"), budget(Mode::Enforce));
+    let pool = pool(&store, false).await;
+    let uid = volume(&store, pool, true).await;
+    let at = keys::volume(&project(), &n("v1")).unwrap();
+    let said = store.get(&at).await.unwrap().unwrap();
+    let of_platform = keys::volume(&torngat_api::Scope::Platform, &n("real")).unwrap();
+    let value = said.value.clone();
+    let report = async || {
+        report_volume(
+            &torngat_seam::Seam::serving(store.clone(), None),
+            &me,
+            &project(),
+            &n("v1"),
+            volume_state(uid, false, true),
+            spend(&b, &me),
+        )
+        .await
+    };
+    store
+        .put(of_platform.clone(), value, Precondition::None)
+        .await
+        .unwrap();
+    report().await.unwrap_err();
+    let tombstone = keys::volume_key(uid).unwrap();
+    assert_eq!(store.get(&tombstone).await.unwrap(), None);
+    assert_eq!(store.get(&at).await.unwrap(), Some(said));
+    // The control: alone, it is deleted, and leaves one.
+    store.delete(of_platform, Precondition::None).await.unwrap();
+    report().await.unwrap();
+    assert!(store.get(&tombstone).await.unwrap().is_some());
+    assert_eq!(store.get(&at).await.unwrap(), None);
+}
+
 #[tokio::test]
 async fn closing_a_volume_is_exempt_and_cannot_be_repeated_for_free() {
     let (_dir, store) = store().await;

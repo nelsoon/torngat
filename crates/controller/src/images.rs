@@ -30,6 +30,7 @@ use torngat_store::{Kv, Precondition, StoreError};
 use uuid::Uuid;
 
 use crate::disks::{changed, create_volume, delete_volume, new_volume};
+use crate::one_uid::Unused;
 use crate::scheduler::{ScheduleError, list_all};
 use crate::storage::{PlaceError, all, get, modify, place_volume, rounded, unreadable, usable};
 use crate::{Sched, keys};
@@ -131,9 +132,24 @@ pub async fn images_once(s: &Sched) -> Result<usize, ScheduleError> {
         .map(|(v, _)| ((&v.metadata.scope, &v.metadata.name), v))
         .collect();
 
+    // One that says another's uid (#571) is left as it is, as an image is with such a volume.
+    let unused = Unused::of::<Image>(images.iter().map(|(i, _)| &i.metadata));
+    let unused_volumes = Unused::of::<Volume>(volumes.iter().map(|(v, _)| &v.metadata));
+    let left = |i: &Image| {
+        let names = [
+            staging_volume(&i.metadata.name),
+            image_volume(&i.metadata.name),
+        ];
+        let mut names = names.iter().flatten();
+        unused.has(&i.metadata)
+            || names.any(|n| {
+                let v = by_name.get(&(&i.metadata.scope, n));
+                v.is_some_and(|v| unused_volumes.has(&v.metadata))
+            })
+    };
     let mut count = 0;
-    for (image, stored) in &images {
-        let copying = being_copied(&volumes, image.metadata.uid);
+    for (image, stored) in images.iter().filter(|(i, _)| !left(i)) {
+        let copying = being_copied(&volumes, image);
         let r = step(
             s,
             image,
@@ -153,10 +169,12 @@ pub async fn images_once(s: &Sched) -> Result<usize, ScheduleError> {
     }
 
     // Volumes of images that are gone.
-    let alive: BTreeSet<Uuid> = images.iter().map(|(i, _)| i.metadata.uid).collect();
+    let of = |i: &Image| (i.metadata.scope.clone(), i.metadata.uid);
+    let alive: BTreeSet<(Scope, Uuid)> = images.iter().map(|(i, _)| of(i)).collect();
     for (v, _) in &volumes {
         if let Some(VolumeOwner::Image { image }) = v.status.owner
-            && !alive.contains(&image)
+            && !alive.contains(&(v.metadata.scope.clone(), image))
+            && !unused_volumes.has(&v.metadata)
         {
             match delete_volume(kv, v).await {
                 Ok(n) => count += n,
@@ -492,8 +510,10 @@ pub(crate) async fn assigned_images(
     let images = all::<Image>(kv, &keys::all_images()?)
         .await?
         .ok_or_else(unreadable)?;
+    let unused = Unused::of::<Image>(images.iter().map(|(i, _)| &i.metadata));
     let images = images
         .into_iter()
+        .filter(|(i, _)| !unused.has(&i.metadata))
         .filter(|(i, _)| {
             on.is_some_and(|u| {
                 crate::node_refs::is_on(i.status.node.as_ref(), i.status.node_uid, (node, u))
@@ -555,6 +575,7 @@ pub(crate) async fn filling_on(
         .ok_or_else(unreadable)?;
     for (u, _) in volumes {
         let fills = u.status.fill.is_some_and(|f| f.volume == v.metadata.uid)
+            && may_fill(&v.metadata.scope, &u.metadata.scope)
             && !u.status.filled
             && u.metadata.delete_time.is_none();
         let Some(pool) = u.status.pool.as_ref().filter(|_| fills) else {
@@ -572,10 +593,17 @@ pub(crate) async fn filling_on(
     Ok(false)
 }
 
-/// Whether a volume is still being filled from the image `uid`.
-fn being_copied(volumes: &[(Volume, torngat_store::Versioned)], uid: Uuid) -> bool {
+/// Whether a volume of `volume` may be filled from an image of `image`: of its own project, or of the
+/// platform (`ImageRef::scope`). A volume's record says the uids alone (#571).
+pub(crate) fn may_fill(image: &Scope, volume: &Scope) -> bool {
+    image == volume || *image == Scope::Platform
+}
+
+/// Whether a volume is still being filled from `image`.
+fn being_copied(volumes: &[(Volume, torngat_store::Versioned)], image: &Image) -> bool {
     volumes.iter().any(|(v, _)| {
-        v.status.fill.is_some_and(|f| f.image == uid)
+        (v.status.fill).is_some_and(|f| f.image == image.metadata.uid)
+            && may_fill(&image.metadata.scope, &v.metadata.scope)
             && !v.status.filled
             && v.status.owner.is_some()
             && v.metadata.delete_time.is_none()
@@ -936,6 +964,35 @@ mod tests {
             found[0]
         };
         assert!(read("all::<Volume>(") < read("all::<Image>("));
+    }
+
+    /// A volume says the uid of the image it is filled from, and nothing of its scope (#571): one of a
+    /// customer holds back the deletion of a platform's image, which it may be filled from, and not of an
+    /// image of another project.
+    #[test]
+    fn a_volume_holds_only_an_image_it_may_be_filled_from() {
+        use crate::node_index::tests::projects;
+        let [web, db] = &projects()[..] else {
+            unreachable!()
+        };
+        let mut image: Image = obj(
+            "m",
+            json!({"source": {"checksum": {"sha256": "ab".repeat(32)}}, "volume_type": "fast"}),
+            json!({"phase": "deleting"}),
+        );
+        let mut v: Volume = obj(
+            "vm-boot",
+            json!({"volume_type": "fast", "size_gib": 1}),
+            json!({"phase": "ready", "owner": {"instance": Uuid::now_v7(), "delete_with_it": true},
+                   "fill": {"image": image.metadata.uid, "volume": Uuid::now_v7(), "size_bytes": 1}}),
+        );
+        v.metadata.scope = web.clone();
+        for (of, held) in [(&Scope::Platform, true), (web, true), (db, false)] {
+            image.metadata.scope = of.clone();
+            let value = serde_json::to_vec(&v).unwrap();
+            let volumes = [(v.clone(), torngat_store::Versioned { revision: 1, value })];
+            assert_eq!(being_copied(&volumes, &image), held, "{of:?}");
+        }
     }
 
     /// An image record under a customer's key that says it is the platform's image `m`, being deleted,

@@ -256,6 +256,19 @@ fn meta(r: &mut Rng, name: &str, scope: &Scope) -> Value {
     m
 }
 
+/// `m`, the metadata of an instance, a volume or an image, mostly with a uid that no other object says:
+/// one in six has a uid that others say too (#571), as one draw of [`meta`] in six did.
+fn mostly_its_own_uid(mut m: Value) -> Value {
+    if m["uid"] != json!(uid(0)) {
+        let of = format!("{}{}{}", m["scope"], m["name"], m["uid"]);
+        let of = of
+            .bytes()
+            .fold(0u64, |h, b| h.wrapping_mul(0x100_0000_01B3) ^ u64::from(b));
+        m["uid"] = json!(Uuid::from_u128((1 << 64) + u128::from(of)));
+    }
+    m
+}
+
 /// The id a node record under `node`'s key mostly holds (#181): one of the few uids, which
 /// provider networks' allocations often name (egress addresses).
 fn node_uid_of(node: &str) -> Uuid {
@@ -410,7 +423,7 @@ fn valid(r: &mut Rng, what: Gen, name: &str, scope: &Scope) -> Value {
             let interfaces: Vec<Value> = (0..r.below(3))
                 .map(|_| json!({"network": format!("net{}", r.below(3))}))
                 .collect();
-            let metadata = meta(r, name, scope);
+            let metadata = mostly_its_own_uid(meta(r, name, scope));
             let memory_mib = 64 * (1 + r.below(4));
             let node = maybe_node(r);
             let mut o = json!({
@@ -440,7 +453,7 @@ fn valid(r: &mut Rng, what: Gen, name: &str, scope: &Scope) -> Value {
                 "pending", "placing", "placed", "ready", "deleting", "failed",
             ]);
             let mut o = json!({
-                "metadata": meta(r, name, scope),
+                "metadata": mostly_its_own_uid(meta(r, name, scope)),
                 "spec": {"volume_type": format!("t{}", r.below(3)), "size_gib": 1 + r.below(3)},
                 "status": {"phase": phase},
             });
@@ -460,7 +473,7 @@ fn valid(r: &mut Rng, what: Gen, name: &str, scope: &Scope) -> Value {
         }
         Gen::Image => {
             let phase = *r.pick(&["pending", "importing", "ready", "failed", "deleting"]);
-            let metadata = meta(r, name, scope);
+            let metadata = mostly_its_own_uid(meta(r, name, scope));
             let node = maybe_node(r);
             json!({
                 "metadata": metadata,
@@ -3759,4 +3772,117 @@ async fn a_store_that_closed_ends_the_node_index_s_task_at_its_watch() {
     until(|| matches!(index.view(&caller("n1"), b"cert"), View::Unavailable)).await;
     store2.shutdown().await.unwrap();
     until(|| index._task.0.is_finished()).await;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Sent {
+    Instance,
+    Volume,
+    Image,
+}
+
+/// What `node` is sent of `kind`; `None` while that is not known. Object by object it is the same
+/// ([`same_objects`], in the histories).
+fn sent(w: &World, node: &str, kind: Sent) -> Option<Vec<Vec<u8>>> {
+    let set = w.set_for(&n(node));
+    match kind {
+        Sent::Instance => set.instances.ok(),
+        Sent::Volume => set.storage.map(|s| s.0.volumes),
+        Sent::Image => set.storage.map(|s| s.1),
+    }
+}
+
+/// Of the records with one uid, a node is sent the one used and no other (#571): beside one of the
+/// platform's own organization a customer's is never sent, also when it says that it is being deleted,
+/// which would delete the disk. Of two customers' none is sent; the node of such an instance is held,
+/// as it would else stop the machine and forget it. The one left is sent again once the other is gone,
+/// and every node that this changes is woken.
+#[test]
+fn a_record_with_another_s_uid_is_never_sent_to_a_node() {
+    let layout = Layout::new().unwrap();
+    let system = Scope::Project {
+        org: n("system"),
+        project: n("tools"),
+    };
+    let [web, db] = &projects()[..] else {
+        unreachable!()
+    };
+    let object = |scope: &Scope, spec: Value, status: Value| {
+        let m = json!({"name": "a", "scope": scope, "uid": Uuid::from_u128(9), "generation": 1});
+        serde_json::to_vec(&json!({"metadata": m, "spec": spec, "status": status})).unwrap()
+    };
+    let on =
+        |node: &str, phase: &str| json!({"phase": phase, "node": node, "node_uid": node_uid(node)});
+    let volume = |scope: &Scope, node: &str, lies: bool| {
+        let spec = json!({"volume_type": "fast", "size_gib": 1});
+        let phase = if lies { "deleting" } else { "ready" };
+        let pool = json!({"name": "p", "uid": Uuid::new_v5(&node_uid(node), b"pool")});
+        object(scope, spec, json!({"phase": phase, "pool": pool}))
+    };
+    let image = |scope: &Scope, node: &str, _: bool| {
+        let source = json!({"checksum": {"sha256": "ab".repeat(32)}});
+        let spec = json!({"source": source, "volume_type": "fast"});
+        object(scope, spec, on(node, "importing"))
+    };
+    let vm = |scope: &Scope, node: &str, _: bool| {
+        object(
+            scope,
+            json!({"vcpus": 1, "memory_mib": 64}),
+            on(node, "running"),
+        )
+    };
+    type Make<'a> = &'a dyn Fn(&Scope, &str, bool) -> Vec<u8>;
+    type At = fn(&Scope, &Name) -> Result<Key, torngat_store::KeyError>;
+    let kinds: [(Sent, At, Make); 3] = [
+        (Sent::Instance, keys::instance, &vm),
+        (Sent::Volume, keys::volume, &volume),
+        (Sent::Image, keys::image, &image),
+    ];
+    for (kind, at, make) in kinds {
+        let at = |s: &Scope| at(s, &n("a")).unwrap();
+        // Two nodes, a pool on each, and the honest record on n1.
+        let mut w = World::default();
+        for node in ["n1", "n2"] {
+            let record = node_record(node, node_uid(node));
+            w.apply(&layout, &keys::node(&n(node)).unwrap(), Some(&record), 1);
+            let uid = Uuid::new_v5(&node_uid(node), b"pool");
+            let pool = json!({"metadata": {"name": node, "scope": Scope::Platform, "uid": uid, "generation": 1},
+                "spec": {"node": node, "driver": "lvm", "source": "vg"},
+                "status": {"claimed": true, "node_uid": node_uid(node)}});
+            let pool = serde_json::to_vec(&pool).unwrap();
+            w.apply(
+                &layout,
+                &keys::storage_pool(&n(node)).unwrap(),
+                Some(&pool),
+                1,
+            );
+        }
+        let put = |w: &mut World, s: &Scope, value: Option<&[u8]>| {
+            let t = w.apply(&layout, &at(s), value, 5);
+            t.all || t.nodes.contains(&n("n1"))
+        };
+        for (honest, liar) in [(&system, web), (web, db)] {
+            let real = make(honest, "n1", false);
+            put(&mut w, honest, Some(&real));
+            assert_eq!(sent(&w, "n1", kind), Some(vec![real.clone()]));
+            for node in ["n1", "n2"] {
+                let lie = make(liar, node, true);
+                let woken = put(&mut w, liar, Some(&lie));
+                if *honest == system {
+                    assert_eq!(sent(&w, "n1", kind), Some(vec![real.clone()]), "{kind:?}");
+                    assert_eq!(sent(&w, "n2", kind), Some(vec![]), "{kind:?}");
+                } else {
+                    assert!(woken, "{kind:?}: n1 is not woken");
+                    let none = (kind != Sent::Instance).then(Vec::new);
+                    assert_eq!(sent(&w, "n1", kind), none, "{kind:?}");
+                    assert_eq!(sent(&w, node, kind), none, "{kind:?}");
+                }
+                // Gone, the honest one is sent again.
+                let woken = put(&mut w, liar, None);
+                assert!(woken || *honest == system, "{kind:?}: n1 is not woken");
+                assert_eq!(sent(&w, "n1", kind), Some(vec![real.clone()]));
+            }
+            put(&mut w, honest, None);
+        }
+    }
 }

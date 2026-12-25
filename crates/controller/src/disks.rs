@@ -27,6 +27,7 @@ use torngat_seam::record::Record;
 use torngat_store::{Condition, Key, Kv, Operation, Precondition, StoreError, Transaction};
 use uuid::Uuid;
 
+use crate::one_uid::Unused;
 use crate::scheduler::ScheduleError;
 use crate::storage::{PlaceError, all, get, modify, place_volume, rounded, usable};
 use crate::{Sched, keys};
@@ -35,17 +36,26 @@ use crate::{Sched, keys};
 #[derive(Debug)]
 pub struct World {
     pub instances: Vec<Instance>,
-    /// The revision each instance was read at, by uid: its boot disk is made on the condition
-    /// that it is still there ([`create_volume`]).
+    /// The revision each instance that is used was read at, by uid: its boot disk is made on the
+    /// condition that it is still there ([`create_volume`]).
     revisions: BTreeMap<Uuid, u64>,
     /// The unique id of each node record, by name (#181): an object is on a node by this id.
     nodes: crate::node_refs::NodeUids,
     volumes: BTreeMap<Scope, BTreeMap<Name, Volume>>,
-    /// Scope and name of each volume, by uid.
+    /// Scope and name of each volume that is used, by uid.
     by_uid: BTreeMap<Uuid, (Scope, Name)>,
     images: BTreeMap<(Scope, Name), Image>,
     pools: BTreeMap<Name, StoragePool>,
     types: BTreeMap<Name, VolumeType>,
+    /// The instances, volumes and images that are not used, as another says their uid (#571).
+    unused: UnusedOf,
+}
+
+#[derive(Debug, Default)]
+struct UnusedOf {
+    instances: Unused,
+    volumes: Unused,
+    images: Unused,
 }
 
 impl World {
@@ -63,13 +73,25 @@ impl World {
             return Ok(None);
         };
         let nodes = crate::node_refs::node_uids(kv).await?;
+        let unused = UnusedOf {
+            instances: Unused::of::<Instance>(instances.iter().map(|(i, _)| &i.metadata)),
+            volumes: Unused::of::<Volume>(volumes.iter().map(|(v, _)| &v.metadata)),
+            images: Unused::of::<Image>(images.iter().map(|(i, _)| &i.metadata)),
+        };
+        // Of the instances the deletes pass tells.
+        unused
+            .volumes
+            .warn("volume", "attached to nothing and sent to no node");
+        unused.images.warn("image", "nothing is filled from them");
         let mut by_scope: BTreeMap<Scope, BTreeMap<Name, Volume>> = BTreeMap::new();
         let mut by_uid = BTreeMap::new();
         for (v, _) in volumes {
-            by_uid.insert(
-                v.metadata.uid,
-                (v.metadata.scope.clone(), v.metadata.name.clone()),
-            );
+            if !unused.volumes.has(&v.metadata) {
+                by_uid.insert(
+                    v.metadata.uid,
+                    (v.metadata.scope.clone(), v.metadata.name.clone()),
+                );
+            }
             by_scope
                 .entry(v.metadata.scope.clone())
                 .or_default()
@@ -78,6 +100,7 @@ impl World {
         Ok(Some(Self {
             revisions: instances
                 .iter()
+                .filter(|(i, _)| !unused.instances.has(&i.metadata))
                 .map(|(i, v)| (i.metadata.uid, v.revision))
                 .collect(),
             instances: instances.into_iter().map(|(i, _)| i).collect(),
@@ -96,6 +119,7 @@ impl World {
                 .into_iter()
                 .map(|(t, _)| (t.metadata.name.clone(), t))
                 .collect(),
+            unused,
         }))
     }
 
@@ -116,6 +140,9 @@ impl World {
         let Some(img) = self.images.get(&(scope.clone(), n.clone())) else {
             return Err(format!("there is no image {n}"));
         };
+        if self.unused.images.has(&img.metadata) {
+            return Err(format!("image {n} cannot be used now"));
+        }
         if img.metadata.delete_time.is_some() {
             return Err(format!("image {n} is being deleted"));
         }
@@ -137,12 +164,19 @@ impl World {
             .ok()
             .and_then(|vn| self.volume(&scope, &vn))
             .filter(|v| v.status.owner == owner && v.status.phase == VolumePhase::Ready)
+            .filter(|v| !self.unused.volumes.has(&v.metadata))
             .ok_or_else(|| format!("image {n} cannot be used now"))?;
         Ok(Fill {
             image: img.metadata.uid,
             volume: v.metadata.uid,
             size_bytes: img.status.size_bytes,
         })
+    }
+
+    /// Why the volume cannot be used, when another says its uid.
+    fn unused(&self, v: &Volume) -> Option<String> {
+        let unused = self.unused.volumes.has(&v.metadata);
+        unused.then(|| format!("volume {} cannot be used now", v.metadata.name))
     }
 
     /// The node of a placed volume's pool, by name and id; `None` also for a pool on no node
@@ -232,7 +266,7 @@ pub(crate) fn needs(w: &World, inst: &Instance) -> Result<Needs, String> {
         let Some(v) = w.volume(scope, &n) else {
             return Err(format!("there is no volume {n}"));
         };
-        if let Some(r) = refusal(v, inst, boot.as_ref()) {
+        if let Some(r) = w.unused(v).or_else(|| refusal(v, inst, boot.as_ref())) {
             return Err(r);
         }
         if v.status.pool.is_none() {
@@ -240,6 +274,7 @@ pub(crate) fn needs(w: &World, inst: &Instance) -> Result<Needs, String> {
             if let Some(f) = v.status.fill {
                 let (node, uid) = w
                     .volume_by_uid(f.volume)
+                    .filter(|iv| crate::images::may_fill(&iv.metadata.scope, scope))
                     .and_then(|iv| w.node_of(iv))
                     .ok_or_else(|| format!("the image of volume {n} cannot be used now"))?;
                 match &out.node {
@@ -327,12 +362,16 @@ pub(crate) async fn attach(
     let scope = &inst.metadata.scope;
     let me = inst.metadata.uid;
     let boot = inst.spec.boot_volume(&inst.metadata.name).map_err(err)?;
-    if let Some(v) = w.volume(scope, name)
-        && v.status.attached_to == Some(me)
-        && w.node_of(v) == Some(node)
-        && refusal(v, inst, boot.as_ref()).is_none()
-    {
-        return Ok(false);
+    if let Some(v) = w.volume(scope, name) {
+        if let Some(problem) = w.unused(v) {
+            return Err(problem);
+        }
+        if v.status.attached_to == Some(me)
+            && w.node_of(v) == Some(node)
+            && refusal(v, inst, boot.as_ref()).is_none()
+        {
+            return Ok(false);
+        }
     }
     let key = keys::volume(scope, name).map_err(err)?;
     for _ in 0..4 {
@@ -440,15 +479,20 @@ pub async fn disks_once(s: &Sched) -> Result<(Option<World>, usize), ScheduleErr
 async fn disks_pass(s: &Sched, mut w: World) -> Result<(World, usize), ScheduleError> {
     let mut count = 0;
     let mut waiting = Vec::new();
-    let by_uid: BTreeMap<Uuid, &Instance> =
-        w.instances.iter().map(|i| (i.metadata.uid, i)).collect();
+    // By scope too: a volume's `attached_to` and `owner` are instances of its own scope. More than one
+    // when a record says another's uid (#571): each counts as present.
+    let mut by_uid: BTreeMap<(&Scope, Uuid), Vec<&Instance>> = BTreeMap::new();
+    for i in &w.instances {
+        let of = (&i.metadata.scope, i.metadata.uid);
+        by_uid.entry(of).or_default().push(i);
+    }
 
     // One being deleted keeps what it has (its volumes stay attached to it until it is gone) and
     // gets nothing more.
     for inst in w
         .instances
         .iter()
-        .filter(|i| i.metadata.delete_time.is_none())
+        .filter(|i| i.metadata.delete_time.is_none() && !w.unused.instances.has(&i.metadata))
     {
         let r = async {
             let Some(mut n) = boot_disk(s, &w, inst).await? else {
@@ -470,15 +514,17 @@ async fn disks_pass(s: &Sched, mut w: World) -> Result<(World, usize), ScheduleE
         }
     }
 
-    for v in w.volumes.values().flat_map(BTreeMap::values) {
+    let volumes = w.volumes.values().flat_map(BTreeMap::values);
+    for v in volumes.filter(|v| !w.unused.volumes.has(&v.metadata)) {
+        let of = |u: Uuid| by_uid.get(&(&v.metadata.scope, u));
         let lists = |i: &&Instance| {
-            i.metadata.scope == v.metadata.scope
-                && (i.spec.volumes(&i.metadata.name))
-                    .is_ok_and(|names| names.contains(&v.metadata.name))
+            i.spec
+                .volumes(&i.metadata.name)
+                .is_ok_and(|names| names.contains(&v.metadata.name))
         };
         // Released once its node closed it.
         if let Some(u) = v.status.attached_to
-            && !by_uid.get(&u).is_some_and(lists)
+            && !of(u).is_some_and(|all| all.iter().any(lists))
             && !v.status.open
         {
             count += changed(release(&s.seam, &v.metadata.scope, &v.metadata.name, u).await)?;
@@ -487,7 +533,7 @@ async fn disks_pass(s: &Sched, mut w: World) -> Result<(World, usize), ScheduleE
             instance,
             delete_with_it,
         }) = v.status.owner
-            && !by_uid.contains_key(&instance)
+            && of(instance).is_none()
         {
             count += if delete_with_it && !v.spec.delete_protection {
                 delete_volume(&s.seam, v).await?
@@ -517,6 +563,7 @@ async fn boot_disk(s: &Sched, w: &World, inst: &Instance) -> Result<Option<usize
         delete_with_it: !boot.keep,
     };
     match w.volume(scope, &name) {
+        Some(v) if let Some(problem) = w.unused(v) => Err(problem),
         None => {
             let fill = match &boot.image {
                 Some(r) => Some(w.fill(inst, boot, r)?),
@@ -1145,6 +1192,7 @@ mod tests {
             instances: vec![],
             revisions: BTreeMap::new(),
             by_uid: BTreeMap::new(),
+            unused: UnusedOf::default(),
             images: BTreeMap::new(),
             volumes: [(
                 scope.clone(),
@@ -1476,6 +1524,126 @@ mod tests {
         fx.put(ikey("a"), serde_json::to_vec(&i).unwrap()).await;
         fx.pass().await;
         assert_eq!(fx.user_of("data").await, Some(i.metadata.uid));
+        fx.store.shutdown().await.unwrap();
+    }
+
+    /// A volume of the project with the uid of one of the platform's own organization (#571) is attached
+    /// to nothing, and nothing is concluded from it. An instance's uid is looked up in the volume's own
+    /// scope: a record elsewhere that says it neither keeps the volume attached nor owns it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_uid_is_looked_up_in_the_scope_of_who_names_it() {
+        let fx = Fx::new().await;
+        let system = Scope::Project {
+            org: n("system"),
+            project: n("tools"),
+        };
+        fx.volume("data", &fx.pools[0], json!({})).await;
+        let i = fx.instance("a", &["data"], Some("node-1")).await;
+        // The volume of system with that uid.
+        let v: Volume = fx.read(vkey("data")).await.unwrap();
+        let mut real = v.clone();
+        real.metadata.scope = system.clone();
+        real.metadata.name = n("real");
+        let at = keys::volume(&system, &n("real")).unwrap();
+        let bytes = serde_json::to_vec(&real).unwrap();
+        fx.put(at.clone(), bytes.clone()).await;
+        fx.pass().await;
+        assert_eq!(fx.user_of("data").await, None);
+        let told: Instance = fx.read(ikey("a")).await.unwrap();
+        let why = "volume data cannot be used now";
+        assert_eq!(told.status.message.as_deref(), Some(why));
+        assert_eq!(fx.store.get(&at).await.unwrap().unwrap().value, bytes);
+        // Attached and its instance gone, it is as it was: it is not released.
+        let mut attached = v.clone();
+        attached.status.attached_to = Some(Uuid::now_v7());
+        fx.put(vkey("data"), serde_json::to_vec(&attached).unwrap())
+            .await;
+        fx.pass().await;
+        assert_eq!(fx.user_of("data").await, attached.status.attached_to);
+        // Alone, it is used at once.
+        fx.store.delete(at, Precondition::None).await.unwrap();
+        fx.pass().await;
+        fx.pass().await;
+        assert_eq!(fx.user_of("data").await, Some(i.metadata.uid));
+        // Its instance is gone; one of another project says that uid and lists such a name.
+        fx.store
+            .delete(ikey("a"), Precondition::None)
+            .await
+            .unwrap();
+        let other = keys::instance(&system, &n("a")).unwrap();
+        fx.put(other, serde_json::to_vec(&i).unwrap()).await;
+        fx.pass().await;
+        assert_eq!(fx.user_of("data").await, None);
+        fx.store.shutdown().await.unwrap();
+    }
+
+    /// A customer's instance with the uid of one of the platform's own organization, read after it (#571):
+    /// that one keeps its closed disk, and its boot disk is made.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_platform_instance_keeps_its_disks_when_its_uid_is_said_elsewhere() {
+        let fx = Fx::new().await;
+        let of = |org: &str| Scope::Project {
+            org: n(org),
+            project: n("tools"),
+        };
+        let (system, customer) = (of("system"), of("zeta"));
+        let boot = json!({"volume_type": "fast", "size_gib": 1});
+        let mut real = fx.instance("db", &["data"], Some("node-1")).await;
+        fx.volume(
+            "data",
+            &fx.pools[0],
+            json!({"attached_to": real.metadata.uid}),
+        )
+        .await;
+        let mut data: Volume = fx.read(vkey("data")).await.unwrap();
+        for at in [ikey("db"), vkey("data")] {
+            fx.store.delete(at, Precondition::None).await.unwrap();
+        }
+        real.metadata.scope = system.clone();
+        real.spec.boot_disk = Some(serde_json::from_value(boot).unwrap());
+        data.metadata.scope = system.clone();
+        let mut forged = real.clone();
+        forged.metadata.scope = customer.clone();
+        forged.spec.disks.clear();
+        forged.spec.boot_disk = None;
+        let data_at = keys::volume(&system, &n("data")).unwrap();
+        fx.put(data_at.clone(), serde_json::to_vec(&data).unwrap())
+            .await;
+        for i in [&real, &forged] {
+            let at = keys::instance(&i.metadata.scope, &i.metadata.name).unwrap();
+            fx.put(at, serde_json::to_vec(i).unwrap()).await;
+        }
+        fx.pass().await;
+        let kept: Volume = fx.read(data_at).await.unwrap();
+        assert_eq!(kept.status.attached_to, Some(real.metadata.uid));
+        let boot_at = keys::volume(&system, &n("db-boot")).unwrap();
+        assert!(fx.read::<Volume>(boot_at).await.is_some());
+        fx.store.shutdown().await.unwrap();
+    }
+
+    /// Two instances of one project with one uid (#571): neither gets a disk, and what one of them has
+    /// stays, while either of them is there.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_instance_with_another_s_uid_counts_as_present() {
+        let fx = Fx::new().await;
+        fx.volume("data", &fx.pools[0], json!({})).await;
+        fx.volume("more", &fx.pools[0], json!({})).await;
+        let a = fx.instance("a", &["data"], Some("node-1")).await;
+        fx.pass().await;
+        let uid = a.metadata.uid;
+        assert_eq!(fx.user_of("data").await, Some(uid));
+        let mut b = fx.instance("b", &["more"], Some("node-1")).await;
+        b.metadata.uid = uid;
+        fx.put(ikey("b"), serde_json::to_vec(&b).unwrap()).await;
+        fx.pass().await;
+        assert_eq!(fx.user_of("data").await, Some(uid));
+        assert_eq!(fx.user_of("more").await, None);
+        fx.store
+            .delete(ikey("b"), Precondition::None)
+            .await
+            .unwrap();
+        fx.pass().await;
+        assert_eq!(fx.user_of("data").await, Some(uid));
         fx.store.shutdown().await.unwrap();
     }
 

@@ -400,7 +400,12 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
         "load_platform_key",
         &[Controller],
     ),
-    // Asked by the two operations that make or end a project's key (#553).
+    // Asked by the operations that make or end a project's key (#553) or a volume's (#571).
+    (
+        "crates/seam/src/project_key.rs",
+        "any",
+        &[Op("Project.End"), Op("Volume.Key"), Op("Volume.DestroyKey")],
+    ),
     (
         "crates/seam/src/project_key.rs",
         "is_a_system_project_s",
@@ -4098,6 +4103,10 @@ const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
     ),
     ("crates/cli/src/http.rs", "of"),
     ("crates/cli/src/login.rs", "refuse_the_platform_s"),
+    (
+        "crates/seam/src/operations/volume.rs",
+        "is_a_platform_volume_s",
+    ),
     ("crates/seam/src/project_key.rs", "is_a_system_project_s"),
 ];
 
@@ -4239,6 +4248,7 @@ fn only_these_places_read_the_platform_organization_s_name() {
             ("crates/apiserver/src/tenancy.rs", 1),
             ("crates/apiserver/src/tenancy/delete.rs", 1),
             ("crates/apiserver/src/tenancy/platform.rs", 1),
+            ("crates/seam/src/operations/volume.rs", 1),
             ("crates/seam/src/project_key.rs", 2),
         ]
     );

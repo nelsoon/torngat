@@ -36,15 +36,26 @@ pub async fn is_a_system_project_s(
         "tenancy",
         ["state", "orgs", SYSTEM_ORGANIZATION, "projects"],
     )?;
+    any(store, &states, |_, v| {
+        StateKey::decode(TenancyKind::Project, v).is_ok_and(|s| s.uid == uid)
+    })
+    .await
+}
+
+/// Whether `is` holds for a record under `prefix`: one linearizable read for each [`MAX_LIST`].
+pub(crate) async fn any(
+    store: &Store,
+    prefix: &Prefix,
+    is: impl Fn(&Key, &[u8]) -> bool,
+) -> Result<bool, OpError> {
     let mut after = None;
     loop {
-        let page = store.list(&states, after.as_ref(), MAX_LIST).await?;
+        let page = store.list(prefix, after.as_ref(), MAX_LIST).await?;
         let Some((end, _)) = page.last() else {
             return Ok(false);
         };
         after = Some(end.clone());
-        let is = |v: &[u8]| StateKey::decode(TenancyKind::Project, v).is_ok_and(|s| s.uid == uid);
-        if page.iter().any(|(_, v)| is(&v.value)) {
+        if page.iter().any(|(k, v)| is(k, &v.value)) {
             return Ok(true);
         }
     }
