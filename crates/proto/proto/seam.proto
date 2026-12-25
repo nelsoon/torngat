@@ -57,7 +57,7 @@
 // calls with no word, `LocalGet`, `ApplyReadIndex`, `ReadBehindLeader`, `ReadSet` and
 // `Server.Certificate` (each for its own name only), the customers' also `Project.End`, the
 // operators' also the administrator's operations; no other call of the serving program's. Since
-// protocol 12 the customers' also `Uid.New`. Below,
+// protocol 15 the customers' also `Uid.New`. Below,
 // "the serving caller only" is said against the scheduling caller.
 // The server holds an allow-list of calls per socket and refuses a call
 // of another caller's with `PERMISSION_DENIED`, before its body is decoded (after the protocol
@@ -221,7 +221,7 @@ service Operations {
   // one write. One at a time on the server: a second asked meanwhile is answered
   // `failed { conflict }`.
   rpc ProjectEnd(ProjectEndRequest) returns (OpAnswer);
-  // `Uid.New` (protocol 12, #571): a uid for one instance, volume, image or network that the
+  // `Uid.New` (protocol 15, #571): a uid for one instance, volume, image or network that the
   // customers' API is about to make. The controller program keeps it in memory until it is used,
   // for 10 minutes at most, and takes a create from that caller only with one it keeps. Another
   // caller, which is under no such rule, is given one that is not kept. It writes nothing and
@@ -685,7 +685,7 @@ message StoreFailure {
     string refused = 12;
     // `ReadSet` only (protocol 7): nothing of what was read is given.
     SetBound set_too_large = 13;
-    // A create of the customers' API (protocol 12): its object's uid is none that `Uid.New` gave and
+    // A create of the customers' API (protocol 15): its object's uid is none that `Uid.New` gave and
     // nothing used. Definite, nothing was done: ask another and try again.
     Unit uid_not_issued = 14;
   }

@@ -535,7 +535,7 @@ fn seam_api_callers_and_role_encode_as_known_answers() {
     assert_eq!(certificate.encode_to_vec(), [0x08, 3]);
 }
 
-/// Protocol 12 (#571): the encoding of a uid for what the customers' API makes, and of the failure of a
+/// Protocol 15 (#571): the encoding of a uid for what the customers' API makes, and of the failure of a
 /// create that says another. Added beside the vectors above, which are never edited.
 #[test]
 fn seam_uids_encode_as_known_answers() {
