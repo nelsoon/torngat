@@ -3,6 +3,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
+use std::time::Instant;
+
+use torngat_agent::backoff::FAILED_FIRST;
 use torngat_agent::runtime::PROCESS_ENDED;
 use torngat_agent::{FakeRuntime, Kept};
 use torngat_proto::v1::Kind;
@@ -20,6 +23,7 @@ async fn an_instance_that_ended_with_its_session_says_so_in_the_next() {
     let a = Fake::start(&pki).await;
     let (runtime, kept) = (FakeRuntime::default(), Kept::default());
     let uid = put(&a, "one", 1);
+    let begun = Instant::now();
     let s = session_of(&pki, &a, &runtime, &kept);
     until("it runs", || told(&a, uid).len() == 1).await;
     s.abort();
@@ -30,7 +34,9 @@ async fn an_instance_that_ended_with_its_session_says_so_in_the_next() {
     until("the next session tells of it", || told(&a, uid).len() == 2).await;
     let both = [says("running", 1, ""), says("starting", 1, PROCESS_ENDED)];
     assert_eq!(told(&a, uid), both);
-    assert_eq!(runtime.starts(uid), 1, "its wait goes on");
+    // On a slow machine the wait, from the first start, may be over by now.
+    let waits = runtime.starts(uid) == 1 || begun.elapsed() >= FAILED_FIRST;
+    assert!(waits, "started before its wait was over");
     in_time("it is started again", || runtime.starts(uid) == 2).await;
     assert!(!s.is_finished());
     s.abort();
@@ -79,6 +85,8 @@ async fn an_instance_not_to_run_here_leaves_nothing_for_a_later_start() {
         told(&a, stopped)[2..] == [says("stopped", 2, "")]
     })
     .await;
+    // They may have been started again before those changes came, not since.
+    let before = all.map(|u| runtime.starts(u));
     change(&a, stopped, 8, power("running", 3));
     change(&a, moved, 9, power("running", 2));
     until("turned on again", || {
@@ -89,7 +97,8 @@ async fn an_instance_not_to_run_here_leaves_nothing_for_a_later_start() {
         told(&a, moved)[2..] == [says("running", 2, "")]
     })
     .await;
-    assert_eq!(all.map(|u| runtime.starts(u)), [2, 2, 1]);
+    let since = [before[0] + 1, before[1] + 1, before[2]];
+    assert_eq!(all.map(|u| runtime.starts(u)), since);
     assert!(!s.is_finished());
     s.abort();
 }
