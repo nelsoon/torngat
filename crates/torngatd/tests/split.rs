@@ -173,6 +173,11 @@ impl Serving {
         self.now.lock().unwrap().0.kill().unwrap();
     }
 
+    /// Waits up to a minute for the present process to have said `what`.
+    fn until_said(&self, what: &str) {
+        until_said(&mut self.now.lock().unwrap(), what);
+    }
+
     /// What its processes said, the first to the present one.
     fn stderr(&self) -> String {
         self.before.lock().unwrap().clone() + &self.now.lock().unwrap().stderr()
@@ -1820,6 +1825,8 @@ fn the_customers_program_killed_changes_no_term_and_stops_no_other_program() {
     let socket = n.seam().join("tenant/seam.sock");
     assert!(socket.exists());
     for _ in 0..3 {
+        // At work, not still starting.
+        program.tenant.until_said("customers' program: connected");
         let pid = program.tenant.pid();
         program.tenant.kill();
         let end = Instant::now() + Duration::from_secs(30);

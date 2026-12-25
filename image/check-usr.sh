@@ -22,6 +22,9 @@
 # - The TPM's device is tss:tss 0660 (Debian's tpm-udev rule, lib/udev/rules.d/60-tpm-udev.rules) and
 #   group tss is in the root's template (lib/torngat/root/etc/group): torngatd.service opens the TPM
 #   only through that group and does not start without it (#144 step 1, S1-8).
+# - systemd-sysusers.service runs at every boot (its one drop-in takes its conditions away) and is
+#   wanted by sysinit.target: it adds the users a new image brings to the /etc that a node keeps
+#   (#571).
 # - The switch that makes the boot check fail (torngat.test.boot-check=, see build.sh) and the AppArmor
 #   test switch (torngat.test.apparmor=, with the probe profile torngat-agent-probe) are in a --dev
 #   image, and in no file at all of a release image's /usr (nor a file of that name).
@@ -108,6 +111,13 @@ grep -qE '^KERNEL=="tpmrm\[0-9\]\*".*MODE="0660".*GROUP="tss"' "$dir/lib/udev/ru
   die "no rule making /dev/tpmrm0 0660 of group tss in /usr/lib/udev/rules.d/60-tpm-udev.rules"
 grep -q '^tss:' "$dir/lib/torngat/root/etc/group" 2>/dev/null ||
   die "no group tss in the root's template (/usr/lib/torngat/root/etc/group)"
+# The users a new image brings (sysusers.d): added at every boot, whatever the time of /usr.
+[ -L "$dir/lib/systemd/system/sysinit.target.wants/systemd-sysusers.service" ] ||
+  die "systemd-sysusers.service is not wanted by sysinit.target"
+d=$dir/lib/systemd/system/systemd-sysusers.service.d
+[ "$(ls -A "$d" 2>/dev/null)" = 10-torngat.conf ] &&
+  [ "$(grep -vE '^[[:space:]]*(#.*)?$' "$d/10-torngat.conf")" = $'[Unit]\nConditionNeedsUpdate=' ] ||
+  die "systemd-sysusers.service does not run at every boot (its drop-in 10-torngat.conf, alone)"
 # Intel's and AMD's chipset watchdogs, the ACPI one of many servers, and QEMU's.
 # Not empty: a stand-in left by an archive entry without data is not a driver.
 for m in iTCO_wdt sp5100_tco wdat_wdt i6300esb; do

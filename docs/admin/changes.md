@@ -43,16 +43,17 @@ stage`](#updating-a-nodes-operating-system), which keeps the node's data.
   `journalctl -u torngat-controller-tenant`.
 - The host image makes its user, and one more, `torngat-platform`, that nothing uses yet (`getent passwd torngat-tenant
   torngat-platform` on the node shows both).
-- With the extension installed first, the controller works as before: only `torngat-controller-tenant` fails and is
-  tried again every 2 seconds, and the controller program's log says that the user `torngat-tenant` is missing. Install
-  the host image.
+- With the extension installed first, the controller works as before: only `torngat-controller-tenant` fails and stays
+  stopped, and the controller program's log says that the user `torngat-tenant` is missing. Install the host image: the
+  node adds the user when it starts from it, and the program runs.
 - **If `systemctl cat torngat-controller-schedule` finds no such unit on the node, install the extension first there**: the new
   host image waits at its first start for [the scheduling program](#the-scheduling-runs-in-a-program-of-its-own-breaking),
   which only the extension has.
 - Once both are installed, a later host update's trial boot is marked good on a controller or a standby controller only
   when this program, too, has run for 30 seconds without restarting.
 - When a node's membership ends, and at `torngatd member reset`, its directory is emptied too.
-- When a controller runs out of memory, the customers' program is stopped first and the controller program last.
+- When a machine runs out of memory, the customers' program is the first of a controller's programs to be stopped and
+  the controller program the last.
 
 ## The operators' API has its own port, name and certificate (breaking)
 
@@ -569,7 +570,9 @@ of its reads, lists, creates and changes:
 - A platform extension of this release needs a base image that has the users `torngat-serving` and
   `torngat-scheduling` (`getent passwd torngat-serving torngat-scheduling` on the node shows both). On an image from
   before them the controller program's unit fails at its start, for want of their groups, and is tried again every 2 seconds, so the node's
-  controller program does not run. Install the node again from this release's host image: that erases it, so
+  controller program does not run. This release's host image adds the users when the node starts from it. On a controller
+  or a standby controller, install the node again all the same, for the reason given in
+  [the section above](#the-api-and-the-endpoints-run-in-a-program-of-their-own-breaking): that erases it, so
   [back up first](backup.md#before-you-install-a-controller-again).
 - The controller program's stop may take up to 112 seconds before it ends anyway (90 before): it gives the calls on its
   local sockets up to 30 seconds to end. The node agent's stop shares this limit, so it too may take up to 112 seconds

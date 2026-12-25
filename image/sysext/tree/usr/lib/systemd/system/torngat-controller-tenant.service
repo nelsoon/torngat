@@ -13,13 +13,14 @@ Documentation=https://github.com/nelsoon/torngat
 After=torngat-controller.service torngat-controller-serve.service network-online.target systemd-sysext.service
 PartOf=torngat-controller.service
 # It lives as long as one run of the controller program and ends with a failure when that run
-# does: started again every 2 s (RestartSec=), never given up on.
+# does: started again every 2 s (RestartSec=), never given up on but without its user (below).
 StartLimitIntervalSec=0
 
 [Service]
 # Never root: the program refuses to start as root. The user is made by sysusers.d, in the host
-# image: on one from before it this unit alone fails (status 217/USER), and the controller program's
-# log says what to do.
+# image: on one from before it this unit alone fails (status 217/USER) and is not started again
+# (RestartPreventExitStatus= below) before the controller program's next start, so at the latest
+# when the node starts from the new image. The controller program's log says what to do.
 User=torngat-tenant
 Group=torngat-tenant
 # Its directory, its own: the customers' API's key and certificate (tls/) and image uploads
@@ -28,6 +29,7 @@ StateDirectory=torngat-controller-tenant
 StateDirectoryMode=0700
 ExecStart=/usr/bin/torngatd tenant
 Restart=on-failure
+RestartPreventExitStatus=217
 RestartSec=2s
 # Within the scheduling program's, beside which it stops.
 TimeoutStopSec=8s

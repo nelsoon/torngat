@@ -84,7 +84,9 @@ fn the_customers_unit_runs_it_as_its_own_user_with_its_own_directory_only() {
         ("ReadOnlyPaths", "/run"),
         ("PrivateIPC", "yes"),
         ("ExecStart", "/usr/bin/torngatd tenant"),
-        // Restarted after each failure, never given up on.
+        // Restarted after each failure, never given up on, but while its user is missing: only a new
+        // host image, so a new start of the node, brings it.
+        ("RestartPreventExitStatus", "217"),
         ("Restart", "on-failure"),
         ("RestartSec", "2s"),
         ("StartLimitIntervalSec", "0"),
@@ -142,9 +144,10 @@ fn the_customers_unit_runs_it_as_its_own_user_with_its_own_directory_only() {
 }
 
 /// #571 (plan 8.3, 16): when the machine is short of memory only `OOMScoreAdjust=` decides between
-/// units, so the customers' program goes first and the controller program last; a customers' flood
-/// takes no more of the processor than the least of the others is given. Its memory is not bounded
-/// yet: it serves nobody.
+/// units, so the customers' program goes first and the controller program last. The serving program
+/// has no score of its own while customers' requests are held in it: what they make it hold must not
+/// outlive the instances or the agent. Of the processor the customers' program is given half of the
+/// serving program's share. Its memory is not bounded yet: it serves nobody.
 #[test]
 fn the_customers_unit_is_bounded_and_killed_first() {
     let number = |unit, key| values(unit, key)[0].parse::<i32>().unwrap();
@@ -154,13 +157,11 @@ fn the_customers_unit_is_bounded_and_killed_first() {
         unit!("torngat-controller-serve"),
         unit!("torngat-controller-schedule"),
     ];
-    for (key, its, want) in [
-        ("OOMScoreAdjust", 300, [-900, -500, -500]),
-        ("CPUWeight", 100, [400, 200, 100]),
-    ] {
-        assert_eq!(number(UNIT, key), its, "{key}");
-        assert_eq!(others.map(|u| number(u, key)), want, "{key}");
-    }
+    assert_eq!(number(UNIT, "CPUWeight"), 100);
+    assert_eq!(others.map(|u| number(u, "CPUWeight")), [400, 200, 100]);
+    assert_eq!(values(UNIT, "OOMScoreAdjust"), ["300"]);
+    let scores = others.map(|u| values(u, "OOMScoreAdjust"));
+    assert_eq!(scores, [vec!["-900"], vec![], vec!["-500"]]);
     assert!(!UNIT.lines().any(|l| l.starts_with("Memory")
         && !l.starts_with("MemorySwapMax=")
         && !l.starts_with("MemoryDenyWriteExecute=")));

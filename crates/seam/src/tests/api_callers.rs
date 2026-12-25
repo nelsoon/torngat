@@ -1,6 +1,7 @@
 //! The two callers for the API, the customers' ([`Caller::Tenant`]) and the operators'
 //! ([`Caller::Platform`], #571): what each may ask and is refused, in both forms of the handle. Their
-//! lists written out are in `crates/seam/tests/callers.rs`. Nothing connects as them yet.
+//! lists written out are in `crates/seam/tests/callers.rs`. The customers' program connects as the first
+//! and asks nothing yet.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -9,7 +10,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use torngat_api::tenancy::{SYSTEM_ORGANIZATION, State, StateKey};
 use torngat_pki::ServerRole;
-use torngat_store::{Condition, Operation, Precondition, ReadSet, Store, Transaction, Versioned};
+use torngat_store::{Condition, Operation, Precondition, Store, StoreError, Transaction};
 
 use super::scheduling::{Counted, every_operation, put_txn, under};
 use super::{key, n, open, prefix, refused};
@@ -275,7 +276,7 @@ async fn the_platform_caller_cannot_ask_a_volume_key() {
                 .await;
             assert!(matches!(
                 answer.key,
-                Err(OpError::Store(torngat_store::StoreError::Refused(_)))
+                Err(OpError::Store(StoreError::Refused(_)))
             ));
             assert_eq!(given.calls(), before, "asked all the same");
         }
@@ -355,10 +356,7 @@ async fn each_caller_gets_only_its_own_server_name() {
             for role in ROLES {
                 let before = given.calls();
                 let answer = seam.server_certificate(role, b"csr".to_vec()).await;
-                let off = matches!(
-                    answer,
-                    Err(OpError::Store(torngat_store::StoreError::Refused(_)))
-                );
+                let off = matches!(answer, Err(OpError::Store(StoreError::Refused(_))));
                 assert_eq!(off, !own.contains(&role), "{caller:?} {role:?}: {answer:?}");
                 let asked = usize::from(!off);
                 assert_eq!(given.calls() - before, asked, "{caller:?} {role:?}");
@@ -583,5 +581,38 @@ async fn a_side_of_the_api_reads_and_writes_only_its_lists() {
         }
         drop(over);
     }
+    store.shutdown().await.unwrap();
+}
+
+/// The handle the controller program serves to the customers' program ([`Seam::for_customers`]) is
+/// refused a volume's key and the backup by its list, and has not been given them either: with the
+/// serving caller's list it answers that there are none. What it is made of keeps both.
+#[tokio::test]
+async fn the_customers_program_s_handle_has_no_volume_key_and_no_backup() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let given = Arc::<Counted>::default();
+    let (serving, over) = forms(&store, Caller::Serving, &given).await;
+    let id = uuid::Uuid::now_v7();
+    let ask = async |seam: &Seam| {
+        let scope = torngat_api::Scope::Platform;
+        let key = seam.volume_key(n("n1"), id, scope, n("v"), id).await.key;
+        [key.map(drop), seam.make_backup().await.map(drop)]
+    };
+    let customers = serving.for_customers();
+    for answer in ask(&customers).await {
+        let refused = matches!(&answer, Err(OpError::Store(StoreError::Refused(_))));
+        assert!(refused, "{answer:?}");
+    }
+    for answer in ask(&customers.of_caller(Caller::Serving)).await {
+        assert!(
+            matches!(answer, Err(OpError::Unimplemented(_))),
+            "{answer:?}"
+        );
+    }
+    assert_eq!(given.calls(), 0);
+    let asked = ask(&serving).await;
+    assert_eq!((asked.len(), given.calls()), (2, 2));
+    drop(over);
     store.shutdown().await.unwrap();
 }

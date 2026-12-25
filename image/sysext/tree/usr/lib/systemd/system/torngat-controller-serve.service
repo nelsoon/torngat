@@ -33,9 +33,8 @@ RestartSec=2s
 # It closes its listeners and ends within 5 s. This and the controller program's own stop are
 # waited for by the agent within its limit (the_stop_fits_in_the_units_stop_timeout).
 TimeoutStopSec=8s
-# Killed after the customers' program when the machine is short of memory (see its unit): nodes and
-# operators are served here.
-OOMScoreAdjust=-500
+# No OOMScoreAdjust= while customers' requests are held here (#571): kept for longer, it would cost
+# instances or the agent when the machine is short of memory.
 CPUWeight=200
 # It holds the private keys of its three server certificates.
 LimitCORE=0
