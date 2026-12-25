@@ -192,7 +192,8 @@ a project made later under the same name never gets the key of an earlier one. K
 
 - A node that reads an uploaded image from its controller and is cut off, or finds the controller busy or restarting, now
   asks for the rest instead of failing the image, or for all of it when it had to connect to its controller again. The
-  image fails after 30 minutes without a new byte, or a day in all; its message names the last cause. Nothing is to be done at the update.
+  image fails after 30 minutes on one connection to the controller without a new byte, or a day in all; its message names
+  the last cause. Nothing is to be done at the update.
 
 ## A limit on console sessions of a node
 
