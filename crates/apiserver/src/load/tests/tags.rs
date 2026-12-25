@@ -656,7 +656,17 @@ async fn an_administrator_attaches_tags() {
     ada("POST", WEB_TAGS, tag("env", "dev")).await;
     assert_eq!(e.raw(&tags_of(&web())).await, before);
     ada("POST", WEB_TAGS, tag("tier", "gold")).await;
-    assert_eq!(list(WEB_TAGS).await.as_array().unwrap().len(), 2);
+    let both = list(WEB_TAGS).await;
+    assert_eq!(both.as_array().unwrap().len(), 2);
+    let first = format!("{WEB_TAGS}?page_size=1");
+    let page = e.does("GET", &first, json!({})).await;
+    assert_eq!(page["items"], json!([both[0]]));
+    let token = page["next_page_token"].as_str().unwrap();
+    let last = format!("{first}&page_token={token}");
+    let last = e.does("GET", &last, json!({})).await;
+    assert_eq!(last, json!({"items": [both[1]]}));
+    let bad = format!("{WEB_TAGS}?page_token=env");
+    refused(e.key("GET", &bad, json!({})).await, 400, "page_token");
     assert_eq!(list(ACME_TAGS).await, json!([on_org]));
 
     let of_tier = format!("{WEB_TAGS}/tier");

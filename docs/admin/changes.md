@@ -86,7 +86,8 @@ message names it. Before, one that was not known was ignored: a create with a mi
 whose create takes none, was made, and was not safe to send again. Only the creates of an instance, a volume and an
 organization take a `request_id`.
 
-Every request may still have `consistency` and `min_revision`, the list of role removals too, which refused them.
+Every request may still have `consistency` and `min_revision`; the list of role removals and the removal of an administrator
+key refused them, and take them now.
 
 ## An organization of your own
 

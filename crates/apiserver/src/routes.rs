@@ -310,8 +310,12 @@ pub struct Route {
     /// The parameters of the query that its handler reads. Every route takes those of
     /// [`torngat_api::read`] too, and no other ([`crate::query`]).
     pub query: &'static [&'static str],
-    /// The handler, by its full path in the code; only the tests ask.
+    /// The handler, by its full path in the code; only the tests ask, as of the next two.
     pub handler: &'static str,
+    /// Whether the type of its query refuses other parameters itself ([`crate::query::Takes`]).
+    pub refuses_others: bool,
+    /// The type of what the handler answers, by its full path.
+    pub output: &'static str,
 }
 
 impl Route {
@@ -566,6 +570,8 @@ impl Routes {
             answer: H::ANSWER,
             query: H::query(),
             handler: std::any::type_name::<H>(),
+            refuses_others: H::refuses_others(),
+            output: H::output(),
         });
         self
     }

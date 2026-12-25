@@ -947,6 +947,30 @@ async fn every_route_refuses_a_parameter_it_does_not_take_and_one_twice() {
     e.store.shutdown().await.unwrap();
 }
 
+/// Every route that answers a list takes the parameters of its pages: whoever reads one page by page,
+/// as our own client does, is not refused. And no query type refuses the two parameters that every
+/// route takes.
+#[test]
+fn every_list_is_read_by_the_page_and_every_query_with_the_read_parameters() {
+    let table = routes::table();
+    let lists = |r: &&routes::Route| r.output.contains("torngat_api::view::List<");
+    let without: Vec<_> = (table.routes().iter())
+        .filter(lists)
+        .filter(|r| {
+            !["page_size", "page_token"]
+                .iter()
+                .all(|p| r.query.contains(p))
+        })
+        .map(|r| r.path)
+        .collect();
+    assert_eq!(without, [""; 0], "lists that are not read by the page");
+    let lists = table.routes().iter().filter(lists).count();
+    assert!(lists > 30, "{lists} lists");
+    let closed = table.routes().iter().filter(|r| r.refuses_others);
+    let closed: Vec<_> = closed.map(|r| (r.verb, r.path)).collect();
+    assert!(closed.is_empty(), "they refuse consistency: {closed:?}");
+}
+
 /// The parameters that a route takes are read from its handler: known answers of some.
 #[test]
 fn the_parameters_of_some_routes_known_answer() {

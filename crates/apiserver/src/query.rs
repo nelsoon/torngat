@@ -12,7 +12,7 @@ use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::{Extension, Path, Query, Request, State, WebSocketUpgrade};
 use axum::http::Uri;
 use axum::{Json, body::Body, http::HeaderMap};
-use serde::de::value::Error;
+use serde::de::value::{Error, MapDeserializer};
 use serde::de::{DeserializeOwned, Deserializer, Error as _, Visitor};
 use serde::forward_to_deserialize_any;
 use torngat_api::read::ReadParams;
@@ -29,13 +29,27 @@ pub trait Takes {
     fn parameters() -> &'static [&'static str] {
         &[]
     }
+
+    /// Whether it refuses every other parameter itself, those that every route takes too.
+    fn refuses_others() -> bool {
+        false
+    }
 }
 
 impl<T: DeserializeOwned> Takes for Result<Query<T>, QueryRejection> {
     fn parameters() -> &'static [&'static str] {
         fields::<T>()
     }
+
+    fn refuses_others() -> bool {
+        let one = [(NO_PARAMETER, "")].into_iter();
+        let read = T::deserialize(MapDeserializer::<_, Error>::new(one));
+        read.is_err_and(|e| e.to_string().starts_with("unknown field"))
+    }
 }
+
+/// A name that no type has a field of.
+const NO_PARAMETER: &str = "-";
 
 impl<T> Takes for State<T> {}
 impl<T> Takes for Extension<T> {}
