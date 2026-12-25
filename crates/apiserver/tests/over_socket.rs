@@ -256,8 +256,8 @@ async fn a_backup_is_sent_with_its_sha_256() {
 async fn a_project_s_delete_that_meets_another_s_end_says_so() {
     let dir = TempDir::new().unwrap();
     let store = testing::open_store(dir.path()).await;
-    let (st, over) = testing::state_over_socket(Side::Tenant, &store, dir.path()).await;
-    let app = testing::router_of(Side::Tenant, st);
+    let (st, over) = testing::state_over_socket(&store, dir.path()).await;
+    let app = testing::both_sides(st);
     let mut uids = Vec::new();
     for project in ["web", "db"] {
         testing::write_project(&store, "acme", project).await;
