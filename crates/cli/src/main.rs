@@ -20,6 +20,7 @@ mod provider;
 mod session;
 mod settings;
 mod storage;
+mod tag;
 mod tenancy;
 
 use std::path::PathBuf;
@@ -69,6 +70,7 @@ use settings::{
     change_boot, change_signer, level, new_nodes, node_writes, print_boot, signer_sha256, streams,
 };
 use storage::{PoolCmd, TypeCmd, VolumeCmd, pool_body, type_body, volume_body};
+use tag::TagCmd;
 use tenancy::{OrgCmd, ProjectCmd};
 
 #[derive(Parser)]
@@ -164,6 +166,9 @@ enum Command {
     /// Roles: what each holds and where it can be given
     #[command(subcommand)]
     Role(RoleCmd),
+    /// Tags: the keys and values of an organization, attached to it (--org) or to a project (--project)
+    #[command(subcommand)]
+    Tag(TagCmd),
     /// Nodes
     #[command(subcommand)]
     Node(NodeCmd),
@@ -358,6 +363,7 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
         Command::Provider(cmd) => provider::run(c, cli, cmd).await,
         Command::Access(cmd) => access::access(c, cli, cmd).await,
         Command::Role(cmd) => access::role(c, cli, cmd).await,
+        Command::Tag(cmd) => tag::run(c, cli, cmd).await,
         Command::Node(NodeCmd::Crud(k)) => crud(c, &NODE, cli, k).await,
         Command::Member(MemberCmd::List { removed: true }) => {
             show_removals(c, cli, None, true, |r| {

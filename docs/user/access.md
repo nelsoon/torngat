@@ -11,8 +11,11 @@ such a key can do everything. Roles can be given already: they count from the da
 |---|---|
 | `viewer` | read the projects and what is in them; no console, and no console output |
 | `editor` | all of that, and create projects; create, change and delete what is in them; use consoles |
-| `admin` | all that an editor can do, and change and delete projects, manage the identity providers and the tag keys, and give and take back roles |
+| `admin` | all that an editor can do, and change and delete projects, manage the identity providers and the [tag](tags.md) keys, attach tags and take them off, and give and take back roles. An `admin` of one project alone can neither make tag keys nor attach tags |
 | `auditor` | read the projects' settings, the identity providers and who has which role; not what is in the projects |
+
+Every one of these roles, on the organization, also reads its tag keys and their descriptions; on a project, the tags that
+count there.
 
 Each of these is a fixed list of permissions, the same in every organization. `torngat role list --org acme` lists the
 roles of your organization, and `torngat role show acme/viewer` shows every permission of one. Everyone in the

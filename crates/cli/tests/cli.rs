@@ -1150,6 +1150,137 @@ async fn a_role_made_again_meanwhile_is_not_changed() {
     e.store.shutdown().await.unwrap();
 }
 
+/// Tag keys are made with their values, attached to an organization and a project, listed and taken
+/// off. All the tags of a place go only once that is confirmed, and what is wrong on the command line
+/// is not sent.
+#[tokio::test(flavor = "multi_thread")]
+async fn tags_are_defined_attached_and_taken_off() {
+    let e = Env::new().await;
+    e.ok(&["org", "create", "acme"]).await;
+    e.ok(&["project", "create", "acme/web"]).await;
+    let run = async |args: &str| {
+        let args: Vec<_> = args.split(' ').collect();
+        e.run(&args).await
+    };
+    let ok = async |args: &str| {
+        let o = run(args).await;
+        assert_eq!((o.code, o.stderr.as_str()), (0, ""), "{args}");
+        o
+    };
+    let refused = async |args: &str, code: i32, why: &str| {
+        let o = run(args).await;
+        assert_eq!(o.code, code, "{args}: {}", o.stdout);
+        assert!(o.stderr.contains(why), "{args}: {}", o.stderr);
+    };
+
+    let env = "tag key create acme/env --value prod,dev --description place";
+    let env = ok(env).await.json();
+    ok("tag key create acme/team").await;
+    ok("tag value create acme/env test --description short").await;
+    refused("tag value create acme/env test", 1, "ALREADY_EXISTS").await;
+    assert_eq!(
+        ok("tag key list --org acme").await.stdout,
+        "NAME  VALUES         DESCRIPTION\n\
+         env   prod,dev,test  place\n\
+         team  -              -\n"
+    );
+    let shown = ok("tag key show acme/env").await.json();
+    assert_eq!(shown["values"][2]["description"], "short");
+
+    ok("tag attach env=dev --org acme").await;
+    let o = ok("tag attach env=prod --project acme/web").await.json();
+    assert_eq!(o["value_uid"], env["values"][0]["uid"]);
+    ok("tag value delete acme/env test").await;
+    refused(
+        "tag value delete acme/env prod",
+        1,
+        "orgs/acme/projects/web",
+    )
+    .await;
+    refused("tag key delete acme/env", 1, "FAILED_PRECONDITION").await;
+    assert_eq!(
+        ok("tag list --project acme/web").await.stdout,
+        "KEY  VALUE  ON\nenv  prod   orgs/acme/projects/web\n"
+    );
+    ok("tag detach env --project acme/web").await;
+    let inherited = "KEY  VALUE  ON\nenv  dev    orgs/acme\n";
+    let listed = ok("tag list --project acme/web").await.stdout;
+    assert_eq!(listed, inherited);
+    let uid = env["uid"].as_str().unwrap();
+    // Of the organization's: the project has none of its own.
+    let by_uid = format!("tag detach --key-uid {uid}");
+    refused(&format!("{by_uid} --project acme/web"), 1, "NOT_FOUND").await;
+    ok(&format!("{by_uid} --org acme")).await;
+
+    // A key that cannot be read has no name to show with its tags.
+    ok("tag attach env=prod --org acme").await;
+    let at = Key::new("iam", ["orgs", "acme", "tag-keys", "env"]).unwrap();
+    let stored = e.store.get(&at).await.unwrap().unwrap().value;
+    let put = e.store.put(at.clone(), b"{}".to_vec(), Precondition::None);
+    put.await.unwrap();
+    let listed = ok("tag list --org acme").await.stdout;
+    assert!(listed.contains(&format!("\n{uid}  ")), "{listed}");
+    let listed = ok("tag key list --org acme").await.stdout;
+    assert!(listed.contains("env   cannot be read"), "{listed}");
+    e.store.put(at, stored, Precondition::None).await.unwrap();
+
+    ok("tag attach env=prod --project acme/web").await;
+    let of_variable = async |args: &str| {
+        let args: Vec<_> = args.split(' ').collect();
+        let ca = e.dir.path().join(CA);
+        let mut cmd = command(e.dir.path(), &args, "key", &e.api, Some(&ca));
+        cmd.env("TORNGAT_PROJECT", "acme/web");
+        output(cmd).await
+    };
+    // It takes the place of `prod`, in a project that the command line does not show.
+    let o = of_variable("tag attach env=dev").await;
+    let said = "attaching env=dev to orgs/acme/projects/web (project of TORNGAT_PROJECT)\n";
+    assert_eq!((o.code, o.stderr.as_str()), (0, said));
+    let o = of_variable("tag attach env=prod --org acme").await;
+    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+
+    // The project of the variable alone is not one to empty, whatever is confirmed.
+    let o = of_variable("tag detach --all --confirm web").await;
+    assert_eq!(o.code, 1, "{}", o.stdout);
+    assert!(o.stderr.contains("--project ORG/PROJECT"), "{}", o.stderr);
+    let here = "orgs/acme/projects/web";
+    let listed = of_variable("tag list").await.stdout;
+    assert!(listed.contains(here), "{listed}");
+    let of_project = "tag detach --all --project acme/web";
+    refused(of_project, 1, &format!("all the tags of {here}")).await;
+    ok(&format!("{of_project} --confirm web")).await;
+    assert!(
+        !ok("tag list --project acme/web")
+            .await
+            .stdout
+            .contains(here)
+    );
+
+    let all = "tag detach --all --org acme";
+    refused(all, 1, "nothing was done").await;
+    refused(all, 1, "all the tags of orgs/acme\n").await;
+    refused(&format!("{all} --confirm web"), 1, "nothing was done").await;
+    assert!(ok("tag list --org acme").await.stdout.contains("prod"));
+    ok(&format!("{all} --confirm acme")).await;
+    assert!(!ok("tag list --org acme").await.stdout.contains("prod"));
+    ok("tag key delete acme/env").await;
+
+    for bad in [
+        "tag attach env --org acme",
+        "tag attach =prod --org acme",
+        "tag key create env",
+        "tag detach --org acme",
+        "tag detach env --all --org acme",
+        "tag detach env --confirm acme --org acme",
+        "tag detach --key-uid x --org acme",
+    ] {
+        assert_eq!(run(bad).await.code, 2, "{bad}");
+    }
+    refused("tag list", 1, "--org").await;
+    refused("tag list --org acme --project acme/web", 1, "not both").await;
+    e.store.shutdown().await.unwrap();
+}
+
 /// `disable` sends no etag, so that a change made meanwhile never holds the stop back; `enable` and
 /// `update` send the one they read. `delete --etag` names the record, with or without its quotes.
 #[tokio::test(flavor = "multi_thread")]
@@ -3982,6 +4113,10 @@ async fn key_armour_is_refused_in_every_free_text_input() {
         vec!["role", "delete", "@"],
         vec!["role", "list", "--org=acme", "--permission=@"],
         vec!["access", "list", "--org=acme", "--role=@"],
+        vec!["tag", "key", "create", "acme/env", "--description=@"],
+        vec!["tag", "value", "create", "acme/env", "@"],
+        vec!["tag", "attach", "@", "--org=acme"],
+        vec!["tag", "detach", "--key-uid=@", "--org=acme"],
         vec!["admin-key", "add", "x", "@"],
         vec!["admin-key", "remove", "x", "--fingerprint=@"],
         vec!["admin-key", "new", "--label=@"],

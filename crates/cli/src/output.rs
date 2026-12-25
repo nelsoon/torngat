@@ -800,6 +800,39 @@ pub const ROLE_BINDINGS: Columns = Columns {
     },
 };
 
+/// The tag keys of an organization: flat records, no metadata.
+pub const TAG_KEYS: Columns = Columns {
+    headers: &["NAME", "VALUES", "DESCRIPTION"],
+    row: |v| {
+        let values = match v["values"].as_array() {
+            _ if v["unreadable"] == true => "cannot be read".into(),
+            Some(values) => {
+                let names: Vec<_> = values.iter().map(|v| field(v, "/name")).collect();
+                names.join(",")
+            }
+            None => "-".into(),
+        };
+        vec![field(v, "/name"), values, field(v, "/description")]
+    },
+};
+
+/// The tags that count somewhere. A key or a value that has no name any more is shown by its uid.
+pub const TAGS: Columns = Columns {
+    headers: &["KEY", "VALUE", "ON"],
+    row: |v| {
+        let named = |name: &str, uid: &str| match v[name].as_str() {
+            Some(name) => name.into(),
+            None => field(v, uid),
+        };
+        let node = serde_json::from_value(v["node"].clone());
+        vec![
+            named("key", "/key_uid"),
+            named("value", "/value_uid"),
+            node.map_or_else(|_| "-".into(), |n: Node| n.to_string()),
+        ]
+    },
+};
+
 /// The roles that can be given (`/v1/roles`, `/v1/orgs/{org}/roles`): flat records, no metadata. One
 /// with no owner is predefined.
 pub const ACCESS_ROLES: Columns = Columns {
