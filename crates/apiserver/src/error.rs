@@ -67,8 +67,8 @@ pub enum ApiError {
     #[error("too many requests from this address are being authenticated at once: retry")]
     TooManyInFlight,
     /// A change that may be made so many times in a time, before that time is over (an identity
-    /// provider's keys thrown away, #557), or one at a time while another is made: `429` with `Retry-After`, the seconds left. Nothing was
-    /// done.
+    /// provider's keys thrown away, #557), or one at a time while another is made: `429` with
+    /// `Retry-After`, the seconds left. Nothing was done.
     #[error("{why}: retry in {wait} s")]
     TooSoon { why: String, wait: u64 },
     /// The caller has as many requests being served at once as one principal may from the network
@@ -528,7 +528,6 @@ impl IntoResponse for ApiError {
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
