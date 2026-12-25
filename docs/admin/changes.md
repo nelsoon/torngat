@@ -56,6 +56,8 @@ stage`](#updating-a-nodes-operating-system), which keeps the node's data.
   which this host image makes too. It will check the conditions that customers write in custom limits; nothing uses it
   yet, and the extension of a release does not have it yet. Where it is, it starts and stops with the controller program,
   and a later host update's trial boot waits for it to run. `systemctl cat torngat-formulas` says whether a node has it.
+  After a change to an extension without it, the program that runs goes on until `systemctl stop torngat-formulas` or the
+  next reboot.
 - When a machine runs out of memory, the customers' program is the first of a controller's programs to be stopped and
   the controller program the last.
 

@@ -255,6 +255,9 @@ fn the_formula_program_s_unit_gives_it_nothing_but_its_socket() {
         ("PrivateNetwork", "yes"),
         ("RestrictAddressFamilies", "AF_UNIX"),
         ("ReadWritePaths", "-/run/torngat-formulas"),
+        // Every socket at a path is in `/run`, the name resolver's too: none is there but its own.
+        ("TemporaryFileSystem", "/run:ro"),
+        ("BindPaths", "-/run/torngat-formulas"),
         ("ProcSubset", "pid"),
         (
             "SystemCallFilter",
@@ -262,8 +265,7 @@ fn the_formula_program_s_unit_gives_it_nothing_but_its_socket() {
         ),
         (
             "InaccessiblePaths",
-            "-/var -/etc -/efi -/boot -/run/torngat-controller -/run/torngat -/run/torngat-vm-control \
-             -/run/dbus -/dev/shm -/dev/mqueue",
+            "-/var -/etc -/efi -/boot -/dev/shm -/dev/mqueue",
         ),
     ];
     for (key, want) in own.into_iter().chain([
@@ -280,6 +282,10 @@ fn the_formula_program_s_unit_gives_it_nothing_but_its_socket() {
         ("MemoryMax", "256M"),
         ("MemorySwapMax", "0"),
         ("TasksMax", "64"),
+        // `TestItsThreadsStayUnderItsLimit` of `formulas/` runs it with this.
+        ("Environment", "GOMAXPROCS=8"),
+        ("CPUWeight", "50"),
+        ("LimitNOFILE", "256"),
         ("LimitCORE", "0"),
         ("OOMScoreAdjust", "300"),
     ]) {
@@ -289,15 +295,16 @@ fn the_formula_program_s_unit_gives_it_nothing_but_its_socket() {
         let from = settings(unit)
             .into_iter()
             .skip_while(|(k, _)| *k != "UMask");
-        from.filter(|(k, _)| own.iter().all(|(o, _)| o != k))
+        from.filter(|(k, _)| *k != "ReadOnlyPaths" && own.iter().all(|(o, _)| o != k))
             .collect()
     };
     assert!(sandbox(unit).len() > 20);
     assert_eq!(sandbox(unit), sandbox(UNIT));
+    // Beside `TemporaryFileSystem=/run` it would be the one that systemd keeps.
+    assert!(values(unit, "ReadOnlyPaths").is_empty());
     for (key, _) in settings(unit) {
         let other = key.starts_with("Exec") && key != "ExecStart";
         let widens = [
-            "BindPaths",
             "BindReadOnlyPaths",
             "SupplementaryGroups",
             "EnvironmentFile",

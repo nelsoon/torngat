@@ -1893,7 +1893,8 @@ former run's writes and fences the later ones out
 (`the_scheduling_program_killed_mid_burst_places_nothing_twice`). Its end changes no Raft term and
 hands no lead over (Q310 b; `a_leader_without_its_scheduling_program_says_so_and_keeps_the_lead`).
 It never runs as root, and has no directory, no key, no listener and no network (its unit:
-`PrivateNetwork=yes`, `RestrictAddressFamilies=AF_UNIX`, `IPAddressDeny=any`;
+`PrivateNetwork=yes`, `RestrictAddressFamilies=AF_UNIX`, `IPAddressDeny=any`, and the local sockets that lead to the
+network, the name resolver's among them, hidden;
 `the_scheduling_unit_has_no_network_no_state_and_no_capability`). On SIGTERM it ends at once.
 
 On a node the sockets are `/run/torngat-controller/serve/seam.sock` and
@@ -2460,13 +2461,17 @@ socket's. It parses what customers write, so it has nothing: no key, no store, n
   (`torngat-formulas`, group `torngat-tenant`, 2750), for the reason given for the uploads' one below. The program binds
   nothing in a directory with another owner or mode, or in a link. Only the customers' program's user can reach it,
   and the serving program, which serves the customers' API until that moves, cannot.
+- *No network* takes a `/run` of its own too, empty but for that directory (`TemporaryFileSystem=/run:ro`): a socket at
+  a path, such as the name resolver's, is reached from any network namespace.
 - *Its life*: only the controller program's unit starts it (`Wants=`), and it stops and restarts with it. It starts
   before the customers' program and stops after it. Whenever it ends it is started again after 200 ms, without a limit
   on the number, but not when its user is missing (217/USER).
 - *Its limits*: 256 MiB of memory from the kernel, no swap, 64 tasks, a `CPUWeight=` of 50, and killed as early as the
-  customers' program when memory is short.
+  customers' program when memory is short. `GOMAXPROCS=8` is in the unit: Go starts threads by the number of
+  processors before the program's first line, so a number that the program set would come too late.
 - *The boot check* asks that it is active on a member, where the extension has it. Its restarts do not count, unlike those
   of the four programs: a customer's formula can end it, and none may keep a good image from being marked good.
+  One that ends it often enough still can: see docs/SECURITY-NOTES.md.
 - *An extension without it*: `image/build.sh --formulas PATH` puts it there with the licences of its modules, and the
   build takes a static program only. Without the option there is neither program nor unit, and the build says so. **A
   release has none yet**: its build has no Go.

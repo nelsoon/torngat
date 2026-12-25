@@ -60,6 +60,7 @@ func run(t *testing.T) *program {
 		l.Close()
 	}
 	p.Cmd = exec.Command(bin, p.socket)
+	p.Env = append(os.Environ(), "GOMAXPROCS="+ofUnit(t, "Environment=GOMAXPROCS"))
 	p.Stdout, p.Stderr = &p.said, &p.said
 	if err := p.Start(); err != nil {
 		t.Fatal(err)
@@ -145,24 +146,63 @@ func (p *program) ask(body string) (string, error) {
 	return string(answer), nil
 }
 
-// peak is the most memory that it has had, in bytes.
-func (p *program) peak(t *testing.T) int {
+// ofUnit is what the program's unit sets key to.
+func ofUnit(t *testing.T, key string) string {
+	t.Helper()
+	unit, err := os.ReadFile("../../../image/sysext/tree/usr/lib/systemd/system/torngat-formulas.service")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for line := range strings.Lines(string(unit)) {
+		if value, ok := strings.CutPrefix(line, key+"="); ok {
+			return strings.TrimSpace(value)
+		}
+	}
+	t.Fatalf("no %s= in the unit", key)
+	return ""
+}
+
+// status is a number of the kernel's about it.
+func (p *program) status(t *testing.T, key string) int {
 	t.Helper()
 	status, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", p.Process.Pid))
 	if err != nil {
 		t.Fatal(err)
 	}
 	for line := range strings.Lines(string(status)) {
-		if kib, ok := strings.CutPrefix(line, "VmHWM:"); ok {
-			n, err := strconv.Atoi(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(kib), "kB")))
+		if value, ok := strings.CutPrefix(line, key+":"); ok {
+			n, err := strconv.Atoi(strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(value), "kB")))
 			if err != nil {
 				t.Fatal(err)
 			}
-			return n << 10
+			return n
 		}
 	}
-	t.Fatal("no VmHWM")
+	t.Fatalf("no %s", key)
 	return 0
+}
+
+// peak is the most memory that it has had, in bytes.
+func (p *program) peak(t *testing.T) int {
+	t.Helper()
+	return p.status(t, "VmHWM") << 10
+}
+
+// Go keeps the threads that it starts, as many as it counts processors and some more: with the number
+// of the unit they stay far under the unit's limit on a machine of any size. A number that the program
+// set itself would come too late.
+func TestItsThreadsStayUnderItsLimit(t *testing.T) {
+	limit, err := strconv.Atoi(ofUnit(t, "TasksMax"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := run(t)
+	costlyRequests(t, p)
+	threads := p.status(t, "Threads")
+	t.Logf("%d threads of %d", threads, limit)
+	if threads > limit/2 {
+		t.Errorf("%d threads of the %d that the unit lets it have", threads, limit)
+	}
 }
 
 // instance is an object with 16 disks and a label as long as a request can hold.
@@ -214,6 +254,21 @@ func TestNothingOfAFormulaIsLogged(t *testing.T) {
 // or none, all within the time of a request, and the program stays under the kernel's limit.
 func TestFourCostlyRequestsAtOnceStayUnderTheMemoryLimit(t *testing.T) {
 	p := run(t)
+	small := p.peak(t)
+	costlyRequests(t, p)
+	peak := p.peak(t)
+	t.Logf("%d MiB before, %d MiB at most", small>>20, peak>>20)
+	if peak > memoryMax*3/4 {
+		t.Errorf("%d MiB of the %d MiB that the kernel gives", peak>>20, memoryMax>>20)
+	}
+	if answer, err := p.ask(request("evaluate", []string{"true"}, instance(""))); err != nil || !strings.Contains(answer, `"value":true`) {
+		t.Errorf("%s, %v", answer, err)
+	}
+}
+
+// costlyRequests has four callers at once ask it 20 times each.
+func costlyRequests(t *testing.T, p *program) {
+	t.Helper()
 	object := instance(strings.Repeat("a", 125<<10))
 	joined := "resource.labels.a" + strings.Repeat("+resource.labels.a", 14)
 	costly := []string{
@@ -224,7 +279,6 @@ func TestFourCostlyRequestsAtOnceStayUnderTheMemoryLimit(t *testing.T) {
 		"resource.spec.disks.all(d, resource.labels.a.contains('" + strings.Repeat("a", 500) + "b') || true)",
 		"resource.spec.disks.all(d, [" + strings.Repeat("resource, ", 60) + "old].size() > 0)",
 	}
-	small := p.peak(t)
 	var all sync.WaitGroup
 	times := make(chan time.Duration, 4*20)
 	for caller := range 4 {
@@ -263,14 +317,6 @@ func TestFourCostlyRequestsAtOnceStayUnderTheMemoryLimit(t *testing.T) {
 	t.Logf("half of the requests within %s, all within %s", took[len(took)/2], took[len(took)-1])
 	if took[len(took)-1] > 5*time.Second {
 		t.Errorf("a request took %s", took[len(took)-1])
-	}
-	peak := p.peak(t)
-	t.Logf("%d MiB before, %d MiB at most", small>>20, peak>>20)
-	if peak > memoryMax*3/4 {
-		t.Errorf("%d MiB of the %d MiB that the kernel gives", peak>>20, memoryMax>>20)
-	}
-	if answer, err := p.ask(request("evaluate", []string{"true"}, object)); err != nil || !strings.Contains(answer, `"value":true`) {
-		t.Errorf("%s, %v", answer, err)
 	}
 }
 

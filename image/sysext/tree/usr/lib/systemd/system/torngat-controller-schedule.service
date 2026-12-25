@@ -71,4 +71,7 @@ RestrictAddressFamilies=AF_UNIX
 # platform key; the server keys, the uploads), the other two's socket directories, the agent's
 # socket, the node's own state, the instances', the boot partition. It asks the controller program
 # on its scheduling socket, and hears of the nodes on the serving program's liveness socket.
-InaccessiblePaths=-/var/lib/torngat-controller -/var/lib/torngat-controller-tenant -/run/torngat-controller/tenant -/var/lib/torngat-controller-serve -/run/torngat-controller/serve -/run/torngat-controller/console -/run/torngat-controller/uploads-tenant -/run/torngat -/var/lib/torngat -/var/lib/torngat-vm -/run/torngat-vm-control -/efi -/boot -/dev/shm -/dev/mqueue
+# And the sockets that lead to the network, as PrivateNetwork= does not hold for one at a path: the name
+# resolver's, networkd's, importd's, the system bus, sshd's. Not all of /run/systemd: systemd makes the
+# unit's own mounts there, and the unit then does not start (226, seen on 257).
+InaccessiblePaths=-/var/lib/torngat-controller -/var/lib/torngat-controller-tenant -/run/torngat-controller/tenant -/var/lib/torngat-controller-serve -/run/torngat-controller/serve -/run/torngat-controller/console -/run/torngat-controller/uploads-tenant -/run/torngat -/var/lib/torngat -/var/lib/torngat-vm -/run/torngat-vm-control -/run/systemd/resolve -/run/systemd/netif -/run/systemd/io.systemd.Import -/run/dbus -/run/ssh-unix-local -/efi -/boot -/dev/shm -/dev/mqueue

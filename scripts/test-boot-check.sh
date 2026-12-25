@@ -40,8 +40,15 @@ eval "$moved"
 # Every unit active, or none, torngat-controller as CTL says, torngat-controller-serve as SERVE,
 # torngat-controller-schedule as SCHEDULE, torngat-controller-tenant as TENANT and torngat-formulas as
 # FORMULAS (active, restarting: active with another run at each sample, inactive: no run;
-# TENANT=missing, FORMULAS=missing: no such unit); is-failed:
+# TENANT=missing, FORMULAS=missing: no such unit; FORMULAS=activating: between two runs at each sample,
+# seldom: at one in five); is-failed:
 # only torngat-controller, when FAILED=yes.
+formulas_runs() {
+  case ${FORMULAS:-active} in
+    inactive | missing | activating) return 1 ;;
+    seldom) ((CLOCK % 25 != 20)) ;;
+  esac
+}
 systemctl() {
   case "$1 $2" in
     "-q is-failed") [ "${FAILED:-no}" = yes ] && [ "$3" = torngat-controller.service ] ;;
@@ -51,7 +58,7 @@ systemctl() {
         torngat-controller-serve.service) [ "${SERVE:-active}" != inactive ] ;;
         torngat-controller-schedule.service) [ "${SCHEDULE:-active}" != inactive ] ;;
         torngat-controller-tenant.service) [[ ${TENANT:-active} != @(inactive|missing) ]] ;;
-        torngat-formulas.service) [[ ${FORMULAS:-active} != @(inactive|missing) ]] ;;
+        torngat-formulas.service) formulas_runs ;;
         *) [ "${ACTIVE:-yes}" = yes ] ;;
       esac ;;
     "show -P")
@@ -282,6 +289,12 @@ report "torngat-formulas to be active" "$(waiting_for)" "member, formula program
 report 3 "$(waits)" "member, formula program not active: never healthy"
 FORMULAS=restarting
 report 0 "$(waits)" "member, formula program active but ended again and again by a formula: healthy"
+# One that never comes to run is not taken for one that runs. So a sample that falls between two runs
+# starts the 30 s anew (docs/SECURITY-NOTES.md, a stated limit).
+FORMULAS=activating
+report 3 "$(waits)" "member, formula program started again at every sample: never healthy"
+FORMULAS=seldom
+report 3 "$(waits)" "member, formula program between two runs at one sample in five: never healthy (a limit)"
 FORMULAS=missing
 report 0 "$(waits)" "member, an extension without the formula program: healthy"
 FORMULAS=active

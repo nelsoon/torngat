@@ -102,6 +102,30 @@ if [ ${#user[@]} = 0 ]; then
   [ -n "$(inside ls /usr)" ] || fail "cannot look at its files"
   got=$(inside ls /etc /var /run/torngat-controller | xargs)
   [ -z "$got" ] || fail "it lists files of the node: $got"
+  # No socket at a path but its own: it would lead out of its network namespace, as the name resolver's
+  # does. Every one of the host's network namespace is tried, those without a path too, and its own.
+  # That the host reaches others is the control.
+  reached=$tmp/reached.py
+  cat >"$reached" <<'PY'
+import socket, sys
+reached = set()
+for name in sys.stdin.read().split("\n"):
+    for kind in socket.SOCK_STREAM, socket.SOCK_DGRAM, socket.SOCK_SEQPACKET:
+        s = socket.socket(socket.AF_UNIX, kind)
+        s.settimeout(2)
+        try:
+            s.connect("\0" + name[1:] if name[:1] == "@" else name)
+            reached.add(name)
+        except OSError:
+            pass
+print(*sorted(reached), sep="\n")
+PY
+  known=$(awk 'NR > 1 && NF == 8 { print $8 }' /proc/net/unix | sort -u)
+  [ -n "$(python3 -I "$reached" <<<"$known")" ] || fail "the host reaches no other socket: nothing to look at"
+  got=$(nsenter -t "$pid" -m -n -- setpriv --reuid "$(id -u torngat-formulas)" --regid "$(id -g torngat-formulas)" --clear-groups \
+    python3 -I -c "$(cat "$reached")" <<<"$known
+$sock") || fail "cannot look for the sockets that it reaches"
+  [ "$got" = "$sock" ] || fail "it reaches these sockets, not its own alone: $(xargs <<<"$got")"
   # The namespace of the running service, and a connection out of it to a listener that the host
   # itself reaches.
   [ "$(readlink "/proc/$pid/ns/net")" != "$(readlink /proc/1/ns/net)" ] || fail "it is in the host's network"
@@ -147,7 +171,13 @@ for _ in $(seq 300); do
   [ "$(prop NRestarts)" = 0 ] || break
 done
 [ "$(prop NRestarts)" != 0 ] || fail "nothing ended it over its memory limit"
-journalctl "${user[@]}" -u "$name" -n 40 --no-pager -o cat | grep -q "Failed with result 'oom-kill'" || fail "it was not the memory limit that ended it"
+# The log can be behind.
+for _ in $(seq 50); do
+  log=$(journalctl "${user[@]}" -u "$name" -n 40 --no-pager -o cat)
+  [[ $log != *"Failed with result 'oom-kill'"* ]] || break
+  sleep 0.1
+done
+[[ $log == *"Failed with result 'oom-kill'"* ]] || fail "it was not the memory limit that ended it"
 if [ ${#user[@]} != 0 ]; then
   echo "formulas-unit: a part holds. NOT looked at (needs root): network, capabilities, user, the socket's group, the file system"
 else

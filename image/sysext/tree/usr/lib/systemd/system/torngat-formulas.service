@@ -36,14 +36,24 @@ MemorySwapMax=0
 OOMScoreAdjust=300
 CPUWeight=50
 TasksMax=64
+# Go starts up to a thread for each processor that it counts, before the program's first line: on a node
+# of 256 it had 69 at rest, over TasksMax=. So the number is given here, where it holds from the start:
+# the four requests that run at once, and as many for Go's own collection. It has 5 at rest then.
+Environment=GOMAXPROCS=8
 LimitNOFILE=256
 LimitCORE=0
 UMask=0077
-# No network, twice: a namespace of its own with nothing in it, and no socket but a local one.
+# No network: a namespace of its own with nothing in it, and no socket but a local one.
 # systemd goes on without the first where it cannot make it, and only says so in the log:
 # image/test/formulas-unit.sh looks at the running service.
 PrivateNetwork=yes
 RestrictAddressFamilies=AF_UNIX
+# Neither holds for a local socket at a path, and the name resolver has one (/run/systemd/resolve), as
+# has the system bus. So /run is an empty one but for this program's own directory: "-", as without it
+# the program says itself what is wrong. No ReadOnlyPaths=/run beside it: systemd then keeps that one of
+# the two alone, and says nothing (seen on 257).
+TemporaryFileSystem=/run:ro
+BindPaths=-/run/torngat-formulas
 NoNewPrivileges=yes
 CapabilityBoundingSet=
 AmbientCapabilities=
@@ -51,8 +61,6 @@ PrivateDevices=yes
 PrivateTmp=yes
 PrivateIPC=yes
 ProtectSystem=strict
-# As in torngat-controller-tenant.service: strict alone leaves /run writable.
-ReadOnlyPaths=/run
 ReadWritePaths=-/run/torngat-formulas
 ProtectHome=yes
 ProtectProc=invisible
@@ -73,4 +81,4 @@ SystemCallArchitectures=native
 # runs the program under it.
 SystemCallFilter=@default @basic-io @io-event @file-system @network-io @signal clone madvise prctl tgkill
 # It is one static file that reads no other: nothing of the node is shown to it.
-InaccessiblePaths=-/var -/etc -/efi -/boot -/run/torngat-controller -/run/torngat -/run/torngat-vm-control -/run/dbus -/dev/shm -/dev/mqueue
+InaccessiblePaths=-/var -/etc -/efi -/boot -/dev/shm -/dev/mqueue

@@ -184,6 +184,11 @@ EOF
     fail "torngat-controller-schedule sees another interface than the loopback"
   got=$(guest "nsenter -t $pid -n ss -Hltun") || fail "cannot read the listeners of torngat-controller-schedule"
   [ -z "$got" ] || fail "something listens in torngat-controller-schedule's network namespace: $got"
+  # Its network namespace does not hold for a socket at a path: the name resolver's and the system bus.
+  for d in /run/systemd/resolve /run/dbus; do
+    as_user torngat-scheduling "ls $d" >/dev/null || fail "torngat-scheduling cannot list the host's $d (the control)"
+    ! as_pid=$pid as_user torngat-scheduling "ls $d" >/dev/null 2>&1 || fail "torngat-controller-schedule sees $d"
+  done
   # The customers' program serves nothing yet (#571).
   got=$(guest "ss -Hltnp") || fail "cannot read the node's listeners"
   pid=$(guest systemctl show -P MainPID torngat-controller-tenant.service)
@@ -214,6 +219,7 @@ check_formulas() {
     fail "$run/s is not a socket of $unit:torngat-tenant 0660"
   as_user torngat-tenant "test -S $run/s" || fail "torngat-tenant does not reach $run/s (the control)"
   for user in torngat-controller torngat-serving torngat-scheduling torngat-platform; do
+    guest id -u "$user" >/dev/null || fail "no user $user"
     ! as_user "$user" "test -e $run/s" || fail "$user reaches $run/s"
   done
   # In its own view of the files, by number: /etc is hidden there. Its directory and its private /tmp (the
@@ -223,8 +229,8 @@ check_formulas() {
     find / \( -path /proc -o -path /sys \) -prune -o -type d -writable -print 2>/dev/null; true" | sort | xargs)
   [ "$got" = "$run /tmp" ] || fail "$unit may write in: $got"
   got=$(guest "nsenter -t $pid -m -- setpriv --reuid $uid --regid $gid --clear-groups \
-    ls /etc /var /run/torngat-controller /run/torngat 2>/dev/null; true")
-  [ -z "$got" ] || fail "$unit lists files of the node: $(xargs <<<"$got")"
+    ls /etc /var /run 2>/dev/null; true")
+  [ "$(xargs <<<"$got")" = "/run: systemd torngat-formulas" ] || fail "$unit lists files of the node: $(xargs <<<"$got")"
   ok "the formula program: its user, no capability, no network, no file of the node, 256 MiB, its socket for the customers' program alone"
 }
 

@@ -14,6 +14,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=$here/../out
+formulas=
 while [ $# -gt 0 ]; do
   case $1 in
     --torngatd) bin=$2; shift 2 ;;
@@ -35,7 +36,7 @@ tree=$(mktemp -d)
 trap 'rm -rf "$tree"' EXIT
 cp -a "$here/tree/." "$tree/"
 install -D -s -m 0755 "$bin" "$tree/usr/bin/torngatd"
-if [ -n "${formulas:-}" ]; then
+if [ -n "$formulas" ]; then
   # Static, or it is not the program that scripts/formulas-check.sh checks.
   headers=$(LC_ALL=C readelf -lW "$formulas") && ! grep -qE 'INTERP|DYNAMIC' <<<"$headers" ||
     { echo "sysext/build.sh: $formulas is not a static program" >&2; exit 1; }
