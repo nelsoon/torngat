@@ -33,6 +33,7 @@ pub mod registration;
 #[cfg(test)]
 mod release_name;
 pub mod scheduling;
+pub mod session;
 pub mod settings;
 pub mod storage;
 pub mod tag;

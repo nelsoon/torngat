@@ -8,6 +8,7 @@ mod deny;
 mod grants;
 mod model;
 mod roles;
+mod session;
 mod small_world;
 mod tags;
 mod world;

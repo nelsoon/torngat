@@ -1,0 +1,40 @@
+//! Where sessions are stored, as keys that the store takes.
+#![allow(clippy::unwrap_used)]
+
+use torngat_api::Name;
+use torngat_iam::{
+    PLATFORM_SESSION_COUNT_PATH, platform_session_path, session_count_path, session_path,
+};
+use torngat_pki::SessionId;
+use torngat_store::{Key, Prefix};
+
+/// A format at rest: what is here never changes. The 64 digits of a holder are two segments, as one
+/// has at most 63 characters; the first of them alone is a prefix that finds one part in 256.
+/// `Key::new` refuses a key or a segment that is too long, also with the longest name.
+#[test]
+fn the_session_keys_known_answer() {
+    let holder = "8affd3fbc3028d0e54b22a9e377e530f8e24ad7461e3917c01a5b7669f633a22";
+    let id = "05".repeat(16);
+    let session = SessionId::parse(holder, &id).unwrap();
+    let below =
+        format!("sessions/8a/ffd3fbc3028d0e54b22a9e377e530f8e24ad7461e3917c01a5b7669f633a22/{id}");
+    let longest = "a".repeat(63);
+    assert!(Name::new("a".repeat(64)).is_err());
+    for org in ["acme", &longest] {
+        let name = Name::new(org).unwrap();
+        let (keyspace, path) = session_path(&name, &session);
+        let key = Key::new(keyspace, path).unwrap();
+        assert_eq!(key.as_str(), format!("iam/orgs/{org}/{below}"));
+        let part = Prefix::new("iam", ["orgs", org, "sessions", "8a"]).unwrap();
+        assert!(key.has_prefix(&part));
+        let (keyspace, path) = session_count_path(&name);
+        let count = Key::new(keyspace, path).unwrap();
+        assert_eq!(count.as_str(), format!("iam/orgs/{org}/sessioncount"));
+    }
+    let (keyspace, path) = platform_session_path(&session);
+    let key = Key::new(keyspace, path).unwrap();
+    assert_eq!(key.as_str(), format!("iam/platform/{below}"));
+    let (keyspace, path) = PLATFORM_SESSION_COUNT_PATH;
+    let count = Key::new(keyspace, path).unwrap();
+    assert_eq!(count.as_str(), "iam/platform/sessioncount");
+}

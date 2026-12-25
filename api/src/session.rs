@@ -1,0 +1,119 @@
+//! Sessions of people who signed in: what a client sends once, with the token of an identity
+//! provider, and the session it gets for every other request (`POST /v1/orgs/{org}/sessions`).
+//! **No server serves that route yet.**
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+
+use crate::Name;
+use crate::whoami::WhoAmI;
+
+/// The reason in a `401`: the session is over, and a new sign-in gives another.
+pub const SESSION_ENDED: &str = "SESSION_ENDED";
+/// The reason in a `429`: the organization has as many sessions as it can.
+pub const ORGANIZATION_SESSIONS_FULL: &str = "ORGANIZATION_SESSIONS_FULL";
+
+/// Body of `POST /v1/orgs/{org}/sessions`, by its `grant`: what the session is asked with. A grant
+/// or a field that is not known is refused.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "grant", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CreateSessionRequest {
+    /// The token of an identity provider of the organization, sent as the request's bearer and
+    /// never in the body.
+    ProviderToken {
+        /// The program that asks, for people to tell their sessions apart: `cli`.
+        client: Name,
+    },
+}
+
+/// A session as the API shows it. It never lasts longer than the token it was made from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionInfo {
+    /// 32 hex digits, no secret.
+    pub id: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub create_time: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub expire_time: OffsetDateTime,
+    /// The seconds left when this was answered, for a client whose clock is wrong.
+    pub expires_in: u64,
+    pub client: Name,
+}
+
+/// The answer to `POST /v1/orgs/{org}/sessions`. Only the token's hash is stored: it is shown this
+/// once.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateSessionResponse {
+    /// The full token text, the bearer of every other request. A plain text, which is not erased
+    /// when dropped: who makes or keeps it moves it to a type that is.
+    pub token: String,
+    pub session: SessionInfo,
+    pub who: WhoAmI,
+}
+
+/// Neither the token nor who it is.
+impl fmt::Debug for CreateSessionResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreateSessionResponse")
+            .field("session", &self.session)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_session_request_known_answer() {
+        let request = CreateSessionRequest::ProviderToken {
+            client: Name::new("cli").unwrap(),
+        };
+        let known = r#"{"grant":"provider_token","client":"cli"}"#;
+        assert_eq!(serde_json::to_string(&request).unwrap(), known);
+        let read = serde_json::from_str::<CreateSessionRequest>;
+        assert_eq!(read(known).unwrap(), request);
+        for bad in [
+            r#"{"client":"cli"}"#,
+            r#"{"grant":"provider_token"}"#,
+            r#"{"grant":"account_key","client":"cli"}"#,
+            r#"{"grant":"provider_token","client":"C L I"}"#,
+            r#"{"grant":"provider_token","client":"cli","home":"acme"}"#,
+        ] {
+            assert!(read(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_session_answer_known_answer_and_its_debug_without_the_token() {
+        let name = |s| Name::new(s).unwrap();
+        let answer = CreateSessionResponse {
+            token: "the-secret-text".into(),
+            session: SessionInfo {
+                id: "05".repeat(16),
+                create_time: OffsetDateTime::UNIX_EPOCH,
+                expire_time: OffsetDateTime::UNIX_EPOCH + time::Duration::MINUTE,
+                expires_in: 60,
+                client: name("cli"),
+            },
+            who: WhoAmI::AdminKey {
+                name: name("laptop"),
+            },
+        };
+        let known = concat!(
+            r#"{"token":"the-secret-text","session":{"id":"05050505050505050505050505050505","#,
+            r#""create_time":"1970-01-01T00:00:00Z","expire_time":"1970-01-01T00:01:00Z","#,
+            r#""expires_in":60,"client":"cli"},"who":{"kind":"admin_key","name":"laptop"}}"#
+        );
+        assert_eq!(serde_json::to_string(&answer).unwrap(), known);
+        let read: CreateSessionResponse = serde_json::from_str(known).unwrap();
+        assert_eq!(read, answer);
+        let shown = format!("{answer:?} {answer:#?}");
+        assert!(!shown.contains("secret-text") && !shown.contains("laptop"));
+        let reasons = [SESSION_ENDED, ORGANIZATION_SESSIONS_FULL];
+        assert_eq!(reasons, ["SESSION_ENDED", "ORGANIZATION_SESSIONS_FULL"]);
+    }
+}
