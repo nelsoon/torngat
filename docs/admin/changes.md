@@ -417,6 +417,8 @@ of its reads, lists, creates and changes:
 - `POST /v1/orgs/{org}/sessions` is new: it will give people who sign in a session, and
   `GET` and `DELETE /v1/orgs/{org}/sessions/current` will show and end it. **They take nobody's sign-in yet**, and
   refuse an administrator key (`400`), which has no session and needs none.
+- **An open console session now ends, within about a minute, when the administrator key it was opened with is removed**
+  (`torngat admin-key`). Before, it ran on until it closed. The close code is 1008, and the text says why.
 
 ## The command-line client can keep a person's sign-in
 

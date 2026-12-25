@@ -11,7 +11,7 @@ fn ended(status: StatusCode, v: &Value) -> bool {
 }
 
 /// The key of the session `text`.
-fn key_of(text: &str) -> String {
+pub(super) fn key_of(text: &str) -> String {
     let token = SessionToken::parse(text).unwrap();
     let org = acme();
     let (keyspace, path) = torngat_iam::session_path(&org, token.id());

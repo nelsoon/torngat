@@ -781,7 +781,7 @@ async fn create_in(
                     Err(ApiError::PermissionDenied { .. }) => *id = None,
                     // Not in one view with the decision, which the role binding found may have come
                     // after: both again, or the refusal would leave the id out by chance.
-                    Err(ApiError::PermissionUnchecked) => {
+                    Err(ApiError::PermissionUnchecked | ApiError::PermissionUnread) => {
                         authorized.giving(gives.clone()).await?;
                         continue;
                     }

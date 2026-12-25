@@ -1,0 +1,512 @@
+//! An open console ends with what let it in (`crate::console`): its caller is checked again while it
+//! is open.
+#![allow(clippy::panic)]
+
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+use futures_util::StreamExt;
+use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::{self, Message};
+use torngat_members::leader::Leader;
+use torngat_store::{Leadership, NodeId, Unconfirmed};
+
+use super::session::key_of;
+use super::*;
+use crate::console::{
+    ConsoleError, Consoles, NO_LONGER_LEADS, NOT_ALLOWED, NOT_CHECKED, SIGNED_OUT, Session,
+};
+
+const CONSOLE: &str = "/v1/orgs/acme/projects/web/instances/vm-1/console";
+/// Longer than any test here takes.
+const LONG: Duration = Duration::from_secs(3600);
+const SOON: Duration = Duration::from_millis(200);
+
+/// The reads of sets of a store, until they are cut off.
+struct Cut {
+    store: Store,
+    off: AtomicBool,
+    /// How many were asked for.
+    asked: AtomicUsize,
+}
+
+impl Cut {
+    fn off(&self, off: bool) {
+        self.off.store(off, Ordering::SeqCst);
+    }
+
+    /// Waits for `more` of them.
+    async fn until_asked(&self, more: usize) {
+        let from = self.asked.load(Ordering::SeqCst);
+        while self.asked.load(Ordering::SeqCst) < from + more {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+impl ReadIndexed for Cut {
+    fn apply_read_index(&self, _: Instant) -> Answer<'_, u64> {
+        Box::pin(async { Err("not asked here".into()) })
+    }
+
+    fn read_set(&self, set: ReadSet, _: Instant) -> Answer<'_, SetRead> {
+        Box::pin(async move {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            if self.off.load(Ordering::SeqCst) {
+                return Err("no answer".into());
+            }
+            Ok(self.store.read_set(&set).await?)
+        })
+    }
+}
+
+/// A replica that leads, whatever its store does.
+struct Leads;
+
+impl Leadership for Leads {
+    fn id(&self) -> NodeId {
+        1
+    }
+
+    fn known_leader(&self) -> Option<NodeId> {
+        Some(1)
+    }
+}
+
+/// The node's side of a console: what is typed on it, and what its guest writes.
+type NodeSide = (mpsc::Receiver<Vec<u8>>, mpsc::Sender<Vec<u8>>);
+
+/// The API with the instance `vm-1`, on a socket: the node's side of its consoles is given out as each
+/// is opened.
+struct Served {
+    s: SignedIn,
+    cut: Arc<Cut>,
+    from: Limited,
+    opened: tokio::sync::Mutex<mpsc::UnboundedReceiver<NodeSide>>,
+    /// Why each console ended.
+    ended: tokio::sync::Mutex<mpsc::UnboundedReceiver<&'static str>>,
+    /// Where people are served, and where the administrator's key is.
+    at: [std::net::SocketAddr; 2],
+}
+
+/// An open console: the client's side, and the node's.
+struct Open {
+    ws: tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>,
+    typed: mpsc::Receiver<Vec<u8>>,
+    guest: mpsc::Sender<Vec<u8>>,
+}
+
+impl Served {
+    /// Callers are checked again every `check`, with an answer or without.
+    async fn new(check: Duration, unchecked: Duration) -> Self {
+        Self::with(check, check, unchecked).await
+    }
+
+    async fn with(check: Duration, again: Duration, unchecked: Duration) -> Self {
+        let mut s = SignedIn::new().await;
+        write_node(&s.e, &["compute"]).await;
+        let vm = json!({
+            "metadata": {"name": "vm-1", "scope": web(), "uid": Uuid::now_v7(), "generation": 1},
+            "spec": {"vcpus": 1, "memory_mib": 64},
+            "status": {"node": "n1", "node_uid": Uuid::from_u128(1), "phase": "running"},
+        });
+        s.e.put("compute/orgs/acme/projects/web/instances/vm-1", vm)
+            .await;
+        let (open, opened) = mpsc::unbounded_channel();
+        let consoles = Consoles::new(
+            |_, _, _| async { Err(ConsoleError::Unreachable) },
+            move |_, _, _| {
+                let (input, typed) = mpsc::channel(16);
+                let (guest, output) = mpsc::channel(16);
+                open.send((typed, guest)).unwrap();
+                async { Ok(Session { input, output }) }
+            },
+        );
+        let (tell, ended) = mpsc::unbounded_channel();
+        s.e.st.consoles = consoles
+            .with_checks(check, again, unchecked)
+            .with_ended(move |why| {
+                let _ = tell.send(why);
+            });
+        s.e.st.leader = Leader::unnamed(Leads);
+        let cut = Arc::new(Cut {
+            store: s.e.store.clone(),
+            off: AtomicBool::new(false),
+            asked: AtomicUsize::new(0),
+        });
+        s.e.st.seam = s.e.st.seam.clone().with_read_index(cut.clone());
+        // Not on the customers' own handle, which reads no node: a console does, until the node-facing
+        // side does it (#571).
+        s.app = crate::customers_router(s.e.st.clone(), s.keys.clone());
+        let from = an_address();
+        let mut at = Vec::new();
+        for key in [testing::proved(None), testing::admin()] {
+            let app = (s.app.clone())
+                .layer(axum::Extension(Listener::Network))
+                .layer(axum::Extension(from.clone()))
+                .layer(axum::Extension(key));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            at.push(listener.local_addr().unwrap());
+            tokio::spawn(axum::serve(listener, app).into_future());
+        }
+        Self {
+            s,
+            cut,
+            from,
+            opened: tokio::sync::Mutex::new(opened),
+            ended: tokio::sync::Mutex::new(ended),
+            at: [at[0], at[1]],
+        }
+    }
+
+    /// The console, opened with the session `text`, or with the administrator's key.
+    async fn console(&self, text: Option<&str>) -> Open {
+        let at = self.at[usize::from(text.is_none())];
+        let mut req = format!("ws://{at}{CONSOLE}").into_client_request().unwrap();
+        if let Some(text) = text {
+            let bearer = format!("Bearer {text}").parse().unwrap();
+            req.headers_mut().insert("authorization", bearer);
+        }
+        let tcp = tokio::net::TcpStream::connect(at).await.unwrap();
+        let ws = match tokio_tungstenite::client_async(req, tcp).await {
+            Ok((ws, _)) => ws,
+            Err(tungstenite::Error::Http(r)) => panic!("{}", r.status()),
+            Err(e) => panic!("{e}"),
+        };
+        let (typed, guest) = self.opened.lock().await.recv().await.unwrap();
+        Open { ws, typed, guest }
+    }
+
+    /// The administrator's key is off the list, another in its place.
+    async fn key_replaced(&self) {
+        let another = torngat_pki::admin::AdminFingerprint([9; 32]);
+        let keys = crate::admin_keys::AdminKeys::one(Name::new("other").unwrap(), another);
+        testing::write_keys(&self.s.e.store, &keys).await;
+    }
+}
+
+impl Open {
+    /// The code and the text of its end, which the node is told too, within ten seconds.
+    async fn end(&mut self) -> (u16, String) {
+        let end = tokio::time::timeout(Duration::from_secs(10), self.ws.next()).await;
+        let Ok(Some(Ok(Message::Close(Some(end))))) = end else {
+            panic!("no close: {end:?}");
+        };
+        self.released().await;
+        (end.code.into(), end.reason.to_string())
+    }
+
+    /// The node is told of the end, within ten seconds.
+    async fn released(&mut self) {
+        let released = tokio::time::timeout(Duration::from_secs(10), self.typed.recv()).await;
+        assert_eq!(released, Ok(None));
+    }
+
+    async fn stays_open(&mut self, time: Duration) {
+        let end = tokio::time::timeout(time, self.ws.next()).await;
+        assert!(end.is_err(), "{end:?}");
+    }
+}
+
+/// What takes a console from who opened it.
+#[derive(Debug, Clone, Copy)]
+enum Taken {
+    SignOut,
+    ProviderStopped,
+    ProviderChanged,
+    ProviderGone,
+    OrganizationGone,
+    Role,
+    DenyRule,
+    /// What is stored lets nobody be decided on: no answer, and none to wait for.
+    DamagedState,
+    DamagedTags,
+    DamagedRule,
+}
+
+/// Each way in which who opened a console may not use it any more ends it at the next check, with a
+/// close code and a text that say so, and frees the node's side; an answer that will not come ends it
+/// too, though the time for a store that does not answer is far from over. Until then it goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_console_ends_with_what_let_it_in() {
+    use Taken::*;
+    let mut wrong = Vec::new();
+    for (taken, why) in [
+        (SignOut, SIGNED_OUT),
+        (ProviderStopped, SIGNED_OUT),
+        (ProviderChanged, SIGNED_OUT),
+        (ProviderGone, SIGNED_OUT),
+        (OrganizationGone, SIGNED_OUT),
+        (Role, NOT_ALLOWED),
+        (DenyRule, NOT_ALLOWED),
+        (DamagedState, NOT_ALLOWED),
+        (DamagedTags, NOT_ALLOWED),
+        (DamagedRule, NOT_ALLOWED),
+    ] {
+        let a = Served::new(SOON, LONG).await;
+        let s = &a.s;
+        let role = s.e.grant(&web(), "editor", "ann").await;
+        let ann = s.signed("ann").await;
+        let mut open = a.console(Some(&ann)).await;
+        open.stays_open(SOON * 4).await;
+        match taken {
+            SignOut => {
+                let out = request("DELETE", CURRENT, &ann, json!(null));
+                assert_eq!(s.send(out).await.0, 200);
+            }
+            ProviderStopped => s.change(|r| r["spec"]["disabled"] = json!(true)).await,
+            ProviderChanged => {
+                let age = json!(7200);
+                s.change(|r| r["spec"]["max_token_age_seconds"] = age).await;
+            }
+            ProviderGone => {
+                let gone = Operation::Delete { key: at(IDP_KEY) };
+                s.e.moves(&org(), vec![gone]).await;
+            }
+            OrganizationGone => s.gone(Vec::new()).await,
+            Role => s.e.revoke(&web(), &role).await,
+            DenyRule => s.rule_about("quiet", json!([{"kind": "users"}])).await,
+            DamagedState => {
+                let state = state_key(&org()).unwrap();
+                s.e.put_raw(state.as_str(), b"{}".to_vec()).await;
+            }
+            DamagedTags => s.e.put("iam/orgs/acme/tags", json!({"v": 9})).await,
+            DamagedRule => s.e.put_rule("quiet", b"{}".to_vec()).await,
+        }
+        let end = tokio::time::timeout(Duration::from_secs(5), open.end()).await;
+        if end != Ok((1008, why.to_owned())) {
+            wrong.push((taken, end));
+        }
+        a.s.end().await;
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A freeze, however far it goes and whether of the project or of its organization, leaves open the
+/// consoles there are, a person's and an administrator's key's, as it lets them open one: a check under
+/// it lets them on, and still ends the console of who lost it otherwise. What it stops, it stops on the
+/// node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_console_stays_under_a_freeze() {
+    let a = Served::new(SOON, LONG).await;
+    let s = &a.s;
+    s.e.grant(&web(), "editor", "ann").await;
+    let ann = s.signed("ann").await;
+    let mut open = [a.console(Some(&ann)).await, a.console(None).await];
+    for level in LEVELS {
+        for on in [org(), web()] {
+            let freeze = s.e.freeze_to(&on, level).await;
+            let vm = CONSOLE.trim_end_matches("/console");
+            let change = request("PATCH", vm, &ann, json!({"labels": {"a": "b"}}));
+            let (status, _, v) = s.send(change).await;
+            assert_eq!((status.as_u16(), reason(&v)), (403, &json!("FROZEN")));
+            for console in &mut open {
+                console.stays_open(SOON * 4).await;
+            }
+            s.e.lift(&freeze).await;
+        }
+    }
+    s.e.freeze_to(&org(), "stopped").await;
+    s.e.delete(&key_of(&ann)).await;
+    a.key_replaced().await;
+    for mut console in open {
+        assert_eq!(console.end().await, (1008, SIGNED_OUT.to_owned()));
+    }
+    a.s.end().await;
+}
+
+/// A freeze that is lifted before the next check leaves nothing: the console goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_console_does_not_notice_a_freeze_lifted_before_its_check() {
+    let check = Duration::from_secs(4);
+    let a = Served::new(check, LONG).await;
+    a.s.e.grant(&web(), "editor", "ann").await;
+    let ann = a.s.signed("ann").await;
+    let mut open = [a.console(Some(&ann)).await, a.console(None).await];
+    for level in LEVELS {
+        for on in [org(), web()] {
+            let freeze = a.s.e.freeze_to(&on, level).await;
+            a.s.e.lift(&freeze).await;
+        }
+    }
+    for console in &mut open {
+        console.stays_open(check + SOON).await;
+    }
+    a.s.end().await;
+}
+
+/// The same path ends the console of an administrator's key that was taken off the list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_console_ends_with_its_key() {
+    let a = Served::new(SOON, LONG).await;
+    let mut open = a.console(None).await;
+    open.stays_open(SOON * 4).await;
+    a.key_replaced().await;
+    assert_eq!(open.end().await, (1008, SIGNED_OUT.to_owned()));
+    a.s.end().await;
+}
+
+/// A console ends when the session it was opened with does, not at the check after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_console_ends_at_its_session_s_end() {
+    let a = Served::new(LONG, LONG).await;
+    a.s.e.grant(&web(), "editor", "ann").await;
+    let ends = now().unix_timestamp() + 6;
+    let ann = a.s.exchanged(&a.s.token_with(json!({"exp": ends}))).await;
+    let mut open = a.console(Some(&ann)).await;
+    assert_eq!(open.end().await, (1008, SIGNED_OUT.to_owned()));
+    let late = now().unix_timestamp() - ends;
+    assert!((0..=2).contains(&late), "{late}");
+    a.s.end().await;
+}
+
+/// A store that does not answer ends no console before the time for that is over, counted from the last
+/// good check; then it ends, and the text says to come again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_console_outlives_a_store_that_does_not_answer_for_a_time() {
+    let unchecked = Duration::from_secs(3);
+    let a = Served::new(SOON, unchecked).await;
+    a.s.e.grant(&web(), "editor", "ann").await;
+    let ann = a.s.signed("ann").await;
+    let mut open = a.console(Some(&ann)).await;
+    for _ in 0..2 {
+        a.cut.off(true);
+        open.stays_open(unchecked / 2).await;
+        a.cut.off(false);
+        open.stays_open(SOON * 4).await;
+    }
+    a.cut.off(true);
+    let from = Instant::now();
+    assert_eq!(open.end().await, (1013, NOT_CHECKED.to_owned()));
+    let after = from.elapsed();
+    assert!(after > unchecked - SOON * 4, "{after:?}");
+    a.s.end().await;
+}
+
+/// The same where it is the decision that has no answer, an administrator's key's too, or no place for
+/// its read: the console stays, and the next answer counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_console_stays_until_its_decision_is_answered() {
+    for no_place in [false, true] {
+        let a = Served::new(SOON, LONG).await;
+        a.s.e.grant(&web(), "editor", "ann").await;
+        let ann = a.s.signed("ann").await;
+        let mut open = [a.console(Some(&ann)).await, a.console(None).await];
+        let loads = &a.s.e.st.loads;
+        let mut taken = Vec::new();
+        if no_place {
+            for (places, all) in [(&loads.sets, SETS), (&loads.key_sets, KEY_SETS)] {
+                let all = u32::try_from(all).unwrap();
+                taken.push(places.acquire_many(all).await.unwrap());
+            }
+        } else {
+            a.cut.off(true);
+        }
+        // One wait for a place is over by then.
+        tokio::time::sleep(LOAD_WITHIN + SOON * 4).await;
+        for console in &mut open {
+            console.stays_open(SOON).await;
+        }
+        drop(taken);
+        a.cut.off(false);
+        for console in &mut open {
+            console.stays_open(SOON * 4).await;
+        }
+        a.s.e.delete(&key_of(&ann)).await;
+        a.key_replaced().await;
+        for mut console in open {
+            assert_eq!(console.end().await, (1008, SIGNED_OUT.to_owned()));
+        }
+        a.s.end().await;
+    }
+}
+
+/// The same where the list of the administrators' keys cannot be read: a store that has stopped.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_console_outlives_a_list_of_keys_that_cannot_be_read_for_a_time() {
+    let unchecked = Duration::from_secs(3);
+    let a = Served::new(SOON, unchecked).await;
+    let mut open = a.console(None).await;
+    a.s.e.store.shutdown().await.unwrap();
+    open.stays_open(unchecked / 2).await;
+    assert_eq!(open.end().await, (1013, NOT_CHECKED.to_owned()));
+}
+
+/// After a check without an answer the next ones come soon, and after an answer as rarely as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_console_is_soon_checked_again_when_there_was_no_answer() {
+    let check = Duration::from_secs(4);
+    let a = Served::with(check, SOON, LONG).await;
+    a.s.e.grant(&web(), "editor", "ann").await;
+    let ann = a.s.signed("ann").await;
+    let _open = a.console(Some(&ann)).await;
+    a.cut.off(true);
+    let soon = tokio::time::timeout(check * 2, a.cut.until_asked(1)).await;
+    soon.unwrap();
+    let soon = tokio::time::timeout(check / 2, a.cut.until_asked(3)).await;
+    soon.unwrap();
+    a.cut.off(false);
+    // The session, then what the decision needs.
+    let answered = tokio::time::timeout(check / 2, a.cut.until_asked(2)).await;
+    answered.unwrap();
+    let next = tokio::time::timeout(check / 2, a.cut.until_asked(1)).await;
+    assert!(next.is_err(), "checked again too soon");
+    a.s.end().await;
+}
+
+/// A controller that no longer leads ends its consoles at once, with the code that says to open them
+/// again, also while their checks have no answer: the time for that is not for a change of leader.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_console_ends_with_the_lead_while_its_checks_have_no_answer() {
+    let a = Served::new(SOON, LONG).await;
+    let mut open = a.console(None).await;
+    a.cut.off(true);
+    open.stays_open(SOON * 4).await;
+    let lost = Err(Unconfirmed::NotLeader { leader: None });
+    a.s.e.st.current.record(std::time::Instant::now(), &lost);
+    let end = tokio::time::timeout(Duration::from_secs(5), open.end()).await;
+    assert_eq!(end, Ok((1012, NO_LONGER_LEADS.to_owned())));
+    a.s.end().await;
+}
+
+/// A client that reads nothing keeps nothing: the node's side is freed as soon as the console is taken
+/// away, long before a send to the client is given up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_console_that_is_not_read_ends_with_what_let_it_in() {
+    let a = Served::new(SOON, LONG).await;
+    a.s.e.grant(&web(), "editor", "ann").await;
+    let ann = a.s.signed("ann").await;
+    let mut open = a.console(Some(&ann)).await;
+    // Until the sockets, and the way to them, are full.
+    let full = Duration::from_secs(1);
+    let piece = || vec![b'x'; 64 << 10];
+    while open.guest.send_timeout(piece(), full).await.is_ok() {}
+    assert!(!open.guest.is_closed(), "it ended before");
+    a.s.e.delete(&key_of(&ann)).await;
+    open.released().await;
+    let why = async { a.ended.lock().await.recv().await };
+    let why = tokio::time::timeout(Duration::from_secs(10), why).await;
+    assert_eq!(why, Ok(Some(SIGNED_OUT)));
+    a.s.end().await;
+}
+
+/// The checks of open consoles are no guesses: however many end refused, their address is not held
+/// back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_end_of_an_open_console_costs_its_address_nothing() {
+    let a = Served::new(SOON, LONG).await;
+    a.s.e.grant(&web(), "editor", "ann").await;
+    let (ann, other) = (a.s.signed("ann").await, a.s.signed("ann").await);
+    let mut open = Vec::new();
+    for _ in 0..=crate::auth::MAX_REFUSALS {
+        open.push(a.console(Some(&ann)).await);
+    }
+    a.s.e.delete(&key_of(&ann)).await;
+    for mut console in open {
+        assert_eq!(console.end().await, (1008, SIGNED_OUT.to_owned()));
+    }
+    let mut asks = request("GET", WHOAMI, &other, json!(null));
+    asks.extensions_mut().insert(a.from.clone());
+    assert_eq!(a.s.send(asks).await.0, 200);
+    a.s.end().await;
+}

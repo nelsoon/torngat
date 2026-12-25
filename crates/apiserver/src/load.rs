@@ -353,7 +353,7 @@ fn unavailable(on: &Scope, why: impl std::fmt::Display) -> ApiError {
         let on = on.segments().join("/");
         tracing::error!(on, error = %why, "what a decision needs was not read in time: refused");
     }
-    ApiError::PermissionUnchecked
+    ApiError::PermissionUnread
 }
 
 /// Nothing decided because of what is stored. Logged apart from [`unavailable`]: neither hides the

@@ -1209,7 +1209,7 @@ async fn the_reads_at_once_are_bounded_until_each_ends() {
     let refused = short
         .read(&seam, &Who::Key, &web(), None, false, None)
         .await;
-    assert!(matches!(refused, Err(ApiError::PermissionUnchecked)));
+    assert!(matches!(refused, Err(ApiError::PermissionUnread)));
     assert!(from.elapsed() < Duration::from_secs(3));
     assert_eq!(held.entered.load(Ordering::SeqCst), 1, "it was not read");
     assert_eq!(loads.key_sets.available_permits(), 0);
@@ -1227,7 +1227,7 @@ async fn the_reads_at_once_are_bounded_until_each_ends() {
     let refused = short
         .read(&seam, &Who::Key, &web(), None, false, None)
         .await;
-    assert!(matches!(refused, Err(ApiError::PermissionUnchecked)));
+    assert!(matches!(refused, Err(ApiError::PermissionUnread)));
     assert_eq!(loads.key_sets.available_permits(), 1);
     e.store.shutdown().await.unwrap();
 }

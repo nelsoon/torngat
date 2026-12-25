@@ -1417,6 +1417,7 @@ async fn drop_sessions(store: &Store) -> Res<()> {
             break;
         }
     }
+    // One by one: a transaction takes no more than 16 (`MAX_OPERATIONS`), and nobody is served yet.
     for (key, revision) in counts.into_iter().chain(sessions) {
         store.delete(key, Precondition::Revision(revision)).await?;
     }

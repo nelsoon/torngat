@@ -691,12 +691,14 @@ mod stored {
             let put = store.put(state.clone(), now.value, Precondition::None);
             put.await.unwrap();
         };
-        let refusals: [fn() -> ApiError; 6] = [
+        let refusals: [fn() -> ApiError; 8] = [
             || ApiError::Unauthenticated,
             || ApiError::TokenRefused(torngat_oidc::Refusal::SignedOut),
             || ApiError::KeyUnchecked,
             || ApiError::SignInUnchecked,
+            || ApiError::SignInUnreadable,
             || ApiError::PermissionUnchecked,
+            || ApiError::PermissionUnread,
             || ApiError::DenyRulesUnreadable,
         ];
         let key = Key::new("platform", ["settings", "images"]).unwrap();
