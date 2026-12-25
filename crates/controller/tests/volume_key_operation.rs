@@ -1168,6 +1168,32 @@ async fn a_serving_program_that_ends_a_project_without_live_keys_denies_it_for_g
     e.store.shutdown().await.unwrap();
 }
 
+/// #553: a customer's project that names the uid of a project of the platform's own organization,
+/// which has no key yet, takes nothing from it: it gets no key under that uid, its end leaves no
+/// tombstone there, and the uid's own project gets its first key afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_platform_project_s_uid_named_elsewhere_still_gets_its_first_key() {
+    let (e, p, uid) = ready().await;
+    let tools = Scope::Project {
+        org: n("system"),
+        project: n("tools"),
+    };
+    name_project(&e, &tools, uid).await;
+    let before = key_records(&e).await;
+    let v = volume(&e, &web(), "a", &p, true).await;
+    let another = refused("the project's uid is another project's");
+    assert_eq!(refusal(ask(&e, "n1", &v).await), another);
+    assert_eq!(key_records(&e).await, before);
+    let of_v = keys::volume(&web(), &v.metadata.name).unwrap();
+    e.store.delete(of_v, Precondition::None).await.unwrap();
+    end(&e, &web(), uid).await.unwrap();
+    assert_eq!(get(&e.store, &state_at(&web())).await, None);
+    assert_eq!(key_records(&e).await, before);
+    let v = volume(&e, &tools, "b", &p, true).await;
+    assert_eq!(given(ask(&e, "n1", &v).await).0, 2);
+    e.store.shutdown().await.unwrap();
+}
+
 /// Limit: a disk made while a taken-over serving program has the project's state name another uid
 /// is under that uid's key. Once the state is put right it is refused with the one text: nothing is
 /// made for it and nothing destroyed, and it opens again only under the wrong uid.

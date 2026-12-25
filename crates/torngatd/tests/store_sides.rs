@@ -400,6 +400,12 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
         "load_platform_key",
         &[Controller],
     ),
+    // Asked by the two operations that make or end a project's key (#553).
+    (
+        "crates/seam/src/project_key.rs",
+        "is_a_system_project_s",
+        &[Op("Project.End"), Op("Volume.Key")],
+    ),
     // The members crate is a library: each function has its callers' sides.
     (
         "crates/members/src/admit.rs",
@@ -4091,6 +4097,7 @@ const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
     ),
     ("crates/cli/src/http.rs", "of"),
     ("crates/cli/src/login.rs", "refuse_the_platform_s"),
+    ("crates/seam/src/project_key.rs", "is_a_system_project_s"),
 ];
 
 /// No organization has a right of its own, nor is one treated by its name (#553): the reserved
@@ -4175,6 +4182,7 @@ fn only_these_places_read_the_platform_organization_s_name() {
             ("crates/apiserver/src/tenancy.rs", 1),
             ("crates/apiserver/src/tenancy/delete.rs", 1),
             ("crates/apiserver/src/tenancy/platform.rs", 1),
+            ("crates/seam/src/project_key.rs", 2),
         ]
     );
 }
