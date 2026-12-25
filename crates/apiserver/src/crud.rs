@@ -20,7 +20,8 @@ use crate::auth::proof::one_failed;
 use crate::constraints::{Asks, held};
 use crate::creates::{Claim, NotMade, create_in, make, with_new_uid};
 use crate::handlers::{
-    DeleteQuery, ListQuery, ListResponse, decode, list, now, query, resource_path, store_key,
+    DeleteQuery, ListQuery, ListResponse, decode, in_own_task, list, now, query, resource_path,
+    store_key,
 };
 pub(crate) use crate::merge::Input;
 use crate::merge::Update;
@@ -241,24 +242,27 @@ impl Kind {
     }
 
     /// Makes an object of the project `within` ([`Kind::create_in`]), or of the platform (`None`), on
-    /// the volume type it names if it names one.
+    /// the volume type it names if it names one. In a task of its own: cut halfway, it would give its
+    /// uid to the next create while its write still uses it.
     pub(crate) async fn create<S, So>(
-        &self,
+        &'static self,
         st: &AppState,
         by: &Authorized,
         n: Name,
         input: Input<S>,
     ) -> Result<Json<Object<S, So>>, ApiError>
     where
-        S: Serialize + Asks + Clone,
-        So: Serialize + Default,
+        S: Serialize + Asks + Clone + Send + Sync + 'static,
+        So: Serialize + Default + Send + Sync + 'static,
     {
-        with_new_uid(st, by.principal(), |uid| {
-            let (object, input) = ((n.clone(), uid.uid()), input.clone());
-            async move {
-                let made = self.create_then(st, by, object, input, async || {});
-                made.await.inspect(|_| uid.used())
-            }
+        let (st, by) = (st.clone(), by.clone());
+        in_own_task(async move {
+            with_new_uid(&st, by.principal(), |uid| {
+                let (object, input) = ((n.clone(), uid.uid()), input.clone());
+                let made = self.create_then(&st, &by, object, input, async || {});
+                async move { made.await.inspect(|_| uid.used()) }
+            })
+            .await
         })
         .await
     }

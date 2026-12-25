@@ -65,6 +65,9 @@ fn parts(
 /// this one any more (another leader, or 10 minutes): `attempt` is then run once more, with a new one.
 /// Each is waited for in the share of `by` ([`crate::places::Places::wait_for_uid`]), of which
 /// nothing is held while `attempt` runs.
+///
+/// To be run to its end ([`crate::handlers::in_own_task`]): cut while `attempt` writes, the uid would be
+/// the next create's while the write uses it, and be lost to both when that is refused.
 pub(crate) async fn with_new_uid<T, F>(
     st: &AppState,
     by: &Principal,

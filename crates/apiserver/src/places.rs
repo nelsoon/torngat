@@ -373,9 +373,10 @@ impl Places {
     /// no uid is given, when both waits together take more than [`UID_WITHIN`]. The request has its
     /// place, and holds nothing else that another one waits for.
     ///
-    /// Once asked it is heard to its end, also when the request is cut or its time is over: a uid that
-    /// nobody waits for any more is then given to the next create ([`torngat_seam::NewUid`]), not
-    /// lost. Until that end it keeps its turn in the share, and the request's place.
+    /// Once asked it is heard to its end, in a task of its own, also when the time is over (a create is
+    /// itself in one, which only its client's leaving does not end): a uid that nobody waits for any
+    /// more is then given to the next create ([`torngat_seam::NewUid`]), not lost. Until that end it
+    /// keeps its turn in the share, and the request's place.
     pub(crate) async fn wait_for_uid<T: Send + 'static>(
         &self,
         principal: &Principal,
