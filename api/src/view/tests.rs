@@ -299,6 +299,60 @@ fn role_binding_shown_fields() {
     assert!(seen.iter().eq(samples::ROLE_BINDING_SHOWN), "{seen:?}");
 }
 
+#[test]
+fn policy_shown_fields() {
+    fn is_shown(_: &impl Shown) {}
+    let policy = samples::policy();
+    is_shown(&policy);
+    let seen = paths(&to_json(&policy));
+    assert!(seen.iter().eq(samples::POLICY_SHOWN), "{seen:?}");
+}
+
+#[test]
+fn deny_rule_shown_fields() {
+    fn is_shown(_: &impl Shown) {}
+    let rule = samples::deny_rule();
+    is_shown(&rule);
+    let seen = paths(&to_json(&rule));
+    assert!(seen.iter().eq(samples::DENY_RULE_SHOWN), "{seen:?}");
+}
+
+#[test]
+fn constraints_shown_fields() {
+    fn is_shown(_: &impl Shown) {}
+    let limits = samples::constraints();
+    is_shown(&limits);
+    let seen = paths(&to_json(&limits));
+    assert!(seen.iter().eq(samples::CONSTRAINTS_SHOWN), "{seen:?}");
+}
+
+#[test]
+fn role_shown_fields() {
+    fn is_shown(_: &impl Shown) {}
+    let role = samples::role();
+    is_shown(&role);
+    let seen = paths(&to_json(&role));
+    assert!(seen.iter().eq(samples::ROLE_SHOWN), "{seen:?}");
+}
+
+#[test]
+fn tag_key_shown_fields() {
+    fn is_shown(_: &impl Shown) {}
+    let key = samples::tag_key();
+    is_shown(&key);
+    let seen = paths(&to_json(&key));
+    assert!(seen.iter().eq(samples::TAG_KEY_SHOWN), "{seen:?}");
+}
+
+#[test]
+fn tag_binding_shown_fields() {
+    fn is_shown(_: &impl Shown) {}
+    let tag = samples::tag_binding();
+    is_shown(&tag);
+    let seen = paths(&to_json(&tag));
+    assert!(seen.iter().eq(samples::TAG_BINDING_SHOWN), "{seen:?}");
+}
+
 /// So is a service account: its keys are fingerprints.
 #[test]
 fn service_account_shown_fields() {

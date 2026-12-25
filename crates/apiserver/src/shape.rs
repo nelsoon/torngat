@@ -49,8 +49,13 @@ use torngat_api::{
 };
 
 use crate::answer::{Answer, Answered};
-use crate::crud::{Input, Update};
-use crate::{console, handlers, identity_providers, images, networks, platform, service_accounts};
+use crate::handlers::OrEmpty;
+use crate::merge::{Flat, Input, Only, Tagged, Update};
+use crate::query::Takes;
+use crate::{
+    console, custom_roles, handlers, identity_providers, images, networks, platform, role_bindings,
+    service_accounts,
+};
 
 /// The media type of a body or an answer that is not JSON.
 pub(crate) const BYTES: &str = "application/octet-stream";
@@ -260,6 +265,7 @@ wire!(
     platform::registrations::CreateQuery,
     platform::removals::RemovalsQuery,
     platform::volume_types::CreateTypeQuery,
+    role_bindings::BindingsQuery,
     service_accounts::CreateServiceAccountQuery,
     crate::storage::CreateVolumeQuery,
     crate::tag_bindings::DeleteTagsQuery,
@@ -278,9 +284,13 @@ wire!(
     freeze::LiftFreezeOf,
     freeze::NewFreeze,
     iam::CreateRoleBindingRequest,
+    iam::CreateRoleRequest,
+    iam::UpdateRoleRequest,
+    identity::DisableIdentityProvider,
+    identity::EnableIdentityProvider,
     iam::CreateServiceAccountKeyRequest,
     iam::CreateServiceAccountRequest,
-    iam::UpdateServiceAccountRequest,
+    iam::ServiceAccountSpec,
     identity::IdentityProviderSpec,
     image::ImageSpec,
     join::CreateJoinTokenRequest,

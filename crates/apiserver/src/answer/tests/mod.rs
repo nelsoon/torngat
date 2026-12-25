@@ -12,6 +12,8 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use torngat_api::compute::Instance;
+use torngat_api::constraints::{Constraints, ConstraintsRecord, ConstraintsSpec};
+use torngat_api::deny::DenyPrincipal;
 use torngat_api::iam::{AccountOwner, Node, RoleBinding, RoleName, ServiceAccount};
 use torngat_api::identity::IdentityProvider;
 use torngat_api::image::{Checksum, Image, ImagePhase};
@@ -21,7 +23,11 @@ use torngat_api::tag::TagValue;
 use torngat_api::tenancy::{Organization, Project, State, StateKey};
 use torngat_api::view::samples::{self, MARKERS, paths};
 use torngat_api::{Name, Object, Operation};
-use torngat_iam::{AccountKeyCount, AccountRecord, BindingRecord, Format};
+use torngat_iam::{
+    AccountKeyCount, AccountRecord, BindingRecord, DenyRuleRecord, Format, StoredRole,
+    StoredTagKey, StoredTagValue, Tags, encode_tags,
+};
+use torngat_seam::holds::{self, Hold};
 use torngat_store::{Key, Precondition, Prefix, Store};
 use tower::ServiceExt as _;
 use uuid::Uuid;
@@ -42,7 +48,7 @@ const GUEST: &[u8] = b"login: ";
 /// The part that is uploaded.
 const PART: &str = "hello";
 /// In each parameter of a path: the names of the samples.
-const NAMES: [(&str, &str); 12] = [
+const NAMES: [(&str, &str); 16] = [
     ("{org}", "acme"),
     ("{project}", "web"),
     ("{provider}", "corp"),
@@ -53,15 +59,23 @@ const NAMES: [(&str, &str); 12] = [
     ("{type}", "fast"),
     ("{part}", "1"),
     ("{binding}", BINDING),
+    ("{role}", "viewer"),
     ("{account}", "app"),
-    ("{key}", "ci"),
+    ("{rule}", "freeze"),
+    // A tag's; a service account's is [`ACCOUNT_KEY`].
+    ("{key}", "env"),
+    ("{value}", "prod"),
     // `Operation::sample`'s.
     ("{id}", "00000000-0000-0000-0000-000000000005"),
 ];
 
+/// The sample's, in the path of a service account.
+const ACCOUNT_KEY: &str = "ci";
+
 /// What an error says, its `details` too: the permission that is lacking, the bound that held the
-/// request back, the role binding that gives the same, or the name that a key has already.
-const ERROR_SHOWN: [&str; 13] = [
+/// request back, the role binding that gives the same, the limits it goes over, or the name that a
+/// key has already.
+const ERROR_SHOWN: [&str; 18] = [
     "error.code",
     "error.details[].@type",
     "error.details[].decided_by",
@@ -1120,6 +1134,10 @@ async fn no_tenant_route_shows_an_operator_field() {
     let mut walked = 0;
     for route in table.routes().iter().filter(|r| !platform(r)) {
         let what = format!("{:?} {}", route.verb, route.path);
+        let mut names = names.clone();
+        if route.path.contains("{account}") {
+            names.insert("{key}", ACCOUNT_KEY);
+        }
         if route.path.ends_with("/whoami") {
             // It asks for no permission and reads no object.
             let of_acme = ask(Stored::live(), "", "");

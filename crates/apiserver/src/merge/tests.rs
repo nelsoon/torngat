@@ -1,6 +1,6 @@
 use serde_json::json;
 use torngat_api::compute::InstanceSpec;
-use torngat_api::iam::CreateRoleBindingRequest;
+use torngat_api::iam::{CreateRoleBindingRequest, ServiceAccountSpec};
 use torngat_api::identity::IdentityProviderSpec;
 use torngat_api::image::ImageSpec;
 use torngat_api::join::CreateJoinTokenRequest;
@@ -99,6 +99,11 @@ fn kinds() -> Vec<(&'static str, (Patched, Created), Value)> {
             "identity provider",
             reads::<IdentityProviderSpec>(),
             json!({"issuer": "https://idp.example", "audiences": ["torngat"]}),
+        ),
+        (
+            "service account",
+            reads::<ServiceAccountSpec>(),
+            json!({"disabled": true}),
         ),
         (
             "organization",

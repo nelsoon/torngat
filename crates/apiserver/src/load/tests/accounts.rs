@@ -610,6 +610,46 @@ async fn an_account_that_cannot_be_read_can_be_deleted() {
     e.store.shutdown().await.unwrap();
 }
 
+/// An account can be sent back as it was read, with its keys. What only the platform sets is compared
+/// with what it has, and an account has no labels and takes no field that its spec does not have.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_sent_back_as_read_is_taken_and_no_other() {
+    let e = Env::new().await;
+    let account = e.new_account("app").await;
+    let uri = format!("{ALL}/app");
+    // With its key, which is in the status.
+    e.new_key("app", "ci", 1).await;
+    let mut read = e.done("GET", &uri, json!(null)).await;
+    assert_eq!(read["metadata"]["uid"], account["metadata"]["uid"]);
+    assert_eq!(e.done("PATCH", &uri, read.clone()).await, read);
+    read["spec"]["disabled"] = json!(true);
+    let off = e.done("PATCH", &uri, read.clone()).await;
+    assert_eq!(off["spec"]["disabled"], true);
+
+    let refused = async |change: Value| {
+        e.refused(
+            ("PATCH", &uri, change),
+            StatusCode::BAD_REQUEST,
+            "INVALID_ARGUMENT",
+        )
+        .await;
+    };
+    // It is what the account had, not what it has: the etag in it changed with the account.
+    refused(read.clone()).await;
+    for (part, field, value) in [
+        ("metadata", "uid", json!(uuid::Uuid::nil())),
+        ("metadata", "created_by", json!("corp:ann")),
+        ("status", "keys", json!([])),
+    ] {
+        refused(json!({part: {field: value}})).await;
+    }
+    refused(json!({"labels": {"a": "1"}})).await;
+    refused(json!({"spec": {"disabled": null}})).await;
+    refused(json!({"spec": {"roles": []}})).await;
+    assert_eq!(e.done("GET", &uri, json!(null)).await, off);
+    e.store.shutdown().await.unwrap();
+}
+
 /// What a change leaves out stays as it is: with the etag and nothing else, none enables an account.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_that_leaves_disabled_out_enables_no_account() {

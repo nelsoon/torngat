@@ -2340,9 +2340,9 @@ const KEYS_OF_AN_ACCOUNT: &[&str] = &[
 /// the module of the key files and its names (`key_files`, `PLATFORM_KEY`, `PKI_DIR`); and, in
 /// each `/`-separated part of a literal, the files and directories `ca.key`, `platform.key`,
 /// `pki`, `keys`, `store`, and any other part that ends in `.key` (said as `.key`) but the serving
-/// program's own server keys, `controller.key` and `api.key` (owner's decision Q364 c: the key is
-/// the serving program's, the controller program signs its CSR; spec-144-step2 8.2). A literal that
-/// is one of [`KEYS_OF_AN_ACCOUNT`], whole, names none.
+/// program's own server keys, `controller.key`, `api.key` and `platform-api.key` (#571; owner's
+/// decision Q364 c: the key is the serving program's, the controller program signs its CSR;
+/// spec-144-step2 8.2). A literal that is one of [`KEYS_OF_AN_ACCOUNT`], whole, names none.
 fn names_a_key_or_a_store_file(t: &[Tok]) -> BTreeSet<&'static str> {
     const WORDS: &[&str] = &[
         "torngat_keys",
@@ -3986,6 +3986,12 @@ const RESERVED_WORDS: &[(&str, &str, usize, &str)] = &[
     ("api/src/tenancy.rs", "platform", 1, "the list itself"),
     ("api/src/tenancy.rs", "torngat", 1, "the list itself"),
     ("api/src/tenancy.rs", "default", 1, "the list itself"),
+    (
+        "api/src/view/samples.rs",
+        "platform",
+        2,
+        "who made an account or its key with an administrator's key, for tests",
+    ),
     (
         "api/src/view/samples.rs",
         "torngat",

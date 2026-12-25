@@ -823,29 +823,6 @@ pub struct CreateServiceAccountRequest {
     pub spec: ServiceAccountSpec,
 }
 
-/// What a `PATCH` changes of a service account: what is left out stays as it is.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UpdateServiceAccountSpec {
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "present"
-    )]
-    pub disabled: Option<bool>,
-}
-
-/// Body of a `PATCH` of a service account.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct UpdateServiceAccountRequest {
-    /// The `metadata.etag` it was read with: refused when it has changed since. Needed to enable an
-    /// account, and not to disable one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub etag: Option<Etag>,
-    pub spec: UpdateServiceAccountSpec,
-}
-
 /// Body of a `POST` that adds a key to a service account. The key is made where it is used: no
 /// certificate and no private key is ever sent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1485,19 +1462,6 @@ mod tests {
         assert!(serde_json::from_value::<ServiceAccountSpec>(more).is_err());
         let empty: CreateServiceAccountRequest = serde_json::from_value(json!({})).unwrap();
         assert!(!empty.spec.disabled);
-        let change = json!({"etag": "7-abc", "spec": {"disabled": true}});
-        let read: UpdateServiceAccountRequest = serde_json::from_value(change.clone()).unwrap();
-        assert_eq!(serde_json::to_value(read).unwrap(), change);
-        let left_out = json!({"spec": {}});
-        let read: UpdateServiceAccountRequest = serde_json::from_value(left_out).unwrap();
-        assert_eq!(read.spec.disabled, None);
-        for bad in [
-            json!({}),
-            json!({"spec": {}, "labels": {}}),
-            json!({"spec": {"disabled": null}}),
-        ] {
-            assert!(serde_json::from_value::<UpdateServiceAccountRequest>(bad).is_err());
-        }
     }
 
     /// Q672 a: every key ends, after 90 days when nothing is said, and at most 366.

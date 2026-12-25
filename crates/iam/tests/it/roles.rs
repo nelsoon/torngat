@@ -77,6 +77,19 @@ iam.roleBindings.list: admin, auditor
 iam.roleBindings.create: admin
 iam.roleBindings.get: admin, auditor
 iam.roleBindings.delete: admin
+iam.policy.get: admin, auditor
+iam.roles.create: admin
+iam.roles.update: admin
+iam.roles.delete: admin
+iam.denyRules.list: admin, auditor
+iam.denyRules.create: admin
+iam.denyRules.get: admin, auditor
+iam.denyRules.delete: admin
+iam.tagKeys.list: viewer, editor, admin, auditor
+iam.tagKeys.create: admin
+iam.tagKeys.delete: admin
+iam.tagBindings.create: admin
+iam.tagBindings.delete: admin
 iam.serviceAccounts.list: admin, auditor
 iam.serviceAccounts.create: admin
 iam.serviceAccounts.get: admin, auditor

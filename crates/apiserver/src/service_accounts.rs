@@ -2,9 +2,9 @@
 //!
 //! In the keyspace `iam` ([`torngat_iam::AccountRecord`]): an account at
 //! `orgs/<org>/serviceaccounts/<name>`, each of its keys at
-//! `orgs/<org>/accountkeys/<fingerprint>` too (its 64 hex digits in two halves), and how many keys the organization has at `orgs/<org>/accountkeycount`. What is stored of a
-//! key is its fingerprint: it is made where it is used, and no route takes a certificate or a
-//! private key.
+//! `orgs/<org>/accountkeys/<fingerprint>` too (its 64 hex digits in two halves), and how many keys
+//! the organization has at `orgs/<org>/accountkeycount`. What is stored of a key is its fingerprint:
+//! it is made where it is used, and no route takes a certificate or a private key.
 //!
 //! Every write is one transaction on the organization's state key as it was read before all else,
 //! active, and puts it again. So the writes of an organization's accounts come one after the other,
@@ -13,6 +13,8 @@
 //!
 //! In this version a recorded key opens nothing: the gate does not look for one yet.
 
+use std::collections::BTreeMap;
+
 use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
 use time::UtcOffset;
@@ -20,7 +22,7 @@ use torngat_api::iam::{
     AccountOwner, CreateServiceAccountKeyRequest, CreateServiceAccountRequest, KeyLifetimeError,
     MAX_ACCOUNT_KEYS, MAX_ACCOUNT_KEYS_PER_ORGANIZATION, MAX_ACCOUNTS_PER_ORGANIZATION,
     ServiceAccount, ServiceAccountKey, ServiceAccountMeta, ServiceAccountSpec,
-    ServiceAccountStatus, UpdateServiceAccountRequest,
+    ServiceAccountStatus,
 };
 use torngat_api::view::Empty;
 use torngat_api::{Etag, Name};
@@ -36,10 +38,11 @@ use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, body, in_own_task, last_segment, name, now, page, query,
     store_key,
 };
+use crate::merge::{Only, Update};
 use crate::revision::{check_etag, etag};
-use crate::role_bindings::shown_author;
+use crate::role_bindings::{shown_author, still_there};
 use crate::tenancy::delete::state_as;
-use crate::tenancy::{Body, changed, log_change, resolved, state_of, unreadable, write_at};
+use crate::tenancy::{Body, changed, log_change, resolved, unreadable, write_at};
 use crate::{ApiError, AppState, admin_keys};
 
 /// An account by its organization's name and its own.
@@ -129,7 +132,7 @@ fn as_read(key: Key, found: Option<&Versioned>) -> Condition {
 /// A change of an account.
 enum Change {
     Create(CreateServiceAccountRequest),
-    Update(UpdateServiceAccountRequest),
+    Update(Update<ServiceAccountSpec>),
     Delete(Option<Etag>),
     AddKey(CreateServiceAccountKeyRequest),
     /// With the etag of the account that it was seen in.
@@ -173,11 +176,15 @@ async fn write_in(
     // An account made again under the name is not the one that was asked for. One that cannot be
     // read is known by its revision.
     let mut first: Option<Result<Uuid, u64>> = None;
+    let compares = match &change {
+        Change::Update(sent) => sent.compares(authorized).await?,
+        _ => false,
+    };
     for failed in 0..CAS_RETRIES {
         if failed > 0 {
             retry_wait(failed).await;
         }
-        let (state, at) = state_of(st, authorized.node()?).await?;
+        let (state, at) = still_there(st, authorized.node()?).await?;
         let organization = resolved(of, Some(state))?;
         let found = st.seam.get(&key).await?;
         let decided = match (&change, &found) {
@@ -186,7 +193,7 @@ async fn write_in(
             (_, None) => return Err(ApiError::NotFound(a.path())),
             (change, Some(v)) => {
                 let sent = match change {
-                    Change::Update(asked) => asked.etag.as_ref(),
+                    Change::Update(asked) => asked.etag(),
                     Change::Delete(sent) | Change::RemoveKey(_, sent) => sent.as_ref(),
                     Change::Create(_) | Change::AddKey(_) => None,
                 };
@@ -199,12 +206,15 @@ async fn write_in(
                 match (change, old) {
                     (Change::Delete(_), None) => delete_unread(st, a).await?,
                     (_, None) => return Err(a.unread()),
-                    (Change::Update(asked), Some(old))
-                        if asked.spec.disabled.is_none_or(|to| to == old.disabled) =>
-                    {
-                        return Ok((Some(old), v.revision));
+                    (change, Some(old)) => {
+                        if let (Change::Update(sent), true) = (change, compares) {
+                            sent.compare(&shown(st, old.clone(), v.revision))?;
+                        }
+                        match decide(st, a, by, old.clone(), change).await? {
+                            Some(decided) => decided,
+                            None => return Ok((Some(old), v.revision)),
+                        }
                     }
-                    (change, Some(old)) => decide(st, a, by, old, change).await?,
                 }
             }
         };
@@ -292,14 +302,14 @@ async fn delete_unread(st: &AppState, a: &AccountName) -> Result<Decided, ApiErr
     })
 }
 
-/// `change` of `account`, which is there.
+/// `change` of `account`, which is there. `None`: it is so already.
 async fn decide(
     st: &AppState,
     a: &AccountName,
     by: &Authorized,
     mut account: AccountRecord,
     change: &Change,
-) -> Result<Decided, ApiError> {
+) -> Result<Option<Decided>, ApiError> {
     let key_of = |k: &AccountKey| {
         let fingerprint = AdminFingerprint::parse(&k.fingerprint).map_err(ApiError::Internal)?;
         fingerprint_key(&a.org, &fingerprint)
@@ -308,10 +318,17 @@ async fn decide(
     let uid = account.uid;
     let (said, conditions, writes) = match change {
         Change::Create(_) => return Err(ApiError::AlreadyExists(a.path())),
-        Change::Update(UpdateServiceAccountRequest { etag, spec }) => {
-            account.disabled = spec.disabled.unwrap_or(account.disabled);
+        Change::Update(sent) => {
+            let disabled = account.disabled;
+            let Some(spec) = sent.spec_on(&ServiceAccountSpec { disabled })? else {
+                return Ok(None);
+            };
+            if spec.disabled == disabled {
+                return Ok(None);
+            }
+            account.disabled = spec.disabled;
             // An older copy, sent late, would make its keys work again.
-            if !account.disabled && etag.is_none() {
+            if !account.disabled && sent.etag().is_none() {
                 return Err(ApiError::FailedPrecondition(format!(
                     "{}: enabling it needs the etag that it was read with",
                     a.path()
@@ -350,13 +367,13 @@ async fn decide(
             (said, conditions, writes)
         }
     };
-    Ok(Decided {
+    Ok(Some(Decided {
         account: (!matches!(change, Change::Delete(_))).then_some(account),
         uid,
         said,
         conditions,
         writes,
-    })
+    }))
 }
 
 fn key_said(change: &str, key: &AccountKey) -> String {
@@ -584,10 +601,11 @@ pub async fn create_service_account(
     Extension(by): Extension<Authorized>,
     Path(org): Path<String>,
     q: Params<CreateServiceAccountQuery>,
-    b: Body<CreateServiceAccountRequest>,
+    b: Body<Only<CreateServiceAccountRequest>>,
 ) -> Result<Show<ServiceAccount>, ApiError> {
     let a = AccountName::parse(&org, &query(q)?.service_account_id)?;
-    let change = Change::Create(body(b)?);
+    let Only(asked) = body(b)?;
+    let change = Change::Create(asked);
     let (account, revision) = write(&st, by, a, change).await?;
     Ok(Show(shown(&st, kept(account)?, revision)))
 }
@@ -596,10 +614,14 @@ pub async fn update_service_account(
     State(st): State<AppState>,
     Extension(by): Extension<Authorized>,
     Path((org, account)): Path<(String, String)>,
-    b: Body<UpdateServiceAccountRequest>,
+    b: Body<Update<ServiceAccountSpec>>,
 ) -> Result<Show<ServiceAccount>, ApiError> {
     let a = AccountName::parse(&org, &account)?;
-    let change = Change::Update(body(b)?);
+    let sent = body(b)?;
+    if sent.relabel(&mut BTreeMap::new()) {
+        return Err(invalid("a service account has no labels"));
+    }
+    let change = Change::Update(sent);
     let (account, revision) = write(&st, by, a, change).await?;
     Ok(Show(shown(&st, kept(account)?, revision)))
 }
@@ -622,10 +644,11 @@ pub async fn create_service_account_key(
     State(st): State<AppState>,
     Extension(by): Extension<Authorized>,
     Path((org, account)): Path<(String, String)>,
-    b: Body<CreateServiceAccountKeyRequest>,
+    b: Body<Only<CreateServiceAccountKeyRequest>>,
 ) -> Result<Show<ServiceAccountKey>, ApiError> {
     let a = AccountName::parse(&org, &account)?;
-    let change = Change::AddKey(body(b)?);
+    let Only(asked) = body(b)?;
+    let change = Change::AddKey(asked);
     let (account, _) = write(&st, by, a, change).await?;
     let added = kept(account)?.keys.pop().map(shown_key).map(Show);
     added.ok_or_else(|| ApiError::Internal("a key added to an account that has none".into()))

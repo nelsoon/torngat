@@ -8554,7 +8554,8 @@ async fn a_role_given_and_taken_away_is_logged() {
 
 /// Each role that an organization makes for itself, changes or deletes is logged once, with who did it
 /// and the permissions added and removed, and never with its title or its description, which are
-/// texts of a tenant. What is refused is not logged.
+/// texts of a tenant. Of names that this version does not know only how many went is said. What is
+/// refused is not logged.
 #[tokio::test]
 async fn a_change_of_a_custom_role_is_logged_without_its_texts() {
     let e = env().await;
@@ -8568,11 +8569,24 @@ async fn a_change_of_a_custom_role_is_logged_without_its_texts() {
     for (method, uri, body, want) in [
         ("POST", new, Some(made.clone()), 200),
         ("POST", new, Some(made), 409),
+        ("PATCH", one, Some(changed.clone()), 200),
+        // Not a request: two names that this version does not know are stored.
+        ("aside", one, None, 200),
         ("PATCH", one, Some(changed), 200),
         ("PATCH", one, Some(json!({"description": "Secret D"})), 200),
         ("DELETE", one, None, 200),
         ("DELETE", one, None, 404),
     ] {
+        if method == "aside" {
+            let key = torngat_store::Key::new("iam", ["orgs", "acme", "roles", "ops"]).unwrap();
+            let role = e.store.get(&key).await.unwrap().unwrap();
+            let mut role: Value = serde_json::from_slice(&role.value).unwrap();
+            role["permissions"] = json!([get, "secret.y.get", "secret.z.get"]);
+            let role = serde_json::to_vec(&role).unwrap();
+            let any = torngat_store::Precondition::None;
+            e.store.put(key, role, any).await.unwrap();
+            continue;
+        }
         let (s, v) = call(&e.app, method, uri, body, true).await;
         assert_eq!(s, want, "{method} {uri}: {v}");
         if let Some(made) = v["uid"].as_str() {
@@ -8588,11 +8602,12 @@ async fn a_change_of_a_custom_role_is_logged_without_its_texts() {
         [
             format!("custom role made: {list} {object}"),
             format!("custom role changed: added [{get}], removed [{list}] {object}"),
+            format!("custom role changed: added [], removed [] and 2 not known {object}"),
             format!("custom role changed {object}"),
             format!("custom role deleted {object}"),
         ]
     );
-    assert!(!log.contains("Secret"), "{log}");
+    assert!(!log.to_lowercase().contains("secret"), "{log}");
     e.store.shutdown().await.unwrap();
 }
 

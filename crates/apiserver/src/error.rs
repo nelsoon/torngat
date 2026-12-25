@@ -405,9 +405,30 @@ impl ApiError {
         (kind.code, kind.status.name())
     }
 
-    /// The one entry of the `details`: which bound on the requests served at once
-    /// ([`crate::places`]) refused the request, which role binding gives the same, or which
-    /// key it is already; or the permission it lacks and the roles that would do.
+    /// Whether a caller may do something was not told because the store did not answer, or was not
+    /// asked for want of a place: asking again later helps, and nothing says that they may not.
+    pub(crate) fn is_unanswered(&self) -> bool {
+        matches!(
+            self,
+            ApiError::Unavailable
+                | ApiError::KeyUnchecked
+                | ApiError::SignInUnchecked
+                | ApiError::PermissionUnread
+        )
+    }
+
+    /// A client takes it that nothing was done: a `401` too, after which it signs in again and
+    /// repeats the request.
+    pub(crate) fn says_nothing_was_done(&self) -> bool {
+        self.parts().0 == StatusCode::UNAUTHORIZED || self.kind().retry_after
+    }
+
+    /// The one entry of the AIP-193 `details`: which bound on the requests served at once
+    /// ([`crate::places`]) refused the request, or why the caller's token was, as the `reason` of an
+    /// `ErrorInfo`, or which role binding gives the same, which key of the account it is already, or that the limits cannot be read; or `FROZEN`
+    /// as that, with what is frozen, the freeze's id, its level and the operator's reason; or the
+    /// permission it lacks and the roles that would do ([`torngat_api::iam::PermissionDenied`]); or the
+    /// limits it goes over ([`torngat_api::constraints::ConstraintViolated`]).
     fn detail(&self) -> Option<ErrorDetail> {
         let place = || BTreeMap::from([("place".to_owned(), "request".to_owned())]);
         let none = BTreeMap::new();
@@ -421,7 +442,13 @@ impl ApiError {
                 let id = id.iter().map(|id| ("role_binding".to_owned(), id.clone()));
                 ("ROLE_ALREADY_GIVEN", id.collect())
             }
-            ApiError::KeyRecorded(name) => ("KEY_ALREADY_RECORDED", Some(("key", name.as_str()))),
+            ApiError::DeniedAfter(e) => return e.denied.detail(),
+            ApiError::DenyRulesUnreadable => ("DENY_RULES_UNREADABLE", none),
+            ApiError::LimitsUnreadable(_) => ("LIMITS_UNREADABLE", none),
+            ApiError::KeyRecorded(name) => {
+                let key = BTreeMap::from([("key".to_owned(), name.to_string())]);
+                ("KEY_ALREADY_RECORDED", key)
+            }
             ApiError::PermissionDenied {
                 permission,
                 resource,
@@ -919,7 +946,31 @@ mod tests {
                 "NotCleared",
             ]
         );
-        assert_eq!(ApiError::kinds().len(), 26);
+        assert_eq!(ApiError::kinds().len(), 44);
+    }
+
+    /// What an open console waits for: a store that does not answer, in each form that a check of a
+    /// caller may give it, and no other answer, though it is a `503` too.
+    #[test]
+    fn only_what_the_store_did_not_answer_is_unanswered() {
+        for e in [
+            ApiError::from(StoreError::Unavailable),
+            ApiError::KeyUnchecked,
+            ApiError::SignInUnchecked,
+            ApiError::PermissionUnread,
+        ] {
+            assert!(e.is_unanswered(), "{e:?}");
+        }
+        for e in [
+            ApiError::Unauthenticated,
+            ApiError::SessionEnded,
+            ApiError::SignInUnreadable,
+            ApiError::PermissionUnchecked,
+            ApiError::DenyRulesUnreadable,
+            ApiError::Internal(String::new()),
+        ] {
+            assert!(!e.is_unanswered(), "{e:?}");
+        }
     }
 
     /// A store that cannot answer in time, has no leader here or is stopping is "try again"

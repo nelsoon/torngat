@@ -833,11 +833,8 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     };
     use crate::{
         catalog, console, constraints, custom_roles, deny_rules, freezes, identity_providers,
-        images, networks, role_bindings, roles, storage, tag_bindings, tags, tenancy, tokens,
-    };
-    use crate::{
-        console, identity_providers, images, networks, role_bindings, service_accounts, storage,
-        tenancy,
+        images, networks, role_bindings, roles, service_accounts, storage, tag_bindings, tags,
+        tenancy, tokens,
     };
     use Group::*;
     use Verb::*;
@@ -893,6 +890,21 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const ORGANIZATION_BINDING: &str = "/v1/orgs/{org}/roleBindings/{binding}";
     const PROJECT_BINDINGS: &str = "/v1/orgs/{org}/projects/{project}/roleBindings";
     const PROJECT_BINDING: &str = "/v1/orgs/{org}/projects/{project}/roleBindings/{binding}";
+    const CONSTRAINTS: &str = "/v1/orgs/{org}/constraints";
+    const CUSTOM_ROLES: &str = "/v1/orgs/{org}/roles";
+    const CUSTOM_ROLE: &str = "/v1/orgs/{org}/roles/{role}";
+    const DENY_RULES: &str = "/v1/orgs/{org}/denyRules";
+    const DENY_RULE: &str = "/v1/orgs/{org}/denyRules/{rule}";
+    const TAG_KEYS: &str = "/v1/orgs/{org}/tagKeys";
+    const TAG_KEY: &str = "/v1/orgs/{org}/tagKeys/{key}";
+    const TAG_VALUES: &str = "/v1/orgs/{org}/tagKeys/{key}/values";
+    const TAG_VALUE: &str = "/v1/orgs/{org}/tagKeys/{key}/values/{value}";
+    const ORGANIZATION_TAGS: &str = "/v1/orgs/{org}/tagBindings";
+    const ORGANIZATION_TAG: &str = "/v1/orgs/{org}/tagBindings/{key}";
+    const PROJECT_TAGS: &str = "/v1/orgs/{org}/projects/{project}/tagBindings";
+    const PROJECT_TAG: &str = "/v1/orgs/{org}/projects/{project}/tagBindings/{key}";
+    const ORGANIZATION_POLICY: &str = "/v1/orgs/{org}/policy";
+    const PROJECT_POLICY: &str = "/v1/orgs/{org}/projects/{project}/policy";
     const ACCOUNTS: &str = "/v1/orgs/{org}/serviceAccounts";
     const ACCOUNT: &str = "/v1/orgs/{org}/serviceAccounts/{account}";
     const ACCOUNT_KEYS: &str = "/v1/orgs/{org}/serviceAccounts/{account}/keys";
@@ -2397,10 +2409,21 @@ mod tests {
                 || r.path == "/v1/orgs/{org}/policy"
                 || r.path == "/v1/orgs/{org}/roleBindings"
                 || r.path == "/v1/orgs/{org}/roleBindings/{binding}"
+                || r.path == "/v1/orgs/{org}/roles"
+                || r.path == "/v1/orgs/{org}/roles/{role}"
+                || r.path == "/v1/orgs/{org}/denyRules"
+                || r.path == "/v1/orgs/{org}/denyRules/{rule}"
+                || r.path.starts_with("/v1/orgs/{org}/tagKeys")
                 || r.path.starts_with("/v1/orgs/{org}/serviceAccounts")
+                || r.path.starts_with("/v1/orgs/{org}/catalog/")
+                || r.path.starts_with("/v1/orgs/{org}/tagBindings")
+                // Who attaches a tag to a project, or takes one off, is asked on the organization:
+                // a rule on the project could otherwise be lifted by its own administrator.
+                || r.path.contains("/tagBindings") && r.verb != Verb::Get
             {
-                // The organization itself, the collection of its projects, its identity providers,
-                // the role bindings on it, its service accounts.
+                // The organization itself, the collection of its projects, the freezes in it, its
+                // identity providers, its limits, its own roles, its deny rules and tag keys, the role
+                // bindings on it, its service accounts, the catalog as it is read in it.
                 Scope::Organization { org: "a-org" }
             } else if r.path == "/v1/orgs/{org}/projects/{project}"
                 || r.path.starts_with("/v1/orgs/{org}/projects/{project}/")
@@ -2578,10 +2601,24 @@ mod tests {
 /v1/orgs/{org}/policy
 /v1/orgs/{org}/roleBindings
 /v1/orgs/{org}/roleBindings/{binding}
+/v1/orgs/{org}/roles
+/v1/orgs/{org}/roles/{role}
+/v1/orgs/{org}/denyRules
+/v1/orgs/{org}/denyRules/{rule}
+/v1/orgs/{org}/tagKeys
+/v1/orgs/{org}/tagKeys/{key}
+/v1/orgs/{org}/tagKeys/{key}/values
+/v1/orgs/{org}/tagKeys/{key}/values/{value}
+/v1/orgs/{org}/tagBindings
+/v1/orgs/{org}/tagBindings/{key}
+/v1/orgs/{org}/projects/{project}/tagBindings
+/v1/orgs/{org}/projects/{project}/tagBindings/{key}
 /v1/orgs/{org}/serviceAccounts
 /v1/orgs/{org}/serviceAccounts/{account}
 /v1/orgs/{org}/serviceAccounts/{account}/keys
 /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}
+/v1/roles
+/v1/roles/{role}
 /v1/version
 ";
         const PLATFORM: &str = "\
