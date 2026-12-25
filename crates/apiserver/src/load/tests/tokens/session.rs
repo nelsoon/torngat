@@ -420,21 +420,55 @@ async fn a_guessed_session_takes_no_place() {
     s.end().await;
 }
 
+/// The answer to `whoami` with the session `text`, sent from `from`.
+async fn whoami_from(s: &SignedIn, from: &Limited, text: &str) -> (StatusCode, Value) {
+    let mut req = request("GET", WHOAMI, text, json!(null));
+    req.extensions_mut().insert(from.clone());
+    let (status, _, v) = s.send(req).await;
+    (status, v)
+}
+
+/// N6: a session that ended is no guess, so its holder is told so each time and their address is not
+/// held back. Its name with another secret is one, and so is the session once its record is gone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_that_ended_costs_its_source_nothing() {
+    let s = SignedIn::new().await;
+    let ann = s.signed("ann").await;
+    let (hour, lasted) = (Duration::from_secs(3600), Duration::from_secs(600));
+    let (old, stored) = s.made_with_token("ann", hour, lasted);
+    let old = old.encode();
+    s.e.put_raw(&key_of(&old), stored).await;
+    let from = an_address();
+    for _ in 0..2 * crate::auth::MAX_REFUSALS {
+        let (status, v) = whoami_from(&s, &from, &old).await;
+        assert!(ended(status, &v), "{v}");
+    }
+    assert_eq!(whoami_from(&s, &from, &ann).await.0, 200);
+
+    let nothing = nothing(&s).await;
+    let guess = format!("{}.{}", old.rsplit_once('.').unwrap().0, "0".repeat(64));
+    for _ in 0..crate::auth::MAX_REFUSALS - 1 {
+        let (status, v) = whoami_from(&s, &from, &guess).await;
+        assert_eq!((status.as_u16(), &v), (401, &nothing));
+    }
+    let gone = Operation::Delete {
+        key: at(&key_of(&old)),
+    };
+    s.e.moves(&org(), vec![gone]).await;
+    let (status, v) = whoami_from(&s, &from, &old).await;
+    assert_eq!((status.as_u16(), &v), (401, &nothing));
+    assert_eq!(whoami_from(&s, &from, &ann).await.0, 429);
+    s.end().await;
+}
+
 /// N6: a guess counts against its address, as a refused key does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_guessed_session_costs_its_source_a_refusal() {
     let s = SignedIn::new().await;
     let ann = s.signed("ann").await;
     let guess = format!("{}.{}", ann.rsplit_once('.').unwrap().0, "0".repeat(64));
-    let limited = Limited {
-        limit: RefusalLimit::default(),
-        source: Source::of([192, 0, 2, 1].into()),
-    };
-    let send = async |text: &str| {
-        let mut req = request("GET", WHOAMI, text, json!(null));
-        req.extensions_mut().insert(limited.clone());
-        s.send(req).await.0.as_u16()
-    };
+    let from = an_address();
+    let send = async |text: &str| whoami_from(&s, &from, text).await.0.as_u16();
     for _ in 0..2 * crate::auth::MAX_REFUSALS {
         assert_eq!(send(&ann).await, 200);
     }

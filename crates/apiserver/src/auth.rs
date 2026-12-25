@@ -596,9 +596,10 @@ async fn identify(
         Credential::Session(sent) => sent.check(state).await,
         Credential::NotHere => return Err(ApiError::SignInUnchecked),
     };
+    // Not one that ended ([`ApiError::SessionEnded`]): its secret held, so it is no guess.
     let refused = matches!(
         person,
-        Err(ApiError::Unauthenticated | ApiError::TokenRefused(_) | ApiError::SessionEnded)
+        Err(ApiError::Unauthenticated | ApiError::TokenRefused(_) | ApiError::SignInRefusedForNow)
     );
     if let (true, Some(c)) = (refused, in_check) {
         c.refused(Instant::now());

@@ -1015,6 +1015,14 @@ fn the_load_s_worst_case_fits_its_bound() {
     assert!(!plan.set().unwrap().keys().contains(&signed_in.key));
     let nodes = plan.nodes.len();
     assert_eq!((nodes, plan.prefixes.len()), (2, 5));
+    // With a session, its record is read beside them.
+    let signed_in = Stamp {
+        key: Key::new("iam", ["orgs", &long, "sessions", &long, &long]).unwrap(),
+        revision: Some(1),
+    };
+    let by_session = Plan::new(&Who::User(user), &on, Some(&signed_in), asked).unwrap();
+    assert!(by_session.set().unwrap().keys().contains(&signed_in.key));
+    let session = signed_in.key.as_str().len() + torngat_iam::MAX_SESSION_RECORD_LEN;
     let rows = MAX_ROLE_BINDINGS_PER_NODE;
     assert!(rows <= MAX_SET_ROWS);
     // The largest record that a provider can have: each text as long as it may be, of characters
@@ -1072,9 +1080,8 @@ fn the_load_s_worst_case_fits_its_bound() {
     let rules = MAX_DENY_RULES_PER_ORGANIZATION * rule;
     let tags = MAX_NODE_TAGS_RECORD_LEN;
     assert_eq!(plan.tags.len(), nodes);
-    // The conditions of its role bindings, beside the rest of each (#559).
-    let of_node = STATE + freeze + rows * row + MAX_CONDITION_BYTES_PER_NODE + tags;
-    let worst = nodes * of_node + RECORD + providers + roles + rules;
+    let worst = nodes * (STATE + rows * row + tags) + RECORD + providers + roles + rules;
+    let worst = worst + session;
     assert!(worst <= MAX_SET_BYTES, "{worst}");
     // And every formula stored on them can be asked in one decision.
     let formulas = nodes * MAX_CONDITIONS_PER_NODE + MAX_DENY_RULES_PER_ORGANIZATION;

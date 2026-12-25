@@ -60,6 +60,17 @@ impl SignedIn {
 
     /// A session of `subject` made `ago` that lasts for `lasts`, as stored.
     fn made(&self, subject: &str, ago: Duration, lasts: Duration) -> (String, Vec<u8>) {
+        let (token, value) = self.made_with_token(subject, ago, lasts);
+        (key_of(token.id()), value)
+    }
+
+    /// The same, with its token in place of its key.
+    pub(super) fn made_with_token(
+        &self,
+        subject: &str,
+        ago: Duration,
+        lasts: Duration,
+    ) -> (SessionToken, Vec<u8>) {
         let from = now() - ago;
         let person = torngat_iam::Person {
             owner: PersonOwner::Organization {
@@ -80,7 +91,7 @@ impl SignedIn {
         };
         let client = Name::new("cli").unwrap();
         let (token, session) = StoredSession::make(&sign_in, client, from).unwrap();
-        (key_of(token.id()), session.encode().unwrap().unwrap())
+        (token, session.encode().unwrap().unwrap())
     }
 }
 
