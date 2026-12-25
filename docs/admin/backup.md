@@ -425,12 +425,18 @@ does not call (or one whose copy of the store cannot start) keeps its copy until
 
 An earlier version could, rarely, record that proof on a controller or standby whose membership had not ended, most
 likely as its copy of the store started (the start after a recovery included). A wrong proof cannot be told from a
-right one, and an update does not remove it. Such a member works as before, with two differences: it leaves at once
-when its own cluster tells it to, without checking; and if `torngat-controller` starts while `torngatd` is not
-running, it runs nothing until `torngatd` is back, and logs `this program's copy records the end of its membership`.
-If a member that `torngat member list` shows as `ready` or `voter` logs that line, start `torngatd` on it. The proof
-goes with the membership: once the node has left, or after `torngatd member reset`, a new membership starts without
-one. There is no need to reset a member for this alone.
+right one, and an update does not remove it. Such a member works as before, with three differences:
+
+- it leaves at once when its own cluster tells it to, without checking;
+- if `torngat-controller` starts while `torngatd` is not running, it runs nothing until `torngatd` is back, and logs
+  `this program's copy records the end of its membership`. If a member that `torngat member list` shows as `ready` or
+  `voter` logs that line, start `torngatd` on it;
+- if this node's `/var/lib/torngat/node.json` no longer names a membership nor gives the controller's role (replaced,
+  or put back from a copy made before the node was a member), its copy of the store and its keys are deleted at the
+  next start of `torngatd`, where they would be kept otherwise. Do not replace that file on such a member.
+
+The proof goes with the membership: once the node has left, or after `torngatd member reset`, a new membership starts
+without one. There is no need to reset a member for this alone.
 
 You may still reset one by hand before it starts: on that node, stop `torngatd` and run `torngatd member reset` (type
 `yes` when asked; on the controller you ran `torngatd init` on, add `--controller <host>:7443` with the recovered

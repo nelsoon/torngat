@@ -1659,6 +1659,9 @@ async fn a_member_that_comes_in_between_the_guard_s_reads_is_not_out() {
         });
     });
     assert_eq!(why, Some(Evidence::Records), "a learner taken out");
+    // Nobody is out of an empty membership, whatever was seen before.
+    assert!(!is_out(1, true, &(vec![], vec![])) && !is_out(1, false, &(vec![], vec![])));
+    assert!(is_out(1, true, &(vec![2], vec![1, 2])) && !is_out(1, false, &(vec![2], vec![1, 2])));
     m.stop().await;
 }
 

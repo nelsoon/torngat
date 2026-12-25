@@ -657,6 +657,11 @@ impl Watch {
         if self.confirm().await.is_err() {
             return Now::NoLeader(self.without_leader());
         }
+        // Since when it leads first, then who leads, from a later read of the metrics: not to be
+        // merged into one. The watch notes the leadership too, so what is noted here can be older
+        // than what it has just noted: a lead already lost can be noted again as one that begins
+        // now. The later read then names another leader or none; without it, this would be a lead
+        // of no time, on which a long-time leader answers `left` ([`decide`]).
         self.see_leadership();
         let store = &self.wired.store;
         let led = *self.led.lock().unwrap_or_else(PoisonError::into_inner);
@@ -879,9 +884,14 @@ fn confirms_around(w: &Watch, id: NodeId, votes: bool, between: impl FnOnce()) -
     between();
     let committed = w.committed();
     w.see_membership(&committed);
-    let (voters, members) = committed;
-    let is_in = if votes { voters } else { members }.contains(&id);
-    (was_in && !is_in).then_some(Evidence::Records)
+    (was_in && is_out(id, votes, &committed)).then_some(Evidence::Records)
+}
+
+/// Whether member `id` is out of the committed membership `(voters, members)`: not a voter when
+/// `votes`, else neither a voter nor a learner. Nobody is out of an empty one: it is no membership
+/// but the lack of one (a store whose Raft has not reported yet).
+fn is_out(id: NodeId, votes: bool, (voters, members): &(Vec<NodeId>, Vec<NodeId>)) -> bool {
+    !members.is_empty() && !if votes { voters } else { members }.contains(&id)
 }
 
 /// How a controller that answers `left` writes its node's leave first.
