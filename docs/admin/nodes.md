@@ -1304,9 +1304,14 @@ give `standby-controller` (a new membership, a new number).
 list` does not list it, or still shows it as `non_voting`: the answer was lost while the role was given, or its
 standby membership was being removed at that moment. No controller's membership is made for it by itself. Send its
 roles again with an administrator's key (`torngat node set-roles n3 compute,controller`), once a membership that is
-being removed is no longer listed. Nobody else can do this, as the node gets the cluster's keys with it: an update of
-such a node by someone who has a role, not a key, is answered `403` and names `platform.nodes.makeController`, unless
-it takes the role `controller` away. What else that update changed (the labels, for example) is saved all the same.
+being removed is no longer listed. Nobody else can do this, as the node gets the cluster's keys with it. An update
+of such a node that leaves it the role `controller` is answered:
+
+- `400 FAILED_PRECONDITION`, to everyone, while its standby membership is `adding` or `removing`;
+- `403`, which names `platform.nodes.makeController`, after that, to someone who has a role and not a key.
+
+What else that update changed (the labels, for example) is saved all the same, and the `403` says so. An
+administrator's key that is removed while its update runs gets a `401`, which does not: read the node to see.
 
 ### Removing a controller
 

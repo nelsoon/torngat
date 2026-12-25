@@ -225,11 +225,20 @@ pub async fn update_node(
         by: by_name,
     });
     // Without the proof once the update is committed with it; else the first write takes it.
-    let by = match wrote.into_inner() {
+    let wrote = wrote.into_inner();
+    let by = match wrote {
         true => authorized.finishing(),
         false => authorized,
     };
-    let members = super::members::follow_roles(&st, by, &n, undo.as_ref(), gave_controller).await?;
+    let members = super::members::follow_roles(&st, by, &n, undo.as_ref(), gave_controller)
+        .await
+        .map_err(|e| match wrote {
+            // Once the update is committed, only a controller's record is asked for.
+            true => e.having_saved(format!(
+                "the update of node {n} was saved; its controller membership was not made"
+            )),
+            false => e,
+        })?;
     let records = NodeRecords::read(&st, &[&node.metadata.name]).await?;
     with_server_status(&st, &mut node, &members, &records, &mut None).await?;
     Ok(Json(node))

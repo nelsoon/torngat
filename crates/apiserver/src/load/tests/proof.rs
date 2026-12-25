@@ -1023,6 +1023,10 @@ async fn a_controller_s_record_is_made_only_for_who_may_make_one() {
             let (status, said) = e.call_beside(olga, asked(), async {}).await;
             assert_eq!(status, StatusCode::FORBIDDEN, "{what}: {said}");
             assert!(said.contains("platform.nodes.makeController"), "{said}");
+            let saved = "the update of node n1 was saved; its controller membership was not made";
+            let committed = body["labels"] != json!({});
+            assert_eq!(said.contains(saved), committed, "{what}: {said}");
+            assert_eq!(said.contains("saved"), committed, "{what}: {said}");
             assert_eq!(records().await, before, "{what}");
             let node: Value = serde_json::from_slice(&e.value(NODE_KEY).await.unwrap()).unwrap();
             assert_eq!(node["spec"]["roles"], json!(["controller"]), "{what}");
