@@ -236,7 +236,8 @@ async fn a_stored_rule_hides_what_it_refuses_to_list() {
 }
 
 /// The same for what decides others' requests: a role given, one made or changed, a tag key made or
-/// deleted, a tag attached, and the change and the stop of an identity provider. A rule made between the decision and the commit refuses each, and nothing is written.
+/// deleted, a tag attached, and the change and the stop of an identity provider. A rule made between
+/// the decision and the commit refuses each, and nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_of_who_may_what_is_refused_by_a_rule_made_meanwhile() {
     const ORG_STATE: &str = "tenancy/state/organizations/acme";

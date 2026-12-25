@@ -10,6 +10,7 @@ use axum::http::{Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use torngat_api::constraints::PutConstraintsRequest;
 use torngat_api::deny::CreateDenyRuleRequest;
 use torngat_api::iam::{CreateRoleBindingRequest, CreateRoleRequest, Node, UpdateRoleRequest};
 use torngat_api::join::{CreateJoinTokenRequest, CreateRenewalTokenRequest};
@@ -1061,7 +1062,11 @@ async fn every_validate_runs_on_the_other_requests() {
         let refused = asked.validate_on(&Node::Organization { org });
         refused.err().map(|e| e.to_string())
     };
-    let cases: [(Method, &str, Value, Refusal); 16] = [
+    let limits: Refusal = |body| {
+        let asked: PutConstraintsRequest = serde_json::from_value(body.clone()).unwrap();
+        asked.spec.validate().err().map(|e| e.to_string())
+    };
+    let cases: [(Method, &str, Value, Refusal); 17] = [
         (
             Method::POST,
             "/v1/orgs/acme/tagKeys",
@@ -1152,6 +1157,12 @@ async fn every_validate_runs_on_the_other_requests() {
             "/v1/platform/settings/boot",
             json!({"required": false, "pk": ["ab"], "kek": [], "db": [], "boot": []}),
             refusal!(BootSettings),
+        ),
+        (
+            Method::PUT,
+            "/v1/orgs/acme/constraints",
+            json!({"spec": {"compute": {"max_instance": {"vcpus": 0}}}, "etag": "0"}),
+            limits,
         ),
         (
             Method::PUT,

@@ -194,6 +194,8 @@ fn predefined_roles() -> [Role; 6] {
         P::TenancyOrganizationsGet,
         P::TenancyProjectsList,
         P::TenancyProjectsGet,
+        // Who can make something reads what it may be.
+        P::TenancyConstraintsGet,
         // That it is frozen, and why.
         P::TenancyFreezesList,
         P::IamTagKeysList,
@@ -242,6 +244,7 @@ fn predefined_roles() -> [Role; 6] {
         P::TenancyOrganizationsUpdate,
         P::TenancyProjectsUpdate,
         P::TenancyProjectsDelete,
+        P::TenancyConstraintsUpdate,
         P::IamProvidersCreate,
         P::IamProvidersUpdate,
         P::IamProvidersDelete,
@@ -358,7 +361,7 @@ fn predefined_roles() -> [Role; 6] {
         role(
             "admin",
             "Administrator",
-            "Editor, and deletes projects, changes the settings of the organization and its projects, and its identity providers and tags, gives and takes away roles, and makes and deletes deny rules.",
+            "Editor, and deletes projects, changes the settings of the organization and its projects, its limits, its identity providers and its tags, gives and takes away roles, and makes and deletes deny rules.",
             &[
                 &structure,
                 &viewer_adds,

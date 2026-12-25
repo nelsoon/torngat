@@ -33,6 +33,7 @@ pub enum PowerState {
 }
 
 pub const MAX_VCPUS: u32 = 1024;
+pub const MIN_MEMORY_MIB: u64 = 64;
 pub const MAX_MEMORY_MIB: u64 = 16 * 1024 * 1024;
 /// Data volumes of one instance, the boot disk not counted.
 pub const MAX_DISKS: usize = 16;
@@ -110,7 +111,7 @@ pub struct InstanceSpec {
 pub enum InstanceError {
     #[error("vcpus must be between 1 and {MAX_VCPUS}")]
     Vcpus,
-    #[error("memory_mib must be between 64 and {MAX_MEMORY_MIB}")]
+    #[error("memory_mib must be between {MIN_MEMORY_MIB} and {MAX_MEMORY_MIB}")]
     Memory,
     #[error("claims are not available yet")]
     Claims,
@@ -152,7 +153,7 @@ impl InstanceSpec {
         if !(1..=MAX_VCPUS).contains(&self.vcpus) {
             return Err(InstanceError::Vcpus);
         }
-        if !(64..=MAX_MEMORY_MIB).contains(&self.memory_mib) {
+        if !(MIN_MEMORY_MIB..=MAX_MEMORY_MIB).contains(&self.memory_mib) {
             return Err(InstanceError::Memory);
         }
         if !self.claims.is_empty() {

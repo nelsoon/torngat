@@ -587,8 +587,8 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         pools, provider_networks, registrations, removals, settings, volume_types,
     };
     use crate::{
-        catalog, console, custom_roles, deny_rules, freezes, identity_providers, images, networks,
-        role_bindings, roles, storage, tag_bindings, tags, tenancy,
+        catalog, console, constraints, custom_roles, deny_rules, freezes, identity_providers,
+        images, networks, role_bindings, roles, storage, tag_bindings, tags, tenancy,
     };
     use Group::*;
     use Verb::*;
@@ -641,6 +641,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const ORGANIZATION_BINDING: &str = "/v1/orgs/{org}/roleBindings/{binding}";
     const PROJECT_BINDINGS: &str = "/v1/orgs/{org}/projects/{project}/roleBindings";
     const PROJECT_BINDING: &str = "/v1/orgs/{org}/projects/{project}/roleBindings/{binding}";
+    const CONSTRAINTS: &str = "/v1/orgs/{org}/constraints";
     const CUSTOM_ROLES: &str = "/v1/orgs/{org}/roles";
     const CUSTOM_ROLE: &str = "/v1/orgs/{org}/roles/{role}";
     const DENY_RULES: &str = "/v1/orgs/{org}/denyRules";
@@ -1457,6 +1458,20 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
+        CONSTRAINTS,
+        Reads,
+        organization(TenancyConstraintsGet),
+        constraints::get_constraints,
+    )
+    .add(
+        Put,
+        CONSTRAINTS,
+        Writes,
+        organization(TenancyConstraintsUpdate),
+        constraints::put_constraints,
+    )
+    .add(
+        Get,
         CUSTOM_ROLES,
         Reads,
         of_organization,
@@ -2021,6 +2036,7 @@ mod tests {
                 || r.path == "/v1/orgs/{org}/freezes"
                 || r.path == "/v1/orgs/{org}/identityProviders"
                 || r.path == "/v1/orgs/{org}/identityProviders/{provider}"
+                || r.path == "/v1/orgs/{org}/constraints"
                 || r.path == "/v1/orgs/{org}/policy"
                 || r.path == "/v1/orgs/{org}/roleBindings"
                 || r.path == "/v1/orgs/{org}/roleBindings/{binding}"
@@ -2036,8 +2052,8 @@ mod tests {
                 || r.path.contains("/tagBindings") && r.verb != Verb::Get
             {
                 // The organization itself, the collection of its projects, the freezes in it, its
-                // identity providers, its own roles, its deny rules and tag keys, the role bindings
-                // on it, the catalog as it is read in it.
+                // identity providers, its limits, its own roles, its deny rules and tag keys, the role
+                // bindings on it, the catalog as it is read in it.
                 Scope::Organization { org: "a-org" }
             } else if r.path == "/v1/orgs/{org}/projects/{project}"
                 || r.path.starts_with("/v1/orgs/{org}/projects/{project}/")
@@ -2174,6 +2190,7 @@ mod tests {
 /v1/orgs/{org}/catalog/networks/{network}
 /v1/orgs/{org}/catalog/volumeTypes
 /v1/orgs/{org}/catalog/volumeTypes/{type}
+/v1/orgs/{org}/constraints
 /v1/orgs/{org}/freezes
 /v1/orgs/{org}/identityProviders
 /v1/orgs/{org}/identityProviders/{provider}
@@ -2423,6 +2440,8 @@ POST /v1/orgs/{org}/identityProviders/{provider} iam.providers.update
 POST /v1/orgs/{org}/identityProviders/{provider}:disable iam.providers.update
 POST /v1/orgs/{org}/identityProviders/{provider}:enable iam.providers.update
 DELETE /v1/orgs/{org}/identityProviders/{provider} iam.providers.delete
+GET /v1/orgs/{org}/constraints tenancy.constraints.get
+PUT /v1/orgs/{org}/constraints tenancy.constraints.update
 GET /v1/orgs/{org}/policy iam.policy.get
 GET /v1/orgs/{org}/projects/{project}/policy iam.policy.get
 GET /v1/orgs/{org}/roles signed-in
@@ -2695,6 +2714,8 @@ POST /v1/orgs/{org}/identityProviders/{provider}: admin
 POST /v1/orgs/{org}/identityProviders/{provider}:disable: admin
 POST /v1/orgs/{org}/identityProviders/{provider}:enable: admin
 DELETE /v1/orgs/{org}/identityProviders/{provider}: admin
+GET /v1/orgs/{org}/constraints: viewer, editor, admin, auditor
+PUT /v1/orgs/{org}/constraints: admin
 GET /v1/orgs/{org}/policy: admin, auditor
 GET /v1/orgs/{org}/projects/{project}/policy: admin, auditor
 GET /v1/orgs/{org}/roles: who belongs

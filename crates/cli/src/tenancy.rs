@@ -65,6 +65,115 @@ pub(crate) fn parse_uuid(s: &str) -> Result<String, &'static str> {
     }
 }
 
+/// The limits of an organization that a command changes.
+#[derive(Args, Debug)]
+#[group(required = true, multiple = true)]
+pub(crate) struct Limits {
+    /// The most vCPUs of an instance, or `none`
+    #[arg(long, value_parser = parse_limit)]
+    max_vcpus: Option<Limit>,
+    /// The most memory of an instance in MiB, or `none`
+    #[arg(long, value_parser = parse_limit)]
+    max_memory_mib: Option<Limit>,
+    /// The largest volume in GiB, the boot disk of an instance too, or `none`
+    #[arg(long, value_parser = parse_limit)]
+    max_volume_gib: Option<Limit>,
+    /// Where the images of the projects may come from: `uploads_only` refuses those fetched from an
+    /// address, `none` all of them. The platform's images can be used all the same
+    #[arg(long, value_parser = ["any", "uploads_only", "none"])]
+    project_images: Option<String>,
+    /// Whether a project may have a network with external addresses (`true` or `false`)
+    #[arg(long, action = clap::ArgAction::Set)]
+    external_networks: Option<bool>,
+    /// Take away every limit that is not given here, instead of keeping it
+    #[arg(long)]
+    replace: bool,
+}
+
+/// `None`: no limit.
+#[derive(Debug, Clone, Copy)]
+struct Limit(Option<u64>);
+
+fn parse_limit(s: &str) -> Result<Limit, &'static str> {
+    if s == "none" {
+        return Ok(Limit(None));
+    }
+    let n = s.parse().map_err(|_| "not a number, nor `none`")?;
+    Ok(Limit(Some(n)))
+}
+
+impl Limits {
+    /// Sets in `spec` the limits that were given.
+    fn set(&self, spec: &mut Value) {
+        let number = |limit: &Option<Limit>| limit.map(|l| json!(l.0));
+        for (at, limit) in [
+            (
+                ["compute", "max_instance", "vcpus"],
+                number(&self.max_vcpus),
+            ),
+            (
+                ["compute", "max_instance", "memory_mib"],
+                number(&self.max_memory_mib),
+            ),
+        ] {
+            if let Some(limit) = limit {
+                spec[at[0]][at[1]][at[2]] = limit;
+            }
+        }
+        for (at, limit) in [
+            (["storage", "max_volume_gib"], number(&self.max_volume_gib)),
+            (
+                ["compute", "project_images"],
+                self.project_images.as_ref().map(|p| json!(p)),
+            ),
+            (
+                ["network", "external_networks"],
+                self.external_networks.map(|e| json!(e)),
+            ),
+        ] {
+            if let Some(limit) = limit {
+                spec[at[0]][at[1]] = limit;
+            }
+        }
+    }
+
+    /// Changes those at `path` as they are now: a change made by someone else meanwhile is refused
+    /// (`409`) rather than lost.
+    async fn change(&self, c: &Client, path: &str) -> Result<(), String> {
+        let now = parse(&c.request("GET", path, None).await?)?;
+        let mut spec = match &now["spec"] {
+            _ if self.replace => json!({}),
+            Value::Null => {
+                return Err(
+                    "the limits that are stored cannot be read: give all that you want with \
+                     --replace"
+                        .into(),
+                );
+            }
+            spec => spec.clone(),
+        };
+        self.set(&mut spec);
+        let body = json!({"spec": spec, "etag": now["etag"]});
+        let body = body.to_string().into_bytes();
+        answer(&c.request("PUT", path, Some(body)).await?);
+        Ok(())
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum ConstraintsCmd {
+    /// Show the limits
+    #[command(visible_alias = "get")]
+    Show(NameArg),
+    /// Change the limits given and keep the others. What exists already stays as it is
+    Set {
+        #[arg(value_parser = parse_name)]
+        name: Name,
+        #[command(flatten)]
+        limits: Limits,
+    },
+}
+
 #[derive(Subcommand, Debug)]
 pub(crate) enum OrgCmd {
     List,
@@ -88,6 +197,9 @@ pub(crate) enum OrgCmd {
         #[command(flatten)]
         texts: Texts,
     },
+    /// Limits on what may be made in all the projects of an organization
+    #[command(subcommand)]
+    Constraints(ConstraintsCmd),
     /// Delete an organization in which there is no project any more. Its name is never given to
     /// another one. Asks you to type the organization's name
     Delete {
@@ -180,6 +292,13 @@ pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), Strin
             Ok(())
         }
         OrgCmd::Update { name, texts } => texts.update(c, &format!("/v1/orgs/{name}")).await,
+        OrgCmd::Constraints(cmd) => {
+            let path = |name: &Name| format!("/v1/orgs/{name}/constraints");
+            match cmd {
+                ConstraintsCmd::Show(a) => show(c, &path(&a.name)).await,
+                ConstraintsCmd::Set { name, limits } => limits.change(c, &path(name)).await,
+            }
+        }
         OrgCmd::Delete {
             name,
             confirm: confirmed,
@@ -233,5 +352,35 @@ pub(crate) async fn project(c: &Client, cli: &Cli, cmd: &ProjectCmd) -> Result<(
             };
             delete(c, &format!("{path}?uid={uid}")).await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a later version of the API answers is sent back as it was read, not taken away.
+    #[test]
+    fn a_limit_this_client_does_not_know_is_kept() {
+        let limits = Limits {
+            max_vcpus: Some(Limit(Some(8))),
+            max_memory_mib: None,
+            max_volume_gib: Some(Limit(None)),
+            project_images: None,
+            external_networks: None,
+            replace: false,
+        };
+        let mut spec = json!({
+            "compute": {"max_instance": {"vcpus": 2, "gpus": 1}, "regions": ["a"]},
+            "storage": {"max_volume_gib": 5, "tiers": 2},
+            "later": {"x": true},
+        });
+        limits.set(&mut spec);
+        let want = json!({
+            "compute": {"max_instance": {"vcpus": 8, "gpus": 1}, "regions": ["a"]},
+            "storage": {"max_volume_gib": null, "tiers": 2},
+            "later": {"x": true},
+        });
+        assert_eq!(spec, want);
     }
 }

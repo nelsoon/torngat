@@ -53,6 +53,18 @@ torngat project update acme/web --description "public site"
 
 `status.phase` is `active`, or `deleting` while the object is being deleted.
 
+## Limits
+
+An organization can have [limits](../user/projects.md#limits-of-the-organization) on what is made in it. They are the
+customer's: an `admin` of the organization sets them, and so can you, with the administrator's key.
+
+- **They hold for the administrator's key too.** To make something larger for a customer, change the limit first.
+- They are no quota: each is about one instance, volume, image or network, and none counts what there is in all.
+- What the platform makes by itself is not held back: a boot disk of an instance that was accepted, the volumes of an image.
+- `503` "the limits of orgs/ORG cannot be read" for the creates in one organization: the stored limits are damaged, and it stays
+  so until they are set again. `torngat org constraints show ORG` says `"unreadable": true`. Ask the
+  customer which limits it had, and set them with `torngat org constraints set ORG ... --replace`.
+
 ## Your own workloads
 
 The organization `system` is yours, the operators'. It is for machines of your own (a wiki, a build server), and the
@@ -287,5 +299,8 @@ is missing can be made again under its name, but has a new `uid`.
 
 What was deleted since the backup is back. A project deleted since is there again, with its key: delete it again. An
 organization deleted since is `active` again: delete it again, or its name is in use. The name of one that was both made and deleted since the backup is free again.
+
+The limits of an organization are those of the backup too: a limit set since is gone, and one taken away since is back. What the
+backup holds is restored also when it is over a limit.
 
 A request id from after the backup is forgotten too: sent again, it makes the organization, with a new `uid`.
