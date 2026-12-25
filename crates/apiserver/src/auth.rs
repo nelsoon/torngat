@@ -2773,6 +2773,7 @@ mod tests {
                 let caller = Caller {
                     principal,
                     checked: None,
+                    vouched: None,
                 };
                 let on = On::Node(Scope::Organization {
                     org: torngat_api::Name::new(org).unwrap(),
