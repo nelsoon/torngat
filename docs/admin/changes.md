@@ -75,6 +75,15 @@ accepted before and did nothing. An instance that was stored with claims keeps r
 taken while they are in it: `torngat instance stop` and `start` fail too. Remove the claims first, with a `PATCH` of the
 API that sends `{"spec": {"claims": []}}`. It can be deleted as it is.
 
+## `torngat volume delete`, `torngat instance delete` and `torngat image delete` need `--project` (breaking)
+
+- A delete that loses data wants the project typed: `torngat volume delete`, `torngat instance delete` and
+  `torngat image delete` no longer take it from `TORNGAT_PROJECT`. Give
+  `--project ORG/PROJECT`, also for an instance whose boot disk stays (`keep`). `torngat image --platform delete` is as before: a
+  platform image is in no project. Without `--project`, nothing is sent and the exit code is 2. Change the scripts that set only the variable.
+- The other deletes in the project of `TORNGAT_PROJECT` work as before, and first print on standard error what goes, with
+  its organization and project. With `--project` nothing more is printed.
+
 ## Projects and organizations can be deleted
 
 - `torngat project delete ORG/PROJECT` and `torngat org delete ORG`, and `DELETE` in the API, delete a project or an

@@ -89,7 +89,10 @@ no option to skip the check.
   **not in this version**. A session keeps the API's addresses and the CA certificate it was made with: they are used when neither
   `--api` nor `TORNGAT_API`, or neither `--ca-file` nor `TORNGAT_CA_FILE`, is given. `torngat whoami` says who the API takes you for (with a key, give
   `--organization`; this version's API does not answer it yet), and `torngat logout` removes a session.
-- `--project ORG/PROJECT` (`TORNGAT_PROJECT`): for volumes, instances, and the images and networks of a project.
+- `--project ORG/PROJECT` (`TORNGAT_PROJECT`): for volumes, instances, and the images and networks of a project. A delete
+  (`access revoke` and `tag detach` too) in the project of the variable first prints on standard error what goes, whole:
+  `deleting orgs/acme/projects/web/networks/lan (project of TORNGAT_PROJECT)`. A delete that loses data wants the
+  project typed: `volume delete`, `instance delete` and `image delete` do not take the variable, give `--project`.
 - `-o table|json`: lists are tables by default. `get` (also `show`) always prints JSON. With `-o json`, a list is a JSON array.
 
 Errors go to standard error as `error: <status>: <message>`, with exit code 1. Failures with no HTTP status (the API is
@@ -611,8 +614,11 @@ export TORNGAT_PROJECT=acme/web
 torngat volume create data-1 --type fast --size-gib 50
 torngat volume list
 torngat volume resize data-1 --size-gib 100
-torngat volume delete data-1
+torngat volume delete data-1 --project acme/web
 ```
+
+`volume delete` needs `--project` on the command line, as the data is gone with the volume. With `TORNGAT_PROJECT` alone it
+is refused before anything is sent (exit code 2).
 
 `volume resize` sets the new size. The API refuses a size below what the volume was already given, so it
 cannot shrink a volume that was grown.
@@ -627,13 +633,15 @@ torngat instance list
 torngat instance stop vm-1
 torngat instance start vm-1
 torngat instance console vm-1 --bytes 65536
-torngat instance delete vm-1
+torngat instance delete vm-1 --project acme/web
 ```
 
 - `--boot-type` and `--boot-size-gib` make a boot disk. `--image` copies it from an image of the project; add
   `--platform-image` for the platform's. `--disk` attaches an existing volume and may be repeated, as may
   `--ssh-key-file` (one key per line).
 - `--stopped` creates the instance stopped.
+- `instance delete` needs `--project` on the command line, also when the boot disk stays (`keep`). With `TORNGAT_PROJECT`
+  alone it is refused before anything is sent (exit code 2).
 - `instance delete` does not remove an instance that is on a node at once: it prints `instance vm-1 is being deleted
   (operation ID: waiting for the instance's node to stop it)` and how to follow the operation. The instance stays, with
   the phase `deleting` in `instance list` and `instance get`, until its node has stopped it. An instance that was on no node
@@ -697,9 +705,12 @@ torngat image --platform delete debian-13
 
 torngat --project acme/web image import mine --url https://cloud.example/mine.raw --sha256 <64 hex digits> --type fast
 torngat --project acme/web image list
+torngat --project acme/web image delete mine
 ```
 
 - `image` works on the images of the project (`--project`), or on the platform's with `--platform`. With `--platform` the project (the flag or `TORNGAT_PROJECT`) is not used.
+- `image delete` of a project's image needs `--project` on the command line: an uploaded image is gone unless you still have the
+  file. With `TORNGAT_PROJECT` alone it is refused before anything is sent (exit code 2). With `--platform` it needs none.
 - `import` (also `create`) takes the `https://` URL, the checksum (`--sha256` or `--sha512`, lowercase hex) and the
   volume type that keeps the image. The command checks them as the API does before it sends anything.
 - `list` shows the phase (`pending`, `importing`, `ready`, `failed`, `deleting`), the format and the size of the disk.

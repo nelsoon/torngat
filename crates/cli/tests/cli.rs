@@ -4204,6 +4204,98 @@ async fn key_armour_is_refused_in_every_free_text_input() {
     e.store.shutdown().await.unwrap();
 }
 
+/// With the project of the variable alone, a delete says the whole of what it deletes, and one that
+/// loses data (a volume, an instance, a project's image) is refused unsent. A script that types the project sees nothing new.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_in_the_project_of_the_variable_is_careful() {
+    let e = Env::new().await;
+    e.ok(&["org", "create", "acme"]).await;
+    e.ok(&["project", "create", "acme/web"]).await;
+    let of_variable = async |args: &str| {
+        let args: Vec<_> = args.split(' ').collect();
+        let ca = e.dir.path().join(CA);
+        let mut cmd = command(e.dir.path(), &args, "key", &e.api, Some(&ca));
+        cmd.env("TORNGAT_PROJECT", "acme/web");
+        output(cmd).await
+    };
+    let uid = "00000000-0000-0000-0000-000000000009";
+    for (delete, what) in [
+        ("network delete lan", "networks/lan".to_owned()),
+        (
+            &format!("access revoke {uid}"),
+            format!("roleBindings/{uid}"),
+        ),
+        ("tag detach env", "tagBindings/env".into()),
+        (
+            &format!("tag detach --key-uid {uid}"),
+            format!("tagBindings?key_uid={uid}"),
+        ),
+    ] {
+        // None is there: what would go is said all the same, before the request.
+        let o = of_variable(delete).await;
+        let said = format!("deleting orgs/acme/projects/web/{what} (project of TORNGAT_PROJECT)\n");
+        assert!(o.stderr.starts_with(&said), "{delete}: {}", o.stderr);
+        assert!(o.stderr.contains("NOT_FOUND"), "{delete}: {}", o.stderr);
+        let o = of_variable(&format!("{delete} --project acme/web")).await;
+        assert!(!o.stderr.contains("deleting"), "{delete}: {}", o.stderr);
+    }
+    // Not in the project of the variable. An organization can be called `projects`.
+    for delete in [
+        "image --platform delete mine",
+        "node delete n9",
+        "tag detach env --org acme",
+        "tag detach env --org projects",
+        &format!("access revoke {uid} --org acme"),
+        &format!("access revoke {uid} --org projects"),
+    ] {
+        let o = of_variable(delete).await;
+        // Sent, and answered that there is none.
+        assert_eq!(o.code, 1, "{delete}: {}", o.stdout);
+        assert!(o.stderr.contains("NOT_FOUND"), "{delete}: {}", o.stderr);
+        assert!(!o.stderr.contains("deleting"), "{delete}: {}", o.stderr);
+    }
+
+    let project = "--project=acme/web";
+    let volume = ["volume", "create", "data", "--type=fast", "--size-gib=1"];
+    let pool = [
+        "pool",
+        "create",
+        "p",
+        "--node=n1",
+        "--driver=lvm",
+        "--source=vg",
+    ];
+    e.ok(&pool).await;
+    e.ok(&["volume-type", "create", "fast", "--pool=p"]).await;
+    e.ok(&[&volume[..], &[project]].concat()).await;
+    let instance = ["instance", "create", "vm", "--vcpus=1", "--memory-mib=512"];
+    e.ok(&[&instance[..], &[project]].concat()).await;
+    let sha256 = format!("--sha256={}", "0".repeat(64));
+    let url = "--url=https://cloud.example/mine.raw";
+    let image = ["image", "import", "mine", url, &sha256, "--type=fast"];
+    e.ok(&[&image[..], &[project]].concat()).await;
+    for (kind, name) in [("volume", "data"), ("instance", "vm"), ("image", "mine")] {
+        let before = e.ok(&[kind, "get", name, project]).await.stdout;
+        let untyped = [kind, "delete", name];
+        for o in [of_variable(&untyped.join(" ")).await, e.run(&untyped).await] {
+            assert_eq!((o.code, o.stdout.as_str()), (2, ""), "{}", o.stderr);
+            for part in [
+                kind,
+                "--project ORG/PROJECT",
+                "TORNGAT_PROJECT",
+                "Nothing was sent",
+            ] {
+                assert!(o.stderr.contains(part), "{part}: {}", o.stderr);
+            }
+        }
+        let after = e.ok(&[kind, "get", name, project]).await.stdout;
+        assert_eq!(after, before);
+        let o = e.ok(&[&untyped[..], &[project]].concat()).await;
+        assert_eq!(o.stderr, "");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// Runs the binary in `e`'s directory against `api`, with every `TORNGAT_*` variable set (`var`
 /// replacing one) and `stdin` on its standard input.
 async fn exec_with(

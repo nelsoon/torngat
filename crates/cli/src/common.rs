@@ -230,6 +230,9 @@ pub(crate) async fn crud(c: &Client, kind: &Kind, cli: &Cli, cmd: &Crud) -> Resu
         }
         Crud::Delete(a) => {
             let path = kind.item_path(project, &a.name)?;
+            if kind.project && !cli.project_typed {
+                say_of_variable("deleting", &path);
+            }
             answer(&c.request("DELETE", &path, None).await?);
         }
     }
