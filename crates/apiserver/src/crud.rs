@@ -53,14 +53,17 @@ fn retry_delay(failed: usize, jitter: u64) -> Duration {
 }
 
 /// Waits, with jitter, before a compare-and-swap that lost to another writer is tried again.
-/// `failed` counts the failures so far (1 after the first). The jitter is std's per-instance
-/// random hash seed: no dependency for it.
+/// `failed` counts the failures so far (1 after the first).
 pub(crate) async fn retry_wait(failed: usize) {
+    tokio::time::sleep(retry_delay(failed, jitter())).await;
+}
+
+/// A random number, to spread what would happen at one moment: std's per-instance random hash seed,
+/// no dependency for it.
+pub(crate) fn jitter() -> u64 {
     use std::hash::{BuildHasher, Hasher};
-    let jitter = std::collections::hash_map::RandomState::new()
-        .build_hasher()
-        .finish();
-    tokio::time::sleep(retry_delay(failed, jitter)).await;
+    let seed = std::collections::hash_map::RandomState::new();
+    seed.build_hasher().finish()
 }
 /// Objects can be large; a scan holds one page at a time.
 const SCAN_PAGE: usize = 100;

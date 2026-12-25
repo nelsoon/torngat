@@ -5,6 +5,7 @@ use torngat_oidc::testing::{Answer as Sends, DISCOVERY, Double};
 use torngat_oidc::{ProviderKeys, Record, Unverified};
 use torngat_store::Operation;
 
+mod console;
 mod exchange;
 mod session;
 

@@ -13,7 +13,7 @@ use std::time::Duration;
 use axum::extract::rejection::QueryRejection;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
 use axum::extract::ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade, close_code};
-use axum::extract::{Path, Query, State};
+use axum::extract::{Extension, Path, Query, State};
 use axum::http::header;
 use axum::response::IntoResponse;
 use futures_util::{SinkExt, StreamExt};
@@ -22,6 +22,8 @@ use torngat_api::Name;
 use uuid::Uuid;
 
 use crate::answer::Stream;
+use crate::auth::Authorized;
+use crate::crud::jitter;
 use crate::handlers::load_instance;
 use crate::{ApiError, AppState};
 
@@ -80,11 +82,15 @@ pub struct Consoles {
 
 type Ended = dyn Fn(&'static str) + Send + Sync;
 
-/// How long a session's close frame and one send to its client may take.
+/// The times of a session: how long its close frame and one send to its client may take, how often its
+/// caller is checked again ([`CHECK_EVERY`]), and how long it stays open while that has no answer
+/// ([`UNCHECKED_AT_MOST`]).
 #[derive(Clone, Copy)]
 struct Within {
     close: Duration,
     send: Duration,
+    check: Duration,
+    unchecked: Duration,
 }
 
 impl std::fmt::Debug for Consoles {
@@ -108,6 +114,8 @@ impl Consoles {
             within: Within {
                 close: CLOSE_WITHIN,
                 send: SEND_WITHIN,
+                check: CHECK_EVERY,
+                unchecked: UNCHECKED_AT_MOST,
             },
             ended: None,
         }
@@ -126,6 +134,14 @@ impl Consoles {
     #[must_use]
     pub fn with_send_within(mut self, send_within: Duration) -> Self {
         self.within.send = send_within;
+        self
+    }
+
+    /// For tests: how often a session's caller is checked again ([`CHECK_EVERY`] by default), and how
+    /// long one stays open while that has no answer ([`UNCHECKED_AT_MOST`]).
+    #[cfg(test)]
+    pub(crate) fn with_checks(mut self, every: Duration, unchecked: Duration) -> Self {
+        (self.within.check, self.within.unchecked) = (every, unchecked);
         self
     }
 
@@ -235,10 +251,12 @@ pub struct SessionQuery {
 /// the client are typed on the console, binary messages to it are what the guest writes.
 pub async fn console_session(
     State(st): State<AppState>,
+    Extension(by): Extension<Authorized>,
     Path((org, project, instance)): Path<(String, String, String)>,
     q: Result<Query<SessionQuery>, QueryRejection>,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Stream, ApiError> {
+    let let_in = tokio::time::Instant::now();
     let Query(q) = q.map_err(|e| ApiError::InvalidArgument(e.body_text()))?;
     let ws = ws.map_err(|e| ApiError::InvalidArgument(e.body_text()))?;
     let (node, uid) = placed(&st, &org, &project, &instance).await?;
@@ -256,10 +274,10 @@ pub async fn console_session(
         .on_upgrade(move |socket| async move {
             let started = tokio::time::Instant::now();
             let since = started.into_std();
-            let (end, typed, shown) = relay(socket, session, q.mode, st.consoles.within, || {
-                leads(&st, since)
-            })
-            .await;
+            let within = st.consoles.within;
+            let refused = refused(&by, let_in, within);
+            let leads = || leads(&st, since);
+            let (end, typed, shown) = relay(socket, session, q.mode, within, leads, refused).await;
             // What was typed is never logged: only how much.
             tracing::info!(
                 instance = %what, mode = ?q.mode, seconds = started.elapsed().as_secs(),
@@ -274,6 +292,28 @@ pub async fn console_session(
 
 /// How often a session looks whether its controller still leads.
 pub const LEADS_EVERY: Duration = Duration::from_millis(500);
+
+/// How often, at least, a session's caller is checked again as at its opening: their credential, then
+/// the permission. Each wait is up to a quarter shorter, by chance, so that sessions opened together
+/// are not all checked together.
+const CHECK_EVERY: Duration = Duration::from_secs(60);
+
+/// How long a session stays open from its caller's last good check on, while the store does not answer
+/// whether they still may use the console: a change of leader must not end every console there is.
+const UNCHECKED_AT_MOST: Duration = Duration::from_secs(5 * 60);
+
+/// Why a session ends when what it was opened with is no good any more, sent with close code 1008
+/// (policy), as [`NOT_ALLOWED`].
+pub(crate) const SIGNED_OUT: &str =
+    "your session has ended, or your key was removed: sign in again";
+
+/// Why a session ends when its caller may not use the console any more, or when that cannot be decided
+/// and waiting would not help.
+pub(crate) const NOT_ALLOWED: &str = "you may no longer use this console: open it again to see why";
+
+/// Why a session ends after [`UNCHECKED_AT_MOST`], sent with close code 1013 (try again later).
+pub(crate) const NOT_CHECKED: &str =
+    "whether you may still use this console could not be checked: open it again later";
 
 /// Why a session ends when the node closed its side.
 const BY_THE_NODE: &str = "closed by the node";
@@ -361,9 +401,39 @@ impl Budget {
     }
 }
 
+/// Ends when the caller `by`, let in at `let_in`, may not use the console any more, with why: at the end
+/// of what they signed in with, or at the first check that does not let them on. A check that the store
+/// does not answer is made again, until `within.unchecked` after the last good one began; one that has
+/// no answer for another reason lets nobody on.
+async fn refused(by: &Authorized, let_in: tokio::time::Instant, within: Within) -> &'static str {
+    let checks = async {
+        let mut held = let_in;
+        loop {
+            let shorter = within.check.mul_f64(jitter() as f64 / u64::MAX as f64) / 4;
+            let check = async {
+                tokio::time::sleep(within.check - shorter).await;
+                (tokio::time::Instant::now(), by.still().await)
+            };
+            match tokio::time::timeout_at(held + within.unchecked, check).await {
+                Ok((began, Ok(()))) => held = began,
+                Ok((_, Err(e))) if e.is_unanswered() => {}
+                Ok((_, Err(ApiError::Unauthenticated | ApiError::SessionEnded))) => {
+                    return SIGNED_OUT;
+                }
+                Ok((_, Err(_))) => return NOT_ALLOWED,
+                Err(_) => return NOT_CHECKED,
+            }
+        }
+    };
+    tokio::select! {
+        why = checks => why,
+        () = by.signed_in_until() => SIGNED_OUT,
+    }
+}
+
 /// Passes messages each way on its own until either end closes, the client is idle or does not read
-/// a send within `send_within` ([`SEND_WITHIN`] by default), or `leads` says no more (looked at
-/// every [`LEADS_EVERY`]), then drops the session (the node's side closes) and closes the socket
+/// a send within `send_within` ([`SEND_WITHIN`] by default), `leads` says no more (looked at
+/// every [`LEADS_EVERY`]), or `refused` ends ([`refused`]), then drops the session (the node's side closes) and closes the socket
 /// with why, within [`CLOSE_WITHIN`]; returns why and the bytes typed and shown. A session that
 /// ends because this controller no longer leads, or whose node closed it and this controller no
 /// longer leads within [`NODE_CLOSE_SETTLE`] (the node ends its sessions with its controller
@@ -376,8 +446,10 @@ async fn relay(
     Within {
         close: close_within,
         send: send_within,
+        ..
     }: Within,
     leads: impl Fn() -> bool,
+    refused: impl Future<Output = &'static str>,
 ) -> (&'static str, usize, usize) {
     let (mut sink, mut stream) = socket.split();
     let Session { input, mut output } = session;
@@ -431,10 +503,13 @@ async fn relay(
         e = from_client => e,
         e = to_client => e,
         e = lost => e,
+        e = refused => e,
     };
     let (end, code) = match end {
         BY_THE_NODE if !lost_within(&leads, NODE_CLOSE_SETTLE).await => (end, close_code::NORMAL),
         BY_THE_NODE | NO_LONGER_LEADS => (NO_LONGER_LEADS, close_code::RESTART),
+        SIGNED_OUT | NOT_ALLOWED => (end, close_code::POLICY),
+        NOT_CHECKED => (end, close_code::AGAIN),
         _ => (end, close_code::NORMAL),
     };
     // The node's side is released first, whatever the client does with the close.

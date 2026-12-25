@@ -140,6 +140,9 @@ pub enum ApiError {
     /// `Retry-After` as [`ApiError::NoLeader`].
     #[error("a sign-in cannot be checked now: retry")]
     SignInUnchecked,
+    /// The same answer, where the store answered and what it holds of the organization cannot be read.
+    #[error("a sign-in cannot be checked now: retry")]
+    SignInUnreadable,
     /// The caller's session, whose secret held, is over: its time, or the settings of the provider it was
     /// made by. `401`: a new sign-in gives another.
     #[error("this session has ended: sign in again")]
@@ -231,6 +234,9 @@ pub enum ApiError {
     /// `503` with `Retry-After`. Never an allow.
     #[error("the permission this request needs cannot be checked now: retry")]
     PermissionUnchecked,
+    /// The same answer, where the store did not answer in time, or no place to read was free.
+    #[error("the permission this request needs cannot be checked now: retry")]
+    PermissionUnread,
     /// As [`ApiError::PermissionUnchecked`], because of the organization's deny rules: one of them
     /// cannot be read, or there are too many. Told to who belongs to the organization, so that who
     /// may repair them knows; it lasts until they are.
@@ -331,10 +337,12 @@ impl ApiError {
             | ApiError::NotCaughtUp
             | ApiError::KeyUnchecked
             | ApiError::SignInUnchecked
+            | ApiError::SignInUnreadable
             | ApiError::SignInBusy
             | ApiError::SessionNotEnded
             | ApiError::SignInRefusedForNow
             | ApiError::PermissionUnchecked
+            | ApiError::PermissionUnread
             | ApiError::DenyRulesUnreadable
             | ApiError::NotCleared(_) => (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE"),
             ApiError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL"),
@@ -349,15 +357,29 @@ impl ApiError {
                 | ApiError::NotCaughtUp
                 | ApiError::KeyUnchecked
                 | ApiError::SignInUnchecked
+                | ApiError::SignInUnreadable
                 | ApiError::SignInBusy
                 | ApiError::SessionNotEnded
                 | ApiError::SignInRefusedForNow
                 | ApiError::PermissionUnchecked
+                | ApiError::PermissionUnread
                 | ApiError::DenyRulesUnreadable
                 | ApiError::NotCleared(_)
                 | ApiError::TooManyInFlight
                 | ApiError::PrincipalInFlight
                 | ApiError::ApiBusy
+        )
+    }
+
+    /// Whether a caller may do something was not told because the store did not answer, or was not
+    /// asked for want of a place: asking again later helps, and nothing says that they may not.
+    pub(crate) fn is_unanswered(&self) -> bool {
+        matches!(
+            self,
+            ApiError::Unavailable
+                | ApiError::KeyUnchecked
+                | ApiError::SignInUnchecked
+                | ApiError::PermissionUnread
         )
     }
 

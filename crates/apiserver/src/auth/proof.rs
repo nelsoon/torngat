@@ -303,7 +303,7 @@ impl Authorized {
         on: &Scope,
     ) -> Result<(), ApiError> {
         match self.also_as_decided(permission, on).await {
-            Err(ApiError::PermissionUnchecked) => {
+            Err(ApiError::PermissionUnchecked | ApiError::PermissionUnread) => {
                 self.decide_again().await?;
                 self.also(permission, on).await
             }
@@ -385,6 +385,23 @@ impl Authorized {
             return ApiError::Unavailable;
         }
         e
+    }
+
+    /// Whether the caller still may do what they were let in for, asked from the check of their
+    /// credential on: for what goes on after the request's answer. No refusal is counted.
+    pub(crate) async fn still(&self) -> Result<(), ApiError> {
+        self.decide_now().await
+    }
+
+    /// Ends when the time of what the caller signed in with does: never, for a key.
+    pub(crate) async fn signed_in_until(&self) {
+        let Principal::User(person) = &self.caller.principal else {
+            return std::future::pending().await;
+        };
+        // Looked at again after each wait, as a clock can be set.
+        while let Ok(left) = Duration::try_from(person.until - crate::handlers::now()) {
+            tokio::time::sleep(left).await;
+        }
     }
 
     async fn decide_now(&self) -> Result<(), ApiError> {

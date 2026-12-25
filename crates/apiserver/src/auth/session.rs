@@ -70,7 +70,10 @@ impl Sent {
         let mut next = || values.next().flatten();
 
         let there = next().map(|v| read_state(&of, &v)).transpose();
-        let there = there.map_err(|_| self.unread("its state cannot be read"))?;
+        let there = there.map_err(|_| {
+            self.unread("its state cannot be read");
+            ApiError::SignInUnreadable
+        })?;
         let owner = there.filter(|s| !matches!(s.state, Life::Gone(_)));
         let found = next();
         let revision = found.as_ref().map(|v| v.revision);
