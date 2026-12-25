@@ -461,10 +461,10 @@ async fn refused(by: &Authorized, let_in: tokio::time::Instant, within: Within) 
 /// a send within `send_within` ([`SEND_WITHIN`] by default), `leads` says no more (looked at
 /// every [`LEADS_EVERY`]), or `refused` ends ([`refused`]), then drops the session (the node's side
 /// closes) and closes the socket with why, within [`CLOSE_WITHIN`]; returns why and the bytes typed
-/// and shown. A session that ends because this controller no longer leads, or whose node closed it and this controller no
-/// longer leads within [`NODE_CLOSE_SETTLE`] (the node ends its sessions with its controller
-/// session, as at a leader change), is closed with code 1012 and [`NO_LONGER_LEADS`]: the client
-/// opens it again, at the new leader.
+/// and shown. A session that ends because this controller no longer leads, or whose node closed it
+/// and this controller no longer leads within [`NODE_CLOSE_SETTLE`] (the node ends its sessions with
+/// its controller session, as at a leader change), is closed with code 1012 and
+/// [`NO_LONGER_LEADS`]: the client opens it again, at the new leader.
 async fn relay(
     socket: WebSocket,
     session: Session,
