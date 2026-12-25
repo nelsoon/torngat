@@ -571,53 +571,71 @@ async fn only_the_customers_network_listener_reads_a_token() {
     s.end().await;
 }
 
-/// #553: a side reads no token for an organization that the other serves, whatever is recorded there:
-/// it answers as to a caller without a credential, and as of a name nobody made, reads no provider
-/// and fetches no keys. The operators' side has nothing to check a token with today; it is held to the
-/// same when given it.
+/// #553: a side reads no token for an organization that the other serves, whatever is recorded there: it
+/// answers as to a caller without a credential, and as of an organization of its own side that nobody
+/// made, reads nothing of the other's and fetches no keys. The operators' side has nothing to check a
+/// token with today; it is held to the same when given it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_side_reads_no_token_for_an_organization_of_the_other() {
     use crate::routes::Side;
-    let s = SignedIn::without_keys().await;
-    let system = Name::new("system").unwrap();
-    let system = Scope::Organization { org: system };
-    let record = s.record(&system, IDP);
-    s.e.put("iam/orgs/system/providers/idp", record).await;
+    let s = SignedIn::new().await;
     let ann = s.token("ann");
+    let fetched = s.idp.requests();
     let of = |side, tokens| {
         let state = testing::given_to(side, s.e.st.clone());
         crate::gated(Some(side), state, Arc::new(Roles::default()), tokens)
     };
-    let ask = async |app: &axum::Router, org: &str, token: bool| {
-        let mut req = request("GET", &format!("/v1/orgs/{org}/whoami"), &ann, json!(null));
-        if !token {
-            req.headers_mut().remove(header::AUTHORIZATION);
+    let ask = async |app: &axum::Router, org: &str, tokens: bool| {
+        let mut answers = Vec::new();
+        let whoami = request("GET", WHOAMI, &ann, json!(null));
+        for mut req in [exchange(&ann), whoami] {
+            let uri = req.uri().path().replace("acme", org);
+            *req.uri_mut() = uri.parse().unwrap();
+            if !tokens {
+                req.headers_mut().remove(header::AUTHORIZATION);
+            }
+            let (head, body) = app.clone().oneshot(req).await.unwrap().into_parts();
+            let body = to_bytes(body, usize::MAX).await.unwrap();
+            assert_eq!(head.status, 401, "{uri}: {body:?}");
+            answers.push((format!("{:?}", head.headers), body));
         }
-        let (head, body) = app.clone().oneshot(req).await.unwrap().into_parts();
-        let body = to_bytes(body, usize::MAX).await.unwrap();
-        (head.status.as_u16(), format!("{:?}", head.headers), body)
+        answers
     };
-    for (side, other_s) in [(Side::Tenant, "system"), (Side::Platform, "acme")] {
+    let reads = |side| of(side, Some(SignIn::new(s.keys.clone())));
+    // Each side's answer of one of its own that nobody made: the operators' side has one name.
+    let customers = ask(&reads(Side::Tenant), "none", true).await;
+    let operators = ask(&reads(Side::Platform), "system", true).await;
+    let made = crate::ensure_platform_organization(&s.e.store).await;
+    made.unwrap();
+    let system = Name::new("system").unwrap();
+    let record = s.record(&Scope::Organization { org: system }, IDP);
+    s.e.put("iam/orgs/system/providers/idp", record).await;
+    let mut told = Vec::new();
+    for (side, other_s, not_made) in [
+        (Side::Tenant, "system", customers),
+        (Side::Platform, "acme", operators),
+    ] {
         let tokens = SignIn::new(s.keys.clone());
         let app = of(side, Some(tokens.clone()));
         let answer = ask(&app, other_s, true).await;
-        assert_eq!(answer.0, 401, "{side:?}");
         assert_eq!(answer, ask(&app, other_s, false).await, "{side:?}");
-        assert_eq!(
-            tokens.kept(),
-            0,
-            "{side:?}: the providers of {other_s} were read"
-        );
-        assert_eq!(answer, ask(&app, "none", true).await, "{side:?}");
+        assert_eq!(answer, not_made, "{side:?}");
+        let kept = tokens.kept();
+        assert_eq!(kept, 0, "{side:?}: {other_s}'s providers were read");
+        told.push((app, other_s, answer));
     }
     // As the operators' listeners are today, in the organization that they serve.
     let app = of(Side::Platform, None);
     let answer = ask(&app, "system", true).await;
-    assert_eq!(answer.0, 401);
     assert_eq!(answer, ask(&app, "system", false).await);
+    told.push((app, "system", answer));
     s.keys.settled().await;
-    assert_eq!(s.idp.requests(), Vec::<String>::new());
-    s.end().await;
+    assert_eq!(s.idp.requests(), fetched);
+    // Whoever reads now is told to try again.
+    s.e.store.shutdown().await.unwrap();
+    for (app, org, answer) in told {
+        assert_eq!(ask(&app, org, true).await, answer, "{org}");
+    }
 }
 
 /// N1: a connection that proved a key is judged by the key, whatever token is beside it.

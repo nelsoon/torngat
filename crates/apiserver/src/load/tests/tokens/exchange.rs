@@ -937,6 +937,10 @@ async fn off_the_leader_a_bearer_is_told_to_come_again() {
             assert_eq!(send(without).await.status(), 401);
             let other = request("GET", WHOAMI, "x", json!(null));
             assert_eq!(send(other).await.status(), 401);
+            // Nor is one told so of an organization that the operators' side serves (#553).
+            let mut system = exchange(&s.token("ann"));
+            *system.uri_mut() = "/v1/orgs/system/sessions".parse().unwrap();
+            assert_eq!(send(system).await.status(), 401);
         }
     }
     assert!(s.rows().await.is_empty());
