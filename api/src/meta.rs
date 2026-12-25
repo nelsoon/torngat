@@ -8,19 +8,21 @@ use uuid::Uuid;
 
 use crate::name::{Name, Scope};
 
-/// Opaque concurrency token. Changes on every write; an update carrying a stale etag is rejected
-/// (AIP-154). Clients must treat it as opaque: send it back as it was read, quotes included, and
-/// never build, parse or compare one. The server alone makes and reads it: a versioned revision
-/// token of the cluster, in quotes. An etag of another cluster (one restored since), and the
-/// plain number etags were before the token, are refused as stale.
+/// Changes on every write: an update carrying a stale etag is rejected (AIP-154). Opaque: send it
+/// back as it was read, quotes included, and never build, parse or compare one.
+///
+/// The server alone makes and reads it: a versioned revision token of the cluster, in quotes. An
+/// etag of another cluster (one restored since), and the plain number etags were before the token,
+/// are refused as stale.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(transparent)]
 pub struct Etag(pub String);
 
-/// Identifies the shard ("cell") of a region that owns a resource. Present from day one so cells
-/// can be introduced later without rewriting resource identity; a region with a single cell uses
-/// [`Cell::DEFAULT`].
+/// Identifies the shard ("cell") of a region that owns a resource.
+///
+/// Present from day one so cells can be introduced later without rewriting resource identity; a
+/// region with a single cell uses [`Cell::DEFAULT`].
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(transparent)]
@@ -39,8 +41,8 @@ impl Cell {
     }
 }
 
-/// Metadata common to all objects. Fields marked *server-set* are filled by the platform:
-/// they are refused at a create, and at an update when they are not what the object has.
+/// Every object's metadata. What is *server-set* is filled by the platform: it is refused at a create,
+/// and at an update when it is not what the object has.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ObjectMeta {
@@ -54,6 +56,8 @@ pub struct ObjectMeta {
     pub cell: Option<Cell>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
+    /// Server-set. Incremented on every change to `spec`, not of `status`.
+    ///
     /// Server-set. Incremented on every change to `spec` (not `status`), so controllers can tell
     /// whether they have observed the latest desired state.
     #[serde(default)]
@@ -77,7 +81,9 @@ pub struct ObjectMeta {
         with = "time::serde::rfc3339::option"
     )]
     pub update_time: Option<OffsetDateTime>,
-    /// Server-set. Present while a delete is in progress (finalizers pending).
+    /// Server-set. Present while a delete is in progress.
+    ///
+    /// Finalizers are pending.
     #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,

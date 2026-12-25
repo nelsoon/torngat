@@ -109,8 +109,8 @@ pub struct IdentityProviderSpec {
     /// The top-level claim that lists a person's groups; empty: no groups are read.
     #[serde(default = "default_groups_claim")]
     pub groups_claim: String,
-    /// Whether the provider names groups by a name that another group can have later, not by an id.
-    /// For those who grant access to a group: nothing is decided by it.
+    /// Set when the provider sends names of groups, not ids: a name can be another group's later. A
+    /// note for whoever grants access to a group: the platform decides nothing by it.
     #[serde(default)]
     pub groups_are_names: bool,
     /// One certificate (PEM), the only authority trusted when the provider's keys are fetched, in
@@ -126,8 +126,8 @@ pub struct IdentityProviderSpec {
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub tokens_not_before: Option<OffsetDateTime>,
     /// Every token of the provider is refused, and nothing is fetched. Each change of it throws
-    /// away the keys held. Changed by [`DisableIdentityProvider`] and [`EnableIdentityProvider`]
-    /// alone, never by a change of the spec.
+    /// away the keys held. Changed by the calls `:disable` and `:enable` alone, never by a change of
+    /// the spec.
     #[serde(default)]
     pub disabled: bool,
     /// Another number throws away the keys held, and they are fetched again.
@@ -239,28 +239,32 @@ impl IdentityProviderSpec {
     }
 }
 
-/// The body of `POST .../identityProviders/{provider}:disable`, the emergency stop; none is `{}`. It
-/// changes `disabled` and nothing else, and names no version, so that no other change holds it back:
-/// the server tries it again when one comes between, a bounded number of times, then answers
+/// The emergency stop of an identity provider: every token of it is refused from then on. It changes
+/// `disabled` and nothing else, and names no version, so that no other change holds it back.
+///
+/// The body of `POST .../identityProviders/{provider}:disable`; none is `{}`. The server tries it again when one comes between, a bounded number of times, then answers
 /// `ABORTED`. While no controller leads, or the store does not answer, it is not made, or not known to
 /// be: send it again.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DisableIdentityProvider {
-    /// The caller knows that they may lock themselves out. Taken and not asked for yet, as nobody
-    /// signs in through a provider yet.
+    /// The caller knows that they may lock themselves out. The server does not ask for it yet.
+    ///
+    /// Nobody signs in through a provider yet.
     #[serde(default)]
     pub acknowledge_lock_out: bool,
 }
 
+/// Ends the stop of an identity provider: its tokens are accepted again.
+///
 /// The body of `POST .../identityProviders/{provider}:enable`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct EnableIdentityProvider {
-    /// `metadata.etag` as the provider was read. Without it the request is refused: one that comes
-    /// late must not undo a stop made since.
+    /// The provider's `metadata.etag` as it was read. Without it the request is refused: one that
+    /// comes late must not undo a stop made since.
     #[serde(default)]
     pub etag: Option<Etag>,
 }

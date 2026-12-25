@@ -184,31 +184,28 @@ pub fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
     T::deserialize(d).map(Some)
 }
 
-/// Where a role is granted. Not a [`crate::Scope`], which says where a resource lives: nothing
+/// Where a role is granted.
+///
+/// Not a [`crate::Scope`], which says where a resource lives: nothing
 /// lives in a folder, but a role can be granted on one.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(rename = "GrantNode"))]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Node {
-    /// Braces, as serde lets a variant without them take any field.
+    // Braces, as serde lets a variant without them take any field.
     Platform {},
-    Organization {
-        org: Name,
-    },
-    Folder {
-        org: Name,
-        folder: Name,
-    },
-    Project {
-        org: Name,
-        project: Name,
-    },
+    Organization { org: Name },
+    Folder { org: Name, folder: Name },
+    Project { org: Name, project: Name },
 }
 
+/// What a role can be granted on.
+///
 /// The kind of a [`Node`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[cfg_attr(feature = "schema", schemars(rename = "GrantNodeKind"))]
 #[serde(rename_all = "snake_case")]
 pub enum NodeKind {
     Platform,
@@ -250,8 +247,10 @@ impl fmt::Display for Node {
     }
 }
 
-/// Who a role is granted to. A kind that is not known is refused: a stored binding with one does not
-/// decode, and gives nothing.
+/// Who a role is granted to.
+///
+/// A kind that is not known is refused: a stored binding with one does not decode, and gives
+/// nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -269,8 +268,8 @@ pub enum Principal {
 pub struct Identity {
     /// The provider's name when the role was granted. Shown, and never used to decide.
     pub provider: Name,
-    /// Server-set, and refused in a request: the uid of the provider's record. A provider deleted
-    /// and made again under its name is another one, and gets none of the first one's roles.
+    /// Set by the server, and refused in a request: the provider's uid. A provider deleted and made
+    /// again under its name is another one, and gets none of the first one's roles.
     #[cfg_attr(feature = "schema", schemars(with = "Uuid"))]
     #[serde(
         default,
@@ -293,8 +292,8 @@ pub struct AccountRef {
     pub owner: AccountOwner,
     /// The account's name when the role was granted. Shown, and never used to decide.
     pub account: Name,
-    /// Server-set, and refused in a request: the account's uid. An account deleted and made again
-    /// under its name is another one, and gets none of the first one's roles.
+    /// Set by the server, and refused in a request: the account's uid. An account deleted and made
+    /// again under its name is another one, and gets none of the first one's roles.
     #[cfg_attr(feature = "schema", schemars(with = "Uuid"))]
     #[serde(
         default,
@@ -310,15 +309,10 @@ pub struct AccountRef {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AccountOwner {
-    /// Braces, as serde lets a variant without them take any field.
+    // Braces, as serde lets a variant without them take any field.
     Platform {},
-    Organization {
-        org: Name,
-    },
-    Project {
-        org: Name,
-        project: Name,
-    },
+    Organization { org: Name },
+    Project { org: Name, project: Name },
 }
 
 impl AccountOwner {
@@ -356,8 +350,10 @@ impl AccountOwner {
     }
 }
 
-/// What a role binding says, in an answer. In a request it is [`NewRoleBindingSpec`], which has the
-/// same fields and takes no other.
+/// The role that a role binding gives, and who has it.
+///
+/// In an answer. In a request it is [`NewRoleBindingSpec`], which has the same fields and takes no
+/// other.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RoleBindingSpec {
@@ -381,8 +377,9 @@ pub struct RoleBindingSpec {
     pub principal: Principal,
 }
 
-/// What a request asks of a role binding. A field that is not known is refused, not left out: a
-/// misspelt `role_owner` would ask for the predefined role of the name, and one of a later release
+/// The role that a role binding is to give, and to whom.
+///
+/// A field that is not known is refused, not left out: a misspelt `role_owner` would ask for the predefined role of the name, and one of a later release
 /// could narrow what the binding gives.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -397,9 +394,8 @@ pub struct NewRoleBindingSpec {
         deserialize_with = "present"
     )]
     pub role_owner: Option<RoleOwner>,
-    /// Server-set, and refused in a request: the uid of a custom role, absent for a predefined one.
-    /// A role deleted and made again under its name is another one, and gets none of the first
-    /// one's bindings.
+    /// Set by the server, and refused in a request: the uid of a custom role. A role deleted and
+    /// made again under its name is another one, and gets none of the first one's bindings.
     #[cfg_attr(feature = "schema", schemars(with = "Uuid"))]
     #[serde(
         default,
@@ -416,7 +412,7 @@ pub fn valid_principal_id(id: &str) -> bool {
     (1..=MAX_PRINCIPAL_ID_LEN).contains(&id.len()) && !id.contains(crate::is_hidden)
 }
 
-/// Body of a `POST` on a node's `roleBindings`.
+/// The body that makes a role binding.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -482,17 +478,21 @@ pub enum Origin {
     Other,
 }
 
-/// What the server says of a role binding. All of it is server-set. Of one that cannot be read
-/// ([`NotApplied::Unreadable`]) there is only the id, which revokes it, and the node it is on.
+/// What the server says of a role binding: of one that cannot be read, only its id and where it is.
+///
+/// The id revokes such a one ([`NotApplied::Unreadable`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RoleBindingMeta {
-    /// The binding's id, in paths too. Never used again. A UUID in every binding that the server
-    /// makes; of one that cannot be read, whatever is in its place, which revokes it all the same.
+    /// The binding's id, in paths too. Never used again.
+    ///
+    /// A UUID in every binding that the server makes; of one that cannot be read, whatever is in its
+    /// place, which revokes it all the same.
     pub uid: String,
     pub node: Node,
-    /// The uid the node had when the role was granted: a node deleted and made again under its
-    /// name is another one, where the binding gives nothing. Absent on the platform.
+    /// The uid that the organization, folder or project had when the role was granted: one deleted
+    /// and made again under its name is another one, where the binding gives nothing. Absent on the
+    /// platform.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_uid: Option<Uuid>,
     #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
@@ -502,8 +502,9 @@ pub struct RoleBindingMeta {
         with = "time::serde::rfc3339::option"
     )]
     pub create_time: Option<OffsetDateTime>,
-    /// Who granted the role, as the server's log names them; `platform` when it was the platform's
-    /// operators, whose administrator keys are not named.
+    /// Who granted the role; `platform` when it was whoever runs the platform.
+    ///
+    /// As the server's log names them, but for the administrator keys, which are not named.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_by: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -541,7 +542,9 @@ pub enum NotApplied {
     Other,
 }
 
-/// Computed when a role binding is read, never stored.
+/// Whether a role binding gives its role now.
+///
+/// Computed when it is read, never stored.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RoleBindingStatus {
@@ -553,9 +556,11 @@ pub struct RoleBindingStatus {
     pub reason: Option<NotApplied>,
 }
 
-/// One role, given to one user, group or service account on one node, as an answer shows it. Not an
-/// [`crate::Object`]: it has no name, no labels, and can sit on a folder. A field of a later release
-/// is passed over, but for one in `node` or in `principal`, which are what requests name too.
+/// One role, given in one place to one user, one group or one service account.
+///
+/// As an answer shows it. Not an [`crate::Object`]: it has no name, no labels, and can sit on a
+/// folder. A field of a later release is passed over, but for one in `node` or in `principal`, which
+/// are what requests name too.
 ///
 /// A role binding only ever gives: none denies anything or narrows another. So one that cannot be
 /// read gives nothing, and is shown without its `spec`, to be revoked by its id. What denies is
@@ -571,17 +576,17 @@ pub struct RoleBinding {
     pub status: RoleBindingStatus,
 }
 
-/// Answer to `GET .../policy`: the role bindings that count on a node.
+/// The role bindings that count in one place: those made there, and those made above it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Policy {
     pub node: Node,
-    /// Changes with every change of the node's own bindings, and not with what `status` says of them:
+    /// Changes with every change of the bindings made there, and not with what `status` says of them:
     /// one stops applying under the same etag when its provider is disabled.
     pub etag: Etag,
-    /// The node's own and those of the nodes above it, each with the node it is on.
+    /// Each says in its `metadata` where it was made.
     pub bindings: Vec<RoleBinding>,
-    /// There is a node above whose bindings the caller may not list, whether it has any or not.
+    /// There is a place above whose bindings the caller may not list, whether it has any or not.
     pub inherited_hidden: bool,
 }
 
@@ -602,7 +607,7 @@ pub enum RoleError {
     PermissionName,
 }
 
-/// Body of a `POST` that makes a custom role. Its name and its owner are in the address.
+/// The body that makes a custom role. Its name and its owner are in the address.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -623,9 +628,11 @@ impl CreateRoleRequest {
     }
 }
 
-/// Body of a `PATCH` of a custom role. What is left out stays as it is; `null` is refused, so that it
-/// is taken neither for that nor for an empty value. The other fields of a [`Role`] may be sent as
-/// the role has them: they change nothing, and refuse the change if they are not.
+/// The body that changes a custom role. What is left out stays as it is; `null` is refused. The other
+/// fields of a role may be sent as the role has them: they change nothing, and refuse the change if
+/// they are not.
+///
+/// So `null` is taken neither for a field left out nor for an empty value.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -720,13 +727,15 @@ pub struct Role {
     pub etag: Option<Etag>,
     pub title: String,
     pub description: String,
-    /// The kinds of node it can be granted on.
+    /// What it can be granted on.
     pub granted_on: Vec<NodeKind>,
     /// The names of the permissions it holds (`compute.instances.get`), sorted.
     pub permissions: Vec<String>,
-    /// Permissions it was stored with that give nothing on this server: it does not know them (a
-    /// later release's), or only predefined roles may hold them by now. None is a typing mistake:
-    /// those are refused when a role is made or changed.
+    /// Permissions it was made with that give nothing now: the server does not know them, or only
+    /// predefined roles may hold them.
+    ///
+    /// Those not known are a later release's. None is a typing mistake: those are refused when a role
+    /// is made or changed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inactive_permissions: Vec<String>,
     #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
@@ -761,25 +770,32 @@ pub struct Role {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PermissionDenied {
-    /// The custom roles that do, of the organization or the platform the node is in, at most
-    /// [`MAX_CUSTOM_ROLES_NAMED`]. Left out for a caller who does not belong to it.
+    /// The custom roles that do, of the organization or of the platform, 16 at most. Left out for a
+    /// caller who does not belong there.
+    ///
+    /// At most [`MAX_CUSTOM_ROLES_NAMED`].
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_roles: Vec<RoleName>,
-    /// The organization's deny rules that refused it, by full name and in their order, at most
-    /// [`MAX_DENY_RULES_NAMED`]: `orgs/acme/denyRules/no-deletes`. Only for a caller whose roles would
-    /// have allowed it; no role would do then, and none is named.
+    /// The organization's deny rules that refused it, by full name and in their order, 4 at most:
+    /// `orgs/acme/denyRules/no-deletes`. Only for a caller whose roles would have allowed it; no role
+    /// would do then, and none is named.
+    ///
+    /// At most [`MAX_DENY_RULES_NAMED`].
     #[serde(default)]
     pub decided_by: Vec<String>,
     /// There are more of them than `custom_roles` names.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub more_roles: bool,
     pub permission: String,
-    /// Why, when it is not for want of a role: [`DENIED_BY_RULE`].
+    /// Why, when it is not for want of a role: `DENIED_BY_RULE`.
+    ///
+    /// [`DENIED_BY_RULE`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
-    /// The node the permission was asked on, as the request named it.
+    /// The platform, organization, folder or project that the permission was asked on, as the
+    /// request named it.
     pub resource: String,
-    /// The predefined roles that hold the permission on that kind of node.
+    /// The predefined roles that hold the permission there.
     pub roles: Vec<RoleName>,
 }
 
@@ -788,7 +804,7 @@ pub const DENIED_BY_RULE: &str = "DENIED_BY_RULE";
 /// Most deny rules that a refusal names.
 pub const MAX_DENY_RULES_NAMED: usize = 4;
 
-/// What the server says of a service account. All of it is server-set.
+/// What the server says of a service account.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ServiceAccountMeta {
@@ -823,13 +839,14 @@ pub struct ServiceAccountSpec {
 }
 
 /// A key of a service account: its holder is the account. Torngat has the fingerprint of the public
-/// key and nothing else of it.
+/// key and nothing else of it. Not in use yet: no server takes such a key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ServiceAccountKey {
     /// The key's name, unique among the account's.
     pub name: Name,
-    /// As [`crate::admin::AdminKeyEntry::fingerprint`].
+    /// The fingerprint of the public key: `torngatk1-sha256:` and the SHA-256 of its
+    /// SubjectPublicKeyInfo (DER), in 64 lowercase hex digits.
     pub fingerprint: String,
     #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
     #[serde(with = "time::serde::rfc3339")]
@@ -844,7 +861,9 @@ pub struct ServiceAccountKey {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ServiceAccountStatus {
-    /// At most [`MAX_ACCOUNT_KEYS`].
+    /// Two at most.
+    ///
+    /// [`MAX_ACCOUNT_KEYS`].
     #[serde(default)]
     pub keys: Vec<ServiceAccountKey>,
     /// What is stored cannot be read: none of its keys works, and only its name, its owner and its
@@ -853,8 +872,9 @@ pub struct ServiceAccountStatus {
     pub unreadable: bool,
 }
 
-/// An identity for a program, granted roles as a person is. Not an [`crate::Object`]: it can belong
-/// to an organization or to the platform.
+/// An identity for a program, granted roles as a person is.
+///
+/// Not an [`crate::Object`]: it can belong to an organization or to the platform.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ServiceAccount {
@@ -866,7 +886,7 @@ pub struct ServiceAccount {
     pub status: ServiceAccountStatus,
 }
 
-/// Body of a `POST` that makes a service account.
+/// The body that makes a service account.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -875,16 +895,19 @@ pub struct CreateServiceAccountRequest {
     pub spec: ServiceAccountSpec,
 }
 
-/// Body of a `POST` that adds a key to a service account. The key is made where it is used: no
-/// certificate and no private key is ever sent.
+/// The body that adds a key to a service account. The key is made where it is used: no
+/// certificate and no private key is ever sent. Not in use yet: no server takes such a key.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CreateServiceAccountKeyRequest {
     pub name: Name,
-    /// As [`crate::admin::AdminKeyEntry::fingerprint`]; the server checks its form.
+    /// The fingerprint of the public key: `torngatk1-sha256:` and the SHA-256 of its
+    /// SubjectPublicKeyInfo (DER), in 64 lowercase hex digits.
     pub fingerprint: String,
-    /// Left out: [`DEFAULT_ACCOUNT_KEY_LIFETIME`] from now.
+    /// 90 days from now if absent, 366 at most.
+    ///
+    /// [`DEFAULT_ACCOUNT_KEY_LIFETIME`], [`MAX_ACCOUNT_KEY_LIFETIME`].
     #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,

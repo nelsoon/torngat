@@ -174,10 +174,13 @@ impl HostNetworkSpec {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct HostNetworkStatus {
+    /// Server-set. The id of the node that `spec.node` names, as it was when the object was made:
+    /// it is on the node of that name only while that one has this id.
+    ///
     /// The unique id of the node `spec.node` names (#181), server-set: copied from that node's
     /// record when the host network is created, kept by every later write of the status, never
-    /// taken from a client. The host network is on that node only while the node's record under that
-    /// name holds this id: without it, or with another, it is on no node.
+    /// taken from a client. The host network is on that node only while the node's record
+    /// under that name holds this id: without it, or with another, it is on no node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_uid: Option<uuid::Uuid>,
     /// The node set it up.
@@ -284,8 +287,9 @@ impl<'de> Deserialize<'de> for Cidr {
     }
 }
 
-/// Whether an address pool reaches outside the operator's networks. Not inferred from the range:
-/// an edge site's external pool may be private addresses.
+/// Whether an address pool reaches outside the platform's networks.
+///
+/// Not inferred from the range: an edge site's external pool may be private addresses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -403,9 +407,12 @@ pub type Network = Object<NetworkSpec, NetworkStatus>;
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum NetworkSpec {
-    /// Its own addresses, on the node only; out through the node's NAT, nothing comes in.
+    /// Addresses of its own. Instances reach the outside through address translation, and nothing
+    /// comes in from there. Two of its instances may be out of each other's reach for now.
+    ///
+    /// Its addresses are on the node only: instances on different nodes do not reach each other.
     Private { cidr: Cidr },
-    /// A provider network that the operator opened to projects.
+    /// A provider network that is open to projects.
     Provider { network: crate::Name },
 }
 

@@ -83,6 +83,8 @@ pub struct OrganizationSpec {
     /// For people: may be empty, may change, is not unique and proves nothing.
     #[serde(default)]
     pub display_name: String,
+    /// First written when the organization is made; its administrators can read and change it.
+    ///
     /// The operator writes it at the create; the organization's administrators can read and change
     /// it.
     #[serde(default)]
@@ -145,7 +147,9 @@ pub enum TenancyPhase {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct OrganizationStatus {
-    /// In every answer; absent where it was not computed, as in the stored object.
+    /// The organization's phase.
+    ///
+    /// Present in every answer, not in the object as it is stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<TenancyPhase>,
 }
@@ -153,7 +157,9 @@ pub struct OrganizationStatus {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct FolderStatus {
-    /// In every answer; absent where it was not computed, as in the stored object.
+    /// The folder's phase.
+    ///
+    /// Present in every answer, not in the object as it is stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<TenancyPhase>,
     /// The folders above it, nearest first; empty when it is directly under the organization. In
@@ -165,7 +171,9 @@ pub struct FolderStatus {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ProjectStatus {
-    /// In every answer; absent where it was not computed, as in the stored object.
+    /// The project's phase.
+    ///
+    /// Present in every answer, not in the object as it is stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub phase: Option<TenancyPhase>,
     /// The folders above it, nearest first; empty when it is directly under the organization. In

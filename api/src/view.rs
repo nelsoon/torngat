@@ -324,6 +324,8 @@ impl<S, St, V: From<St>> From<Object<S, St>> for View<S, V> {
     }
 }
 
+/// An object's metadata. The server sets all of it but the labels.
+///
 /// [`ObjectMeta`] without the cell, which is how the platform is divided.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -571,7 +573,7 @@ impl From<Fill> for FillView {
 pub struct ImageStatusView {
     #[serde(default)]
     pub phase: ImagePhase,
-    /// Size of the file to download, from the server.
+    /// Size of the file to download, as the server of its URL told it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -614,16 +614,17 @@ impl<'de> Deserialize<'de> for Own {";
 }
 
 /// The enums that read a value they do not know, and the values of today. One added to an enum is
-/// added here: the description has it.
+/// added here: the description has it. `unknown`, which stands for such a value,
+/// is not one to expect.
 const OPEN: [(&str, &[&str]); 10] = [
-    ("ComputeState", &["active", "held", "off", "unknown"]),
+    ("ComputeState", &["active", "held", "off"]),
     ("DenyRuleState", &["active", "node_gone", "unreadable"]),
     (
         "HealthState",
-        &["starting", "ready", "error", "removing", "off", "unknown"],
+        &["starting", "ready", "error", "removing", "off"],
     ),
     ("HoldLevel", &["stopped"]),
-    ("ListedKind", &["unknown", "controller"]),
+    ("ListedKind", &["controller"]),
     (
         "NotApplied",
         &[
@@ -640,9 +641,9 @@ const OPEN: [(&str, &[&str]); 10] = [
         ],
     ),
     ("Origin", &["direct", "setup", "setup_code", "recovery"]),
-    ("PlacementFrom", &["node", "role", "health", "unknown"]),
-    ("ReachabilityState", &["online", "offline", "unknown"]),
-    ("SchedulerRunState", &["placing", "paused", "unknown"]),
+    ("PlacementFrom", &["node", "role", "health"]),
+    ("ReachabilityState", &["online", "offline"]),
+    ("SchedulerRunState", &["placing", "paused"]),
 ];
 
 /// E5: an enum that reads a value it does not know is described open, its values in words.
@@ -675,7 +676,7 @@ fn an_open_enum_is_described_open() {
 }
 
 /// E6: a type whose reader refuses a field it does not know says so, and no other. That closes a
-/// few types that are only answered too (`AdminKeyList`, `RoleBinding`, `LevelSettings`): what a
+/// few types that are only answered too (`AdminKeyList`, `LevelSettings`): what a
 /// client is told of an answer is left open where the description is made, not here.
 #[test]
 fn a_strict_reader_is_described_strict() {

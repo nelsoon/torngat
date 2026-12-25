@@ -102,13 +102,17 @@ impl AsRef<str> for Name {
     }
 }
 
-/// Where a resource lives. Identity only: a project's position in the folder tree is an attribute
-/// of the Project resource (used for policy inheritance), not part of its path, so moving a project
-/// between folders never renames the resources inside it.
+/// Where a resource lives. A project's place among its organization's folders is not part of its
+/// path: moving it renames nothing in it.
+///
+/// Identity only: the position in the folder tree is an attribute of the Project resource (used for
+/// policy inheritance).
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Scope {
+    /// The platform's own.
+    ///
     /// Infrastructure owned by the platform operator (nodes, regions, releases).
     Platform,
     /// A tenant organization.

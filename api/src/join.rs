@@ -21,7 +21,9 @@ pub struct CreateJoinTokenRequest {
     /// Only a node with this name may use the token.
     #[serde(default)]
     pub node: Option<Name>,
-    /// Lifetime; defaults to [`DEFAULT_TTL_SECONDS`].
+    /// Lifetime in seconds: 60 to 604800, 86400 if absent.
+    ///
+    /// Defaults to [`DEFAULT_TTL_SECONDS`].
     #[serde(default)]
     pub ttl_seconds: Option<u64>,
     #[serde(default)]
@@ -78,7 +80,9 @@ fn ttl(ttl_seconds: Option<u64>) -> time::Duration {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CreateRenewalTokenRequest {
-    /// Lifetime; defaults to [`DEFAULT_TTL_SECONDS`].
+    /// Lifetime in seconds: 60 to 604800, 86400 if absent.
+    ///
+    /// Defaults to [`DEFAULT_TTL_SECONDS`].
     #[serde(default)]
     pub ttl_seconds: Option<u64>,
 }

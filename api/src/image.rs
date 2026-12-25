@@ -65,8 +65,11 @@ impl Checksum {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ImageSource {
+    /// The `https` address that the image is downloaded from, a public one. Without one, the image is
+    /// uploaded through the API.
+    ///
     /// Downloaded by a node. Only public addresses are reached, unless the operator allows others
-    /// for platform images. Without one, the image is uploaded through the API.
+    /// for platform images.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     pub checksum: Checksum,
@@ -245,16 +248,21 @@ impl ImageFormat {
 pub struct ImageStatus {
     #[serde(default)]
     pub phase: ImagePhase,
-    /// Operator's view; not for tenants. The node that imports the image.
+    /// The node that imports the image.
+    ///
+    /// Operator's view; not for tenants.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<Name>,
-    /// The unique id of the node `node` names (#181), server-set: copied from that node's
-    /// record when the import is given to it, never taken from a client, cleared with `node`. A reference is
-    /// to the node only while its record under that name holds this id: without it, or with
-    /// another, the import is on no node.
+    /// Server-set. The id of `node`, as it was when the import was given to it: the import is on
+    /// the node of that name only while that one has this id.
+    ///
+    /// The unique id of the node `node` names (#181), server-set: copied from that node's record
+    /// when the import is given to it, never taken from a client, cleared with `node`. A
+    /// reference is to the node only while its record under that name holds this id: without it, or
+    /// with another, the import is on no node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_uid: Option<uuid::Uuid>,
-    /// Size of the file to download, from the server.
+    /// Size of the file to download, as the server of its URL told it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_bytes: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -122,7 +122,9 @@ pub struct CatalogVolumeType {
 pub struct CatalogVolumeTypeSpec {
     #[serde(default)]
     pub description: String,
-    /// What each disk of this type may do. Shown whole.
+    /// What each disk of this type may do.
+    ///
+    /// Shown whole.
     #[serde(default, skip_serializing_if = "DiskLimits::is_empty")]
     pub limits: DiskLimits,
 }
@@ -162,7 +164,7 @@ pub struct CatalogNetworkSpec {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CatalogPool {
-    /// Whether its addresses reach outside the operator's networks.
+    /// Whether its addresses reach outside the platform's networks.
     pub scope: PoolScope,
 }
 
