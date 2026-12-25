@@ -40,7 +40,7 @@ mkdir -p "$dir"
 sed -e "s|/run/torngat-formulas\b|$own|g" -e "s|^ExecStart=/usr/bin/torngat-formulas |ExecStart=$program |" "$unit" >"$tmp/unit"
 if [ ${#user[@]} != 0 ]; then
   install -d -m 2750 "$own"
-  sed -i -E '/^(User|Group|PartOf|After|Before|OOMScoreAdjust|CapabilityBoundingSet|AmbientCapabilities|Private[A-Za-z]+|Protect[A-Za-z]+|ProcSubset|ReadOnlyPaths|ReadWritePaths|InaccessiblePaths)=/d' "$tmp/unit"
+  sed -i -E '/^(User|Group|PartOf|After|Before|OOMScoreAdjust|CapabilityBoundingSet|AmbientCapabilities|Private[A-Za-z]+|Protect[A-Za-z]+|ProcSubset|TemporaryFileSystem|BindPaths|ReadWritePaths|InaccessiblePaths)=/d' "$tmp/unit"
 else
   # The directory as the controller program's unit makes it, by its very step.
   read -ra step < <(sed -n 's|^ExecStartPre=-+\(/usr/bin/install .* \)/run/torngat-formulas$|\1|p' "${unit%/*}/torngat-controller.service") || true
