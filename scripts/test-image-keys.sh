@@ -503,6 +503,11 @@ usr_tree; echo 'ConditionFirstBoot=yes' >>"$sysusers_d/10-torngat.conf"
 usr_check fail 'usr check, systemd-sysusers under another condition: refused' release
 usr_tree; printf '[Unit]\nConditionNeedsUpdate=/etc\n' >"$sysusers_d/20-more.conf"
 usr_check fail 'usr check, systemd-sysusers with a second drop-in: refused' release
+usr_tree; ln -s /dev/null "$usr/lib/torngat/root/etc/systemd/system/systemd-sysusers.service"
+usr_check fail 'usr check, systemd-sysusers masked in the root'"'"'s template: refused' release
+usr_tree; mkdir "$usr/lib/torngat/root/etc/systemd/system/systemd-sysusers.service.d"
+printf '[Unit]\nConditionNeedsUpdate=/etc\n' >"$usr/lib/torngat/root/etc/systemd/system/systemd-sysusers.service.d/more.conf"
+usr_check fail 'usr check, systemd-sysusers with a drop-in in the root'"'"'s template: refused' release
 for m in iTCO_wdt sp5100_tco wdat_wdt i6300esb; do
   usr_tree; rm "$wdt/$m.ko.xz"
   usr_check fail "usr check, no $m driver in the initrd: refused" release

@@ -70,7 +70,7 @@ pub(crate) struct Args {
     /// Child form (tests): it ends when its standard input closes, the agent that started it
     /// gone.
     pub with_parent: bool,
-    /// Where it binds the seam's two sockets (#144 S2-6d).
+    /// Where it binds the seam's sockets (#144 S2-6d).
     pub seam: crate::seam_sockets::SeamAt,
 }
 

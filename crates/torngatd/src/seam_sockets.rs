@@ -463,7 +463,7 @@ mod tests {
     }
 
     /// S6-N2 (#144 S2-8c; fails first: the scheduling socket admitted the serving program's user):
-    /// on a node each of the two sockets is bound for its own program's user. The scheduling socket's directory must have the scheduling
+    /// on a node each of the sockets is bound for its own program's user. The scheduling socket's directory must have the scheduling
     /// user's group: one of the serving program's is refused; and a socket bound for another user
     /// closes a connection of this one before a byte is read. The two real users: the lab
     /// (`image/test/hardening.sh`).

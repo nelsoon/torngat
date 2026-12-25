@@ -23,8 +23,8 @@
 #   group tss is in the root's template (lib/torngat/root/etc/group): torngatd.service opens the TPM
 #   only through that group and does not start without it (#144 step 1, S1-8).
 # - systemd-sysusers.service runs at every boot (its one drop-in takes its conditions away) and is
-#   wanted by sysinit.target: it adds the users a new image brings to the /etc that a node keeps
-#   (#571).
+#   wanted by sysinit.target, with nothing of its name in the root's template: it adds the users a
+#   new image brings to the /etc that a node keeps (#571).
 # - The switch that makes the boot check fail (torngat.test.boot-check=, see build.sh) and the AppArmor
 #   test switch (torngat.test.apparmor=, with the probe profile torngat-agent-probe) are in a --dev
 #   image, and in no file at all of a release image's /usr (nor a file of that name).
@@ -118,6 +118,9 @@ d=$dir/lib/systemd/system/systemd-sysusers.service.d
 [ "$(ls -A "$d" 2>/dev/null)" = 10-torngat.conf ] &&
   [ "$(grep -vE '^[[:space:]]*(#.*)?$' "$d/10-torngat.conf")" = $'[Unit]\nConditionNeedsUpdate=' ] ||
   die "systemd-sysusers.service does not run at every boot (its drop-in 10-torngat.conf, alone)"
+u=lib/torngat/root/etc/systemd/system/systemd-sysusers.service # there it would go before /usr's
+[ ! -e "$dir/$u" ] && [ ! -L "$dir/$u" ] && [ ! -e "$dir/$u.d" ] && [ ! -L "$dir/$u.d" ] ||
+  die "a mask, a unit or a drop-in of systemd-sysusers.service in the root's template (/usr/$u)"
 # Intel's and AMD's chipset watchdogs, the ACPI one of many servers, and QEMU's.
 # Not empty: a stand-in left by an archive entry without data is not a driver.
 for m in iTCO_wdt sp5100_tco wdat_wdt i6300esb; do

@@ -5911,7 +5911,7 @@ mod tests {
         }
     }
 
-    /// #144 S2-6d (spec-144-s2-6 3.6): the controller program stops its seam's two servers before
+    /// #144 S2-6d (spec-144-s2-6 3.6): the controller program stops its seam's servers before
     /// its peer listener and its store (the store must
     /// outlive the servers, which let the writes in progress end), and a server that ends on its
     /// own ends the services as any other does. A scan of the source, so a signal: the servers'
