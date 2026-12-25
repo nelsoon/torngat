@@ -441,6 +441,13 @@ async fn the_customers_caller_reads_a_platform_image_cut() {
     }
     let operators = here.clone().of_caller(Caller::Platform);
     assert_eq!(read(&operators.get(&at).await.unwrap().unwrap()), whole);
+    // Its scope and its name are the key's, whatever the record says.
+    let mut elsewhere = whole.clone();
+    elsewhere["metadata"]["name"] = json!("other");
+    elsewhere["metadata"]["scope"] = json!({"kind": "organization", "org": "acme"});
+    put(serde_json::to_vec(&elsewhere).unwrap()).await;
+    let told = here.get(&at).await.unwrap().unwrap().value;
+    assert_eq!(serde_json::from_slice::<Value>(&told).unwrap(), cut);
     // Nothing of a record that does not decode is told.
     put(b"{\"spec\": \"hidden\"}".to_vec()).await;
     assert!(here.get(&at).await.unwrap().unwrap().value.is_empty());
