@@ -117,7 +117,7 @@ impl torngat_seam::channel::consoles::Consoles for Consoles {
 pub const NODE_READS: usize = 2;
 
 /// The programs that keep finished uploads, by whose images they are, and what nodes read of
-/// them. Cheap to clone: clones share the reads under way.
+/// them ([`FinishedUploads::keeps`]). Cheap to clone: clones share the reads under way.
 #[derive(Debug, Clone)]
 pub struct FinishedUploads {
     customers: Keeper,
@@ -142,8 +142,9 @@ struct Reads {
 }
 
 impl FinishedUploads {
-    /// `customers`: the customers' program's, the projects' images. `operators`: the operators'
-    /// program's, the platform's images; `None` while no such program keeps them.
+    /// `customers`: the customers' program's, the images of customers' projects. `operators`: the
+    /// operators' program's, the platform's images and those of the platform's own organization
+    /// (#553); `None` while no such program keeps them.
     pub fn new(customers: Reader, operators: Option<Reader>) -> Self {
         let keeper = |reader| Keeper {
             reader,
@@ -155,12 +156,32 @@ impl FinishedUploads {
         }
     }
 
+    /// The program that keeps the uploads of the images in `scope`: only a customer's project's are
+    /// the customers' program's.
+    fn keeper(&self, scope: &Scope) -> Option<&Keeper> {
+        let customers = match scope {
+            Scope::Project { org, .. } => !torngat_api::tenancy::is_on_operators_side(org.as_str()),
+            Scope::Platform | Scope::Organization { .. } => false,
+        };
+        if customers {
+            Some(&self.customers)
+        } else {
+            self.operators.as_ref()
+        }
+    }
+
+    /// Whether one of these programs keeps the uploads of the images in `scope`. If none does, they
+    /// are in the directory of the program that asks.
+    pub fn keeps(&self, scope: &Scope) -> bool {
+        self.keeper(scope).is_some()
+    }
+
     /// Reads for the node `node` (its id) the finished upload of `image`, whose record is in
-    /// `scope`, from `offset`; nothing over `most` bytes (the operator's bound). A platform image
-    /// is never asked of the customers' program. Whether the node may read it is checked before,
-    /// once (`images::may_read_upload`: only the node that imports it), so a newer read of an
-    /// image ends the older. At most [`NODE_READS`] of a node are served at once by each program;
-    /// one more waits, as a node imports all its images at once.
+    /// `scope`, from `offset`; nothing over `most` bytes (the operator's bound). An image that is
+    /// not a customer's project's is never asked of the customers' program. Whether the node may
+    /// read it is checked before, once (`images::may_read_upload`: only the node that imports it),
+    /// so a newer read of an image ends the older. At most [`NODE_READS`] of a node are served at
+    /// once by each program; one more waits, as a node imports all its images at once.
     pub fn read(
         &self,
         node: Uuid,
@@ -169,12 +190,7 @@ impl FinishedUploads {
         offset: u64,
         most: u64,
     ) -> Result<Reading, ReadError> {
-        let keeper = match scope {
-            Scope::Project { .. } => &self.customers,
-            Scope::Platform | Scope::Organization { .. } => {
-                self.operators.as_ref().ok_or(ReadError::NotThere)?
-            }
-        };
+        let keeper = self.keeper(scope).ok_or(ReadError::NotThere)?;
         let finished = image.status.uploaded.then_some(image.status.download_bytes);
         let uid = image.metadata.uid;
         let upload = Recorded {

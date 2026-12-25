@@ -237,6 +237,14 @@ async fn a_platform_image_is_never_read_from_the_customers_socket() {
     assert_eq!(read(&from, &Scope::Platform).await.unwrap(), data);
     assert_eq!(read(&from, &project()).await, Err(ReadError::NotThere));
 
+    // Nor an image in a project of the platform's own organization (#553).
+    let system = Scope::Project {
+        org: n("system"),
+        project: n("web"),
+    };
+    assert_eq!(read(&alone, &system).await, Err(ReadError::NotThere));
+    assert_eq!(read(&from, &system).await.unwrap(), data);
+
     // Nor one whose record does not say it is finished, and how large it is.
     for unfinished in [json!({"uploaded": true}), json!({"download_bytes": 8})] {
         let mut image = image.clone();

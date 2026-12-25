@@ -31,7 +31,8 @@
 //!   program says of its scheduler, or that there is none, is shown by the API
 //!   ([`show_scheduler`]).
 //! - **The consoles, for the customers' program** (#571, [`channel::consoles::Server`]): served on a
-//!   socket this program binds beside the liveness stream's ([`bind_consoles`]). Which node an
+//!   socket this program binds beside the liveness stream's ([`bind_consoles`]), again while it
+//!   cannot or once its server ended ([`keep_consoles`]). Which node an
 //!   instance is on is read here. Nothing asks yet: customers' requests are still served here.
 //! - **In mode no services** ([`without_services`]): the operators' API of a member without the
 //!   controller's services ([`crate::standby_api`]), nothing else: no customers' listener.
@@ -58,7 +59,9 @@ use torngat_seam::{Caller, Mode, SchedulerStatusHandle, Seam, channel, heard};
 use torngat_store::{NodeId, StoreError};
 use uuid::Uuid;
 
-use crate::seam_sockets::{Reach, SERVE, SERVING_USER, bind_consoles, bind_heard, fault};
+use crate::seam_sockets::{
+    Reach, SERVE, SERVING_USER, bind_consoles, bind_heard, fault, keep_consoles,
+};
 use crate::standby_api::{At, Certs, Failure, Files, LISTEN_RETRY};
 use crate::{Addresses, Res, certs, standby_api};
 
@@ -353,20 +356,19 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
     let (leader, calls) = (serving.leader.clone(), stream.calls());
     let stream = stream.serve(heard_socket, stopped.clone().requested());
     listeners.spawn(async move { format!("liveness stream stopped: {:?}", stream.await) });
-    if let Some(socket) = consoles_socket {
-        let reached = local_channel::Consoles::new(serving.seam.clone(), serving.links.clone());
-        let served =
-            channel::consoles::Server::new(reached).serve(socket, stopped.clone().requested());
-        // Its end alone does not end this program, as a socket that cannot be bound does not.
-        listeners.spawn(async move {
-            let why = format!("consoles' socket stopped: {:?}", served.await);
-            if !stopped.is_requested() {
-                tracing::error!(%why, "no consoles for the customers' program");
-            }
-            stopped.requested().await;
-            why
-        });
-    }
+    let reached = local_channel::Consoles::new(serving.seam.clone(), serving.links.clone());
+    let seam_dir = a.seam_dir.clone();
+    listeners.spawn(async move {
+        let stop = stopped.clone();
+        let serve = move |socket| {
+            let server = channel::consoles::Server::new(reached.clone());
+            let served = server.serve(socket, stopped.clone().requested());
+            async move { served.await.map_err(|e| e.to_string()) }
+        };
+        let dir = seam_dir.as_deref();
+        keep_consoles(dir, consoles_socket, LISTEN_RETRY, stop, serve).await;
+        "consoles' socket stopped".into()
+    });
     tasks.spawn(async move {
         let leads = || leader.leading() == Leading::Me;
         show_scheduler(leads, calls, said, shown, NOT_RUNNING_AFTER).await

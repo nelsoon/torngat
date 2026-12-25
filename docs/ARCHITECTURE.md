@@ -2396,7 +2396,8 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
     (`crates/controller/src/local_channel.rs`), once, when it opens; a caller that knows the
     instance's id says it, and another of the same names is not found. At most 64 sessions and 16
     outputs at once, one more refused; pieces of 4 KiB, each taken within 60 s; a session ends on
-    both sides when either ends or stops.
+    both sides when either ends or stops. A socket that cannot be bound, or whose server ended,
+    is bound again every 30 s (`keep_consoles`), and the program goes on without it meanwhile.
   - *Finished uploads*, served by an API program (the customers' program:
     `/run/torngat-controller/uploads-tenant/uploads.sock`) to the node-facing one:
     `Finished(image, offset)`. The server opens the file without following a link and sends whole
@@ -2409,10 +2410,12 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
     node: it asks again at its offset every second, for at most 60 s without a new byte (30 s of
     the server's silence is a break; the wait for a place and a slow node's time are not counted).
     It refuses a file of another size than the image's record, stops at that size, and withholds
-    the last chunk of a file that has not the record's checksum. A platform image is never asked
-    of the customers' program. `ReadUpload` reads a project's image that way where the control
-    service is given that program's uploads (`Serving::with_project_uploads`; no running program
-    does yet): it answers at once and waits for a turn inside its stream, since the endpoint cuts a
+    the last chunk of a file that has not the record's checksum. A platform image, or one
+    of a project of `system`, is never asked of the customers' program: it is read from the
+    node-facing program's own directory until the operators' program keeps those
+    (`FinishedUploads::keeps`). `ReadUpload` reads a customer's project's image that way where the
+    control service is given that program's uploads (`Serving::with_project_uploads`; no running
+    program does yet): it answers at once and waits for a turn inside its stream, since the endpoint cuts a
     call not answered in 30 s.
 - **Leadership.** The leader's controller program hands leadership to a caught-up voter after
   10 s without its serving program, at most once a minute (Q287 a). It does not for its
@@ -2549,7 +2552,8 @@ serves no customer yet**: the customers' listeners, consoles and uploads are sti
   program's unit starts it, and nothing waits for it.
 - *A host image without its user* (from before this release) keeps nothing else from running: the root step that makes its
   socket directory may fail (`ExecStartPre=-+`), the controller program then binds no such socket and logs what to do,
-  and the customers' unit alone fails (217/USER), not tried again before the controller program's next start. The user
+  and the customers' unit alone fails (217/USER), not tried again before the controller program's next start. A look-up
+  of the user that *failed* ends the controller program's start instead, and its unit tries again after 2 s. The user
   comes with the host image: `systemd-sysusers` adds it at the next boot to the node's own `/etc`, which an update keeps
   (its drop-in in the image has it run at every boot, whatever the time of `/usr`).
 - *Its end*: the agent and `member reset` empty its directory last, by `torngat-controller-tenant-wipe.service`

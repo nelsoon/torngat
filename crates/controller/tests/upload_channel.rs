@@ -177,6 +177,25 @@ async fn a_project_s_upload_comes_from_the_customers_program_only() {
     assert!(refused.message().contains("larger than allowed"));
 }
 
+/// #553 (fails first: every project's image was asked of the customers' program): an image in a
+/// project of the platform's own organization is the operators', whose uploads are in the serving
+/// program's own directory; what the customers' program holds under its id is never read.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_image_of_a_platform_project_is_never_asked_of_the_customers_program() {
+    let e = env(vec![], false).await;
+    let c = channelled(&e).await;
+    let system = Scope::Project {
+        org: n("system"),
+        project: n("web"),
+    };
+    let ours = image(&e, &system, "ours", b"the operators'", Some(&e.uploads)).await;
+    let read = whole(c.read(&ours).await.unwrap()).await;
+    assert_eq!(read.unwrap(), b"the operators'");
+    let theirs = image(&e, &system, "theirs", b"x", Some(&c.kept)).await;
+    let refused = c.read(&theirs).await.unwrap_err();
+    assert_eq!(refused.code(), Code::FailedPrecondition);
+}
+
 /// The clean-up of the customers' program's uploads keeps the one of a project's image that waits
 /// for it, and removes one whose image is gone and one of a platform's image, which is none of its.
 #[tokio::test(flavor = "multi_thread")]

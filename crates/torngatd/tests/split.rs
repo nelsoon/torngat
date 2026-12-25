@@ -1950,7 +1950,8 @@ fn the_customers_and_the_serving_program_serve_each_other_s_socket() {
 }
 
 /// #571 (fails first: the start failed): a consoles' socket that cannot be bound is said, and the
-/// serving program serves nodes and operators without it.
+/// serving program serves nodes and operators without it. Once it can be (tried again every 30 s) it
+/// is, by the same run (fails first: it stayed away until the program's next start).
 #[test]
 fn consoles_that_cannot_be_bound_do_not_stop_the_serving_program() {
     let dir = tempfile::tempdir().unwrap();
@@ -1965,7 +1966,21 @@ fn consoles_that_cannot_be_bound_do_not_stop_the_serving_program() {
     let said = "no consoles for the customers' program";
     program.serving.until_said(said);
     assert_eq!(program.serving.pid(), pid, "started again");
+
+    // Past the second try, which fails as the first: said once.
+    std::thread::sleep(Duration::from_secs(32));
+    std::fs::remove_file(n.seam().join("console")).unwrap();
+    program
+        .serving
+        .until_said("the consoles' socket is served again");
+    let stderr = plain(&program.serving.stderr());
+    assert_eq!(stderr.matches(said).count(), 1, "{stderr}");
+    let name = torngat_seam::channel::CONSOLE_SOCKET;
+    let socket = n.seam().join("console").join(name);
+    assert!(socket.exists());
+    assert_eq!(program.serving.pid(), pid, "started again");
     term_after(&n, program);
+    assert!(!socket.exists(), "left");
 }
 
 /// #571, S6-N5: `member reset` empties the customers' program's directory too, after the serving

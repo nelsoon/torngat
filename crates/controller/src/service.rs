@@ -1127,7 +1127,8 @@ impl Control for ControlService {
         let image = image
             .filter(may)
             .ok_or_else(|| Status::permission_denied("the image is not imported by this node"))?;
-        if let (Some(from), Scope::Project { .. }) = (&self.ctl.project_uploads, &scope) {
+        let elsewhere = self.ctl.project_uploads.as_ref();
+        if let Some(from) = elsewhere.filter(|from| from.keeps(&scope)) {
             let limits = images::settings(&self.ctl.seam).await.map_err(internal)?;
             let most = limits.max_image_gib.saturating_mul(1 << 30);
             // Answered at once: the wait for a turn is the stream's, which no limit of the call
