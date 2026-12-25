@@ -224,6 +224,8 @@ mod tests {
             "-/run/systemd/resolve",
             "-/run/systemd/netif",
             "-/run/systemd/io.systemd.Import",
+            "-/run/systemd/machine",
+            "-/run/systemd/io.systemd.NamespaceResource",
             "-/run/dbus",
             "-/run/ssh-unix-local",
             "-/dev/shm",
