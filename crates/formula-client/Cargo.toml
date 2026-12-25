@@ -1,0 +1,24 @@
+[package]
+name = "torngat-formula-client"
+description = "Torngat formula protocol: how the API asks the program that runs customers' formulas, and what it takes for an answer."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1.35", features = ["io-util", "net", "sync", "time"] }
+torngat-api = { path = "../../api" }
+
+[dev-dependencies]
+tempfile = "3.4"
+tokio = { version = "1.35", features = ["macros", "rt"] }
+torngat-api = { path = "../../api", features = ["test-util"] }
+
+[lints]
+workspace = true
