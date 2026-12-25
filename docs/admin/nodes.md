@@ -1311,7 +1311,9 @@ of such a node that leaves it the role `controller` is answered:
   no membership at all, while it does not pass the checks above;
 - `403`, which names `platform.nodes.makeController`, after that, to someone who has a role and not a key.
 
-What else that update changed (the labels, for example) is saved all the same, and the `403` says so. A `401` (the
+What else that update changed (the labels, for example) is saved all the same, and the `403` says so. Somebody who
+changes the labels of a node just as another person gives it the role `controller` can get this `403` too: the labels
+are saved, and the message says so. A `401` (the
 administrator's key was removed while the update ran), a `409` or a `503` does not say it: read the node to see.
 
 ### Removing a controller

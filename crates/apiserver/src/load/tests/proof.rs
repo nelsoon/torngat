@@ -1092,6 +1092,42 @@ async fn a_controller_s_record_follows_only_the_update_that_gave_the_role() {
     }
 }
 
+/// An update that lost to another, which gave the role `controller` with what this one asked, gave it to
+/// nobody: tried again it finds the role there, and who may make a controller is asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_update_that_lost_to_the_one_that_gave_the_role_is_asked_for_the_controller() {
+    for labels in [json!({}), labels()["labels"].clone()] {
+        let e = Env::new().await;
+        e.node(json!({"roles": []}), OffsetDateTime::now_utc())
+            .await;
+        e.grant(&Scope::Platform, "platform.admin", "olga").await;
+        let body = json!({"labels": labels, "spec": {"peer_address": ADDRESS}});
+        let (read, go) = e.store.pause_after_next_get(at(NODE_KEY));
+        let meanwhile = async {
+            read.await.unwrap();
+            let node = e.value(NODE_KEY).await.unwrap();
+            let mut node: Value = serde_json::from_slice(&node).unwrap();
+            node["spec"]["roles"] = json!(["controller"]);
+            node["spec"]["peer_address"] = json!(ADDRESS);
+            e.put(NODE_KEY, node).await;
+            drop(go);
+        };
+        let asked = ("PATCH", NODE, body);
+        let answer = e.call_beside(As::operator("olga"), asked, meanwhile);
+        let (status, said) = answer.await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{labels}: {said}");
+        assert!(said.contains("platform.nodes.makeController"), "{said}");
+        assert_eq!(said.contains("was saved"), labels != json!({}), "{said}");
+        let members = torngat_members::read(&e.store).await.unwrap();
+        let made = members.records().any(|(_, r)| r.node.as_str() == "n1");
+        assert!(!made, "{labels}");
+        let node: Value = serde_json::from_slice(&e.value(NODE_KEY).await.unwrap()).unwrap();
+        let kept = node["metadata"].get("labels").cloned();
+        assert_eq!(kept.unwrap_or(json!({})), labels);
+        e.store.shutdown().await.unwrap();
+    }
+}
+
 /// What follows a controller's record made by an update that changed nothing ends what that began: with
 /// the role and the caller's key both taken away right after, the record is still marked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -262,8 +262,12 @@ impl Authorized {
             Needs::NoProof => self.needing(Needs::Nothing),
             _ => self.clone(),
         };
-        let asked = (permission, On::Node(on.clone()), Vec::new());
-        by.proof.now().also.push(asked);
+        let on = On::Node(on.clone());
+        {
+            let mut now = by.proof.now();
+            now.also.retain(|(p, o, _)| (p, o) != (&permission, &on));
+            now.also.push((permission, on, Vec::new()));
+        }
         by.decide_again().await?;
         Ok(by)
     }
