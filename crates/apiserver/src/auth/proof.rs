@@ -10,8 +10,9 @@
 //!
 //! When such a condition fails, nothing is written and the request is decided again from the start:
 //! its caller is checked again by the same credential, then the permission on what is read then.
-//! So a role or a key that is gone refuses it; a project of that name that is another one now is
-//! `ABORTED`; and what goes on is written on the new proof. A request is decided [`CAS_RETRIES`]
+//! So a role or a key that is gone refuses it, and so does a key that is somebody else's by then: a
+//! request is of one caller from its first check to its last write ([`Caller::same`]). A project of
+//! that name that is another one now is `ABORTED`; and what goes on is written on the new proof. A request is decided [`CAS_RETRIES`]
 //! times at most in all, and then told to come again.
 //!
 //! A person's session and a service account's key can end by their own time while the request's body
@@ -373,7 +374,7 @@ impl Authorized {
         let over = self.proof.now().decided.caller.is_over();
         if self.proof.needs != Needs::NoProof
             && over
-            && let Err(e) = self.proof.again.check().await
+            && let Err(e) = self.caller_again().await
         {
             self.proof.now().refused = true;
             return Err(self.as_answer(e));
@@ -408,13 +409,18 @@ impl Authorized {
         }
     }
 
+    /// The caller, checked again. `401`: what they came with is somebody else's now.
+    async fn caller_again(&self) -> Result<Caller, ApiError> {
+        self.caller.same(self.proof.again.check().await?)
+    }
+
     async fn decide_now(&self) -> Result<(), ApiError> {
         let Proof { again, asked, .. } = &self.proof;
         let (asked_too, gives) = {
             let now = self.proof.now();
             (now.also.clone(), now.gives.clone())
         };
-        let caller = again.check().await?;
+        let caller = self.caller_again().await?;
         let check = || again.check();
         let decided =
             authorize(&self.gate, caller, check, asked.0, &asked.1, gives.as_ref()).await?;

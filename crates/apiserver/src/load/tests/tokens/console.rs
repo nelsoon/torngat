@@ -122,7 +122,7 @@ struct Open {
 }
 
 /// Where `app` is served from now on, to connections from `from`.
-async fn serve(app: axum::Router, from: &Limited) -> std::net::SocketAddr {
+pub(super) async fn serve(app: axum::Router, from: &Limited) -> std::net::SocketAddr {
     let app = app
         .layer(axum::Extension(Listener::Network))
         .layer(axum::Extension(from.clone()));
@@ -613,6 +613,21 @@ async fn an_open_console_ends_with_a_service_account_s_key() {
         assert_eq!(open.end().await, (1008, why.to_owned()), "{method} {uri}");
         a.s.end().await;
     }
+    // Nor does it go on for another account, whose the key is at the next look: one with the role too.
+    let a = Served::new(SOON, LONG).await;
+    with_app(&a).await;
+    a.s.e.new_account("other").await;
+    a.s.e.done("POST", WEB, acme_s("editor", "other")).await;
+    let mut open = a.console_by_key(1).await;
+    open.stays_open(SOON * 4).await;
+    let other = a.s.e.uid_of_account("other").await;
+    a.s.change_key(1, |r| {
+        (r["account"], r["account_uid"]) = (json!("other"), json!(other));
+    })
+    .await;
+    assert_eq!(open.end().await, (1008, SIGNED_OUT.to_owned()));
+    a.s.end().await;
+
     let a = Served::new(LONG, LONG).await;
     with_app(&a).await;
     let ends = now() + Duration::from_secs(6);

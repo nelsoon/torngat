@@ -10,7 +10,7 @@ use axum::http::{Request, StatusCode, header};
 use serde_json::{Value, json};
 use torngat_api::Name;
 use torngat_api::iam::{
-    MAX_CUSTOM_ROLES_PER_OWNER, MAX_PRINCIPAL_ID_LEN, MAX_ROLE_BINDING_RECORD_LEN,
+    AccountOwner, MAX_CUSTOM_ROLES_PER_OWNER, MAX_PRINCIPAL_ID_LEN, MAX_ROLE_BINDING_RECORD_LEN,
     MAX_ROLE_BINDINGS_PER_NODE, MAX_ROLE_RECORD_LEN,
 };
 use torngat_api::tenancy::MAX_FOLDER_DEPTH;
@@ -1088,7 +1088,7 @@ fn the_load_s_worst_case_fits_its_bound() {
     // A service account has the same read for it, with its key's record in the session's place.
     let named = || Name::new(&long).unwrap();
     let account = Who::Account(torngat_iam::Account {
-        owner: torngat_api::iam::AccountOwner::Organization { org: named() },
+        owner: AccountOwner::Organization { org: named() },
         owner_uid: Some(id),
         name: named(),
         uid: id,
@@ -1344,11 +1344,16 @@ async fn a_path_part_that_is_no_name_is_refused_before_the_read() {
 
 /// Decides by the roles, and takes the caller, whoever it is, for a service account.
 #[derive(Debug)]
-struct AsAccount;
+struct AsAccount(AccountOwner);
 
 impl Evaluator for AsAccount {
     fn who(&self, _: &Principal) -> Who {
-        (&testing::service_account(1)).into()
+        Who::Account(torngat_iam::Account {
+            owner: self.0.clone(),
+            owner_uid: (self.0 != AccountOwner::Platform {}).then(|| Uuid::from_u128(9)),
+            name: Name::new("app").unwrap(),
+            uid: Uuid::from_u128(1),
+        })
     }
 
     fn decide(
@@ -1368,6 +1373,12 @@ impl Evaluator for AsAccount {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_service_account_is_refused_and_not_told_to_retry() {
     let e = Env::new().await;
+    let name = |n| Name::new(n).unwrap();
+    let of_web = AccountOwner::Project {
+        org: name("acme"),
+        project: name("web"),
+    };
+    let owners = [AccountOwner::Platform {}, of_web];
     let asked = async || {
         for uri in [
             "/v1/platform/nodes",
@@ -1375,8 +1386,11 @@ async fn a_service_account_is_refused_and_not_told_to_retry() {
             NETWORKS,
             "/v1/operations/1",
         ] {
-            let (status, _, body) = e.call(AsAccount, "GET", uri, json!({})).await;
-            assert_eq!(status, StatusCode::FORBIDDEN, "{uri}: {body}");
+            for owner in &owners {
+                let who = AsAccount(owner.clone());
+                let (status, _, body) = e.call(who, "GET", uri, json!({})).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{owner:?} {uri}: {body}");
+            }
         }
     };
     asked().await;

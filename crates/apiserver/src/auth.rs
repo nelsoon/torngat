@@ -372,7 +372,18 @@ pub async fn gate(
     let place = admitted.place;
     // The raw key goes no further than this, nor does a token: a handler reads the principal.
     let presented = credential(&gate, &admitted, &mut req);
-    let caller = identify(state, &presented, admitted.check, admitted.in_check).await?;
+    let caller = match identify(state, &presented, admitted.check, admitted.in_check).await {
+        Ok(caller) => caller,
+        Err(e) => {
+            if matches!(
+                e,
+                ApiError::SessionEnded | ApiError::AccountDisabled | ApiError::KeyExpired
+            ) {
+                drain(req.into_body());
+            }
+            return Err(e);
+        }
+    };
     let held = if place == Place::Here && routes::takes_a_place(admitted.route) {
         // One that names no listener has no part in what is kept for the loopback one.
         let from = req.extensions().get::<Listener>().copied();
@@ -549,6 +560,40 @@ impl Caller {
     /// Whether that time is over.
     fn is_over(&self) -> bool {
         self.ends().is_some_and(|end| end <= crate::handlers::now())
+    }
+
+    /// `now`, found by another check of what they came with. `401`: it is somebody else's now.
+    fn same(&self, now: Caller) -> Result<Caller, ApiError> {
+        if is_same(&self.principal, &now.principal) {
+            return Ok(now);
+        }
+        Err(ApiError::Unauthenticated)
+    }
+}
+
+/// Whether two checks of one credential found the same caller: never by a name, which another can
+/// have later. An administrator is their key; a service account is its uid, whatever the key is
+/// called by then; a person is who a provider of this uid says they are.
+fn is_same(was: &Principal, now: &Principal) -> bool {
+    match (was, now) {
+        (
+            Principal::AdminKey {
+                fingerprint: was, ..
+            },
+            Principal::AdminKey {
+                fingerprint: now, ..
+            },
+        ) => was == now,
+        (
+            Principal::ServiceAccount { account: was, .. },
+            Principal::ServiceAccount { account: now, .. },
+        ) => was.uid == now.uid,
+        (Principal::User(was), Principal::User(now)) => {
+            (was.provider_uid, &was.subject) == (now.provider_uid, &now.subject)
+        }
+        (Principal::AdminKey { .. } | Principal::ServiceAccount { .. } | Principal::User(_), _) => {
+            false
+        }
     }
 }
 
@@ -965,7 +1010,7 @@ where
             return Ok(decided);
         }
         if checks < CALLER_CHECKS {
-            caller = again().await?;
+            caller = caller.same(again().await?)?;
         }
     }
     Err(ApiError::PermissionUnchecked)
@@ -1406,8 +1451,9 @@ pub const DRAIN_TIME: Duration = Duration::from_secs(30);
 /// body was read, and a client that is still sending it would otherwise have its connection reset
 /// under it (the unread bytes make the close a reset), and lose the answer with it. Bounded: [`DRAIN_MAX`] bytes, a pause of
 /// [`DRAIN_IDLE`], [`DRAIN_TIME`] in all; past any bound the connection is closed as before.
-/// Only for a caller whose key matched when the request came: one refused by that first check gets
-/// its connection closed at once. A key removed between it and the decision is refused `401` by the
+/// Only for a caller whose key matched when the request came, or whose key or session was good
+/// before, who must learn that it ended: any other refused by that first check gets its connection
+/// closed at once. A key removed between it and the decision is refused `401` by the
 /// second check, and the body is dropped here all the same.
 fn drain(body: axum::body::Body) {
     use futures_util::StreamExt;

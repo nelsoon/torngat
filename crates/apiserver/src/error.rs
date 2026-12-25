@@ -622,10 +622,14 @@ impl IntoResponse for ApiError {
         };
         let mut resp = (kind.code, Json(ErrorBody { error })).into_response();
         // A refused caller does not keep its connection: hyper closes it after this answer, so
-        // that refused requests cannot hold connections open. Nor does one whose body did not come.
+        // that refused requests cannot hold connections open. Nor does one whose body did not come, nor
+        // one whose credential has ended: that is counted nowhere, so each try costs them a handshake.
         if matches!(
             self,
             ApiError::Unauthenticated
+                | ApiError::SessionEnded
+                | ApiError::AccountDisabled
+                | ApiError::KeyExpired
                 | ApiError::TokenRefused(_)
                 | ApiError::TooManyRefusals
                 | ApiError::BodyTooSlow
@@ -1142,6 +1146,22 @@ mod tests {
     async fn body(resp: Response) -> serde_json::Value {
         let b = axum::body::to_bytes(resp.into_body(), 1 << 16).await;
         serde_json::from_slice(&b.unwrap_or_default()).unwrap_or_default()
+    }
+
+    /// Whoever is refused for what they came with is answered on a connection that then closes, also
+    /// where it was good before.
+    #[test]
+    fn a_refused_credential_closes_the_connection() {
+        for e in [
+            ApiError::Unauthenticated,
+            ApiError::SessionEnded,
+            ApiError::AccountDisabled,
+            ApiError::KeyExpired,
+        ] {
+            let resp = e.into_response();
+            assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+            assert_eq!(resp.headers()[axum::http::header::CONNECTION], "close");
+        }
     }
 
     /// #157: a request over its address's cap on key checks in flight is `429`, a message of its

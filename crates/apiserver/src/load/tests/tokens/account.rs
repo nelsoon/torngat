@@ -27,7 +27,7 @@ fn stored_at(org: &str, n: u8) -> String {
 }
 
 impl Env {
-    async fn uid_of_account(&self, name: &str) -> String {
+    pub(super) async fn uid_of_account(&self, name: &str) -> String {
         let account = self.done("GET", &format!("{ALL}/{name}"), json!({})).await;
         account["metadata"]["uid"].as_str().unwrap().to_owned()
     }
@@ -59,7 +59,7 @@ impl SignedIn {
     }
 
     /// Changes the stored record of the key number `n`.
-    async fn change_key(&self, n: u8, change: impl FnOnce(&mut Value)) {
+    pub(super) async fn change_key(&self, n: u8, change: impl FnOnce(&mut Value)) {
         let path = stored_at("acme", n);
         let was = self.e.store.get(&at(&path)).await.unwrap().unwrap();
         let mut record = serde_json::from_slice(&was.value).unwrap();
@@ -297,6 +297,75 @@ async fn a_key_removed_between_the_two_reads_makes_no_write() {
         assert_eq!(stored().await, was, "{method} {uri}");
         s.end().await;
     }
+}
+
+/// S-R5: a request is of one account from its decision to its write. A key that is another's by then,
+/// one with the same role, writes nothing: not as the other, nor as the one that is gone. So for an
+/// account made again under the name, and for an administrator.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_that_is_another_s_by_its_write_makes_none() {
+    for by_then in ["other", "app", "an administrator"] {
+        let s = SignedIn::with_app().await;
+        s.give_app(WEB, "editor").await;
+        assert_eq!(s.asks(1, "POST", NEW_NETWORK, network()).await.0, 200);
+        let was = s.e.store.get(&at(NETWORK_KEY)).await.unwrap();
+        let moved = async || {
+            s.e.done("DELETE", &format!("{ALL}/app"), json!({})).await;
+            if by_then == "an administrator" {
+                let ci = AdminFingerprint([1; 32]);
+                let keys = crate::admin_keys::AdminKeys::one(Name::new("laptop").unwrap(), ci);
+                testing::write_keys(&s.e.store, &keys).await;
+                return tokio::time::sleep(crate::admin_keys::CACHE_MAX_AGE).await;
+            }
+            s.e.new_account(by_then).await;
+            s.e.new_key(by_then, "ci", 1).await;
+            s.e.done("POST", WEB, acme_s("editor", by_then)).await;
+        };
+        let (status, v) = s.app_writes(moved).await;
+        assert_eq!((status, reason(&v)), (401, &json!(null)), "{by_then}: {v}");
+        assert_eq!(s.e.store.get(&at(NETWORK_KEY)).await.unwrap(), was);
+        // Whose it is now does what they may.
+        let body = json!({"labels": {"at": Uuid::now_v7()}});
+        assert_eq!(s.asks(1, "PATCH", NETWORK, body).await.0, 200, "{by_then}");
+        s.end().await;
+    }
+}
+
+/// Who proved a key that is over, or of a disabled account, reads the answer that says so, also when
+/// they were still sending their request, and then has no connection any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_came_with_an_ended_key_reads_why() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let s = SignedIn::with_app().await;
+    let proved = testing::proved(Some(AdminFingerprint([1; 32])));
+    let app = s.app.clone().layer(axum::Extension(proved));
+    let at = super::console::serve(app, &an_address()).await;
+    let half = vec![b' '; 1 << 20];
+    let head = format!(
+        "POST {NEW_NETWORK} HTTP/1.1\r\nhost: api\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\n\r\n",
+        2 * half.len()
+    );
+    let told = async || {
+        let mut conn = tokio::net::TcpStream::connect(at).await.unwrap();
+        conn.write_all(head.as_bytes()).await.unwrap();
+        // The answer is there before the rest is sent.
+        let mut first = [0; 12];
+        conn.read_exact(&mut first).await.unwrap();
+        for _ in 0..2 {
+            conn.write_all(&half).await.unwrap();
+        }
+        let mut rest = String::new();
+        conn.read_to_string(&mut rest).await.unwrap();
+        assert_eq!(&first, b"HTTP/1.1 401");
+        rest
+    };
+    s.key_ends(1, now()).await;
+    assert!(told().await.contains(KEY_EXPIRED));
+    let app = format!("{ALL}/app");
+    s.e.done("PATCH", &app, is_disabled(true)).await;
+    assert!(told().await.contains(ACCOUNT_DISABLED));
+    s.end().await;
 }
 
 /// S-R5: who proved a key that is over, or of a disabled account, is told so: it is theirs. That is no
