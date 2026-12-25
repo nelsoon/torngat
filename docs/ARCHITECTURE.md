@@ -367,6 +367,15 @@ Only the API writes a type's record; the controller's passes read it, whether it
   each start: it stops what is frozen, reports it `stopped` with a fixed message, and starts
   nothing before it was told. The instance's record is not touched, so a lift alone gives back
   what the customer wants.
+- When the agent cannot list what runs (systemd does not answer), any instance assigned to it may
+  run: it starts none, and an instance that is to run keeps the state last told
+  (`Runtime::unlisted_for`, `reconcile` in `crates/agent/src/lib.rs`). A stop that fails is reported
+  as always, and so is why nothing starts while `compute` is being removed. A failed
+  list makes no pass by itself: on a node where nothing changes only the log says it. After a pass
+  whose list failed another follows, about 10 seconds after it ended; `systemctl` has no time limit,
+  so one that never returns holds them. In a pass after a minute (`UNLISTED_LONG`) each instance
+  that is to run gets a message about it, with the phase and the generation last known
+  (`last_known`); none if that phase is `stopped`.
 - A node learns its roles from its record (`Sync` kind `ROLES`, `torngat_api::node::NodeRoles`,
   `World::roles_of`), takes them only from a complete comparison and keeps them whole
   (`<data>/roles.json`, `crates/agent/src/roles.rs`). Its guest paths (the QEMU runtime, the

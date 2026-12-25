@@ -46,7 +46,7 @@ use std::time::Duration;
 
 use tonic::transport::Channel;
 use torngat_api::Scope;
-use torngat_api::compute::{Instance, PowerState, Runtime as RuntimeKind};
+use torngat_api::compute::{Instance, InstancePhase, PowerState, Runtime as RuntimeKind};
 use torngat_api::image::{Image, image_volume, staging_volume};
 use torngat_proto::API_VERSION;
 use torngat_proto::protocol::{Mismatch, Speaks};
@@ -1341,10 +1341,37 @@ async fn one_ended(runtime: &impl Runtime, runs: &Runs) -> bool {
         return false;
     }
     let up = runtime.running().await;
-    if up.is_empty() && runtime.unsettled() {
-        return false;
+    runtime.unlisted_for().is_none() && runs.keys().any(|u| !up.contains(u))
+}
+
+/// What is said of `inst`, which is to run, while the node cannot tell what runs
+/// ([`Runtime::unlisted_for`]): nothing at first; after [`runtime::UNLISTED_LONG`] the phase and the
+/// generation last known, told by the caller with [`runtime::UNLISTED`]. They are what the node said
+/// last (`last`), else what the instance's record holds. Nothing if that is `stopped`: only a stop
+/// that succeeded says so.
+fn last_known<'a>(
+    inst: &Instance,
+    last: Option<&'a (String, u64, String)>,
+    unlisted: Duration,
+) -> Option<(&'a str, u64)> {
+    if unlisted < runtime::UNLISTED_LONG {
+        return None;
     }
-    runs.keys().any(|u| !up.contains(u))
+    if let Some((phase, generation, _)) = last {
+        return (phase != "stopped").then_some((phase, *generation));
+    }
+    let phase = match inst.status.phase {
+        InstancePhase::Stopped => return None,
+        InstancePhase::Running => "running",
+        InstancePhase::Stopping => "stopping",
+        InstancePhase::Failed => "failed",
+        // Not reported yet: it waits to be started.
+        InstancePhase::Pending
+        | InstancePhase::Scheduled
+        | InstancePhase::Starting
+        | InstancePhase::Deleting => "starting",
+    };
+    Some((phase, inst.status.observed_generation))
 }
 
 /// A task that ends with what holds it (the session, or the agent's run), however that ends.
@@ -3245,10 +3272,13 @@ async fn console_output<R: Runtime>(runtime: &R, c: &ConsoleOutputRequest) -> no
     }
 }
 
-/// Stops instance `uid`; a failure is logged.
+/// Stops instance `uid`; a failure is logged, unless what runs cannot be listed: that is logged
+/// already, and the failure is reported.
 async fn stop<R: Runtime>(runtime: &R, uid: Uuid) -> Result<(), String> {
     let result = runtime.stop(uid).await;
-    if let Err(e) = &result {
+    if let Err(e) = &result
+        && runtime.unlisted_for().is_none()
+    {
         tracing::warn!(%uid, error = %e, "instance failed to stop");
     }
     result
@@ -3311,6 +3341,9 @@ async fn stop_frozen<R: Runtime>(
 /// ([`Run`]), and reported `starting` with [`crate::runtime::PROCESS_ENDED`] until it has run for
 /// the next hold: one that ends again and again costs no report each time.
 ///
+/// While the runtime cannot list what runs ([`Runtime::unlisted_for`]), any instance may run: none
+/// is started, and that is not told as a state of one that is to run ([`last_known`]).
+///
 /// A report is sent only as `holdback` allows ([`budget`]); one the controller refuses for its
 /// write budget is sent again, at its latest state, by a later pass. Starts and stops never wait
 /// for it. Returns whether one should be looked at again soon (it
@@ -3335,7 +3368,7 @@ pub async fn reconcile<'s, R: Runtime>(
     let mut running: BTreeSet<Uuid> = runtime.running().await.into_iter().collect();
     let unsettled = runtime.unsettled();
     // One unit that does not answer is still listed: only a list that failed says nothing.
-    let unlisted = unsettled && running.is_empty();
+    let unlisted = runtime.unlisted_for();
     waiting |= unsettled;
     let wanted: BTreeSet<Uuid> = assigned.iter().map(|i| i.metadata.uid).collect();
 
@@ -3393,7 +3426,7 @@ pub async fn reconcile<'s, R: Runtime>(
     let mut stopped = BTreeMap::new();
     for (at, inst) in assigned.iter().enumerate() {
         let uid = inst.metadata.uid;
-        let gen_ = inst.metadata.generation;
+        let mut gen_ = inst.metadata.generation;
         let deleting = inst.metadata.delete_time.is_some();
         // Nothing is awaited between this and the start below: no freeze can come in between.
         let stands = standing(&inst.metadata.scope);
@@ -3417,7 +3450,7 @@ pub async fn reconcile<'s, R: Runtime>(
         }
         // It ran at the last pass, and its process ended since. Kept only if it is started again,
         // or will be: anything else that holds it is its state.
-        let before = match running.contains(&uid) || unlisted {
+        let before = match running.contains(&uid) || unlisted.is_some() {
             true => None,
             false => runs.remove(&uid),
         };
@@ -3446,6 +3479,14 @@ pub async fn reconcile<'s, R: Runtime>(
             // change makes a new pass.
             PowerState::Running if held() => {
                 ("failed", crate::runtime::COMPUTE_BEING_REMOVED.to_owned())
+            }
+            // It may run: it is not started a second time, nor said not to run.
+            PowerState::Running if let Some(since) = unlisted => {
+                let Some(known) = last_known(inst, reported.get(&uid), since) else {
+                    continue;
+                };
+                gen_ = known.1;
+                (known.0, crate::runtime::UNLISTED.to_owned())
             }
             // The view that follows has it.
             PowerState::Running if stands == holds::Standing::Superseded => {
@@ -3484,9 +3525,7 @@ pub async fn reconcile<'s, R: Runtime>(
                                 up.insert(uid);
                                 locked(ports).insert(uid, true);
                                 let again = before.is_some();
-                                // Known already when the list failed: it may have run all along.
-                                runs.entry(uid)
-                                    .or_insert_with(|| before.map_or_else(Run::new, |r| r.next()));
+                                runs.insert(uid, before.map_or_else(Run::new, |r| r.next()));
                                 waiting |= again;
                                 match again {
                                     true => ended(),
@@ -3541,7 +3580,7 @@ pub async fn reconcile<'s, R: Runtime>(
         ) {
             continue;
         }
-        let (_, _, message) = &now;
+        let (phase, _, message) = &now;
         let Scope::Project { org, project } = &inst.metadata.scope else {
             continue;
         };
@@ -3556,7 +3595,7 @@ pub async fn reconcile<'s, R: Runtime>(
                 project: project.to_string(),
                 name: inst.metadata.name.to_string(),
                 uid: uid.to_string(),
-                phase: phase.into(),
+                phase: phase.clone(),
                 observed_generation: gen_,
                 runtime: runtime_name.into(),
                 message: message.clone(),
@@ -3589,7 +3628,7 @@ pub async fn reconcile<'s, R: Runtime>(
         *still = up.contains(uid) || unsettled;
     }
     let alike = |of: &BTreeSet<Uuid>, u: Uuid| of.iter().any(|o| net::same_ports(*o, u));
-    *taken = if unlisted && wanted.iter().any(|u| alike(&wanted, *u)) {
+    *taken = if unlisted.is_some() && wanted.iter().any(|u| alike(&wanted, *u)) {
         None
     } else {
         // What the runtime could not tell about may run still: none is let in for that.

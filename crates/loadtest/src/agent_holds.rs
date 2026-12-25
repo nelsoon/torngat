@@ -18,7 +18,7 @@ const WEB_FROZEN: &[u8] =
     br#"{"v":1,"orgs":[],"projects":[{"org":"acme","project":"web","level":"stopped"}]}"#;
 
 /// A session of node `n1`, as the agent runs it, without storage.
-fn session(pki: &Pki, a: &Fake, runtime: &FakeRuntime) -> tokio::task::JoinHandle<()> {
+pub(super) fn session(pki: &Pki, a: &Fake, runtime: &FakeRuntime) -> tokio::task::JoinHandle<()> {
     let (cfg, runtime) = (pki.node("n1", a.addr), runtime.clone());
     tokio::spawn(async move {
         let connector = torngat_agent::Connector::new(&cfg).unwrap();
@@ -43,7 +43,7 @@ fn session(pki: &Pki, a: &Fake, runtime: &FakeRuntime) -> tokio::task::JoinHandl
     })
 }
 
-fn put(a: &Fake, name: &str, revision: u64) -> Uuid {
+pub(super) fn put(a: &Fake, name: &str, revision: u64) -> Uuid {
     let uid = Uuid::now_v7();
     let json = instance("n1", name, uid);
     a.put(Kind::Instance, &uid.to_string(), revision, json);
@@ -59,7 +59,7 @@ fn put_other(a: &Fake, uid: Uuid, revision: u64) {
     a.put(Kind::Instance, &uid.to_string(), revision, json);
 }
 
-async fn until(what: &str, f: impl Fn() -> bool) {
+pub(super) async fn until(what: &str, f: impl Fn() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(15);
     while !f() {
         assert!(Instant::now() < deadline, "not in time: {what}");

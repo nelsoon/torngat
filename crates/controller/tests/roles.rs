@@ -945,6 +945,34 @@ async fn an_unassigned_instance_that_does_not_stop_keeps_its_interfaces() {
     g.e.store.shutdown().await.unwrap();
 }
 
+/// A node whose `compute` is being removed says so of an instance it does not start, also while it
+/// cannot list what runs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compute_being_removed_is_said_while_what_runs_cannot_be_listed() {
+    let g = Guests::new().await;
+    let running = g.agent();
+    let uid = g.runs("vm-1").await;
+    let (s, v) = set_roles(&g.api, "n2", json!([])).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    keeps(
+        g.dirs.1.path(),
+        r#"{"version":1,"roles":[],"removals":[{"role":"compute","number":1,"forced":false}]}"#,
+    )
+    .await;
+    g.runtime.unlisted(true);
+    create_instance(&g.api, "vm-2").await;
+    put_on(&g.e, "vm-2", "n2").await;
+    let vm = in_phase(&g.api, "vm-2", "failed").await;
+    let why = vm["status"]["message"].as_str();
+    assert_eq!(why, Some(torngat_agent::runtime::COMPUTE_BEING_REMOVED));
+    g.runtime.unlisted(false);
+    several_passes().await;
+    assert_eq!(g.runtime.running().await, [uid]);
+    assert_eq!(g.runtime.starts(uid), 1);
+    running.abort();
+    g.e.store.shutdown().await.unwrap();
+}
+
 /// An instance whose process ended is started again on a node where nothing else happens (#701),
 /// and says so until it has run for a while. One that was stopped is not. A list of what runs that
 /// fails is not taken for their end.
