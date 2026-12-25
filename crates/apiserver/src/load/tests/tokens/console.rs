@@ -1,5 +1,6 @@
 //! An open console ends with what let it in (`crate::console`): its caller is checked again while it
 //! is open.
+#![allow(clippy::panic)]
 
 use std::sync::atomic::AtomicBool;
 
