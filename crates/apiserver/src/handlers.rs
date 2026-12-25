@@ -1,10 +1,13 @@
 //! Request handlers.
 
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::rejection::{JsonRejection, QueryRejection};
-use axum::extract::{Extension, Path, Query, State};
+use axum::extract::{Extension, FromRequest, Path, Query, Request, State};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
@@ -59,6 +62,25 @@ pub(crate) fn body<T>(b: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> 
             ApiError::InvalidArgument(said)
         }
     })
+}
+
+/// A body that may be left out: an empty one, whatever its content type, is `{}`.
+pub(crate) struct OrEmpty<T>(pub(crate) Result<Json<T>, JsonRejection>);
+
+impl<T: Default + DeserializeOwned, S: Send + Sync> FromRequest<S> for OrEmpty<T> {
+    type Rejection = Infallible;
+
+    async fn from_request(req: Request, st: &S) -> Result<Self, Infallible> {
+        let (head, sent) = req.into_parts();
+        // With the request's extensions: the bound on a body's size is one of them.
+        let mut whole = Request::new(sent);
+        *whole.extensions_mut() = head.extensions.clone();
+        Ok(Self(match Bytes::from_request(whole, st).await {
+            Ok(sent) if sent.is_empty() => Ok(Json(T::default())),
+            Ok(sent) => Json::from_request(Request::from_parts(head, sent.into()), st).await,
+            Err(e) => Err(e.into()),
+        }))
+    }
 }
 
 pub(crate) fn query<T>(q: Result<Query<T>, QueryRejection>) -> Result<T, ApiError> {
@@ -132,6 +154,7 @@ pub(crate) async fn in_own_task<T: Send + 'static>(
 // ---------- instances ----------
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct CreateQuery {
     instance_id: String,
     request_id: Option<Uuid>,
@@ -376,6 +399,7 @@ pub(crate) async fn load_instance(
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct ListQuery {
     pub(crate) page_size: Option<usize>,
     pub(crate) page_token: Option<String>,
@@ -505,6 +529,7 @@ async fn update_then(
 }
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct DeleteQuery {
     pub(crate) etag: Option<String>,
 }

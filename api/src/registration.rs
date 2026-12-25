@@ -125,8 +125,11 @@ impl NodeRegistration {
 
 /// Body of `POST /v1/platform/nodeRegistrations?node_registration_id=<name>`. `roles` is required
 /// (empty: the node gets no role, whatever the automatic setup says). `ek_sha256`, `serial` and
-/// `bmc_address` are refused when set: not in this release (#415).
+/// `bmc_address` are refused when set.
+///
+/// They are not in this release (#415).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct CreateNodeRegistrationRequest {
     pub roles: BTreeSet<Role>,
@@ -160,11 +163,13 @@ impl CreateNodeRegistrationRequest {
 /// A registration as `GET /v1/platform/nodeRegistrations[/{name}]` shows it. A reader of an
 /// answer takes a field it does not know (a later release's, #415), as for every other answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct NodeRegistrationInfo {
     /// The node's future name; the resource is `platform/nodeRegistrations/{name}`.
     pub name: Name,
     pub roles: BTreeSet<Role>,
     pub labels: BTreeMap<String, String>,
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
     #[serde(with = "time::serde::rfc3339")]
     pub create_time: OffsetDateTime,
 }

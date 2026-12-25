@@ -9,15 +9,16 @@
 
 use axum::extract::rejection::{JsonRejection, QueryRejection};
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
-use axum::extract::{Extension, Path, Query, Request, State, WebSocketUpgrade};
+use axum::extract::{Extension, Path, Query, State, WebSocketUpgrade};
 use axum::http::Uri;
-use axum::{Json, body::Body, http::HeaderMap};
+use axum::{Json, body::Body};
 use serde::de::value::{Error, MapDeserializer};
 use serde::de::{DeserializeOwned, Deserializer, Error as _, Visitor};
 use serde::forward_to_deserialize_any;
 use torngat_api::read::ReadParams;
 
 use crate::ApiError;
+use crate::handlers::OrEmpty;
 
 /// The longest name that a refusal repeats: longer than any that is a parameter's.
 const MAX_NAME: usize = 32;
@@ -55,10 +56,9 @@ impl<T> Takes for State<T> {}
 impl<T> Takes for Extension<T> {}
 impl<T> Takes for Path<T> {}
 impl<T> Takes for Result<Json<T>, JsonRejection> {}
+impl<T> Takes for OrEmpty<T> {}
 impl Takes for Result<WebSocketUpgrade, WebSocketUpgradeRejection> {}
-impl Takes for HeaderMap {}
 impl Takes for Body {}
-impl Takes for Request {}
 
 /// Refuses `uri` when its query has a parameter that is not one of `taken` and that not every route
 /// takes, or has one twice. The answer names it, but for a name no parameter could have, which may be

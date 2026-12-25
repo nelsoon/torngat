@@ -18,6 +18,7 @@ pub const ORGANIZATION_SESSIONS_FULL: &str = "ORGANIZATION_SESSIONS_FULL";
 /// Body of `POST /v1/orgs/{org}/sessions`, by its `grant`: what the session is asked with. A grant
 /// or a field that is not known is refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "grant", rename_all = "snake_case", deny_unknown_fields)]
 pub enum CreateSessionRequest {
     /// The token of an identity provider of the organization, sent as the request's bearer and
@@ -30,11 +31,14 @@ pub enum CreateSessionRequest {
 
 /// A session as the API shows it. It never lasts longer than the token it was made from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SessionInfo {
     /// 32 hex digits, no secret.
     pub id: String,
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
     #[serde(with = "time::serde::rfc3339")]
     pub create_time: OffsetDateTime,
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
     #[serde(with = "time::serde::rfc3339")]
     pub expire_time: OffsetDateTime,
     /// The seconds left when this was answered, for a client whose clock is wrong.
@@ -45,6 +49,7 @@ pub struct SessionInfo {
 /// The answer to `POST /v1/orgs/{org}/sessions`. Only the token's hash is stored: it is shown this
 /// once.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CreateSessionResponse {
     /// The full token text, the bearer of every other request. A plain text, which is not erased
     /// when dropped: who makes or keeps it moves it to a type that is.

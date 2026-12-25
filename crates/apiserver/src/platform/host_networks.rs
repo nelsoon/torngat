@@ -5,6 +5,7 @@ use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
 use torngat_api::Scope;
 use torngat_api::network::{HostNetwork, HostNetworkSpec, HostNetworkStatus};
+use torngat_api::view::Empty;
 use uuid::Uuid;
 
 use crate::auth::Authorized;
@@ -21,6 +22,7 @@ pub(crate) const HOST_NETWORKS: Kind = Kind {
 };
 
 #[derive(Debug, Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
 pub struct CreateHostNetworkQuery {
     host_network_id: String,
 }
@@ -111,7 +113,7 @@ pub async fn delete_host_network(
     Extension(by): Extension<Authorized>,
     Path(h): Path<String>,
     q: Params<DeleteQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<Empty>, ApiError> {
     let n = name("host network", &h)?;
     let cur = HOST_NETWORKS
         .find_for_delete(&st, &Scope::Platform, &n, query(q)?)
@@ -119,5 +121,5 @@ pub async fn delete_host_network(
     HOST_NETWORKS
         .delete(&by, &Scope::Platform, &n, cur.revision)
         .await?;
-    Ok(Json(serde_json::json!({})))
+    Ok(Json(Empty {}))
 }

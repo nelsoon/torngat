@@ -209,6 +209,7 @@ pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
     let offline = scopes.iter().any(|s| s == "offline_access");
     let refresh = refresh.map(|token| Refresh {
         token,
+        sent: false,
         token_endpoint: issuer.token_endpoint().to_owned(),
         scopes,
         client_secret: secret,
@@ -218,10 +219,10 @@ pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
         organization: organization.clone(),
         issuer: issuer_url.clone(),
         client_id: client_id.clone(),
-        token: tokens.id,
+        subject: tokens.subject,
         refresh,
     };
-    let (subject, until) = place.keep(&api, new, replaced).await?;
+    let (subject, until) = place.keep(&api, new, &tokens.id, replaced).await?;
     let end = if renewable { ", then renewed" } else { "" };
     let called = tokens
         .name

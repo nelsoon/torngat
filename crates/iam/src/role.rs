@@ -239,6 +239,8 @@ fn predefined_roles() -> [Role; 6] {
         P::IamPolicyGet,
         P::IamDenyRulesList,
         P::IamDenyRulesGet,
+        P::IamServiceAccountsList,
+        P::IamServiceAccountsGet,
     ];
     let admin_adds = [
         P::TenancyOrganizationsUpdate,
@@ -259,6 +261,11 @@ fn predefined_roles() -> [Role; 6] {
         P::IamTagKeysDelete,
         P::IamTagBindingsCreate,
         P::IamTagBindingsDelete,
+        P::IamServiceAccountsCreate,
+        P::IamServiceAccountsUpdate,
+        P::IamServiceAccountsDelete,
+        P::IamServiceAccountKeysCreate,
+        P::IamServiceAccountKeysDelete,
     ];
     let platform_viewer = [
         P::PlatformOrganizationsList,

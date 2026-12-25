@@ -114,7 +114,7 @@ Your settings stay: the instances that should run start again by themselves then
   `403 PERMISSION_DENIED`, a start of an instance, the parts of an image's upload, giving or taking away a role, and changing
   your own roles, your tags, your deny rules and your organization's limits too. What is also over a limit gets the
   freeze's refusal, and that of the limit after the lift. Someone who must lose access meanwhile is stopped at your
-  identity provider. The message says what is frozen and the operator's reason. In `details`, `reason` is `FROZEN`, and
+  identity provider, and a service account's key can still be removed. The message says what is frozen and the operator's reason. In `details`, `reason` is `FROZEN`, and
   `metadata` has the frozen `resource`, the id of the `freeze`, its `level` and the operator's reason as
   `freeze_reason`; only `resource` when the freeze's record is damaged. Someone who may not make the change anyway gets
   the usual refusal, which does not speak of the freeze.

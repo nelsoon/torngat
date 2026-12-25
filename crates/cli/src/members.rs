@@ -261,7 +261,7 @@ pub(crate) async fn end_waits(
                         "FAILED_PRECONDITION: the wait for member {id} already ended"
                     )) =>
             {
-                eprintln!("member {id} ({node}): {e}");
+                eprintln!("member {id} ({node}): {}", output::one_line(&e.text));
                 skipped.push(json!({
                     "node": node.as_str(),
                     "member": id,
@@ -278,7 +278,7 @@ pub(crate) async fn end_waits(
         if !json {
             print(&format!(
                 "member {id} ({node}): the wait ended ({}). {}\n",
-                output::field(&a, "/how"),
+                output::one_line(&output::field(&a, "/how")),
                 output::end_wait_text(&a)
             ));
         }
@@ -379,7 +379,7 @@ pub(crate) async fn force_compute(
     } else {
         print(&format!(
             "removal {number} of compute ({node}): force due at {}\n",
-            output::field(&a, "/compute/force_at")
+            output::one_line(&output::field(&a, "/compute/force_at"))
         ));
     }
     Ok(())

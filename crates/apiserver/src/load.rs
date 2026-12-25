@@ -203,7 +203,7 @@ impl Loads {
         if plan.nodes.is_empty() && !(later && checked.is_some()) {
             return Ok(Loaded::default());
         }
-        let by = Instant::now() + self.within;
+        let by = self.by();
         let sets = match who {
             Who::Key => &self.key_sets,
             Who::User(_) | Who::Account(_) => &self.sets,
@@ -254,13 +254,18 @@ impl Loads {
         found.map_err(|key| ApiError::Internal(format!("{}: read as absent", key.as_str())))
     }
 
+    /// By when a read that begins now must be over.
+    pub(crate) fn by(&self) -> Instant {
+        Instant::now() + self.within
+    }
+
     /// A turn to read the role bindings on `on`, held for as long as what was read, and by when the
     /// read must be over.
     pub(crate) async fn given(
         &self,
         on: &Scope,
     ) -> Result<(OwnedSemaphorePermit, Instant), ApiError> {
-        let by = Instant::now() + self.within;
+        let by = self.by();
         let waited = tokio::time::timeout_at(by, self.given.clone().acquire_owned()).await;
         match waited {
             Ok(Ok(turn)) => Ok((turn, by)),

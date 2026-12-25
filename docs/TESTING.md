@@ -260,6 +260,42 @@ than the protocol number's (`no_operation_answers_failed_precondition_as_a_statu
 The store's write-budget measurement (writes/s of a single fsyncing replica) is an example, not a
 test: `cargo run -p torngat-store --example write_budget --release` (optional `STORM_WRITES=n`).
 
+## Schemas of the API's types
+
+Every type of `api/` that is read or written as JSON has a schema, with the feature `schema`
+(`cargo test -p torngat-api --all-features schema`). The tests are `api/src/schema/tests.rs`:
+values made from each schema are read by the type and written back, then changed at one place at a
+time (a field more or less, `null`, another type, a number past its bound), and the reader and the
+schema must agree on each. Where they may differ is one function there, `may_differ`.
+
+A new type: derive `schemars::JsonSchema` beside `serde`'s and add its name to `described!`, or to
+`NOT_DESCRIBED` when no client sends or reads it; `every_type_is_described` names one that is in
+neither. A time takes `schemars(with = "crate::schema::Time")`, an enum with `#[serde(other)]`
+takes `schemars(transform = crate::schema::open)`, and a type with a `Deserialize` of its own needs
+a schema by hand and its values in `what_a_name_s_reader_refuses_its_schema_refuses`.
+`crate::validate` checks a value against a schema with the keywords the description uses, and
+fails on any other.
+
+## The API's description
+
+`api/openapi/customer.json` and `operator.json` are generated and committed. After a change of a
+route, of a type of `api/` or of its doc comments:
+
+```sh
+cargo run -p torngat-apiserver --features describe --example describe
+```
+
+`the_committed_description_is_the_generated_one` fails until then and shows the first lines that
+differ. The other tests are in `crates/apiserver/src/describe/tests.rs`
+(`cargo test -p torngat-apiserver --all-features describe`). They pin the names that a client's
+generated code has: the operations' ids (a permission's name, or the id in `SHARED` where several
+calls ask the same one, or none) and the schemas'.
+
+The first paragraph of a doc comment in `api/` is published: say there what a user of the API needs,
+and after an empty line what is for who changes the code. An issue or decision in parentheses is
+left out; `no_description_says_anything_internal` fails on any other, on a link or a name of the code.
+A new parameter needs its text in `api/src/describe.rs`.
+
 ## Tests cited by docs/SECURITY-NOTES.md
 
 Each sub-point (the leaf bullet) of `docs/SECURITY-NOTES.md` names the test that enforces it after

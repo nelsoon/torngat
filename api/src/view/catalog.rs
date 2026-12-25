@@ -21,10 +21,12 @@ shown!(CatalogImage, CatalogVolumeType, CatalogNetwork);
 
 /// Which item it is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CatalogMeta {
     pub name: Name,
     /// An item made again under the name of a deleted one is another one.
     pub uid: Uuid,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -58,6 +60,7 @@ impl CatalogMeta {
 
 /// An image of the platform that boot disks can be made from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CatalogImage {
     pub metadata: CatalogMeta,
     pub spec: CatalogImageSpec,
@@ -65,12 +68,14 @@ pub struct CatalogImage {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CatalogImageSpec {
     #[serde(default)]
     pub description: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CatalogImageStatus {
     /// Size of the disk that the image holds: boot disks made from it are at least this big.
     pub size_bytes: u64,
@@ -106,16 +111,20 @@ impl CatalogImage {
 
 /// A type that volumes, boot disks and images can be of.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CatalogVolumeType {
     pub metadata: CatalogMeta,
     pub spec: CatalogVolumeTypeSpec,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CatalogVolumeTypeSpec {
     #[serde(default)]
     pub description: String,
-    /// What each disk of this type may do. Shown whole.
+    /// What each disk of this type may do.
+    ///
+    /// Shown whole.
     #[serde(default, skip_serializing_if = "DiskLimits::is_empty")]
     pub limits: DiskLimits,
 }
@@ -140,19 +149,22 @@ impl CatalogVolumeType {
 
 /// A provider network that networks of projects can name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CatalogNetwork {
     pub metadata: CatalogMeta,
     pub spec: CatalogNetworkSpec,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CatalogNetworkSpec {
     pub pool: CatalogPool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CatalogPool {
-    /// Whether its addresses reach outside the operator's networks.
+    /// Whether its addresses reach outside the platform's networks.
     pub scope: PoolScope,
 }
 

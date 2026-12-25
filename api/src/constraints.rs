@@ -22,6 +22,7 @@ pub const MAX_RECORD_LEN: usize = 4096;
 /// The limits, each with what it is when nobody set it. A field that is not known is refused, at
 /// any depth: a limit that was mistyped must not read as none.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ConstraintsSpec {
     #[serde(default)]
@@ -33,6 +34,7 @@ pub struct ConstraintsSpec {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ComputeConstraints {
     /// Where the images of its projects may come from. The platform's images are not concerned.
@@ -44,6 +46,7 @@ pub struct ComputeConstraints {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectImages {
     #[default]
@@ -55,6 +58,7 @@ pub enum ProjectImages {
 
 /// `null`: no limit.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct MaxInstance {
     #[serde(default)]
@@ -64,6 +68,7 @@ pub struct MaxInstance {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct StorageConstraints {
     /// The largest volume, the boot disk of an instance too. `null`: no limit.
@@ -72,6 +77,7 @@ pub struct StorageConstraints {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct NetworkConstraints {
     /// Whether a project may have a network on a provider network whose addresses are external.
@@ -124,6 +130,7 @@ impl ConstraintsSpec {
 
 /// The limits of an organization, as they are answered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Constraints {
     /// Every limit. Absent when what is stored cannot be read: what a limit would be asked for is
     /// then refused with `503`, until the limits are set again.
@@ -133,6 +140,7 @@ pub struct Constraints {
     pub etag: Etag,
     /// The last change; absent when none was ever set. Who made it is in the record alone: every
     /// member reads this answer.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -146,6 +154,7 @@ pub struct Constraints {
 /// Body of the `PUT`: it replaces every limit, one that is left out by its default. The etag is the
 /// one of the last read, so that a change made since is not lost.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PutConstraintsRequest {
     pub spec: ConstraintsSpec,
@@ -154,11 +163,13 @@ pub struct PutConstraintsRequest {
 
 /// The `details` of a `400 CONSTRAINT_VIOLATED`: every limit that the request goes over.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ConstraintViolated {
     pub violations: Vec<Violation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Violation {
     /// The limit's name.
     pub constraint: String,

@@ -267,6 +267,8 @@ def norm(c, local=False):
 def is_cmd(c):
     return re.match(r"(scripts/test-\S+|cargo (fmt|clippy|nextest run|test))\b", c) is not None
 def kind(c):
+    if c == "scripts/test-no-schemas.sh":
+        return "lint"  # it needs the crates of Cargo.lock, which the job `scripts` does not have
     if c.startswith(("scripts/test-", "cargo fmt")):
         return "scripts"
     return "lint" if c.startswith("cargo clippy") or c.endswith("--doc") else "test"

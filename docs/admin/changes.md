@@ -431,6 +431,7 @@ of its reads, lists, creates and changes:
 - `torngat --session NAME`, `torngat whoami` and `torngat logout` use a sign-in kept in `~/.config/torngat/sessions`
   ([Signing in](../user/sign-in.md)). `torngat login` signs a person in, in a browser, at their
   organization's identity provider. **The API takes no sign-in yet**, so that `torngat login` ends with its refusal.
+  The client hands the provider's token in once, for a session of the platform's own, and `torngat logout` ends that session.
 - `torngat provider login-file` writes a file that people sign in with (`torngat login --file`), in place of typing the
   addresses ([For the command-line client](identity-providers.md#for-the-command-line-client)).
 - Nothing changes for the administrator's key: where there is a key file, it is used unless a session is
@@ -497,6 +498,25 @@ of its reads, lists, creates and changes:
   ten: remove them, and send the delete again. The provider can be disabled at any time.
 - One that cannot be read is in the list with the reason `unreadable`. It gives nothing; delete it, and give the role
   again.
+
+## Service accounts can be recorded
+
+- The API records service accounts, identities for programs, of an organization: at `/v1/orgs/{org}/serviceAccounts`, and
+  their keys at `/v1/orgs/{org}/serviceAccounts/{account}/keys`. **Nothing can use one yet**: a recorded key opens nothing.
+- An account can be given a role on its organization or on a project of it, as a person can:
+  `"principal": {"kind": "service_account", "owner": {"kind": "organization", "org": "acme"}, "account": "app"}`. The role
+  bindings of a deleted account stay, and give nothing, with the reason `account_gone`; remove them. An account made
+  again under the name does not get them.
+- A deny rule can be about an account of the organization, or let one through, in the API alone for now. An account that a
+  rule is about cannot be deleted: delete the rule first.
+- An account never adds a key to an account, not even with the role `admin`, so it cannot give `admin` to
+  anyone either: a person does both.
+- A key is recorded by its fingerprint. Never send a key or a certificate. It ends after 90 days unless the request
+  says otherwise, and after 366 at most.
+- An organization can have 256 accounts and 2,048 keys, an account 2 keys, ended ones among them: enough to put a
+  new one in the old one's place, then remove the old one.
+- Under a [freeze](organizations.md#freeze-a-customer), a key can still be removed, and nothing else of an account changed.
+- One that cannot be read is in the list with `unreadable`. None of its keys works; delete it and make it again.
 
 ## The log names the administrator key that changed a node
 

@@ -1093,6 +1093,7 @@ pub(super) async fn every_operation(seam: &Seam, source: &Counted) -> Vec<(&'sta
             "set_level_hold",
             text(seam.set_level_hold(true, crate::Proof::default()).await),
         ),
+        ("scheduler_state", text(seam.scheduler_state().await)),
         (
             "destroy_volume_key",
             text(

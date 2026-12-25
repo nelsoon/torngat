@@ -112,6 +112,16 @@ impl Client {
         .await
     }
 
+    /// `Scheduler.State`, as [`crate::Seam::scheduler_state`].
+    pub async fn scheduler_state(
+        &self,
+    ) -> Result<Option<torngat_api::node::SchedulerStatus>, OpError> {
+        self.operation(v1::SchedulerStateRequest {}, |mut rpc, r| async move {
+            rpc.scheduler_state(r).await
+        })
+        .await
+    }
+
     /// `Node.RenewalToken`, as [`crate::Seam::renewal_token`]: whether it replaced one.
     pub async fn renewal_token(
         &self,

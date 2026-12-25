@@ -1,14 +1,16 @@
-//! Errors in the AIP-193 shape: `{"error": {"code", "status", "message"}}`, with `details` where a
-//! client may want the reason apart from the text ([`ApiError::PrincipalInFlight`],
+//! Errors, answered as an [`ErrorBody`] (the AIP-193 shape), with `details` where a client may want
+//! the reason apart from the text ([`ApiError::PrincipalInFlight`],
 //! [`ApiError::ApiBusy`], [`ApiError::PermissionDenied`], [`ApiError::Frozen`],
 //! [`ApiError::ConstraintViolated`], [`ApiError::LimitsUnreadable`]).
+
+use std::collections::BTreeMap;
 
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use serde_json::{Value, json};
 use torngat_api::Scope;
-use torngat_api::constraints::Violation;
+use torngat_api::constraints::{ConstraintViolated, Violation};
+use torngat_api::error::{ErrorBody, ErrorDetail, ErrorInfo, Status};
 use torngat_api::iam::{
     DENIED_BY_RULE, MAX_CUSTOM_ROLES_NAMED, MAX_DENY_RULES_NAMED, PermissionDenied, RoleName,
 };
@@ -71,8 +73,8 @@ pub enum ApiError {
     #[error("too many requests from this address are being authenticated at once: retry")]
     TooManyInFlight,
     /// A change that may be made so many times in a time, before that time is over (an identity
-    /// provider's keys thrown away, #557), or one at a time while another is made: `429` with `Retry-After`, the seconds left. Nothing was
-    /// done.
+    /// provider's keys thrown away, #557), or one at a time while another is made: `429` with
+    /// `Retry-After`, the seconds left. Nothing was done.
     #[error("{why}: retry in {wait} s")]
     TooSoon { why: String, wait: u64 },
     /// The caller has as many requests being served at once as one principal may from the network
@@ -229,6 +231,10 @@ pub enum ApiError {
     /// `id`, which only a caller who may list them there is told.
     #[error("{what} already exists{}", same_as(.id.as_deref()))]
     AlreadyGiven { what: String, id: Option<String> },
+    /// The key is the service account's already, under this name: a request sent again, its first
+    /// answer lost, is done.
+    #[error("this key is recorded for the service account already, as {0}")]
+    KeyRecorded(torngat_api::Name),
     /// Without it, nobody could administer the organization any more: the message says why.
     #[error("{0}")]
     WouldLockOut(String),
@@ -278,6 +284,94 @@ impl std::fmt::Display for DeniedAfter {
     }
 }
 
+/// A kind of [`ApiError`]: what each of its answers has in common.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ErrorKind {
+    /// The variant's name.
+    pub name: &'static str,
+    pub code: StatusCode,
+    pub status: Status,
+    /// Nothing was done: it carries `Retry-After`, the client may send the request elsewhere, or
+    /// again after a while.
+    pub retry_after: bool,
+}
+
+/// The table of the kinds. A variant without its row does not compile.
+macro_rules! kinds {
+    ($($name:ident: $code:ident $status:ident $retry_after:literal,)+) => {
+        impl ApiError {
+            /// Every kind of error an answer can be.
+            pub fn kinds() -> &'static [ErrorKind] {
+                &[$(ErrorKind {
+                    name: stringify!($name),
+                    code: StatusCode::$code,
+                    status: Status::$status,
+                    retry_after: $retry_after,
+                },)+]
+            }
+
+            fn kind(&self) -> ErrorKind {
+                match self {
+                    $(Self::$name { .. } => ErrorKind {
+                        name: stringify!($name),
+                        code: StatusCode::$code,
+                        status: Status::$status,
+                        retry_after: $retry_after,
+                    },)+
+                }
+            }
+        }
+    };
+}
+
+// The HTTP status, the status in the body, and whether it carries `Retry-After`.
+kinds! {
+    InvalidArgument: BAD_REQUEST InvalidArgument false,
+    Unauthenticated: UNAUTHORIZED Unauthenticated false,
+    TokenRefused: UNAUTHORIZED Unauthenticated false,
+    TooManyRefusals: TOO_MANY_REQUESTS ResourceExhausted false,
+    TooManyInFlight: TOO_MANY_REQUESTS ResourceExhausted true,
+    TooSoon: TOO_MANY_REQUESTS ResourceExhausted true,
+    PrincipalInFlight: TOO_MANY_REQUESTS ResourceExhausted true,
+    ApiBusy: TOO_MANY_REQUESTS ResourceExhausted true,
+    BodyTooSlow: REQUEST_TIMEOUT DeadlineExceeded false,
+    NotFound: NOT_FOUND NotFound false,
+    OnOperatorsSide: NOT_FOUND NotFound false,
+    AlreadyExists: CONFLICT AlreadyExists false,
+    NameTaken: CONFLICT AlreadyExists false,
+    Aborted: CONFLICT Aborted false,
+    FailedPrecondition: BAD_REQUEST FailedPrecondition false,
+    ConstraintViolated: BAD_REQUEST ConstraintViolated false,
+    LimitsUnreadable: SERVICE_UNAVAILABLE Unavailable false,
+    Unavailable: SERVICE_UNAVAILABLE Unavailable false,
+    NoUid: SERVICE_UNAVAILABLE Unavailable true,
+    NoLeader: SERVICE_UNAVAILABLE Unavailable true,
+    NotCaughtUp: SERVICE_UNAVAILABLE Unavailable true,
+    KeyUnchecked: SERVICE_UNAVAILABLE Unavailable true,
+    SignInUnchecked: SERVICE_UNAVAILABLE Unavailable true,
+    SignInUnreadable: SERVICE_UNAVAILABLE Unavailable true,
+    SessionEnded: UNAUTHORIZED Unauthenticated false,
+    SignInBusy: SERVICE_UNAVAILABLE Unavailable true,
+    SessionNotEnded: SERVICE_UNAVAILABLE Unavailable true,
+    SessionsFull: TOO_MANY_REQUESTS ResourceExhausted false,
+    SignInRefusedForNow: SERVICE_UNAVAILABLE Unavailable true,
+    PermissionDenied: FORBIDDEN PermissionDenied false,
+    Frozen: FORBIDDEN PermissionDenied false,
+    DeniedAfter: FORBIDDEN PermissionDenied false,
+    NotOf: FORBIDDEN PermissionDenied false,
+    RoleNotHeld: FORBIDDEN PermissionDenied false,
+    PermissionNotHeld: FORBIDDEN PermissionDenied false,
+    AlreadyGiven: CONFLICT AlreadyExists false,
+    KeyRecorded: CONFLICT AlreadyExists false,
+    WouldLockOut: CONFLICT WouldLockOut false,
+    AdminKeyOnly: FORBIDDEN PermissionDenied false,
+    PermissionUnchecked: SERVICE_UNAVAILABLE Unavailable true,
+    PermissionUnread: SERVICE_UNAVAILABLE Unavailable true,
+    DenyRulesUnreadable: SERVICE_UNAVAILABLE Unavailable true,
+    NotCleared: SERVICE_UNAVAILABLE Unavailable true,
+    Internal: INTERNAL_SERVER_ERROR Internal false,
+}
+
 impl ApiError {
     /// The refusal of a change by the freeze of `of`, whose record is `hold` if it can be read.
     pub(crate) fn frozen(of: &Scope, hold: Option<Hold>) -> Self {
@@ -307,75 +401,8 @@ impl ApiError {
     }
 
     fn parts(&self) -> (StatusCode, &'static str) {
-        match self {
-            ApiError::InvalidArgument(_) => (StatusCode::BAD_REQUEST, "INVALID_ARGUMENT"),
-            ApiError::Unauthenticated | ApiError::TokenRefused(_) | ApiError::SessionEnded => {
-                (StatusCode::UNAUTHORIZED, "UNAUTHENTICATED")
-            }
-            ApiError::TooManyRefusals
-            | ApiError::TooManyInFlight
-            | ApiError::PrincipalInFlight
-            | ApiError::ApiBusy
-            | ApiError::SessionsFull
-            | ApiError::TooSoon { .. } => (StatusCode::TOO_MANY_REQUESTS, "RESOURCE_EXHAUSTED"),
-            ApiError::BodyTooSlow => (StatusCode::REQUEST_TIMEOUT, "DEADLINE_EXCEEDED"),
-            ApiError::DeniedAfter(e) => e.denied.parts(),
-            ApiError::PermissionDenied { .. }
-            | ApiError::Frozen { .. }
-            | ApiError::NotOf(_)
-            | ApiError::RoleNotHeld { .. }
-            | ApiError::PermissionNotHeld { .. }
-            | ApiError::AdminKeyOnly => (StatusCode::FORBIDDEN, "PERMISSION_DENIED"),
-            ApiError::NotFound(_) | ApiError::OnOperatorsSide => {
-                (StatusCode::NOT_FOUND, "NOT_FOUND")
-            }
-            ApiError::AlreadyExists(_) | ApiError::NameTaken(_) | ApiError::AlreadyGiven { .. } => {
-                (StatusCode::CONFLICT, "ALREADY_EXISTS")
-            }
-            ApiError::WouldLockOut(_) => (StatusCode::CONFLICT, "WOULD_LOCK_OUT"),
-            ApiError::Aborted(_) => (StatusCode::CONFLICT, "ABORTED"),
-            ApiError::FailedPrecondition(_) => (StatusCode::BAD_REQUEST, "FAILED_PRECONDITION"),
-            ApiError::ConstraintViolated(_) => (StatusCode::BAD_REQUEST, "CONSTRAINT_VIOLATED"),
-            ApiError::Unavailable
-            | ApiError::NoUid
-            | ApiError::LimitsUnreadable(_)
-            | ApiError::NoLeader
-            | ApiError::NotCaughtUp
-            | ApiError::KeyUnchecked
-            | ApiError::SignInUnchecked
-            | ApiError::SignInUnreadable
-            | ApiError::SignInBusy
-            | ApiError::SessionNotEnded
-            | ApiError::SignInRefusedForNow
-            | ApiError::PermissionUnchecked
-            | ApiError::PermissionUnread
-            | ApiError::DenyRulesUnreadable
-            | ApiError::NotCleared(_) => (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE"),
-            ApiError::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL"),
-        }
-    }
-
-    /// Nothing was done: the client may send the request elsewhere, or again after a second.
-    fn is_to_repeat(&self) -> bool {
-        matches!(
-            self,
-            ApiError::NoLeader
-                | ApiError::NotCaughtUp
-                | ApiError::KeyUnchecked
-                | ApiError::SignInUnchecked
-                | ApiError::SignInUnreadable
-                | ApiError::SignInBusy
-                | ApiError::SessionNotEnded
-                | ApiError::SignInRefusedForNow
-                | ApiError::PermissionUnchecked
-                | ApiError::PermissionUnread
-                | ApiError::DenyRulesUnreadable
-                | ApiError::NotCleared(_)
-                | ApiError::NoUid
-                | ApiError::TooManyInFlight
-                | ApiError::PrincipalInFlight
-                | ApiError::ApiBusy
-        )
+        let kind = self.kind();
+        (kind.code, kind.status.name())
     }
 
     /// Whether a caller may do something was not told because the store did not answer, or was not
@@ -393,30 +420,35 @@ impl ApiError {
     /// A client takes it that nothing was done: a `401` too, after which it signs in again and
     /// repeats the request.
     pub(crate) fn says_nothing_was_done(&self) -> bool {
-        self.parts().0 == StatusCode::UNAUTHORIZED || self.is_to_repeat()
+        self.parts().0 == StatusCode::UNAUTHORIZED || self.kind().retry_after
     }
 
     /// The one entry of the AIP-193 `details`: which bound on the requests served at once
     /// ([`crate::places`]) refused the request, or why the caller's token was, as the `reason` of an
-    /// `ErrorInfo`, or which role binding gives the same, or that the limits cannot be read; or `FROZEN`
+    /// `ErrorInfo`, or which role binding gives the same, which key of the account it is already, or that the limits cannot be read; or `FROZEN`
     /// as that, with what is frozen, the freeze's id, its level and the operator's reason; or the
     /// permission it lacks and the roles that would do ([`torngat_api::iam::PermissionDenied`]); or the
     /// limits it goes over ([`torngat_api::constraints::ConstraintViolated`]).
-    fn detail(&self) -> Option<Value> {
-        let of_request = json!({"place": "request"});
+    fn detail(&self) -> Option<ErrorDetail> {
+        let place = || BTreeMap::from([("place".to_owned(), "request".to_owned())]);
+        let none = BTreeMap::new();
         let (reason, metadata) = match self {
-            ApiError::PrincipalInFlight => ("PRINCIPAL_IN_FLIGHT", of_request),
-            ApiError::ApiBusy => ("API_BUSY", of_request),
-            ApiError::SessionsFull => (ORGANIZATION_SESSIONS_FULL, json!({})),
-            ApiError::SessionEnded => (SESSION_ENDED, json!({})),
-            ApiError::TokenRefused(refusal) => (refusal.public_reason()?, json!({})),
-            ApiError::AlreadyGiven { id: Some(id), .. } => {
-                ("ROLE_ALREADY_GIVEN", json!({"role_binding": id}))
+            ApiError::PrincipalInFlight => ("PRINCIPAL_IN_FLIGHT", place()),
+            ApiError::ApiBusy => ("API_BUSY", place()),
+            ApiError::SessionsFull => (ORGANIZATION_SESSIONS_FULL, none),
+            ApiError::SessionEnded => (SESSION_ENDED, none),
+            ApiError::TokenRefused(refusal) => (refusal.public_reason()?, none),
+            ApiError::AlreadyGiven { id, .. } => {
+                let id = id.iter().map(|id| ("role_binding".to_owned(), id.clone()));
+                ("ROLE_ALREADY_GIVEN", id.collect())
             }
             ApiError::DeniedAfter(e) => return e.denied.detail(),
-            ApiError::AlreadyGiven { id: None, .. } => ("ROLE_ALREADY_GIVEN", json!({})),
-            ApiError::DenyRulesUnreadable => ("DENY_RULES_UNREADABLE", json!({})),
-            ApiError::LimitsUnreadable(_) => ("LIMITS_UNREADABLE", json!({})),
+            ApiError::DenyRulesUnreadable => ("DENY_RULES_UNREADABLE", none),
+            ApiError::LimitsUnreadable(_) => ("LIMITS_UNREADABLE", none),
+            ApiError::KeyRecorded(name) => {
+                let key = BTreeMap::from([("key".to_owned(), name.to_string())]);
+                ("KEY_ALREADY_RECORDED", key)
+            }
             ApiError::PermissionDenied {
                 permission,
                 resource,
@@ -433,19 +465,17 @@ impl ApiError {
                 roles,
                 ..
             } => {
-                let mut detail = json!(PermissionDenied {
-                    permission: permission.name().to_owned(),
-                    resource: resource.clone(),
-                    roles: roles.predefined.clone(),
+                return Some(ErrorDetail::PermissionDenied(PermissionDenied {
                     custom_roles: (roles.custom.iter().take(MAX_CUSTOM_ROLES_NAMED))
                         .cloned()
                         .collect(),
-                    more_roles: roles.custom.len() > MAX_CUSTOM_ROLES_NAMED,
-                    reason: (!roles.rules.is_empty()).then(|| DENIED_BY_RULE.to_owned()),
                     decided_by: roles.named_rules().to_vec(),
-                });
-                detail["@type"] = json!(format!("{}/PermissionDenied", torngat_pki::API_NAME));
-                return Some(detail);
+                    more_roles: roles.custom.len() > MAX_CUSTOM_ROLES_NAMED,
+                    permission: permission.name().to_owned(),
+                    reason: (!roles.rules.is_empty()).then(|| DENIED_BY_RULE.to_owned()),
+                    resource: resource.clone(),
+                    roles: roles.predefined.clone(),
+                }));
             }
             ApiError::Frozen {
                 of,
@@ -453,24 +483,30 @@ impl ApiError {
                 level,
                 reason,
             } => {
-                let mut about = json!({"resource": of});
+                let mut about = vec![("resource", of.clone())];
                 if let (Some(freeze), Some(level), Some(reason)) = (freeze, level, reason) {
-                    about["freeze"] = json!(freeze);
-                    about["level"] = json!(level);
-                    about["freeze_reason"] = json!(reason);
+                    about.extend([
+                        ("freeze", freeze.to_string()),
+                        ("level", level.name().to_owned()),
+                        ("freeze_reason", reason.clone()),
+                    ]);
                 }
-                return Some(error_info("FROZEN", about));
+                let about = about.into_iter().map(|(k, v)| (k.to_owned(), v));
+                ("FROZEN", about.collect())
             }
             ApiError::ConstraintViolated(over) => {
-                let violations: Vec<&Violation> = over.iter().map(|(_, v)| v).collect();
-                return Some(json!({
-                    "@type": format!("{}/ConstraintViolated", torngat_pki::API_NAME),
-                    "violations": violations,
+                let violations = over.iter().map(|(_, v)| v.clone()).collect();
+                return Some(ErrorDetail::ConstraintViolated(ConstraintViolated {
+                    violations,
                 }));
             }
             _ => return None,
         };
-        Some(error_info(reason, metadata))
+        Some(ErrorDetail::Reason {
+            domain: torngat_pki::API_NAME.to_owned(),
+            metadata,
+            reason: reason.to_owned(),
+        })
     }
 
     /// Logs this error of a request whose client went away: its status, and an internal error's
@@ -486,16 +522,6 @@ impl ApiError {
             "a request ended in an error after its client went away"
         );
     }
-}
-
-/// A `google.rpc.ErrorInfo`, whose `metadata` is a map of texts.
-fn error_info(reason: &str, metadata: Value) -> Value {
-    json!({
-        "@type": "type.googleapis.com/google.rpc.ErrorInfo",
-        "reason": reason,
-        "domain": torngat_pki::API_NAME,
-        "metadata": metadata,
-    })
 }
 
 impl From<StoreError> for ApiError {
@@ -574,12 +600,14 @@ impl IntoResponse for ApiError {
         if let ApiError::Internal(detail) = &self {
             tracing::error!(%detail, "internal error");
         }
-        let (code, status) = self.parts();
-        let mut body = json!({"error": {"code": code.as_u16(), "status": status, "message": self.to_string()}});
-        if let Some(detail) = self.detail() {
-            body["error"]["details"] = json!([detail]);
-        }
-        let mut resp = (code, Json(body)).into_response();
+        let kind = self.kind();
+        let error = ErrorInfo {
+            code: kind.code.as_u16(),
+            details: self.detail().into_iter().collect(),
+            message: self.to_string(),
+            status: kind.status,
+        };
+        let mut resp = (kind.code, Json(ErrorBody { error })).into_response();
         // A refused caller does not keep its connection: hyper closes it after this answer, so
         // that refused requests cannot hold connections open. Nor does one whose body did not come.
         if matches!(
@@ -594,15 +622,13 @@ impl IntoResponse for ApiError {
                 axum::http::HeaderValue::from_static("close"),
             );
         }
-        if self.is_to_repeat() {
-            resp.headers_mut().insert(
-                axum::http::header::RETRY_AFTER,
-                axum::http::HeaderValue::from_static(RETRY_AFTER),
-            );
-        }
-        if let ApiError::TooSoon { wait, .. } = self {
+        if kind.retry_after {
+            let after = match self {
+                ApiError::TooSoon { wait, .. } => wait.into(),
+                _ => axum::http::HeaderValue::from_static(RETRY_AFTER),
+            };
             resp.headers_mut()
-                .insert(axum::http::header::RETRY_AFTER, wait.into());
+                .insert(axum::http::header::RETRY_AFTER, after);
         }
         resp
     }
@@ -612,6 +638,316 @@ impl IntoResponse for ApiError {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use serde_json::json;
+
+    /// An error of each kind, and the body it was answered with before the body had a type
+    /// ([`ErrorBody`]): the same bytes, and every kind of the table is here.
+    #[tokio::test]
+    async fn an_error_answer_is_the_same_bytes_as_before() {
+        let s = String::from;
+        let roles = |predefined: &[&str], custom: usize| WouldDo {
+            predefined: predefined
+                .iter()
+                .map(|r| RoleName::new(*r).unwrap())
+                .collect(),
+            custom: (0..custom)
+                .map(|i| RoleName::new(format!("r-{i}")).unwrap())
+                .collect(),
+            rules: Vec::new(),
+        };
+        let acme = torngat_api::Name::new("acme").unwrap();
+        let over = Violation::new("max_disks", "spec.disks", 4, &acme);
+        let denied = ApiError::PermissionDenied {
+            permission: torngat_iam::Permission::ComputeInstancesGet,
+            resource: s("orgs/acme"),
+            roles: WouldDo {
+                rules: vec![s("orgs/acme/denyRules/no-reads")],
+                ..WouldDo::default()
+            },
+        };
+        let answers = [
+            (
+                ApiError::InvalidArgument(s("a \"b\" <é>")),
+                r#"{"error":{"code":400,"message":"a \"b\" <é>","status":"INVALID_ARGUMENT"}}"#,
+            ),
+            (
+                ApiError::Unauthenticated,
+                r#"{"error":{"code":401,"message":"authentication required","status":"UNAUTHENTICATED"}}"#,
+            ),
+            (
+                ApiError::TokenRefused(torngat_oidc::Refusal::TokenExpired),
+                r#"{"error":{"code":401,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"TOKEN_EXPIRED"}],"message":"the token has expired","status":"UNAUTHENTICATED"}}"#,
+            ),
+            (
+                ApiError::TooManyRefusals,
+                r#"{"error":{"code":429,"message":"too many failed authentications from this address: wait a minute","status":"RESOURCE_EXHAUSTED"}}"#,
+            ),
+            (
+                ApiError::TooManyInFlight,
+                r#"{"error":{"code":429,"message":"too many requests from this address are being authenticated at once: retry","status":"RESOURCE_EXHAUSTED"}}"#,
+            ),
+            (
+                ApiError::TooSoon {
+                    why: s("w"),
+                    wait: 7,
+                },
+                r#"{"error":{"code":429,"message":"w: retry in 7 s","status":"RESOURCE_EXHAUSTED"}}"#,
+            ),
+            (
+                ApiError::PrincipalInFlight,
+                r#"{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"place":"request"},"reason":"PRINCIPAL_IN_FLIGHT"}],"message":"too many requests of this key are being served at once by this controller: retry","status":"RESOURCE_EXHAUSTED"}}"#,
+            ),
+            (
+                ApiError::ApiBusy,
+                r#"{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"place":"request"},"reason":"API_BUSY"}],"message":"this controller is serving as many requests at once as it can: retry","status":"RESOURCE_EXHAUSTED"}}"#,
+            ),
+            (
+                ApiError::BodyTooSlow,
+                r#"{"error":{"code":408,"message":"the request's body did not arrive in time: nothing was done","status":"DEADLINE_EXCEEDED"}}"#,
+            ),
+            (
+                ApiError::NotFound(s("x")),
+                r#"{"error":{"code":404,"message":"x not found","status":"NOT_FOUND"}}"#,
+            ),
+            (
+                ApiError::OnOperatorsSide,
+                r#"{"error":{"code":404,"message":"this organization is not served here: it is the platform's own, on the operators' API (by default port 8444 of a controller, or 8081 on the controller itself), under the name platform.torngat","status":"NOT_FOUND"}}"#,
+            ),
+            (
+                ApiError::AlreadyExists(s("x")),
+                r#"{"error":{"code":409,"message":"x already exists","status":"ALREADY_EXISTS"}}"#,
+            ),
+            (
+                ApiError::NameTaken(s("x")),
+                r#"{"error":{"code":409,"message":"x","status":"ALREADY_EXISTS"}}"#,
+            ),
+            (
+                ApiError::Aborted(s("x")),
+                r#"{"error":{"code":409,"message":"x","status":"ABORTED"}}"#,
+            ),
+            (
+                ApiError::FailedPrecondition(s("x")),
+                r#"{"error":{"code":400,"message":"x","status":"FAILED_PRECONDITION"}}"#,
+            ),
+            (
+                ApiError::ConstraintViolated(vec![(s("too many"), over)]),
+                r#"{"error":{"code":400,"details":[{"@type":"api.torngat/ConstraintViolated","violations":[{"constraint":"max_disks","field":"spec.disks","limit":"4","set_on":"orgs/acme"}]}],"message":"too many","status":"CONSTRAINT_VIOLATED"}}"#,
+            ),
+            (
+                ApiError::LimitsUnreadable(acme.clone()),
+                r#"{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"LIMITS_UNREADABLE"}],"message":"the limits of orgs/acme cannot be read, so nothing was made or changed: its administrator sets them again","status":"UNAVAILABLE"}}"#,
+            ),
+            (
+                ApiError::Unavailable,
+                r#"{"error":{"code":503,"message":"service unavailable, retry","status":"UNAVAILABLE"}}"#,
+            ),
+            (
+                ApiError::NoUid,
+                r#"{"error":{"code":503,"message":"nothing new can be made at this moment: this request did nothing, retry","status":"UNAVAILABLE"}}"#,
+            ),
+            (
+                ApiError::NoLeader,
+                r#"{"error":{"code":503,"message":"no controller leads the cluster now: retry","status":"UNAVAILABLE"}}"#,
+            ),
+            (
+                ApiError::NotCaughtUp,
+                r#"{"error":{"code":503,"message":"this controller has not caught up with the cluster yet: retry","status":"UNAVAILABLE"}}"#,
+            ),
+            (
+                ApiError::KeyUnchecked,
+                r#"{"error":{"code":503,"message":"the caller's key cannot be checked now: retry","status":"UNAVAILABLE"}}"#,
+            ),
+            (
+                ApiError::SignInUnchecked,
+                r#"{"error":{"code":503,"message":"a sign-in cannot be checked now: retry","status":"UNAVAILABLE"}}"#,
+            ),
+            (
+                ApiError::SignInUnreadable,
+                r#"{"error":{"code":503,"message":"a sign-in cannot be checked now: retry","status":"UNAVAILABLE"}}"#,
+            ),
+            (
+                ApiError::SessionEnded,
+                r#"{"error":{"code":401,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"SESSION_ENDED"}],"message":"this session has ended: sign in again","status":"UNAUTHENTICATED"}}"#,
+            ),
+            (
+                ApiError::SignInBusy,
+                r#"{"error":{"code":503,"message":"too many sign-ins are being made at once: retry","status":"UNAVAILABLE"}}"#,
+            ),
+            (
+                ApiError::SessionNotEnded,
+                r#"{"error":{"code":503,"message":"this session could not be ended now: retry","status":"UNAVAILABLE"}}"#,
+            ),
+            (
+                ApiError::SessionsFull,
+                r#"{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"ORGANIZATION_SESSIONS_FULL"}],"message":"this organization has the most sessions it can have: sign out elsewhere, or ask its administrator","status":"RESOURCE_EXHAUSTED"}}"#,
+            ),
+            (
+                ApiError::SignInRefusedForNow,
+                r#"{"error":{"code":503,"message":"a sign-in cannot be checked now: retry","status":"UNAVAILABLE"}}"#,
+            ),
+            (
+                ApiError::PermissionDenied {
+                    permission: torngat_iam::Permission::ComputeInstancesGet,
+                    resource: s("orgs/acme"),
+                    roles: roles(&["viewer"], 0),
+                },
+                r#"{"error":{"code":403,"details":[{"@type":"api.torngat/PermissionDenied","decided_by":[],"permission":"compute.instances.get","resource":"orgs/acme","roles":["viewer"]}],"message":"compute.instances.get is not granted on orgs/acme","status":"PERMISSION_DENIED"}}"#,
+            ),
+            (
+                ApiError::Frozen {
+                    of: s("orgs/acme"),
+                    freeze: Some(uuid::Uuid::nil()),
+                    level: Some(torngat_seam::holds::Level::Stopped),
+                    reason: Some(s("unpaid")),
+                },
+                r#"{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"freeze":"00000000-0000-0000-0000-000000000000","freeze_reason":"unpaid","level":"stopped","resource":"orgs/acme"},"reason":"FROZEN"}],"message":"orgs/acme is frozen by the platform's operator: unpaid","status":"PERMISSION_DENIED"}}"#,
+            ),
+            (
+                denied.having_saved(s("the labels were saved")),
+                r#"{"error":{"code":403,"details":[{"@type":"api.torngat/PermissionDenied","decided_by":["orgs/acme/denyRules/no-reads"],"permission":"compute.instances.get","reason":"DENIED_BY_RULE","resource":"orgs/acme","roles":[]}],"message":"compute.instances.get is denied on orgs/acme by orgs/acme/denyRules/no-reads: the labels were saved","status":"PERMISSION_DENIED"}}"#,
+            ),
+            (
+                ApiError::NotOf(s("orgs/acme")),
+                r#"{"error":{"code":403,"message":"only who is signed in to orgs/acme can ask this","status":"PERMISSION_DENIED"}}"#,
+            ),
+            (
+                ApiError::RoleNotHeld {
+                    role: s("editor"),
+                    permission: torngat_iam::Permission::ComputeInstancesGet,
+                    resource: s("orgs/acme"),
+                    roles: roles(&[], 1),
+                },
+                r#"{"error":{"code":403,"details":[{"@type":"api.torngat/PermissionDenied","custom_roles":["r-0"],"decided_by":[],"permission":"compute.instances.get","resource":"orgs/acme","roles":[]}],"message":"the role editor is given only by who holds all of it: compute.instances.get is not granted on orgs/acme","status":"PERMISSION_DENIED"}}"#,
+            ),
+            (
+                ApiError::PermissionNotHeld {
+                    permission: torngat_iam::Permission::ComputeInstancesGet,
+                    resource: s("orgs/acme"),
+                    roles: roles(&["viewer"], 0),
+                },
+                r#"{"error":{"code":403,"details":[{"@type":"api.torngat/PermissionDenied","decided_by":[],"permission":"compute.instances.get","resource":"orgs/acme","roles":["viewer"]}],"message":"a role is made only of what its maker holds: compute.instances.get is not granted on orgs/acme","status":"PERMISSION_DENIED"}}"#,
+            ),
+            (
+                ApiError::AlreadyGiven {
+                    what: s("x"),
+                    id: Some(s("b1")),
+                },
+                r#"{"error":{"code":409,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"role_binding":"b1"},"reason":"ROLE_ALREADY_GIVEN"}],"message":"x already exists: role binding b1 gives the same","status":"ALREADY_EXISTS"}}"#,
+            ),
+            (
+                ApiError::KeyRecorded(torngat_api::Name::new("ci").unwrap()),
+                r#"{"error":{"code":409,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"key":"ci"},"reason":"KEY_ALREADY_RECORDED"}],"message":"this key is recorded for the service account already, as ci","status":"ALREADY_EXISTS"}}"#,
+            ),
+            (
+                ApiError::WouldLockOut(s("x")),
+                r#"{"error":{"code":409,"message":"x","status":"WOULD_LOCK_OUT"}}"#,
+            ),
+            (
+                ApiError::AdminKeyOnly,
+                r#"{"error":{"code":403,"message":"only an administrator key can make this change","status":"PERMISSION_DENIED"}}"#,
+            ),
+            (
+                ApiError::PermissionUnchecked,
+                r#"{"error":{"code":503,"message":"the permission this request needs cannot be checked now: retry","status":"UNAVAILABLE"}}"#,
+            ),
+            (
+                ApiError::PermissionUnread,
+                r#"{"error":{"code":503,"message":"the permission this request needs cannot be checked now: retry","status":"UNAVAILABLE"}}"#,
+            ),
+            (
+                ApiError::DenyRulesUnreadable,
+                r#"{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"DENY_RULES_UNREADABLE"}],"message":"the deny rules of the organization cannot be used: nothing is allowed in it until they are repaired","status":"UNAVAILABLE"}}"#,
+            ),
+            (
+                ApiError::NotCleared(s("project")),
+                r#"{"error":{"code":503,"message":"what the deleted project left is still being removed: retry","status":"UNAVAILABLE"}}"#,
+            ),
+            (
+                ApiError::Internal(s("not said")),
+                r#"{"error":{"code":500,"message":"internal error","status":"INTERNAL"}}"#,
+            ),
+        ];
+        let kinds: Vec<_> = answers.iter().map(|(e, _)| e.kind()).collect();
+        assert_eq!(kinds, ApiError::kinds());
+        // The other forms of a detail.
+        let named: Vec<_> = (0..MAX_CUSTOM_ROLES_NAMED)
+            .map(|i| format!("\"r-{i}\""))
+            .collect();
+        let more = format!(
+            r#"{{"error":{{"code":403,"details":[{{"@type":"api.torngat/PermissionDenied","custom_roles":[{}],"decided_by":[],"more_roles":true,"permission":"compute.instances.get","resource":"orgs/acme","roles":[]}}],"message":"compute.instances.get is not granted on orgs/acme","status":"PERMISSION_DENIED"}}}}"#,
+            named.join(",")
+        );
+        let forms = [
+            (
+                ApiError::PermissionDenied {
+                    permission: torngat_iam::Permission::ComputeInstancesGet,
+                    resource: s("orgs/acme"),
+                    roles: roles(&[], MAX_CUSTOM_ROLES_NAMED + 1),
+                },
+                more.as_str(),
+            ),
+            // A freeze whose record cannot be read.
+            (
+                ApiError::Frozen {
+                    of: s("orgs/acme"),
+                    freeze: None,
+                    level: None,
+                    reason: None,
+                },
+                r#"{"error":{"code":403,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"resource":"orgs/acme"},"reason":"FROZEN"}],"message":"orgs/acme is frozen by the platform's operator","status":"PERMISSION_DENIED"}}"#,
+            ),
+            (
+                ApiError::AlreadyGiven {
+                    what: s("x"),
+                    id: None,
+                },
+                r#"{"error":{"code":409,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"ROLE_ALREADY_GIVEN"}],"message":"x already exists","status":"ALREADY_EXISTS"}}"#,
+            ),
+        ];
+        for (e, text) in answers.into_iter().chain(forms) {
+            let kind = e.kind();
+            let resp = e.into_response();
+            assert_eq!(resp.status(), kind.code, "{kind:?}");
+            let retry = resp.headers().get(axum::http::header::RETRY_AFTER);
+            let wait = if kind.name == "TooSoon" { "7" } else { "1" };
+            assert_eq!(
+                retry.map(axum::http::HeaderValue::as_bytes),
+                kind.retry_after.then_some(wait.as_bytes()),
+                "{kind:?}"
+            );
+            let sent = axum::body::to_bytes(resp.into_body(), 1 << 16).await;
+            assert_eq!(sent.unwrap(), text, "{kind:?}");
+        }
+    }
+
+    /// The kinds that say "nothing was done, send it again", all of them.
+    #[test]
+    fn every_error_kind_is_in_the_table() {
+        let retried = ApiError::kinds().iter().filter(|k| k.retry_after);
+        assert_eq!(
+            retried.map(|k| k.name).collect::<Vec<_>>(),
+            [
+                "TooManyInFlight",
+                "TooSoon",
+                "PrincipalInFlight",
+                "ApiBusy",
+                "NoUid",
+                "NoLeader",
+                "NotCaughtUp",
+                "KeyUnchecked",
+                "SignInUnchecked",
+                "SignInUnreadable",
+                "SignInBusy",
+                "SessionNotEnded",
+                "SignInRefusedForNow",
+                "PermissionUnchecked",
+                "PermissionUnread",
+                "DenyRulesUnreadable",
+                "NotCleared",
+            ]
+        );
+        assert_eq!(ApiError::kinds().len(), 44);
+    }
 
     /// What an open console waits for: a store that does not answer, in each form that a check of a
     /// caller may give it, and no other answer, though it is a `503` too.
@@ -680,7 +1016,7 @@ mod tests {
         let answer = async |e: ApiError| {
             let (head, body) = e.into_response().into_parts();
             let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
-            let mut body: Value = serde_json::from_slice(&body).unwrap();
+            let mut body: serde_json::Value = serde_json::from_slice(&body).unwrap();
             let message = body["error"]["message"].take();
             (head.status, head.headers, body, message)
         };

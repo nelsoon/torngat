@@ -7687,6 +7687,41 @@ async fn role_removals_are_listed_running_or_ended_with_what_may_remain() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The removals of roles take the parameters that every read takes, with `state` too; a value that
+/// is not one, or any other parameter, is refused still.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn role_removals_take_the_parameters_of_a_read() {
+    let e = env().await;
+    let cluster = testing::cluster();
+    let token = revision::RevisionToken {
+        cluster,
+        position: 1,
+    };
+    let token = token.encode();
+    let get = async |query: &str| {
+        let uri = format!("/v1/platform/roleRemovals?{query}");
+        call(&e.app, "GET", &uri, None, true).await
+    };
+    let both = format!("consistency=leader&min_revision={token}");
+    for query in [
+        "consistency=leader".to_owned(),
+        both.clone(),
+        format!("state=ended&{both}"),
+    ] {
+        let (s, v) = get(&query).await;
+        assert_eq!((s, &v["removals"]), (StatusCode::OK, &json!([])), "{query}");
+    }
+    for query in [
+        "consistency=any".to_owned(),
+        "min_revision=1".to_owned(),
+        format!("{both}&node=n1"),
+        format!("{both}&consistency=leader"),
+    ] {
+        refused(get(&query).await, "INVALID_ARGUMENT", "");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// `/v1/platform/settings/boot` (`docs/SECURITY-NOTES.md`, **boot proof**): administrators only;
 /// without a record, as required as TPMs are and nothing accepted; lists of SHA-256 digests,
 /// bounded, checked, stored as a versioned record.
@@ -8608,6 +8643,65 @@ async fn a_change_of_a_custom_role_is_logged_without_its_texts() {
         ]
     );
     assert!(!log.to_lowercase().contains("secret"), "{log}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// S-R23: each change of a service account and of its keys is logged once, with who made it and the
+/// account by its full name and its uid. What is refused is not.
+#[tokio::test]
+async fn no_log_field_holds_an_account_s_bare_name() {
+    let e = env().await;
+    let logs = LogCapture::start();
+    let all = "/v1/orgs/acme/serviceAccounts";
+    let (new, one) = (
+        format!("{all}?service_account_id=billing-bot"),
+        format!("{all}/billing-bot"),
+    );
+    let print = format!("torngatk1-sha256:{}", "0f".repeat(32));
+    let key = json!({"name": "ci", "fingerprint": print});
+    let mut uid = String::new();
+    for (method, uri, body, want) in [
+        ("POST", new.clone(), json!({}), StatusCode::OK),
+        ("POST", new, json!({}), StatusCode::CONFLICT),
+        ("POST", format!("{one}/keys"), key.clone(), StatusCode::OK),
+        ("POST", format!("{one}/keys"), key, StatusCode::CONFLICT),
+        (
+            "PATCH",
+            one.clone(),
+            json!({"spec": {"disabled": true}}),
+            StatusCode::OK,
+        ),
+        (
+            "DELETE",
+            format!("{one}/keys/ci"),
+            json!({}),
+            StatusCode::OK,
+        ),
+        ("DELETE", one, json!({}), StatusCode::OK),
+    ] {
+        let (s, v) = call(&e.app, method, &uri, Some(body), true).await;
+        assert_eq!(s, want, "{method} {uri}: {v}");
+        if uid.is_empty() {
+            uid = v["metadata"]["uid"].as_str().unwrap().to_owned();
+        }
+    }
+    let log = logs.text();
+    let at = |l: &str| l.find("service account ").map(|at| l[at..].to_owned());
+    let lines: Vec<String> = log.lines().filter_map(at).collect();
+    let said = [
+        "created",
+        &format!("changed, key ci added: {print}"),
+        "disabled",
+        &format!("changed, key ci removed: {print}"),
+        "deleted",
+    ];
+    let object = format!("object=orgs/acme/serviceAccounts/billing-bot uid={uid} by_name=test");
+    assert_eq!(lines, said.map(|s| format!("service account {s} {object}")));
+    // Nowhere else in the log either.
+    for line in log.lines() {
+        let rest = line.replace("orgs/acme/serviceAccounts/billing-bot", "");
+        assert!(!rest.contains("billing-bot"), "{line}");
+    }
     e.store.shutdown().await.unwrap();
 }
 

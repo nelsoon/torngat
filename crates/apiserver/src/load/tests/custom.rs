@@ -63,7 +63,7 @@ impl Env {
 }
 
 /// Writes something in `acme`, once, right after what a change of role bindings rests on was read:
-/// such a read asks for no key.
+/// such a read asks for rows, and for no key but an account's.
 struct ThenWrites(Store, Mutex<Option<Operation>>);
 
 impl ReadIndexed for ThenWrites {
@@ -74,10 +74,9 @@ impl ReadIndexed for ThenWrites {
     fn read_set(&self, set: ReadSet, _: Instant) -> Answer<'_, SetRead> {
         Box::pin(async move {
             let read = self.0.read_set(&set).await?;
-            let write = match set.keys() {
-                [] => self.1.lock().unwrap().take(),
-                _ => None,
-            };
+            let of_account = |k: &Key| k.as_str().contains("/serviceaccounts/");
+            let is_it = !set.prefixes().is_empty() && set.keys().iter().all(of_account);
+            let write = is_it.then(|| self.1.lock().unwrap().take()).flatten();
             if let Some(write) = write {
                 moves(&self.0, &org(), vec![write]).await;
             }
@@ -88,7 +87,7 @@ impl ReadIndexed for ThenWrites {
 
 impl Env {
     /// Has `write` made as [`ThenWrites`] says.
-    fn once_read(&mut self, write: Operation) {
+    pub(super) fn once_read(&mut self, write: Operation) {
         let source = Arc::new(ThenWrites(self.store.clone(), Mutex::new(Some(write))));
         self.st.seam = self.st.seam.clone().with_read_index(source);
     }
@@ -627,6 +626,11 @@ fn a_grant_s_role_is_printed_with_its_owner() {
         r#"custom_roles.rs: format!("orgs/{}/roles/{}", self.org, self.role)"#,
         r#"routes.rs: .add(Get, "/v1/roles/{role}", Reads, signed_in, roles::get_role)"#,
         r#"routes.rs: const CUSTOM_ROLE: &str = "/v1/orgs/{org}/roles/{role}";"#,
+        // The same paths in the API's description: the names of the operations, and its tests.
+        r#"ids.rs: ("GET /v1/roles/{role}", "iam.predefinedRoles.get"),"#,
+        r#"ids.rs: ("GET /v1/orgs/{org}/roles/{role}", "iam.roles.get"),"#,
+        "tests.rs: GET /v1/roles/{role} iam.predefinedRoles.get",
+        "tests.rs: GET /v1/orgs/{org}/roles/{role} iam.roles.get",
         // The table of role bindings, where one has an owner.
         r#"output.rs: role = format!("{role} ({owner}'s)");"#,
         // `role_as` itself.

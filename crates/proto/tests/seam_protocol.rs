@@ -83,7 +83,7 @@ fn calls(service: &str) -> Vec<(String, String, String)> {
 /// them.
 #[test]
 fn every_seam_message_has_a_bound() {
-    let used: BTreeSet<String> = ["Store", "Operations", "Relay", "Serving"]
+    let used: BTreeSet<String> = ["Store", "Operations", "Relay", "Serving", "Scheduling"]
         .iter()
         .flat_map(|s| calls(s))
         .flat_map(|(_, req, answer)| [req, answer])
@@ -102,7 +102,8 @@ fn every_seam_message_has_a_bound() {
 /// `Member.FirstCertificates` are let through the word `member` by name, and every other name
 /// holding it is refused (owner's decision Q449 a on #144). Since protocol 6 (S2-6b) the two
 /// services the controller program asks of the serving program, each of one call: the boot
-/// proof's relay (`Node.ProveBoot`) and the serving program's state.
+/// proof's relay (`Node.ProveBoot`) and the serving program's state. Since protocol 16 (#571) the
+/// scheduling program's state likewise, and `Scheduler.State`, which gives it to the API.
 #[test]
 fn the_seam_s_calls_are_the_pinned_list() {
     const STORE: &[&str] = &[
@@ -150,6 +151,7 @@ fn the_seam_s_calls_are_the_pinned_list() {
         "Level.Hold",
         "Project.End",
         "Uid.New",
+        "Scheduler.State",
     ];
     /// The calls let through the word `member`, by name: none changes Raft's voters.
     const MEMBER_RECORDS: &[&str] = &[
@@ -167,14 +169,18 @@ fn the_seam_s_calls_are_the_pinned_list() {
     assert_eq!(names("Operations"), ops);
     assert_eq!(names("Relay"), ["ProveBoot"]);
     assert_eq!(names("Serving"), ["State"]);
+    assert_eq!(names("Scheduling"), ["State"]);
     let text = proto();
     let services: Vec<&str> = text
         .lines()
         .filter_map(|l| l.strip_prefix("service "))
         .filter_map(|l| l.split_whitespace().next())
         .collect();
-    assert_eq!(services, ["Store", "Operations", "Relay", "Serving"]);
-    let all: Vec<String> = ["Store", "Operations", "Relay", "Serving"]
+    assert_eq!(
+        services,
+        ["Store", "Operations", "Relay", "Serving", "Scheduling"]
+    );
+    let all: Vec<String> = ["Store", "Operations", "Relay", "Serving", "Scheduling"]
         .into_iter()
         .flat_map(names)
         .collect();
@@ -240,6 +246,21 @@ fn seam_messages_encode_as_known_answers() {
         refused.encode_to_vec(),
         // failed { member { not_ended { id: 2, state: REMOVING } } }
         [0x12, 8, 0x5a, 6, 0x7a, 4, 0x08, 2, 0x10, 5]
+    );
+    let paused = v1::SchedulerStateAnswer {
+        answer: Some(v1::scheduler_state_answer::Answer::State(
+            v1::SchedulerState {
+                state: Some(v1::scheduler_state::State::Paused(v1::SchedulerPaused {
+                    reason: "ab".into(),
+                    since_unix_ms: 300,
+                })),
+            },
+        )),
+    };
+    assert_eq!(
+        paused.encode_to_vec(),
+        // state { paused { reason: "ab", since_unix_ms: 300 } }
+        [0x0a, 9, 0x1a, 7, 0x0a, 2, b'a', b'b', 0x10, 0xac, 0x02]
     );
 }
 

@@ -116,6 +116,7 @@ pub const SERVING_CALLS: &[&[&str]] = &[
         "LevelHold",
         "ProjectEnd",
         "UidNew",
+        "SchedulerState",
     ],
     &[
         "/torngat.seam.v1.Relay/ProveBoot",
@@ -157,14 +158,17 @@ pub const PLATFORM_CALLS: &[&[&str]] = &[
         "AdminKeysReplace",
         "LevelHold",
         "ProjectEnd",
+        "SchedulerState",
     ],
 ];
 
 /// The calls the scheduling program may make (`seam.proto`): the shared calls of `Store` and its
-/// four of its own (S2-5d-3), no serving-only call of `Store`, no operation.
+/// four of its own (S2-5d-3), no serving-only call of `Store`, no operation, and since protocol 16
+/// its scheduler's state (#571 AS-3).
 pub const SCHEDULING_CALLS: &[&[&str]] = &[
     SHARED_CALLS,
     store_calls!["LeadToken", "Barrier", "TransactIn", "VolumeKeyDestroyed"],
+    &["/torngat.seam.v1.Scheduling/State"],
 ];
 
 /// The calls a caller may make, by gRPC path.
@@ -624,6 +628,10 @@ impl Server {
         let states = v1::serving_server::ServingServer::new(relay::States(shared.clone()))
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_MESSAGE_BYTES);
+        let scheduler =
+            v1::scheduling_server::SchedulingServer::new(relay::SchedulerStates(shared.clone()))
+                .max_decoding_message_size(MAX_MESSAGE_BYTES)
+                .max_encoding_message_size(MAX_MESSAGE_BYTES);
         let service = v1::store_server::StoreServer::new(Handler(shared))
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_MESSAGE_BYTES);
@@ -646,6 +654,7 @@ impl Server {
             .add_service(operations)
             .add_service(relay)
             .add_service(states)
+            .add_service(scheduler)
             .serve_with_incoming_shutdown(incoming, async move {
                 stop.await;
                 stopping.stopping.send_replace(true);

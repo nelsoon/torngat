@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use torngat_api::compute::Instance;
 use torngat_api::constraints::{Constraints, ConstraintsRecord, ConstraintsSpec};
 use torngat_api::deny::DenyPrincipal;
-use torngat_api::iam::{Node, RoleBinding, RoleName};
+use torngat_api::iam::{AccountOwner, Node, RoleBinding, RoleName, ServiceAccount};
 use torngat_api::identity::IdentityProvider;
 use torngat_api::image::{Checksum, Image, ImagePhase};
 use torngat_api::network::{Network, ProviderNetwork};
@@ -24,8 +24,8 @@ use torngat_api::tenancy::{Organization, Project, State, StateKey};
 use torngat_api::view::samples::{self, MARKERS, paths};
 use torngat_api::{Name, Object, Operation};
 use torngat_iam::{
-    BindingRecord, DenyRuleRecord, Format, StoredRole, StoredTagKey, StoredTagValue, Tags,
-    encode_tags,
+    AccountKeyCount, AccountRecord, BindingRecord, DenyRuleRecord, Format, StoredRole,
+    StoredTagKey, StoredTagValue, Tags, encode_tags,
 };
 use torngat_seam::holds::{self, Hold};
 use torngat_store::{Key, Precondition, Prefix, Store};
@@ -48,7 +48,7 @@ const GUEST: &[u8] = b"login: ";
 /// The part that is uploaded.
 const PART: &str = "hello";
 /// In each parameter of a path: the names of the samples.
-const NAMES: [(&str, &str); 15] = [
+const NAMES: [(&str, &str); 16] = [
     ("{org}", "acme"),
     ("{project}", "web"),
     ("{provider}", "corp"),
@@ -60,20 +60,27 @@ const NAMES: [(&str, &str); 15] = [
     ("{part}", "1"),
     ("{binding}", BINDING),
     ("{role}", "viewer"),
+    ("{account}", "app"),
     ("{rule}", "freeze"),
+    // A tag's; a service account's is [`ACCOUNT_KEY`].
     ("{key}", "env"),
     ("{value}", "prod"),
     // `Operation::sample`'s.
     ("{id}", "00000000-0000-0000-0000-000000000005"),
 ];
 
+/// The sample's, in the path of a service account.
+const ACCOUNT_KEY: &str = "ci";
+
 /// What an error says, its `details` too: the permission that is lacking, the bound that held the
-/// request back, the role binding that gives the same, or the limits it goes over.
-const ERROR_SHOWN: [&str; 17] = [
+/// request back, the role binding that gives the same, the limits it goes over, or the name that a
+/// key has already.
+const ERROR_SHOWN: [&str; 18] = [
     "error.code",
     "error.details[].@type",
     "error.details[].decided_by",
     "error.details[].domain",
+    "error.details[].metadata.key",
     "error.details[].metadata.place",
     "error.details[].metadata.role_binding",
     "error.details[].permission",
@@ -409,6 +416,39 @@ impl Stored {
             (stored.role_owner, stored.role_uid) = (None, None);
             put_stored(&stored);
         }
+        let ServiceAccount {
+            metadata,
+            spec,
+            status,
+        } = samples::service_account();
+        let account = AccountRecord {
+            v: Format,
+            uid: metadata.uid.unwrap(),
+            owner: AccountOwner::Organization {
+                org: Name::new("acme").unwrap(),
+            },
+            owner_uid: self.organization.metadata.uid,
+            name: metadata.name,
+            disabled: spec.unwrap().disabled,
+            // Stored as it is shown.
+            keys: serde_json::from_slice(&json_of(&status.keys)).unwrap(),
+            create_time: metadata.create_time.unwrap(),
+            created_by: metadata.created_by.unwrap(),
+        };
+        let key = &account.keys[0];
+        let (_, hex) = key.fingerprint.split_once(':').unwrap();
+        let mut put_iam = |family: &str, name: &[&str], value: Vec<u8>| {
+            put("iam", &[&WEB[..2], &[family], name].concat(), value);
+        };
+        put_iam("serviceaccounts", &["app"], json_of(&account));
+        let (first, last) = hex.split_at(32);
+        put_iam(
+            "accountkeys",
+            &[first, last],
+            json_of(&account.key_record(key)),
+        );
+        let count = AccountKeyCount { v: Format, keys: 1 };
+        put_iam("accountkeycount", &[], json_of(&count));
         let op = Operation::sample();
         let id = op.id.to_string();
         put(
@@ -829,6 +869,49 @@ fn row(route: &Route) -> Option<Row> {
         });
     }
 
+    if route.path.contains("/serviceAccounts") {
+        let row = |ok| Row::new(&[samples::SERVICE_ACCOUNT_SHOWN], ok);
+        let key = |name: &str, byte: &str| {
+            let fingerprint = format!("torngatk1-sha256:{}", byte.repeat(32));
+            json!({"name": name, "fingerprint": fingerprint})
+        };
+        let disabled = |disabled: bool| json!({"spec": {"disabled": disabled}});
+        let mut changed = disabled(false);
+        changed["etag"] = json!(crate::revision::etag(testing::cluster(), 1).0);
+        return Some(match (route.verb, route.path.contains("/keys")) {
+            (Verb::Get, _) => {
+                let mut all = set(samples::SERVICE_ACCOUNT_SHOWN);
+                all.remove("metadata.owner.project");
+                // Of one that cannot be read alone (`an_account_that_cannot_be_read_can_be_deleted`).
+                all.remove("status.unreadable");
+                Row {
+                    all: Some(all),
+                    ..row(ask(live(), "", ""))
+                }
+            }
+            (Verb::Post, false) => row(ask(live(), "service_account_id=new", "{}"))
+                .refuses(400, ask(live(), "service_account_id=new", "{"))
+                .refuses(409, ask(live(), "service_account_id=app", "{}")),
+            (Verb::Patch, _) => row(ask(live(), "", disabled(true)))
+                .refuses(400, ask(live(), "", disabled(false)))
+                .refuses(409, ask(live(), "", changed)),
+            (Verb::Post, true) => {
+                let of_key = samples::SERVICE_ACCOUNT_SHOWN.iter();
+                let of_key = of_key.filter_map(|s| s.strip_prefix("status.keys[]."));
+                let of_key: Vec<_> = of_key.collect();
+                Row::new(&[&of_key], ask(live(), "", key("next", "01")))
+                    .refuses(400, ask(live(), "", "{"))
+                    .refuses(409, ask(live(), "", key("ci", "0f")))
+                    .refuses(409, ask(live(), "", key("ci", "01")))
+            }
+            (Verb::Delete, true) => nothing(ask(live(), "", "")),
+            (Verb::Delete, false) => {
+                nothing(ask(live(), "", "")).refuses(409, ask(live(), &stale, ""))
+            }
+            _ => return None,
+        });
+    }
+
     let new = ("project_id", json!({}));
     let projects = [whole.project];
     let console = |ok| Row {
@@ -1051,6 +1134,10 @@ async fn no_tenant_route_shows_an_operator_field() {
     let mut walked = 0;
     for route in table.routes().iter().filter(|r| !platform(r)) {
         let what = format!("{:?} {}", route.verb, route.path);
+        let mut names = names.clone();
+        if route.path.contains("{account}") {
+            names.insert("{key}", ACCOUNT_KEY);
+        }
         if route.path.ends_with("/whoami") {
             // It asks for no permission and reads no object.
             let of_acme = ask(Stored::live(), "", "");

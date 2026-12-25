@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+mod account;
 mod class;
 mod condition;
 mod custom;
@@ -33,6 +34,7 @@ use torngat_api::iam::{AccountOwner, Node, NotApplied, RoleName, RoleOwner};
 use torngat_pki::admin::AdminFingerprint;
 use uuid::Uuid;
 
+pub use account::{AccountKey, AccountKeyCount, AccountKeyRecord, AccountRecord, KeyOwner};
 pub use class::Class;
 pub use condition::{
     Condition, ConditionBound, Formula, FormulaEnv, MAX_CONDITION_BYTES_PER_NODE,
@@ -43,9 +45,10 @@ pub use custom::{
     Custom, CustomOwner, DamagedRole, Format, RoleDamage, StoredRole, StoredRoles, decode_roles,
 };
 pub use decide::{
-    By, Facts, Frozen, Give, NodeFacts, Outcome, Owner, Provider, Undecided, User, Who, belongs,
-    custom_roles_for, damaged, decide, decide_for_giving, first_lacking, formulas_asked,
-    is_last_administrator, may_give, may_give_role, standing, unusable_rules,
+    By, Facts, Frozen, Give, NodeFacts, Outcome, Owner, Provider, Undecided, User,
+    WITHHELD_FROM_ACCOUNTS, Who, belongs, custom_roles_for, damaged, decide, decide_for_giving,
+    first_lacking, formulas_asked, is_last_administrator, may_give, may_give_role, standing,
+    unusable_rules,
 };
 pub use deny::{
     DenyRule, DenyRuleDamage, DenyRuleRecord, MAX_DENY_RULE_RECORD_LEN, StoredDenyRule,
