@@ -1708,8 +1708,10 @@ mod tests {
             let staging = tempfile::NamedTempFile::new().unwrap();
             let images = uploaded(2);
             let mut imp = Importer::new(FakeImageTool::default());
-            pass(&mut imp, &mut client, &images, staging.path()).await;
+            // The first alone, until it has the turn: two begun together may take it in any order.
+            pass(&mut imp, &mut client, &images[..1], staging.path()).await;
             service.reaches(1).await;
+            pass(&mut imp, &mut client, &images, staging.path()).await;
             // Until its answer began to be waited past.
             tokio::time::sleep(Duration::from_millis(200)).await;
             tokio::time::pause();
@@ -1750,8 +1752,10 @@ mod tests {
         let staging = tempfile::NamedTempFile::new().unwrap();
         let images = uploaded(2);
         let mut imp = Importer::new(FakeImageTool::default());
-        pass(&mut imp, &mut client, &images, staging.path()).await;
+        // The first alone, until it has the turn: two begun together may take it in any order.
+        pass(&mut imp, &mut client, &images[..1], staging.path()).await;
         service.reaches(1).await;
+        pass(&mut imp, &mut client, &images, staging.path()).await;
         assert!(
             !imp.tasks[&images[0].metadata.uid]
                 .waits
@@ -1770,8 +1774,18 @@ mod tests {
         let staging = tempfile::NamedTempFile::new().unwrap();
         let images = uploaded(2);
         let mut imp = Importer::new(FakeImageTool::default());
-        pass(&mut imp, &mut client, &images, staging.path()).await;
+        // The first alone, until it has the turn: two begun together may take it in any order.
+        pass(&mut imp, &mut client, &images[..1], staging.path()).await;
         service.reaches(1).await;
+        pass(&mut imp, &mut client, &images, staging.path()).await;
+        let waits = imp.tasks[&images[1].metadata.uid].waits.clone();
+        let waiting = async {
+            while !waits.load(Ordering::Relaxed) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let waiting = tokio::time::timeout(Duration::from_secs(10), waiting).await;
+        assert!(waiting.is_ok(), "the second does not wait");
         for t in imp.tasks.values_mut() {
             t.reported = t.reported.checked_sub(PROGRESS_EVERY).unwrap();
         }
@@ -2165,6 +2179,9 @@ mod tests {
         let images = kept(2);
         let mut client = near(keeper.clone());
         let mut imp = Importer::new(FakeImageTool::default());
+        // The first alone, as two begun together may take the turn in any order.
+        pass(&mut imp, &mut client, &images[..1], staging.path()).await;
+        keeper.reaches(1).await;
         pass(&mut imp, &mut client, &images, staging.path()).await;
         keeper.reaches(2).await;
         let first = imp.tasks.get_mut(&images[0].metadata.uid).unwrap();
