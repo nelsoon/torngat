@@ -9,6 +9,8 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+# A finished upload opened without following a link (`openat2`), and its owner (#571 AS-4).
+rustix = { version = "1.1", features = ["fs", "process"] }
 sha2 = "0.11"
 thiserror.workspace = true
 tracing = "0.1"

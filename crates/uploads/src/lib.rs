@@ -12,7 +12,7 @@
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use sha2::Digest;
+use sha2::Digest as _;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use torngat_api::image::Checksum;
 use uuid::Uuid;
@@ -41,8 +41,44 @@ pub enum UploadError {
     Finished,
     #[error("the upload is not complete")]
     NotFinished,
+    /// What is at a finished upload's place is not a file this program made.
+    #[error("the upload is not a regular file of this program's own")]
+    NotOurs,
     #[error("upload storage: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// The checksum of bytes as they pass, of the kind an image's record names.
+#[derive(Debug, Clone)]
+pub enum Digest {
+    Sha256(sha2::Sha256),
+    Sha512(sha2::Sha512),
+}
+
+impl Digest {
+    /// Of nothing yet, of the kind of `checksum`.
+    pub fn new(checksum: &Checksum) -> Self {
+        match checksum {
+            Checksum::Sha256(_) => Self::Sha256(sha2::Sha256::new()),
+            Checksum::Sha512(_) => Self::Sha512(sha2::Sha512::new()),
+        }
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        match self {
+            Self::Sha256(h) => h.update(data),
+            Self::Sha512(h) => h.update(data),
+        }
+    }
+
+    /// Whether what passed has the checksum `checksum`.
+    pub fn is(self, checksum: &Checksum) -> bool {
+        match (self, checksum) {
+            (Self::Sha256(h), Checksum::Sha256(w)) => torngat_pki::hex(&h.finalize()) == *w,
+            (Self::Sha512(h), Checksum::Sha512(w)) => torngat_pki::hex(&h.finalize()) == *w,
+            _ => false,
+        }
+    }
 }
 
 /// Uploads under one directory.
@@ -222,8 +258,7 @@ impl Uploads {
         let joined = async {
             let mut out = tokio::fs::File::create(tmp.path()).await?;
             let mut copied: u64 = 0;
-            let mut h256 = sha2::Sha256::new();
-            let mut h512 = sha2::Sha512::new();
+            let mut digest = Digest::new(checksum);
             let mut buf = vec![0u8; 1 << 20];
             for (n, _) in &parts {
                 let mut f = tokio::fs::File::open(dir.join(part_name(*n))).await?;
@@ -232,10 +267,7 @@ impl Uploads {
                     if got == 0 {
                         break;
                     }
-                    match checksum {
-                        Checksum::Sha256(_) => h256.update(&buf[..got]),
-                        Checksum::Sha512(_) => h512.update(&buf[..got]),
-                    }
+                    digest.update(&buf[..got]);
                     copied += got as u64;
                     if copied > max {
                         return Err(UploadError::TooLarge(max));
@@ -244,11 +276,7 @@ impl Uploads {
                 }
             }
             out.sync_all().await?;
-            let ok = match checksum {
-                Checksum::Sha256(w) => torngat_pki::hex(&h256.finalize()) == *w,
-                Checksum::Sha512(w) => torngat_pki::hex(&h512.finalize()) == *w,
-            };
-            if ok {
+            if digest.is(checksum) {
                 Ok(copied)
             } else {
                 Err(UploadError::Checksum)
@@ -276,6 +304,16 @@ impl Uploads {
         };
         f.seek(std::io::SeekFrom::Start(offset)).await?;
         Ok(f)
+    }
+
+    /// The finished upload of `image` as another program is given it (#571 AS-4), and its size:
+    /// opened without following a link in any part of its path below the root, nor one at the
+    /// root itself, and only if it is a regular file of this process's own user with one name.
+    pub async fn finished(&self, image: Uuid) -> Result<(tokio::fs::File, u64), UploadError> {
+        let (root, path) = (self.root.clone(), Path::new(&dir_name(image)).join(FILE));
+        let opened = tokio::task::spawn_blocking(move || open_unlinked(&root, &path));
+        let (file, size) = opened.await.map_err(std::io::Error::other)??;
+        Ok((tokio::fs::File::from_std(file), size))
     }
 
     /// Removes everything of `image`'s upload.
@@ -376,6 +414,44 @@ impl Uploads {
         }
         Ok(swept)
     }
+}
+
+/// Opens `path` below `root` for reading, no part of it a link ([`Uploads::finished`]), and its
+/// size. Never waits: a FIFO there is opened, seen not to be a file, and refused.
+fn open_unlinked(root: &Path, path: &Path) -> Result<(std::fs::File, u64), UploadError> {
+    use rustix::fs::{Mode, OFlags, ResolveFlags};
+    use rustix::io::Errno;
+    use std::os::unix::fs::MetadataExt;
+    let refused = |e: Errno| match e {
+        Errno::NOENT => UploadError::NotFinished,
+        // A link, or a part of the path that is no directory.
+        Errno::LOOP | Errno::XDEV | Errno::NOTDIR => UploadError::NotOurs,
+        e => UploadError::Io(e.into()),
+    };
+    let flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    let root = rustix::fs::open(root, flags | OFlags::DIRECTORY, Mode::empty()).map_err(refused)?;
+    let file = rustix::fs::openat2(
+        &root,
+        path,
+        flags | OFlags::NONBLOCK,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS | ResolveFlags::BENEATH,
+    )
+    .map_err(refused)?;
+    let file = std::fs::File::from(file);
+    let m = file.metadata()?;
+    let me = rustix::process::geteuid().as_raw();
+    if ours(m.is_file(), m.uid(), m.nlink(), me) {
+        Ok((file, m.len()))
+    } else {
+        Err(UploadError::NotOurs)
+    }
+}
+
+/// Whether what was opened is a file as [`Uploads::finish`] makes them: regular, of the user
+/// `me`, with one name.
+fn ours(regular: bool, owner: u32, names: u64, me: u32) -> bool {
+    regular && owner == me && names == 1
 }
 
 /// How long nothing in `dir` changed.
@@ -625,6 +701,82 @@ mod tests {
             u.open(img, 0).await,
             Err(UploadError::NotFinished)
         ));
+    }
+
+    /// #571 AS-4 (E15): a finished upload is given to another program only as a regular file of
+    /// this user's, no part of its path a link; an unfinished one is not there.
+    #[tokio::test]
+    async fn a_finished_upload_that_is_a_link_is_not_served() {
+        let root = tempfile::TempDir::new().unwrap();
+        let kept = root.path().join("uploads");
+        let u = Uploads::new(&kept);
+        let img = Uuid::now_v7();
+        assert!(matches!(
+            u.finished(img).await,
+            Err(UploadError::NotFinished)
+        ));
+        u.put_part(img, 1, &b"abc"[..]).await.unwrap();
+        assert!(matches!(
+            u.finished(img).await,
+            Err(UploadError::NotFinished)
+        ));
+        let sha = Checksum::Sha256(torngat_pki::hex_sha256(b"abc"));
+        u.finish(img, &sha, 1 << 30).await.unwrap();
+        let (mut f, size) = u.finished(img).await.unwrap();
+        let mut read = Vec::new();
+        f.read_to_end(&mut read).await.unwrap();
+        assert_eq!((read.as_slice(), size), (&b"abc"[..], 3));
+
+        // Everything else that can be at its place.
+        let secret = root.path().join("api.key");
+        std::fs::write(&secret, b"a key").unwrap();
+        let dir = kept.join(img.to_string());
+        let file = dir.join(FILE);
+        let refused = async |what: &str| {
+            let r = u.finished(img).await;
+            assert!(matches!(r, Err(UploadError::NotOurs)), "{what}: {r:?}");
+        };
+        std::fs::remove_file(&file).unwrap();
+        std::os::unix::fs::symlink(&secret, &file).unwrap();
+        refused("a link").await;
+        std::fs::remove_file(&file).unwrap();
+        std::fs::hard_link(&secret, &file).unwrap();
+        refused("a second name of another file").await;
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        refused("a directory").await;
+        std::fs::remove_dir(&file).unwrap();
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &file,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::RUSR,
+            0,
+        )
+        .unwrap();
+        refused("a FIFO").await;
+        std::fs::remove_dir_all(&dir).unwrap();
+        let elsewhere = root.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join(FILE), b"abc").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
+        refused("a directory that is a link").await;
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::rename(&elsewhere, &dir).unwrap();
+        assert!(u.finished(img).await.is_ok());
+        let linked = root.path().join("linked");
+        std::os::unix::fs::symlink(&kept, &linked).unwrap();
+        let r = Uploads::new(&linked).finished(img).await;
+        assert!(matches!(r, Err(UploadError::NotOurs)), "the root: {r:?}");
+    }
+
+    /// #571 AS-4: another user's file is not this program's (a test cannot make one).
+    #[test]
+    fn only_a_regular_file_of_this_user_with_one_name_is_ours() {
+        assert!(ours(true, 7, 1, 7));
+        assert!(!ours(false, 7, 1, 7));
+        assert!(!ours(true, 8, 1, 7));
+        assert!(!ours(true, 7, 2, 7));
     }
 
     #[tokio::test]

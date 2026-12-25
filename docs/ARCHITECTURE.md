@@ -2242,8 +2242,19 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
     instance's id says it, and another of the same names is not found. At most 64 sessions and 16
     outputs at once, one more refused; pieces of 4 KiB, each taken within 60 s; a session ends on
     both sides when either ends or stops.
-  - *Finished uploads*, served by an API program to the node-facing one: in the contract, their
-    code comes next.
+  - *Finished uploads*, served by an API program (`uploads.sock`) to the node-facing one:
+    `Finished(image, offset)`. The server opens the file without following a link and sends whole
+    chunks of 1 MiB, 8 files at once; a ninth waits at most 12 minutes, its answer's head sent at
+    once. A chunk not taken in 30 s ends the call, so a node that takes none holds no place; one
+    that takes each just in time does, so a node has at most two images read at once from each
+    program (a third waits, however long) and one read of each (a newer one ends the older). The
+    reader has 64 reads at once, those that wait for their turn not among them; one more waits.
+    The reader hides breaks from the
+    node: it asks again at its offset every second, for at most 60 s without a new byte (30 s of
+    the server's silence is a break; the wait for a place and a slow node's time are not counted).
+    It refuses a file of another size than the image's record, stops at that size, and withholds
+    the last chunk of a file that has not the record's checksum. A platform image is never asked
+    of the customers' program.
 - **Leadership.** The leader's controller program hands leadership to a caught-up voter after
   10 s without its serving program, at most once a minute (Q287 a). It does not for its
   scheduling program: systemd restarts it, and the node's status and the log show the fault

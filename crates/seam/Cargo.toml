@@ -19,7 +19,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 time.workspace = true
-tokio = { version = "1.35", features = ["net", "rt", "sync", "time"] }
+tokio = { version = "1.35", features = ["io-util", "net", "rt", "sync", "time"] }
 tracing = "0.1"
 # The seam on a Unix socket (#144 S2-5b): the server, the client, and the client's connector.
 hyper-util = { version = "0.1", features = ["tokio"] }
@@ -44,6 +44,8 @@ torngat-pki = { path = "../pki" }
 # The seam's protocol (`seam.proto`), whose messages `wire` converts.
 torngat-proto = { path = "../proto" }
 torngat-store = { path = "../store" }
+# The finished uploads the local channel serves, and their checksum (#571 AS-4).
+torngat-uploads = { path = "../uploads" }
 
 [dev-dependencies]
 tempfile = "3.4"
