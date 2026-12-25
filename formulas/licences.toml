@@ -1,0 +1,36 @@
+# The licences of what the formula program is built with (scripts/formulas-licences.py): each module of
+# vendor/modules.txt with the hash of its licence file, and Go's own library. deny.toml has the licences
+# that are allowed; another one is the owner's decision.
+std.licences = ["BSD-3-Clause"]
+
+["cel.dev/cel-go"]
+licences = ["Apache-2.0", "BSD-3-Clause"]
+sha256 = "4cdb9af102dfbb0ca03d87d6f650a505df098646a4080f4665b389ad9c6caa02"
+
+["cel.dev/expr"]
+licences = ["Apache-2.0"]
+sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+
+["github.com/antlr4-go/antlr/v4"]
+licences = ["BSD-3-Clause"]
+sha256 = "683fcd416d83b64781e229a3c2a598462fbf55c5c9fea54be244766b22c033cf"
+
+["go.yaml.in/yaml/v3"]
+licences = ["MIT", "Apache-2.0"]
+sha256 = "d18f6323b71b0b768bb5e9616e36da390fbd39369a81807cca352de4e4e6aa0b"
+
+["golang.org/x/exp"]
+licences = ["BSD-3-Clause"]
+sha256 = "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
+
+["google.golang.org/genproto/googleapis/api"]
+licences = ["Apache-2.0"]
+sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+
+["google.golang.org/genproto/googleapis/rpc"]
+licences = ["Apache-2.0"]
+sha256 = "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+
+["google.golang.org/protobuf"]
+licences = ["BSD-3-Clause"]
+sha256 = "4835612df0098ca95f8e7d9e3bffcb02358d435dbb38057c844c99d7f725eb20"

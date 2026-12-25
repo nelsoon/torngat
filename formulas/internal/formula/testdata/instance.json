@@ -1,0 +1,15 @@
+{
+	"resource": {"name": "shop-web-1", "labels": {"team": "core", "n": "9007199254740993"}, "spec": {
+		"vcpus": 4, "memory_mib": 9007199254740993, "power_state": "running",
+		"capabilities": ["live_migratable"],
+		"boot_disk": {"volume_type": "fast", "size_gib": 10, "keep": true,
+			"image": {"name": "debian", "platform": true}},
+		"disks": [{"volume": "data"}, {"volume": "logs"}],
+		"interfaces": [{"network": "prod-a"}]}},
+	"old": {"name": "", "labels": {}, "spec": {
+		"vcpus": 0, "memory_mib": 0, "power_state": "", "capabilities": [],
+		"boot_disk": {"volume_type": "", "size_gib": 0, "keep": false,
+			"image": {"name": "", "platform": false}},
+		"disks": [], "interfaces": []}},
+	"project": {"name": "shop", "tags": {"env": "prod"}},
+	"request": {"method": "create"}}
