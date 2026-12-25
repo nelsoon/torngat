@@ -795,18 +795,16 @@ async fn permit(
     if matches!(caller.principal, Principal::User(_)) && !route.is_some_and(takes_people) {
         return Err(ApiError::Unauthenticated);
     }
-    if gate.only == Some(Side::Platform) && is_a_customer_s(req).await {
-        let unknown = crate::not_found().await.into_response();
-        return Ok((caller, Some(unknown)));
+    let asked = needs_of(route, req).await?;
+    // As on every route: a key is told of a wrong parameter before it is told that it has no session
+    // and needs none.
+    if let (Asked::Exchange | Asked::Session(_), Some(route)) = (&asked, route) {
+        query::check(req.uri(), route.query)?;
     }
-    match needs_of(route, req).await? {
+    match asked {
         Asked::Nothing => Ok((caller, None)),
         Asked::Undecoded(answer) => Ok((caller, Some(answer))),
         Asked::Exchange => {
-            // First, as on every route: a key is told of a wrong parameter, then that it needs no session.
-            if let Some(route) = route {
-                query::check(req.uri(), route.query)?;
-            }
             let source = req.extensions().get::<Limited>().map(|l| l.source);
             let exchange = Exchange::new(gate, caller.clone(), again, source)?;
             req.extensions_mut().insert(exchange);
