@@ -524,11 +524,18 @@ async fn a_freeze_says_what_may_still_run() {
         let made = e.ok("POST", FREEZES, Some(asked(project))).await;
         assert_eq!(made["instances"], want);
         assert_eq!(message("waits").await, why);
+        // Sent back as it was read, it is taken: the message is in both.
+        let uri = format!("{WEB}/instances/waits");
+        let read = e.ok("GET", &uri, None).await;
+        e.ok("PATCH", &uri, Some(read.clone())).await;
         assert_eq!(message("unwanted").await, Value::Null);
         assert_eq!(message("runs").await, Value::Null);
         let lift = format!("{FREEZES}/{}:lift", made["uid"].as_str().unwrap());
         e.ok("POST", &lift, Some(json!({"reason": "x"}))).await;
         assert_eq!(message("waits").await, Value::Null);
+        let (s, v) = e.call("PATCH", &uri, Some(read)).await;
+        let said = v["error"]["message"].as_str().unwrap();
+        assert!(s == 400 && said.contains("status.message"), "{s} {said}");
     }
     e.store.shutdown().await.unwrap();
 }
