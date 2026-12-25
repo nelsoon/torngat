@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 use super::node_records::NodeRecords;
 use crate::auth::Authorized;
-use crate::crud::{CAS_RETRIES, Kind, retry_wait, update_object};
+use crate::crud::{CAS_RETRIES, Change, Kind, retry_wait, update_object};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, body, decode, in_own_task, list, name, node_key, query,
     store_key,
@@ -145,7 +145,8 @@ pub async fn update_node(
         }
         super::members::check_roles(&st, &old, &new).await
     };
-    let write = async |key: Key, value: Vec<u8>, rev: u64| {
+    let write = async |c: Change<NodeSpec>| {
+        let (key, value, rev) = (c.key, c.value, c.revision);
         // A change of labels alone is not seen by `check`: the phase is read here, in the value
         // written on condition of `rev` (its status is the one read there).
         let mut written: Node = serde_json::from_slice(&value)?;

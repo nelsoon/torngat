@@ -53,6 +53,18 @@ torngat project update acme/web --description "public site"
 
 `status.phase` is `active`, or `deleting` while the object is being deleted.
 
+## Limits
+
+An organization can have [limits](../user/projects.md#limits-of-the-organization) on what is made in it. They are the
+customer's: an `admin` of the organization sets them, and so can you, with the administrator's key.
+
+- **They hold for the administrator's key too.** To make something larger for a customer, change the limit first.
+- They are no quota: each is about one instance, volume, image or network, and none counts what there is in all.
+- What the platform makes by itself is not held back: a boot disk of an instance that was accepted, the volumes of an image.
+- `503` "the limits of orgs/ORG cannot be read" for the creates in one organization: the stored limits are damaged, and it stays
+  so until they are set again. `torngat org constraints show ORG` says `"unreadable": true`. Ask the
+  customer which limits it had, and set them with `torngat org constraints set ORG ... --replace`.
+
 ## Your own workloads
 
 The organization `system` is yours, the operators'. It is for machines of your own (a wiki, a build server), and the
@@ -64,8 +76,12 @@ torngat project create system/tools
 ```
 
 - It works as any other organization does: projects, instances, volumes, images, networks, a display name.
+- **It is on the operators' API only** (port 8444, or 8081 on the controller itself; `https://platform.torngat`). `torngat`
+  sends what is for `system` there by itself; a program of yours, such as a script or Terraform, must use that address
+  for it. On the customers' API it is answered as an organization that does not exist; only an administrator's key is told
+  where it is. The web interface, which uses the customers' API, does not show it.
 - **It cannot be deleted**, and **no identity provider can be recorded in it**: the people in it are the platform's own.
-  Today that is an administrator's key, the only way in.
+  Today that is an administrator's key, the only way in: `torngat login` refuses `system`, before it contacts anything.
 - `torngat org list` shows it, and `GET /v1/platform/organizations` too: leave it out of what you bill.
 - Customers' machines and yours share the same nodes. Nothing keeps room for yours: when the nodes are full, yours do not
   start either.
@@ -287,5 +303,8 @@ is missing can be made again under its name, but has a new `uid`.
 
 What was deleted since the backup is back. A project deleted since is there again, with its key: delete it again. An
 organization deleted since is `active` again: delete it again, or its name is in use. The name of one that was both made and deleted since the backup is free again.
+
+The limits of an organization are those of the backup too: a limit set since is gone, and one taken away since is back. What the
+backup holds is restored also when it is over a limit.
 
 A request id from after the backup is forgotten too: sent again, it makes the organization, with a new `uid`.

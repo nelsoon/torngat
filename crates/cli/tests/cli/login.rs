@@ -770,6 +770,46 @@ async fn the_api_is_only_connected_to_before_the_browser() {
     assert_eq!(l.end().code, 1);
 }
 
+/// The operators' own organization, given or named by a login file: refused before anybody is asked
+/// or sent to a browser, and nothing connects to the API of either side or to the provider.
+#[tokio::test(flavor = "multi_thread")]
+async fn nobody_signs_in_to_the_platform_s_organization() {
+    let s = Signed::unsigned().await;
+    let listen = || std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let [api, platform_api, issuer] = [listen(), listen(), listen()];
+    let at = |l: &std::net::TcpListener| format!("https://{}", l.local_addr().unwrap());
+    let issuer_url = at(&issuer);
+    let mut file = s.login_file();
+    file["apis"] = json!([at(&api)]);
+    file["organization"] = json!("system");
+    file["issuer"] = json!(issuer_url);
+    let options =
+        format!("login --organization system --client-id torngat-cli --issuer {issuer_url}");
+    let options: Vec<&str> = options.split(' ').collect();
+    for mut cmd in [
+        s.command(&at(&api), &options),
+        s.file_command(&file, &[]),
+        s.file_command(&file, &repeats(&file)),
+        s.file_command(&file, &["--session", "ops"]),
+    ] {
+        cmd.env("TORNGAT_PLATFORM_API", at(&platform_api));
+        let o = checked_output(output(cmd).await);
+        assert_eq!(o.code, 1, "{}", o.stderr);
+        assert!(
+            o.stderr.contains("will be able to sign in later"),
+            "{}",
+            o.stderr
+        );
+        assert!(!o.stderr.contains("https://"), "{}", o.stderr);
+        for l in [&api, &platform_api, &issuer] {
+            l.set_nonblocking(true).unwrap();
+            let called = l.accept().map(|_| ()).map_err(|e| e.kind());
+            assert_eq!(called, Err(std::io::ErrorKind::WouldBlock));
+        }
+    }
+    assert!(!s.path("system.json").exists() && !s.path("ops.json").exists());
+}
+
 /// What the file names is shown and asked before anything is contacted.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_login_file_is_confirmed_by_the_person() {

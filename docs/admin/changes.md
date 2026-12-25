@@ -118,7 +118,8 @@ key refused them, and take them now.
 ## An organization of your own
 
 Every cluster has the organization `system`, for the operators' own machines. A cluster that exists gets it, empty, a few
-seconds after the update. It cannot be deleted. A program that reads the list of organizations sees one more: leave it out of
+seconds after the update. It cannot be deleted. It is on the operators' API only (port 8444): `torngat` goes there by
+itself, and the customers' API answers as if there were no such organization. A program that reads the list of organizations sees one more: leave it out of
 what you bill. See [Your own workloads](organizations.md#your-own-workloads).
 
 ## Instances with claims are refused
@@ -132,8 +133,8 @@ API that sends `{"spec": {"claims": []}}`. It can be deleted as it is.
 
 - A delete that loses data wants the project typed: `torngat volume delete`, `torngat instance delete` and
   `torngat image delete` no longer take it from `TORNGAT_PROJECT`. Give
-  `--project ORG/PROJECT`, also for an instance whose boot disk stays (`keep`). `torngat image --platform delete` is as before: a
-  platform image is in no project. Without `--project`, nothing is sent and the exit code is 2. Change the scripts that set only the variable.
+  `--project ORG/PROJECT`, also for an instance whose boot disk stays (`keep`). Without it, nothing is sent and the exit code
+  is 2. Change the scripts that set only the variable. `torngat image --platform delete` is as before: a platform image is in no project.
 - The other deletes in the project of `TORNGAT_PROJECT` work as before, and first print on standard error what goes, with
   its organization and project. With `--project` nothing more is printed.
 
@@ -372,6 +373,14 @@ of its reads, lists, creates and changes:
 - Nothing changes for the administrator's key: where there is a key file, it is used unless a session is
   named. Of `--key-file` and `TORNGAT_SESSION`, the option is used.
 
+## An organization can limit what is made in it
+
+- `torngat org constraints set` and `PUT /v1/orgs/{org}/constraints` limit the size of instances and volumes, where images of
+  projects come from, and networks with external addresses ([Limits](organizations.md#limits)). There are none until
+  somebody sets them, and what exists then stays as it is.
+- A create or a change over a limit answers `400` with the new status `CONSTRAINT_VIOLATED`. The limits hold for the
+  administrator's key too.
+
 ## Roles can be given on organizations and projects
 
 - The API gives a user or a group of an organization's identity provider a role, on the organization or on one project:
@@ -415,7 +424,7 @@ of its reads, lists, creates and changes:
   nothing. It stays there while you change only the title or the description, and counts again if a later version
   allows it. Send the list of permissions to take it out.
 - An `admin` of an organization can make **deny rules**, up to 32: `POST /v1/orgs/{org}/denyRules?deny_rule_id=<name>`; `GET` lists them, `GET`
-  and `DELETE` on `/v1/orgs/{org}/denyRules/{name}` read and delete one. A rule keeps permissions from people whatever their
+  and `DELETE` on `/v1/orgs/{org}/denyRules/{name}` read and delete one; or `torngat deny-rule`. A rule keeps permissions from people whatever their
   roles give ([the user guide](../user/access.md#deny-rules-what-nobody-may-do-whatever-their-roles)). It never
   stops an administrator's key. An identity provider cannot be deleted while a rule is about one of its users or groups.
 - The last `admin` of an organization cannot be taken away (`409 WOULD_LOCK_OUT`): give `admin` to someone else first.

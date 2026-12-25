@@ -58,6 +58,7 @@ pub mod heard;
 pub mod holds;
 mod on_node;
 pub mod operations;
+mod organization_state;
 mod platform_images;
 pub mod project_key;
 pub mod relay;
@@ -403,7 +404,10 @@ pub const TENANT_READS: List = List {
 };
 
 /// What the customers' API may write (#571): nothing of the platform, and in the keyspaces of
-/// resources nothing outside `orgs` (no platform image, no allocation of a provider network).
+/// resources nothing outside `orgs` (no platform image, no allocation of a provider network). Nothing
+/// of the platform's own organization either (`torngat_api::tenancy::SYSTEM_ORGANIZATION`, #553),
+/// which the operators' API serves. That one it can still read: a key left out of the reads under
+/// `compute/orgs` would refuse every read of that prefix.
 pub const TENANT_WRITES: List = List {
     allowed: &[
         "compute/orgs",
@@ -420,7 +424,21 @@ pub const TENANT_WRITES: List = List {
         "tenancy/state/organizations",
         "tenancy/state/orgs",
     ],
-    but: &[],
+    but: &[
+        "compute/orgs/system",
+        "iam/gone/orgs/system",
+        "iam/orgs/system",
+        "images/orgs/system",
+        "network/orgs/system",
+        "ops/operations/orgs/system",
+        "ops/requests/orgs/system",
+        "ops/volumerequests/orgs/system",
+        "storage/orgs/system",
+        "tenancy/organizations/system",
+        "tenancy/orgs/system",
+        "tenancy/state/organizations/system",
+        "tenancy/state/orgs/system",
+    ],
 };
 
 /// What the operators' API may read (#571): the platform's records, and every customer's resources,
@@ -464,16 +482,24 @@ pub const PLATFORM_READS: List = List {
 /// program's operations write, the platform's identity providers with its state key (not its role
 /// bindings, as [`SERVING_WRITES`] says), its images, organizations' own records, states and
 /// creates' request ids, and the freezes with their notes (#552). No customer's resource, and of a
-/// project its state key alone, for a freeze: the rest it reads only.
+/// project its state key alone, for a freeze: the rest it reads only. All of the platform's own
+/// organization (#553), which it alone serves.
 pub const PLATFORM_WRITES: List = List {
     allowed: &[
+        "compute/orgs/system",
         "holds/ended",
         "holds/orgs",
         "iam/gone/platform",
+        "iam/orgs/system",
         "iam/platform/providerchange",
         "iam/platform/providers",
         "iam/platform/state",
         "images/images",
+        "images/orgs/system",
+        "network/orgs/system",
+        "ops/operations/orgs/system",
+        "ops/requests/orgs/system",
+        "ops/volumerequests/orgs/system",
         "platform/holdnotes",
         "platform/hostnetworks",
         "platform/jointokens",
@@ -484,12 +510,13 @@ pub const PLATFORM_WRITES: List = List {
         "platform/settings",
         "platform/storagepools",
         "platform/volumetypes",
+        "storage/orgs/system",
         "tenancy/organizations",
+        "tenancy/orgs/system",
         "tenancy/requests",
         "tenancy/state/organizations",
-        // A project's, only to put it again as it is beside a freeze of it (#552). This list alone lets
-        // a taken-over operators' program mark or end any project's state: the rule that closes it
-        // comes before anything connects as this caller (#571 AS-6).
+        // A project's, only to put it again as it is, beside a freeze of it (#552): the list says where,
+        // [`organization_state`] that nothing else is taken.
         "tenancy/state/orgs",
     ],
     but: SERVING_WRITES.but,
@@ -932,15 +959,28 @@ impl Seam {
         self.check(self.caller.reads().holds_prefix(p), "read the prefix", p)
     }
 
+    /// A put of `key` by itself: on the write list, and not one that is only put again
+    /// ([`organization_state`]).
     fn may_write(&self, key: &Key) -> Result<(), StoreError> {
+        self.is_on_the_write_list(key)?;
+        self.may_change(key, "write")
+    }
+
+    fn is_on_the_write_list(&self, key: &Key) -> Result<(), StoreError> {
         let k = key.as_str();
         self.check(self.caller.writes().holds_key(k), "write", k)
+    }
+
+    fn may_change(&self, key: &Key, what: &str) -> Result<(), StoreError> {
+        let only_again = organization_state::only_again(self.caller, key);
+        self.check(only_again.is_none(), what, key.as_str())
     }
 
     fn may_delete(&self, key: &Key) -> Result<(), StoreError> {
         let k = key.as_str();
         let may = self.caller.writes().holds_key(k) || self.caller.deletes_only().holds_key(k);
-        self.check(may, "delete", k)
+        self.check(may, "delete", k)?;
+        self.may_change(key, "delete")
     }
 
     /// Each condition of `txn` on the read list, each put on the write list, each delete on that
@@ -951,7 +991,7 @@ impl Seam {
         }
         for o in &txn.operations {
             match o {
-                Operation::Put { key, .. } => self.may_write(key)?,
+                Operation::Put { key, .. } => self.is_on_the_write_list(key)?,
                 Operation::Delete { key } => self.may_delete(key)?,
             }
         }
@@ -1198,11 +1238,13 @@ impl Seam {
 
     /// `Transact`: as [`Store::transact`]. Each condition's key must be on the read list and each
     /// operation's on the write list (a delete's: that or the deletes'); one that is not refuses the
-    /// whole of it, before it is sent.
+    /// whole of it, before it is sent. The customers' caller puts an organization's state key again
+    /// as it is, on its revision, and nothing else; the operators' a project's ([`organization_state`]).
     pub async fn transact(&self, txn: Transaction) -> Result<u64, StoreError> {
         match &self.form {
             Form::Here(h) => {
                 self.may_transact(&txn)?;
+                self.may_put_again(&h.store, &txn).await?;
                 h.store.transact(txn).await
             }
             Form::There(c) => c.transact(txn).await,
@@ -1271,6 +1313,8 @@ impl Seam {
             Form::There(c) => return c.transact_in(lead, fence, txn).await,
         };
         let table = self.fence_of(h, "write pinned to a lead")?;
+        // The rule on a state key put only again ([`organization_state`]) is not run here: this call
+        // never goes on the list of either caller of the API without it.
         self.may_transact(&txn)?;
         let _admitted = table.admit(fence)?;
         h.store.transact_in(lead, txn).await
@@ -1413,12 +1457,16 @@ impl Seam {
         }
     }
 
-    /// `Project.End` ([`operations::end_project`]). Across the socket one at a time: a second asked
-    /// meanwhile is [`OpError::Conflict`].
+    /// `Project.End` ([`operations::end_project`]), of a project whose record the caller may write:
+    /// the platform's own organization's are the operators' API's to end, the others the customers'
+    /// (#553). Across the socket one at a time: a second asked meanwhile is [`OpError::Conflict`].
     pub async fn end_project(&self, scope: &Scope, uid: Uuid, marked: u64) -> Result<(), OpError> {
         self.may_operate("ProjectEnd")?;
         match &self.form {
             Form::Here(h) => {
+                if matches!(scope, Scope::Project { .. }) {
+                    self.may_write(&Key::new("tenancy", scope.segments())?)?;
+                }
                 let now = OffsetDateTime::now_utc();
                 operations::end_project(&h.store, scope, uid, marked, now).await
             }

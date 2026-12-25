@@ -34,7 +34,7 @@ use uuid::Uuid;
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::auth::proof::{answered, one_failed};
-use crate::crud::{Input, Kind, Params, invalid, new_object, update_object};
+use crate::crud::{Change, Input, Kind, Params, invalid, new_object, update_object};
 use crate::handlers::{
     DEFAULT_PAGE, ListQuery, ListResponse, body, decode, in_own_task, last_segment, name, page,
     project_scope, query,
@@ -535,8 +535,8 @@ where
     };
     let of = &within.of;
     let (kind, scope, n) = record_of(of)?;
-    let write = async |key: Key, value: Vec<u8>, revision: u64| {
-        let done = put_within(&within, key, value, revision).await?;
+    let write = async |c: Change<S>| {
+        let done = put_within(&within, c.key, c.value, c.revision).await?;
         log_write(by, of, within.uid, "changed", &done);
         Ok(done)
     };
@@ -743,8 +743,10 @@ pub(crate) mod race_tests {
         Unreadable,
     }
 
-    /// Writes `change` over the state key of `of`, whose object has `uid`.
+    /// Writes `change` over the state key of `of`, whose object has `uid`: a write of someone else's,
+    /// so not under the lists of `st`'s side of the API.
     pub(crate) async fn change_state(st: &AppState, of: &Scope, uid: Uuid, change: Meanwhile) {
+        let seam = st.seam.clone().of_caller(torngat_seam::Caller::Serving);
         let at = crate::handlers::now();
         let state = |uid, state| StateKey { uid, state }.encode().unwrap();
         let value = match change {
@@ -754,25 +756,25 @@ pub(crate) mod race_tests {
             Meanwhile::MadeAgain => {
                 let (kind, scope, n) = record_of(of).unwrap();
                 let key = kind.key(&scope, n).unwrap();
-                let v = st.seam.get(&key).await.unwrap().unwrap();
+                let v = seam.get(&key).await.unwrap().unwrap();
                 let mut again: serde_json::Value = serde_json::from_slice(&v.value).unwrap();
                 let uid = Uuid::now_v7();
                 again["metadata"]["uid"] = json!(uid);
                 let again = again.to_string().into_bytes();
-                st.seam.put(key, again, Precondition::None).await.unwrap();
+                seam.put(key, again, Precondition::None).await.unwrap();
                 state(uid, Life::Active)
             }
             Meanwhile::Unreadable => br#"{"v":2}"#.to_vec(),
             Meanwhile::Deleted => {
                 let (kind, scope, n) = record_of(of).unwrap();
                 for key in [kind.key(&scope, n).unwrap(), state_key(of).unwrap()] {
-                    st.seam.delete(key, Precondition::None).await.unwrap();
+                    seam.delete(key, Precondition::None).await.unwrap();
                 }
                 return;
             }
         };
         let key = state_key(of).unwrap();
-        st.seam.put(key, value, Precondition::None).await.unwrap();
+        seam.put(key, value, Precondition::None).await.unwrap();
     }
 
     fn input(display_name: &str) -> Input<ProjectSpec> {

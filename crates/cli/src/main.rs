@@ -6,6 +6,7 @@ mod backup;
 mod catalog;
 mod common;
 mod compute;
+mod deny_rule;
 mod freeze;
 mod http;
 mod input;
@@ -51,6 +52,7 @@ use compute::{
     ImageArgs, ImageCmd, InstanceCmd, image_body, instance_body, instance_delete_text,
     parse_ssh_keys, power,
 };
+use deny_rule::DenyRuleCmd;
 use freeze::FreezeCmd;
 use http::{Client, ClusterCa};
 use input::{
@@ -187,6 +189,9 @@ enum Command {
     /// Who has which role on an organization (--org) or a project (--project)
     #[command(subcommand)]
     Access(AccessCmd),
+    /// Deny rules of an organization: what nobody may do in it, whatever their roles
+    #[command(subcommand)]
+    DenyRule(DenyRuleCmd),
     /// Roles: what each holds and where it can be given
     #[command(subcommand)]
     Role(RoleCmd),
@@ -282,8 +287,8 @@ enum Command {
     Api {
         /// GET, HEAD, POST, PATCH, PUT or DELETE (any other is refused, unsent)
         method: String,
-        /// Path and query, e.g. /v1/platform/nodes: /v1/platform/... is asked of the operators' API
-        /// (--platform-api), any other of the customers' (--api)
+        /// Path and query, e.g. /v1/platform/nodes: /v1/platform/... and /v1/orgs/system are asked of
+        /// the operators' API (--platform-api), any other of the customers' (--api)
         path: String,
         /// File with the JSON body, or - for standard input
         #[arg(long, value_parser = path_arg())]
@@ -410,6 +415,7 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
         Command::Freeze(cmd) => freeze::freeze(c, cli, cmd).await,
         Command::Provider(cmd) => provider::run(c, cli, cmd).await,
         Command::Access(cmd) => access::access(c, cli, cmd).await,
+        Command::DenyRule(cmd) => deny_rule::run(c, cli, cmd).await,
         Command::Role(cmd) => access::role(c, cli, cmd).await,
         Command::Tag(cmd) => tag::run(c, cli, cmd).await,
         Command::Node(NodeCmd::Crud(k)) => crud(c, &NODE, cli, k).await,

@@ -52,7 +52,10 @@ impl Apis {
     pub fn exchange(&self, ca_pem: &[u8], key: Option<&str>, request: &[u8]) -> Vec<u8> {
         let head = String::from_utf8_lossy(request);
         let path = head.split(' ').nth(1).unwrap();
-        let (addr, name) = if path.starts_with("/v1/platform/") {
+        let org = path.strip_prefix("/v1/orgs/").unwrap_or_default();
+        let org = org.split(['/', '?']).next().unwrap_or_default();
+        let operators = torngat_api::tenancy::is_on_operators_side(org);
+        let (addr, name) = if operators || path.starts_with("/v1/platform/") {
             (&self.operators, torngat_pki::PLATFORM_NAME)
         } else {
             (&self.customers, torngat_pki::API_NAME)

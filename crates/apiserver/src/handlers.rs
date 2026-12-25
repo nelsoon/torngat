@@ -14,16 +14,19 @@ use torngat_api::operation::Operation;
 use torngat_api::view::InstanceView;
 use torngat_api::{Etag, Name, Object, Scope};
 use torngat_store::{
-    Condition, Key, Operation as Write, Precondition, Prefix, StoreError, Transaction, Versioned,
+    Condition, Key, Operation as Write, Prefix, StoreError, Transaction, Versioned,
 };
 use uuid::Uuid;
 
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::creates::{NotMade, RequestId, create_in};
-use crate::crud::{CAS_RETRIES, Input, Kind, invalid, new_object, retry_wait, update_object};
+use crate::crud::{
+    CAS_RETRIES, Change, Input, Kind, invalid, new_object, put_held, retry_wait, update_object,
+};
 use crate::merge::{Update, server_set_in};
 use crate::revision::{check_etag, etag};
+use crate::routes::Side;
 use crate::tenancy::delete::is_under_a_freeze;
 use crate::tenancy::{Resolved, uid_now};
 use crate::{ApiError, AppState};
@@ -223,7 +226,6 @@ pub(crate) async fn create(
         (RequestId::new("requests", &within, request), asked)
     });
     let obj: Instance = new_object((scope.clone(), n, Uuid::now_v7()), input, status)?;
-    let volume_type = obj.spec.boot_disk.as_ref().map(|b| &b.volume_type);
     // The instance, its operation and the record of the request id in one write (#157, owner's
     // decision Q297 a+; #555): concurrent and repeated creates with one id (AIP-155) all answer
     // the operation of the one that made the instance.
@@ -236,7 +238,7 @@ pub(crate) async fn create(
         let claim = request.as_ref().map(|(r, asked)| r.claim(asked));
         let claim = claim.transpose()?;
         let (object, operation) = (object.clone(), Some(operation.clone()));
-        match create_in(&st, &within, object, operation, claim, volume_type).await? {
+        match create_in(&st, &within, object, operation, claim, &obj.spec).await? {
             Ok(_) => return Ok(op),
             Err(NotMade::NameTaken) => return Err(ApiError::AlreadyExists(target)),
             Err(NotMade::IdUsed) => {}
@@ -481,9 +483,9 @@ async fn update_then(
     let by = by.changing()?;
     let check =
         async |old: Instance, new: InstanceSpec| Ok(old.spec.validate_update(&old.status, &new)?);
-    let write = async |key: Key, value: Vec<u8>, rev: u64| {
+    let write = async |change: Change<InstanceSpec>| {
         between().await;
-        Ok(by.put(key, value, Precondition::Revision(rev)).await)
+        put_held(st, &by, scope, change).await
     };
     let read = |v| decode(st, v);
     let show = |vm| read_as(st, scope, vm);
@@ -682,16 +684,23 @@ async fn get_op(st: &AppState, scope: &Scope, id: Uuid) -> Result<Operation, Api
 
 /// `GET /v1/operations/{id}`, whose path does not say the operation's owner: the id is looked for
 /// under every project, page by page, for the administrator's key alone (the route's scope). An
-/// operation recorded by an earlier version, under no project, is not found.
+/// operation recorded by an earlier version, under no project, is not found, nor is one of an
+/// organization that the side `only` does not serve (#553).
 ///
 /// R3-4b deletes this with its route, which gives way to one under the project (#555). Nothing
 /// else may call it.
 pub async fn get_operation(
     State(st): State<AppState>,
     Path(id): Path<String>,
+    Extension(only): Extension<Option<Side>>,
 ) -> Result<Show<Operation>, ApiError> {
     let id = Uuid::parse_str(&id)
         .map_err(|_| ApiError::InvalidArgument("invalid operation id".into()))?;
+    // `ops/operations/orgs/{org}/...`
+    let served = |k: &Key| {
+        let org = k.as_str().split('/').nth(3).unwrap_or_default();
+        only.is_none_or(|side| Side::of_organization(org) == side)
+    };
     let segment = id.hyphenated().to_string();
     let all = Prefix::new("ops", ["operations", "orgs"])
         .map_err(|e| ApiError::Internal(e.to_string()))?;
@@ -699,7 +708,8 @@ pub async fn get_operation(
     loop {
         let rows = st.seam.list(&all, after.as_ref(), MAX_PAGE).await?;
         after = Some(rows.last().ok_or_else(|| no_operation(id))?.0.clone());
-        if let Some((_, v)) = rows.iter().find(|(k, _)| last_segment(k) == segment) {
+        let found = rows.iter().find(|(k, _)| last_segment(k) == segment);
+        if let Some((_, v)) = found.filter(|(k, _)| served(k)) {
             return Ok(Show(serde_json::from_slice(&v.value)?));
         }
     }

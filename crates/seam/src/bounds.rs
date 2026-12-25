@@ -143,12 +143,10 @@ pub const TENANT: Bounds = Bounds {
     ..SERVING
 };
 
-/// The operators' API's (#571): [`PLATFORM_CALLS_IN_FLIGHT`], [`PLATFORM_FULL_READINGS`]; no
-/// `Project.End`.
+/// The operators' API's (#571): [`PLATFORM_CALLS_IN_FLIGHT`], [`PLATFORM_FULL_READINGS`].
 pub const PLATFORM: Bounds = Bounds {
     calls_in_flight: PLATFORM_CALLS_IN_FLIGHT,
     full_readings: PLATFORM_FULL_READINGS,
-    project_ends: 0,
     ..SERVING
 };
 

@@ -29,6 +29,13 @@ pub const SYSTEM_ORGANIZATION: &str = "system";
 pub const RESERVED_ORGANIZATION_NAMES: [&str; 4] =
     ["platform", SYSTEM_ORGANIZATION, "torngat", "default"];
 
+/// Whether the operators' API serves the organization `name`, and the customers' API does not: the
+/// platform's own ([`SYSTEM_ORGANIZATION`]), every other being a customer's. The API and its clients
+/// both ask here where a request goes.
+pub fn is_on_operators_side(name: &str) -> bool {
+    name == SYSTEM_ORGANIZATION
+}
+
 /// What is wrong with an organization, a folder or a project. No message repeats a text.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum TenancyError {
