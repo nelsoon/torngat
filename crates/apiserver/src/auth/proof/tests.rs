@@ -348,6 +348,8 @@ fn every_create_and_resize_is_checked() {
         "tenancy/delete.rs delete: write_at",
         "tenancy/delete.rs end: write_at",
         "tenancy/delete.rs put_back: write_at",
+        // A person's session, what it takes the place of, and how many there are: no limit is on them.
+        "auth/exchange.rs commit: .transact",
         // The platform's own organization, which no request makes: an organization is under no limit.
         "tenancy/platform.rs ensure_platform_organization: .transact",
         // The operator's freezes: a record of its own, which makes nothing in a project.
@@ -373,11 +375,14 @@ fn every_create_and_resize_is_checked() {
         "platform/settings.rs put_tpm: .put",
         "platform/state.rs write: .transact",
     ];
-    const OTHER: [&str; 2] = [
+    const OTHER: [&str; 4] = [
         // A volume type's delete: its mark, and that taken back.
         "platform/volume_types.rs delete_type_then: .put",
         // A `make` of its own, which makes a backup.
         "platform/backup.rs new: make",
+        // Of its own too, a session's: written by the `commit` above.
+        "auth/exchange.rs create_session: make",
+        "auth/exchange.rs once: make",
     ];
     let known = [&CHECKED[..], &DIRECT, &OTHER];
     let calls = [
