@@ -36,7 +36,11 @@ impl Permission {
             | Self::TenancyProjectsGet
             | Self::TenancyFreezesList
             | Self::IamProvidersList
-            | Self::IamProvidersGet => UnderFreeze::Stays,
+            | Self::IamProvidersGet
+            | Self::IamRoleBindingsList
+            | Self::IamRoleBindingsGet
+            | Self::IamPolicyGet
+            | Self::IamTagKeysList => UnderFreeze::Stays,
             Self::ComputeInstancesCreate
             | Self::ComputeInstancesUpdate
             | Self::ComputeInstancesDelete
