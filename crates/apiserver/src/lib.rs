@@ -48,6 +48,7 @@ mod merge;
 mod networks;
 pub mod places;
 mod platform;
+mod query;
 pub mod revision;
 mod role_bindings;
 mod roles;

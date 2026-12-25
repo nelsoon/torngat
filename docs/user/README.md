@@ -28,8 +28,9 @@ everyone's. Nothing was done: send the same request again after that many second
 `408 DEADLINE_EXCEEDED` means that the data of your request did not arrive within 30 seconds, or, for a part of an
 image, stopped coming for 30 seconds. Nothing was done: send it again.
 
-To repeat a create without reading first, give it `request_id={uuid}` in its query, a new UUID for each create, kept for
-its retries; ids are per project (a project's own create takes none). A create sent again with the same `request_id`
+To repeat the create of an instance or a volume without reading first, give it `request_id={uuid}` in its query, a new
+UUID for each create, kept for its retries; ids are per project. No other create takes one: read the object before you
+send the create again. A create sent again with the same `request_id`
 makes nothing twice: it answers what the first one made (for an instance, its operation; for a volume, the volume, or
 `404 NOT_FOUND` once it was deleted), makes it now if the first one made nothing, or answers `409 ALREADY_EXISTS` if the
 name was taken by another create, not by yours: then your create made nothing. `503 UNAVAILABLE` means that its outcome
@@ -51,6 +52,9 @@ the platform sets, are refused by name. To make an object from one you read, sen
 as `labels`; for a role binding, leave out the `provider_uid` of its `principal` and its `role_uid`, which the platform
 sets too; for a [deny rule](access.md#deny-rules-what-nobody-may-do-whatever-their-roles), send its `metadata.node` as `node`,
 and leave out the `provider_uid` and `account_uid` of its principals.
+
+A parameter of the query that the request does not take, a misspelt one for example, is refused with
+`400 INVALID_ARGUMENT`, and so is one sent twice; nothing is done. The message names the parameter.
 
 To read something at least as new as a change you made, give `min_revision` with the `etag` the change answered,
 without its quotes: the answer then holds that change and everything before it. The `etag` is opaque: copy it as you

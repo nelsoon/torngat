@@ -43,14 +43,16 @@ compare-and-swap loses to another write, the platform's or a client's, the objec
 and checked again on it, a bounded number of times (`CAS_RETRIES`); an object made again under the name is refused
 (`409`). An update that changes nothing writes nothing, for every kind: the answer is the stored object, with its etag
 and times as they are. It is a rule of the API that nothing sent in a body is ignored without a word: a field that the
-type does not have, at any depth, and a name sent twice are refused, at a create and at an update alike. (A parameter of
-the query that the request does not have is still ignored.) A create of an object takes its `labels` and its `spec`:
-there is no object yet that a `metadata`, a `status`, a `uid` or an `etag` could match, so one is refused, by its name.
-An update may have the `metadata` and the `status` that the object has, so that it can be sent back as it was read: each
-is compared with what a `GET` answers this caller, on every attempt, and one that differs refuses the update (`400`).
-Every create is read through `merge.rs`: `Input` for those, `Only` for a body of another form (a custom role has no
-`spec`), `Tagged` where a part of it is tagged. A custom role's `PATCH` names its fields themselves too
-(`UpdateRoleRequest`), by the same rules, and none of them can be cleared.
+type does not have, at any depth, and a name sent twice are refused, at a create and at an update alike. The same holds
+for the query: each route takes the parameters that its handler's type reads (`query.rs`), and the gate refuses any
+other, and one sent twice. A create of an object takes its `labels` and its `spec`: there is no object yet that a
+`metadata`, a `status`, a `uid` or an `etag` could match, so one is refused, by its name. An update may have the
+`metadata` and the `status` that the object has, so that it can be sent back as it was read: each is compared with what
+a `GET` answers this caller, on every attempt, and one that differs refuses the update (`400`). Every create is read
+through `merge.rs`: `Input` for those, `Only` for a body of another form (a custom role has no `spec`), `Tagged` where a
+part of it is tagged. A custom role's `PATCH` names its fields themselves too (`UpdateRoleRequest`), by the same rules,
+and none of them can be cleared. It is read as a `Flat`: a field of the role as read that the request's type does not
+have is the platform's, and is compared as `metadata` is.
 
 What a tenant may read of an instance, a volume, an image or a network, and of its organization,
 folders, projects and identity providers, is a type of its own, a view (`api/src/view.rs`): it lists the fields shown,

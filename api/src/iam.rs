@@ -586,7 +586,8 @@ impl CreateRoleRequest {
 }
 
 /// Body of a `PATCH` of a custom role. What is left out stays as it is; `null` is refused, so that it
-/// is taken neither for that nor for an empty value.
+/// is taken neither for that nor for an empty value. The other fields of a [`Role`] may be sent as
+/// the role has them: they change nothing, and refuse the change if they are not.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct UpdateRoleRequest {

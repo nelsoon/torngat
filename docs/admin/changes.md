@@ -79,6 +79,16 @@ has no `spec`: its create names `title`, `description` and `permissions` directl
 After a `400` on a create sent again with its `request_id` across this update, read the object: the first attempt may
 have made it.
 
+## A query takes only what the request has (breaking)
+
+A parameter of the query that the request does not take, or one sent twice, is now refused (`400`), at every address; the
+message names it. Before, one that was not known was ignored: a create with a misspelt `request_id`, or of an object
+whose create takes none, was made, and was not safe to send again. Only the creates of an instance, a volume and an
+organization take a `request_id`.
+
+Every request may still have `consistency` and `min_revision`; the list of role removals and the removal of an administrator
+key refused them, and take them now.
+
 ## An organization of your own
 
 Every cluster has the organization `system`, for the operators' own machines. A cluster that exists gets it, empty, a few

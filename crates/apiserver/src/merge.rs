@@ -18,6 +18,7 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::marker::PhantomData;
 
 use serde::de::value::{MapAccessDeserializer, MapDeserializer, SeqDeserializer};
 use serde::de::{
@@ -30,6 +31,7 @@ use torngat_api::Etag;
 use crate::ApiError;
 use crate::auth::Authorized;
 use crate::handlers::UNREADABLE_BODY;
+use crate::query::fields;
 
 /// What only the server sets, by the names it has in an object as read.
 const SERVER_SET: [&str; 4] = ["metadata", "status", "etag", "uid"];
@@ -255,10 +257,8 @@ impl<S> Update<S> {
         for (name, sent) in parts {
             let differs = sent.as_ref().and_then(|s| differs(s, &shown[name], name));
             if let Some(at) = differs {
-                return Err(ApiError::InvalidArgument(format!(
-                    "{at} is not what the object has now: remove it, or read the object again \
-                     (labels are changed in labels, at the top level)"
-                )));
+                let more = " (labels are changed in labels, at the top level)";
+                return Err(not_as_read(&at, more));
             }
         }
         Ok(())
@@ -297,6 +297,74 @@ impl<S: Serialize + DeserializeOwned> Update<S> {
         (self.tidy)(&mut spec);
         Ok(Some(spec))
     }
+}
+
+/// A change of an object that has no metadata and no spec, whose fields are all at its top. `U` is
+/// what may be changed of it, `V` the object as it is read: a field of `V` that `U` does not have is
+/// the server's, and compared as [`Update`] compares the metadata. So there is no list of them, and
+/// one added to `V` is one. A field that neither has is refused.
+#[derive(Debug)]
+pub struct Flat<U, V> {
+    pub(crate) change: U,
+    rest: Map<String, Value>,
+    read: PhantomData<fn() -> V>,
+}
+
+impl<'de, U: DeserializeOwned, V: DeserializeOwned> Deserialize<'de> for Flat<U, V> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let Distinct(sent) = Distinct::deserialize(d)?;
+        let Value::Object(sent) = sent else {
+            return Err(D::Error::custom("not an object"));
+        };
+        let (change, rest): (Map<_, _>, Map<_, _>) = sent
+            .into_iter()
+            .partition(|(name, _)| fields::<U>().contains(&name.as_str()));
+        let all_read = rest
+            .keys()
+            .all(|name| fields::<V>().contains(&name.as_str()));
+        let change = known(change.into()).filter(|_| all_read);
+        Ok(Self {
+            change: change.ok_or_else(|| D::Error::custom("not the body of this change"))?,
+            rest,
+            read: PhantomData,
+        })
+    }
+}
+
+impl<U: DeserializeOwned, V: Serialize> Flat<U, V> {
+    /// As [`Update::compares`].
+    pub(crate) async fn compares(&self, by: &Authorized) -> Result<bool, ApiError> {
+        let compares = !self.rest.is_empty();
+        if compares && !by.may_read().await? {
+            let changed = fields::<U>().join(", ");
+            let said = format!("the platform sets the rest: a change has only {changed}");
+            return Err(ApiError::InvalidArgument(said));
+        }
+        Ok(compares)
+    }
+
+    /// As [`Update::compare`].
+    pub(crate) fn compare(&self, shown: &V) -> Result<(), ApiError> {
+        let shown = serde_json::to_value(shown)?;
+        let differs = |(name, sent): (&String, &Value)| match shown.get(name) {
+            Some(shown) => differs(sent, shown, name),
+            None => (!sent.is_null()).then(|| name.clone()),
+        };
+        let differs = self.rest.iter().find_map(differs);
+        differs.map_or(Ok(()), |at| Err(not_as_read(&at, "")))
+    }
+
+    /// Whether the field `name`, one of the server's, was sent: once compared, as the object has it.
+    pub(crate) fn names(&self, name: &str) -> bool {
+        self.rest.contains_key(name)
+    }
+}
+
+/// The refusal of a change whose `at` is not what the object has.
+fn not_as_read(at: &str, more: &str) -> ApiError {
+    ApiError::InvalidArgument(format!(
+        "{at} is not what the object has now: remove it, or read the object again{more}"
+    ))
 }
 
 /// Where `sent`, at the path `at`, is not what is `shown`. Of an object only the fields sent are

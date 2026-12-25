@@ -691,10 +691,7 @@ fn row(route: &Route) -> Option<Row> {
                 .refuses(400, ask(live(), "", "{"))
                 .refuses(400, ask(live(), "", json!({"key": "env", "value": "none"}))),
             Verb::Delete if single => nothing(ask(live(), "", "")),
-            // The one that refuses what is nobody's parameter.
-            Verb::Delete => {
-                nothing(ask(live(), ONLY_KNOWN, "")).refuses(400, ask(live(), "all=true", ""))
-            }
+            Verb::Delete => nothing(ask(live(), "all=true", "")).refuses(400, ask(live(), "", "")),
             _ => return None,
         });
     }
@@ -931,11 +928,7 @@ impl Env {
         };
         let request = Request::builder()
             .method(route.verb.method())
-            .uri(match ask.query.as_str() {
-                ONLY_KNOWN => format!("{uri}?{ONLY_KNOWN}"),
-                // `view` is nobody's parameter: it asks for nothing more.
-                query => format!("{uri}?view=whole&{query}"),
-            })
+            .uri(format!("{uri}?{}", ask.query))
             .header(header::CONTENT_TYPE, "application/json")
             .extension(testing::admin())
             .extension(Listener::Network)
@@ -946,9 +939,6 @@ impl Env {
         (head.status.as_u16(), head.headers, body)
     }
 }
-
-/// The query of a route that refuses a parameter that it does not know.
-const ONLY_KNOWN: &str = "all=true&";
 
 /// Whether `path` is in the pinned list `shown`, or is an empty object or list that a field of it
 /// would be in: [`paths`] gives one only when there is nothing in it.
@@ -1028,7 +1018,17 @@ async fn no_tenant_route_shows_an_operator_field() {
         let why = &v["error"]["details"][0]["reason"];
         assert_eq!(why, "PRINCIPAL_IN_FLIGHT", "{what}");
         drop(held);
-        // The roles are no stored state: one alone has no parameter to refuse.
+        // `view` is nobody's parameter: nothing more can be asked for with it.
+        let whole = format!("view=whole&{}", ask.query);
+        let query = std::mem::replace(&mut ask.query, whole);
+        let v = is_refused(&what, 400, e.send(route, &at, &ask, false).await);
+        let said = v["error"]["message"].as_str().unwrap();
+        assert!(
+            said.contains("does not take the parameter view"),
+            "{what}: {said}"
+        );
+        ask.query = query;
+        // The roles are no stored state: one alone has no other parameter to refuse.
         if route.path != "/v1/roles/{role}" {
             let bad = if route.path == "/v1/roles" {
                 "page_size=x"

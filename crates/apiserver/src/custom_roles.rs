@@ -35,7 +35,7 @@ use crate::handlers::{
     query, store_key,
 };
 use crate::load::NodeRead;
-use crate::merge::Only;
+use crate::merge::{Flat, Only};
 use crate::revision::{check_etag, etag};
 use crate::role_bindings::{none_gives, still_there, write_on};
 use crate::tenancy::{Body, changed, log_change, path, resolved};
@@ -387,12 +387,12 @@ pub async fn update_custom_role(
     Extension(by): Extension<Principal>,
     Extension(authorized): Extension<Authorized>,
     Path((org, role)): Path<(String, String)>,
-    b: Body<UpdateRoleRequest>,
+    b: Body<Flat<UpdateRoleRequest, Role>>,
 ) -> Result<Show<Role>, ApiError> {
     let named = Named::parse(&org, role)?;
     let asked = body(b)?;
-    asked.validate()?;
-    let holds = asked.permissions.as_deref();
+    asked.change.validate()?;
+    let holds = asked.change.permissions.as_deref();
     let holds = holds.map(|names| holdable(&named, names)).transpose()?;
     let on = authorized.node()?.clone();
     let within = authorized.within()?;
@@ -402,16 +402,20 @@ pub async fn update_custom_role(
 
 /// The rest of [`update_custom_role`]. A list that is sent replaces the whole one, and with it the
 /// names that were set aside, which are none that a request can send: one that is known again by now
-/// is added like any other. Without a list, the stored one stays as it is, those names too. When
-/// nothing would change, nothing is written, as in [`crate::crud::update_object`].
+/// is added like any other. But they stay when the change says that they are what they are
+/// (`inactive_permissions`), as a role does that is sent back as it was read. Without a list, the
+/// stored one stays as it is, those names too. When nothing would change, nothing is written, as in
+/// [`crate::crud::update_object`].
 async fn update_in(
     st: &AppState,
     by: &Principal,
     authorized: &Authorized,
     on: &NodeRead,
     named: &Named,
-    (asked, holds): (UpdateRoleRequest, Option<BTreeSet<Permission>>),
+    (sent, holds): (Flat<UpdateRoleRequest, Role>, Option<BTreeSet<Permission>>),
 ) -> Result<Show<Role>, ApiError> {
+    let compares = sent.compares(authorized).await?;
+    let asked = &sent.change;
     // A role made again under the name is not the one asked for.
     let mut first: Option<Uuid> = None;
     for failed in 0..CAS_RETRIES {
@@ -431,12 +435,19 @@ async fn update_in(
         if *first.get_or_insert(before.uid) != before.uid {
             return Err(ApiError::Aborted("the object changed; retry".into()));
         }
+        if compares {
+            sent.compare(&shown(st, &named.org, named.role.clone(), &old))?;
+        }
         let mut role = before.clone();
         let mut change = "changed".to_owned();
         if let (Some(holds), Some(names)) = (&holds, &asked.permissions) {
             let added = holds.difference(&held.permissions).copied().collect();
             authorized.giving(Gives::Permissions(added)).await?;
-            let names: BTreeSet<_> = names.iter().cloned().collect();
+            let mut names: BTreeSet<_> = names.iter().cloned().collect();
+            if sent.names("inactive_permissions") {
+                let aside = held.custom.iter().flat_map(|c| &c.inactive);
+                names.extend(aside.cloned());
+            }
             let added = listed(names.difference(&role.permissions));
             // One that was set aside can be any text: how many is said, not what they are.
             let gone = role.permissions.difference(&names);

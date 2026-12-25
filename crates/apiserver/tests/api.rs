@@ -432,8 +432,8 @@ async fn a_key_that_cannot_be_checked_now_is_a_503_with_retry_after() {
 
 /// #144 8d: `consistency=leader` is accepted on every route (every read is the leader's in this
 /// version); any other value, an empty one or the parameter twice is `400`, only once the caller
-/// is authenticated (a caller without a key is refused `401` first). Other query parameters are
-/// left to the routes.
+/// is authenticated (a caller without a key is refused `401` first). Another parameter that the
+/// route does not take is refused later (`every_route_refuses_a_parameter_it_does_not_take_and_one_twice`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_consistency_parameter_is_checked_after_authentication() {
     let e = env().await;
@@ -5224,9 +5224,12 @@ async fn console_output_comes_from_the_status_node_and_is_served_as_bytes() {
         v["status"]["node_uid"] = json!(uid_of("n1"));
     })
     .await;
-    let mut req = Request::get(format!("{BASE}/vm-1/consoleOutput?node=n2"))
-        .body(Body::empty())
-        .unwrap();
+    // The request cannot name another node.
+    let output = format!("{BASE}/vm-1/consoleOutput");
+    let (s, v) = call(&app, "GET", &format!("{output}?node=n2"), None, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(asked.lock().unwrap().is_empty());
+    let mut req = Request::get(output).body(Body::empty()).unwrap();
     req.extensions_mut().insert(testing::admin());
     let r = app.oneshot(req).await.unwrap();
     assert_eq!(r.status(), StatusCode::OK);

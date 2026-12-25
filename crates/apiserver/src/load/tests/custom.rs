@@ -179,6 +179,18 @@ async fn what_may_not_be_read_is_not_compared() {
     e.store.shutdown().await.unwrap();
 }
 
+/// What is wrong with a query is told only to who has the permission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_query_is_looked_at_after_the_permission() {
+    let e = Env::new().await;
+    e.role("reads", 1, &["network.networks.list"]).await;
+    e.give_own(WEB, "reads", "ann").await;
+    let asked = format!("{NETWORKS}?request_idd=1");
+    assert_eq!(e.status(e.user("bob"), "GET", &asked).await, 403);
+    assert_eq!(e.status(e.user("ann"), "GET", &asked).await, 400);
+    e.store.shutdown().await.unwrap();
+}
+
 /// X6, X7: a stored role that cannot be read gives nothing, one with a permission that is not known
 /// gives the rest, and neither stops another: both are told to the log. The binding of the first
 /// says why it does not apply.
