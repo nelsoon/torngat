@@ -781,6 +781,10 @@ async fn permit(
         Asked::Nothing => Ok((caller, None)),
         Asked::Undecoded(answer) => Ok((caller, Some(answer))),
         Asked::Exchange => {
+            // First, as on every route: a key is told of a wrong parameter, then that it needs no session.
+            if let Some(route) = route {
+                query::check(req.uri(), route.query)?;
+            }
             let source = req.extensions().get::<Limited>().map(|l| l.source);
             let exchange = Exchange::new(gate, caller.clone(), again, source)?;
             req.extensions_mut().insert(exchange);
