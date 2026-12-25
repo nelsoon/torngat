@@ -36,7 +36,9 @@ use serde::Deserialize;
 use torngat_api::network::{Network, NetworkSpec, ProviderNetwork, ProviderNetworkSpec};
 use torngat_api::{Name, Scope};
 use torngat_seam::allocations::{self, Allocations};
-use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Transaction, Versioned};
+use torngat_store::{
+    Condition, Key, Operation, Precondition, Prefix, StoreError, Transaction, Versioned,
+};
 
 use crate::auth::Authorized;
 use crate::crud::{Change, Input, Params, any, invalid, put_held, update_object};
