@@ -74,7 +74,7 @@ impl Env {
     }
 
     /// [`Env::grant`]'s id.
-    async fn given(&self, on: &Scope, role: &str, id: &str) -> String {
+    pub(super) async fn given(&self, on: &Scope, role: &str, id: &str) -> String {
         let key = self.grant(on, role, id).await;
         key.rsplit('/').next().unwrap().to_owned()
     }

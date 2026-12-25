@@ -15,8 +15,8 @@ use torngat_api::iam::{
 };
 use torngat_api::tenancy::MAX_FOLDER_DEPTH;
 use torngat_iam::{
-    CatalogueError, Evaluator, MAX_NODE_TAGS_RECORD_LEN, Outcome, Permission, Principal, Roles,
-    Undecided, User,
+    CatalogueError, Evaluator, MAX_DENY_RULE_RECORD_LEN, MAX_NODE_TAGS_RECORD_LEN, Outcome,
+    Permission, Principal, Roles, Undecided, User,
 };
 use torngat_members::leader::{Answer, ReadIndexed};
 use torngat_store::{MAX_SET_BYTES, MAX_SET_ROWS, Precondition, Store};
@@ -631,7 +631,7 @@ async fn a_damaged_role_binding_is_passed_over_and_told() {
     let who = Who::User(vera.0.clone());
     let read =
         e.st.loads
-            .read(&e.st.seam, &who, &web(), None, false)
+            .read(&e.st.seam, &who, &web(), None, false, None)
             .await
             .unwrap();
     let damaged = vera.damaged(&read.facts);
@@ -692,7 +692,10 @@ async fn a_role_binding_of_a_custom_role_gives_nothing_and_stops_no_other() {
 
     let told = async |who: &As, on: &Scope| {
         let user = Who::User(who.0.clone());
-        let read = e.st.loads.read(&e.st.seam, &user, on, None, false).await;
+        let read =
+            e.st.loads
+                .read(&e.st.seam, &user, on, None, false, None)
+                .await;
         let read = read.unwrap();
         let damaged = who.damaged(&read.facts).into_iter();
         damaged
@@ -896,9 +899,10 @@ fn the_load_s_worst_case_fits_its_bound() {
     let key = format!("iam/{}/bindings/{id}", on.segments().join("/"));
     let row = key.len() + MAX_ROLE_BINDING_RECORD_LEN;
     let user = As::of(id, "u").0;
-    let plan = Plan::new(&Who::User(user), &on, None).unwrap();
+    let asked = Some(Permission::ComputeInstancesCreate);
+    let plan = Plan::new(&Who::User(user), &on, None, asked).unwrap();
     let nodes = plan.nodes.len();
-    assert_eq!((nodes, plan.prefixes.len()), (2, 4));
+    assert_eq!((nodes, plan.prefixes.len()), (2, 5));
     let rows = MAX_ROLE_BINDINGS_PER_NODE;
     assert!(rows <= MAX_SET_ROWS);
     // The largest record that a provider can have: each text as long as it may be, of characters
@@ -948,9 +952,12 @@ fn the_load_s_worst_case_fits_its_bound() {
     // The custom roles of the organization (#559).
     let role = format!("iam/orgs/{long}/roles/{long}").len() + MAX_ROLE_RECORD_LEN;
     let roles = MAX_CUSTOM_ROLES_PER_OWNER * role;
+    // Its deny rules (#560).
+    let rule = format!("iam/orgs/{long}/denyrules/{long}").len() + MAX_DENY_RULE_RECORD_LEN;
+    let rules = MAX_DENY_RULES_PER_ORGANIZATION * rule;
     let tags = MAX_NODE_TAGS_RECORD_LEN;
     assert_eq!(plan.tags.len(), nodes);
-    let worst = nodes * (STATE + rows * row + tags) + RECORD + providers + roles;
+    let worst = nodes * (STATE + rows * row + tags) + RECORD + providers + roles + rules;
     assert!(worst <= MAX_SET_BYTES, "{worst}");
 }
 
@@ -1061,7 +1068,7 @@ async fn the_reads_at_once_are_bounded_until_each_ends() {
         let (loads, seam) = (loads.clone(), seam.clone());
         tokio::spawn(async move {
             loads
-                .read(&seam, &Who::Key, &web(), None, false)
+                .read(&seam, &Who::Key, &web(), None, false, None)
                 .await
                 .map(|_| ())
         })
@@ -1070,7 +1077,9 @@ async fn the_reads_at_once_are_bounded_until_each_ends() {
     first.abort();
     assert!(first.await.unwrap_err().is_cancelled());
     let from = Instant::now();
-    let refused = short.read(&seam, &Who::Key, &web(), None, false).await;
+    let refused = short
+        .read(&seam, &Who::Key, &web(), None, false, None)
+        .await;
     assert!(matches!(refused, Err(ApiError::PermissionUnchecked)));
     assert!(from.elapsed() < Duration::from_secs(3));
     assert_eq!(held.entered.load(Ordering::SeqCst), 1, "it was not read");
@@ -1078,7 +1087,7 @@ async fn the_reads_at_once_are_bounded_until_each_ends() {
     held.go.add_permits(2);
     // Waits for the first read's place, then keeps its own for as long as it uses what it found.
     let read = loads
-        .read(&seam, &Who::Key, &web(), None, false)
+        .read(&seam, &Who::Key, &web(), None, false, None)
         .await
         .unwrap();
     assert_eq!(held.ended.load(Ordering::SeqCst), 2);
@@ -1086,7 +1095,9 @@ async fn the_reads_at_once_are_bounded_until_each_ends() {
     drop(read);
     assert_eq!(loads.key_sets.available_permits(), 1);
     // A read that does not end is given up at the deadline, and its place comes back.
-    let refused = short.read(&seam, &Who::Key, &web(), None, false).await;
+    let refused = short
+        .read(&seam, &Who::Key, &web(), None, false, None)
+        .await;
     assert!(matches!(refused, Err(ApiError::PermissionUnchecked)));
     assert_eq!(loads.key_sets.available_permits(), 1);
     e.store.shutdown().await.unwrap();
@@ -1397,4 +1408,5 @@ mod custom;
 mod custom_routes;
 mod grants;
 mod proof;
+mod rules;
 mod tags;

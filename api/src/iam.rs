@@ -724,10 +724,20 @@ pub struct PermissionDenied {
     /// There are more of them than `custom_roles` names.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub more_roles: bool,
-    /// The rules that refused it. Always empty in this version.
+    /// Why, when it is not for want of a role: [`DENIED_BY_RULE`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// The organization's deny rules that refused it, by full name and in their order, at most
+    /// [`MAX_DENY_RULES_NAMED`]: `orgs/acme/denyRules/no-deletes`. Only for a caller whose roles would
+    /// have allowed it; no role would do then, and none is named.
     #[serde(default)]
     pub decided_by: Vec<String>,
 }
+
+/// The [`PermissionDenied::reason`] of a refusal by a deny rule.
+pub const DENIED_BY_RULE: &str = "DENIED_BY_RULE";
+/// Most deny rules that a refusal names.
+pub const MAX_DENY_RULES_NAMED: usize = 4;
 
 /// What the server says of a service account. All of it is server-set.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1007,6 +1017,7 @@ mod tests {
                 .into(),
             custom_roles: Vec::new(),
             more_roles: false,
+            reason: None,
             decided_by: Vec::new(),
         };
         assert_eq!(
@@ -1189,6 +1200,21 @@ mod tests {
             let read: Role = serde_json::from_value(known.clone()).unwrap();
             assert_eq!(serde_json::to_value(&read).unwrap(), known);
         }
+    }
+
+    /// A refusal by a deny rule names the rule and no role.
+    #[test]
+    fn a_refusal_by_a_rule_known_answer() {
+        let known = json!({
+            "permission": "storage.volumes.delete",
+            "resource": "orgs/acme/projects/web",
+            "roles": [],
+            "reason": "DENIED_BY_RULE",
+            "decided_by": ["orgs/acme/denyRules/no-deletes"],
+        });
+        let read: PermissionDenied = serde_json::from_value(known.clone()).unwrap();
+        assert_eq!(read.reason.as_deref(), Some(DENIED_BY_RULE));
+        assert_eq!(serde_json::to_value(&read).unwrap(), known);
     }
 
     /// A refusal lists custom roles apart, and only when there are some to tell.

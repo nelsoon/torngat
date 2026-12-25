@@ -25,10 +25,12 @@ use axum::extract::{MatchedPath, Path, Request, State};
 use axum::http::{Extensions, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use torngat_api::Scope;
 use torngat_api::iam::{RoleName, RoleOwner};
 use torngat_api::tenancy::State as Life;
-use torngat_iam::{By, Evaluator, Facts, Give, Outcome, Permission, Principal, StoredRoles, Who};
+use torngat_api::{Name, Scope};
+use torngat_iam::{
+    By, Evaluator, Facts, Give, Outcome, Permission, Principal, StoredRoles, Undecided, Who,
+};
 use torngat_members::leader::{Follow, Leading};
 use torngat_pki::admin::AdminFingerprint;
 
@@ -715,7 +717,9 @@ async fn belongs(
         return Err(refused());
     }
     let checked = caller.checked.as_ref();
-    let read = state.loads.read(&state.seam, &who, node, checked, false);
+    let read = state
+        .loads
+        .read(&state.seam, &who, node, checked, false, None);
     let read = read.await?;
     if read.checked.is_some() && read.checked.as_ref() != checked {
         return Ok(None);
@@ -765,7 +769,10 @@ async fn decide(
     let read = match on {
         On::Node(on) => {
             let loads = &state.loads;
-            loads.read(&state.seam, &who, on, checked, later).await?
+            let asked = Some(permission);
+            loads
+                .read(&state.seam, &who, on, checked, later, asked)
+                .await?
         }
         On::Operation(_) => crate::load::Loaded::default(),
     };
@@ -781,15 +788,37 @@ async fn decide(
         tracing::error!(%permission, error = %e, "a permission could not be checked: refused");
         ApiError::PermissionUnchecked
     };
+    let undecided = |e: Undecided| match e {
+        Undecided::TooManyDenyRules | Undecided::UnreadableDenyRule => {
+            state.loads.log_unusable_rules(&read.facts, &e);
+            ApiError::DenyRulesUnreadable
+        }
+        e => unchecked(&e),
+    };
     let with = |stored: StoredRoles| {
         state.loads.log_damaged_roles(&stored);
         let with = evaluator.with_stored(stored).map_err(|e| unchecked(&e))?;
         Ok::<_, ApiError>(with.unwrap_or_else(|| evaluator.clone()))
     };
-    let would_do = |lacks, predefined| {
+    let would_do = |lacks, predefined, rules: Vec<Name>| {
+        // No role would do then: none is read, and none named.
+        if let (Some(root), false) = (read.facts.chain.first(), rules.is_empty()) {
+            let full_name = |r: &Name| format!("{}/denyRules/{r}", root.node);
+            let rules: Vec<_> = rules.iter().map(full_name).collect();
+            tracing::debug!(caller = %caller.principal.name(), permission = %lacks, ?scope, ?rules,
+                "denied by a rule");
+            return Ok(WouldDo {
+                rules,
+                ..WouldDo::default()
+            });
+        }
         let all = with(read.roles(|_| true))?;
         let custom = all.custom_roles(&read.facts, &who, lacks, scope);
-        Ok::<_, ApiError>(WouldDo { predefined, custom })
+        Ok::<_, ApiError>(WouldDo {
+            predefined,
+            custom,
+            ..WouldDo::default()
+        })
     };
     let given = match gives {
         Some(Gives::Role(role, _)) => Some(role.as_str()),
@@ -807,7 +836,7 @@ async fn decide(
             let not_held = |lacks| {
                 state.places.denied(&caller.principal);
                 match evaluator.decide(&read.facts, &who, lacks, scope) {
-                    Ok(Outcome::Deny { held_by, .. }) => would_do(lacks, held_by),
+                    Ok(Outcome::Deny { held_by, rules }) => would_do(lacks, held_by, rules),
                     _ => Err(ApiError::PermissionUnchecked),
                 }
             };
@@ -816,7 +845,7 @@ async fn decide(
             let gives = gives.filter(|_| who != Who::Key);
             if let Some(Gives::Permissions(added)) = gives {
                 let lacks = evaluator.first_lacking(&read.facts, &who, added, scope);
-                if let Some(lacks) = lacks.map_err(|e| unchecked(&e))? {
+                if let Some(lacks) = lacks.map_err(undecided)? {
                     return Err(ApiError::PermissionNotHeld {
                         permission: lacks,
                         resource: scope.to_string(),
@@ -827,7 +856,7 @@ async fn decide(
             if let Some(Gives::Role(role, owner)) = gives {
                 let may = |owner| {
                     let may = evaluator.may_give(&read.facts, &who, role, owner, scope);
-                    may.map_err(|e| unchecked(&e))
+                    may.map_err(undecided)
                 };
                 match may(*owner)? {
                     Give::Yes => {}
@@ -868,9 +897,8 @@ async fn decide(
                 nodes: read.nodes,
             }))
         }
-        // No rule refuses here yet: the change that reads them tells of them (#560).
-        Ok(Outcome::Deny { held_by, .. }) => Err(denied(would_do(permission, held_by)?)),
-        Err(e) => Err(unchecked(&e)),
+        Ok(Outcome::Deny { held_by, rules }) => Err(denied(would_do(permission, held_by, rules)?)),
+        Err(e) => Err(undecided(e)),
     }
 }
 

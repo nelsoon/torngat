@@ -9,7 +9,7 @@ use torngat_api::identity::Groups;
 use torngat_iam::{
     Account, By, Catalogue, DenyRuleDamage, DenyRuleRecord, Format, Give, MAX_DENY_RULE_RECORD_LEN,
     Misread, Outcome, Owner, Permission, Provider, Scope, StoredDenyRule, Undecided, User, Who,
-    decide, first_lacking, may_give,
+    decide, first_lacking, may_give, unusable_rules,
 };
 use uuid::Uuid;
 
@@ -460,6 +460,16 @@ fn rules_that_cannot_be_read_stop_the_organization_and_not_the_key() {
             let mut facts = w.facts(on);
             let before = decide(&catalogue, &facts, &operator, WRITE, scope(on));
             facts.rules.clone_from(&rules);
+            // The log names the one at fault, and none when there are too many or none was read.
+            let at_fault = unusable_rules(&facts);
+            assert_eq!(
+                at_fault.len(),
+                usize::from(why == Undecided::UnreadableDenyRule)
+            );
+            assert!(
+                !at_fault.iter().any(|r| ["r0", "r1"].contains(r)),
+                "{at_fault:?}"
+            );
             let ask = |who: &Who, p| decide(&catalogue, &facts, who, p, scope(on));
             let nobody = user("nobody", Groups::Stated(Vec::new()));
             for who in [ann(), robot(), nobody] {

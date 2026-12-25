@@ -35,7 +35,7 @@ pub use custom::{
 pub use decide::{
     By, Facts, Give, NodeFacts, Outcome, Owner, Provider, Undecided, User, Who, belongs,
     custom_roles_for, damaged, decide, first_lacking, is_last_administrator, may_give,
-    may_give_role, standing,
+    may_give_role, standing, unusable_rules,
 };
 pub use deny::{
     DenyRule, DenyRuleDamage, DenyRuleRecord, MAX_DENY_RULE_RECORD_LEN, StoredDenyRule,

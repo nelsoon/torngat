@@ -760,8 +760,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   first and the third empty for now), the administrator's key, grants, else refused. `may_give` says whether someone holds all of a role they want to
   give, and `standing` why a stored grant gives nothing.
 
-  A **deny rule** (`api/src/deny.rs`, `crates/iam/src/deny.rs`; #560, being built: no route makes one and the gate reads
-  none yet) says what an organization's callers may not do in it, whatever their roles give. It is on the organization or
+  A **deny rule** (`api/src/deny.rs`, `crates/iam/src/deny.rs`; #560, being built: no route makes one
+  yet) says what an organization's callers may not do in it, whatever their roles give. It is on the organization or
   on one of its projects and reaches all that is below; it names up to 4 principals (all, every user, every service
   account, or one user, group or account), up to 4 it lets through, and up to 16 permissions, or the set `changes` (each
   that is not a `get` or a `list`). An organization has 32 at most. As stored (`DenyRuleRecord`, version 1, at most 8 KiB)
@@ -769,7 +769,10 @@ Only the API writes a type's record; the controller's passes read it, whether it
   the nodes of the chain that are about the caller, once for all the permissions of a request. One that cannot be read is
   an error for every caller of the organization, unlike a damaged role binding, which gives nothing. A caller whom a grant
   would have allowed is told the rules by name; any other gets the refusal they would get without them. No rule is about
-  an administrator's key.
+  an administrator's key. They are stored at `iam/orgs/<org>/denyrules/<name>`, and the gate (`load.rs`) reads them for a
+  user in an organization with the rest, in one view; not for a permission that no rule can deny. A refusal names up to four
+  (`PermissionDenied::decided_by`, reason `DENIED_BY_RULE`); rules that cannot be read are `503`, reason
+  `DENY_RULES_UNREADABLE`.
 
   The **role bindings of an organization and of a project** (`crates/apiserver/src/role_bindings.rs`) are
   created, listed, read and deleted at `/v1/orgs/{org}/roleBindings` and
@@ -838,9 +841,9 @@ Only the API writes a type's record; the controller's passes read it, whether it
   **What a decision reads** (`crates/apiserver/src/load.rs`) is one `Store.ReadSet` for the request,
   and nothing of it is kept for another: for the administrator's key the state keys of the
   organization and the project in the path; for a user also the role
-  bindings on each and its tags, the organization's identity providers and custom roles and the project's record, or the
+  bindings on each and its tags, the organization's identity providers, custom roles and deny rules and the project's record, or the
   platform's state key, bindings, providers and custom roles. A state, record, provider or record of tags that cannot be read
-  refuses (`503`), and so do more than 64 custom roles, and a project in a folder, whose bindings
+  refuses (`503`), and so do more than 64 custom roles or 32 deny rules, and a project in a folder, whose bindings
   nothing reads yet. Below the root,
   that is so only for a user who belongs to it: anyone else is refused `403` whatever is there. At
   most 32 run at once in one program for users and 32 for the administrator's keys, each with 3 s
