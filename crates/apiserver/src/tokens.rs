@@ -212,8 +212,8 @@ impl Presented {
             certificate: by.certificate.as_deref(),
         };
         let (keys, asked) = (&self.by.0.keys, std::time::Instant::now());
-        let held = || keys.keys(record, asked);
-        let signed = verified(token, &by.provider, held, || {
+        let known = || keys.keys(record, asked);
+        let signed = verified(token, &by.provider, known, || {
             keys.unknown_key(record, asked)
         })?;
         let identity = signed.check(now()).map_err(|refusal| {
@@ -238,17 +238,17 @@ impl Presented {
     }
 }
 
-/// `token`, signed by a key that is `held`. `may_come`: whether one that is not may come yet; then it
+/// `token`, signed by one of the keys that are `known`. `may_come`: whether one that is not may come yet; then it
 /// is not refused.
 pub(crate) fn verified<'a>(
     token: &'a Unverified<'_>,
     provider: &'a torngat_oidc::Provider,
-    held: impl Fn() -> Option<Arc<KeySet>>,
+    known: impl Fn() -> Option<Arc<KeySet>>,
     may_come: impl FnOnce() -> bool,
 ) -> Result<Signed<'a>, ApiError> {
     let verify = || {
-        let held = held().ok_or(ApiError::SignInUnchecked)?;
-        Ok::<_, ApiError>(token.verify(provider, &held))
+        let known = known().ok_or(ApiError::SignInUnchecked)?;
+        Ok::<_, ApiError>(token.verify(provider, &known))
     };
     let mut signed = verify()?;
     if matches!(signed, Err(Refusal::UnknownKey)) {
