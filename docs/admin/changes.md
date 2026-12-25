@@ -49,7 +49,8 @@ as the user `torngat-tenant`, with its data in `/var/lib/torngat-controller-tena
   good. Until they are out of the other, the serving program of this version refuses to start and says so in its log,
   and the operators' API and the nodes' connections of that controller are down.
 - **If you moved the control endpoint with `--control`** and gave no `--api-tls`: the customers' API followed that address
-  before, and is now on every IPv4 address of the controller. Give `--api-tls` to keep it on one.
+  before, and is now on every IPv4 address of the controller. To keep it on one, give `--api-tls` in the drop-in and at the
+  moment of the point above: after the host image and just before the extension.
 
 **Then install the host image first, and the platform extension after it**: the other way round than
 [usual](#updating-the-platform). One controller at a time, with [`torngatd host-update
