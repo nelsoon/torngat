@@ -368,11 +368,13 @@ fn every_create_and_resize_is_checked() {
         "platform/settings.rs put_tpm: .put",
         "platform/state.rs write: .transact",
     ];
-    const OTHER: [&str; 2] = [
+    const OTHER: [&str; 3] = [
         // A volume type's delete: its mark, and that taken back.
         "platform/volume_types.rs delete_type_then: .put",
         // A `make` of its own, which makes a backup.
         "platform/backup.rs new: make",
+        // Of its own too: it asks the controller program for a node's member record, on which no limit is.
+        "platform/members.rs follow_roles: make",
     ];
     let known = [&CHECKED[..], &DIRECT, &OTHER];
     let calls = [
