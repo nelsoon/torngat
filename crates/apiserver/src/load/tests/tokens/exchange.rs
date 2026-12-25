@@ -628,6 +628,41 @@ async fn a_stop_during_an_exchange_wins() {
     s.end().await;
 }
 
+/// An exchange is of one person from its first check to its commit: a provider made again meanwhile, with
+/// the same settings, vouches for another one. No session is made; the next exchange makes one of the
+/// person that the provider names now.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_exchange_is_of_one_person_to_its_commit() {
+    let mut s = SignedIn::new().await;
+    let again = Uuid::now_v7();
+    // The keys of the later one are read already, so that nothing but who it is can refuse the token.
+    s.e.put(IDP_KEY, s.record(&org(), again)).await;
+    tokio::time::sleep(crate::tokens::KEPT).await;
+    let _ = s.exchange(&s.token("bob")).await;
+    s.keys.settled().await;
+    s.exchanged(&s.token("bob")).await;
+    s.e.put(IDP_KEY, s.record(&org(), IDP)).await;
+    tokio::time::sleep(crate::tokens::KEPT).await;
+    let _ = s.exchange(&s.token("bob")).await;
+    s.keys.settled().await;
+    s.exchanged(&s.token("bob")).await;
+    let before = s.rows().await;
+
+    let held = s.held_after_reading();
+    let ann = s.token("ann");
+    let made_again = async {
+        held.until_entered(1).await;
+        s.e.put(IDP_KEY, s.record(&org(), again)).await;
+        held.go.add_permits(20);
+    };
+    let ((status, _, v), ()) = tokio::join!(s.exchange(&ann), made_again);
+    assert_eq!((status.as_u16(), reason(&v)), (401, &json!(null)), "{v}");
+    assert_eq!(s.rows().await.len(), before.len());
+    tokio::time::sleep(crate::tokens::KEPT).await;
+    s.exchanged(&ann).await;
+    s.end().await;
+}
+
 /// V10: so does the end of what vouched: the provider deleted, by its record alone too, and the
 /// organization gone, by its state alone. No session is made.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

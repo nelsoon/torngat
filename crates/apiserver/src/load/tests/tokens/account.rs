@@ -346,7 +346,7 @@ async fn who_came_with_an_ended_key_reads_why() {
          content-length: {}\r\n\r\n",
         2 * half.len()
     );
-    let told = async || {
+    let asked = async || {
         let mut conn = tokio::net::TcpStream::connect(at).await.unwrap();
         conn.write_all(head.as_bytes()).await.unwrap();
         // The answer is there before the rest is sent.
@@ -359,6 +359,11 @@ async fn who_came_with_an_ended_key_reads_why() {
         conn.read_to_string(&mut rest).await.unwrap();
         assert_eq!(&first, b"HTTP/1.1 401");
         rest
+    };
+    let told = async || {
+        let read = tokio::time::timeout(Duration::from_secs(30), asked()).await;
+        assert!(read.is_ok(), "stalled: no answer read to its end");
+        read.unwrap()
     };
     s.key_ends(1, now()).await;
     assert!(told().await.contains(KEY_EXPIRED));
