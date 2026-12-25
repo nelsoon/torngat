@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Instant;
 
 use tokio::sync::Semaphore;
 use tokio::task::AbortHandle;
@@ -20,6 +21,8 @@ use uuid::Uuid;
 
 use crate::links::{LinkError, Links};
 use crate::node_refs::why_on_no_node;
+use crate::service::Faults;
+use crate::write_budget::LOG_EVERY;
 use crate::{keys, storage};
 
 /// The consoles of the instances of this controller's nodes: the node is found in the records
@@ -28,6 +31,8 @@ use crate::{keys, storage};
 pub struct Consoles {
     seam: Seam,
     links: Links,
+    /// When each node last could not answer, to name it in the log at most once a [`LOG_EVERY`].
+    failed: Arc<Faults<Instant>>,
 }
 
 /// The node of an instance and the instance's id.
@@ -39,7 +44,12 @@ struct Placed {
 
 impl Consoles {
     pub fn new(seam: Seam, links: Links) -> Arc<Self> {
-        Arc::new(Self { seam, links })
+        let failed = Arc::new(Faults::default().spaced(LOG_EVERY));
+        Arc::new(Self {
+            seam,
+            links,
+            failed,
+        })
     }
 
     /// The node `of` is on: only while the node record of the name in its status holds its
@@ -73,16 +83,24 @@ impl Consoles {
             _ => Err(Refused::NoNode),
         }
     }
-}
 
-/// A link's failure, as the customers' program is told it.
-fn refused(e: LinkError) -> Refused {
-    match e {
-        LinkError::NotConnected | LinkError::Busy | LinkError::NoAnswer => Refused::Unreachable,
-        LinkError::Taken => Refused::Taken,
-        LinkError::Full => Refused::Full,
-        LinkError::NoConsole => Refused::NoConsole,
-        LinkError::Failed => Refused::Failed,
+    /// The failure of the link of the node `on` is on, as the customers' program is told it: not
+    /// which node, so that a node that could not answer is named here.
+    fn refused(&self, on: &Placed, e: LinkError) -> Refused {
+        match e {
+            LinkError::NotConnected | LinkError::Busy | LinkError::NoAnswer => Refused::Unreachable,
+            LinkError::Taken => Refused::Taken,
+            LinkError::Full => Refused::Full,
+            LinkError::NoConsole => Refused::NoConsole,
+            LinkError::Failed => {
+                if self.failed.note(on.node, Some(Instant::now())) {
+                    tracing::warn!(node = %on.name, instance = %on.instance,
+                        "a console asked for by the customers' program failed: {e} (said at most \
+                         once a minute for a node)");
+                }
+                Refused::Failed
+            }
+        }
     }
 }
 
@@ -91,7 +109,7 @@ impl torngat_seam::channel::consoles::Consoles for Consoles {
         Box::pin(async move {
             let on = self.placed(of).await?;
             let asked = self.links.console_output(on.node, on.instance, max_bytes);
-            asked.await.map_err(refused)
+            asked.await.map_err(|e| self.refused(&on, e))
         })
     }
 
@@ -99,7 +117,7 @@ impl torngat_seam::channel::consoles::Consoles for Consoles {
         Box::pin(async move {
             let on = self.placed(of).await?;
             let asked = self.links.open_console(on.node, on.instance, may_type);
-            let session = asked.await.map_err(refused)?;
+            let session = asked.await.map_err(|e| self.refused(&on, e))?;
             tracing::info!(node = %on.name, instance = %on.instance, may_type,
                 "a console session is opened for the customers' program");
             Ok(Session {

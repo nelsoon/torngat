@@ -177,7 +177,8 @@ pub(crate) fn bind_consoles(test: Option<&Path>) -> Res<Socket> {
 
 /// Keeps the consoles' socket (`bound`, what [`bind_consoles`] gave) served with `serve` until
 /// `stop`: one that could not be bound, or whose server ended, is bound again after `retry`, and
-/// what is wrong is logged when it changes. Nodes and operators do not lose this program for it.
+/// what is wrong is logged when it changes; one that ends within `retry` counts as wrong still.
+/// Nodes and operators do not lose this program for it.
 pub(crate) async fn keep_consoles<F>(
     test: Option<&Path>,
     mut bound: Res<Socket>,
@@ -192,10 +193,16 @@ pub(crate) async fn keep_consoles<F>(
         let wrong = match bound {
             Err(e) => e.to_string(),
             Ok(socket) => {
-                if said.take().is_some() {
-                    tracing::info!("the consoles' socket is served again");
-                }
-                let ended = serve(socket).await;
+                let mut served = std::pin::pin!(serve(socket));
+                let ended = match tokio::time::timeout(retry, &mut served).await {
+                    Ok(ended) => ended,
+                    Err(_) => {
+                        if said.take().is_some() {
+                            tracing::info!("the consoles' socket is served again");
+                        }
+                        served.await
+                    }
+                };
                 if stop.is_requested() {
                     return;
                 }
@@ -692,47 +699,64 @@ mod tests {
         assert!(matches!(ids_on_a_node("no-such-user"), Ok(None)));
     }
 
-    /// #571: the consoles' socket whose server ended is bound and served again, at each end, until
-    /// the stop.
-    #[tokio::test]
+    /// #571: the consoles' socket that cannot be bound, or whose server ended, is bound and served
+    /// again, at each end, until the stop. What is wrong is said once over many tries, also when
+    /// the server is bound and ends at once each time, and again after it served for a while.
+    #[tokio::test(start_paused = true)]
     async fn the_consoles_socket_is_served_again_after_its_server_ended() {
         let root = tempfile::tempdir().unwrap();
-        let dir = root.path();
-        let path = dir
-            .join(CONSOLES)
-            .join(torngat_seam::channel::CONSOLE_SOCKET);
+        let dir = root.path().join("seam");
+        let log = root.path().join("log");
+        // With one subscriber in the process, `tracing` asks only the thread that first reaches a
+        // log line whether the line is wanted, and keeps the answer for all. With two it asks both
+        // (#139).
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let to_file = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::fs::File::create(&log).unwrap());
+        let _set = tracing::subscriber::set_default(to_file.finish());
+        let said = |what: &str| {
+            let text = std::fs::read_to_string(&log).unwrap();
+            text.lines().filter(|l| l.contains(what)).count()
+        };
+        let wrong = || said("no consoles for the customers' program");
+        let again = || said("the consoles' socket is served again");
+
+        let retry = Duration::from_secs(30);
         let (stop, stopped) = Stop::new();
-        let (served, mut times) = tokio::sync::mpsc::unbounded_channel();
-        let (asked, ends) = (std::cell::Cell::new(0), stopped.clone());
-        // Ends at once two times, with an error and without; the third time at the stop.
-        let serve = move |socket: Socket| {
-            served.send(socket.path().to_owned()).unwrap();
-            let time = asked.replace(asked.get() + 1);
-            let ends = ends.clone();
+        let (times, ends) = (std::cell::Cell::new(0), stopped.clone());
+        // Ends at once five times, then after ten tries' time, then at the stop.
+        let serve = |socket: Socket| {
+            times.set(times.get() + 1);
+            let (time, ends) = (times.get(), ends.clone());
             async move {
-                if time == 2 {
-                    ends.requested().await;
+                match time {
+                    ..=5 => {}
+                    6 => tokio::time::sleep(10 * retry).await,
+                    _ => ends.requested().await,
                 }
                 // Its socket's file goes with a server that ends.
                 std::fs::remove_file(socket.path()).unwrap();
-                if time == 0 {
-                    Err("ended".into())
-                } else {
-                    Ok(())
-                }
+                Ok(())
             }
         };
-        let retry = Duration::from_millis(20);
-        let kept = keep_consoles(Some(dir), bind_consoles(Some(dir)), retry, stopped, serve);
-        let kept = async { tokio::time::timeout(Duration::from_secs(20), kept).await };
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(CONSOLES), "in its way").unwrap();
+        let bound = bind_consoles(Some(&dir));
+        let kept = keep_consoles(Some(&dir), bound, retry, stopped, serve);
         let seen = async {
-            for _ in 0..3 {
-                assert_eq!(times.recv().await.unwrap(), path);
-            }
+            tokio::time::sleep(retry * 9 / 2).await;
+            assert_eq!((times.get(), wrong(), again()), (0, 1, 0), "in its way");
+            std::fs::remove_file(dir.join(CONSOLES)).unwrap();
+            tokio::time::sleep(5 * retry).await;
+            assert_eq!((times.get(), wrong(), again()), (5, 2, 0), "ends at once");
+            tokio::time::sleep(5 * retry).await;
+            assert_eq!((times.get(), wrong(), again()), (6, 2, 1), "serves");
+            tokio::time::sleep(10 * retry).await;
+            assert_eq!((times.get(), wrong(), again()), (7, 3, 2), "after its end");
             stop.send(true).unwrap();
         };
-        let (ended, ()) = tokio::join!(kept, seen);
-        ended.expect("it did not end at the stop");
+        tokio::join!(kept, seen);
     }
 
     /// A directory of another group than the client's is refused, the sockets' files are not

@@ -1967,17 +1967,14 @@ fn consoles_that_cannot_be_bound_do_not_stop_the_serving_program() {
     program.serving.until_said(said);
     assert_eq!(program.serving.pid(), pid, "started again");
 
-    // Past the second try, which fails as the first: said once.
-    std::thread::sleep(Duration::from_secs(32));
     std::fs::remove_file(n.seam().join("console")).unwrap();
-    program
-        .serving
-        .until_said("the consoles' socket is served again");
-    let stderr = plain(&program.serving.stderr());
-    assert_eq!(stderr.matches(said).count(), 1, "{stderr}");
     let name = torngat_seam::channel::CONSOLE_SOCKET;
     let socket = n.seam().join("console").join(name);
-    assert!(socket.exists());
+    let end = Instant::now() + Duration::from_secs(60);
+    while !socket.exists() {
+        assert!(Instant::now() < end, "never bound again");
+        std::thread::sleep(Duration::from_millis(200));
+    }
     assert_eq!(program.serving.pid(), pid, "started again");
     term_after(&n, program);
     assert!(!socket.exists(), "left");

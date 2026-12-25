@@ -154,6 +154,55 @@ async fn a_console_is_refused_unless_the_node_holds_the_instance() {
     store.shutdown().await.unwrap();
 }
 
+/// #571 (fails first: nothing was said): a node that could not answer for a console is named in the
+/// log, with the instance's id and no name a customer chose, once for many failures.
+#[tokio::test]
+async fn a_node_that_fails_a_console_is_named_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("log");
+    // With one subscriber in the process, `tracing` asks only the thread that first reaches a log
+    // line whether the line is wanted, and keeps the answer for all. With two it asks both (#139).
+    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+    let to_file = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(std::fs::File::create(&log).unwrap());
+    let _set = tracing::subscriber::set_default(to_file.finish());
+
+    let (_dir, store) = store().await;
+    let ca = torngat_pki::Ca::generate().unwrap();
+    enrolled(&store, &ca, "n1").await;
+    let status = json!({"phase": "running", "node": "n1", "node_uid": node_uid("n1")});
+    vm(&store, status).await;
+    let links = Links::default();
+    let (opened, mut rx) = links.open(&caller("n1"));
+    tokio::spawn(async move {
+        while let Some(r) = rx.recv().await {
+            let failed = node_answer::Answer::Failed(torngat_proto::v1::Failed {});
+            opened.answer(NodeAnswer {
+                id: r.id,
+                answer: Some(failed),
+            });
+        }
+    });
+    let consoles = Consoles::new(Seam::serving(store.clone(), None), links);
+    for _ in 0..3 {
+        use torngat_seam::channel::consoles::Consoles as _;
+        let read = consoles.output(path("web", "vm-1"), 100).await;
+        assert_eq!(read, Err(Refused::Failed));
+        let session = consoles.open(path("web", "vm-1"), true).await;
+        assert_eq!(session.unwrap_err(), Refused::Failed);
+    }
+    let said = std::fs::read_to_string(&log).unwrap();
+    let mut lines = said.lines().filter(|l| l.contains("console"));
+    let line = lines.next().unwrap();
+    assert!(line.contains("node=n1"), "{line}");
+    let instance = format!("instance={}", instance_uid("vm-1"));
+    assert!(line.contains(&instance), "{line}");
+    assert!(!["acme", "web", "vm-1"].iter().any(|n| line.contains(n)));
+    assert_eq!(lines.next(), None);
+    store.shutdown().await.unwrap();
+}
+
 /// A program that keeps uploads: its reader, and its directories.
 struct Program {
     reader: Reader,
