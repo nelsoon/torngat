@@ -282,6 +282,59 @@ async fn an_open_console_ends_with_what_let_it_in() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A freeze, however far it goes and whether of the project or of its organization, leaves open the
+/// consoles there are, a person's and an administrator's key's, as it lets them open one: a check under
+/// it lets them on, and still ends the console of who lost it otherwise. What it stops, it stops on the
+/// node.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_console_stays_under_a_freeze() {
+    let a = Served::new(SOON, LONG).await;
+    let s = &a.s;
+    s.e.grant(&web(), "editor", "ann").await;
+    let ann = s.signed("ann").await;
+    let mut open = [a.console(Some(&ann)).await, a.console(None).await];
+    for level in LEVELS {
+        for on in [org(), web()] {
+            let freeze = s.e.freeze_to(&on, level).await;
+            let vm = CONSOLE.trim_end_matches("/console");
+            let change = request("PATCH", vm, &ann, json!({"labels": {"a": "b"}}));
+            let (status, _, v) = s.send(change).await;
+            assert_eq!((status.as_u16(), reason(&v)), (403, &json!("FROZEN")));
+            for console in &mut open {
+                console.stays_open(SOON * 4).await;
+            }
+            s.e.lift(&freeze).await;
+        }
+    }
+    s.e.freeze_to(&org(), "stopped").await;
+    s.e.delete(&key_of(&ann)).await;
+    a.key_replaced().await;
+    for mut console in open {
+        assert_eq!(console.end().await, (1008, SIGNED_OUT.to_owned()));
+    }
+    a.s.end().await;
+}
+
+/// A freeze that is lifted before the next check leaves nothing: the console goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_console_does_not_notice_a_freeze_lifted_before_its_check() {
+    let check = Duration::from_secs(4);
+    let a = Served::new(check, LONG).await;
+    a.s.e.grant(&web(), "editor", "ann").await;
+    let ann = a.s.signed("ann").await;
+    let mut open = [a.console(Some(&ann)).await, a.console(None).await];
+    for level in LEVELS {
+        for on in [org(), web()] {
+            let freeze = a.s.e.freeze_to(&on, level).await;
+            a.s.e.lift(&freeze).await;
+        }
+    }
+    for console in &mut open {
+        console.stays_open(check + SOON).await;
+    }
+    a.s.end().await;
+}
+
 /// The same path ends the console of an administrator's key that was taken off the list.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_open_console_ends_with_its_key() {
