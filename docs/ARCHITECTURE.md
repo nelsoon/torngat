@@ -1287,7 +1287,9 @@ instance's link cleared (one transaction).
   reconciler (`crates/controller/src/membership.rs`) moves Raft's membership after the records, one
   step per member per pass, each step starting from what the store and Raft say (a record moves by
   compare-and-swap from the state it was planned from; Raft's membership only while no change is in
-  progress and only from the membership planned from: `change_membership_if`), at most one change of
+  progress and only from the membership planned from: `change_membership_if`; Raft's view is never
+  older than a change sent to it before, or the pass fails and writes nothing:
+  `RaftView::confirmed`), at most one change of
   Raft's membership at a time, so a crash or a leader change anywhere is resumed by the next leader:
   a record `adding` whose node is active, holds the role of the record's kind and is enrolled with the record's key is
   added as a learner, then marked `learner`; a non-voting record then `ready` once caught up (it has matched an entry of the leader's log, and is at most `READY_LAG`, 64, entries behind: a learner that matched nothing is never `ready`, however short the log), a controller's once
