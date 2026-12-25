@@ -83,13 +83,14 @@ pub struct Consoles {
 type Ended = dyn Fn(&'static str) + Send + Sync;
 
 /// The times of a session: how long its close frame and one send to its client may take, how often its
-/// caller is checked again ([`CHECK_EVERY`]), and how long it stays open while that has no answer
-/// ([`UNCHECKED_AT_MOST`]).
+/// caller is checked again ([`CHECK_EVERY`]), also after a check without an answer ([`CHECK_AGAIN`]),
+/// and how long it stays open without one ([`UNCHECKED_AT_MOST`]).
 #[derive(Clone, Copy)]
 struct Within {
     close: Duration,
     send: Duration,
     check: Duration,
+    again: Duration,
     unchecked: Duration,
 }
 
@@ -115,6 +116,7 @@ impl Consoles {
                 close: CLOSE_WITHIN,
                 send: SEND_WITHIN,
                 check: CHECK_EVERY,
+                again: CHECK_AGAIN,
                 unchecked: UNCHECKED_AT_MOST,
             },
             ended: None,
@@ -137,11 +139,22 @@ impl Consoles {
         self
     }
 
-    /// For tests: how often a session's caller is checked again ([`CHECK_EVERY`] by default), and how
-    /// long one stays open while that has no answer ([`UNCHECKED_AT_MOST`]).
+    /// For tests: how often a session's caller is checked again ([`CHECK_EVERY`] by default), also
+    /// after a check without an answer ([`CHECK_AGAIN`]), and how long one stays open without one
+    /// ([`UNCHECKED_AT_MOST`]).
     #[cfg(test)]
-    pub(crate) fn with_checks(mut self, every: Duration, unchecked: Duration) -> Self {
-        (self.within.check, self.within.unchecked) = (every, unchecked);
+    pub(crate) fn with_checks(
+        mut self,
+        check: Duration,
+        again: Duration,
+        unchecked: Duration,
+    ) -> Self {
+        self.within = Within {
+            check,
+            again,
+            unchecked,
+            ..self.within
+        };
         self
     }
 
@@ -298,9 +311,17 @@ pub const LEADS_EVERY: Duration = Duration::from_millis(500);
 /// are not all checked together.
 const CHECK_EVERY: Duration = Duration::from_secs(60);
 
-/// How long a session stays open from its caller's last good check on, while the store does not answer
-/// whether they still may use the console: a change of leader must not end every console there is.
-const UNCHECKED_AT_MOST: Duration = Duration::from_secs(5 * 60);
+/// The same after a check that had no answer, each wait up to half shorter: 5 to 10 s, and
+/// [`CHECK_EVERY`] again once there is an answer. Of 64 sessions whose store fails at once that is
+/// about 9 checks a second, 13 at most, in place of one, until they end or it answers.
+const CHECK_AGAIN: Duration = Duration::from_secs(10);
+
+/// How long a session stays open from its caller's last good check on, while nobody can tell whether
+/// they still may use the console: the store does not answer, or there is no place free for the read.
+/// That is for a controller that still leads and has it confirmed: any other ends its sessions much
+/// sooner ([`leads`]). Long enough for a few more checks after the first without an answer, and no
+/// longer, as somebody whose access was taken away can type until then.
+const UNCHECKED_AT_MOST: Duration = Duration::from_secs(2 * 60);
 
 /// Why a session ends when what it was opened with is no good any more, sent with close code 1008
 /// (policy), as [`NOT_ALLOWED`].
@@ -401,22 +422,27 @@ impl Budget {
     }
 }
 
+/// `longest`, or by chance up to the part `less` of it shorter.
+fn up_to(longest: Duration, less: f64) -> Duration {
+    longest.mul_f64(1.0 - less * (jitter() as f64 / u64::MAX as f64))
+}
+
 /// Ends when the caller `by`, let in at `let_in`, may not use the console any more, with why: at the end
 /// of what they signed in with, or at the first check that does not let them on. A check that the store
-/// does not answer is made again, until `within.unchecked` after the last good one began; one that has
-/// no answer for another reason lets nobody on.
+/// does not answer is soon made again (`within.again`), until `within.unchecked` after the last good one
+/// began; one that has no answer for another reason lets nobody on.
 async fn refused(by: &Authorized, let_in: tokio::time::Instant, within: Within) -> &'static str {
     let checks = async {
-        let mut held = let_in;
+        let regular = || up_to(within.check, 0.25);
+        let (mut held, mut wait) = (let_in, regular());
         loop {
-            let shorter = within.check.mul_f64(jitter() as f64 / u64::MAX as f64) / 4;
             let check = async {
-                tokio::time::sleep(within.check - shorter).await;
+                tokio::time::sleep(wait).await;
                 (tokio::time::Instant::now(), by.still().await)
             };
             match tokio::time::timeout_at(held + within.unchecked, check).await {
-                Ok((began, Ok(()))) => held = began,
-                Ok((_, Err(e))) if e.is_unanswered() => {}
+                Ok((began, Ok(()))) => (held, wait) = (began, regular()),
+                Ok((_, Err(e))) if e.is_unanswered() => wait = up_to(within.again, 0.5),
                 Ok((_, Err(ApiError::Unauthenticated | ApiError::SessionEnded))) => {
                     return SIGNED_OUT;
                 }
@@ -433,9 +459,9 @@ async fn refused(by: &Authorized, let_in: tokio::time::Instant, within: Within) 
 
 /// Passes messages each way on its own until either end closes, the client is idle or does not read
 /// a send within `send_within` ([`SEND_WITHIN`] by default), `leads` says no more (looked at
-/// every [`LEADS_EVERY`]), or `refused` ends ([`refused`]), then drops the session (the node's side closes) and closes the socket
-/// with why, within [`CLOSE_WITHIN`]; returns why and the bytes typed and shown. A session that
-/// ends because this controller no longer leads, or whose node closed it and this controller no
+/// every [`LEADS_EVERY`]), or `refused` ends ([`refused`]), then drops the session (the node's side
+/// closes) and closes the socket with why, within [`CLOSE_WITHIN`]; returns why and the bytes typed
+/// and shown. A session that ends because this controller no longer leads, or whose node closed it and this controller no
 /// longer leads within [`NODE_CLOSE_SETTLE`] (the node ends its sessions with its controller
 /// session, as at a leader change), is closed with code 1012 and [`NO_LONGER_LEADS`]: the client
 /// opens it again, at the new leader.
@@ -543,5 +569,41 @@ fn send_failed(e: &axum::Error) -> &'static str {
     match e.source().and_then(|e| e.downcast_ref()) {
         Some(tungstenite::Error::WriteBufferFull(_)) => NOT_READING,
         _ => BY_THE_CLIENT,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The times that `docs/SECURITY-NOTES.md` and the user guide state.
+    #[test]
+    fn the_times_of_a_session_are_pinned() {
+        let consoles = Consoles::new(
+            |_, _, _| async { Err(ConsoleError::Unreachable) },
+            |_, _, _| async { Err(ConsoleError::Unreachable) },
+        );
+        let Within {
+            close,
+            send,
+            check,
+            again,
+            unchecked,
+        } = consoles.within;
+        let times = [close, send, check, again, unchecked].map(|t| t.as_millis());
+        assert_eq!(times, [1_000, 30_000, 60_000, 10_000, 120_000]);
+    }
+
+    /// Each wait is of its range, and they are spread over it.
+    #[test]
+    fn the_waits_between_checks_are_spread() {
+        for (longest, less, shortest) in [(CHECK_EVERY, 0.25, 45.0), (CHECK_AGAIN, 0.5, 5.0)] {
+            let waits = [(); 1000].map(|()| up_to(longest, less).as_secs_f64());
+            let longest = longest.as_secs_f64();
+            assert!(waits.iter().all(|w| (shortest..=longest).contains(w)));
+            let middle = f64::midpoint(shortest, longest);
+            assert!(waits.iter().any(|w| *w < middle));
+            assert!(waits.iter().any(|w| *w > middle));
+        }
     }
 }

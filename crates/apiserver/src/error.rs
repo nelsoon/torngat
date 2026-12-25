@@ -605,6 +605,30 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
 
+    /// What an open console waits for: a store that does not answer, in each form that a check of a
+    /// caller may give it, and no other answer, though it is a `503` too.
+    #[test]
+    fn only_what_the_store_did_not_answer_is_unanswered() {
+        for e in [
+            ApiError::from(StoreError::Unavailable),
+            ApiError::KeyUnchecked,
+            ApiError::SignInUnchecked,
+            ApiError::PermissionUnread,
+        ] {
+            assert!(e.is_unanswered(), "{e:?}");
+        }
+        for e in [
+            ApiError::Unauthenticated,
+            ApiError::SessionEnded,
+            ApiError::SignInUnreadable,
+            ApiError::PermissionUnchecked,
+            ApiError::DenyRulesUnreadable,
+            ApiError::Internal(String::new()),
+        ] {
+            assert!(!e.is_unanswered(), "{e:?}");
+        }
+    }
+
     /// A store that cannot answer in time, has no leader here or is stopping is "try again"
     /// (503), never an internal error: for a write that timed out the client reads the object
     /// first. A write too large for one entry is the caller's to fix.
