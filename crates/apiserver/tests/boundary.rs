@@ -14,7 +14,7 @@ use torngat_api::iam::{CreateRoleBindingRequest, CreateRoleRequest, Node, Update
 use torngat_api::join::{CreateJoinTokenRequest, CreateRenewalTokenRequest};
 use torngat_api::settings::{BootSettings, ImageSettings};
 use torngat_api::tag::{CreateTagKeyRequest, NewTagValue};
-use torngat_api::{Name, compute, identity, image, network, node, storage, tenancy};
+use torngat_api::{Name, compute, freeze, identity, image, network, node, storage, tenancy};
 use torngat_apiserver::{router, routes, testing};
 use torngat_store::{Key, Precondition, Store};
 use tower::ServiceExt;
@@ -444,7 +444,7 @@ async fn every_validate_runs_on_the_other_requests() {
         let refused = asked.validate_on(&Node::Organization { org });
         refused.err().map(|e| e.to_string())
     };
-    let cases: [(Method, &str, Value, Refusal); 12] = [
+    let cases: [(Method, &str, Value, Refusal); 15] = [
         (
             Method::POST,
             "/v1/orgs/acme/tagKeys",
@@ -507,6 +507,24 @@ async fn every_validate_runs_on_the_other_requests() {
             refusal!(node::ForgetMember),
         ),
         (
+            Method::POST,
+            "/v1/platform/freezes",
+            json!({"organization": "acme", "level": "stopped", "reason": " "}),
+            refusal!(freeze::NewFreeze),
+        ),
+        (
+            Method::POST,
+            "/v1/platform/freezes/x:lift",
+            json!({"reason": ""}),
+            refusal!(freeze::LiftFreeze),
+        ),
+        (
+            Method::POST,
+            "/v1/platform/freezes:lift",
+            json!({"organization": "acme", "reason": ""}),
+            refusal!(freeze::LiftFreezeOf),
+        ),
+        (
             Method::PUT,
             "/v1/platform/settings/boot",
             json!({"required": false, "pk": ["ab"], "kek": [], "db": [], "boot": []}),
@@ -529,8 +547,9 @@ async fn every_validate_runs_on_the_other_requests() {
 
 /// The kinds above are all of them: every route that changes an object (`PATCH`), and every
 /// collection a client creates one in. Not among them, as they take no object with metadata, a spec
-/// and a status: node registrations, administrator keys, join tokens, role bindings, custom roles, tag
-/// keys, tags and the settings (`PUT`); those with a `validate()` are in [`every_validate_runs_on_the_other_requests`].
+/// and a status: node registrations, administrator keys, join tokens, role bindings, custom roles,
+/// tag keys, tags, freezes and the settings (`PUT`); those with a `validate()` are in
+/// [`every_validate_runs_on_the_other_requests`].
 #[test]
 fn the_kinds_checked_are_every_kind_a_client_writes() {
     let kinds = kinds();

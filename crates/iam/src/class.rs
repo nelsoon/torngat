@@ -78,6 +78,7 @@ impl Permission {
             | Self::TenancyProjectsGet
             | Self::TenancyProjectsUpdate
             | Self::TenancyProjectsDelete
+            | Self::TenancyFreezesList
             | Self::IamProvidersList
             | Self::IamProvidersGet
             | Self::IamRoleBindingsList
@@ -95,6 +96,10 @@ impl Permission {
             | Self::PlatformIdentityProvidersList
             | Self::PlatformIdentityProvidersGet
             | Self::PlatformOrganizationsDelete
+            | Self::PlatformFreezesList
+            | Self::PlatformFreezesCreate
+            | Self::PlatformFreezesGet
+            | Self::PlatformFreezesLift
             | Self::PlatformNodesList
             | Self::PlatformNodesGet
             | Self::PlatformNodesUpdate
@@ -191,6 +196,7 @@ tenancy.projects.create: Open
 tenancy.projects.get: Open
 tenancy.projects.update: Open
 tenancy.projects.delete: Open
+tenancy.freezes.list: Open
 iam.providers.list: Open
 iam.providers.create: PredefinedOnly
 iam.providers.get: Open
@@ -218,6 +224,10 @@ platform.identityProviders.create: PredefinedOnly
 platform.identityProviders.get: Open
 platform.identityProviders.update: PredefinedOnly
 platform.identityProviders.delete: PredefinedOnly
+platform.freezes.list: Open
+platform.freezes.create: Open
+platform.freezes.get: Open
+platform.freezes.lift: Open
 platform.nodes.list: Open
 platform.nodes.get: Open
 platform.nodes.update: Open

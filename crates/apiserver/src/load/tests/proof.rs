@@ -35,6 +35,9 @@ const GONE_OPS_KEY: &str = "iam/gone/platform/providers/ops";
 const OPS_LAST_KEY: &str = "iam/platform/providerchange";
 const VOLUME_KEY: &str = "storage/orgs/acme/projects/web/volumes/v1";
 
+const FREEZES: &str = "/v1/platform/freezes";
+const WEB_FREEZE: &str = "holds/orgs/acme/projects/web";
+
 const OTHER_KEY: AdminFingerprint = AdminFingerprint([9; 32]);
 
 fn admin_key(name: &str, fingerprint: AdminFingerprint) -> AdminKey {
@@ -53,6 +56,10 @@ fn image() -> Value {
     let checksum = json!({"sha256": "0".repeat(64)});
     let source = json!({"url": "https://images.example/i", "checksum": checksum});
     json!({"spec": {"source": source, "volume_type": "fast"}})
+}
+
+fn freeze_of_web() -> Value {
+    json!({"organization": "acme", "project": "web", "level": "stopped", "reason": "unpaid"})
 }
 
 /// A create, changes and deletes in the project `web`, of what [`Env::fill`] made.
@@ -139,6 +146,35 @@ impl Env {
             values.push(self.value(key).await);
         }
         values
+    }
+
+    /// Moves the state key of `web` after each read of it, from now on: a write on what was read then
+    /// is refused. Ends after `tries`, or once nothing has read it for 10 seconds.
+    fn beaten(&self, tries: usize) -> impl Future<Output = ()> {
+        let pause = || self.store.pause_after_next_get(at(WEB_STATE));
+        let (mut read, mut go) = pause();
+        async move {
+            for _ in 0..tries {
+                if tokio::time::timeout(Duration::from_secs(10), read)
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                self.moves(&web(), Vec::new()).await;
+                let next = pause();
+                read = next.0;
+                drop(std::mem::replace(&mut go, next.1));
+            }
+        }
+    }
+
+    /// Every freeze there is, those lifted, and the state of `web`.
+    async fn held(&self) -> Vec<(Key, Vec<u8>)> {
+        let all = self.store.export().await.unwrap().into_iter();
+        all.filter(|(k, _)| k.as_str().starts_with("holds/") || k.as_str() == WEB_STATE)
+            .map(|(k, v)| (k, v.value))
+            .collect()
     }
 
     async fn value(&self, key: &str) -> Option<Vec<u8>> {
@@ -277,6 +313,78 @@ async fn a_platform_write_decided_before_its_grant_went_is_refused() {
     }
 }
 
+/// A freeze is made and lifted by a decision on the platform: with the right to it gone between that
+/// decision and the commit, nothing is written. Another write on the platform does not stop it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_freeze_decided_before_its_grant_went_is_refused() {
+    let e = Env::new().await;
+    let olga = || As::operator("olga");
+    for step in ["made", "lifted", "made again", "lifted unread"] {
+        let (uri, body) = match step {
+            "lifted" => {
+                let hold = e.value(WEB_FREEZE).await.unwrap();
+                let hold: Value = serde_json::from_slice(&hold).unwrap();
+                let id = hold["uid"].as_str().unwrap();
+                (format!("{FREEZES}/{id}:lift"), json!({"reason": "paid"}))
+            }
+            "lifted unread" => {
+                e.put(WEB_FREEZE, json!("no record")).await;
+                let body = json!({"organization": "acme", "project": "web", "reason": "x"});
+                (format!("{FREEZES}:lift"), body)
+            }
+            _ => (FREEZES.to_owned(), freeze_of_web()),
+        };
+        let asked: Asked = ("POST", uri.leak(), body, WEB_FREEZE);
+        let before = e.held().await;
+        let admin = e.grant(&Scope::Platform, "platform.admin", "olga").await;
+        let taken = async || e.revoke(&Scope::Platform, &admin).await;
+        let (status, body) = e.call_then(olga(), asked.clone(), taken).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{step}: {body}");
+        assert_eq!(e.held().await, before, "{step}");
+
+        let admin = e.grant(&Scope::Platform, "platform.admin", "olga").await;
+        let other = async || e.moves(&Scope::Platform, Vec::new()).await;
+        let (status, body) = e.call_then(olga(), asked, other).await;
+        assert_eq!(status, StatusCode::OK, "{step}: {body}");
+        assert_ne!(e.held().await, before, "{step}");
+        e.revoke(&Scope::Platform, &admin).await;
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// The decision on a freeze reads nothing of what it freezes: what is written to the state key of
+/// that between the freeze's last read of it and its commit is seen all the same. A project that is
+/// being deleted, gone or made again by then takes no freeze; one put back does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_freeze_does_not_land_on_a_project_marked_or_made_again() {
+    for (change, want) in [
+        (Meanwhile::PutBack, StatusCode::OK),
+        (Meanwhile::DeleteBegan, StatusCode::BAD_REQUEST),
+        (Meanwhile::Deleted, StatusCode::NOT_FOUND),
+        (Meanwhile::MadeAgain, StatusCode::CONFLICT),
+        (Meanwhile::Unreadable, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let e = Env::new().await;
+        let uid = uid(&e.store, &web()).await;
+        let (looks, look) = e.store.pause_next_get(at(WEB_FREEZE));
+        let meanwhile = async {
+            // It read the state key before it looked for a freeze: the next read is its last.
+            looks.await.unwrap();
+            let (read, go) = e.store.pause_after_next_get(at(WEB_STATE));
+            drop(look);
+            read.await.unwrap();
+            change_state(&e.st, &web(), uid, change).await;
+            drop(go);
+        };
+        let asked = ("POST", FREEZES, freeze_of_web());
+        let (status, body) = e.call_beside(Roles::default(), asked, meanwhile).await;
+        assert_eq!(status, want, "{change:?}: {body}");
+        let frozen = e.value(WEB_FREEZE).await.is_some();
+        assert_eq!(frozen, want == StatusCode::OK, "{change:?}");
+        e.store.shutdown().await.unwrap();
+    }
+}
+
 /// #557: the same for every write of a platform provider, the emergency stop too: a role or a key
 /// taken away between the decision and the commit refuses it and leaves the providers as they were.
 /// A change of another's does not.
@@ -336,6 +444,38 @@ async fn a_write_of_a_platform_provider_decided_before_its_grant_went_is_refused
         assert_ne!(providers().await, before, "{action}");
         e.store.shutdown().await.unwrap();
     }
+}
+
+/// Whoever is to be frozen can move the state key that the freeze is written on, with every change of
+/// a role, a provider, a tag key or a tag, or the project: the freeze outlasts more of these than any
+/// other write would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_freeze_outlasts_changes_of_what_it_is_on() {
+    let e = Env::new().await;
+    let beaten = e.beaten(4 * crate::crud::CAS_RETRIES);
+    let asked = ("POST", FREEZES, freeze_of_web());
+    let (status, body) = e.call_beside(Roles::default(), asked, beaten).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(e.value(WEB_FREEZE).await.is_some());
+    e.store.shutdown().await.unwrap();
+}
+
+/// A freeze that is beaten at every try ends with its time, and leaves nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_freeze_that_does_not_land_ends_and_leaves_nothing() {
+    let e = Env::new().await;
+    let by = crate::auth::proof::let_in(&e.st, &Scope::Platform).await;
+    let (by, before) = (by.unwrap(), e.held().await);
+    let asked = serde_json::from_value(freeze_of_web()).unwrap();
+    let within = Duration::from_millis(300);
+    let ended = tokio::select! {
+        ended = crate::platform::freezes::create(&e.st, &by, asked, within) => Some(ended),
+        () = e.beaten(usize::MAX) => None,
+    };
+    let refused = matches!(ended, Some(Err(crate::ApiError::Aborted(_))));
+    assert!(refused, "{ended:?}");
+    assert_eq!(e.held().await, before);
+    e.store.shutdown().await.unwrap();
 }
 
 /// An administrator's key taken off the list between the decision and the commit writes nothing, in

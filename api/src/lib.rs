@@ -13,6 +13,7 @@
 
 pub mod admin;
 pub mod compute;
+pub mod freeze;
 pub mod guest;
 pub mod iam;
 pub mod identity;

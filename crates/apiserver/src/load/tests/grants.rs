@@ -615,6 +615,45 @@ async fn a_role_is_taken_away_while_a_project_ends() {
     }
 }
 
+/// A delete whose end is refused every time, for a volume's key, and whose way back is beaten every
+/// time by a role taken away: the caller gets the refusal and what to do, not "changed".
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_beaten_at_every_way_back_says_why_its_end_was_refused() {
+    let e = Env::new().await;
+    let web_uid = uid(&e.store, &web()).await;
+    let record = json!({"scope": web(), "name": "data", "project_key": Uuid::now_v7(),
+                        "wrapped": "c0ffee"});
+    let volume = Uuid::now_v7();
+    e.put(&format!("keys/volumes/{volume}"), record).await;
+    let (marks, mark) = e.store.pause_after_next_put(at(WEB_STATE));
+    let meanwhile = async {
+        marks.await.unwrap();
+        // Each end reads the freeze once, after the state key.
+        let pause = || {
+            e.store
+                .pause_after_next_get(at("holds/orgs/acme/projects/web"))
+        };
+        let (mut reached, mut go) = pause();
+        drop(mark);
+        for _ in 0..crate::crud::CAS_RETRIES {
+            reached.await.unwrap();
+            e.moves(&web(), Vec::new()).await;
+            let next = pause();
+            reached = next.0;
+            drop(std::mem::replace(&mut go, next.1));
+        }
+    };
+    let uri = format!("/v1/orgs/acme/projects/web?uid={web_uid}");
+    let asked = ("DELETE", uri.as_str(), json!({}));
+    let (status, body) = e.call_beside(Roles::default(), asked, meanwhile).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let why = format!("still has the key of volume {volume}");
+    assert!(body.contains(&why), "{body}");
+    let state = read_state(&web(), &e.state(&web()).await).unwrap().state;
+    assert!(matches!(state, torngat_api::tenancy::State::Deleting(_)));
+    e.store.shutdown().await.unwrap();
+}
+
 /// A project that is gone, or made again, has none of the old one's role bindings to show or to
 /// take away, also when that happens once the request was let in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

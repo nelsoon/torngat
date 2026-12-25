@@ -236,10 +236,11 @@ pub(crate) async fn transact_within(
 
 /// Writes `operations` on the condition that the state key of `of` is at the revision `at`
 /// (`None`: that there is none), and on `more`. The store's own answer. For a delete, which writes
-/// the state key, or writes when there is none any more, and for a role binding, which is made and
-/// removed on what was read of its node at that revision; every other write goes through
-/// [`transact_within`]. `kv`: the request's [`Authorized`], or the store's handle for what an object
-/// that is gone left, which is nobody's.
+/// the state key, or writes when there is none any more; for a role binding, which is made and
+/// removed on what was read of its node at that revision; and for a freeze and its lift, which the
+/// operator makes of an organization or project that their request's path does not name. Every other
+/// write goes through [`transact_within`]. `kv`: the request's [`Authorized`], or the store's handle
+/// for what an object that is gone left, which is nobody's.
 pub(crate) async fn write_at(
     kv: &impl torngat_store::Kv,
     of: &Scope,
@@ -457,18 +458,24 @@ pub(crate) fn log_change<T>(
     let by_name = by.name();
     match done {
         Ok(_) => tracing::info!(%object, %uid, %by_name, "{kind} {change}"),
-        Err(
-            StoreError::ConditionFailed { .. }
+        Err(e) if changed_nothing(e) => {}
+        Err(_) => tracing::warn!(%object, %uid, %by_name,
+            "{kind} not known to be {change}"),
+    }
+}
+
+/// Whether the store refused the write, so that nothing changed. Any other error, `NotLeader` too,
+/// says nothing of it: a leader that lost its place may have proposed the write.
+pub(crate) fn changed_nothing(e: &StoreError) -> bool {
+    matches!(
+        e,
+        StoreError::ConditionFailed { .. }
             | StoreError::PreconditionFailed { .. }
             | StoreError::ValueTooLarge
             | StoreError::InvalidTransaction(_)
             | StoreError::TransactionTooLarge
-            | StoreError::Refused(_),
-        ) => {}
-        // Any other, `NotLeader` too: a leader that lost its place may have proposed the write.
-        Err(_) => tracing::warn!(%object, %uid, %by_name,
-            "{kind} not known to be {change}"),
-    }
+            | StoreError::Refused(_)
+    )
 }
 
 /// The answer to the create that wrote `obj` at `revision`.

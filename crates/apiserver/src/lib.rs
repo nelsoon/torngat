@@ -38,6 +38,7 @@ mod creates;
 mod crud;
 mod custom_roles;
 mod error;
+mod freezes;
 mod handlers;
 mod identity_providers;
 mod images;

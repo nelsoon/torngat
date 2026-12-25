@@ -18,6 +18,9 @@ use crate::compute::{
     BootDisk, Capability, DiskRef, ImageRef, Instance, InstancePhase, InstanceSpec, InstanceStatus,
     PowerState, Runtime,
 };
+use crate::freeze::{
+    ENFORCED, Freeze, FreezeDeletes, FreezeLevel, FrozenInstances, Lifted, NOT_ENFORCED_YET,
+};
 use crate::iam::{
     Identity, Node, NodeKind, NotApplied, Origin, Policy, Principal, Role, RoleBinding,
     RoleBindingMeta, RoleBindingSpec, RoleBindingStatus, RoleName, RoleOwner,
@@ -314,6 +317,33 @@ pub const UPLOAD_PART_SHOWN: &[&str] = &["bytes", "part"];
 
 /// The fields of a [`Deleted`].
 pub const DELETED_SHOWN: &[&str] = &["cleanup"];
+
+/// Of a [`Freeze`]: what the customer reads, and what is the operator's.
+pub const FREEZE_SHOWN: &[&str] = &[
+    "deletes",
+    "enforced[]",
+    "level",
+    "not_enforced_yet[]",
+    "object_uid",
+    "organization",
+    "project",
+    "reason",
+    "time",
+    "uid",
+];
+
+pub const FREEZE_HIDDEN: &[&str] = &[
+    "by",
+    "instances.nodes[]",
+    "instances.not_placed",
+    "instances.not_reported_stopped",
+    "instances.reported_stopped",
+    "instances.total",
+    "lifted.by",
+    "lifted.reason",
+    "lifted.time",
+    "note",
+];
 
 // The catalog's items. All of these objects are the operator's, so the hidden lists are the long ones.
 
@@ -663,6 +693,36 @@ pub fn upload() -> Upload {
 pub fn deleted() -> Deleted {
     Deleted {
         cleanup: Some("send the same delete again".to_owned()),
+    }
+}
+
+/// A freeze of the project, every field set.
+pub fn freeze() -> Freeze {
+    Freeze {
+        organization: name("acme"),
+        project: Some(name("web")),
+        uid: Some(Uuid::from_u128(11)),
+        object_uid: Some(Uuid::from_u128(12)),
+        level: FreezeLevel::Stopped,
+        deletes: FreezeDeletes::Refused,
+        reason: Some("unpaid".to_owned()),
+        note: Some("marker-message".to_owned()),
+        by: Some("marker-node".to_owned()),
+        time: Some(time(4)),
+        lifted: Some(Lifted {
+            by: "marker-node".to_owned(),
+            time: time(5),
+            reason: "marker-message".to_owned(),
+        }),
+        enforced: vec![ENFORCED[0].to_owned()],
+        not_enforced_yet: vec![NOT_ENFORCED_YET[0].to_owned()],
+        instances: Some(FrozenInstances {
+            total: MARKER_BYTES,
+            not_placed: MARKER_BYTES,
+            reported_stopped: MARKER_BYTES,
+            not_reported_stopped: MARKER_BYTES,
+            nodes: vec![name("marker-node")],
+        }),
     }
 }
 

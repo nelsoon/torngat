@@ -24,6 +24,7 @@ use torngat_api::{Name, Object, Operation};
 use torngat_iam::{
     BindingRecord, Format, StoredRole, StoredTagKey, StoredTagValue, Tags, encode_tags,
 };
+use torngat_seam::holds::{self, Hold};
 use torngat_store::{Key, Precondition, Prefix, Store};
 use tower::ServiceExt as _;
 use uuid::Uuid;
@@ -93,8 +94,27 @@ struct Stored {
     platform_images: Vec<Image>,
     volume_types: Vec<VolumeType>,
     provider_networks: Vec<ProviderNetwork>,
+    /// On the project.
+    freeze: Option<Hold>,
     /// Whether there are role bindings, which name the provider, and tags, which name the tag key.
     bindings: bool,
+}
+
+/// The freeze that [`samples::freeze`] shows whole.
+fn hold() -> Hold {
+    let f = samples::freeze();
+    Hold {
+        v: holds::VERSION,
+        uid: f.uid.unwrap(),
+        node_uid: f.object_uid.unwrap(),
+        level: holds::Level::Stopped,
+        deletes: holds::Deletes::Refused,
+        reason: f.reason.unwrap(),
+        by: f.by.unwrap(),
+        time: f.time.unwrap(),
+        changes: vec![],
+        lifted: None,
+    }
 }
 
 fn json_of(v: &impl Serialize) -> Vec<u8> {
@@ -149,6 +169,7 @@ impl Stored {
             provider_networks: catalog(samples::provider_network(), "net", |n| {
                 n.spec.tenants = false;
             }),
+            freeze: None,
             bindings: true,
         }
     }
@@ -244,6 +265,9 @@ impl Stored {
         }
         for (name, value) in each(&self.providers) {
             put("iam", &["orgs", "acme", "providers", &name], value);
+        }
+        if let Some(hold) = &self.freeze {
+            put("holds", &[&["orgs"], &WEB[1..]].concat(), json_of(hold));
         }
         // An own role under a predefined one's name, with a permission that is set aside.
         let time = samples::role_binding().metadata.create_time.unwrap();
@@ -747,6 +771,12 @@ fn row(route: &Route) -> Option<Row> {
                 .refuses(409, ask(empty(), &other, ""))
                 .refuses(409, ask(empty(), &format!("{uid}&{stale}"), ""))
         }
+        (Verb::Get, "/v1/orgs/{org}/freezes") => {
+            let frozen = with(|s| s.freeze = Some(hold()));
+            let mut row = Row::new(&[samples::FREEZE_SHOWN], ask(frozen, "", ""));
+            row.all = Some(row.shown.clone());
+            row
+        }
         (Verb::Get, "/v1/operations/{id}") => {
             let mut row = operation(ask(live(), "", ""));
             row.all = Some(row.shown.clone());
@@ -824,7 +854,7 @@ impl Env {
     async fn store(&self, s: &Stored) {
         let mut rows = s.rows();
         for keyspace in [
-            "compute", "storage", "images", "network", "ops", "tenancy", "iam",
+            "compute", "storage", "images", "network", "ops", "tenancy", "iam", "holds",
         ] {
             let all = Prefix::new(keyspace, []).unwrap();
             for (key, v) in self.store.list(&all, None, 1000).await.unwrap() {

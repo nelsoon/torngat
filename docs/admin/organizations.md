@@ -91,13 +91,13 @@ torngat org delete acme
 - **Only what is empty is deleted.** The delete of a project in which there is an instance, a volume, an image or a
   network is refused, and says which of them are there; so is the delete of an organization with a project. Delete them
   first, from the inside out. A project's delete never deletes a volume.
-- What the platform's operator froze is not deleted while a freeze is on it. A freeze of an organization does not yet stop
-  the delete of its projects.
+- What is [frozen](#freeze-a-customer) is not deleted while a freeze is on it. A freeze of an organization does not yet
+  stop the delete of its projects.
 - A refused delete changes nothing, and does not disturb what runs in the project.
 - With a project go the records of the creates made in it (the request ids, with the names, `spec`s, SSH keys and labels
   that were sent), its operations and the roles given on it. With an organization go the record of its own request id,
-  its identity providers and the roles given on it. None of these hold a delete back. Backups made before still hold
-  them.
+  its identity providers, the roles given on it, and the freezes that were on it and its projects and are lifted, with
+  their notes. None of these hold a delete back. Backups made before still hold them.
 - With a project goes its key, which protects the keys of its disks: the platform no longer gives it out, and never makes
   another for that project. It is not erased from everything the cluster ever wrote: a backup made before, and for a time
   the controllers' own disks, still hold it, encrypted. Delete old backups that you no longer need.
@@ -125,6 +125,60 @@ delete again, with `--uid UID`. In a script, give the `uid` yourself: by then, a
 An answer with a `cleanup` text means that the object is deleted, but that not all that was kept of it is removed yet: send
 the same delete again (a project's with `--uid`), until it answers `404`. A `403` after a project's delete can mean that it
 succeeded and that the caller's role went with the project: an `admin` of the organization can send it again to finish.
+
+## Freeze a customer
+
+A **freeze** stops the instances of a project, or of all projects of an organization, and lets none start until you lift
+it. For a customer that does not pay, or an abuse report, for example. Nothing is deleted: disks, addresses and settings
+stay, and a lift gives back what was.
+
+The requests are below; from a terminal, send them with [`torngat api`](cli.md#anything-else).
+
+- **The customer reads the reason.** The note is for you: the customer never reads it, nor who froze it. Both have at
+  most 500 bytes. Put no secret in either.
+- An instance is stopped as if its owner had stopped it: it is asked to shut down, and turned off if it does not. Its
+  `power_state` stays as the customer set it. When the freeze is lifted, those that should run start again, without
+  anybody asking.
+- **A freeze is made at once; the instances stop a little later.** The answer counts the instances that their nodes have
+  not reported stopped, and names those nodes. Read the freeze again, by its id, until none is left. A full node can
+  take some minutes: a guest that does not shut down when asked is waited for, about 30 seconds. A node that is
+  cut off from the controllers keeps its instances running until it is back; so does a node that is not updated
+  ([Updates and changes](changes.md)). If it must stop now, turn that node off.
+- A freeze of an organization is on all its projects, also on those made later. A project can have a freeze of its own at
+  the same time: it then stays frozen until both are lifted.
+- A [restore](backup.md#restore) brings back the freezes of the backup's day, and loses later ones: compare them after it.
+- An organization or a project that is being deleted cannot be frozen. One that is frozen is not deleted: lift the freeze
+  first.
+- Removing a node, or its `compute` role, waits for the frozen instances on it. Lift the freeze, or force the removal.
+- There can be 6,000 freezes at a time. Freeze an organization rather than each of its projects.
+- Each freeze and each lift is a line in the API server's log, with `operator_freeze`, what it is on, the freeze's id and
+  the name of the administrator key. The list with `state=lifted` has those that were lifted, until the organization
+  is deleted: they go with it, and so do your notes. A later version has an activity log that keeps this history.
+
+**What a freeze does not stop yet.** The customer's people can still use the API on what is frozen: change and create
+things in it (a new instance does not start), and **delete** its instances and disks and, when it is the organization that
+is frozen, its projects. A backup of the cluster does not hold the content of disks: if a disk's data must be kept, copy
+it off yourself. A later version refuses these. The answers say the same, in `not_enforced_yet`.
+
+| Operation | Request |
+|---|---|
+| Freeze | `POST /v1/platform/freezes` with `{"organization": "acme", "project": "web", "level": "stopped", "reason": "...", "note": "..."}`; without `project`, the whole organization |
+| List | `GET /v1/platform/freezes`, with `org`, `project` and `state` (`in_force`, `lifted`) if you want |
+| Read one in force | `GET /v1/platform/freezes/{id}` |
+| Lift | `POST /v1/platform/freezes/{id}:lift` with `{"reason": "..."}` |
+| Lift one whose record cannot be read, which has no id | `POST /v1/platform/freezes:lift` with `{"organization": "acme", "project": "web", "reason": "..."}` |
+| What the customer reads | `GET /v1/orgs/{org}/freezes` |
+
+| Answer | Meaning |
+|---|---|
+| `200` to a freeze sent again | it was there already, with the same reason and note: nothing was made |
+| `409 ALREADY_EXISTS`, "is frozen already, by the freeze ..." | another freeze is on it, with another reason or note: lift that one first |
+| `409 ABORTED`, "changed: read it again" | nothing is frozen. If it came at once, the name is another project's now: look at that project before you send the freeze again, as it would go on it. If it came after about 30 seconds, the roles, the identity providers, the tag keys, the tags or the project were changed faster than the freeze could be written, which the people you freeze can do: send it again. Freezing the organization instead helps only against people whose roles are on the project alone, and stops all its projects |
+| no answer | the freeze can still be made, up to 30 seconds after you sent it: look at the list |
+| `409 ALREADY_EXISTS`, "by a record that cannot be read" | the stored record is damaged. It still freezes. The list has it without a `uid`; lift it by the name of what it is on |
+| `400 FAILED_PRECONDITION`, "is being deleted" | it cannot be frozen any more |
+| `400 FAILED_PRECONDITION`, "is frozen by the freeze ...: lift it by that id" | `freezes:lift` is only for a record that cannot be read. This one can, and may be a later freeze than you mean: read it, then lift it by its id |
+| `404 NOT_FOUND` | there is no such organization, project or freeze; a lift sent again by its id answers this |
 
 ## From a program
 
@@ -166,10 +220,10 @@ organization: it answers the one the first request made, as it is now.
 | `404 NOT_FOUND` | there is none of this name: it was deleted, perhaps by an earlier try of yours |
 | `403 PERMISSION_DENIED` | the caller has no right to delete it, or, for a project, had it by a role on the project that an earlier try already deleted |
 | `400 FAILED_PRECONDITION` | it is not empty; the message lists what is in it (`instances, volumes`). Or it is `system`, which cannot be deleted. Nothing was changed |
-| `400 FAILED_PRECONDITION`, "still has the key of volume" | the volume is gone and its key is not: the stored records do not agree. The project is active again, with all it had. The controller destroys that key in about a minute: send the delete again then. If it is still refused, see [Troubleshooting](troubleshooting.md) |
-| `400 FAILED_PRECONDITION`, "the key record of a volume cannot be read" | a stored record is damaged, and it may need the key of this project; the controller log names the volume: see [Troubleshooting](troubleshooting.md). The project is active again |
-| `400 FAILED_PRECONDITION`, "still wraps the key of a volume that is not in it" | the stored records do not agree; the controller log names the volume: see [Troubleshooting](troubleshooting.md). The project is active again |
-| `409 ABORTED`, "the delete of a project is being finished" | a project's delete is at its last step, and one ends at a time: another project's, or this one's own, sent before and still going on. Send this one again; `404` then means that the earlier one did it |
+| `400 FAILED_PRECONDITION`, "still has the key of volume" | the volume is gone and its key is not: the stored records do not agree. The project is active again, with all it had, or still `deleting`, if roles on it were taken away again and again meanwhile. The controller destroys that key in about a minute: send the delete again then. If it is still refused, see [Troubleshooting](troubleshooting.md) |
+| `400 FAILED_PRECONDITION`, "the key record of a volume cannot be read" | a stored record is damaged, and it may need the key of this project; the controller log names the volume: see [Troubleshooting](troubleshooting.md). The project is active again, or still `deleting`, as above |
+| `400 FAILED_PRECONDITION`, "still wraps the key of a volume that is not in it" | the stored records do not agree; the controller log names the volume: see [Troubleshooting](troubleshooting.md). The project is active again, or still `deleting`, as above |
+| `409 ABORTED`, "the delete of a project is being finished" | a project's delete is at its last step, and one ends at a time: another project's, or this one's own, sent before and still going on. Send this one again; `404` then means that the earlier one did it. Until then the project stays `deleting`, also when this delete only waited for another project's: nothing can be created in it |
 | `409 ABORTED`, "has another uid" | the name is another object's now. Yours is gone |
 | `409 ABORTED`, "changed: read it again" | other deletes of it ran at the same time, or roles on it were taken away again and again meanwhile. Read it, and send the delete again if it is still there |
 | `409 ABORTED`, "etag mismatch" | it was changed since you read the `etag` you sent. Nothing was deleted: read it again |
