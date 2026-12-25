@@ -11,14 +11,11 @@ use tokio::sync::{Notify, mpsc};
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::Status;
 use tonic::transport::Endpoint;
-use torngat_proto::heard::{
-    HEARD_PROTOCOL, HEARD_PROTOCOL_HEADER, HEARD_RELEASE_HEADER, REPLACED, v1,
-};
+use torngat_proto::heard::{REPLACED, v1};
 use uuid::Uuid;
 
 use super::{Ended, Fault, MAX_TABLE, STATE_EVERY, TIMING, Timing, instant, to_wire};
 use crate::SchedulerStatusHandle;
-use crate::server::RELEASE;
 use crate::wire::Wire;
 
 /// The flow-control window the client gives the server, per call and per connection: what the
@@ -300,25 +297,6 @@ async fn states(state: SchedulerStatusHandle, up: mpsc::Sender<v1::Says>, resend
     }
 }
 
-/// Adds the protocol number and the release to the call.
-#[derive(Clone, Copy)]
-struct Naming;
-
-impl tonic::service::Interceptor for Naming {
-    fn call(&mut self, mut request: tonic::Request<()>) -> Result<tonic::Request<()>, Status> {
-        let metadata = request.metadata_mut();
-        metadata.insert(
-            HEARD_PROTOCOL_HEADER,
-            tonic::metadata::MetadataValue::from(HEARD_PROTOCOL),
-        );
-        metadata.insert(
-            HEARD_RELEASE_HEADER,
-            tonic::metadata::MetadataValue::from_static(RELEASE),
-        );
-        Ok(request)
-    }
-}
-
 /// One call: connects (the server checked to be `config.server_uid`), opens the call, takes the
 /// opening whole, then each batch, until the call breaks or ends.
 async fn call(
@@ -360,7 +338,7 @@ async fn call(
         }
         Err(_) => return broken,
     };
-    let mut client = v1::heard_client::HeardClient::with_interceptor(channel, Naming);
+    let mut client = v1::heard_client::HeardClient::with_interceptor(channel, super::NAMES);
     let (up, rx) = mpsc::channel(1);
     let resend = Arc::new(Notify::new());
     let _sending = Task(tokio::spawn(states(state.clone(), up, resend.clone())).abort_handle());
