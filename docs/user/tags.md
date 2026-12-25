@@ -58,7 +58,7 @@ administrator's key they can take all of them off, and you attach them again.
 | List, read, delete keys | `GET /v1/orgs/{org}/tagKeys`, `GET`, `DELETE .../tagKeys/{key}` |
 | Add, delete a value | `POST .../tagKeys/{key}/values`, `DELETE .../tagKeys/{key}/values/{value}` |
 | Attach a tag | `POST /v1/orgs/{org}/tagBindings`, `POST /v1/orgs/{org}/projects/{project}/tagBindings` |
-| List the tags that count | `GET` on the same |
+| List the tags that count | `GET` on the same, with `page_size` and `page_token` |
 | Take one off | `DELETE .../tagBindings/{key}`, or `DELETE .../tagBindings?key_uid={uid}` |
 
 To make a key, then to attach one of its values:

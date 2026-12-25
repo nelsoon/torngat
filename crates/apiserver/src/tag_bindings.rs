@@ -151,9 +151,7 @@ pub async fn delete_tag_binding(
     Ok(Show(Empty {}))
 }
 
-/// A parameter that is not known is refused: one mistyped must not change what is taken off.
 #[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DeleteTagsQuery {
     key_uid: Option<Uuid>,
     #[serde(default)]

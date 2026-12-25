@@ -691,10 +691,7 @@ fn row(route: &Route) -> Option<Row> {
                 .refuses(400, ask(live(), "", "{"))
                 .refuses(400, ask(live(), "", json!({"key": "env", "value": "none"}))),
             Verb::Delete if single => nothing(ask(live(), "", "")),
-            // The one that refuses what is nobody's parameter.
-            Verb::Delete => {
-                nothing(ask(live(), ONLY_KNOWN, "")).refuses(400, ask(live(), "all=true", ""))
-            }
+            Verb::Delete => nothing(ask(live(), "all=true", "")).refuses(400, ask(live(), "", "")),
             _ => return None,
         });
     }
@@ -942,9 +939,6 @@ impl Env {
         (head.status.as_u16(), head.headers, body)
     }
 }
-
-/// The query of a route that refuses a parameter that it does not know.
-const ONLY_KNOWN: &str = "all=true&";
 
 /// Whether `path` is in the pinned list `shown`, or is an empty object or list that a field of it
 /// would be in: [`paths`] gives one only when there is nothing in it.

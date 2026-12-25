@@ -248,7 +248,7 @@ impl Authorized {
         let Some(get) = Permission::from_name(&format!("{kind}.get")) else {
             return Ok(true);
         };
-        match self.also(get, on).await {
+        match self.also_now(get, on).await {
             Ok(()) => Ok(true),
             Err(ApiError::PermissionDenied { .. }) => Ok(false),
             Err(e) => Err(e),
