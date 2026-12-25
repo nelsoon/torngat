@@ -458,12 +458,16 @@ async fn a_token_s_refusal_has_a_reason_only_after_its_signature() {
             assert!(said.contains("only the groups that are assigned to this application"));
         }
     }
-    // A key id that is not held is no reason to tell either, and has the keys fetched again.
+    // A key id that is not held has the keys fetched again, and is told to come back until then. One
+    // that the provider does not have is no reason to tell either.
     s.idp.rotate("k2");
     let (status, _, v) = s.get(WHOAMI, &s.token("ann")).await;
-    assert_eq!((status.as_u16(), &v), (401, &nothing));
+    assert_eq!(status, 503, "{v}");
     s.keys.settled().await;
     assert_eq!(s.get(WHOAMI, &s.token("ann")).await.0, 200);
+    s.idp.rotate("made-up");
+    let (status, _, v) = s.get(WHOAMI, &s.token("ann")).await;
+    assert_eq!((status.as_u16(), &v), (401, &nothing));
     s.end().await;
 }
 
