@@ -329,12 +329,14 @@ fn is_console(path: &str) -> bool {
 /// organization in it, is on ([`router_of`]): what
 /// the tests of the API run on, so that each proves its routes to stay on their caller's lists.
 ///
-/// But for an instance's console and console output, which read their node's record, off the
-/// customers' list: they keep the serving program's handle until that check is made by the
-/// node-facing side (#571). `a_customers_route_that_reads_outside_its_list_is_refused` shows
-/// them refused on their own caller's.
+/// But for an instance's console and console output where the state's consoles find the node
+/// themselves ([`Consoles::new`]): they read its record, off the customers' list, so they keep the
+/// serving program's handle, as in that program (#571).
+/// `a_customers_route_that_reads_outside_its_list_is_refused` shows them refused on their own
+/// caller's. Consoles on the local channel ([`Consoles::by_channel`]) are served on it.
 pub fn both_sides(state: AppState) -> axum::Router {
     use tower::ServiceExt;
+    let by_channel = state.consoles.are_by_channel();
     let consoles = routes_of(Side::Tenant, state.clone());
     let tenant = router_of(Side::Tenant, state.clone());
     let platform = router_of(Side::Platform, state);
@@ -345,7 +347,7 @@ pub fn both_sides(state: AppState) -> axum::Router {
         let platform_s = Side::of_organization(org) == Side::Platform;
         let side = if platform_s || path.starts_with("/v1/platform/") {
             &platform
-        } else if is_console(path) {
+        } else if is_console(path) && !by_channel {
             &consoles
         } else {
             &tenant

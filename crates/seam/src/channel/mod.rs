@@ -1,7 +1,8 @@
 //! The local channel between the program that serves customers and the node-facing one (#571 AS-4;
 //! `console.proto`), over two Unix sockets bound as the seam's are ([`crate::server::Socket`]).
-//! Both programs serve their socket; nothing asks on them yet but tests: customers' requests are
-//! still served by the node-facing one.
+//! Both programs serve their socket; no program asks on them yet: customers' requests are still
+//! served by the node-facing one. The API's form that asks for consoles here is
+//! `torngat_apiserver::Consoles::by_channel`.
 //!
 //! - **Consoles** ([`consoles`]): the node-facing program serves them, on [`CONSOLE_SOCKET`], to
 //!   the customers' program. The server is told an instance's names and nothing of its node: what

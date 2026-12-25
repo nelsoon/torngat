@@ -1872,8 +1872,9 @@ controller program gave (`Seam::new_uid`, the call `Uid.New`; `issued.rs`: in me
 program connects as the first and asks nothing yet ([below](#the-customers-program)); both sides
 run in the serving program, on its handle. The API's tests give each side's routes that
 side's handle, so a route that needs a key off its side's list fails there; two do and are refused,
-an instance's console and its console output, which read the node's record (the node-facing side
-will). Since S2-4b
+an instance's console and its console output, where the API finds the node itself, as in the serving
+program. Asked for on the local channel (`Consoles::by_channel`), as the customers' program will,
+they read no node and run on the customers' handle. Since S2-4b
 the scheduling code runs on that handle: its passes are given a context of their own
 (`torngat_controller::Sched`: the scheduling handle, the liveness source, the scheduler's run, its
 placements in flight and its views), not the controller; it holds no store, no key, no CA and no
@@ -2394,7 +2395,9 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
     `Output` and `Session`. The caller names an instance; the server reads the instance and its
     node's record itself and asks the link of the node that holds the instance's `node_uid`
     (`crates/controller/src/local_channel.rs`), once, when it opens; a caller that knows the
-    instance's id says it, and another of the same names is not found. At most 64 sessions and 16
+    instance's id says it, and another of the same names is not found. The API has a form that asks
+    here (`Consoles::by_channel`, `crates/apiserver/src/console.rs`) and answers a refusal as where
+    it finds the node itself; no program uses it yet. At most 64 sessions and 16
     outputs at once, one more refused; pieces of 4 KiB, each taken within 60 s; a session ends on
     both sides when either ends or stops. A socket that cannot be bound, or whose server ended,
     is bound again every 30 s (`keep_consoles`), and the program goes on without it meanwhile.
@@ -2536,7 +2539,9 @@ socket's. It parses what customers write, so it has nothing: no key, no store, n
 `torngatd tenant` (`crates/torngatd/src/tenant.rs`, #571), unit `torngat-controller-tenant.service`, user
 `torngat-tenant`, directory `/var/lib/torngat-controller-tenant`. The customers' API moves into it, so that what reads
 customers' requests holds no link to a node, no administrator's operation and no key but its own server's. **It
-serves no customer yet**: the customers' listeners, consoles and uploads are still the serving program's.
+serves no customer yet**: the customers' listeners, consoles and uploads are still the serving program's, which
+makes the customers' state with the constructor this program will use (`AppState::customers`: without the backup and
+the scheduler's state, which are the operators').
 
 - *Its socket* is `/run/torngat-controller/tenant/seam.sock`, bound by the controller program with the other two
   once the controller's services run, under the customers' lists (`Seam::for_customers`: `Caller::Tenant`, without the

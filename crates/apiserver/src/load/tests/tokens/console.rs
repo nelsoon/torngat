@@ -4,11 +4,14 @@
 
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{self, Message};
 use torngat_members::leader::Leader;
+use torngat_seam::channel::CONSOLE_SOCKET;
+use torngat_seam::channel::consoles::{self, InstancePath, Refused};
+use torngat_seam::testing::ChannelDir;
 use torngat_store::{Leadership, NodeId, Unconfirmed};
 
 use super::session::key_of;
@@ -87,6 +90,23 @@ struct Served {
     ended: tokio::sync::Mutex<mpsc::UnboundedReceiver<&'static str>>,
     /// Where people are served, and where the administrator's key is.
     at: [std::net::SocketAddr; 2],
+    _channel: Option<ChannelDir>,
+}
+
+/// The node-facing program's side of the channel: each session it is asked for is given out.
+struct NodeFacing(mpsc::UnboundedSender<NodeSide>);
+
+impl consoles::Consoles for NodeFacing {
+    fn output(&self, _: InstancePath, _: u32) -> consoles::Answer<'_, Vec<u8>> {
+        Box::pin(async { Err(Refused::Unreachable) })
+    }
+
+    fn open(&self, _: InstancePath, _: bool) -> consoles::Answer<'_, consoles::Session> {
+        let (input, typed) = mpsc::channel(16);
+        let (guest, output) = mpsc::channel(16);
+        self.0.send((typed, guest)).unwrap();
+        Box::pin(async { Ok(consoles::Session { input, output }) })
+    }
 }
 
 /// An open console: the client's side, and the node's.
@@ -103,6 +123,22 @@ impl Served {
     }
 
     async fn with(check: Duration, again: Duration, unchecked: Duration) -> Self {
+        Self::on(check, again, unchecked, LONG, None).await
+    }
+
+    /// The same as the customers' program has it (#571): on its own handle, its consoles over the local
+    /// channel, whose other side opens them here. One stays open for `idle` without input.
+    async fn by_channel(idle: Duration) -> Self {
+        Self::on(SOON, SOON, LONG, idle, Some(ChannelDir::default())).await
+    }
+
+    async fn on(
+        check: Duration,
+        again: Duration,
+        unchecked: Duration,
+        idle: Duration,
+        channel: Option<ChannelDir>,
+    ) -> Self {
         let mut s = SignedIn::new().await;
         write_node(&s.e, &["compute"]).await;
         let vm = json!({
@@ -113,17 +149,26 @@ impl Served {
         s.e.put("compute/orgs/acme/projects/web/instances/vm-1", vm)
             .await;
         let (open, opened) = mpsc::unbounded_channel();
-        let consoles = Consoles::new(
-            |_, _, _| async { Err(ConsoleError::Unreachable) },
-            move |_, _, _| {
-                let (input, typed) = mpsc::channel(16);
-                let (guest, output) = mpsc::channel(16);
-                open.send((typed, guest)).unwrap();
-                async { Ok(Session { input, output }) }
-            },
-        );
+        let consoles = match &channel {
+            None => Consoles::new(
+                |_, _, _| async { Err(ConsoleError::Unreachable) },
+                move |_, _, _| {
+                    let (input, typed) = mpsc::channel(16);
+                    let (guest, output) = mpsc::channel(16);
+                    open.send((typed, guest)).unwrap();
+                    async { Ok(Session { input, output }) }
+                },
+            ),
+            Some(dir) => {
+                let server = consoles::Server::new(Arc::new(NodeFacing(open)));
+                let socket = dir.bind(CONSOLE_SOCKET, None);
+                tokio::spawn(server.serve(socket, std::future::pending()));
+                Consoles::by_channel(consoles::Client::new(&dir.config(CONSOLE_SOCKET)))
+            }
+        };
         let (tell, ended) = mpsc::unbounded_channel();
         s.e.st.consoles = consoles
+            .with_idle(idle)
             .with_checks(check, again, unchecked)
             .with_ended(move |why| {
                 let _ = tell.send(why);
@@ -135,9 +180,12 @@ impl Served {
             asked: AtomicUsize::new(0),
         });
         s.e.st.seam = s.e.st.seam.clone().with_read_index(cut.clone());
-        // Not on the customers' own handle, which reads no node: a console does, until the node-facing
-        // side does it (#571).
-        s.app = crate::customers_router(s.e.st.clone(), s.keys.clone());
+        // Without the channel not on the customers' own handle, which reads no node: a console does
+        // there (#571).
+        s.app = match &channel {
+            None => crate::customers_router(s.e.st.clone(), s.keys.clone()),
+            Some(_) => customers(&s.e.st, &s.keys),
+        };
         let from = an_address();
         let mut at = Vec::new();
         for key in [testing::proved(None), testing::admin()] {
@@ -156,11 +204,17 @@ impl Served {
             opened: tokio::sync::Mutex::new(opened),
             ended: tokio::sync::Mutex::new(ended),
             at: [at[0], at[1]],
+            _channel: channel,
         }
     }
 
     /// The console, opened with the session `text`, or with the administrator's key.
     async fn console(&self, text: Option<&str>) -> Open {
+        self.asked(text).await.unwrap_or_else(|s| panic!("{s}"))
+    }
+
+    /// The same, or the status that refused it.
+    async fn asked(&self, text: Option<&str>) -> Result<Open, StatusCode> {
         let at = self.at[usize::from(text.is_none())];
         let mut req = format!("ws://{at}{CONSOLE}").into_client_request().unwrap();
         if let Some(text) = text {
@@ -170,11 +224,11 @@ impl Served {
         let tcp = tokio::net::TcpStream::connect(at).await.unwrap();
         let ws = match tokio_tungstenite::client_async(req, tcp).await {
             Ok((ws, _)) => ws,
-            Err(tungstenite::Error::Http(r)) => panic!("{}", r.status()),
+            Err(tungstenite::Error::Http(r)) => return Err(r.status()),
             Err(e) => panic!("{e}"),
         };
         let (typed, guest) = self.opened.lock().await.recv().await.unwrap();
-        Open { ws, typed, guest }
+        Ok(Open { ws, typed, guest })
     }
 
     /// The administrator's key is off the list, another in its place.
@@ -332,6 +386,100 @@ async fn an_open_console_does_not_notice_a_freeze_lifted_before_its_check() {
     for console in &mut open {
         console.stays_open(check + SOON).await;
     }
+    a.s.end().await;
+}
+
+/// #571: over the local channel too the gate comes first: nobody without credentials, without the
+/// permission or under a deny rule has the node-facing program asked. A freeze refuses no console.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_console_by_the_channel_is_asked_for_only_past_the_gate() {
+    let a = Served::by_channel(LONG).await;
+    let s = &a.s;
+    let output = format!("{CONSOLE}Output");
+    let ann = s.signed("ann").await;
+    let refused = async |who: &str, status: u16| {
+        let asked = a.asked(Some(who)).await.map(drop);
+        assert_eq!(asked.unwrap_err().as_u16(), status);
+        assert_eq!(s.get(&output, who).await.0, status);
+        let none = a.opened.lock().await.try_recv();
+        assert!(none.is_err(), "the channel was asked: {status}");
+    };
+    refused("nothing", 401).await;
+    refused(&ann, 403).await;
+    s.e.grant(&web(), "editor", "ann").await;
+    s.rule_about("quiet", json!([{"kind": "users"}])).await;
+    refused(&ann, 403).await;
+    s.e.no_rule("quiet").await;
+    s.e.freeze_to(&org(), "stopped").await;
+    a.console(Some(&ann)).await.stays_open(SOON).await;
+    // Past the gate: what the played side says of an output.
+    assert_eq!(s.get(&output, &ann).await.0, 503);
+    a.s.end().await;
+}
+
+/// #571: a console over the local channel ends as one without it, with the same code and text, and the
+/// node-facing program's side is freed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_console_by_the_channel_ends_with_what_let_it_in() {
+    let a = Served::by_channel(LONG).await;
+    let s = &a.s;
+    let role = s.e.grant(&web(), "editor", "ann").await;
+    for (taken, why) in [
+        (Taken::DenyRule, NOT_ALLOWED),
+        (Taken::SignOut, SIGNED_OUT),
+        (Taken::Role, NOT_ALLOWED),
+    ] {
+        let ann = s.signed("ann").await;
+        let mut open = a.console(Some(&ann)).await;
+        open.stays_open(SOON * 4).await;
+        match taken {
+            Taken::DenyRule => s.rule_about("quiet", json!([{"kind": "users"}])).await,
+            Taken::Role => s.e.revoke(&web(), &role).await,
+            _ => s.e.delete(&key_of(&ann)).await,
+        }
+        assert_eq!(open.end().await, (1008, why.to_owned()), "{taken:?}");
+        if matches!(taken, Taken::DenyRule) {
+            s.e.no_rule("quiet").await;
+        }
+    }
+    let mut open = a.console(None).await;
+    // A loss from before the session began would not count.
+    open.stays_open(SOON * 4).await;
+    let lost = Err(Unconfirmed::NotLeader { leader: None });
+    s.e.st.current.record(std::time::Instant::now(), &lost);
+    assert_eq!(open.end().await, (1012, NO_LONGER_LEADS.to_owned()));
+    a.s.end().await;
+}
+
+/// #571: a console over the local channel whose client is silent ends after the time for that (30
+/// minutes: `the_times_of_a_session_are_pinned`), whatever its guest writes; what it says, a ping too,
+/// begins the time again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_console_by_the_channel_ends_without_input() {
+    let idle = Duration::from_secs(2);
+    let a = Served::by_channel(idle).await;
+    let mut open = a.console(None).await;
+    let from = Instant::now();
+    while from.elapsed() < idle * 2 {
+        open.ws.send(Message::Ping(vec![].into())).await.unwrap();
+        tokio::time::sleep(idle / 8).await;
+    }
+    open.ws.send(Message::binary("last")).await.unwrap();
+    assert_eq!(open.typed.recv().await.unwrap(), b"last");
+    open.guest.send(b"shown".to_vec()).await.unwrap();
+    loop {
+        match open.ws.next().await.unwrap().unwrap() {
+            Message::Pong(_) => {}
+            Message::Binary(b) => assert_eq!(&b[..], b"shown"),
+            Message::Close(Some(end)) => {
+                assert_eq!((end.code.into(), end.reason.as_str()), (1000u16, "idle"));
+                break;
+            }
+            m => panic!("{m:?}"),
+        }
+    }
+    assert!(from.elapsed() >= idle * 3);
+    open.released().await;
     a.s.end().await;
 }
 
