@@ -446,8 +446,9 @@ impl From<Option<AdminFingerprint>> for Credential {
 
 /// What `req` comes with, taken off it, `Authorization` too, whatever it holds. A token is read only
 /// where the gate has what it is checked with ([`Gate::tokens`]), on the network listener, for a
-/// request served here on a route that names an organization, and only when the connection proved no
-/// key: a key beside a token is judged alone. Every other request is one without a token.
+/// request served here on a route that names an organization which this side serves (#553), and only
+/// when the connection proved no key: a key beside a token is judged alone. Every other request is one
+/// without a token.
 fn credential(gate: &Gate, admitted: &Admitted<'_>, req: &mut Request) -> Credential {
     let key = req.extensions_mut().remove::<ClientKey>().and_then(|k| k.0);
     let token = tokens::take_token(req.headers_mut());
@@ -456,6 +457,9 @@ fn credential(gate: &Gate, admitted: &Admitted<'_>, req: &mut Request) -> Creden
     if let (None, Some(token), Some(tokens), true) = (key, token, &gate.tokens, network && here)
         && admitted.route.is_some_and(takes_people)
         && let Some(org) = organization_in(req.uri().path())
+        && gate
+            .only
+            .is_none_or(|side| side == Side::of_organization(org.as_str()))
     {
         return Credential::Token(tokens.presented(token, org));
     }
