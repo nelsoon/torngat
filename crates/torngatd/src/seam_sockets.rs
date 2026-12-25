@@ -48,12 +48,19 @@ pub(crate) const HEARD: &str = "heard";
 /// their directories: the scheduling program's (made by `sysusers.d`, #144 S2-8c).
 pub(crate) const SCHEDULING_USER: &str = "torngat-scheduling";
 
-/// The uid and gid of `user` on a node, one the base image makes.
-pub(crate) fn node_user(user: &str) -> Res<(u32, u32)> {
+/// The uid and gid of `user` on a node, one the base image makes; `None`: the node has no such user.
+fn ids_on_a_node(user: &str) -> Res<Option<(u32, u32)>> {
     let passwd = std::fs::read_to_string("/etc/passwd")?;
-    crate::agent_side::user_ids(&passwd, user).ok_or_else(|| {
-        format!("the user {user} is missing (the base image's sysusers.d makes it)").into()
-    })
+    Ok(crate::agent_side::user_ids(&passwd, user))
+}
+
+fn missing(user: &str) -> String {
+    format!("the user {user} is missing (the base image's sysusers.d makes it)")
+}
+
+/// The uid and gid of `user` on a node, which needs it.
+pub(crate) fn node_user(user: &str) -> Res<(u32, u32)> {
+    ids_on_a_node(user)?.ok_or_else(|| missing(user).into())
 }
 
 /// The user a client's server must be: `user` on a node; in the test form (`test`), this
@@ -168,19 +175,32 @@ struct Clients {
     tenant: Option<(u32, u32)>,
 }
 
+/// `looked_up`, the ids of the customers' program's user, or why there are none: only a node without
+/// that user has a base image from before it.
+fn tenant_ids(looked_up: Res<Option<(u32, u32)>>) -> Result<(u32, u32), String> {
+    match looked_up {
+        Ok(Some(ids)) => Ok(ids),
+        Ok(None) => Err(format!(
+            "{}: write this release's host image to this node and restart it",
+            missing(TENANT_USER)
+        )),
+        Err(e) => Err(format!("the user {TENANT_USER} was not looked up: {e}")),
+    }
+}
+
 impl Clients {
-    /// On a node: `ids` of each program's user. The customers' program's may be missing (a base
-    /// image from before it): said, and only that program is without its socket.
-    fn on_a_node(ids: impl Fn(&str) -> Res<(u32, u32)>) -> Res<Self> {
+    /// On a node: `ids` of each program's user. Without those of the customers' program's user only
+    /// that program is without its socket, and why is said.
+    fn on_a_node(ids: impl Fn(&str) -> Res<Option<(u32, u32)>>) -> Res<Self> {
+        let needed = |user: &str| -> Res<_> { ids(user)?.ok_or_else(|| missing(user).into()) };
         Ok(Self {
-            serving: ids(SERVING_USER)?,
-            scheduling: ids(SCHEDULING_USER)?,
-            tenant: ids(TENANT_USER)
-                .inspect_err(|e| {
-                    tracing::error!(error = %e,
-                        "the customers' program has no socket here and does not serve: write this \
-                         release's host image to this node and restart it (nodes, operators and \
-                         the scheduler are served)");
+            serving: needed(SERVING_USER)?,
+            scheduling: needed(SCHEDULING_USER)?,
+            tenant: tenant_ids(ids(TENANT_USER))
+                .inspect_err(|why| {
+                    tracing::error!(%why,
+                        "the customers' program has no socket here and does not serve (nodes, \
+                         operators and the scheduler are served)");
                 })
                 .ok(),
         })
@@ -193,7 +213,7 @@ impl SeamAt {
     /// user is the client of each.
     fn place(&self) -> Res<(PathBuf, Clients)> {
         match self {
-            Self::Node => Ok((SEAM_DIR.into(), Clients::on_a_node(node_user)?)),
+            Self::Node => Ok((SEAM_DIR.into(), Clients::on_a_node(ids_on_a_node)?)),
             Self::Test(dir) => {
                 crate::private_dir(dir)?;
                 let clients = Clients {
@@ -470,9 +490,9 @@ mod tests {
     #[tokio::test]
     async fn the_controller_program_admits_the_scheduling_user_on_its_scheduling_socket() {
         let ids = |user: &str| match user {
-            "torngat-serving" => Ok((991, 981)),
-            "torngat-scheduling" => Ok((992, 982)),
-            "torngat-tenant" => Ok((993, 983)),
+            "torngat-serving" => Ok(Some((991, 981))),
+            "torngat-scheduling" => Ok(Some((992, 982))),
+            "torngat-tenant" => Ok(Some((993, 983))),
             _ => Err("another user".into()),
         };
         let clients = Clients::on_a_node(ids).unwrap();
@@ -555,11 +575,20 @@ mod tests {
     async fn without_the_customers_user_only_its_socket_is_missing() {
         let without = |missing: &'static str| {
             Clients::on_a_node(move |user| match user {
-                u if u == missing => Err("the user is missing".into()),
-                _ => Ok((991, 981)),
+                u if u == missing => Ok(None),
+                _ => Ok(Some((991, 981))),
             })
         };
         assert_eq!(without(TENANT_USER).unwrap().tenant, None);
+        // The older host image is named for a missing user only, not for a look-up that failed.
+        let unread = Clients::on_a_node(|user| match user {
+            TENANT_USER => Err("unread".into()),
+            _ => Ok(Some((991, 981))),
+        });
+        assert_eq!(unread.unwrap().tenant, None);
+        assert!(tenant_ids(Ok(None)).unwrap_err().contains("host image"));
+        let why = tenant_ids(Err("unread".into())).unwrap_err();
+        assert!(why.ends_with(": unread") && !why.contains("image"), "{why}");
         assert!(without(SERVING_USER).is_err() && without(SCHEDULING_USER).is_err());
 
         let root = tempfile::tempdir().unwrap();
