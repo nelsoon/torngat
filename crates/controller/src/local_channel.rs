@@ -110,7 +110,9 @@ impl torngat_seam::channel::consoles::Consoles for Consoles {
 }
 
 /// Finished uploads read at once for one node from one program; one more waits for its turn. Of
-/// the 8 places of each program that keeps them, so that one slow node leaves the others most.
+/// the 8 places of each program that keeps them, so that one slow node leaves the others most. An
+/// agent reads one upload of each program at once; the second place is for a node that connected
+/// again while the read of its dead session is still held.
 pub const NODE_READS: usize = 2;
 
 /// The programs that keep finished uploads, by whose images they are, and what nodes read of
