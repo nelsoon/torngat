@@ -790,7 +790,7 @@ fn seam_member_proof_encodes_as_known_answers() {
     assert_eq!(end.encode_to_vec(), want);
 }
 
-/// Protocol 15 (#556 R3-5e): the encoding of what a request was decided from in the four operations
+/// #556 R3-5e: the encoding of what a request was decided from in the four operations
 /// that make a member record follow its node. Added beside the vectors above, which are never edited.
 #[test]
 fn seam_member_follow_proof_encodes_as_known_answers() {

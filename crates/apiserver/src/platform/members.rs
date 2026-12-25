@@ -899,7 +899,7 @@ mod tests {
 
     /// What follows an update that was committed, and gave the role that the node has.
     fn committed(st: &AppState) -> Authorized {
-        crate::auth::proof::of(st, crate::testing::principal()).finishing()
+        Authorized::of(st, crate::testing::principal()).finishing()
     }
 
     async fn follow_roles(

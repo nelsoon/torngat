@@ -120,8 +120,7 @@ const KNOWN: &[&str] = &[
     "platform/nodes.rs finish_removal: clone",
     "platform/nodes.rs finish_removal: remove_node",
     "platform/nodes.rs remove_node: clone",
-    // The end of a project, in the controller program, on the revision of its mark (`deleting`), which
-    // was made with proof: to stop it would leave the project half deleted.
+    // The end of a project's delete, begun by a proved write (its mark), on that mark's revision.
     "tenancy/delete.rs end: end_project",
     // What an object that is gone left, on the condition that it is gone.
     "tenancy/delete.rs clear: to write_at",
@@ -296,10 +295,9 @@ fn every_create_and_resize_is_checked() {
         "handlers.rs update_then: update_object",
         "platform/provider_networks.rs update_provider_network: put_held",
         "platform/provider_networks.rs update_provider_network: update_object",
-        // The records of an organization or a project, a provider and a node (`update_node`, below its
-        // inner `empty`): no limit is on them.
+        // The records of an organization or a project, a provider and a node: no limit is on them.
         "identity_providers.rs update_in: update_object",
-        "platform/nodes.rs empty: update_object",
+        "platform/nodes.rs update_node: update_object",
         "tenancy.rs update: update_object",
     ];
     const DIRECT: [&str; 58] = [

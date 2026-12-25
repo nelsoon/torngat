@@ -1053,12 +1053,12 @@ async fn a_controller_s_record_is_made_only_for_who_may_make_one() {
 
 /// After the commit of a change of labels, the write of a controller's record has a proof of its own:
 /// a key taken away between the two, before that is asked or once the operation has begun, makes no
-/// controller. After an update that gave the role, which asked the same with its commit, the record
-/// follows without one.
+/// controller. The answer is then no `401`, which would say that nothing was saved. After an update
+/// that gave the role, which asked the same with its commit, the record follows without one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_controller_s_record_follows_only_the_update_that_gave_the_role() {
     let given = json!({"spec": {"roles": ["controller"], "peer_address": ADDRESS}});
-    let refused = StatusCode::UNAUTHORIZED;
+    let refused = StatusCode::SERVICE_UNAVAILABLE;
     for (role, body, begun, want) in [
         ("controller", labels(), false, refused),
         ("controller", labels(), true, refused),
@@ -1206,7 +1206,8 @@ async fn a_lost_ask_is_asked_again_only_while_the_request_may() {
     let asked = ("PATCH", NODE, json!({"labels": {}}));
     let answer = e.call_beside(Roles::default(), asked, meanwhile);
     let (status, said) = answer.await;
-    assert_eq!(status, StatusCode::UNAUTHORIZED, "{said}");
+    // Not `401`: the first ask may have been done.
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{said}");
     assert_eq!(e.members().await, before);
     let (landing, go) = e.store.pause_next_get(record);
     held.add_permits(1);

@@ -65,8 +65,11 @@ pub async fn update_node(
     // The placement of the node and of `compute` (absent: the node does not hold it) after a
     // change of either, for the log.
     let placed = std::sync::Mutex::new(None::<(Placement, Option<Placement>)>);
-    // Whether anything was: an update that changes nothing makes no commit.
+    // Whether the update was written: one that changes nothing makes no commit.
     let wrote = std::sync::atomic::AtomicBool::new(false);
+    // The roles at the first read. A list of roles replaces the one there, so without an etag it is
+    // not made on roles that another change wrote meanwhile: it would undo that change.
+    let seen = std::sync::OnceLock::new();
     let check = async |old: Node, new: NodeSpec| {
         if let Ok(mut b) = before.lock() {
             *b = Some(old.spec.clone());

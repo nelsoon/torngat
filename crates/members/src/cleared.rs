@@ -40,6 +40,7 @@ use torngat_api::Name;
 use torngat_api::node::{MemberKind, MemberState};
 use torngat_store::{Condition, Key, KeyError, NodeId, Prefix, Store};
 
+use crate::author::{self, Author};
 use crate::{ATTEMPTS, FormatError, MemberError, bad_form, decode, format_error, record_key, swap};
 
 /// The format version of a mark, of an administrator key or of nobody.

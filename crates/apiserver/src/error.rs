@@ -225,6 +225,11 @@ pub enum ApiError {
     Internal(String),
 }
 
+/// The reason of a freeze, after what it is on.
+fn why(reason: Option<&str>) -> String {
+    reason.map_or_else(String::new, |r| format!(": {r}"))
+}
+
 /// What [`ApiError::DeniedAfter`] says, and the refusal it is, a [`ApiError::PermissionDenied`]: only
 /// [`ApiError::having_saved`] makes one.
 #[derive(Debug)]
@@ -240,6 +245,21 @@ impl std::fmt::Display for DeniedAfter {
 }
 
 impl ApiError {
+    /// The refusal of a change by the freeze of `of`, whose record is `hold` if it can be read.
+    pub(crate) fn frozen(of: &Scope, hold: Option<Hold>) -> Self {
+        let (freeze, level, reason) = match hold {
+            Some(h) => (Some(h.uid), Some(h.level), Some(h.reason)),
+            None => (None, None, None),
+        };
+        let of = crate::tenancy::path(of);
+        ApiError::Frozen {
+            of,
+            freeze,
+            level,
+            reason,
+        }
+    }
+
     /// This error, which says what was `saved` all the same if it is a
     /// [`ApiError::PermissionDenied`]; any other as it is.
     pub(crate) fn having_saved(self, saved: String) -> Self {
@@ -335,6 +355,9 @@ impl ApiError {
                 ("ROLE_ALREADY_GIVEN", json!({"role_binding": id}))
             }
             ApiError::DeniedAfter(e) => return e.denied.detail(),
+            ApiError::AlreadyGiven { id: None, .. } => ("ROLE_ALREADY_GIVEN", json!({})),
+            ApiError::DenyRulesUnreadable => ("DENY_RULES_UNREADABLE", json!({})),
+            ApiError::LimitsUnreadable(_) => ("LIMITS_UNREADABLE", json!({})),
             ApiError::PermissionDenied {
                 permission,
                 resource,
@@ -565,7 +588,10 @@ mod tests {
         let denied = || ApiError::PermissionDenied {
             permission: torngat_iam::Permission::PlatformNodesUpdate,
             resource: "platform".into(),
-            roles: vec![torngat_api::iam::RoleName::new("platform.admin").unwrap()],
+            roles: WouldDo {
+                predefined: vec![RoleName::new("platform.admin").unwrap()],
+                ..WouldDo::default()
+            },
         };
         let answer = async |e: ApiError| {
             let (head, body) = e.into_response().into_parts();

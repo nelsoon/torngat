@@ -272,9 +272,47 @@ impl Authorized {
         Ok(by)
     }
 
-    /// Asks whether the caller holds all of the role that the request gives on what it is about, as
-    /// nobody gives more than they hold. The request is decided again for it, as only its body says
-    /// which role that is, and from then on every decision of the request asks it.
+    /// Whether the caller may also read what the request changes: its own permission with the verb
+    /// `get`. If so, it is part of the proof ([`Authorized::also`]). Without a permission of that
+    /// name, everybody who belongs there reads it, and so whoever may change it
+    /// (`each_changed_object_has_a_permission_to_read_it`).
+    pub(crate) async fn may_read(&self) -> Result<bool, ApiError> {
+        let (Some(asked), On::Node(on)) = &self.proof.asked else {
+            return Ok(false);
+        };
+        let Some((kind, _)) = asked.name().rsplit_once('.') else {
+            return Ok(false);
+        };
+        let Some(get) = Permission::from_name(&format!("{kind}.get")) else {
+            return Ok(true);
+        };
+        match self.also_now(get, on).await {
+            Ok(()) => Ok(true),
+            Err(ApiError::PermissionDenied { .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// [`Authorized::also`] once the request is under way: when what was read for it is not in one
+    /// view with the decision, both are made again.
+    pub(crate) async fn also_now(
+        &self,
+        permission: Permission,
+        on: &Scope,
+    ) -> Result<(), ApiError> {
+        match self.also_as_decided(permission, on).await {
+            Err(ApiError::PermissionUnchecked) => {
+                self.decide_again().await?;
+                self.also(permission, on).await
+            }
+            asked => asked.map_err(|e| self.as_answer(e)),
+        }
+    }
+
+    /// Asks whether the caller holds all of what the request gives, on what it is about, as nobody
+    /// gives more than they hold. The request is decided again for it, as only its body says what
+    /// that is, and from then on every decision of the request asks it, in the place of what this
+    /// was asked before.
     pub(crate) async fn giving(&self, gives: Gives) -> Result<(), ApiError> {
         self.proof.now().gives = Some(gives);
         self.decide_again().await
