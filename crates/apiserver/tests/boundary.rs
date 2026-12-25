@@ -610,7 +610,7 @@ fn each_changed_object_has_a_permission_to_read_it() {
             routes::Access::SignedIn { scope } => {
                 assert_eq!((get, scope), (None, Some(needs.scope)), "{path}");
             }
-            routes::Access::AnyCaller => panic!("{path} is read by any caller"),
+            access => panic!("{path} is read as {access:?}"),
         }
         found += 1;
     }

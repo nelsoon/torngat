@@ -59,7 +59,7 @@ impl SignedIn {
         self.e.put_raw(COUNT_KEY, value).await;
     }
 
-    async fn write(&self, rows: Vec<(String, Vec<u8>)>) {
+    async fn store_rows(&self, rows: Vec<(String, Vec<u8>)>) {
         for some in rows.chunks(16) {
             let some = some.iter().map(|(key, value)| Operation::Put {
                 key: at(key),
@@ -263,7 +263,7 @@ async fn a_lost_session_is_removed_by_a_later_exchange() {
     let live = s.session("bob").await;
     let (long_ago, lasted) = (Duration::from_secs(3600), Duration::from_secs(600));
     let lost: Vec<_> = (0..3).map(|_| s.made("ann", long_ago, lasted)).collect();
-    s.write(lost.clone()).await;
+    s.store_rows(lost.clone()).await;
     s.set_count(4).await;
     s.session("ann").await;
     assert_eq!(s.exact().await, 2, "bob's, and ann's new one");
@@ -274,7 +274,7 @@ async fn a_lost_session_is_removed_by_a_later_exchange() {
         (key, b"{}".to_vec())
     };
     let all = (0..=255).flat_map(|part| (0..7).map(move |n| of(part, n)));
-    s.write(all.collect()).await;
+    s.store_rows(all.collect()).await;
     s.set_count(2 + 7 * 256).await;
     s.session("ann").await;
     assert_eq!(s.exact().await, 3 + 7 * 256 - 5);
@@ -342,7 +342,7 @@ async fn ended_sessions_do_not_keep_an_organization_full() {
         .map(|_| s.made("ann", Duration::ZERO, lasted))
         .collect();
     ended.extend(live.clone());
-    s.write(ended).await;
+    s.store_rows(ended).await;
     s.set_count(3907).await;
     let ann = s.token("ann");
     let (status, head, v) = s.exchange(&ann).await;
@@ -376,7 +376,7 @@ async fn a_few_ended_sessions_are_found_in_a_full_organization() {
         .map(|n| s.made(&format!("p{n}"), Duration::ZERO, lasted))
         .collect();
     there.extend((0..3).map(|n| s.made(&format!("q{n}"), long_ago, lasted)));
-    s.write(there).await;
+    s.store_rows(there).await;
     s.set_count(3842).await;
     s.session("ann").await;
     assert_eq!(s.count().await, Some(3840), "three went and one came");
@@ -451,7 +451,7 @@ async fn a_missing_count_is_made_from_the_rows() {
     let s = SignedIn::new().await;
     let (ago, lasts) = (Duration::ZERO, Duration::from_secs(600));
     let live = (0..230).map(|n| s.made(&format!("p{n}"), ago, lasts));
-    s.write(live.collect()).await;
+    s.store_rows(live.collect()).await;
     assert_eq!(s.count().await, None);
     s.session("ann").await;
     assert_eq!(s.exact().await, 231);
@@ -467,7 +467,7 @@ async fn a_missing_count_is_made_from_the_rows() {
     }
     // Three that ended are to go, and the count says that there are two in all.
     let ended = (0..3).map(|_| s.made("dan", Duration::from_secs(3600), lasts));
-    s.write(ended.collect()).await;
+    s.store_rows(ended.collect()).await;
     s.set_count(2).await;
     s.session("dan").await;
     s.exact().await;
