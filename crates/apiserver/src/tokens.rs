@@ -26,7 +26,9 @@ use torngat_api::tenancy::State as Life;
 use torngat_api::whoami::WhoAmI;
 use torngat_api::{Name, Scope};
 use torngat_iam::{Person, PersonOwner, Principal, Subject};
-use torngat_oidc::{Algorithm, KeySource, ProviderKeys, Record, Refusal, Unverified};
+use torngat_oidc::{
+    Algorithm, KeySet, KeySource, ProviderKeys, Record, Refusal, Signed, Unverified,
+};
 use torngat_seam::Seam;
 use torngat_store::{ReadSet, SetRead};
 use uuid::Uuid;
@@ -210,14 +212,9 @@ impl Presented {
             certificate: by.certificate.as_deref(),
         };
         let (keys, asked) = (&self.by.0.keys, std::time::Instant::now());
-        let Some(held) = keys.keys(record, asked) else {
-            return Err(ApiError::SignInUnchecked);
-        };
-        let signed = token.verify(&by.provider, &held).map_err(|e| match e {
-            Refusal::KeysOfAnotherSource => ApiError::SignInUnchecked,
-            Refusal::UnknownKey if keys.unknown_key(record, asked) => ApiError::SignInUnchecked,
-            Refusal::Signature => ApiError::TokenRefused(e),
-            _ => ApiError::Unauthenticated,
+        let held = || keys.keys(record, asked);
+        let signed = verified(token, &by.provider, held, || {
+            keys.unknown_key(record, asked)
         })?;
         let identity = signed.check(now()).map_err(|refusal| {
             tracing::info!(%org, provider = %by.name, %refusal, "a token was refused");
@@ -239,6 +236,33 @@ impl Presented {
         };
         Ok((person, by.stamp.clone()))
     }
+}
+
+/// `token`, signed by a key that is `held`. `may_come`: whether one that is not may come yet; then it
+/// is not refused.
+pub(crate) fn verified<'a>(
+    token: &'a Unverified<'_>,
+    provider: &'a torngat_oidc::Provider,
+    held: impl Fn() -> Option<Arc<KeySet>>,
+    may_come: impl FnOnce() -> bool,
+) -> Result<Signed<'a>, ApiError> {
+    let verify = || {
+        let held = held().ok_or(ApiError::SignInUnchecked)?;
+        Ok::<_, ApiError>(token.verify(provider, &held))
+    };
+    let mut signed = verify()?;
+    if matches!(signed, Err(Refusal::UnknownKey)) {
+        if may_come() {
+            return Err(ApiError::SignInUnchecked);
+        }
+        // The fetch that brought it may have ended since the keys were read.
+        signed = verify()?;
+    }
+    signed.map_err(|e| match e {
+        Refusal::KeysOfAnotherSource => ApiError::SignInUnchecked,
+        Refusal::Signature => ApiError::TokenRefused(e),
+        _ => ApiError::Unauthenticated,
+    })
 }
 
 impl SignIn {
@@ -388,7 +412,7 @@ impl Vouches {
 }
 
 /// What the checks of a token go by, from a provider's record.
-fn checks(record: &IdentityProvider) -> torngat_oidc::Provider {
+pub(crate) fn checks(record: &IdentityProvider) -> torngat_oidc::Provider {
     let spec = &record.spec;
     let algorithm = |a: &TokenAlgorithm| match a {
         TokenAlgorithm::Es256 => Algorithm::Es256,

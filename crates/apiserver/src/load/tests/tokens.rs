@@ -1,8 +1,8 @@
 //! A person's token through the gate (`crate::tokens`), against a provider on loopback.
 
 use axum::http::{HeaderMap, HeaderValue};
-use torngat_oidc::ProviderKeys;
 use torngat_oidc::testing::{Answer as Sends, DISCOVERY, Double};
+use torngat_oidc::{ProviderKeys, Record, Unverified};
 use torngat_store::Operation;
 
 use super::custom::give_own;
@@ -11,7 +11,7 @@ use super::*;
 use crate::Listener;
 use crate::auth::{Limited, RefusalLimit, Source};
 use crate::handlers::now;
-use crate::tokens::{MAX_KEPT, READS, SignIn, Token, take_token};
+use crate::tokens::{MAX_KEPT, READS, SignIn, Token, checks, take_token, verified};
 
 const WHOAMI: &str = "/v1/orgs/acme/whoami";
 const NETWORK_KEY: &str = "network/orgs/acme/projects/web/networks/n1";
@@ -311,6 +311,213 @@ async fn a_person_who_signed_in_attaches_a_tag() {
     let there = s.get("/v1/orgs/beta/tagBindings", &ann).await;
     let nowhere = s.get("/v1/orgs/none/tagBindings", &ann).await;
     assert_eq!((there.0.as_u16(), &there.2), (401, &nowhere.2));
+    s.end().await;
+}
+
+const RULES: &str = "/v1/orgs/acme/denyRules";
+
+impl SignedIn {
+    /// Writes the rule `name` on the organization, about `principals`, on what changes something.
+    async fn rule_about(&self, name: &str, principals: Value) {
+        let mut rule = self.e.rule_on(&org(), name).await;
+        rule["spec"]["principals"] = principals;
+        self.e.put_rule(name, rule.to_string().into_bytes()).await;
+    }
+
+    /// The answer to a change of the labels of the network `n1`.
+    async fn change_network(&self, token: &str) -> (u16, Value) {
+        let body = json!({"labels": {"at": Uuid::now_v7()}});
+        let (status, _, v) = self.send(request("PATCH", NETWORK, token, body)).await;
+        (status.as_u16(), v)
+    }
+
+    /// One whose network `n1` is there, for `ann` and `bob` to change.
+    async fn with_network() -> Self {
+        let s = Self::new().await;
+        for who in ["ann", "bob"] {
+            s.e.grant(&web(), "editor", who).await;
+        }
+        let made = request("POST", NEW_NETWORK, &s.token("ann"), network());
+        let (status, _, v) = s.send(made).await;
+        assert_eq!(status, 200, "{v}");
+        s
+    }
+}
+
+/// Asserts that `v` is the refusal by the rule `rule`, of a change of the network.
+fn refused_by(rule: &str, (status, v): (u16, Value)) {
+    let details = denied_by("network.networks.update", "orgs/acme/projects/web", &[rule]);
+    assert_eq!((status, &v["error"]["details"]), (403, &details), "{v}");
+}
+
+/// A deny rule takes from somebody who signed in what a grant gives them, and says which rule it is;
+/// they still read, and who has no grant is told what they are without the rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deny_rule_refuses_a_person_who_signed_in() {
+    let s = SignedIn::with_network().await;
+    let (ann, eve) = (s.token("ann"), s.token("eve"));
+    let without = s.change_network(&eve).await;
+    s.rule_about("freeze", json!([{"kind": "users"}])).await;
+    refused_by("freeze", s.change_network(&ann).await);
+    assert_eq!(s.get(NETWORK, &ann).await.0, 200);
+    assert_eq!(without.0, 403);
+    assert_eq!(s.change_network(&eve).await, without);
+    s.e.no_rule("freeze").await;
+    assert_eq!(s.change_network(&ann).await.0, 200);
+    s.end().await;
+}
+
+/// The groups in a token are held against a rule about one, and against an exception for one. A token
+/// that does not state them is in every group that a rule is about, and in none that one lets
+/// through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_groups_of_a_token_meet_a_deny_rule() {
+    let s = SignedIn::with_network().await;
+    let in_dev = s.token("ann");
+    let in_ops = s.token_with(json!({"groups": ["ops"]}));
+    let in_none = s.token_with(json!({"groups": []}));
+    let mut claims = SignedIn::claims("ann");
+    claims.as_object_mut().unwrap().remove("groups");
+    let silent = s.idp.token(&claims);
+    let dev = json!({"kind": "group", "provider": "idp", "provider_uid": IDP, "id": "dev"});
+
+    s.rule_about("not-dev", json!([dev])).await;
+    for token in [&in_dev, &silent] {
+        refused_by("not-dev", s.change_network(token).await);
+    }
+    for token in [&in_ops, &in_none] {
+        let (status, v) = s.change_network(token).await;
+        assert_eq!(status, 200, "{v}");
+    }
+    s.e.no_rule("not-dev").await;
+
+    let mut rule = s.e.rule_on(&org(), "only-dev").await;
+    rule["spec"]["except"] = json!([dev]);
+    s.e.put_rule("only-dev", rule.to_string().into_bytes())
+        .await;
+    let (status, v) = s.change_network(&in_dev).await;
+    assert_eq!(status, 200, "{v}");
+    for token in [&in_ops, &in_none, &silent] {
+        refused_by("only-dev", s.change_network(token).await);
+    }
+    s.end().await;
+}
+
+/// A rule about a user is about the one of that provider's record, known by its uid: it reaches them
+/// with their token and nobody else, and one about the same identifier through another provider does
+/// not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deny_rule_names_a_user_of_a_provider() {
+    let s = SignedIn::with_network().await;
+    let (ann, bob) = (s.token("ann"), s.token("bob"));
+    let user = |provider: Uuid| json!([{"kind": "user", "provider": "idp", "provider_uid": provider, "id": "ann"}]);
+    s.rule_about("not-ann", user(IDP)).await;
+    refused_by("not-ann", s.change_network(&ann).await);
+    let (status, v) = s.change_network(&bob).await;
+    assert_eq!(status, 200, "{v}");
+    s.rule_about("not-ann", user(Uuid::from_u128(77))).await;
+    let (status, v) = s.change_network(&ann).await;
+    assert_eq!(status, 200, "{v}");
+    s.end().await;
+}
+
+/// A rule that cannot be read stops who signed in to the organization, and tells them that it is
+/// that. They still learn who they are, and delete the rule if they administer the organization.
+/// Somebody of another organization is told what they are without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_deny_rule_does_not_hide_who_signed_in() {
+    let s = SignedIn::with_network().await;
+    s.e.grant(&org(), "admin", "ada").await;
+    let (ann, ada) = (s.token("ann"), s.token("ada"));
+    s.e.put_rule("x", b"secret-text".to_vec()).await;
+    let (status, head, v) = s.get(NETWORK, &ann).await;
+    assert_eq!(
+        (status.as_u16(), reason(&v), &head["retry-after"]),
+        (503, &json!("DENY_RULES_UNREADABLE"), &"1".parse().unwrap())
+    );
+    assert!(!v.to_string().contains("secret-text"), "{v}");
+    let (status, _, v) = s.get(WHOAMI, &ann).await;
+    assert_eq!((status.as_u16(), &v["subject"]), (200, &json!("ann")));
+    assert_eq!(s.get(ROLES, &ann).await.0, 200);
+
+    testing::write_project(&s.e.store, "beta", "web").await;
+    s.e.put("iam/orgs/beta/denyrules/x", json!({"v": 9})).await;
+    for path in ["whoami", "projects/web/networks"] {
+        let there = s.get(&format!("/v1/orgs/beta/{path}"), &ann).await;
+        let nowhere = s.get(&format!("/v1/orgs/none/{path}"), &ann).await;
+        assert_eq!((there.0.as_u16(), &there.2), (401, &nowhere.2), "{path}");
+    }
+
+    let gone = request("DELETE", &format!("{RULES}/x"), &ada, json!({}));
+    let (status, _, v) = s.send(gone).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(s.get(NETWORK, &ann).await.0, 200);
+    s.end().await;
+}
+
+/// A write by somebody who signed in, let in before a rule was made, is decided again and refused by
+/// it; a rule about somebody else does not hold it back, and one that cannot be read answers that
+/// nothing was done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deny_rule_made_before_the_commit_refuses_a_person_s_write() {
+    let s = SignedIn::with_network().await;
+    let ann = s.token("ann");
+    let stored = async || s.e.store.get(&at(NETWORK_KEY)).await.unwrap().unwrap();
+    let was = stored().await;
+    let freeze = async || s.rule_about("freeze", json!([{"kind": "users"}])).await;
+    refused_by("freeze", s.patch(&ann, freeze).await);
+    assert_eq!(stored().await, was);
+    s.e.no_rule("freeze").await;
+
+    let damage = async || s.e.put_rule("freeze", b"x".to_vec()).await;
+    let (status, v) = s.patch(&ann, damage).await;
+    assert_eq!(
+        (status, reason(&v)),
+        (503, &json!("DENY_RULES_UNREADABLE")),
+        "{v}"
+    );
+    assert_eq!(stored().await, was);
+    s.e.no_rule("freeze").await;
+
+    let others = async || {
+        s.rule_about("freeze", json!([{"kind": "service_accounts"}]))
+            .await;
+    };
+    let (status, v) = s.patch(&ann, others).await;
+    assert_eq!(status, 200, "{v}");
+    assert_ne!(stored().await, was);
+    s.end().await;
+}
+
+/// A person who administers the organization makes a rule about their own provider's people with their
+/// token, and deletes it; not once their provider was stopped since that was decided.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_who_signed_in_makes_a_deny_rule_and_deletes_it() {
+    let s = SignedIn::with_network().await;
+    s.e.grant(&org(), "admin", "ada").await;
+    let (ada, bob) = (s.token("ada"), s.token("bob"));
+    let make = |by: &str| {
+        let bob = json!([{"kind": "user", "provider": "idp", "id": "bob"}]);
+        let body = json!({"node": node(&org()), "spec": {"principals": bob, "sets": ["changes"]}});
+        request("POST", &format!("{RULES}?deny_rule_id=not-bob"), by, body)
+    };
+    assert_eq!(s.send(make(&bob)).await.0, 403);
+    let (status, _, v) = s.send(make(&ada)).await;
+    assert_eq!(status, 200, "{v}");
+    refused_by("not-bob", s.change_network(&bob).await);
+
+    let stored = async || s.e.store.get(&at(&rule_key("not-bob"))).await.unwrap();
+    let was = stored().await;
+    assert!(was.is_some());
+    let delete = || request("DELETE", &format!("{RULES}/not-bob"), &ada, json!({}));
+    let stop = async || s.change(|r| r["spec"]["disabled"] = json!(true)).await;
+    let (status, v) = s.write(delete(), &rule_key("not-bob"), stop).await;
+    assert_eq!(status, 401, "{v}");
+    assert_eq!(stored().await, was);
+    s.change(|r| r["spec"]["disabled"] = json!(false)).await;
+    let (status, _, v) = s.send(delete()).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(s.change_network(&bob).await.0, 200);
     s.end().await;
 }
 
@@ -740,6 +947,61 @@ async fn a_new_key_of_a_provider_holds_no_address_back() {
         s.keys.settled().await;
     }
     assert_eq!(ask(&before).await, 200);
+    s.end().await;
+}
+
+/// The fetch that brings a new key may end between the look at the keys held and the question whether
+/// the key may still come: the token is then checked with it, not refused. A key that is not there at
+/// the second look either is refused, and one that may come is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_that_comes_during_the_check_is_used() {
+    let s = SignedIn::new().await;
+    let stored = s.e.store.get(&at(IDP_KEY)).await.unwrap().unwrap();
+    let provider = checks(&serde_json::from_slice(&stored.value).unwrap());
+    let record = Record {
+        provider: &provider,
+        organization: uid(&s.e.store, &org()).await,
+        certificate: Some(s.idp.ca()),
+    };
+    let held = || s.keys.keys(record, std::time::Instant::now()).unwrap();
+    let old = held();
+    s.idp.rotate("k2");
+    let ann = s.token("ann");
+    assert_eq!(s.get(WHOAMI, &ann).await.0, 503);
+    s.keys.settled().await;
+    let new = held();
+    let token = Unverified::parse(ann.as_bytes()).unwrap();
+    let check = |sets: [_; 2], may_come| {
+        let sets = Mutex::new(sets.into_iter());
+        let held = || sets.lock().unwrap().next();
+        verified(&token, &provider, held, || may_come).map(|_| ())
+    };
+    assert!(check([&old, &new].map(Arc::clone), false).is_ok());
+    let gone = check([&old, &old].map(Arc::clone), false);
+    assert!(matches!(gone, Err(ApiError::Unauthenticated)), "{gone:?}");
+    let later = check([&old, &new].map(Arc::clone), true);
+    assert!(matches!(later, Err(ApiError::SignInUnchecked)), "{later:?}");
+    s.end().await;
+}
+
+/// Who signed in to an organization that the operator froze is still somebody there: they are told who
+/// they are, read what they may, and read why it is frozen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_of_a_frozen_organization_signs_in_and_reads() {
+    let s = SignedIn::with_network().await;
+    s.e.grant(&org(), "admin", "ada").await;
+    let freeze = json!({"organization": "acme", "level": "stopped", "reason": "unpaid"});
+    let asked = ("POST", "/v1/platform/freezes", freeze);
+    let (status, _, said) = s.e.call(Roles::default(), asked.0, asked.1, asked.2).await;
+    assert_eq!(status, 200, "{said}");
+    let (status, _, v) = s.get(WHOAMI, &s.token("ann")).await;
+    assert_eq!((status.as_u16(), &v["subject"]), (200, &json!("ann")));
+    assert_eq!(s.get(NETWORK, &s.token("ann")).await.0, 200);
+    let (status, _, v) = s.get("/v1/orgs/acme/freezes", &s.token("ada")).await;
+    assert_eq!(
+        (status.as_u16(), &v["items"][0]["reason"]),
+        (200, &json!("unpaid"))
+    );
     s.end().await;
 }
 
