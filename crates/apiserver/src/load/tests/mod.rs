@@ -633,16 +633,25 @@ async fn the_customers_side_answers_the_platform_organization_as_a_name_that_is_
                 body.replace(&format!("orgs/{org}"), "orgs/*"),
             )
         };
+        let keyless = async |org| ask(org, false, None).await;
+        let system = keyless("system").await;
+        assert_eq!(system.0, StatusCode::UNAUTHORIZED, "{r:?}");
+        assert_eq!(system, keyless("nobody").await, "{r:?}");
+        // No role decides the exchange: a key is told the same of every organization, that it
+        // needs none. A person's token is another test's
+        // (`a_side_reads_no_token_for_an_organization_of_the_other`).
+        if r.access == routes::Access::Exchange {
+            let told = ask("system", true, None).await;
+            assert_eq!(told.0, StatusCode::BAD_REQUEST, "{r:?}");
+            assert_eq!(told, ask("nobody", true, None).await, "{r:?}");
+            continue;
+        }
         for who in [e.user("ada"), As::operator("olga")] {
             let of = async |org| ask(org, true, Some(who.clone())).await;
             let (system, nobody) = (of("system").await, of("nobody").await);
             assert_eq!(system.0, StatusCode::FORBIDDEN, "{r:?}: {}", system.2);
             assert_eq!(system, nobody, "{r:?}");
         }
-        let keyless = async |org| ask(org, false, None).await;
-        let system = keyless("system").await;
-        assert_eq!(system.0, StatusCode::UNAUTHORIZED, "{r:?}");
-        assert_eq!(system, keyless("nobody").await, "{r:?}");
         let (status, _, told) = ask("system", true, None).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{r:?}");
         assert!(told.contains("under the name platform.torngat"), "{told}");
