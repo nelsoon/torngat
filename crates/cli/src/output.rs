@@ -833,7 +833,8 @@ pub const TAGS: Columns = Columns {
     },
 };
 
-/// The roles that can be given (`/v1/roles`): flat records, no metadata.
+/// The roles that can be given (`/v1/roles`, `/v1/orgs/{org}/roles`): flat records, no metadata. One
+/// with no owner is predefined.
 pub const ACCESS_ROLES: Columns = Columns {
     headers: &["NAME", "OWNER", "GIVEN ON", "DESCRIPTION"],
     row: |v| {
