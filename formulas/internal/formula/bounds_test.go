@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"cel.dev/cel-go/cel"
 )
 
 func times(s string, n int) string { return strings.Repeat(s, n) }
@@ -87,6 +89,63 @@ func TestTheCheckOfTheWorstFormulasIsShort(t *testing.T) {
 		t.Logf("%-8s %v %.40s", best.Round(10*time.Microsecond), failed == nil, text)
 		if best > Within {
 			t.Errorf("%.40s: %s", text, best)
+		}
+	}
+}
+
+// Where a token is missing, the parser drops the one it finds and goes on, which its limit of repairs
+// does not count. So in a text that is no CEL it can nest deeper than brackets that close each other,
+// which is how the API's scan counts. These are as many as the scan lets through (128 of what it
+// counts, at most 1,024 bytes). The program has a bound of its own on the depth; without it the parser
+// goes no deeper than the scan's count of brackets.
+func TestATextThatTheParserRepairsIsRefusedAtOnce(t *testing.T) {
+	v := views(t)["limit/instance/1"]
+	const operators, longest = 128, 1024
+	deepest, err := v.env.Extend(cel.ParserRecursionLimit(operators + 1))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		piece   string
+		counted int
+	}{
+		{"[)", 1}, {"(]", 1}, {"{)", 1}, {"[}", 1}, {"a[)", 1}, {"[a)", 1}, {"(a]", 1}, {"a(]", 1}, {"[true)", 1},
+		{"[)[]", 2}, {"(!]", 2}, {"[-)", 2}, {"(a?):", 3}, {"(a?b):", 3}, {"a?(b:)", 3}, {"[a,)", 2}, {"{a:)", 2},
+	} {
+		text := times(c.piece, operators/c.counted)
+		// The same with spaces up to the longest.
+		wide := times(c.piece+times(" ", longest/(operators/c.counted)-len(c.piece)), operators/c.counted)
+		for _, text := range []string{text, text + "1", wide} {
+			if len(text) > longest {
+				t.Fatalf("%q is longer than the scan lets through", c.piece)
+			}
+			best := time.Hour
+			var memory uint64
+			for range 3 {
+				var before, after runtime.MemStats
+				runtime.ReadMemStats(&before)
+				start := time.Now()
+				_, failed := v.make(text)
+				best = min(best, time.Since(start))
+				runtime.ReadMemStats(&after)
+				memory = after.TotalAlloc - before.TotalAlloc
+				if failed == nil || failed.Reason != Syntax && failed.Reason != TooComplex {
+					t.Errorf("%q: %+v", c.piece, failed)
+				}
+			}
+			start := time.Now()
+			_, issues := deepest.Parse(text)
+			unbounded := time.Since(start)
+			if issues.Err() == nil || strings.Contains(issues.Err().Error(), "recursion limit") {
+				t.Errorf("%q: deeper than the scan's count, or no error: %v", c.piece, issues.Err())
+			}
+			t.Logf("%-8q %4d bytes: %s, %d KiB; without our bound %s", c.piece, len(text), best.Round(10*time.Microsecond), memory>>10, unbounded.Round(10*time.Microsecond))
+			if best > Within {
+				t.Errorf("%q: %s", c.piece, best)
+			}
+			if memory > 8<<20 {
+				t.Errorf("%q: %d MiB", c.piece, memory>>20)
+			}
 		}
 	}
 }
