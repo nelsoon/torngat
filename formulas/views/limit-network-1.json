@@ -1,0 +1,48 @@
+{
+  "fields": {
+    "old": {
+      "object": {
+        "labels": {
+          "map": "string"
+        },
+        "name": "string",
+        "spec": {
+          "object": {
+            "cidr": "string",
+            "kind": "string",
+            "provider_network": "string"
+          }
+        }
+      }
+    },
+    "project": {
+      "object": {
+        "name": "string",
+        "tags": {
+          "map": "string"
+        }
+      }
+    },
+    "request": {
+      "object": {
+        "method": "string"
+      }
+    },
+    "resource": {
+      "object": {
+        "labels": {
+          "map": "string"
+        },
+        "name": "string",
+        "spec": {
+          "object": {
+            "cidr": "string",
+            "kind": "string",
+            "provider_network": "string"
+          }
+        }
+      }
+    }
+  },
+  "view": "limit/network/1"
+}

@@ -4525,6 +4525,54 @@ async fn an_instance_whose_boot_volume_does_not_decode_is_not_removed() {
     e.store.shutdown().await.unwrap();
 }
 
+/// An image whose address the API takes no more, as its host is a number, stored by an earlier
+/// release: it is read, listed and deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stored_image_with_an_address_taken_no_more_is_read_and_deleted() {
+    let e = storage_env().await;
+    const IMAGES: &str = "/v1/orgs/acme/projects/web/images";
+    let old = "https://3221225991/debian.qcow2";
+    let body = |url: &str| {
+        let source = json!({"url": url, "checksum": {"sha256": "a".repeat(64)}});
+        Some(json!({"spec": {"source": source, "volume_type": "fast"}}))
+    };
+    let make = format!("{IMAGES}?image_id=debian");
+    let (s, v) = call(&e.app, "POST", &make, body(old), true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    let (s, v) = call(&e.app, "POST", &make, body("https://h/x"), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let segs = ["orgs", "acme", "projects", "web", "images", "debian"];
+    edit(&e.store, &segs, "images", |v| {
+        v["spec"]["source"]["url"] = json!(old);
+    })
+    .await;
+
+    let one = format!("{IMAGES}/debian");
+    let (s, v) = call(&e.app, "GET", &one, None, true).await;
+    assert_eq!(
+        (s, &v["spec"]["source"]["url"]),
+        (StatusCode::OK, &json!(old))
+    );
+    let (_, v) = call(&e.app, "GET", IMAGES, None, true).await;
+    assert_eq!(v["items"][0]["spec"]["source"]["url"], old, "{v}");
+    // No change is taken: neither of its source nor of its description alone.
+    let source = json!({"source": {"url": "https://h/x"}});
+    for spec in [source, json!({"description": "old"})] {
+        let change = Some(json!({"spec": spec}));
+        let (s, v) = call(&e.app, "PATCH", &one, change, true).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST, "{spec}: {v}");
+    }
+    let (s, v) = call(&e.app, "GET", &one, None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    assert_eq!(v["spec"]["source"]["url"], old, "{v}");
+    assert_eq!(v["spec"]["description"], "", "{v}");
+    let (s, v) = call(&e.app, "DELETE", &one, None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, _) = call(&e.app, "GET", &one, None, true).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    e.store.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn images() {
     let e = storage_env().await;
