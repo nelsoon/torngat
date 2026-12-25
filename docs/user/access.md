@@ -152,6 +152,9 @@ torngat deny-rule delete acme/no-prod-deletes
   group does not let them through.
 - A rule names a person as one identity provider knows them. The same person signed in through another provider is not named by it, nor is a
   service account that they can use.
+- A rule can also be about one service account of the organization, or let one through, in the API alone for now:
+  `{"kind": "service_account", "owner": {"kind": "organization", "org": "acme"}, "account": "app"}`. An account that a rule is about cannot be deleted:
+  delete the rule first. An exception for an account that was deleted since lets nobody through.
 - An exception for somebody of an identity provider that was deleted since lets nobody through. The rule still says `active`.
 - **A rule can hold back the emergency stop of an identity provider**, when it denies you every change or `iam.providers.update`.
   Delete the rule first, or ask the platform's operator, whose key no rule holds back.
