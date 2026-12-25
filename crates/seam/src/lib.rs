@@ -216,9 +216,13 @@ impl List {
 /// Of `iam`, organizations' identity providers and what is left of deleted ones (#557), and the
 /// platform's, here and in [`SERVING_WRITES`]. The API's gate decides with them, with the role
 /// bindings beside them and with the platform's state key (`iam/platform/state`, #556).
+///
+/// Of `holds`, the operator's freezes, in force and lifted, and `platform/holdnotes`, the operator's
+/// notes on them (#552), here and in [`SERVING_WRITES`].
 pub const SERVING_READS: List = List {
     allowed: &[
         "compute",
+        "holds/ended",
         "holds/orgs",
         "iam/gone/orgs",
         "iam/gone/platform",
@@ -229,6 +233,7 @@ pub const SERVING_READS: List = List {
         "ops",
         "storage",
         "platform/bootchecks",
+        "platform/holdnotes",
         "platform/hostnetworks",
         "platform/jointokens",
         "platform/nodeidentities",
@@ -258,6 +263,8 @@ pub const SERVING_READS: List = List {
 pub const SERVING_WRITES: List = List {
     allowed: &[
         "compute",
+        "holds/ended",
+        "holds/orgs",
         "iam/gone/orgs",
         "iam/gone/platform",
         "iam/orgs",
@@ -268,6 +275,7 @@ pub const SERVING_WRITES: List = List {
         "network",
         "ops",
         "storage",
+        "platform/holdnotes",
         "platform/hostnetworks",
         "platform/jointokens",
         "platform/noderegistrations",

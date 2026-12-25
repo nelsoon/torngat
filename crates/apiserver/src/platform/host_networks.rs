@@ -102,7 +102,7 @@ pub async fn update_host_network(
         Ok(())
     };
     HOST_NETWORKS
-        .update(&st, &by, &Scope::Platform, &n, body(b)?, check)
+        .update::<HostNetwork, _, _, _>(&st, &by, (&Scope::Platform, &n), body(b)?, check)
         .await
 }
 

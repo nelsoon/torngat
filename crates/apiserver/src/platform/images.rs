@@ -43,7 +43,7 @@ pub async fn update_platform_image(
     Path(image): Path<String>,
     b: Body<Update<ImageSpec>>,
 ) -> Result<Json<Image>, ApiError> {
-    update(&st, &by, Scope::Platform, &image, b).await
+    update::<Image>(&st, &by, Scope::Platform, &image, b).await
 }
 
 pub async fn delete_platform_image(

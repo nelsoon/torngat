@@ -28,8 +28,9 @@ everyone's. Nothing was done: send the same request again after that many second
 `408 DEADLINE_EXCEEDED` means that the data of your request did not arrive within 30 seconds, or, for a part of an
 image, stopped coming for 30 seconds. Nothing was done: send it again.
 
-To repeat a create without reading first, give it `request_id={uuid}` in its query, a new UUID for each create, kept for
-its retries; ids are per project (a project's own create takes none). A create sent again with the same `request_id`
+To repeat the create of an instance or a volume without reading first, give it `request_id={uuid}` in its query, a new
+UUID for each create, kept for its retries; ids are per project. No other create takes one: read the object before you
+send the create again. A create sent again with the same `request_id`
 makes nothing twice: it answers what the first one made (for an instance, its operation; for a volume, the volume, or
 `404 NOT_FOUND` once it was deleted), makes it now if the first one made nothing, or answers `409 ALREADY_EXISTS` if the
 name was taken by another create, not by yours: then your create made nothing. `503 UNAVAILABLE` means that its outcome
@@ -46,7 +47,14 @@ refused with `400 INVALID_ARGUMENT`.
 A request body that is not JSON, or not of the form the request takes (a value of the wrong type, an unknown field or
 value), is refused with `400 INVALID_ARGUMENT` and one fixed message, `invalid request body: it is not the JSON this
 request takes (what was sent is not repeated)`: the answer repeats nothing you sent. Check the body against the
-request's form.
+request's form. The create of an object takes its `labels` and its `spec`: `metadata`, `status`, `etag` and `uid`, which
+the platform sets, are refused by name. To make an object from one you read, send its `spec`, and its `metadata.labels`
+as `labels`; for a role binding, leave out the `provider_uid` of its `principal` and its `role_uid`, which the platform
+sets too; for a [deny rule](access.md#deny-rules-what-nobody-may-do-whatever-their-roles), send its `metadata.node` as `node`,
+and leave out the `provider_uid` and `account_uid` of its principals.
+
+A parameter of the query that the request does not take, a misspelt one for example, is refused with
+`400 INVALID_ARGUMENT`, and so is one sent twice; nothing is done. The message names the parameter.
 
 To read something at least as new as a change you made, give `min_revision` with the `etag` the change answered,
 without its quotes: the answer then holds that change and everything before it. The `etag` is opaque: copy it as you
@@ -104,8 +112,14 @@ A change is a `PATCH` that holds only what you change (a JSON merge patch, RFC 7
   label; `"labels": null` removes them all. On any other field it is refused: to turn `delete_protection` off, send
   `false`.
 - A field that the object does not have is refused, wherever it is in the `spec`, and so is a name sent twice in one
-  object. So are `metadata`, `status` and `uid`:
-  the platform sets them, and labels go at the top level, not in `metadata`.
+  object.
+- **Send only `labels`, `spec` and an `etag`.** `metadata` and `status` are the platform's. An object sent back as you read
+  it is taken, and they are ignored; a field of them that is not what the object has now refuses the change with `400`,
+  and the message names it, or the part it is in: remove it, or read the object again. Values are compared as JSON: `1.0`
+  is not `1`, a time written in another form is another one, and only `null` counts as left out. The platform changes them
+  at any time, so an object sent back whole can be refused while it starts or is busy. If the answer to a change was lost and you send the change again
+  with its `metadata`, it can be refused because the first one was made. Labels are changed in `labels`, not in
+  `metadata.labels`.
 - With an `etag` (the object's `metadata.etag`), the change is made only if the object is still the one you read, else
   it is refused with `409 ABORTED`: read it again. Send it when your change depends on what you read. Without one, the
   change is made to the object as it is when the request is handled, also when someone else changed it at the same

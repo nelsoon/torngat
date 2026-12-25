@@ -11,6 +11,7 @@ use torngat_pki::admin::AdminFingerprint;
 
 use crate::admin_keys::{AdminKey, AdminKeys, read};
 use crate::handlers::{body, query};
+use crate::merge::Only;
 use crate::{ApiError, AppState};
 
 /// Refuses a change of the keys unless `keys` (the list read for its compare-and-swap) still holds
@@ -62,9 +63,9 @@ pub async fn get_keys(State(st): State<AppState>) -> Result<Json<AdminKeyList>, 
 pub async fn add_key(
     State(st): State<AppState>,
     Extension(by): Extension<Principal>,
-    b: Result<Json<AdminKeyEntry>, JsonRejection>,
+    b: Result<Json<Only<AdminKeyEntry>>, JsonRejection>,
 ) -> Result<Json<AdminKeyList>, ApiError> {
-    let req = body(b)?;
+    let Only(req) = body(b)?;
     let fingerprint =
         AdminFingerprint::parse(&req.fingerprint).map_err(ApiError::InvalidArgument)?;
     let (keys, revision) = read(&st.seam).await?;
@@ -175,7 +176,12 @@ mod tests {
             name: name("k2"),
             fingerprint: AdminFingerprint([2; 32]).to_string(),
         };
-        let r = add_key(State(st.clone()), Extension(gone.clone()), Ok(Json(entry))).await;
+        let r = add_key(
+            State(st.clone()),
+            Extension(gone.clone()),
+            Ok(Json(Only(entry))),
+        )
+        .await;
         assert!(matches!(r, Err(ApiError::Unauthenticated)), "{r:?}");
         let r = remove_key(
             State(st.clone()),
@@ -195,7 +201,7 @@ mod tests {
         let r = add_key(
             State(st),
             Extension(crate::testing::principal()),
-            Ok(Json(entry)),
+            Ok(Json(Only(entry))),
         )
         .await;
         assert!(r.is_ok(), "{r:?}");
@@ -218,7 +224,12 @@ mod tests {
             name: name("k2"),
             fingerprint: AdminFingerprint([2; 32]).to_string(),
         };
-        let r = add_key(State(st.clone()), Extension(app.clone()), Ok(Json(entry))).await;
+        let r = add_key(
+            State(st.clone()),
+            Extension(app.clone()),
+            Ok(Json(Only(entry))),
+        )
+        .await;
         assert!(matches!(r, Err(ApiError::AdminKeyOnly)), "{r:?}");
         let r = remove_key(
             State(st.clone()),
@@ -253,7 +264,12 @@ mod tests {
             name: name("k2"),
             fingerprint: AdminFingerprint([2; 32]).to_string(),
         };
-        let r = add_key(State(st.clone()), Extension(by.clone()), Ok(Json(entry))).await;
+        let r = add_key(
+            State(st.clone()),
+            Extension(by.clone()),
+            Ok(Json(Only(entry))),
+        )
+        .await;
         assert!(matches!(r, Err(ApiError::Unauthenticated)), "{r:?}");
         let r = remove_key(
             State(st),

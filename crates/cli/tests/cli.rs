@@ -595,6 +595,94 @@ async fn an_organization_is_not_deleted_unasked() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The freezes of the operator: made only once the name is typed, shown and lifted by the id or by
+/// what they are on. What is printed says that the customer reads the reason, what it can still do,
+/// and what the nodes reported.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_customer_is_frozen_and_the_freeze_lifted() {
+    let e = Env::new().await;
+    e.ok(&["org", "create", "acme"]).await;
+    e.ok(&["project", "create", "acme/web"]).await;
+    let web = ["freeze", "project", "acme/web", "--reason", "unpaid"];
+    let of_org = ["freeze", "org", "acme", "--reason", "abuse"];
+    for (args, what) in [(web, "project web"), (of_org, "organization acme")] {
+        let name = what.split(' ').next_back().unwrap();
+        for (confirm, why) in [
+            (&[][..], format!("give --confirm {name}")),
+            (&["--confirm", "other"], format!("does not name {what}")),
+        ] {
+            let o = e.run(&[&args[..], confirm].concat()).await;
+            assert_eq!(o.code, 1, "{}", o.stderr);
+            let still = "Until a later version refuses it, its people can still change and delete";
+            for said in ["The customer reads the reason.", still, "projects.", &why] {
+                assert!(o.stderr.contains(said), "{said}: {}", o.stderr);
+            }
+        }
+    }
+    let none = e.ok(&["freeze", "list", "-o", "json"]).await.json();
+    assert_eq!(none, json!([]));
+
+    let o = e
+        .ok(&[&web[..], &["--note", "t1", "--confirm", "web"]].concat())
+        .await;
+    let made = o.json();
+    assert_eq!(
+        (&made["reason"], &made["note"]),
+        (&json!("unpaid"), &json!("t1"))
+    );
+    let said = "acme/web is frozen. There is no instance in it.";
+    assert!(o.stderr.contains(said), "{}", o.stderr);
+    let uid = made["uid"].as_str().unwrap();
+    for target in [uid, "acme/web"] {
+        let shown = e.ok(&["freeze", "show", target]).await.json();
+        assert_eq!(shown, made, "{target}");
+    }
+    let o = e.run(&["freeze", "show", "acme"]).await;
+    assert!(o.stderr.contains("no freeze of its own"), "{}", o.stderr);
+    e.ok(&[&of_org[..], &["--confirm", "acme"]].concat()).await;
+    let o = e.ok(&["freeze", "list", "--org", "acme"]).await;
+    let on: Vec<_> = o
+        .stdout
+        .lines()
+        .filter_map(|l| l.split(' ').next())
+        .collect();
+    assert_eq!(on, ["ON", "acme", "acme/web"]);
+    assert!(o.stdout.contains(uid), "{}", o.stdout);
+
+    for (target, said) in [
+        ("acme/web", "but acme is still frozen"),
+        ("acme", "No other is on acme"),
+    ] {
+        let o = e.ok(&["freeze", "lift", target, "--reason", "paid"]).await;
+        assert_eq!(o.json()["lifted"]["reason"], "paid", "{target}");
+        assert!(o.stderr.contains(said), "{}", o.stderr);
+        let id = o.json()["uid"].as_str().unwrap().to_owned();
+        let again = format!("torngat freeze lift {id} --reason");
+        assert!(o.stderr.contains(&again), "{}", o.stderr);
+    }
+    for (target, why) in [("acme", "no freeze of its own"), (uid, "NOT_FOUND")] {
+        let o = e.run(&["freeze", "lift", target, "--reason", "paid"]).await;
+        assert!(o.stderr.contains(why), "{}", o.stderr);
+    }
+    // One whose record cannot be read has no id: it is shown and lifted by the names.
+    let web = torngat_store::Key::new("holds", ["orgs", "acme", "projects", "web"]).unwrap();
+    let put = e.store.put(
+        web,
+        b"damaged".to_vec(),
+        torngat_store::Precondition::Absent,
+    );
+    put.await.unwrap();
+    let o = e.ok(&["freeze", "show", "acme/web"]).await;
+    assert!(o.stderr.contains("cannot be read"), "{}", o.stderr);
+    e.ok(&["freeze", "lift", "acme/web", "--reason", "damaged"])
+        .await;
+    let none = e.ok(&["freeze", "list", "-o", "json"]).await.json();
+    assert_eq!(none, json!([]));
+    let lifted = e.ok(&["freeze", "list", "--lifted", "-o", "json"]).await;
+    assert_eq!(lifted.json().as_array().unwrap().len(), 2);
+    e.store.shutdown().await.unwrap();
+}
+
 /// A provider is recorded, listed, changed, disabled and deleted; a change keeps what was not given,
 /// and what comes too soon says how long to wait.
 #[tokio::test(flavor = "multi_thread")]
@@ -4081,6 +4169,9 @@ async fn key_armour_is_refused_in_every_free_text_input() {
         vec!["org", "create", "acme", "--request-id=@"],
         vec!["project", "update", "acme/web", "--description=@"],
         vec!["project", "delete", "acme/web", "--uid=@"],
+        vec!["freeze", "org", "acme", "--reason=@"],
+        vec!["freeze", "project", "acme/web", "--reason", "x", "--note=@"],
+        vec!["freeze", "lift", "acme", "--reason=@"],
         vec!["provider", "get", "--platform=@"],
         vec!["provider", "update", "acme/corp", "--client-id=@"],
         vec!["provider", "update", "acme/corp", "--groups-claim=@"],

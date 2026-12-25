@@ -43,8 +43,11 @@ A program that reads an object and sends its whole `spec` back works as before, 
   `eligible`; a volume type's limits are [removed one by one](storage.md#disk-limits).
 - **A label left out is no longer removed**: send it as `null`, or `"labels": null` for all of them. `"labels": {}`
   changes nothing.
-- **A body with `metadata`, `status` or `uid` is refused** (`400`); before, they were ignored, so a label changed in
-  `metadata` was lost without a word. Send `spec`, `labels` and `etag` only.
+- **A body whose `metadata` or `status` is not what the object has now is refused** (`400`), and the answer names the
+  field; before, they were ignored, so a label changed in `metadata` was lost without a word. The same values as read are
+  still ignored. Send `spec`, `labels` and `etag` only: the platform changes the rest at any time, so that an object sent
+  back whole can be refused while it starts or is busy. For the node of the controller that leads, leave `status` out:
+  what it says of the scheduler is known to that controller only, so the node read there can be refused by another one.
 - An unknown field is refused at every depth of the `spec`, not only at its top. For an instance it was never refused.
   A name sent twice in one object is refused too.
 - Without an `etag`, a change made by someone else at the same moment no longer refuses yours with `409`: changes of
@@ -61,6 +64,30 @@ Going back to the previous version: go back to its `torngat` too.
 
 An earlier `torngat` with this version does not remove labels with `node set-labels`, nor reopen a node with
 `node eligible`: its command answers as if it had.
+
+## A create takes only what you can set (breaking)
+
+The create of an object takes its `labels` and its `spec`, and nothing else: any other field, anywhere in the body, is
+now refused (`400`), as a change refuses it, and so is a name sent twice in one object. (An organization's own role
+has no `spec`: its create names `title`, `description` and `permissions` directly.) Before:
+
+- `metadata`, `status`, `etag` and `uid`, which the platform sets, were ignored: remove them. **To make an object from one
+  you read, send its `spec`, and its `metadata.labels` as `labels`.**
+- A misspelt field below the top of the `spec`, any misspelt field of an instance, and a misspelt `labels` were ignored,
+  so that a misspelt `keep` of a boot disk was lost without a word.
+
+After a `400` on a create sent again with its `request_id` across this update, read the object: the first attempt may
+have made it.
+
+## A query takes only what the request has (breaking)
+
+A parameter of the query that the request does not take, or one sent twice, is now refused (`400`), at every address; the
+message names it. Before, one that was not known was ignored: a create with a misspelt `request_id`, or of an object
+whose create takes none, was made, and was not safe to send again. Only the creates of an instance, a volume and an
+organization take a `request_id`.
+
+Every request may still have `consistency` and `min_revision`; the list of role removals and the removal of an administrator
+key refused them, and take them now.
 
 ## An organization of your own
 
@@ -129,9 +156,9 @@ a project made later under the same name never gets the key of an earlier one. K
 
 ## Nodes wait to be told what is frozen before they start instances
 
-- The platform's operator will be able to freeze an organization or a project: its instances stop on every node, and
-  start again when the freeze is lifted. This version brings what the controllers and the nodes need for it; the
-  command comes in a later one, so nothing is frozen yet.
+- You can now freeze an organization or a project, with `torngat freeze`: its instances stop on every node, and
+  start again when the freeze is lifted ([Freeze a customer](organizations.md#freeze-a-customer)). Freeze nothing before
+  every controller and node is updated: an older node keeps running what is frozen.
 - **Update the controllers first, then the nodes.** The controller now tells each node what is frozen, also when
   nothing is. A node of this version starts no instance until it was told once since its agent started. Under a
   controller of the previous version it is told nothing: what runs keeps running, but an instance that stops, or is new
@@ -645,7 +672,7 @@ wait up to about 950 ms before it is answered or refused with `409`.
 
 - Each node has a unique id, made when it joins, which its record (`metadata.uid`) and its identity hold. An instance,
   an image being imported, a storage pool and a host network show their node's id in `status.node_uid`, beside the
-  node's name. The id is set by the controller; a `node_uid` you send is ignored.
+  node's name. The id is set by the controller; a `node_uid` you send is refused.
 - A node removed and joined again under the same name is a new node with a new id: it gets nothing of the old one.
   An object of the old node (a pool, a host network, an instance, an import) is on no node: nothing is sent to the new
   node for it, and the status of an instance, an image or a pool says "placed on a node that no longer exists: delete

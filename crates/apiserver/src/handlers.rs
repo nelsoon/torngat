@@ -8,7 +8,7 @@ use axum::extract::{Extension, Path, Query, State};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
-use torngat_api::compute::{Instance, InstancePhase, InstanceSpec, InstanceStatus};
+use torngat_api::compute::{Instance, InstancePhase, InstanceSpec, InstanceStatus, PowerState};
 use torngat_api::node::Node;
 use torngat_api::operation::Operation;
 use torngat_api::view::InstanceView;
@@ -21,9 +21,10 @@ use uuid::Uuid;
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::creates::{NotMade, RequestId, create_in};
-use crate::crud::{CAS_RETRIES, Input, Kind, new_object, retry_wait};
-use crate::merge::Update;
+use crate::crud::{CAS_RETRIES, Input, Kind, invalid, new_object, retry_wait, update_object};
+use crate::merge::{Update, server_set_in};
 use crate::revision::{check_etag, etag};
+use crate::tenancy::delete::is_under_a_freeze;
 use crate::tenancy::{Resolved, uid_now};
 use crate::{ApiError, AppState};
 
@@ -41,12 +42,19 @@ pub(crate) const UNREADABLE_BODY: &str =
 
 /// The body of a request, or [`UNREADABLE_BODY`]. A refusal that is not about what the body holds
 /// (no JSON content type, a body over the size limit) keeps axum's own text, which names none of it.
+///
+/// A create with what the server sets is told so. Its reader can say it only in the parser's error,
+/// whose text is looked at here and never shown ([`server_set_in`]).
 pub(crate) fn body<T>(b: Result<Json<T>, JsonRejection>) -> Result<T, ApiError> {
     b.map(|Json(t)| t).map_err(|e| match e {
         JsonRejection::MissingJsonContentType(_) | JsonRejection::BytesRejection(_) => {
             ApiError::InvalidArgument(format!("invalid request body: {}", e.body_text()))
         }
-        _ => ApiError::InvalidArgument(UNREADABLE_BODY.into()),
+        e => {
+            let said = server_set_in(&e.body_text());
+            let said = said.unwrap_or_else(|| UNREADABLE_BODY.into());
+            ApiError::InvalidArgument(said)
+        }
     })
 }
 
@@ -120,14 +128,6 @@ pub(crate) async fn in_own_task<T: Send + 'static>(
 
 // ---------- instances ----------
 
-/// Client-writable part of an instance: everything else is server-set and ignored if sent.
-#[derive(Debug, Deserialize)]
-pub struct InstanceInput {
-    #[serde(default)]
-    labels: BTreeMap<String, String>,
-    spec: InstanceSpec,
-}
-
 #[derive(Debug, Deserialize)]
 pub struct CreateQuery {
     instance_id: String,
@@ -151,7 +151,7 @@ pub(crate) struct RequestRecord {
 }
 
 impl RequestRecord {
-    pub(crate) fn new(target: String, operation: Uuid, input: &InstanceInput) -> Self {
+    pub(crate) fn new(target: String, operation: Uuid, input: &Input<InstanceSpec>) -> Self {
         let mut spec = input.spec.clone();
         let user_data = spec.user_data.take();
         Self {
@@ -185,7 +185,7 @@ pub async fn create_instance(
     State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
     q: Result<Query<CreateQuery>, QueryRejection>,
-    b: Result<Json<InstanceInput>, JsonRejection>,
+    b: Result<Json<Input<InstanceSpec>>, JsonRejection>,
 ) -> Result<Show<Operation>, ApiError> {
     let q = query(q)?;
     let input = body(b)?;
@@ -205,7 +205,7 @@ pub(crate) async fn create(
     st: AppState,
     within: Resolved,
     n: Name,
-    input: InstanceInput,
+    input: Input<InstanceSpec>,
     request_id: Option<Uuid>,
 ) -> Result<Operation, ApiError> {
     let scope = &within.of;
@@ -222,10 +222,6 @@ pub(crate) async fn create(
         let asked = RequestRecord::new(target.clone(), id, &input);
         (RequestId::new("requests", &within, request), asked)
     });
-    let input = Input {
-        labels: input.labels,
-        spec: input.spec,
-    };
     let obj: Instance = new_object((scope.clone(), n, Uuid::now_v7()), input, status)?;
     let volume_type = obj.spec.boot_disk.as_ref().map(|b| &b.volume_type);
     // The instance, its operation and the record of the request id in one write (#157, owner's
@@ -306,9 +302,40 @@ pub async fn get_instance(
     State(st): State<AppState>,
     Path((org, project, instance)): Path<(String, String, String)>,
 ) -> Result<Show<InstanceView>, ApiError> {
-    load_instance(&st, &org, &project, &instance)
+    let i = load_instance(&st, &org, &project, &instance).await?;
+    read_as(&st, &project_scope(&org, &project)?, i)
         .await
-        .map(|i| Show(shown(i).into()))
+        .map(Show)
+}
+
+/// An instance of the project `of` as a `GET` answers it, which is what an update compares with.
+async fn read_as(st: &AppState, of: &Scope, i: Instance) -> Result<InstanceView, ApiError> {
+    let mut i = [shown(i)];
+    say_frozen(st, of, &mut i).await?;
+    let [i] = i;
+    Ok(i.into())
+}
+
+/// What an instance that is on no node says while a freeze keeps it from starting. One on a node
+/// says it by its node's report.
+const NOT_STARTED: &str =
+    "not started: the project or organization is frozen by the platform's operator";
+
+/// Gives those of `instances`, of the project `of`, that wait for a node under a freeze, the message
+/// that says why. The freezes are read only when there is such an instance.
+async fn say_frozen(st: &AppState, of: &Scope, instances: &mut [Instance]) -> Result<(), ApiError> {
+    let waits = |i: &&mut Instance| {
+        i.status.node.is_none()
+            && i.metadata.delete_time.is_none()
+            && i.spec.power_state == PowerState::Running
+    };
+    let mut waiting = instances.iter_mut().filter(waits).peekable();
+    if waiting.peek().is_some() && is_under_a_freeze(st, of).await? {
+        for i in waiting {
+            i.status.message = Some(NOT_STARTED.to_owned());
+        }
+    }
+    Ok(())
 }
 
 /// An instance as the API shows it: `deleting` while its delete waits for its node.
@@ -355,6 +382,7 @@ pub async fn list_instances(
     })
     .await?;
     page.items = page.items.into_iter().map(shown).collect();
+    say_frozen(&st, scope, &mut page.items).await?;
     Ok(Json(page).into())
 }
 
@@ -406,6 +434,20 @@ pub(crate) async fn page(
     Ok((rows, next_page_token))
 }
 
+/// The key that the page token `token` of a list across projects names: the last one before the page,
+/// without its keyspace, as its name alone does not say its project ([`token_of`]).
+pub(crate) fn key_of_token(prefix: &Prefix, token: &str) -> Result<Key, ApiError> {
+    let keyspace = prefix.as_str().split('/').next().unwrap_or_default();
+    let key = Key::new(keyspace, token.split('/')).ok();
+    key.filter(|k| k.has_prefix(prefix))
+        .ok_or_else(|| invalid("invalid page_token"))
+}
+
+/// The page token to go on after `last` ([`key_of_token`]).
+pub(crate) fn token_of(last: &Key) -> Option<String> {
+    Some(last.as_str().split_once('/')?.1.to_owned())
+}
+
 pub async fn update_instance(
     State(st): State<AppState>,
     Extension(by): Extension<Authorized>,
@@ -414,9 +456,16 @@ pub async fn update_instance(
 ) -> Result<Show<InstanceView>, ApiError> {
     let scope = project_scope(&org, &project)?;
     let n = name("instance", &instance)?;
-    update_then(&st, &by, &scope, &n, body(b)?, async || {})
-        .await
-        .map(Into::into)
+    let Json(changed) = update_then(&st, &by, &scope, &n, body(b)?, async || {}).await?;
+    let mut changed = [shown(changed)];
+    // The change is made: a freeze that cannot be read now is no error of it. Then nothing is said of
+    // why the instance waits, as what is stored may be older than the freeze.
+    if let Err(e) = say_frozen(&st, &scope, &mut changed).await {
+        tracing::warn!(error = %e, "whether a changed instance waits under a freeze is not known");
+        changed[0].status.message = None;
+    }
+    let [changed] = changed;
+    Ok(Show(changed.into()))
 }
 
 /// [`update_instance`] of the instance `n` in `scope`, with `between` run in each attempt after its
@@ -437,9 +486,9 @@ async fn update_then(
         Ok(by.put(key, value, Precondition::Revision(rev)).await)
     };
     let read = |v| decode(st, v);
-    INSTANCES
-        .update_writing(st, (scope, n), upd, read, check, write)
-        .await
+    let show = |vm| read_as(st, scope, vm);
+    let at = INSTANCES.at(scope, n)?;
+    update_object(st, at, upd, (&by, show), read, check, write).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -776,6 +825,50 @@ mod tests {
             let left: serde_json::Value = serde_json::from_slice(&left.value).unwrap();
             assert_eq!(left["status"].get("owner"), None, "{left}");
             assert_eq!(left["status"]["size_bytes"], 7);
+        }
+        store.shutdown().await.unwrap();
+    }
+
+    /// What only the platform sets is compared at each attempt with the object as it is read for that
+    /// one: when a report came first, the status sent is not the object's any more.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_attempt_made_again_compares_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let scope = project_scope("acme", "web").unwrap();
+        let vm = Name::new("vm").unwrap();
+        let key = instance_key(&scope, &vm).unwrap();
+        let uid = Uuid::now_v7();
+        let instance = |phase: &str| {
+            let meta = json!({"name": "vm", "scope": scope, "uid": uid, "generation": 1});
+            let spec = json!({"vcpus": 1, "memory_mib": 64});
+            let status = json!({"phase": phase});
+            serde_json::to_vec(&json!({"metadata": meta, "spec": spec, "status": status})).unwrap()
+        };
+        let put = async |v| store.put(key.clone(), v, Precondition::None).await.unwrap();
+        for reported in ["running", "pending"] {
+            put(instance("pending")).await;
+            let body = json!({"labels": {"env": "dev"}, "status": {"phase": "pending"}});
+            let upd = serde_json::from_value(body).unwrap();
+            let tries = std::sync::atomic::AtomicUsize::new(0);
+            let by = let_in(&st, &scope).await.unwrap();
+            let r = update_then(&st, &by, &scope, &vm, upd, async || {
+                if tries.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
+                    put(instance(reported)).await;
+                }
+            })
+            .await;
+            let stored = store.get(&key).await.unwrap().unwrap().value;
+            if reported == "running" {
+                let Err(ApiError::InvalidArgument(said)) = r else {
+                    panic!("{r:?}");
+                };
+                assert!(said.starts_with("status.phase is not what"), "{said}");
+                assert_eq!((tries.into_inner(), stored), (1, instance(reported)));
+            } else {
+                assert_eq!((tries.into_inner(), r.unwrap().metadata.uid), (2, uid));
+            }
         }
         store.shutdown().await.unwrap();
     }

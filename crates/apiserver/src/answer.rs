@@ -13,6 +13,7 @@ use torngat_api::Object;
 use torngat_api::view::{List, Shown, View};
 
 use crate::ApiError;
+use crate::query::Takes;
 
 /// What a route's answer may hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +101,12 @@ impl<T: Answered> Answered for Result<T, ApiError> {
 /// it extracts.
 pub trait Answers<T> {
     const ANSWER: Answer;
+    /// The parameters of the query that it reads: of the first of its parts that reads one.
+    fn query() -> &'static [&'static str];
+    /// Whether the type that it reads its query as refuses every other parameter itself.
+    fn refuses_others() -> bool;
+    /// The type of what it answers, by its full path.
+    fn output() -> &'static str;
 }
 
 /// Without an extractor.
@@ -109,6 +116,15 @@ where
     Fut: Future<Output: Answered>,
 {
     const ANSWER: Answer = Fut::Output::ANSWER;
+    fn query() -> &'static [&'static str] {
+        &[]
+    }
+    fn refuses_others() -> bool {
+        false
+    }
+    fn output() -> &'static str {
+        std::any::type_name::<Fut::Output>()
+    }
 }
 
 macro_rules! answers {
@@ -117,8 +133,19 @@ macro_rules! answers {
         where
             F: FnOnce($($t),+) -> Fut,
             Fut: Future<Output: Answered>,
+            $($t: Takes),+
         {
             const ANSWER: Answer = Fut::Output::ANSWER;
+            fn query() -> &'static [&'static str] {
+                let each = [$($t::parameters()),+];
+                each.into_iter().find(|names| !names.is_empty()).unwrap_or_default()
+            }
+            fn refuses_others() -> bool {
+                [$($t::refuses_others()),+].contains(&true)
+            }
+            fn output() -> &'static str {
+                std::any::type_name::<Fut::Output>()
+            }
         }
     };
 }

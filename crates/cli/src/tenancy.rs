@@ -102,11 +102,11 @@ pub(crate) enum OrgCmd {
 /// `ORG/PROJECT`.
 #[derive(Debug, Clone)]
 pub(crate) struct ProjectName {
-    org: Name,
-    project: Name,
+    pub(crate) org: Name,
+    pub(crate) project: Name,
 }
 
-fn parse_project(s: &str) -> Result<ProjectName, &'static str> {
+pub(crate) fn parse_project(s: &str) -> Result<ProjectName, &'static str> {
     let (org, project) = org_and_project(s).ok_or("ORG/PROJECT, with valid names")?;
     Ok(ProjectName { org, project })
 }
