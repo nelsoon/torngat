@@ -657,6 +657,11 @@ impl Watch {
         if self.confirm().await.is_err() {
             return Now::NoLeader(self.without_leader());
         }
+        // Since when it leads first, then who leads, from a later read of the metrics: not to be
+        // merged into one. The watch notes the leadership too, so what is noted here can be older
+        // than what it has just noted: a lead already lost can be noted again as one that begins
+        // now. The later read then names another leader or none; without it, this would be a lead
+        // of no time, on which a long-time leader answers `left` ([`decide`]).
         self.see_leadership();
         let store = &self.wired.store;
         let led = *self.led.lock().unwrap_or_else(PoisonError::into_inner);
@@ -856,22 +861,37 @@ impl std::error::Error for Held {}
 /// after the replica saw it in it (`votes`: as a voter; otherwise: as a voter or a learner;
 /// [`Seen`]) ([`Evidence::Records`]).
 fn confirms(w: &Watch, id: NodeId, votes: bool) -> Option<Evidence> {
+    confirms_around(w, id, votes, || ())
+}
+
+/// [`confirms`], with `between` run between its two reads of the membership (tests).
+fn confirms_around(w: &Watch, id: NodeId, votes: bool, between: impl FnOnce()) -> Option<Evidence> {
     if id == w.wired.store.id() && w.refused.load(std::sync::atomic::Ordering::SeqCst) {
         return Some(Evidence::Refused);
     }
     if w.ended(id) {
         return Some(Evidence::Records);
     }
+    // What was seen first, then the membership now: all that was seen came from earlier reads of
+    // the same Raft's metrics, whose committed membership only moves forward, so a member seen and
+    // not in this later read has left. The other way round, the watch can note a member as seen
+    // after the membership was read without it (just added, or the metrics of a store just opened,
+    // empty until Raft first reports), and a member that came in is taken for one that left (#139).
+    let was_in = {
+        let seen = w.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        if votes { &seen.voters } else { &seen.members }.contains(&id)
+    };
+    between();
     let committed = w.committed();
     w.see_membership(&committed);
-    let (voters, members) = committed;
-    let seen = w.seen.lock().unwrap_or_else(PoisonError::into_inner);
-    let out = if votes {
-        seen.voters.contains(&id) && !voters.contains(&id)
-    } else {
-        seen.members.contains(&id) && !members.contains(&id)
-    };
-    out.then_some(Evidence::Records)
+    (was_in && is_out(id, votes, &committed)).then_some(Evidence::Records)
+}
+
+/// Whether member `id` is out of the committed membership `(voters, members)`: not a voter when
+/// `votes`, else neither a voter nor a learner. Nobody is out of an empty one: it is no membership
+/// but the lack of one (a store whose Raft has not reported yet).
+fn is_out(id: NodeId, votes: bool, (voters, members): &(Vec<NodeId>, Vec<NodeId>)) -> bool {
+    !members.is_empty() && !if votes { voters } else { members }.contains(&id)
 }
 
 /// How a controller that answers `left` writes its node's leave first.

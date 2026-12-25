@@ -15,7 +15,9 @@
 //!   empties the directory only with it, or with no copy at all (the program never ran there) and
 //!   no store; the copy goes last, so that a wipe cut short is finished by the next one. Once
 //!   recorded, the evidence is never taken back: each kind is a fact no later state undoes, but
-//!   for a standby re-added under the same id (`meeting::Seen`).
+//!   for a standby re-added under the same id (`meeting::Seen`), and for a `records` written by an
+//!   earlier version, whose guard read the membership before what it had seen (#139): that one can
+//!   be false, cannot be told from a true one, and stays until the membership ends or is reset.
 //! - **One update at a time** in the process ([`UPDATE`]): each reads the copy, changes it and
 //!   writes it whole under one lock, so that two never lose each other's change.
 //!
