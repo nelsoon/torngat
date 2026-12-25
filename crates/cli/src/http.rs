@@ -22,9 +22,9 @@
 //! makes one more round. A controller that does not lead sends the
 //! administrator to the leader with a `307`: followed at most [`MAX_REDIRECTS`] times (past them,
 //! nothing was done: the next address), only to `https://` at an IP address and the same path
-//! and query, under the same checks as any address (the cluster CA, `api.torngat`, the same key
-//! proved again). A request with a token is never sent on after a `307`, and one that can
-//! be repeated goes to the next address also when its connection ends before an answer: a
+//! and query, under the same checks as any address of its side (the cluster CA, the side's name,
+//! the same key proved again). A request with a token is never sent on after a `307`, and one that
+//! can be repeated goes to the next address also when its connection ends before an answer: a
 //! controller that does not lead refuses a token without reading the request.
 
 use std::path::Path;
@@ -90,6 +90,7 @@ fn neither(first: ApiError, second: ApiError) -> ApiError {
         } else {
             format!("{first}; {second}")
         },
+        settled: false,
     }
 }
 
@@ -725,12 +726,37 @@ impl Client {
         within: Duration,
         token: Option<&Secret>,
     ) -> Result<Answer, ApiError> {
-        match self.round(method, path, body, within, token).await {
+        self.rounds_at(self.of(path), method, path, body, within, token)
+            .await
+    }
+
+    /// The addresses of the side that has `path`.
+    fn of(&self, path: &str) -> &[Api] {
+        match Side::of(path) {
+            Side::Customers => &self.customers,
+            Side::Operators => &self.operators,
+        }
+    }
+
+    /// Sends a request; the 2xx answer, begun `within` that time, or the error. To each address of
+    /// `apis`, one side's, in turn while nothing was done at one, following its redirects to the
+    /// leader; one more round, after `Retry-After` (at most [`MAX_RETRY_WAIT`]), when nothing was
+    /// done anywhere and a controller said to come back (see the module's documentation).
+    async fn rounds_at(
+        &self,
+        apis: &[Api],
+        method: &Method,
+        path: &str,
+        body: Option<&Bytes>,
+        within: Duration,
+        token: Option<&Secret>,
+    ) -> Result<Answer, ApiError> {
+        let round = || self.round_at(apis, method, path, body, within, token);
+        match round().await {
             Err((_, Some(wait))) => tokio::time::sleep(wait.min(MAX_RETRY_WAIT)).await,
             answer => return answer.map_err(|(e, _)| e),
         }
-        let answer = self.round(method, path, body, within, token).await;
-        answer.map_err(|(e, _)| e)
+        round().await.map_err(|(e, _)| e)
     }
 
     /// One round of [`Client::rounds`]. With the error, how long to wait before the next one, when
@@ -743,13 +769,27 @@ impl Client {
         within: Duration,
         token: Option<&Secret>,
     ) -> Result<Answer, (ApiError, Option<Duration>)> {
+        self.round_at(self.of(path), method, path, body, within, token)
+            .await
+    }
+
+    /// [`Client::round`] of `apis`, one side's addresses.
+    async fn round_at(
+        &self,
+        apis: &[Api],
+        method: &Method,
+        path: &str,
+        body: Option<&Bytes>,
+        within: Duration,
+        token: Option<&Secret>,
+    ) -> Result<Answer, (ApiError, Option<Duration>)> {
         // Any `503` to one that can be repeated is passed over.
         let read = can_repeat(method, path);
         let mut failed = Vec::new();
         // The longest `Retry-After` heard, and whether every failure was one where nothing was done.
         let mut wait: Option<Duration> = None;
         let mut nothing_done = true;
-        for api in &self.apis {
+        for api in apis {
             match self.follow(api, method, path, body, within, token).await {
                 Ok(answer) => return Ok(answer),
                 Err(Failed::NothingDone(e)) => failed.push(e),
@@ -864,11 +904,15 @@ impl Client {
             }
             if answer.status != 307 {
                 let (status, after) = (answer.status, answer.retry_after());
-                let (text, named) = match answer.bytes().await {
-                    Ok(body) => (error_text(status, &body), names_reason(&body)),
+                let (text, named, nothing_done) = match answer.bytes().await {
+                    Ok(body) => (
+                        error_text(status, &body),
+                        names_reason(&body),
+                        says_nothing_done(&body),
+                    ),
                     // A controller that does not lead may close before its refusal is read whole:
                     // the status says enough for a read to go on.
-                    Err(e) if can_repeat(method, path) => (format!("{status}: {e}"), false),
+                    Err(e) if can_repeat(method, path) => (format!("{status}: {e}"), false, false),
                     Err(e) => return Err(Failed::Sent(e)),
                 };
                 let mut e = ApiError {
@@ -878,7 +922,7 @@ impl Client {
                 };
                 return Err(match (status, after) {
                     (503 | 429, Some(after)) => Failed::ComeBack(e, after),
-                    (503, None) if !can_repeat(method, path) => {
+                    (503, None) if !can_repeat(method, path) && !nothing_done => {
                         e.text.push_str(UNKNOWN_OUTCOME);
                         Failed::Sent(e)
                     }
@@ -988,6 +1032,11 @@ const METHODS: [Method; 6] = [
     Method::DELETE,
 ];
 
+/// Whether `method` only reads.
+fn is_read(method: &Method) -> bool {
+    *method == Method::GET || *method == Method::HEAD
+}
+
 /// Whether the request does no harm when it is made twice: any `503` to it is passed over to the
 /// next address. A read; a sign-in handed in for a session (one whose answer was lost is nobody's,
 /// and ends by itself); and the end of a session.
@@ -996,7 +1045,7 @@ fn can_repeat(method: &Method, path: &str) -> bool {
     match path[..] {
         ["", "v1", "orgs", _, "sessions"] if *method == Method::POST => true,
         ["", "v1", "orgs", _, "sessions", "current"] if *method == Method::DELETE => true,
-        _ => *method == Method::GET || *method == Method::HEAD,
+        _ => is_read(method),
     }
 }
 
@@ -1135,6 +1184,52 @@ pub fn error_text(http_status: u16, body: &[u8]) -> String {
         Some(m) => format!("{status}: {m}{}", what_would_do(m, &e["details"][0])),
         None => format!("{status}: unexpected answer"),
     }
+}
+
+/// What a refusal for want of a permission adds to its message: the roles that would do, those that
+/// the organization made itself apart; nothing when a deny rule refuses, which the message names.
+/// Where the message says more than the lack itself, a role was given, made or widened by who does
+/// not hold all of it, and one of those roles would not do.
+fn what_would_do(message: &str, detail: &Value) -> String {
+    let text = |field: &str| detail[field].as_str().unwrap_or_default();
+    let (permission, on) = (text("permission"), text("resource"));
+    let by_rule = detail["decided_by"]
+        .as_array()
+        .is_some_and(|r| !r.is_empty());
+    if permission.is_empty() || by_rule {
+        return String::new();
+    }
+    if message != format!("{permission} is not granted on {on}") {
+        return if message.starts_with("the role ") {
+            format!(". Ask somebody who holds all of that role on {on} to give it")
+        } else {
+            format!(". Ask somebody who holds {permission} on {on} to do it")
+        };
+    }
+    let named = |field: &str| {
+        let names = detail[field].as_array().into_iter().flatten();
+        names.filter_map(Value::as_str).collect::<Vec<_>>()
+    };
+    let (roles, own) = (named("roles"), named("custom_roles"));
+    let mut would_do = String::new();
+    if !roles.is_empty() {
+        would_do = format!(
+            ". One of these roles on {on} would do: {}",
+            roles.join(", ")
+        );
+    }
+    if !own.is_empty() {
+        let more = if detail["more_roles"] == true {
+            ", and more"
+        } else {
+            ""
+        };
+        would_do += &format!(
+            ". Of your organization's own roles, one of these would do: {}{more}",
+            own.join(", ")
+        );
+    }
+    would_do
 }
 
 /// Whether an API error body names a reason (AIP-193, `ErrorInfo`).
@@ -1487,6 +1582,7 @@ mod tests {
         let failed = |status, text: &str| ApiError {
             status,
             text: text.into(),
+            settled: false,
         };
         for (first, second, status) in [
             (404, 0, 404),

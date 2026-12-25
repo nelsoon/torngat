@@ -99,7 +99,10 @@ no option to skip the check.
   **not in this version**. A session keeps the API's addresses and the CA certificate it was made with: they are used when neither
   `--api` nor `TORNGAT_API`, or neither `--ca-file` nor `TORNGAT_CA_FILE`, is given. `torngat whoami` says who the API takes you for (with a key, give
   `--organization`; this version's API does not answer it yet), and `torngat logout` ends a session and removes it.
-- `--project ORG/PROJECT` (`TORNGAT_PROJECT`): for volumes, instances, and the images and networks of a project.
+- `--project ORG/PROJECT` (`TORNGAT_PROJECT`): for volumes, instances, and the images and networks of a project. A delete
+  (`access revoke` and `tag detach` too) in the project of the variable first prints on standard error what goes, whole:
+  `deleting orgs/acme/projects/web/networks/lan (project of TORNGAT_PROJECT)`. A delete that loses data wants the
+  project typed: `volume delete`, `instance delete` and `image delete` do not take the variable, give `--project`.
 - `-o table|json`: lists are tables by default. `get` (also `show`) always prints JSON. With `-o json`, a list is a JSON array.
 
 Errors go to standard error as `error: <status>: <message>`, with exit code 1. Failures with no HTTP status (the API is

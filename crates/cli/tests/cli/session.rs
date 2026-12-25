@@ -28,6 +28,8 @@ const EXCHANGE: &str = "POST /v1/orgs/acme/sessions";
 const END: &str = "DELETE /v1/orgs/acme/sessions/current";
 /// What the API answers to anything but `whoami`.
 const OBJECT: &str = r#"{"metadata": {"etag": "1"}, "spec": {}}"#;
+/// A command of two requests: it reads the object, then changes it on the etag read.
+const READ_THEN_CHANGE: [&str; 3] = ["provider", "enable", "acme/web"];
 /// The status of an answer that is never sent.
 const HELD: StatusCode = StatusCode::IM_A_TEAPOT;
 /// The organization has as many sessions as it can: with that reason and no `Retry-After`.
@@ -746,9 +748,8 @@ async fn a_session_lasts_as_long_as_the_api_said_whatever_the_clock_says() {
     let id = s.renews();
     s.state().takes.insert(id, ahead(-3600));
     s.state().lasts = Some(3600);
-    let update = ["project", "update", "acme/web", "--display-name", "Web"];
     for requests in [3, 2] {
-        let o = s.run(&update).await;
+        let o = s.run(&READ_THEN_CHANGE).await;
         assert_eq!(o.code, 0, "{}", o.stderr);
         let sent = s.sent();
         assert_eq!(sent.len(), requests);
@@ -1148,8 +1149,7 @@ async fn a_command_whose_session_lasts_does_not_wait_for_the_next_one() {
     s.renews();
     s.state().not_yet = [(0, None)].into();
     let begun = std::time::Instant::now();
-    let update = ["project", "update", "acme/web", "--display-name", "Web"];
-    let o = s.run(&update).await;
+    let o = s.run(&READ_THEN_CHANGE).await;
     assert_eq!((o.code, o.stderr.as_str()), (0, ""));
     assert!(begun.elapsed().as_secs() < 20, "{:?}", begun.elapsed());
     let sent = s.sent();
@@ -1158,7 +1158,7 @@ async fn a_command_whose_session_lasts_does_not_wait_for_the_next_one() {
     // Nor for another command that renews it.
     let lock = std::fs::File::create(s.path("acme.lock")).unwrap();
     lock.lock().unwrap();
-    let o = s.run(&update).await;
+    let o = s.run(&READ_THEN_CHANGE).await;
     assert_eq!((o.code, o.stderr.as_str()), (0, ""));
     assert_eq!((s.sent().len(), s.state().forms.len()), (2, 1));
 }
@@ -1167,12 +1167,11 @@ async fn a_command_whose_session_lasts_does_not_wait_for_the_next_one() {
 /// was asked, and once the API was.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_that_cannot_be_written_is_used_by_its_command() {
-    let update = ["project", "update", "acme/web", "--display-name", "Web"];
     let s = Signed::new(30).await;
     s.renews();
     let full = s.path("acme.new");
     std::fs::create_dir(&full).unwrap();
-    let o = s.run(&update).await;
+    let o = s.run(&READ_THEN_CHANGE).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
     assert_eq!(
         o.stderr.matches("is not renewed").count(),
@@ -1204,7 +1203,7 @@ async fn a_session_that_cannot_be_written_is_used_by_its_command() {
                 std::fs::create_dir(&full).unwrap();
                 s.state().hold = false;
             };
-            let (o, ()) = tokio::join!(s.run(&update), fills);
+            let (o, ()) = tokio::join!(s.run(&READ_THEN_CHANGE), fills);
             assert_eq!(o.code, 0, "{}", o.stderr);
             assert_eq!(s.kept()["token"], old["token"]);
             assert_eq!(s.state().forms.len(), 1);
