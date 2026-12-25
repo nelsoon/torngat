@@ -109,16 +109,23 @@ impl torngat_seam::channel::consoles::Consoles for Consoles {
     }
 }
 
-/// Finished uploads read at once for one node; one more waits for its turn. Of the 8 places of
-/// each program that keeps them, so that one slow node leaves the others most.
+/// Finished uploads read at once for one node from one program; one more waits for its turn. Of
+/// the 8 places of each program that keeps them, so that one slow node leaves the others most.
 pub const NODE_READS: usize = 2;
 
 /// The programs that keep finished uploads, by whose images they are, and what nodes read of
 /// them. Cheap to clone: clones share the reads under way.
 #[derive(Debug, Clone)]
 pub struct FinishedUploads {
-    customers: Reader,
-    operators: Option<Reader>,
+    customers: Keeper,
+    operators: Option<Keeper>,
+}
+
+/// One program that keeps uploads. Its reads are apart from the other program's: one that stalls
+/// takes no turn of the other's images.
+#[derive(Debug, Clone)]
+struct Keeper {
+    reader: Reader,
     reads: Arc<Mutex<Reads>>,
 }
 
@@ -135,19 +142,22 @@ impl FinishedUploads {
     /// `customers`: the customers' program's, the projects' images. `operators`: the operators'
     /// program's, the platform's images; `None` while no such program keeps them.
     pub fn new(customers: Reader, operators: Option<Reader>) -> Self {
-        Self {
-            customers,
-            operators,
+        let keeper = |reader| Keeper {
+            reader,
             reads: Arc::default(),
+        };
+        Self {
+            customers: keeper(customers),
+            operators: operators.map(keeper),
         }
     }
 
     /// Reads for the node `node` (its id) the finished upload of `image`, whose record is in
     /// `scope`, from `offset`; nothing over `most` bytes (the operator's bound). A platform image
-    /// is never asked of the customers' program. Whether the node may read it is checked before
-    /// (`images::may_read_upload`: only the node that imports it), so a newer read of an image
-    /// ends the older. At most [`NODE_READS`] of a node are served at once; one more waits, as a
-    /// node imports all its images at once.
+    /// is never asked of the customers' program. Whether the node may read it is checked before,
+    /// once (`images::may_read_upload`: only the node that imports it), so a newer read of an
+    /// image ends the older. At most [`NODE_READS`] of a node are served at once by each program;
+    /// one more waits, as a node imports all its images at once.
     pub fn read(
         &self,
         node: Uuid,
@@ -156,7 +166,7 @@ impl FinishedUploads {
         offset: u64,
         most: u64,
     ) -> Result<Reading, ReadError> {
-        let reader = match scope {
+        let keeper = match scope {
             Scope::Project { .. } => &self.customers,
             Scope::Platform | Scope::Organization { .. } => {
                 self.operators.as_ref().ok_or(ReadError::NotThere)?
@@ -169,13 +179,15 @@ impl FinishedUploads {
             size: finished.flatten().ok_or(ReadError::NotThere)?,
             checksum: image.spec.source.checksum.clone(),
         };
-        let mut reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut reads = keeper.reads.lock().unwrap_or_else(PoisonError::into_inner);
         reads.images.retain(|_, read| !read.is_finished());
         // A turn nobody holds or waits for is this map's alone.
         reads.nodes.retain(|_, turn| Arc::strong_count(turn) > 1);
         let turn = reads.nodes.entry(node);
         let turn = turn.or_insert_with(|| Arc::new(Semaphore::new(NODE_READS)));
-        let reading = reader.read_in_turn(upload, offset, most, turn.clone())?;
+        let reading = keeper
+            .reader
+            .read_in_turn(upload, offset, most, turn.clone())?;
         if let Some(older) = reads.images.insert(uid, reading.ender()) {
             older.abort();
         }

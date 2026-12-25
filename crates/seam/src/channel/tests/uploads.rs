@@ -360,8 +360,8 @@ async fn hold(reader: &Reader, upload: &Recorded, reads: usize) -> Vec<Reading> 
     held
 }
 
-/// E16a: a ninth stream waits for a place and is not refused; one that waited too long is. Reads
-/// under way or waiting are bounded.
+/// E16a: a ninth stream waits for a place and is not refused; one that waited too long is. The
+/// reader asks for at most [`MAX_READS`] at once: one more waits too, without asking.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_ninth_upload_stream_waits_for_a_place() {
     let data = bytes(8);
@@ -378,13 +378,22 @@ async fn a_ninth_upload_stream_waits_for_a_place() {
     drop(held.pop());
     assert!(all(ninth).await.unwrap() == data);
 
-    let waiting: Vec<_> = (held.len()..MAX_READS)
-        .map_while(|_| first.read(kept.recorded.clone(), 0, u64::MAX).ok())
-        .collect();
-    assert!(held.len() + waiting.len() >= MAX_READS - 1);
-    let over = first.read(kept.recorded.clone(), 0, u64::MAX);
-    assert_eq!(over.unwrap_err(), ReadError::Busy);
+    held.extend(hold(&first, &kept.recorded, 1).await);
+    // Asked, it would have no answer (the server takes no more calls) and end as broken.
+    let timing = uploads::Timing {
+        silent_after: Duration::from_millis(300),
+        ask_for: Duration::from_millis(600),
+        ..quick()
+    };
+    let full = reader(&dir, timing);
+    let read = || full.read(kept.recorded.clone(), 0, u64::MAX).unwrap();
+    let waiting: Vec<_> = (0..MAX_READS).map(|_| read()).collect();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut over = read();
+    let waits = timeout(Duration::from_secs(3), over.next()).await;
+    assert!(waits.is_err(), "it did not wait");
     drop((waiting, held));
+    assert!(all(over).await.unwrap() == data);
     running.stop().await;
 
     let timing = uploads::Timing {
@@ -467,13 +476,37 @@ async fn a_read_given_up_has_no_place() {
         ..quick()
     };
     let reader = reader(&dir, timing);
-    let read = || reader.read(kept.recorded.clone(), 0, u64::MAX);
+    let read = || reader.read(kept.recorded.clone(), 0, u64::MAX).unwrap();
     let began = Instant::now();
-    let _held: Vec<_> = (0..MAX_READS).map(|_| read().unwrap()).collect();
-    assert_eq!(read().unwrap_err(), ReadError::Busy);
-    while read().is_err() {
-        assert!(began.elapsed() < Duration::from_secs(5), "still held");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert!(began.elapsed() >= timing.node_within);
+    let _held: Vec<_> = (0..MAX_READS).map(|_| read()).collect();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut next = read();
+    let first = timeout(Duration::from_secs(5), next.next()).await;
+    assert!(first.expect("still held").unwrap().is_ok());
+    assert!(began.elapsed() >= timing.node_within, "not held at all");
+}
+
+/// The wait for a turn has no limit, unlike the one for a place: a node's last image is read
+/// however long the ones before it took.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_turn_that_comes_after_the_wait_for_a_place_is_still_used() {
+    let kept = Kept::new(b"abc").await;
+    let dir = ChannelDir::default();
+    let server = uploads::Server::new(kept.uploads.clone());
+    let _running = serve_uploads(server, dir.bind(UPLOADS_SOCKET, None));
+    let timing = uploads::Timing {
+        place_within: Duration::from_millis(100),
+        ..quick()
+    };
+    let turn = Arc::new(tokio::sync::Semaphore::new(1));
+    let before = turn.clone().acquire_owned().await.unwrap();
+    let reader = reader(&dir, timing);
+    let read = reader.read_in_turn(kept.recorded.clone(), 0, u64::MAX, turn);
+    let mut read = read.unwrap();
+    // Past all that a read waits for a place.
+    let long = timing.place_within + uploads::MARGIN + Duration::from_secs(1);
+    let waits = timeout(long, read.next()).await;
+    assert!(waits.is_err(), "it did not wait: {waits:?}");
+    drop(before);
+    assert_eq!(all(read).await.unwrap(), b"abc");
 }

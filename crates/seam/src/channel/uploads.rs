@@ -33,8 +33,8 @@ use crate::wire::Wire;
 /// Files read at once by a server, over all its connections; one more waits for its place.
 pub const MAX_STREAMS: usize = 8;
 
-/// Reads at once of a reader, those that wait for a place included; one more is refused. Also the
-/// calls a server takes at once on a connection.
+/// Reads at once of a reader, those that wait for a place at the server included and those that
+/// wait for their turn not; one more waits. Also the calls a server takes at once on a connection.
 pub const MAX_READS: usize = 64;
 
 /// The flow-control window of one call: what a reader that is not read has of it in this
@@ -45,9 +45,9 @@ const WINDOW: u32 = 256 << 10;
 /// and fifth, and 5 minutes for the first).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Timing {
-    /// The wait for a place among [`MAX_STREAMS`], the reader's own turn included: under the 15
-    /// minutes without progress after which the controller fails an import, and long enough for
-    /// eight large images before it.
+    /// The wait for a place among [`MAX_STREAMS`], once the server is asked: long enough for eight
+    /// large images before it, and an end for a read that would never get one. The wait for a turn
+    /// before it has no limit.
     pub place_within: Duration,
     /// A chunk is taken within this, or the server ends the call: a node that takes none holds no
     /// place. (One that takes each just in time keeps its place: whoever reads for nodes bounds
@@ -75,7 +75,7 @@ pub const TIMING: Timing = Timing {
 };
 
 /// What the reader waits for a place beyond [`Timing::place_within`].
-const MARGIN: Duration = Duration::from_secs(5);
+pub(super) const MARGIN: Duration = Duration::from_secs(5);
 
 /// An API program's side: the finished uploads of its own directory.
 #[derive(Debug)]
@@ -255,6 +255,7 @@ pub enum ReadError {
     TooLarge,
     #[error("past the end of the upload")]
     Offset,
+    /// No place at the server within [`Timing::place_within`].
     #[error("too many uploads are read at once")]
     Busy,
     #[error("the upload is not there")]
@@ -308,8 +309,9 @@ impl Reader {
     /// bound). What comes is never past the record's size, whatever the server sends. A read from
     /// the beginning gives its last bytes only once the whole has the record's checksum; one from
     /// an offset cannot tell, and the node's own check is all there is. The read waits for a
-    /// permit of `turn` before it asks the server for a place, and keeps it until it ends: what
-    /// one node's reads share.
+    /// permit of `turn` (what one node's reads share), then to be one of [`MAX_READS`], before it
+    /// asks the server for a place, and keeps both until it ends. That wait has no limit: it ends
+    /// with the caller, or by [`Reading::ender`].
     pub fn read_in_turn(
         &self,
         upload: Recorded,
@@ -321,8 +323,6 @@ impl Reader {
             return Err(ReadError::TooLarge);
         }
         let left = upload.size.checked_sub(offset).ok_or(ReadError::Offset)?;
-        let place = self.reads.clone().try_acquire_owned();
-        let place = place.map_err(|_| ReadError::Busy)?;
         let (tx, rx) = mpsc::channel(1);
         let (says_why, why) = oneshot::channel();
         let mut run = Run {
@@ -335,7 +335,6 @@ impl Reader {
             waited: Duration::ZERO,
         };
         let task = tokio::spawn(async move {
-            let _place = place;
             let gone = run.tx.clone();
             let ended = tokio::select! {
                 e = run.whole(&turn) => e,
@@ -406,8 +405,8 @@ struct Run {
     digest: Option<Digest>,
     at: u64,
     tx: mpsc::Sender<Vec<u8>>,
-    /// Since the last new byte: the time without an answer, and the time waited for its turn and
-    /// for a place.
+    /// Since the last new byte: the time without an answer, and the time waited for
+    /// a place.
     idle: Duration,
     waited: Duration,
 }
@@ -420,19 +419,14 @@ enum Cut {
 }
 
 impl Run {
-    /// What is left of the wait for a turn and a place.
-    fn may_wait(&self) -> Duration {
-        (self.reader.timing.place_within + MARGIN).saturating_sub(self.waited)
-    }
-
-    /// Gives every byte once `turn` has a permit, asking again after each break until no new byte
-    /// came for [`Timing::ask_for`].
+    /// Gives every byte once `turn` has a permit and then the reader, asking again after each
+    /// break until no new byte came for [`Timing::ask_for`].
     async fn whole(&mut self, turn: &Semaphore) -> Result<(), ReadError> {
-        let began = Instant::now();
-        let Ok(Ok(_turn)) = tokio::time::timeout(self.may_wait(), turn.acquire()).await else {
-            return Err(ReadError::Busy);
+        // The turn first: a read that waits for it takes nothing from other nodes' reads.
+        let reads = self.reader.reads.clone();
+        let (Ok(_turn), Ok(_read)) = (turn.acquire().await, reads.acquire().await) else {
+            return Err(ReadError::Broken);
         };
-        self.waited += began.elapsed();
         let Timing {
             ask_every, ask_for, ..
         } = self.reader.timing;
@@ -480,7 +474,8 @@ impl Run {
         };
         // The opening comes once the server has a place for the call.
         let began = Instant::now();
-        let first = tokio::time::timeout(self.may_wait(), parts.message()).await;
+        let may_wait = (timing.place_within + MARGIN).saturating_sub(self.waited);
+        let first = tokio::time::timeout(may_wait, parts.message()).await;
         self.waited += began.elapsed();
         match first {
             Ok(Ok(Some(v1::FinishedPart {

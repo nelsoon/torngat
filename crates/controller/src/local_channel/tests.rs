@@ -302,3 +302,52 @@ async fn one_slow_node_leaves_places_for_the_others() {
     drop(held);
     assert!(whole(waiting.swap_remove(0)).await.unwrap() == data);
 }
+
+/// The images of a node that wait for their turn, more than a reader reads at once, keep no other
+/// node's from being read.
+#[tokio::test(flavor = "multi_thread")]
+async fn many_waiting_images_of_a_node_leave_another_node_served() {
+    let data = large();
+    let images: Vec<_> = (0..=NODE_READS).map(|_| image(&data)).collect();
+    let program = program(&images, &data).await;
+    let from = FinishedUploads::new(program.reader.clone(), None);
+    let read = |node, i: &Image| from.read(node_uid(node), &project(), i, 0, u64::MAX);
+    let (other, its) = images.split_first().unwrap();
+    let mut held = Vec::new();
+    for i in its {
+        let mut r = read("n1", i).unwrap();
+        r.next().await.unwrap().unwrap();
+        held.push(r);
+    }
+    let _waiting: Vec<_> = (0..uploads::MAX_READS)
+        .map(|_| read("n1", &image(b"not there")).unwrap())
+        .collect();
+    // Each waits by now for what it waits for.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(whole(read("n2", other).unwrap()).await.unwrap() == data);
+}
+
+/// The customers' program, stalling every read a node may have of it, or with an image of a
+/// platform image's id, keeps the node from none of the platform's.
+#[tokio::test(flavor = "multi_thread")]
+async fn stalled_project_images_leave_a_node_its_platform_images() {
+    let data = large();
+    let images: Vec<_> = (0..NODE_READS).map(|_| image(&data)).collect();
+    let customers = program(&images, &data).await;
+    let operators = program(&images[..1], &data).await;
+    let from = FinishedUploads::new(customers.reader.clone(), Some(operators.reader.clone()));
+    let read = |scope: &Scope, i: &Image| from.read(node_uid("n1"), scope, i, 0, u64::MAX);
+    let mut platform = read(&Scope::Platform, &images[0]).unwrap();
+    let mut got = platform.next().await.unwrap().unwrap();
+    let mut held = Vec::new();
+    for i in &images {
+        let mut r = read(&project(), i).unwrap();
+        r.next().await.unwrap().unwrap();
+        held.push(r);
+    }
+    // Under way, it is not ended by the project's image of its id.
+    got.extend(whole(platform).await.unwrap());
+    assert!(got == data);
+    let again = read(&Scope::Platform, &images[0]).unwrap();
+    assert!(whole(again).await.unwrap() == data);
+}
