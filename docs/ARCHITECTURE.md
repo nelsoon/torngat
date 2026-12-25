@@ -1278,15 +1278,16 @@ instance's link cleared (one transaction).
   (`status.keys_time`) unless the provider is left disabled; `ProviderKeys` holds keys for one generation only.
   `disabled` is changed by `POST .../{provider}:disable`, on whatever the provider is by then, and `:enable`, with the
   etag read; a `PATCH` that changes it is refused.
-- A person's session at the CLI (`crates/cli/src/session.rs`): a file with the ID
-  token, until when the API takes it (`whoami` says so), the refresh token and the fingerprint of the
+- A person's session at the CLI (`crates/cli/src/session.rs`): a file (format 2) with the token of a session that the
+  API made, until when it lasts, the `sub` of who signed in, the refresh token and the
   cluster's CA (another cluster's API gets nothing). `Client::fetch` reads the
-  file for each request, renews the token a minute before that time, or once in a command after a `401`, under a lock
-  on `<name>.lock`, and sends it with no client certificate. `issuer.rs` is the client for the provider's
+  file for each request and sends the session's token with no client certificate. A minute before the end, or once in a
+  command after a `401`, it renews under a lock on `<name>.lock`: a new ID token from the provider, handed to
+  `POST /v1/orgs/{org}/sessions` for a new session, and the old one is ended (`DELETE .../sessions/current`). `issuer.rs` is the client for the provider's
   documents and token endpoint: the system's certificate authorities or one given, and private addresses
   and any port too, unlike `crates/fetch`, of which it uses the TLS setup and roots.
   `torngat login` (`login.rs`) makes a session: discovery, the browser, a listener on loopback for its
-  answer, the code exchanged, the ID token checked by `torngat_oidc` and its nonce, `whoami`, the file.
+  answer, the code exchanged, the ID token checked by `torngat_oidc` and its nonce, the exchange for a session, the file.
 - The platform's identity providers, those that operators will sign in through (`/v1/platform/identityProviders`,
   on the operators' side only; `crates/apiserver/src/platform/identity_providers.rs`): the same records, rules and code, for
   another `Owner`, at `iam/platform/providers/<name>`, `iam/gone/platform/providers/<name>` and

@@ -8,6 +8,7 @@
 //! followed. No text of an answer is shown.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use http::header::{ACCEPT, CONTENT_TYPE, HOST};
@@ -25,7 +26,7 @@ use zeroize::Zeroizing;
 
 use crate::common::encode_to;
 use crate::http::dial;
-use crate::session::{Refresh, Secret, Session};
+use crate::session::{Secret, Session};
 
 /// For each request.
 const TIME: Duration = Duration::from_secs(20);
@@ -34,7 +35,7 @@ const MAX_ANSWER: usize = MAX_KEY_SET_BYTES;
 
 /// The answer of a token endpoint (RFC 6749, 5.1; OpenID Connect Core, 3.1.3.3 and 12.2):
 /// what is used of it.
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct Renewed {
     pub id_token: Option<Secret>,
     /// The one to use from now on, in place of the one sent.
@@ -44,8 +45,10 @@ pub struct Renewed {
 pub enum NotRenewed {
     /// The provider takes the refresh token no more.
     Refused,
-    /// Anything else: another try may work.
+    /// The refresh token was not used: another try may work.
     Failed(String),
+    /// The refresh token was sent, and it is not known what came of it: it may be used up.
+    Unknown(String),
 }
 
 fn failed(what: String) -> NotRenewed {
@@ -86,8 +89,12 @@ fn refusal(body: &[u8]) -> &'static str {
 }
 
 /// Asks the provider of `s` for a new token (RFC 6749, 6). `openid` is always among the scopes:
-/// some providers leave the ID token out without it.
-pub async fn renew(s: &Session, refresh: &Refresh) -> Result<Renewed, NotRenewed> {
+/// some providers leave the ID token out without it. Without an answer that says what came of it, the
+/// refresh token counts as used: there are providers that end the whole sign-in at its second use.
+pub async fn renew(s: &Session) -> Result<Renewed, NotRenewed> {
+    let Some(refresh) = &s.refresh else {
+        return Err(NotRenewed::Refused);
+    };
     let mut scopes = refresh.scopes.clone();
     if !scopes.iter().any(|s| s == "openid") {
         scopes.push("openid".into());
@@ -104,14 +111,25 @@ pub async fn renew(s: &Session, refresh: &Refresh) -> Result<Renewed, NotRenewed
     }
     let tls = tls(refresh.issuer_ca.as_deref()).map_err(failed)?;
     let answer = request(&tls, &refresh.token_endpoint, Some(form(&fields))).await;
-    let (status, body) = answer.map_err(failed)?;
+    let unknown = |what: &str| NotRenewed::Unknown(format!("the session was not renewed: {what}"));
+    let (status, body) = answer.map_err(|e| {
+        if e.sent {
+            unknown(e.why)
+        } else {
+            failed(e.why.into())
+        }
+    })?;
     if status != StatusCode::OK {
         return Err(match refusal(&body) {
             "invalid_grant" => NotRenewed::Refused,
-            _ => failed(answered(status)),
+            // Refused, or not taken in. Any other may be a gateway's, for an answer it lost.
+            _ if status.is_client_error() || status == StatusCode::SERVICE_UNAVAILABLE => {
+                failed(answered(status))
+            }
+            _ => unknown(&answered(status)),
         });
     }
-    let mut new: Renewed = serde_json::from_slice(&body).map_err(|_| failed(NO_TOKEN.into()))?;
+    let mut new: Renewed = serde_json::from_slice(&body).map_err(|_| unknown(NO_TOKEN))?;
     new.id_token = new.id_token.filter(|token| is_ours(s, token));
     Ok(new)
 }
@@ -123,15 +141,12 @@ fn answered(status: StatusCode) -> String {
 }
 
 /// Whether `token` says that it is a sign-in token of the session's provider, for its client and of
-/// the same person as the one it replaces (OpenID Connect Core, 12.2). It came from the provider
-/// itself, over TLS; the API checks the signature.
-fn is_ours(s: &Session, token: &Secret) -> bool {
+/// the person who signed in (OpenID Connect Core, 12.2). It came from the provider itself, over TLS;
+/// the API checks the signature.
+pub fn is_ours(s: &Session, token: &Secret) -> bool {
     let provider = record(&s.issuer, &s.client_id);
-    let Ok(old) = Unverified::parse(s.token.expose().as_bytes()) else {
-        return false;
-    };
     Unverified::parse(token.expose().as_bytes())
-        .is_ok_and(|new| new.vouched_by(&provider).is_ok() && new.same_subject(&old))
+        .is_ok_and(|new| new.vouched_by(&provider).is_ok() && new.is_of(&s.subject))
 }
 
 /// The provider as this client knows it, for the checks of a token. Which algorithms, groups and
@@ -169,6 +184,8 @@ struct Document {
 pub struct Tokens {
     pub id: Secret,
     pub refresh: Option<Secret>,
+    /// Who the ID token names (`sub`).
+    pub subject: String,
     /// What the provider calls the person.
     pub name: Option<String>,
 }
@@ -252,30 +269,32 @@ impl Issuer {
         let keys = get(&self.tls, &self.document.jwks_uri).await?;
         let keys = KeySet::parse(SOURCE, &keys)
             .map_err(|e| format!("the identity provider's keys cannot be used: {e}"))?;
-        let name = self
+        let (subject, name) = self
             .check(&id_token, &keys, nonce)
             .map_err(|e| format!("the identity provider's ID token is refused: {e}"))?;
         Ok(Tokens {
             id: id_token,
             refresh: given.refresh_token,
+            subject,
             name,
         })
     }
 
-    /// What the provider calls the person whom `token` is of, once it is checked.
+    /// Whom `token` is of (its `sub`), and what the provider calls that person, once it is checked.
     fn check(
         &self,
         token: &Secret,
         keys: &KeySet,
         nonce: &Secret,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<(String, Option<String>), String> {
         let record = record(&self.document.issuer, &self.client_id);
         let token = Unverified::parse(token.expose().as_bytes()).map_err(|e| e.to_string())?;
         let signed = token.verify(&record, keys).map_err(|e| e.to_string())?;
         let now = time::OffsetDateTime::now_utc();
-        signed.check(now).map_err(|e| e.to_string())?;
+        let person = signed.check(now).map_err(|e| e.to_string())?;
         if signed.has_nonce(nonce.expose()) {
-            Ok(signed.shown_name().map(str::to_owned))
+            let name = signed.shown_name().map(str::to_owned);
+            Ok((person.subject().to_owned(), name))
         } else {
             Err("it is of another sign-in".into())
         }
@@ -316,15 +335,15 @@ fn form(fields: &[(&str, &str)]) -> Zeroizing<String> {
 
 /// `url` as an `https://` address without credentials, in printable ASCII. A `#` would cut off what
 /// is added to it, and is not in any address of a provider (RFC 6749, 3.1 and 3.2).
-pub fn https(url: &str) -> Result<(Uri, Authority), String> {
+pub fn https(url: &str) -> Result<(Uri, Authority), &'static str> {
     let bad = "the identity provider's address is not an https:// one, without a user name or a #";
     if !url.bytes().all(|b| b.is_ascii_graphic() && b != b'#') {
-        return Err(bad.into());
+        return Err(bad);
     }
     let uri: Uri = url.parse().map_err(|_| bad)?;
     let authority = uri.authority().ok_or(bad)?.clone();
     if uri.scheme_str() != Some("https") || authority.as_str().contains('@') {
-        return Err(bad.into());
+        return Err(bad);
     }
     Ok((uri, authority))
 }
@@ -337,13 +356,41 @@ async fn get(tls: &Arc<rustls::ClientConfig>, url: &str) -> Result<Bytes, String
     }
 }
 
-/// The status and the body answered at `url`: to `form`, or to a GET without one. An error holds
-/// nothing of the address or the answer.
+/// Why there is no answer, with nothing of the address or of what was answered.
+struct Unanswered {
+    why: &'static str,
+    /// The request may have arrived.
+    sent: bool,
+}
+
+impl From<Unanswered> for String {
+    fn from(e: Unanswered) -> Self {
+        e.why.into()
+    }
+}
+
+/// The status and the body answered at `url`: to `form`, or to a GET without one.
 async fn request(
     tls: &Arc<rustls::ClientConfig>,
     url: &str,
     form: Option<Zeroizing<String>>,
-) -> Result<(StatusCode, Bytes), String> {
+) -> Result<(StatusCode, Bytes), Unanswered> {
+    let sent = AtomicBool::new(false);
+    exchange(tls, url, form, &sent)
+        .await
+        .map_err(|why| Unanswered {
+            why,
+            sent: sent.load(Ordering::Relaxed),
+        })
+}
+
+/// [`request`], which says in `sent` when the request begins to be sent.
+async fn exchange(
+    tls: &Arc<rustls::ClientConfig>,
+    url: &str,
+    form: Option<Zeroizing<String>>,
+    sent: &AtomicBool,
+) -> Result<(StatusCode, Bytes), &'static str> {
     let bad = "the identity provider's address cannot be used";
     let (uri, authority) = https(url)?;
     let host = authority.host();
@@ -372,6 +419,7 @@ async fn request(
             .await
             .map_err(unanswered)?;
         tokio::spawn(conn);
+        sent.store(true, Ordering::Relaxed);
         let answer = sender.send_request(request).await.map_err(unanswered)?;
         let status = answer.status();
         let body = Limited::new(answer.into_body(), MAX_ANSWER)
