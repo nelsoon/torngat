@@ -18,7 +18,8 @@ use crate::custom::{IMPLIES, Implies, imply};
 use crate::record::{Misread, exactly, written};
 use crate::{Condition, Format, Formula, Permission, Who};
 
-/// Longest record of a deny rule as stored, in bytes: every rule that a request can ask for fits.
+/// Longest record of a deny rule as stored, in bytes, its condition too. Every rule without one that a
+/// request can ask for fits; one with a condition may not, and is then not stored.
 pub const MAX_DENY_RULE_RECORD_LEN: usize = 8 * 1024;
 
 /// Why what is stored of a deny rule is not read. For the log: it repeats nothing of what is stored.

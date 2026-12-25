@@ -702,6 +702,45 @@ fn a_rule_whose_condition_has_no_answer_is_not_passed_over() {
     assert_eq!((got, asked), (Ok(Outcome::Allow { by: By::AdminKey }), 0));
 }
 
+/// What someone lacks in any case is told, also when a rule without an answer comes before it: they
+/// would be told to try again for nothing.
+#[test]
+fn a_certain_lack_is_told_before_a_missing_answer() {
+    let (catalogue, acme) = (Catalogue::predefined(), org("acme"));
+    let mut record = rule("cond", on_acme(), &[users()], &[])
+        .rule
+        .unwrap()
+        .record()
+        .clone();
+    record.condition = Some(condition("true"));
+    let mut w = with(vec![StoredDenyRule::decode(
+        "cond",
+        &record.encode().unwrap(),
+    )]);
+    w.grant(130, &acme, "editor", principal(CORP, "bob"));
+    let bob = user("bob", Groups::Stated(Vec::new()));
+    let facts = w.facts(&acme);
+    let lacks = |p: &[Permission]| {
+        first_lacking(
+            &catalogue,
+            &facts,
+            &bob,
+            &p.iter().copied().collect(),
+            scope(&acme),
+        )
+    };
+    // The order in which they are asked.
+    let never = Permission::IamRoleBindingsCreate;
+    assert!(WRITE < never);
+    assert_eq!(lacks(&[WRITE, never]), Ok(Some(never)));
+    assert_eq!(lacks(&[READ, WRITE]), Err(Undecided::NoAnswer));
+    let give = may_give(&catalogue, &facts, &bob, &role("admin"), scope(&acme));
+    assert!(
+        matches!(give, Ok(Give::NotHeld(Some(p))) if p != WRITE),
+        "{give:?}"
+    );
+}
+
 /// A rule holds back giving a role as a missing permission does: nobody lets someone else in with
 /// what they are refused themselves. The refusal of that permission says which rule it was.
 #[test]

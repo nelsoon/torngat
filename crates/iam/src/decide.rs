@@ -342,6 +342,7 @@ pub(crate) fn first_lacking_implied(
     imply(&mut permissions, implies);
     // Once for all of them: a user can be in many groups.
     let rules = &rules_about(facts, who, scope);
+    let mut is_open = false;
     for permission in permissions {
         let question = Question {
             catalogue,
@@ -352,9 +353,16 @@ pub(crate) fn first_lacking_implied(
             rules,
             for_giving: true,
         };
-        if let Outcome::Deny { .. } = STEPS.decide(&question)? {
-            return Ok(Some(permission));
+        match STEPS.decide(&question) {
+            Ok(Outcome::Allow { .. }) => {}
+            Ok(Outcome::Deny { .. }) => return Ok(Some(permission)),
+            // One of the others may be lacking whatever the answer is.
+            Err(Undecided::NoAnswer) => is_open = true,
+            Err(e) => return Err(e),
         }
+    }
+    if is_open {
+        return Err(Undecided::NoAnswer);
     }
     Ok(None)
 }

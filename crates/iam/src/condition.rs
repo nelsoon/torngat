@@ -1,5 +1,6 @@
-//! The condition of a role binding, as it is stored: a formula that the binding needs to be true to
-//! give its role (#559; owner's decision Q727 b). Nothing here runs one: whoever makes a decision asks
+//! The condition of a role binding or a deny rule, as it is stored: a formula that a binding needs to be
+//! true to give its role (#559; owner's decision Q727 b), and that a rule needs to be false not to refuse
+//! (#560). Nothing here runs one: whoever makes a decision asks
 //! the formulas that [`crate::formulas_asked`] names of the program that does, and puts its answers
 //! into [`crate::Facts::answers`].
 
@@ -61,7 +62,7 @@ pub struct NamedValue {
     pub uid: Uuid,
 }
 
-/// The condition of a role binding.
+/// The condition of a role binding or a deny rule.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Condition {

@@ -1372,6 +1372,27 @@ fn a_role_is_not_given_by_who_holds_it_under_a_condition() {
     compared.end(539_448, 25_801);
 }
 
+/// Q759 a: the condition of a rule counts as it is, where the role is given: one that is false takes
+/// nothing from what they give, one that is true does what a rule without does.
+#[test]
+fn a_role_is_given_as_the_condition_of_a_rule_says() {
+    let rules = rules(
+        &[Acme, Web],
+        &[Whom::All, STAFF, ACME_S_APP],
+        &[None, Some(ANN)],
+    );
+    let mut compared = Compared::default();
+    for asked in [Acme, Web] {
+        let with = |when| rules.iter().map(move |r| Rule { when, ..*r });
+        let cases = WHENS.into_iter().flat_map(with).map(|r| Case {
+            rules: vec![r],
+            ..Case::new(asked, everybody())
+        });
+        ask_giving(asked, RULED.callers, cases, &mut compared);
+    }
+    compared.end(25_872, 6_227);
+}
+
 /// Asks in each of these cases, about `asked`, of each caller whether they may give each role there.
 fn ask_giving(
     asked: Place,
@@ -1395,13 +1416,18 @@ fn ask_giving(
             case.caller = *caller;
             let who = caller.who();
             for (called, permissions) in &roles {
-                let mut holds = |p: &Permission| {
+                let (mut lacks, mut is_open) = (Vec::new(), false);
+                for p in permissions {
                     case.permission = *p;
-                    case.expected()
-                };
-                let lacks: Vec<_> = permissions.iter().filter(|p| !holds(p)).collect();
+                    if case.is_open() {
+                        is_open = true;
+                    } else if !case.expected() {
+                        lacks.push(p);
+                    }
+                }
                 let of_this_side = !permissions.is_empty();
-                let expected = of_this_side && lacks.is_empty();
+                // What is lacking in any case is told, before that an answer is missing.
+                let expected = of_this_side && lacks.is_empty() && !is_open;
                 let got = may_give(&catalogue, &facts, &who, &role(called), scope(&node));
                 // No role of the other side is given, not by the key either.
                 let agrees = match &got {
@@ -1409,6 +1435,7 @@ fn ask_giving(
                     Ok(Give::NoSuchRole) => !of_this_side,
                     Ok(Give::NotHeld(Some(p))) => lacks.contains(&p) && !case.stops(),
                     Err(Undecided::UnreadableDenyRule) => of_this_side && case.stops(),
+                    Err(Undecided::NoAnswer) => is_open && lacks.is_empty() && !case.stops(),
                     _ => false,
                 };
                 compared.one(case.size(), agrees, expected, || {
