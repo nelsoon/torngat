@@ -2774,6 +2774,7 @@ mod tests {
                     principal,
                     checked: None,
                     vouched: None,
+                    session: None,
                 };
                 let on = On::Node(Scope::Organization {
                     org: torngat_api::Name::new(org).unwrap(),
