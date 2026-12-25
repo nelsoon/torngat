@@ -1296,12 +1296,12 @@ async fn keep_certificate_renewed(mut client: ControlClient<Channel>, cfg: Agent
 /// avoid repeating itself.
 type Reported = BTreeMap<Uuid, (String, u64, String)>;
 
-/// The instances the last pass left running and that are to run ([`reconcile`]).
+/// The instances the last pass left running, or waiting to be started again ([`reconcile`]).
 type Runs = BTreeMap<Uuid, Run>;
 
 #[derive(Debug, Clone, Copy)]
 pub struct Run {
-    /// When this session started it, or found it running.
+    /// When this agent started it, or found it running.
     since: tokio::time::Instant,
     /// How long after `since` it is not started again if it ends. Doubled at each end that is
     /// soon after a start ([`backoff::after_failure`]).
@@ -1431,6 +1431,9 @@ struct KeptState {
     holds: std::sync::Mutex<holds::Holds>,
     /// Whose ports the switch may hold ([`Ports`]).
     ports: std::sync::Mutex<Ports>,
+    /// Its instances that run: one whose process ended is started again and says so, also when it
+    /// ended between two sessions. Held by the worker of the one session that runs.
+    runs: tokio::sync::Mutex<Runs>,
     /// The forced sweeps of its guests, for a removal of `compute` ([`sweep`]): a task of this
     /// run of the agent, whatever its sessions do.
     sweeps: sweep::Sweeps,
@@ -1584,6 +1587,7 @@ impl Kept {
             roles: Default::default(),
             holds: Default::default(),
             ports: Default::default(),
+            runs: Default::default(),
             sweeps: sweep::Sweeps::new(sweeper),
         }))
     }
@@ -2817,8 +2821,7 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
             // Its instances whose interfaces are another's on this node; `None`: not known (see
             // [`reconcile`]).
             let mut taken = Some(BTreeSet::new());
-            // Its instances that run: one whose process ended is started again.
-            let mut runs = Runs::new();
+            let mut runs = kept.0.runs.lock().await;
             // What their guests get from the metadata service.
             let mut guests = metadata::Guests::default();
             loop {
@@ -3336,10 +3339,11 @@ async fn stop_frozen<R: Runtime>(
 /// which would put that one's port on their network. It is left `None` when the runtime could not
 /// say what runs and two assigned ones have the same names.
 ///
-/// `runs` is left with those that run and are to run. One of them that no longer runs at the next
-/// pass is started again, after a hold from its last start that doubles while it keeps ending
-/// ([`Run`]), and reported `starting` with [`crate::runtime::PROCESS_ENDED`] until it has run for
-/// the next hold: one that ends again and again costs no report each time.
+/// `runs` is left with those that run and are to run, and those that ended and wait for their
+/// start. One of them that no longer runs at the next pass, of this session or a later one
+/// ([`KeptState::runs`]), is started again, after a hold from its last start that doubles while it
+/// keeps ending ([`Run`]), and reported `starting` with [`crate::runtime::PROCESS_ENDED`] until it
+/// has run for the next hold: one that ends again and again costs no report each time.
 ///
 /// While the runtime cannot list what runs ([`Runtime::unlisted_for`]), any instance may run: none
 /// is started, and that is not told as a state of one that is to run ([`last_known`]).
@@ -3448,8 +3452,8 @@ pub async fn reconcile<'s, R: Runtime>(
                 stopped.insert(uid, result);
             }
         }
-        // It ran at the last pass, and its process ended since. Kept only if it is started again,
-        // or will be: anything else that holds it is its state.
+        // It ran at the last pass, and its process ended since. Kept only while it waits to be
+        // started again: anything else that holds it is its state.
         let before = match running.contains(&uid) || unlisted.is_some() {
             true => None,
             false => runs.remove(&uid),
@@ -3494,6 +3498,7 @@ pub async fn reconcile<'s, R: Runtime>(
                 continue;
             }
             PowerState::Running if stands == holds::Standing::Unknown => {
+                runs.extend(before.map(|run| (uid, run)));
                 ("starting", holds::NOT_TOLD.to_owned())
             }
             PowerState::Running if let Some(other) = holder(uid) => {
@@ -3511,6 +3516,7 @@ pub async fn reconcile<'s, R: Runtime>(
                 Disks {
                     waiting: Some(e), ..
                 } => {
+                    runs.extend(before.map(|run| (uid, run)));
                     waiting = true;
                     ("starting", e)
                 }
@@ -3518,6 +3524,8 @@ pub async fn reconcile<'s, R: Runtime>(
                     // Held since the check above (roles kept meanwhile).
                     None => ("failed", crate::runtime::COMPUTE_BEING_REMOVED.to_owned()),
                     Some(begun) => {
+                        // Kept if the start fails, or the session ends during it.
+                        runs.extend(before.map(|run| (uid, run)));
                         let started = runtime.start(inst, &d).await;
                         begun.end();
                         match started {

@@ -19,7 +19,17 @@ const WEB_FROZEN: &[u8] =
 
 /// A session of node `n1`, as the agent runs it, without storage.
 pub(super) fn session(pki: &Pki, a: &Fake, runtime: &FakeRuntime) -> tokio::task::JoinHandle<()> {
-    let (cfg, runtime) = (pki.node("n1", a.addr), runtime.clone());
+    session_of(pki, a, runtime, &torngat_agent::Kept::default())
+}
+
+/// As [`session`], one of the sessions that share `kept`.
+pub(super) fn session_of(
+    pki: &Pki,
+    a: &Fake,
+    runtime: &FakeRuntime,
+    kept: &torngat_agent::Kept,
+) -> tokio::task::JoinHandle<()> {
+    let (cfg, runtime, kept) = (pki.node("n1", a.addr), runtime.clone(), kept.clone());
     tokio::spawn(async move {
         let connector = torngat_agent::Connector::new(&cfg).unwrap();
         let mut storage = torngat_agent::Storage::new(
@@ -36,7 +46,7 @@ pub(super) fn session(pki: &Pki, a: &Fake, runtime: &FakeRuntime) -> tokio::task
             &mut storage,
             &mut importer,
             &mut torngat_agent::net::Off,
-            &torngat_agent::Kept::default(),
+            &kept,
         )
         .await;
         panic!("the session ended: {ended:?}");
