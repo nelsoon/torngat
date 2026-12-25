@@ -17,7 +17,11 @@ fn state_of(org: &str) -> Key {
 }
 
 fn state_of_project(project: &str) -> Key {
-    let (org, project) = (n("acme"), n(project));
+    state_in("acme", project)
+}
+
+fn state_in(org: &str, project: &str) -> Key {
+    let (org, project) = (n(org), n(project));
     tenancy_state_key(&Scope::Project { org, project }).unwrap()
 }
 
@@ -112,6 +116,8 @@ async fn the_customers_caller_changes_no_organization_s_state() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_operators_caller_changes_no_project_s_state() {
     changes_none(Caller::Platform, state_of_project).await;
+    // An organization whose name only begins like `system`'s is under the rule as any other.
+    changes_none(Caller::Platform, |project| state_in("systemx", project)).await;
 }
 
 async fn changes_none(caller: Caller, state_of: fn(&str) -> Key) {
@@ -242,7 +248,7 @@ async fn what_the_rule_on_an_organization_s_state_leaves_open() {
         project: n("web"),
     };
     let project = tenancy_state_key(&web).unwrap();
-    let of_system = key("tenancy/state/orgs/system/projects/web");
+    let of_system = state_in("system", "web");
     let gone = encoded(Uuid::now_v7(), State::Gone(time::OffsetDateTime::now_utc()));
     for (caller, k) in [
         (Caller::Tenant, project),
