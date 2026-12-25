@@ -29,8 +29,9 @@ use std::collections::BTreeMap;
 use torngat_api::Scope;
 use torngat_api::compute::{Instance, InstancePhase};
 use torngat_seam::Seam;
+use torngat_seam::holds::{self, Hold};
 use torngat_seam::record::Record;
-use torngat_store::StoreError;
+use torngat_store::{Condition, Key, StoreError};
 
 use crate::node_refs::{NodeUids, node_uids, off};
 use crate::scheduler::{ScheduleError, list_all};
@@ -76,6 +77,7 @@ async fn finish_deletes_then(
     let instances = list_all(seam, &keys::all_instances()?).await?;
     between.await;
     let nodes = node_uids(seam).await?;
+    let mut lets = Lets::new();
     for (k, v) in instances {
         // One that does not decode is left: it may be anything.
         let Ok(inst) = Instance::decode(&k, &v.value) else {

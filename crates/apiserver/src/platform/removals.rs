@@ -48,8 +48,7 @@ use torngat_api::node::{
 use torngat_iam::Principal;
 use torngat_members::cleared::How;
 use torngat_members::removal::Removal;
-use torngat_members::{MemberError, Members, removal};
-use torngat_pki::admin::AdminFingerprint;
+use torngat_members::{Author, MemberError, Members, removal};
 use torngat_seam::{EndWait, OpError, record};
 
 use super::admin_keys;

@@ -5,7 +5,9 @@ use torngat_api::Scope;
 use torngat_store::Key;
 
 use super::*;
-use crate::node_index::tests::{freeze, freeze_key, freeze_with, in_project, lift, projects};
+use crate::node_index::tests::{
+    freeze, freeze_at, freeze_key, freeze_with, in_project, lift, projects,
+};
 
 fn acme() -> Scope {
     Scope::Organization { org: n("acme") }
