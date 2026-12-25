@@ -3375,6 +3375,7 @@ dependencies = [
  "torngat-hostupdate",
  "torngat-iam",
  "torngat-members",
+ "torngat-oidc",
  "torngat-pki",
  "torngat-seam",
  "torngat-store",
@@ -3384,6 +3385,7 @@ dependencies = [
  "tracing-subscriber",
  "tungstenite 0.29.0",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

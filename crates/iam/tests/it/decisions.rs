@@ -320,6 +320,40 @@ fn a_platform_person_is_not_an_organization_s() {
     }
 }
 
+/// Somebody is signed in where their provider is recorded and not disabled, and nowhere else: what
+/// is granted has no part in it.
+#[test]
+fn a_person_is_signed_in_only_where_their_provider_is() {
+    let signed_in =
+        |w: &World, who: &Who, on: &Node| belongs(&w.facts(on), who, scope(on)).unwrap();
+    let customer = ann_of(of_org("acme", 1), CORP);
+    let operator = ann_of(PersonOwner::Platform, OPERATORS);
+    let w = world();
+    for on in everywhere() {
+        let in_acme = matches!(
+            scope(&on),
+            Scope::Organization { org: "acme" }
+                | Scope::Folder { org: "acme", .. }
+                | Scope::Project { org: "acme", .. }
+        );
+        assert_eq!(signed_in(&w, &customer, &on), in_acme, "{on}");
+        let on_platform = on == Node::Platform {};
+        assert_eq!(signed_in(&w, &operator, &on), on_platform, "{on}");
+    }
+    // Another organization that has the name now, a provider that is not there, one disabled.
+    let acme = org("acme");
+    for nobody in [
+        ann_of(of_org("acme", 9), CORP),
+        ann_of(of_org("acme", 1), OTHER),
+    ] {
+        assert!(!signed_in(&w, &nobody, &acme));
+    }
+    let mut w = world();
+    w.grant(100, &acme, "admin", principal(CORP, "ann"));
+    w.providers[0].1.disabled = true;
+    assert!(!signed_in(&w, &customer, &acme));
+}
+
 /// I4: a role stored where it is not granted is passed over.
 #[test]
 fn a_misplaced_role_in_the_store_gives_nothing() {

@@ -1,0 +1,1326 @@
+//! A person's token through the gate (`crate::tokens`), against a provider on loopback.
+
+use axum::http::{HeaderMap, HeaderValue};
+use torngat_oidc::testing::{Answer as Sends, DISCOVERY, Double};
+use torngat_oidc::{ProviderKeys, Record, Unverified};
+use torngat_store::Operation;
+
+use super::custom::{READS as ROLE_READS, give_own};
+use super::custom_routes::{NEW_OPS, OPS, OPS_KEY, ROLES};
+use super::grants::ACME;
+use super::rules::{denied_by, rule_key};
+use super::*;
+use crate::Listener;
+use crate::auth::{Limited, RefusalLimit, Source};
+use crate::handlers::now;
+use crate::tokens::{MAX_KEPT, READS, SignIn, Token, checks, take_token, verified};
+
+const WHOAMI: &str = "/v1/orgs/acme/whoami";
+const NETWORK_KEY: &str = "network/orgs/acme/projects/web/networks/n1";
+const NETWORK: &str = "/v1/orgs/acme/projects/web/networks/n1";
+
+/// An API that reads the tokens of `idp`, whose keys it holds already, for `acme`.
+struct SignedIn {
+    e: Env,
+    idp: Double,
+    keys: ProviderKeys,
+    app: axum::Router,
+}
+
+type Answered = (StatusCode, HeaderMap, Value);
+
+impl SignedIn {
+    async fn new() -> Self {
+        let s = Self::without_keys().await;
+        let (status, ..) = s.get(WHOAMI, &s.token("ann")).await;
+        assert_eq!(status, 503);
+        s.keys.settled().await;
+        s
+    }
+
+    async fn without_keys() -> Self {
+        let e = Env::new().await;
+        let idp = Double::start().await;
+        let keys = ProviderKeys::for_tests(idp.names());
+        let app = customers(&e, &keys);
+        let s = Self { e, idp, keys, app };
+        s.e.put(IDP_KEY, s.record(&org(), IDP)).await;
+        s
+    }
+
+    /// The record of `idp` in the organization `of`.
+    fn record(&self, of: &Scope, uid: Uuid) -> Value {
+        let mut record = provider(of, uid);
+        record["spec"]["issuer"] = json!(torngat_oidc::testing::ISSUER);
+        record["spec"]["ca"] = json!(self.idp.ca());
+        record["spec"]["groups_are_names"] = json!(true);
+        record
+    }
+
+    /// Changes the record of `acme`'s provider, as every writer of one does.
+    async fn change(&self, change: impl FnOnce(&mut Value)) {
+        let value = self.e.store.get(&at(IDP_KEY)).await.unwrap().unwrap();
+        let mut record = serde_json::from_slice(&value.value).unwrap();
+        change(&mut record);
+        let value = record.to_string().into_bytes();
+        let key = at(IDP_KEY);
+        self.e
+            .moves(&org(), vec![Operation::Put { key, value }])
+            .await;
+    }
+
+    /// The claims of `subject`'s token, issued now and good for ten minutes.
+    fn claims(subject: &str) -> Value {
+        let now = now().unix_timestamp();
+        json!({"iss": torngat_oidc::testing::ISSUER, "aud": "torngat", "sub": subject,
+               "iat": now, "exp": now + 600, "groups": ["dev"]})
+    }
+
+    fn token(&self, subject: &str) -> String {
+        self.idp.token(&Self::claims(subject))
+    }
+
+    /// A token of `ann` whose claims are the usual ones with `claims` in their place.
+    fn token_with(&self, claims: Value) -> String {
+        let mut all = Self::claims("ann");
+        for (name, value) in claims.as_object().unwrap() {
+            all[name] = value.clone();
+        }
+        self.idp.token(&all)
+    }
+
+    async fn send(&self, req: Request<Body>) -> Answered {
+        let (head, body) = self.app.clone().oneshot(req).await.unwrap().into_parts();
+        let body = to_bytes(body, usize::MAX).await.unwrap();
+        let body = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        (head.status, head.headers, body)
+    }
+
+    async fn get(&self, uri: &str, token: &str) -> Answered {
+        self.send(request("GET", uri, token, json!(null))).await
+    }
+
+    /// The answer to `token`'s change of the network `n1`, with `meanwhile` between its decision and its
+    /// write.
+    async fn patch(&self, token: &str, meanwhile: impl AsyncFnOnce()) -> (u16, Value) {
+        let body = json!({"labels": {"at": Uuid::now_v7()}});
+        let req = request("PATCH", NETWORK, token, body);
+        self.write(req, NETWORK_KEY, meanwhile).await
+    }
+
+    /// The answer to `req`, which writes `key`, with `meanwhile` between its decision and its write.
+    async fn write(
+        &self,
+        req: Request<Body>,
+        key: &str,
+        meanwhile: impl AsyncFnOnce(),
+    ) -> (u16, Value) {
+        let (reached, go) = self.e.store.pause_next_get(at(key));
+        let mut sent = std::pin::pin!(self.send(req));
+        tokio::select! {
+            (status, _, v) = &mut sent => panic!("answered before its write: {status} {v}"),
+            reached = reached => reached.unwrap(),
+        }
+        meanwhile().await;
+        drop(go);
+        let (status, _, v) = sent.await;
+        (status.as_u16(), v)
+    }
+
+    async fn end(self) {
+        self.e.store.shutdown().await.unwrap();
+    }
+}
+
+/// The customers' API of `e`, on the handle that it is to have as a program (#571): whatever it reads
+/// and writes for a person is on its own lists.
+fn customers(e: &Env, keys: &ProviderKeys) -> axum::Router {
+    let state = testing::given_to(crate::routes::Side::Tenant, e.st.clone());
+    crate::customers_router(state, keys.clone())
+}
+
+/// A request from the network, of a connection that proved no key.
+fn request(method: &str, uri: &str, token: &str, body: Value) -> Request<Body> {
+    Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json")
+        .header(header::AUTHORIZATION, format!("Bearer {token}"))
+        .extension(testing::proved(None))
+        .extension(Listener::Network)
+        .body(Body::from(body.to_string()))
+        .unwrap()
+}
+
+/// `token` as a request brings it.
+fn taken(token: &str) -> Token {
+    let mut headers = HeaderMap::new();
+    let value = HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
+    headers.insert(header::AUTHORIZATION, value);
+    take_token(&mut headers).unwrap()
+}
+
+fn acme() -> Name {
+    Name::new("acme").unwrap()
+}
+
+fn reason(v: &Value) -> &Value {
+    &v["error"]["details"][0]["reason"]
+}
+
+/// Somebody whose provider signed their token is who it says, in that organization, without any role,
+/// and does what the roles granted to them or to their group give. Until the provider's keys were
+/// fetched, they are told to come again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_signs_in_and_has_what_is_granted_to_them() {
+    let s = SignedIn::without_keys().await;
+    let ann = s.token("ann");
+    let (status, head, v) = s.get(WHOAMI, &ann).await;
+    assert_eq!(
+        (status.as_u16(), &head["retry-after"]),
+        (503, &"1".parse().unwrap())
+    );
+    assert_eq!(
+        v["error"]["message"],
+        "a sign-in cannot be checked now: retry"
+    );
+    s.keys.settled().await;
+
+    let (status, _, v) = s.get(WHOAMI, &ann).await;
+    assert_eq!(status, 200, "{v}");
+    let until = v["until"].clone();
+    let want = json!({
+        "kind": "user", "organization": "acme", "provider": "idp", "provider_uid": IDP,
+        "subject": "ann", "groups": ["dev"], "groups_are_names": true, "until": until,
+    });
+    assert_eq!(v, want);
+    // What a token says nothing of is told apart from "in no group".
+    let mut silent = SignedIn::claims("ann");
+    silent.as_object_mut().unwrap().remove("groups");
+    let (_, _, v) = s.get(WHOAMI, &s.idp.token(&silent)).await;
+    assert_eq!(v["groups"], json!(null));
+    let (_, _, v) = s.get(WHOAMI, &s.token_with(json!({"groups": []}))).await;
+    assert_eq!(v["groups"], json!([]));
+
+    assert_eq!(s.get(NETWORKS, &ann).await.0, 403);
+    s.e.grant(&web(), "viewer", "ann").await;
+    assert_eq!(s.get(NETWORKS, &ann).await.0, 200);
+    let bob = s.token("bob");
+    assert_eq!(s.get(NETWORKS, &bob).await.0, 403);
+    let new = request("POST", NEW_NETWORK, &ann, network());
+    assert_eq!(s.send(new).await.0, 403, "a viewer does not write");
+    s.e.grant(&web(), "editor", "ann").await;
+    let new = request("POST", NEW_NETWORK, &ann, network());
+    let (status, _, v) = s.send(new).await;
+    assert_eq!(status, 200, "{v}");
+    s.end().await;
+}
+
+/// Somebody who signed in gives a role of their organization's own to another, who has from then on
+/// what it holds and gives it to nobody, and takes it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_who_signed_in_gives_an_own_role_and_takes_it_back() {
+    let s = SignedIn::new().await;
+    s.e.role("reader", 1, &["network.networks.list"]).await;
+    s.e.grant(&org(), "admin", "ann").await;
+    let (ann, bob) = (s.token("ann"), s.token("bob"));
+    assert_eq!(s.get(NETWORKS, &bob).await.0, 403);
+    let give = |by: &str, to: &str| request("POST", ACME, by, give_own("reader", to));
+    let (status, _, made) = s.send(give(&ann, "bob")).await;
+    assert_eq!(status, 200, "{made}");
+    assert_eq!(s.get(NETWORKS, &bob).await.0, 200);
+    let new = request("POST", NEW_NETWORK, &bob, network());
+    assert_eq!(s.send(new).await.0, 403);
+    assert_eq!(s.send(give(&bob, "eve")).await.0, 403);
+    let one = format!("{ACME}/{}", made["metadata"]["uid"].as_str().unwrap());
+    let (status, _, v) = s.send(request("DELETE", &one, &ann, json!({}))).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(s.get(NETWORKS, &bob).await.0, 403);
+    s.end().await;
+}
+
+/// Everyone who signed in to an organization reads its roles, also without any, and who may makes
+/// one of what they hold; its record names them. A write of a role by somebody whose provider was
+/// stopped since it was decided is refused. Nobody else reads any of it, and is not told whether
+/// there is such an organization; nor does a person read the platform's list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_who_signed_in_reads_and_makes_the_organization_s_roles() {
+    let s = SignedIn::new().await;
+    s.e.grant(&org(), "admin", "ann").await;
+    let (ann, bob) = (s.token("ann"), s.token("bob"));
+    let make = |by: &str| {
+        let body = json!({"title": "Operations", "permissions": ROLE_READS});
+        request("POST", NEW_OPS, by, body)
+    };
+    assert_eq!(s.send(make(&bob)).await.0, 403);
+    let (status, _, made) = s.send(make(&ann)).await;
+    assert_eq!(status, 200, "{made}");
+    let stored = async || s.e.store.get(&at(OPS_KEY)).await.unwrap().unwrap();
+    let was = stored().await;
+    let record: Value = serde_json::from_slice(&was.value).unwrap();
+    let by = record["created_by"].as_str().unwrap();
+    assert!(by.contains("\"ann\""), "{by}");
+
+    let (status, _, all) = s.get(ROLES, &bob).await;
+    assert_eq!(status, 200, "{all}");
+    assert_eq!(all["items"].as_array().unwrap().last(), Some(&made));
+    let (status, _, one) = s.get(OPS, &bob).await;
+    assert_eq!((status.as_u16(), one), (200, made));
+
+    let stop = async || s.change(|r| r["spec"]["disabled"] = json!(true)).await;
+    for (method, body) in [("PATCH", json!({"title": "New"})), ("DELETE", json!({}))] {
+        let req = request(method, OPS, &ann, body);
+        let (status, v) = s.write(req, OPS_KEY, stop).await;
+        assert_eq!(status, 401, "{method}: {v}");
+        assert_eq!(stored().await, was, "{method}");
+        s.change(|r| r["spec"]["disabled"] = json!(false)).await;
+    }
+
+    testing::write_project(&s.e.store, "beta", "web").await;
+    for path in ["roles", "roles/ops", "roles/viewer"] {
+        let there = s.get(&format!("/v1/orgs/beta/{path}"), &ann).await;
+        let nowhere = s.get(&format!("/v1/orgs/none/{path}"), &ann).await;
+        assert_eq!((there.0.as_u16(), &there.2), (401, &nowhere.2), "{path}");
+        assert_eq!(there.0, nowhere.0, "{path}");
+    }
+    for platform in ["/v1/roles", "/v1/roles/viewer"] {
+        assert_eq!(s.get(platform, &ann).await.0, 401, "{platform}");
+    }
+    s.end().await;
+}
+
+/// A decision about somebody who signed in reads the tags and their provider's record together: who
+/// may attaches a value, and not once their provider was stopped. Tags that cannot be read refuse who
+/// belongs to the organization, and are no news to who does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_who_signed_in_attaches_a_tag() {
+    const TAGS: &str = "/v1/orgs/acme/tagBindings";
+    const STORED: &str = "iam/orgs/acme/tags";
+    let s = SignedIn::new().await;
+    s.e.grant(&org(), "admin", "ann").await;
+    let ann = s.token("ann");
+    let key = json!({"name": "env", "values": [{"name": "prod"}, {"name": "dev"}]});
+    let made = request("POST", "/v1/orgs/acme/tagKeys", &ann, key);
+    let (status, _, v) = s.send(made).await;
+    assert_eq!(status, 200, "{v}");
+    let attach = |value: &str| request("POST", TAGS, &ann, json!({"key": "env", "value": value}));
+    let (status, _, v) = s.send(attach("prod")).await;
+    assert_eq!(status, 200, "{v}");
+    let stored = async || s.e.store.get(&at(STORED)).await.unwrap();
+    let was = stored().await;
+    assert!(was.is_some());
+
+    let stop = async || s.change(|r| r["spec"]["disabled"] = json!(true)).await;
+    let tag_key = "iam/orgs/acme/tag-keys/env";
+    let (status, v) = s.write(attach("dev"), tag_key, stop).await;
+    assert_eq!(status, 401, "{v}");
+    assert_eq!(stored().await, was);
+    s.change(|r| r["spec"]["disabled"] = json!(false)).await;
+    let (status, _, v) = s.send(attach("dev")).await;
+    assert_eq!(status, 200, "{v}");
+
+    s.e.put(STORED, json!({"v": 9, "text": "secret-text"}))
+        .await;
+    for uri in [TAGS, WHOAMI, ROLES] {
+        let (status, _, v) = s.get(uri, &ann).await;
+        assert_eq!(status, 503, "{uri}: {v}");
+        assert!(!v.to_string().contains("secret-text"), "{v}");
+    }
+    testing::write_project(&s.e.store, "beta", "web").await;
+    s.e.put("iam/orgs/beta/tags", json!({"v": 9})).await;
+    let there = s.get("/v1/orgs/beta/tagBindings", &ann).await;
+    let nowhere = s.get("/v1/orgs/none/tagBindings", &ann).await;
+    assert_eq!((there.0.as_u16(), &there.2), (401, &nowhere.2));
+    s.end().await;
+}
+
+const RULES: &str = "/v1/orgs/acme/denyRules";
+
+impl SignedIn {
+    /// Writes the rule `name` on the organization, about `principals`, on what changes something.
+    async fn rule_about(&self, name: &str, principals: Value) {
+        let mut rule = self.e.rule_on(&org(), name).await;
+        rule["spec"]["principals"] = principals;
+        self.e.put_rule(name, rule.to_string().into_bytes()).await;
+    }
+
+    /// The answer to a change of the labels of the network `n1`.
+    async fn change_network(&self, token: &str) -> (u16, Value) {
+        let body = json!({"labels": {"at": Uuid::now_v7()}});
+        let (status, _, v) = self.send(request("PATCH", NETWORK, token, body)).await;
+        (status.as_u16(), v)
+    }
+
+    /// One whose network `n1` is there, for `ann` and `bob` to change.
+    async fn with_network() -> Self {
+        let s = Self::new().await;
+        for who in ["ann", "bob"] {
+            s.e.grant(&web(), "editor", who).await;
+        }
+        let made = request("POST", NEW_NETWORK, &s.token("ann"), network());
+        let (status, _, v) = s.send(made).await;
+        assert_eq!(status, 200, "{v}");
+        s
+    }
+}
+
+/// Asserts that `v` is the refusal by the rule `rule`, of a change of the network.
+fn refused_by(rule: &str, (status, v): (u16, Value)) {
+    let details = denied_by("network.networks.update", "orgs/acme/projects/web", &[rule]);
+    assert_eq!((status, &v["error"]["details"]), (403, &details), "{v}");
+}
+
+/// A deny rule takes from somebody who signed in what a grant gives them, and says which rule it is;
+/// they still read, and who has no grant is told what they are without the rule.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deny_rule_refuses_a_person_who_signed_in() {
+    let s = SignedIn::with_network().await;
+    let (ann, eve) = (s.token("ann"), s.token("eve"));
+    let without = s.change_network(&eve).await;
+    s.rule_about("freeze", json!([{"kind": "users"}])).await;
+    refused_by("freeze", s.change_network(&ann).await);
+    assert_eq!(s.get(NETWORK, &ann).await.0, 200);
+    assert_eq!(without.0, 403);
+    assert_eq!(s.change_network(&eve).await, without);
+    s.e.no_rule("freeze").await;
+    assert_eq!(s.change_network(&ann).await.0, 200);
+    s.end().await;
+}
+
+/// The groups in a token are held against a rule about one, and against an exception for one. A token
+/// that does not state them is in every group that a rule is about, and in none that one lets
+/// through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_groups_of_a_token_meet_a_deny_rule() {
+    let s = SignedIn::with_network().await;
+    let in_dev = s.token("ann");
+    let in_ops = s.token_with(json!({"groups": ["ops"]}));
+    let in_none = s.token_with(json!({"groups": []}));
+    let mut claims = SignedIn::claims("ann");
+    claims.as_object_mut().unwrap().remove("groups");
+    let silent = s.idp.token(&claims);
+    let dev = json!({"kind": "group", "provider": "idp", "provider_uid": IDP, "id": "dev"});
+
+    s.rule_about("not-dev", json!([dev])).await;
+    for token in [&in_dev, &silent] {
+        refused_by("not-dev", s.change_network(token).await);
+    }
+    for token in [&in_ops, &in_none] {
+        let (status, v) = s.change_network(token).await;
+        assert_eq!(status, 200, "{v}");
+    }
+    s.e.no_rule("not-dev").await;
+
+    let mut rule = s.e.rule_on(&org(), "only-dev").await;
+    rule["spec"]["except"] = json!([dev]);
+    s.e.put_rule("only-dev", rule.to_string().into_bytes())
+        .await;
+    let (status, v) = s.change_network(&in_dev).await;
+    assert_eq!(status, 200, "{v}");
+    for token in [&in_ops, &in_none, &silent] {
+        refused_by("only-dev", s.change_network(token).await);
+    }
+    s.end().await;
+}
+
+/// A rule about a user is about the one of that provider's record, known by its uid: it reaches them
+/// with their token and nobody else, and one about the same identifier through another provider does
+/// not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deny_rule_names_a_user_of_a_provider() {
+    let s = SignedIn::with_network().await;
+    let (ann, bob) = (s.token("ann"), s.token("bob"));
+    let user = |provider: Uuid| json!([{"kind": "user", "provider": "idp", "provider_uid": provider, "id": "ann"}]);
+    s.rule_about("not-ann", user(IDP)).await;
+    refused_by("not-ann", s.change_network(&ann).await);
+    let (status, v) = s.change_network(&bob).await;
+    assert_eq!(status, 200, "{v}");
+    s.rule_about("not-ann", user(Uuid::from_u128(77))).await;
+    let (status, v) = s.change_network(&ann).await;
+    assert_eq!(status, 200, "{v}");
+    s.end().await;
+}
+
+/// A rule that cannot be read stops who signed in to the organization, and tells them that it is
+/// that. They still learn who they are, and delete the rule if they administer the organization.
+/// Somebody of another organization is told what they are without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_damaged_deny_rule_does_not_hide_who_signed_in() {
+    let s = SignedIn::with_network().await;
+    s.e.grant(&org(), "admin", "ada").await;
+    let (ann, ada) = (s.token("ann"), s.token("ada"));
+    s.e.put_rule("x", b"secret-text".to_vec()).await;
+    let (status, head, v) = s.get(NETWORK, &ann).await;
+    assert_eq!(
+        (status.as_u16(), reason(&v), &head["retry-after"]),
+        (503, &json!("DENY_RULES_UNREADABLE"), &"1".parse().unwrap())
+    );
+    assert!(!v.to_string().contains("secret-text"), "{v}");
+    let (status, _, v) = s.get(WHOAMI, &ann).await;
+    assert_eq!((status.as_u16(), &v["subject"]), (200, &json!("ann")));
+    assert_eq!(s.get(ROLES, &ann).await.0, 200);
+
+    testing::write_project(&s.e.store, "beta", "web").await;
+    s.e.put("iam/orgs/beta/denyrules/x", json!({"v": 9})).await;
+    for path in ["whoami", "projects/web/networks"] {
+        let there = s.get(&format!("/v1/orgs/beta/{path}"), &ann).await;
+        let nowhere = s.get(&format!("/v1/orgs/none/{path}"), &ann).await;
+        assert_eq!((there.0.as_u16(), &there.2), (401, &nowhere.2), "{path}");
+    }
+
+    let gone = request("DELETE", &format!("{RULES}/x"), &ada, json!({}));
+    let (status, _, v) = s.send(gone).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(s.get(NETWORK, &ann).await.0, 200);
+    s.end().await;
+}
+
+/// A write by somebody who signed in, let in before a rule was made, is decided again and refused by
+/// it; a rule about somebody else does not hold it back, and one that cannot be read answers that
+/// nothing was done.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deny_rule_made_before_the_commit_refuses_a_person_s_write() {
+    let s = SignedIn::with_network().await;
+    let ann = s.token("ann");
+    let stored = async || s.e.store.get(&at(NETWORK_KEY)).await.unwrap().unwrap();
+    let was = stored().await;
+    let freeze = async || s.rule_about("freeze", json!([{"kind": "users"}])).await;
+    refused_by("freeze", s.patch(&ann, freeze).await);
+    assert_eq!(stored().await, was);
+    s.e.no_rule("freeze").await;
+
+    let damage = async || s.e.put_rule("freeze", b"x".to_vec()).await;
+    let (status, v) = s.patch(&ann, damage).await;
+    assert_eq!(
+        (status, reason(&v)),
+        (503, &json!("DENY_RULES_UNREADABLE")),
+        "{v}"
+    );
+    assert_eq!(stored().await, was);
+    s.e.no_rule("freeze").await;
+
+    let others = async || {
+        s.rule_about("freeze", json!([{"kind": "service_accounts"}]))
+            .await;
+    };
+    let (status, v) = s.patch(&ann, others).await;
+    assert_eq!(status, 200, "{v}");
+    assert_ne!(stored().await, was);
+    s.end().await;
+}
+
+/// A person who administers the organization makes a rule about their own provider's people with their
+/// token, and deletes it; not once their provider was stopped since that was decided.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_who_signed_in_makes_a_deny_rule_and_deletes_it() {
+    let s = SignedIn::with_network().await;
+    s.e.grant(&org(), "admin", "ada").await;
+    let (ada, bob) = (s.token("ada"), s.token("bob"));
+    let make = |by: &str| {
+        let bob = json!([{"kind": "user", "provider": "idp", "id": "bob"}]);
+        let body = json!({"node": node(&org()), "spec": {"principals": bob, "sets": ["changes"]}});
+        request("POST", &format!("{RULES}?deny_rule_id=not-bob"), by, body)
+    };
+    assert_eq!(s.send(make(&bob)).await.0, 403);
+    let (status, _, v) = s.send(make(&ada)).await;
+    assert_eq!(status, 200, "{v}");
+    refused_by("not-bob", s.change_network(&bob).await);
+
+    let stored = async || s.e.store.get(&at(&rule_key("not-bob"))).await.unwrap();
+    let was = stored().await;
+    assert!(was.is_some());
+    let delete = || request("DELETE", &format!("{RULES}/not-bob"), &ada, json!({}));
+    let stop = async || s.change(|r| r["spec"]["disabled"] = json!(true)).await;
+    let (status, v) = s.write(delete(), &rule_key("not-bob"), stop).await;
+    assert_eq!(status, 401, "{v}");
+    assert_eq!(stored().await, was);
+    s.change(|r| r["spec"]["disabled"] = json!(false)).await;
+    let (status, _, v) = s.send(delete()).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(s.change_network(&bob).await.0, 200);
+    s.end().await;
+}
+
+/// N1: only the gate that was given keys reads a token, and only on its network listener.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_customers_network_listener_reads_a_token() {
+    let s = SignedIn::new().await;
+    let ann = s.token("ann");
+    let read = |listener: Option<Listener>| {
+        let mut req = request("GET", WHOAMI, &ann, json!(null));
+        req.extensions_mut().remove::<Listener>();
+        listener.map(|l| req.extensions_mut().insert(l));
+        req
+    };
+    for (listener, want) in [
+        (Some(Listener::Network), 200),
+        (Some(Listener::Loopback), 401),
+        (None, 401),
+    ] {
+        assert_eq!(s.send(read(listener)).await.0, want, "{listener:?}");
+    }
+    for app in [
+        crate::router(s.e.st.clone()),
+        crate::router_for(
+            Some(crate::routes::Side::Tenant),
+            s.e.st.clone(),
+            Arc::new(Roles::default()),
+        ),
+    ] {
+        let answer = app.oneshot(read(Some(Listener::Network))).await.unwrap();
+        assert_eq!(answer.status(), 401);
+    }
+    s.end().await;
+}
+
+/// #553: a side reads no token for an organization that the other serves, whatever is recorded there:
+/// it answers as to a caller without a credential, and as of a name nobody made, reads no provider
+/// and fetches no keys. The operators' side has nothing to check a token with today; it is held to the
+/// same when given it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_side_reads_no_token_for_an_organization_of_the_other() {
+    use crate::routes::Side;
+    let s = SignedIn::without_keys().await;
+    let system = Name::new("system").unwrap();
+    let system = Scope::Organization { org: system };
+    let record = s.record(&system, IDP);
+    s.e.put("iam/orgs/system/providers/idp", record).await;
+    let ann = s.token("ann");
+    let of = |side, tokens| {
+        let state = testing::given_to(side, s.e.st.clone());
+        crate::gated(Some(side), state, Arc::new(Roles::default()), tokens)
+    };
+    let ask = async |app: &axum::Router, org: &str, token: bool| {
+        let mut req = request("GET", &format!("/v1/orgs/{org}/whoami"), &ann, json!(null));
+        if !token {
+            req.headers_mut().remove(header::AUTHORIZATION);
+        }
+        let (head, body) = app.clone().oneshot(req).await.unwrap().into_parts();
+        let body = to_bytes(body, usize::MAX).await.unwrap();
+        (head.status.as_u16(), format!("{:?}", head.headers), body)
+    };
+    for (side, other_s) in [(Side::Tenant, "system"), (Side::Platform, "acme")] {
+        let tokens = SignIn::new(s.keys.clone());
+        let app = of(side, Some(tokens.clone()));
+        let answer = ask(&app, other_s, true).await;
+        assert_eq!(answer.0, 401, "{side:?}");
+        assert_eq!(answer, ask(&app, other_s, false).await, "{side:?}");
+        assert_eq!(
+            tokens.kept(),
+            0,
+            "{side:?}: the providers of {other_s} were read"
+        );
+        assert_eq!(answer, ask(&app, "none", true).await, "{side:?}");
+    }
+    // As the operators' listeners are today, in the organization that they serve.
+    let app = of(Side::Platform, None);
+    let answer = ask(&app, "system", true).await;
+    assert_eq!(answer.0, 401);
+    assert_eq!(answer, ask(&app, "system", false).await);
+    s.keys.settled().await;
+    assert_eq!(s.idp.requests(), Vec::<String>::new());
+    s.end().await;
+}
+
+/// N1: a connection that proved a key is judged by the key, whatever token is beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_certificate_beside_a_token_is_judged_alone() {
+    let s = SignedIn::new().await;
+    let ann = s.token("ann");
+    let other = testing::proved(Some(torngat_pki::admin::AdminFingerprint([9; 32])));
+    for (key, token, want) in [
+        (other, &*ann, 401),
+        (testing::admin(), &*ann, 200),
+        (testing::admin(), "nothing", 200),
+    ] {
+        let mut req = request("GET", WHOAMI, token, json!(null));
+        req.extensions_mut().insert(key);
+        let (status, _, v) = s.send(req).await;
+        assert_eq!(status, want, "{v}");
+        if want == 200 {
+            assert_eq!(v, json!({"kind": "admin_key", "name": "test"}));
+        }
+    }
+    s.end().await;
+}
+
+/// N1: a token is read from one `Authorization` header that holds `Bearer` and one token. The header
+/// is taken off the request in every case.
+#[test]
+fn two_authorization_headers() {
+    let take = |values: &[&str]| {
+        let mut headers = HeaderMap::new();
+        for value in values {
+            let value = HeaderValue::from_str(value).unwrap();
+            headers.append(header::AUTHORIZATION, value);
+        }
+        let token = take_token(&mut headers);
+        assert!(headers.is_empty(), "{values:?}");
+        if let Some(token) = &token {
+            assert_eq!(format!("{token:?}"), "Token(..)");
+        }
+        token.is_some()
+    };
+    assert!(take(&["Bearer a.b.c"]));
+    assert!(take(&["bearer a.b.c"]));
+    for none in [
+        &[][..],
+        &["Bearer a.b.c", "Bearer a.b.c"],
+        &["Bearer a.b.c", "Basic YTpi"],
+        &["Basic YTpi"],
+        &["Bearer"],
+        &["Bearer "],
+        &["Bearer a b"],
+        &["Bearer  a"],
+        &["a.b.c"],
+    ] {
+        assert!(!take(none), "{none:?}");
+    }
+}
+
+/// Before the signature held, every refusal is the answer to a request without a token, byte for
+/// byte. After it, the sender is told why, and nothing that the token says.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_s_refusal_has_a_reason_only_after_its_signature() {
+    let s = SignedIn::new().await;
+    let mut without = request("GET", WHOAMI, "", json!(null));
+    without.headers_mut().remove(header::AUTHORIZATION);
+    let (status, _, nothing) = s.send(without).await;
+    assert_eq!(status, 401);
+    let ann = s.token("ann");
+    let mut forged = ann.clone();
+    let within = forged.len() - 40..forged.len() - 39;
+    let other = if &forged[within.clone()] == "A" {
+        "Q"
+    } else {
+        "A"
+    };
+    forged.replace_range(within, other);
+    let mut unsigned = ann.rsplit_once('.').unwrap().0.to_owned();
+    unsigned.push('.');
+    for token in [
+        "x",
+        &unsigned,
+        &forged,
+        &s.token_with(json!({"iss": "https://other.example"})),
+        &s.token_with(json!({"aud": "other"})),
+        &s.token_with(json!({"exp": "soon"})),
+    ] {
+        let (status, _, v) = s.get(WHOAMI, token).await;
+        assert_eq!((status.as_u16(), &v), (401, &nothing), "{token}");
+    }
+
+    let now = now().unix_timestamp();
+    let many: Vec<String> = (0..257).map(|n| format!("g{n}")).collect();
+    for (claims, why) in [
+        (json!({"exp": now - 61}), "TOKEN_EXPIRED"),
+        (json!({"iat": now - 3700}), "TOKEN_TOO_OLD"),
+        (json!({"iat": now + 200}), "TOKEN_FROM_THE_FUTURE"),
+        (json!({"sub": "secret\u{200b}"}), "NO_SUBJECT"),
+        (json!({"groups": "secret"}), "BAD_GROUPS"),
+        (json!({"groups": many}), "TOO_MANY_GROUPS"),
+        (
+            json!({"groups": null, "_claim_names": {"groups": "secret"}}),
+            "GROUPS_NOT_IN_TOKEN",
+        ),
+    ] {
+        let (status, head, v) = s.get(WHOAMI, &s.token_with(claims)).await;
+        assert_eq!((status.as_u16(), reason(&v)), (401, &json!(why)), "{v}");
+        assert_eq!(v["error"]["status"], "UNAUTHENTICATED");
+        assert_eq!(head["connection"], "close");
+        assert!(!v.to_string().contains("secret"), "{v}");
+        if why == "GROUPS_NOT_IN_TOKEN" {
+            let said = v["error"]["message"].as_str().unwrap();
+            assert!(said.contains("only the groups that are assigned to this application"));
+        }
+    }
+    // A key id that is not held has the keys fetched again, and is told to come back until then. One
+    // that the provider does not have is no reason to tell either.
+    s.idp.rotate("k2");
+    let (status, _, v) = s.get(WHOAMI, &s.token("ann")).await;
+    assert_eq!(status, 503, "{v}");
+    s.keys.settled().await;
+    assert_eq!(s.get(WHOAMI, &s.token("ann")).await.0, 200);
+    s.idp.rotate("made-up");
+    let (status, _, v) = s.get(WHOAMI, &s.token("ann")).await;
+    assert_eq!((status.as_u16(), &v), (401, &nothing));
+    s.end().await;
+}
+
+/// N4, F1, F2: what changed since the providers were last read is seen by the decision, which checks
+/// the token again against the record as it is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_changed_before_the_decision_is_checked_again() {
+    let s = SignedIn::new().await;
+    s.e.grant(&web(), "viewer", "ann").await;
+    let ann = s.token("ann");
+    let later = json!("2100-01-01T00:00:00Z");
+    type Change = (&'static str, Value, u16, Value);
+    let changes: [Change; 6] = [
+        ("max_token_age_seconds", json!(7200), 200, json!(null)),
+        ("disabled", json!(true), 401, json!(null)),
+        ("audiences", json!(["other"]), 401, json!(null)),
+        ("algorithms", json!(["RS256"]), 401, json!(null)),
+        ("tokens_not_before", later, 401, json!("SIGNED_OUT")),
+        ("scopes", json!(["profile"]), 200, json!(null)),
+    ];
+    for (field, value, want, why) in changes {
+        for uri in [WHOAMI, NETWORKS] {
+            let was = s.e.store.get(&at(IDP_KEY)).await.unwrap().unwrap().value;
+            assert_eq!(s.get(uri, &ann).await.0, 200, "{field}: read, and kept");
+            s.change(|r| r["spec"][field] = value.clone()).await;
+            let (status, _, v) = s.get(uri, &ann).await;
+            assert_eq!(
+                (status.as_u16(), reason(&v)),
+                (want, &why),
+                "{field} {uri}: {v}"
+            );
+            // As it was, but for what the keys held go by.
+            s.change(|r| *r = serde_json::from_slice(&was).unwrap())
+                .await;
+            tokio::time::sleep(crate::tokens::KEPT).await;
+            let _ = s.get(uri, &ann).await;
+            s.keys.settled().await;
+        }
+    }
+    s.end().await;
+}
+
+/// N4, F3, F4: a write that was allowed is not made once the grant or the sign-in it rests on is gone,
+/// and nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sign_in_that_ended_before_the_commit_writes_nothing() {
+    let s = SignedIn::new().await;
+    let binding = s.e.grant(&web(), "editor", "ann").await;
+    let new = request("POST", NEW_NETWORK, &s.token("ann"), network());
+    assert_eq!(s.send(new).await.0, 200);
+    let network = async || s.e.store.get(&at(NETWORK_KEY)).await.unwrap().unwrap();
+    let was = network().await;
+    let spec = async |field: &'static str, value: Value| {
+        s.change(|r| r["spec"][field] = value).await;
+    };
+
+    // Over by its own time while the request waits, though nothing changed in the store.
+    let ends = now().unix_timestamp() - 45;
+    let ending = s.token_with(json!({"iat": ends - 60, "exp": ends}));
+    let refused_from = ends + torngat_oidc::LEEWAY.whole_seconds();
+    let wait = async || {
+        while now().unix_timestamp() < refused_from {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    };
+    let (status, v) = s.patch(&ending, wait).await;
+    assert_eq!((status, reason(&v)), (401, &json!("TOKEN_EXPIRED")), "{v}");
+    assert_eq!(network().await, was);
+
+    let ann = s.token("ann");
+    let (status, v) = s
+        .patch(&ann, async || spec("disabled", json!(true)).await)
+        .await;
+    assert_eq!(status, 401, "{v}");
+    spec("disabled", json!(false)).await;
+    let later = json!("2100-01-01T00:00:00Z");
+    let out = async || spec("tokens_not_before", later).await;
+    let (status, v) = s.patch(&ann, out).await;
+    assert_eq!((status, reason(&v)), (401, &json!("SIGNED_OUT")), "{v}");
+    spec("tokens_not_before", json!(null)).await;
+    let (status, v) = s
+        .patch(&ann, async || s.e.revoke(&web(), &binding).await)
+        .await;
+    assert_eq!(status, 403, "{v}");
+    assert_eq!(network().await, was);
+
+    // What is no reason to refuse: another change of the provider, and the last minute that every
+    // token is accepted for.
+    s.e.grant(&web(), "editor", "ann").await;
+    let longer = async || spec("max_token_age_seconds", json!(7200)).await;
+    let (status, v) = s.patch(&ann, longer).await;
+    assert_eq!(status, 200, "{v}");
+    let ends = now().unix_timestamp() - 30;
+    let last = s.token_with(json!({"iat": ends - 60, "exp": ends}));
+    assert_eq!(s.patch(&last, async || ()).await.0, 200);
+
+    // Other keys than those held: nothing is written before they are.
+    let was = network().await;
+    let raised = async || {
+        s.change(|r| r["status"]["keys_generation"] = json!(1))
+            .await
+    };
+    let (status, v) = s.patch(&ann, raised).await;
+    assert_eq!(status, 503, "{v}");
+    assert_eq!(network().await, was);
+    s.end().await;
+}
+
+/// N9: the path says whose providers count. A person of one organization is nobody on another's; where
+/// both recorded the same issuer and client id, they are that one's own person, with nothing that
+/// was granted in the first.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_user_of_one_organization_is_nobody_on_another_s_path() {
+    let s = SignedIn::new().await;
+    s.e.grant(&org(), "admin", "ann").await;
+    let ann = s.token("ann");
+    assert_eq!(s.get(NETWORKS, &ann).await.0, 200);
+    let of = |org: &str| Scope::Organization {
+        org: Name::new(org).unwrap(),
+    };
+    for name in ["beta", "gamma"] {
+        testing::write_project(&s.e.store, name, "web").await;
+    }
+    let mut other = provider(&of("beta"), Uuid::from_u128(20));
+    other["spec"]["issuer"] = json!("https://other.example");
+    s.e.put("iam/orgs/beta/providers/idp", other).await;
+    let same = s.record(&of("gamma"), Uuid::from_u128(21));
+    s.e.put("iam/orgs/gamma/providers/idp", same).await;
+    for nobody in ["beta", "nowhere", "Not A Name"] {
+        let uri = format!("/v1/orgs/{}/whoami", nobody.replace(' ', "%20"));
+        assert_eq!(s.get(&uri, &ann).await.0, 401, "{nobody}");
+    }
+    let gamma = "/v1/orgs/gamma/whoami";
+    assert_eq!(s.get(gamma, &ann).await.0, 503);
+    s.keys.settled().await;
+    let (status, _, v) = s.get(gamma, &ann).await;
+    assert_eq!(
+        (status.as_u16(), &v["organization"]),
+        (200, &json!("gamma"))
+    );
+    assert_eq!(v["provider_uid"], json!(Uuid::from_u128(21)));
+    let networks = "/v1/orgs/gamma/projects/web/networks";
+    assert_eq!(s.get(networks, &ann).await.0, 403);
+    s.end().await;
+}
+
+/// Whose person somebody is comes from the organization whose providers were read, and its uid from
+/// the store: not from a token that names another, or the platform.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_s_owner_is_whose_providers_were_read() {
+    let s = SignedIn::new().await;
+    let token = s.token_with(json!({
+        "organization": "beta", "org": "beta", "owner": "platform", "kind": "platform",
+        "organization_uid": Uuid::from_u128(9), "uid": Uuid::from_u128(9),
+    }));
+    let presented = SignIn::new(s.keys.clone()).presented(taken(&token), acme());
+    let owner = torngat_iam::PersonOwner::Organization {
+        name: acme(),
+        uid: uid(&s.e.store, &org()).await,
+    };
+    for again in [false, true] {
+        let (person, record) = presented.check(&s.e.st.seam, again).await.unwrap();
+        assert_eq!(person.owner, owner);
+        assert_eq!(person.provider_uid, IDP);
+        assert_eq!(record.key, at(IDP_KEY));
+    }
+    s.end().await;
+}
+
+/// F13: a token names somebody in the organization of the path, so nobody where the path has none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_is_nobody_s_where_no_organization_is_named() {
+    let s = SignedIn::new().await;
+    s.e.grant(&org(), "admin", "ann").await;
+    let ann = s.token("ann");
+    for uri in [
+        "/v1/version",
+        "/v1/operations/0193b2a4-0000-7000-8000-000000000001",
+        "/v1/orgs/acme/nothing",
+        "/v1/platform/nodes",
+        "/",
+    ] {
+        assert_eq!(s.get(uri, &ann).await.0, 401, "{uri}");
+    }
+    s.end().await;
+}
+
+/// An address that nothing was refused yet, on a listener that limits refusals.
+fn an_address() -> Limited {
+    Limited {
+        limit: RefusalLimit::default(),
+        source: Source::of([192, 0, 2, 1].into()),
+    }
+}
+
+/// The status that `app` answers `token` with, sent from `from`.
+async fn asked_from(app: &axum::Router, from: &Limited, token: &str) -> u16 {
+    let mut req = request("GET", WHOAMI, token, json!(null));
+    req.extensions_mut().insert(from.clone());
+    app.clone().oneshot(req).await.unwrap().status().as_u16()
+}
+
+/// While no read of the list of providers can begin, a token whose signature was checked and which is
+/// refused is told to come again, and counts all the same: such checks are not to be had for
+/// nothing. One that needed no such check does not count, as its provider may be a new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_refused_by_the_last_list_is_counted() {
+    let s = SignedIn::new().await;
+    let by = SignIn::new(s.keys.clone());
+    let side = Some(crate::routes::Side::Tenant);
+    let roles = Arc::new(Roles::default());
+    let app = crate::gated(side, s.e.st.clone(), roles, Some(by.clone()));
+    let ann = s.token("ann");
+    let other = s.token_with(json!({"iss": "https://other.example"}));
+    let expired = s.token_with(json!({"exp": now().unix_timestamp() - 61}));
+    let (of_ann, _) = ann.rsplit_once('.').unwrap();
+    let (_, signature) = expired.rsplit_once('.').unwrap();
+    let forged = format!("{of_ann}.{signature}");
+    for refused in [&forged, &expired] {
+        let from = an_address();
+        assert_eq!(asked_from(&app, &from, &ann).await, 200);
+        let full = by.reads().try_acquire_many(READS as u32).unwrap();
+        tokio::time::sleep(crate::tokens::KEPT).await;
+        for _ in 0..12 {
+            assert_eq!(asked_from(&app, &from, &other).await, 503);
+        }
+        for _ in 0..crate::auth::MAX_REFUSALS {
+            assert_eq!(asked_from(&app, &from, refused).await, 503);
+        }
+        assert_eq!(asked_from(&app, &from, &ann).await, 429);
+        drop(full);
+    }
+    s.end().await;
+}
+
+/// People whose provider signs with a new key are told to come again while it is fetched, or while the
+/// provider does not answer, and their address is not held back for it. A key that is not there once
+/// the provider was asked, less than a minute ago, is taken for made up: refused, and counted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_key_of_a_provider_holds_no_address_back() {
+    let s = SignedIn::new().await;
+    let from = an_address();
+    let ask = async |token: &str| asked_from(&s.app, &from, token).await;
+    s.idp.rotate("k2");
+    let ann = s.token("ann");
+    let (status, head, _) = s.get(WHOAMI, &ann).await;
+    let again = &head["retry-after"];
+    assert_eq!((status.as_u16(), again), (503, &"1".parse().unwrap()));
+    s.keys.settled().await;
+    assert_eq!(ask(&ann).await, 200);
+    let elsewhere = Double::start().await;
+    elsewhere.rotate("made-up");
+    let made_up = elsewhere.token(&SignedIn::claims("ann"));
+    for _ in 0..crate::auth::MAX_REFUSALS {
+        assert_eq!(ask(&made_up).await, 401);
+    }
+    assert_eq!(ask(&ann).await, 429);
+    s.end().await;
+
+    let s = SignedIn::new().await;
+    let from = an_address();
+    let ask = async |token: &str| asked_from(&s.app, &from, token).await;
+    let before = s.token("ann");
+    s.idp.rotate("k2");
+    let after = s.token("ann");
+    let down = b"HTTP/1.1 503 Down\r\nContent-Length: 0\r\n\r\n".to_vec();
+    s.idp.answer(DISCOVERY, Some(Sends::Raw(down)));
+    for _ in 0..crate::auth::MAX_REFUSALS + 2 {
+        assert_eq!(ask(&after).await, 503);
+        s.keys.settled().await;
+    }
+    assert_eq!(ask(&before).await, 200);
+    s.end().await;
+}
+
+/// The fetch that brings a new key may end between the look at the keys held and the question whether
+/// the key may still come: the token is then checked with it, not refused. A key that is not there at
+/// the second look either is refused, and one that may come is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_that_comes_during_the_check_is_used() {
+    let s = SignedIn::new().await;
+    let stored = s.e.store.get(&at(IDP_KEY)).await.unwrap().unwrap();
+    let provider = checks(&serde_json::from_slice(&stored.value).unwrap());
+    let record = Record {
+        provider: &provider,
+        organization: uid(&s.e.store, &org()).await,
+        certificate: Some(s.idp.ca()),
+    };
+    let held = || s.keys.keys(record, std::time::Instant::now()).unwrap();
+    let old = held();
+    s.idp.rotate("k2");
+    let ann = s.token("ann");
+    assert_eq!(s.get(WHOAMI, &ann).await.0, 503);
+    s.keys.settled().await;
+    let new = held();
+    let token = Unverified::parse(ann.as_bytes()).unwrap();
+    let check = |sets: [_; 2], may_come| {
+        let sets = Mutex::new(sets.into_iter());
+        let held = || sets.lock().unwrap().next();
+        verified(&token, &provider, held, || may_come).map(|_| ())
+    };
+    assert!(check([&old, &new].map(Arc::clone), false).is_ok());
+    let gone = check([&old, &old].map(Arc::clone), false);
+    assert!(matches!(gone, Err(ApiError::Unauthenticated)), "{gone:?}");
+    let later = check([&old, &new].map(Arc::clone), true);
+    assert!(matches!(later, Err(ApiError::SignInUnchecked)), "{later:?}");
+    s.end().await;
+}
+
+/// Who signed in to an organization that the operator froze is still somebody there: they are told who
+/// they are, read what they may, and read why it is frozen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_of_a_frozen_organization_signs_in_and_reads() {
+    let s = SignedIn::with_network().await;
+    s.e.grant(&org(), "admin", "ada").await;
+    let freeze = json!({"organization": "acme", "level": "stopped", "reason": "unpaid"});
+    let asked = ("POST", "/v1/platform/freezes", freeze);
+    let (status, _, said) = s.e.call(Roles::default(), asked.0, asked.1, asked.2).await;
+    assert_eq!(status, 200, "{said}");
+    let (status, _, v) = s.get(WHOAMI, &s.token("ann")).await;
+    assert_eq!((status.as_u16(), &v["subject"]), (200, &json!("ann")));
+    assert_eq!(s.get(NETWORK, &s.token("ann")).await.0, 200);
+    let (status, _, v) = s.get("/v1/orgs/acme/freezes", &s.token("ada")).await;
+    assert_eq!(
+        (status.as_u16(), &v["items"][0]["reason"]),
+        (200, &json!("unpaid"))
+    );
+    s.end().await;
+}
+
+/// A refused token counts against its address as a refused key does, and an answer that only says to
+/// come again does not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_refused_token_is_counted_and_a_later_is_not() {
+    let s = SignedIn::without_keys().await;
+    let from = an_address();
+    let send = async |token: &str| asked_from(&s.app, &from, token).await;
+    // Its keys cannot be fetched, so each is answered so.
+    s.change(|r| r["spec"]["ca"] = json!(null)).await;
+    let ann = s.token("ann");
+    for _ in 0..12 {
+        assert_eq!(send(&ann).await, 503);
+    }
+    for _ in 0..crate::auth::MAX_REFUSALS {
+        assert_eq!(send("x").await, 401);
+    }
+    assert_eq!(send(&ann).await, 429);
+    s.end().await;
+}
+
+/// A record that cannot be read refuses everybody of the organization for now: never "no provider",
+/// which would be `401`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_token_is_not_refused_for_a_record_that_cannot_be_read() {
+    let s = SignedIn::without_keys().await;
+    s.e.put_raw("iam/orgs/acme/providers/other", b"{}".to_vec())
+        .await;
+    assert_eq!(s.get(WHOAMI, &s.token("ann")).await.0, 503);
+    s.end().await;
+}
+
+/// N10, F14: an organization's providers are read once for all who ask within the second, made-up
+/// names too, and at most [`READS`] organizations' at once: one more is told to come again, and one
+/// whose providers are held is not held up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn made_up_organizations_cost_a_bounded_number_of_reads() {
+    let s = SignedIn::without_keys().await;
+    let by = SignIn::new(s.keys.clone());
+    let name = |n: usize| Name::new(format!("made-up-{n}")).unwrap();
+    let acme = acme();
+    let providers = async |org: &Name| {
+        let known = by.providers_of(&s.e.st.seam, org).await?;
+        assert!(!known.old);
+        Ok::<_, ApiError>(known.providers)
+    };
+    let (first, again) = tokio::join!(providers(&acme), providers(&acme));
+    let first = first.unwrap();
+    assert!(Arc::ptr_eq(&first, &again.unwrap()), "one read for both");
+    let held = by.reads().try_acquire_many(READS as u32).unwrap();
+    let kept = providers(&acme).await.unwrap();
+    assert!(Arc::ptr_eq(&first, &kept));
+    let refused = providers(&name(0)).await;
+    assert!(matches!(refused, Err(ApiError::SignInUnchecked)));
+    drop(held);
+    let nobody = providers(&name(0)).await.unwrap();
+    assert!(Arc::ptr_eq(&nobody, &providers(&name(0)).await.unwrap()));
+    tokio::time::sleep(crate::tokens::KEPT).await;
+    let later = providers(&acme).await.unwrap();
+    assert!(!Arc::ptr_eq(&first, &later), "read again after a second");
+    // Names that were asked for and are over make room.
+    for n in 0..MAX_KEPT + 10 {
+        let _ = by.slot(&name(n)).unwrap();
+    }
+    assert!(by.kept() <= MAX_KEPT, "{}", by.kept());
+    s.end().await;
+}
+
+/// F14: a caller that goes away does not end the read it began, nor give its organization's turn to
+/// another: sending and going away begins no second read, and what the first finds is kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_given_up_begins_no_second_read() {
+    let s = SignedIn::without_keys().await;
+    let held = Held::new(&s.e.store);
+    let seam = s.e.st.seam.clone().with_read_index(held.clone());
+    let (by, acme) = (SignIn::new(s.keys.clone()), acme());
+    for _ in 0..3 {
+        let asked = by.providers_of(&seam, &acme);
+        let given_up = tokio::time::timeout(Duration::from_millis(100), asked).await;
+        assert!(given_up.is_err());
+        held.until_entered(1).await;
+    }
+    assert_eq!(held.entered.load(Ordering::SeqCst), 1);
+    assert_eq!(by.reads().available_permits(), READS - 1);
+    held.go.add_permits(READS);
+    // Once it ended, with no place for another.
+    let _places = by.reads().acquire_many(READS as u32).await.unwrap();
+    assert!(by.providers_of(&seam, &acme).await.is_ok());
+    assert_eq!(held.entered.load(Ordering::SeqCst), 1);
+    s.end().await;
+}
+
+/// A source of read indexes that answers nothing, and counts what it is asked.
+struct Fails(AtomicUsize);
+
+impl ReadIndexed for Fails {
+    fn apply_read_index(&self, _: Instant) -> Answer<'_, u64> {
+        Box::pin(async { Err("not asked here".into()) })
+    }
+
+    fn read_set(&self, _: ReadSet, _: Instant) -> Answer<'_, SetRead> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Err("no answer".into()) })
+    }
+}
+
+/// A read that is not answered is not begun again within the second either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_read_that_fails_is_made_once_a_second() {
+    let s = SignedIn::without_keys().await;
+    let fails = Arc::new(Fails(AtomicUsize::new(0)));
+    let seam = s.e.st.seam.clone().with_read_index(fails.clone());
+    let by = SignIn::new(s.keys.clone());
+    let from = Instant::now();
+    for _ in 0..50 {
+        let told = by.providers_of(&seam, &acme()).await;
+        assert!(matches!(told, Err(ApiError::SignInUnchecked)));
+    }
+    let seconds = from.elapsed().as_secs() as usize;
+    let reads = fails.0.load(Ordering::SeqCst);
+    assert!((1..=seconds + 1).contains(&reads), "{reads} in {seconds} s");
+    tokio::time::sleep(crate::tokens::KEPT).await;
+    assert!(by.providers_of(&seam, &acme()).await.is_err());
+    assert_eq!(fails.0.load(Ordering::SeqCst), reads + 1);
+    s.end().await;
+}
+
+/// While no read can begin, an organization's providers as last read let a person on, whose decision
+/// reads the record again, and refuse nobody: a provider may have been added or started since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_last_list_lets_on_and_refuses_nobody() {
+    let s = SignedIn::new().await;
+    let by = SignIn::new(s.keys.clone());
+    let check = async |token: &str| {
+        let presented = by.presented(taken(token), acme());
+        presented.check(&s.e.st.seam, false).await.map(|_| ())
+    };
+    let ann = s.token("ann");
+    let other = s.token_with(json!({"iss": "https://other.example"}));
+    let expired = s.token_with(json!({"exp": now().unix_timestamp() - 61}));
+    let later = async || tokio::time::sleep(crate::tokens::KEPT).await;
+    assert!(check(&ann).await.is_ok());
+
+    let full = by.reads().try_acquire_many(READS as u32).unwrap();
+    later().await;
+    assert!(check(&ann).await.is_ok());
+    let told = check(&other).await;
+    assert!(matches!(told, Err(ApiError::SignInUnchecked)), "{told:?}");
+    let told = check(&expired).await;
+    let counted = matches!(told, Err(ApiError::SignInRefusedForNow));
+    assert!(counted, "{told:?}");
+    drop(full);
+    let told = check(&other).await;
+    assert!(matches!(told, Err(ApiError::Unauthenticated)), "{told:?}");
+    let told = check(&expired).await;
+    assert!(matches!(told, Err(ApiError::TokenRefused(_))), "{told:?}");
+
+    // One that was stopped then and is started now: its keys are not thrown away for the old list.
+    s.change(|r| r["spec"]["disabled"] = json!(true)).await;
+    later().await;
+    assert!(matches!(
+        check(&ann).await,
+        Err(ApiError::Unauthenticated | ApiError::SignInUnchecked)
+    ));
+    s.change(|r| r["spec"]["disabled"] = json!(false)).await;
+    let _full = by.reads().try_acquire_many(READS as u32).unwrap();
+    let _ = s.get(WHOAMI, &ann).await;
+    s.keys.settled().await;
+    later().await;
+    assert_eq!(s.get(WHOAMI, &ann).await.0, 200);
+    let told = check(&ann).await;
+    assert!(matches!(told, Err(ApiError::SignInUnchecked)), "{told:?}");
+    assert_eq!(s.get(WHOAMI, &ann).await.0, 200, "the keys are held still");
+    s.end().await;
+}
+
+/// Somebody who signed in and was granted nothing: `403` on every route of an organization and of
+/// what is in it, and `whoami` alone answers them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_without_a_role_is_denied_on_every_route_of_an_organization() {
+    let s = SignedIn::new().await;
+    let ann = s.token("ann");
+    let table = crate::routes::table();
+    let of_people = |r: &&crate::routes::Route| r.path.starts_with("/v1/orgs/");
+    let mut denied = 0;
+    for route in table.routes().iter().filter(of_people) {
+        let named = route.path.replace("{org}", "acme");
+        let named = named.replace("{project}", "web").replace("{part}", "1");
+        let uri = named.replace(['{', '}'], "");
+        let method = format!("{:?}", route.verb).to_uppercase();
+        let (status, _, v) = s.send(request(&method, &uri, &ann, json!({}))).await;
+        let want = match (route.access, route.path.ends_with("/{role}")) {
+            // The organization has no role `role`.
+            (crate::routes::Access::SignedIn { .. }, true) => 404,
+            (crate::routes::Access::SignedIn { .. }, false) => 200,
+            _ => 403,
+        };
+        assert_eq!(status, want, "{method} {uri}: {v}");
+        denied += usize::from(want == 403);
+    }
+    assert!(denied > 20, "{denied}");
+    s.end().await;
+}
+
+/// What is wrong with the rest of a path is told to somebody who signed in as it is to a key, and
+/// does not count against their address; without a good token it is `401`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_wrong_path_is_told_to_a_person_as_to_a_key() {
+    let s = SignedIn::new().await;
+    let ann = s.token("ann");
+    for uri in [
+        "/v1/orgs/acme/projects/Not%20A%20Name/networks",
+        "/v1/orgs/acme/projects/%FF/networks",
+        "/v1/orgs/acme:nothing",
+    ] {
+        let mut by_key = request("GET", uri, "", json!(null));
+        by_key.extensions_mut().insert(testing::admin());
+        let (status, _, told) = s.send(by_key).await;
+        assert_eq!(status, 400, "{uri}: {told}");
+        let (status, _, v) = s.get(uri, &ann).await;
+        assert_eq!((status.as_u16(), v), (400, told), "{uri}");
+        assert_eq!(s.get(uri, "x.y.z").await.0, 401, "{uri}");
+    }
+    s.end().await;
+}
+
+/// N1: no program takes a token yet, and none is to before R3-11d2, which leaves a provider's tokens
+/// to the exchange alone. The first that does is the customers' side of the API server,
+/// together with what the notes say of it (`docs/SECURITY-NOTES.md`, IAM).
+#[test]
+fn only_the_api_server_checks_tokens() {
+    let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..")];
+    let (mut read, mut named) = (0, Vec::new());
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let apart = ["oidc", "apiserver", "target"];
+            if path.is_dir() && !apart.iter().any(|d| path.ends_with(d)) {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                read += 1;
+                if text.contains("ProviderKeys") || text.contains("customers_router") {
+                    named.push(path);
+                }
+            }
+        }
+    }
+    assert!(read > 100, "{read} files");
+    assert!(named.is_empty(), "{named:?}");
+}

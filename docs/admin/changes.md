@@ -407,6 +407,7 @@ of its reads, lists, creates and changes:
 - The platform can have identity providers of its own, for operators: `torngat provider` with `--platform`, and
   `/v1/platform/identityProviders`. Nobody can sign in with those yet either. A cluster that is
   updated has nothing to do for them.
+- `GET /v1/orgs/{org}/whoami` is new: it answers the name of the administrator key that a request is made with.
 
 ## The command-line client can keep a person's sign-in
 

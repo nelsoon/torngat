@@ -55,6 +55,10 @@ pub enum ApiError {
     InvalidArgument(String),
     #[error("authentication required")]
     Unauthenticated,
+    /// The caller's token was signed by a provider of the organization, and is refused all the same:
+    /// one of those with a [`torngat_oidc::Refusal::public_reason`], which is in the `details`.
+    #[error("{0}")]
+    TokenRefused(torngat_oidc::Refusal),
     /// Too many refused requests from the caller's address ([`crate::auth::RefusalLimit`]).
     #[error("too many failed authentications from this address: wait a minute")]
     TooManyRefusals,
@@ -128,6 +132,16 @@ pub enum ApiError {
     /// answer): nothing was done, `503` with `Retry-After` as [`ApiError::NoLeader`] (#144 8d).
     #[error("the caller's key cannot be checked now: retry")]
     KeyUnchecked,
+    /// The caller's token could not be checked now: its provider's keys are not held yet, the
+    /// organization's providers were not read, or they kept changing. Nothing was done, `503` with
+    /// `Retry-After` as [`ApiError::NoLeader`].
+    #[error("a sign-in cannot be checked now: retry")]
+    SignInUnchecked,
+    /// The same answer, to a token whose signature was checked and which was refused by a list of
+    /// providers that may be out of date: that check is work, so it is counted against the caller's
+    /// address as a refusal.
+    #[error("a sign-in cannot be checked now: retry")]
+    SignInRefusedForNow,
     /// The caller, authenticated, does not have the permission its request needs. Names the
     /// permission and what it was asked on, both from the request itself.
     #[error("{}", .roles.says(*.permission, .resource))]
@@ -198,7 +212,9 @@ impl ApiError {
     fn parts(&self) -> (StatusCode, &'static str) {
         match self {
             ApiError::InvalidArgument(_) => (StatusCode::BAD_REQUEST, "INVALID_ARGUMENT"),
-            ApiError::Unauthenticated => (StatusCode::UNAUTHORIZED, "UNAUTHENTICATED"),
+            ApiError::Unauthenticated | ApiError::TokenRefused(_) => {
+                (StatusCode::UNAUTHORIZED, "UNAUTHENTICATED")
+            }
             ApiError::TooManyRefusals
             | ApiError::TooManyInFlight
             | ApiError::PrincipalInFlight
@@ -225,6 +241,8 @@ impl ApiError {
             | ApiError::NoLeader
             | ApiError::NotCaughtUp
             | ApiError::KeyUnchecked
+            | ApiError::SignInUnchecked
+            | ApiError::SignInRefusedForNow
             | ApiError::PermissionUnchecked
             | ApiError::DenyRulesUnreadable
             | ApiError::NotCleared(_) => (StatusCode::SERVICE_UNAVAILABLE, "UNAVAILABLE"),
@@ -232,16 +250,41 @@ impl ApiError {
         }
     }
 
+    /// Nothing was done: the client may send the request elsewhere, or again after a second.
+    fn is_to_repeat(&self) -> bool {
+        matches!(
+            self,
+            ApiError::NoLeader
+                | ApiError::NotCaughtUp
+                | ApiError::KeyUnchecked
+                | ApiError::SignInUnchecked
+                | ApiError::SignInRefusedForNow
+                | ApiError::PermissionUnchecked
+                | ApiError::DenyRulesUnreadable
+                | ApiError::NotCleared(_)
+                | ApiError::TooManyInFlight
+                | ApiError::PrincipalInFlight
+                | ApiError::ApiBusy
+        )
+    }
+
+    /// A client takes it that nothing was done: a `401` too, after which it signs in again and
+    /// repeats the request.
+    pub(crate) fn says_nothing_was_done(&self) -> bool {
+        self.parts().0 == StatusCode::UNAUTHORIZED || self.is_to_repeat()
+    }
+
     /// The one entry of the AIP-193 `details`: which bound on the requests served at once
-    /// ([`crate::places`]) refused the request, as the `reason` of an `ErrorInfo`, or which role binding
-    /// gives the same, or that the limits cannot be read; or the permission it lacks and the roles
-    /// that would do ([`torngat_api::iam::PermissionDenied`]); or the limits it goes over
-    /// ([`torngat_api::constraints::ConstraintViolated`]).
+    /// ([`crate::places`]) refused the request, or why the caller's token was, as the `reason` of an
+    /// `ErrorInfo`, or which role binding gives the same, or that the limits cannot be read; or the
+    /// permission it lacks and the roles that would do ([`torngat_api::iam::PermissionDenied`]); or the
+    /// limits it goes over ([`torngat_api::constraints::ConstraintViolated`]).
     fn detail(&self) -> Option<Value> {
         let of_request = json!({"place": "request"});
         let (reason, metadata) = match self {
             ApiError::PrincipalInFlight => ("PRINCIPAL_IN_FLIGHT", of_request),
             ApiError::ApiBusy => ("API_BUSY", of_request),
+            ApiError::TokenRefused(refusal) => (refusal.public_reason()?, json!({})),
             ApiError::AlreadyGiven { id: Some(id), .. } => {
                 ("ROLE_ALREADY_GIVEN", json!({"role_binding": id}))
             }
@@ -394,26 +437,17 @@ impl IntoResponse for ApiError {
         // that refused requests cannot hold connections open. Nor does one whose body did not come.
         if matches!(
             self,
-            ApiError::Unauthenticated | ApiError::TooManyRefusals | ApiError::BodyTooSlow
+            ApiError::Unauthenticated
+                | ApiError::TokenRefused(_)
+                | ApiError::TooManyRefusals
+                | ApiError::BodyTooSlow
         ) {
             resp.headers_mut().insert(
                 axum::http::header::CONNECTION,
                 axum::http::HeaderValue::from_static("close"),
             );
         }
-        // Nothing was done: the client may send the request elsewhere, or again after a second.
-        if matches!(
-            self,
-            ApiError::NoLeader
-                | ApiError::NotCaughtUp
-                | ApiError::KeyUnchecked
-                | ApiError::PermissionUnchecked
-                | ApiError::DenyRulesUnreadable
-                | ApiError::NotCleared(_)
-                | ApiError::TooManyInFlight
-                | ApiError::PrincipalInFlight
-                | ApiError::ApiBusy
-        ) {
+        if self.is_to_repeat() {
             resp.headers_mut().insert(
                 axum::http::header::RETRY_AFTER,
                 axum::http::HeaderValue::from_static(RETRY_AFTER),

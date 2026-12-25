@@ -1,0 +1,466 @@
+//! A person's token as the credential of a request (#557): whose providers are asked, the checks of
+//! `torngat_oidc` against the one that vouches for it, and who the person is.
+//!
+//! The organization that the path names says whose providers count, so a person is somebody in that
+//! organization alone. Its providers are read once a second at most, and at most [`READS`] such reads
+//! run at once ([`SignIn::providers_of`]): a token that nobody signed names any organization and
+//! costs no more. What was found then only refuses, or is checked again: the decision's own read
+//! finds the provider's record as it is ([`crate::load`]), and when it is another one by then, the
+//! token is checked again against the record of that moment ([`Presented::check`]).
+//!
+//! Nothing of a token is logged before its signature held, and after it only the provider's path and
+//! the reason. No program gives the API the keys it checks tokens with yet
+//! ([`crate::customers_router`]), so no listener reads one.
+
+use std::collections::HashMap;
+use std::fmt;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use axum::Extension;
+use axum::http::{HeaderMap, header};
+use tokio::sync::Semaphore;
+use tokio::time::Instant;
+use torngat_api::identity::{IdentityProvider, SubjectClaim, TokenAlgorithm};
+use torngat_api::tenancy::State as Life;
+use torngat_api::whoami::WhoAmI;
+use torngat_api::{Name, Scope};
+use torngat_iam::{Person, PersonOwner, Principal, Subject};
+use torngat_oidc::{
+    Algorithm, KeySet, KeySource, ProviderKeys, Record, Refusal, Signed, Unverified,
+};
+use torngat_seam::Seam;
+use torngat_store::{ReadSet, SetRead};
+use uuid::Uuid;
+use zeroize::Zeroizing;
+
+use crate::ApiError;
+use crate::answer::Show;
+use crate::auth::Authorized;
+use crate::handlers::{last_segment, now};
+use crate::identity_providers::whole_record;
+use crate::load::{LOAD_WITHIN, Stamp, given_on};
+use crate::tenancy::{read_state, state_key};
+
+/// Reads of an organization's providers at once in one program, one for each organization. Apart from
+/// the places of the decisions' reads, which only somebody whose token held takes.
+pub const READS: usize = 16;
+/// How long the providers of an organization are kept, once read.
+pub const KEPT: Duration = Duration::from_secs(1);
+/// Organizations whose providers are kept at once.
+pub const MAX_KEPT: usize = 4096;
+
+/// A bearer token. Erased once the request it came with is over; never shown.
+#[derive(Clone)]
+pub(crate) struct Token(Arc<Zeroizing<Vec<u8>>>);
+
+impl fmt::Debug for Token {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Token(..)")
+    }
+}
+
+/// Takes `Authorization` off the request, whatever it holds: no handler sees it. The token, when
+/// there is that header once and it is `Bearer` and one token.
+pub(crate) fn take_token(headers: &mut HeaderMap) -> Option<Token> {
+    let mut all = headers.get_all(header::AUTHORIZATION).iter();
+    let token = match (all.next(), all.next()) {
+        (Some(one), None) => bearer(one.as_bytes()),
+        _ => None,
+    };
+    headers.remove(header::AUTHORIZATION);
+    token
+}
+
+fn bearer(value: &[u8]) -> Option<Token> {
+    let (scheme, token) = value.split_at_checked(b"Bearer ".len())?;
+    let one = !token.is_empty() && !token.contains(&b' ');
+    (one && scheme.eq_ignore_ascii_case(b"Bearer "))
+        .then(|| Token(Arc::new(Zeroizing::new(token.to_vec()))))
+}
+
+/// What tokens are checked with, shared by its clones.
+#[derive(Debug, Clone)]
+pub(crate) struct SignIn(Arc<Inner>);
+
+#[derive(Debug)]
+struct Inner {
+    keys: ProviderKeys,
+    /// By the organization's name.
+    kept: Mutex<HashMap<Name, Arc<Slot>>>,
+    reads: Arc<Semaphore>,
+}
+
+/// The providers of one organization, locked while they are read: the others who ask wait for it.
+pub(crate) type Slot = tokio::sync::Mutex<Kept>;
+
+#[derive(Debug, Default)]
+pub(crate) struct Kept {
+    /// When the last read began, and whether it was answered.
+    read: Option<(Instant, bool)>,
+    /// What the last read that was answered found.
+    providers: Option<Arc<Providers>>,
+}
+
+impl Kept {
+    /// Whether the last read began less than [`KEPT`] ago, and so none begins now.
+    fn is_recent(&self) -> bool {
+        self.read.is_some_and(|(at, _)| at.elapsed() < KEPT)
+    }
+}
+
+/// The providers of an organization, as [`SignIn::providers_of`] has them.
+#[derive(Debug)]
+pub(crate) struct Known {
+    pub(crate) providers: Arc<Providers>,
+    /// Of longer than [`KEPT`] ago, as no read of them can begin now. They let somebody on, whose
+    /// decision reads the record again, and refuse nobody.
+    pub(crate) old: bool,
+}
+
+/// The identity providers of an organization, as read.
+#[derive(Debug)]
+pub(crate) enum Providers {
+    /// There is no such organization.
+    None,
+    /// The state of the organization or the record of a provider cannot be read. Which one it is does
+    /// not matter: the decision would refuse everybody of the organization too.
+    Unreadable,
+    Of {
+        organization: Uuid,
+        providers: Vec<Vouches>,
+    },
+}
+
+/// A provider's record, for the checks of a token.
+#[derive(Debug)]
+pub(crate) struct Vouches {
+    provider: torngat_oidc::Provider,
+    name: Name,
+    uid: Uuid,
+    /// What its server's certificate is checked with, when it says.
+    certificate: Option<String>,
+    groups_are_names: bool,
+    /// The record as it was read.
+    stamp: Stamp,
+}
+
+/// A token of somebody who calls `organization`, to be checked, and again when the record that it
+/// was checked against changed.
+#[derive(Debug, Clone)]
+pub(crate) struct Presented {
+    by: SignIn,
+    token: Token,
+    organization: Name,
+}
+
+impl Presented {
+    /// Who the token names in the organization, and the record that says so. `again`: against the
+    /// records as they are now, not as they were a moment ago.
+    ///
+    /// `401` without a reason unless a provider of the organization signed the token; `503` while
+    /// that cannot be told.
+    pub(crate) async fn check(
+        &self,
+        seam: &Seam,
+        again: bool,
+    ) -> Result<(Person, Stamp), ApiError> {
+        let org = &self.organization;
+        // Before anything is read for it.
+        let token = Unverified::parse(&self.token.0).map_err(|_| ApiError::Unauthenticated)?;
+        let known = if again {
+            Known {
+                providers: Arc::new(read(seam, org).await?),
+                old: false,
+            }
+        } else {
+            self.by.providers_of(seam, org).await?
+        };
+        let checked = self.check_against(&known, &token);
+        checked.map_err(|e| match e {
+            ApiError::TokenRefused(_) if known.old => ApiError::SignInRefusedForNow,
+            ApiError::Unauthenticated if known.old => ApiError::SignInUnchecked,
+            ApiError::TokenRefused(refusal) if refusal.public_reason().is_none() => {
+                ApiError::Unauthenticated
+            }
+            e => e,
+        })
+    }
+
+    /// [`ApiError::TokenRefused`] whenever the signature was checked, also when its sender is not to
+    /// be told why.
+    fn check_against(
+        &self,
+        known: &Known,
+        token: &Unverified<'_>,
+    ) -> Result<(Person, Stamp), ApiError> {
+        let org = &self.organization;
+        let (organization, providers) = match &*known.providers {
+            Providers::None => return Err(ApiError::Unauthenticated),
+            Providers::Unreadable => return Err(ApiError::SignInUnchecked),
+            Providers::Of {
+                organization,
+                providers,
+            } => (*organization, providers),
+        };
+        // No two providers of an organization have one issuer.
+        let vouches = |v: &&Vouches| token.vouched_by(&v.provider).is_ok();
+        let by = providers.iter().find(vouches);
+        let by = by.ok_or(ApiError::Unauthenticated)?;
+        let record = Record {
+            provider: &by.provider,
+            organization,
+            certificate: by.certificate.as_deref(),
+        };
+        let (keys, asked) = (&self.by.0.keys, std::time::Instant::now());
+        let known = || keys.keys(record, asked);
+        let signed = verified(token, &by.provider, known, || {
+            keys.unknown_key(record, asked)
+        })?;
+        let identity = signed.check(now()).map_err(|refusal| {
+            tracing::info!(%org, provider = %by.name, %refusal, "a token was refused");
+            ApiError::TokenRefused(refusal)
+        })?;
+        let subject = Subject::new(identity.subject());
+        let person = Person {
+            // Whose providers were read, from the state read with them: nothing that the token says.
+            owner: PersonOwner::Organization {
+                name: org.clone(),
+                uid: organization,
+            },
+            provider: by.name.clone(),
+            provider_uid: by.uid,
+            subject: subject.map_err(|_| ApiError::TokenRefused(Refusal::NoSubject))?,
+            groups: identity.groups().clone(),
+            groups_are_names: by.groups_are_names,
+            until: identity.until(),
+        };
+        Ok((person, by.stamp.clone()))
+    }
+}
+
+/// `token`, signed by one of the keys that are `known`. `may_come`: whether one that is not may come yet; then it
+/// is not refused.
+pub(crate) fn verified<'a>(
+    token: &'a Unverified<'_>,
+    provider: &'a torngat_oidc::Provider,
+    known: impl Fn() -> Option<Arc<KeySet>>,
+    may_come: impl FnOnce() -> bool,
+) -> Result<Signed<'a>, ApiError> {
+    let verify = || {
+        let known = known().ok_or(ApiError::SignInUnchecked)?;
+        Ok::<_, ApiError>(token.verify(provider, &known))
+    };
+    let mut signed = verify()?;
+    if matches!(signed, Err(Refusal::UnknownKey)) {
+        if may_come() {
+            return Err(ApiError::SignInUnchecked);
+        }
+        // The fetch that brought it may have ended since the keys were read.
+        signed = verify()?;
+    }
+    signed.map_err(|e| match e {
+        Refusal::KeysOfAnotherSource => ApiError::SignInUnchecked,
+        Refusal::Signature => ApiError::TokenRefused(e),
+        _ => ApiError::Unauthenticated,
+    })
+}
+
+impl SignIn {
+    pub(crate) fn new(keys: ProviderKeys) -> Self {
+        Self(Arc::new(Inner {
+            keys,
+            kept: Mutex::default(),
+            reads: Arc::new(Semaphore::new(READS)),
+        }))
+    }
+
+    pub(crate) fn presented(&self, token: Token, organization: Name) -> Presented {
+        Presented {
+            by: self.clone(),
+            token,
+            organization,
+        }
+    }
+
+    /// The providers of `org` as they were [`KEPT`] ago at most; while [`READS`] others are being
+    /// read, as they were when last read, however long ago. `503` when they never were, and when the
+    /// read of the last [`KEPT`] was not answered.
+    pub(crate) async fn providers_of(&self, seam: &Seam, org: &Name) -> Result<Known, ApiError> {
+        let slot = self.slot(org)?;
+        let within = tokio::time::timeout(LOAD_WITHIN, slot.lock_owned()).await;
+        let mut kept = within.map_err(|_| ApiError::SignInUnchecked)?;
+        let last = |kept: &Kept, old| {
+            let providers = kept.providers.clone().ok_or(ApiError::SignInUnchecked)?;
+            Ok(Known { providers, old })
+        };
+        if kept.is_recent() {
+            return match kept.read {
+                Some((_, true)) => last(&kept, false),
+                _ => Err(ApiError::SignInUnchecked),
+            };
+        }
+        let Ok(place) = self.0.reads.clone().try_acquire_owned() else {
+            return last(&kept, true);
+        };
+        // In a task of its own, with its place and the organization's: a caller that goes away ends
+        // neither the read nor the others' wait for it, and what it finds is kept.
+        let (seam, of) = (seam.clone(), org.clone());
+        let reading = tokio::spawn(async move {
+            let _place = place;
+            let at = Instant::now();
+            kept.read = Some((at, false));
+            let providers = Arc::new(read(&seam, &of).await?);
+            *kept = Kept {
+                read: Some((at, true)),
+                providers: Some(providers.clone()),
+            };
+            Ok::<_, ApiError>(providers)
+        });
+        let providers = reading.await.map_err(|e| not_read(org, e))??;
+        Ok(Known {
+            providers,
+            old: false,
+        })
+    }
+
+    #[cfg(all(test, feature = "test-util"))]
+    pub(crate) fn reads(&self) -> &Semaphore {
+        &self.0.reads
+    }
+
+    #[cfg(all(test, feature = "test-util"))]
+    pub(crate) fn kept(&self) -> usize {
+        self.0
+            .kept
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
+    }
+
+    /// Where the providers of `org` are kept. Those whose time is over make room for another.
+    pub(crate) fn slot(&self, org: &Name) -> Result<Arc<Slot>, ApiError> {
+        let mut kept = self.0.kept.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = kept.get(org) {
+            return Ok(slot.clone());
+        }
+        if kept.len() >= MAX_KEPT {
+            kept.retain(|_, slot| {
+                Arc::strong_count(slot) > 1 || slot.try_lock().is_ok_and(|kept| kept.is_recent())
+            });
+        }
+        if kept.len() >= MAX_KEPT {
+            return Err(ApiError::SignInUnchecked);
+        }
+        Ok(kept.entry(org.clone()).or_default().clone())
+    }
+}
+
+/// The providers of `org` and its state, in one view of the store.
+async fn read(seam: &Seam, org: &Name) -> Result<Providers, ApiError> {
+    let of = Scope::Organization { org: org.clone() };
+    let set = ReadSet::new(vec![state_key(&of)?], vec![given_on(&of, "providers")?])?;
+    let read = seam.read_set(set, Instant::now() + LOAD_WITHIN).await;
+    let read = read.map_err(|e| not_read(org, e))?;
+    Ok(found(&of, read).unwrap_or_else(|| {
+        not_read(org, "its state or a provider's record cannot be read");
+        Providers::Unreadable
+    }))
+}
+
+/// What a read of `of`'s state and providers found; `None`: something that cannot be used.
+fn found(of: &Scope, read: SetRead) -> Option<Providers> {
+    let Some(state) = read.keys.into_iter().next().flatten() else {
+        return Some(Providers::None);
+    };
+    let state = read_state(of, &state).ok()?;
+    if matches!(state.state, Life::Gone(_)) {
+        return Some(Providers::None);
+    }
+    let rows = read.prefixes.into_iter().flatten().map(|(key, v)| {
+        let record = whole_record(of, last_segment(&key), &v.value)?;
+        let revision = Some(v.revision);
+        Some(Vouches::new(record, Stamp { key, revision }))
+    });
+    Some(Providers::Of {
+        organization: state.uid,
+        providers: rows.collect::<Option<_>>()?,
+    })
+}
+
+/// The providers of `org` were not read. Logged at most once every few seconds: every token of the
+/// organization finds it so while it lasts.
+fn not_read(org: &Name, why: impl fmt::Display) -> ApiError {
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    if crate::auth::due(&LAST) {
+        tracing::error!(%org, error = %why, "no token can be checked for an organization: refused");
+    }
+    ApiError::SignInUnchecked
+}
+
+impl Vouches {
+    fn new(record: IdentityProvider, stamp: Stamp) -> Self {
+        let provider = checks(&record);
+        Self {
+            provider,
+            name: record.metadata.name,
+            uid: record.metadata.uid,
+            certificate: record.spec.trusted_certificate().map(str::to_owned),
+            groups_are_names: record.spec.groups_are_names,
+            stamp,
+        }
+    }
+}
+
+/// What the checks of a token go by, from a provider's record.
+pub(crate) fn checks(record: &IdentityProvider) -> torngat_oidc::Provider {
+    let spec = &record.spec;
+    let algorithm = |a: &TokenAlgorithm| match a {
+        TokenAlgorithm::Es256 => Algorithm::Es256,
+        TokenAlgorithm::Rs256 => Algorithm::Rs256,
+        TokenAlgorithm::MlDsa44 => Algorithm::MlDsa44,
+        TokenAlgorithm::MlDsa65 => Algorithm::MlDsa65,
+        TokenAlgorithm::MlDsa87 => Algorithm::MlDsa87,
+    };
+    torngat_oidc::Provider {
+        key_source: KeySource::new(record.metadata.uid, record.status.keys_generation),
+        issuer: spec.issuer.clone(),
+        audiences: spec.audiences.clone(),
+        algorithms: spec.algorithms.iter().map(algorithm).collect(),
+        subject_claim: match spec.subject_claim {
+            SubjectClaim::Sub => torngat_oidc::SubjectClaim::Sub,
+            SubjectClaim::Oid => torngat_oidc::SubjectClaim::Oid,
+        },
+        groups_claim: Some(spec.groups_claim.clone()).filter(|claim| !claim.is_empty()),
+        max_token_age: time::Duration::seconds(spec.max_token_age_seconds.into()),
+        tokens_not_before: spec.tokens_not_before,
+        disabled: spec.disabled,
+    }
+}
+
+/// `GET /v1/orgs/{org}/whoami`: who the request is made as. It needs no role; `404` for an
+/// administrator's key where there is no such organization.
+pub(crate) async fn whoami(
+    Extension(authorized): Extension<Authorized>,
+) -> Result<Show<WhoAmI>, ApiError> {
+    authorized.there()?;
+    Ok(Show(match authorized.principal().clone() {
+        Principal::AdminKey { name, .. } => WhoAmI::AdminKey { name },
+        Principal::ServiceAccount { account, .. } => WhoAmI::ServiceAccount {
+            name: account.owner.full_name(&account.name),
+            uid: account.uid,
+        },
+        Principal::User(person) => WhoAmI::User {
+            organization: match person.owner {
+                PersonOwner::Platform => None,
+                PersonOwner::Organization { name, .. } => Some(name),
+            },
+            provider: person.provider,
+            provider_uid: person.provider_uid,
+            subject: person.subject.as_str().to_owned(),
+            groups: person.groups,
+            groups_are_names: person.groups_are_names,
+            until: person.until,
+        },
+    }))
+}

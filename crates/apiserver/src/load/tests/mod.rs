@@ -989,7 +989,14 @@ fn the_load_s_worst_case_fits_its_bound() {
     let row = key.len() + MAX_ROLE_BINDING_RECORD_LEN;
     let user = As::of(id, "u").0;
     let asked = Some(Permission::ComputeInstancesCreate);
-    let plan = Plan::new(&Who::User(user), &on, None, asked).unwrap();
+    // They signed in: their provider's record is read with the others, and not once more.
+    let key = Key::new("iam", ["orgs", &long, "providers", &long]).unwrap();
+    let signed_in = Stamp {
+        key,
+        revision: Some(1),
+    };
+    let plan = Plan::new(&Who::User(user), &on, Some(&signed_in), asked).unwrap();
+    assert!(!plan.set().unwrap().keys().contains(&signed_in.key));
     let nodes = plan.nodes.len();
     assert_eq!((nodes, plan.prefixes.len()), (2, 5));
     let rows = MAX_ROLE_BINDINGS_PER_NODE;
@@ -1506,3 +1513,4 @@ mod proof;
 mod rule_routes;
 mod rules;
 mod tags;
+mod tokens;

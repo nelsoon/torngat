@@ -95,7 +95,7 @@ impl Bench {
         Record {
             provider,
             organization: ORGANIZATION,
-            ca: Some(self.double.ca()),
+            certificate: Some(self.double.ca()),
         }
     }
 
@@ -222,6 +222,37 @@ fn a_refresh_is_due_from_30_to_36_minutes() {
     let due = MINUTE * 30..MINUTE * 36;
     assert!(ages.iter().all(|age| due.contains(age)));
     assert!(ages.len() > 50);
+}
+
+/// A key that is not held may still come while a fetch runs or waits, and not once the provider has
+/// answered: until the next fetch, one that is not there then is taken for made up.
+#[tokio::test]
+async fn an_unknown_key_may_come_until_the_provider_has_answered() {
+    let mut bench = Bench::new().await;
+    let provider = provider(1, 1);
+    bench.after(&provider).await.unwrap();
+    let may_come = |bench: &Bench| bench.keys.unknown_key(bench.record(&provider), bench.now);
+    assert!(may_come(&bench), "a fetch begins");
+    assert!(may_come(&bench), "and runs");
+    bench.keys.settled().await;
+    assert!(!may_come(&bench));
+    bench.now += Duration::from_secs(59);
+    assert!(!may_come(&bench));
+    bench.down(true);
+    bench.now += Duration::from_secs(1);
+    assert!(may_come(&bench));
+    bench.keys.settled().await;
+    assert!(may_come(&bench), "it failed");
+    bench.pass(1);
+    assert!(may_come(&bench));
+    bench.keys.settled().await;
+    bench.down(false);
+    bench.pass(1);
+    assert!(may_come(&bench), "the next one waits two minutes");
+    bench.pass(1);
+    assert!(may_come(&bench));
+    bench.keys.settled().await;
+    assert!(!may_come(&bench));
 }
 
 #[tokio::test]
@@ -489,7 +520,7 @@ async fn an_organization_that_holds_its_place_too_long_waits_for_the_next() {
         let record = Record {
             provider: &provider,
             organization: Uuid::from_u128(organization),
-            ca: None,
+            certificate: None,
         };
         let before = lock(&keys.0.held).fetches;
         assert!(keys.keys(record, now).is_none());
@@ -697,7 +728,7 @@ async fn one_organization_holds_one_fetch_place() {
         let record = Record {
             provider: &provider,
             organization: Uuid::from_u128(organization),
-            ca: None,
+            certificate: None,
         };
         assert!(keys.keys(record, now).is_none());
     };

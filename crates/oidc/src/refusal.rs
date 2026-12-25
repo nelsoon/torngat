@@ -67,7 +67,10 @@ pub enum Refusal {
     BadGroups,
     #[error("the token lists too many groups")]
     TooManyGroups,
-    #[error("the token says that its groups are elsewhere")]
+    #[error(
+        "the token does not hold the person's groups, only a mark that they are elsewhere: have the \
+         identity provider send only the groups that are assigned to this application"
+    )]
     GroupsNotInToken,
 }
 
@@ -81,6 +84,7 @@ impl Refusal {
             Self::TokenTooOld => Some("TOKEN_TOO_OLD"),
             Self::SignedOut => Some("SIGNED_OUT"),
             Self::NoSubject => Some("NO_SUBJECT"),
+            Self::BadGroups => Some("BAD_GROUPS"),
             Self::TooManyGroups => Some("TOO_MANY_GROUPS"),
             Self::GroupsNotInToken => Some("GROUPS_NOT_IN_TOKEN"),
             _ => None,

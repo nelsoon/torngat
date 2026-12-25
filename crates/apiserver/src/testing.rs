@@ -88,6 +88,7 @@ fn person_of(
         provider_uid: uuid::Uuid::from_u128(provider),
         subject: torngat_iam::Subject::new(subject).unwrap(),
         groups: torngat_api::identity::Groups::NotStated,
+        groups_are_names: false,
         until: time::OffsetDateTime::UNIX_EPOCH,
     })
 }

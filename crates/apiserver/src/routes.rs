@@ -114,7 +114,8 @@ pub fn takes_a_place(route: Option<&Route>) -> bool {
 pub enum Credential {
     /// The administrator's key only.
     Administrator,
-    /// The administrator's key, and from R3 a token of a tenant of the route's project.
+    /// The administrator's key, and the token of a person of the organization the path names
+    /// ([`crate::tokens`]).
     TenantOrAdministrator,
 }
 
@@ -199,7 +200,8 @@ pub enum Access {
     AnyCaller,
     /// No permission: any caller who belongs to what the path names ([`torngat_iam::belongs`]), so
     /// that people without a role can ask what is for everyone there; `None`: any caller who is
-    /// authenticated at all. For reads alone. No person is let in until tokens are read (#557).
+    /// authenticated at all, but a person, whose token is read only where the path names an
+    /// organization. For reads alone.
     SignedIn { scope: Option<ScopeFrom> },
     /// A permission, on the scope the path names.
     Needs(Needs),
@@ -343,16 +345,21 @@ impl Route {
         sides_of(self.path)
     }
 
-    /// Who may call it: a project's routes take a tenant's token too (from R3), every other (an
-    /// organization's and a folder's too, for now) the administrator's key only.
+    /// Who may call it: an organization's and a project's routes take a person's token too, every
+    /// other the administrator's key only (an operation's and the predefined roles', whose paths
+    /// name no organization, and for now a folder's). The gate asks it of every person.
     pub fn credential(&self) -> Credential {
         match self.access {
             Access::Needs(Needs {
-                scope: ScopeFrom::Project,
+                scope: ScopeFrom::Organization | ScopeFrom::Project,
                 ..
             })
-            | Access::SignedIn { .. } => Credential::TenantOrAdministrator,
-            Access::Needs(_) | Access::AnyCaller => Credential::Administrator,
+            | Access::SignedIn {
+                scope: Some(ScopeFrom::Organization | ScopeFrom::Project),
+            } => Credential::TenantOrAdministrator,
+            Access::Needs(_) | Access::SignedIn { .. } | Access::AnyCaller => {
+                Credential::Administrator
+            }
         }
     }
 
@@ -602,7 +609,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     };
     use crate::{
         catalog, console, constraints, custom_roles, deny_rules, freezes, identity_providers,
-        images, networks, role_bindings, roles, storage, tag_bindings, tags, tenancy,
+        images, networks, role_bindings, roles, storage, tag_bindings, tags, tenancy, tokens,
     };
     use Group::*;
     use Verb::*;
@@ -647,6 +654,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const ORGANIZATION: &str = "/v1/orgs/{org}";
     const PLATFORM_PROVIDERS: &str = "/v1/platform/identityProviders";
     const PLATFORM_PROVIDER: &str = "/v1/platform/identityProviders/{provider}";
+    const WHOAMI: &str = "/v1/orgs/{org}/whoami";
     const IDENTITY_PROVIDERS: &str = "/v1/orgs/{org}/identityProviders";
     const IDENTITY_PROVIDER: &str = "/v1/orgs/{org}/identityProviders/{provider}";
     const FREEZES: &str = "/v1/platform/freezes";
@@ -1425,6 +1433,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         organization(TenancyOrganizationsUpdate),
         tenancy::update_organization,
     )
+    .add(Get, WHOAMI, Reads, signed_in_to_it, tokens::whoami)
     .add(
         Get,
         IDENTITY_PROVIDERS,
@@ -1987,13 +1996,13 @@ mod tests {
         assert!(!lacks(Verb::Post, "/v1/orgs/{org}/projects", organization));
     }
 
-    /// A tenant's token will be taken on a project's routes only: an organization's and a folder's
-    /// take the administrator's key alone until it is decided otherwise.
+    /// A person's token is taken on the routes of an organization and of a project: a folder's take
+    /// the administrator's key alone until they are there, and so does an operation's.
     #[test]
     fn the_credential_of_each_scope_known_answer() {
         for (scope, want) in [
             (ScopeFrom::Platform, Credential::Administrator),
-            (ScopeFrom::Organization, Credential::Administrator),
+            (ScopeFrom::Organization, Credential::TenantOrAdministrator),
             (ScopeFrom::Folder, Credential::Administrator),
             (ScopeFrom::Operation, Credential::Administrator),
             (ScopeFrom::Project, Credential::TenantOrAdministrator),
@@ -2095,13 +2104,14 @@ mod tests {
         }
         assert_eq!(any_caller, [(Verb::Get, "/v1/version")]);
         // What every platform has, the same for everyone.
-        // And an organization's own, the same for everyone there.
+        // And an organization's own, the same for everyone there, and who somebody is there.
         let there = Some(ScopeFrom::Organization);
         assert_eq!(
             signed_in,
             [
                 ("/v1/roles", None),
                 ("/v1/roles/{role}", None),
+                ("/v1/orgs/{org}/whoami", there),
                 ("/v1/orgs/{org}/roles", there),
                 ("/v1/orgs/{org}/roles/{role}", there),
             ]
@@ -2227,6 +2237,7 @@ mod tests {
 /v1/orgs/{org}/projects/{project}/roleBindings/{binding}
 /v1/orgs/{org}/projects/{project}/volumes
 /v1/orgs/{org}/projects/{project}/volumes/{volume}
+/v1/orgs/{org}/whoami
 /v1/orgs/{org}/policy
 /v1/orgs/{org}/roleBindings
 /v1/orgs/{org}/roleBindings/{binding}
@@ -2498,6 +2509,7 @@ GET /v1/orgs/{org}/projects/{project} tenancy.projects.get
 PATCH /v1/orgs/{org}/projects/{project} tenancy.projects.update
 DELETE /v1/orgs/{org}/projects/{project} tenancy.projects.delete
 GET /v1/version any-caller
+GET /v1/orgs/{org}/whoami signed-in
 GET /v1/roles signed-in
 GET /v1/roles/{role} signed-in
 GET /v1/operations/{id} ops.operations.get
@@ -2798,6 +2810,7 @@ GET /v1/orgs/{org}/projects/{project}/networks/{network}: viewer, editor, admin
 PATCH /v1/orgs/{org}/projects/{project}/networks/{network}: editor, admin
 DELETE /v1/orgs/{org}/projects/{project}/networks/{network}: editor, admin
 GET /v1/version: any authenticated caller
+GET /v1/orgs/{org}/whoami: who belongs
 GET /v1/roles: who signed in
 GET /v1/roles/{role}: who signed in
 GET /v1/operations/{id}: the administrator's key only

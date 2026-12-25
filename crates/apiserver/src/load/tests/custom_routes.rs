@@ -11,11 +11,11 @@ use super::*;
 use crate::revision::etag;
 use crate::tenancy::race_tests::{Meanwhile, change_state};
 
-const ROLES: &str = "/v1/orgs/acme/roles";
-const OPS: &str = "/v1/orgs/acme/roles/ops";
-const NEW_OPS: &str = "/v1/orgs/acme/roles?role_id=ops";
+pub(super) const ROLES: &str = "/v1/orgs/acme/roles";
+pub(super) const OPS: &str = "/v1/orgs/acme/roles/ops";
+pub(super) const NEW_OPS: &str = "/v1/orgs/acme/roles?role_id=ops";
 const NEW_MAKER: &str = "/v1/orgs/acme/roles?role_id=maker";
-const OPS_KEY: &str = "iam/orgs/acme/roles/ops";
+pub(super) const OPS_KEY: &str = "iam/orgs/acme/roles/ops";
 const ACME_STATE: &str = "tenancy/state/organizations/acme";
 const MAKER_KEY: &str = "iam/orgs/acme/roles/maker";
 const MANAGES: [&str; 3] = ["iam.roles.create", "iam.roles.update", "iam.roles.delete"];

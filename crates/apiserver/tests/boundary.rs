@@ -1307,7 +1307,8 @@ fn the_api_is_served_only_over_tls() {
                 let mounted = ["router(", "router_with(", "router_for("]
                     .into_iter()
                     .any(has);
-                if mounted && !line.contains("fn router") {
+                let made = line.contains("fn router") || line.contains("fn customers_router(");
+                if mounted && !made {
                     mounts.push(format!("{file}: {line}"));
                 }
                 if has("serve_connection") || has("axum::serve") {

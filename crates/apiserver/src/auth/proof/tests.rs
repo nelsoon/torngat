@@ -105,6 +105,7 @@ const KNOWN: &[&str] = &[
     "auth.rs authenticate: to ",
     "auth.rs belongs: to read",
     "auth.rs decide: to read",
+    "auth.rs signed_in: to check",
     "platform/admin_keys.rs add_key: to read",
     "platform/admin_keys.rs get_keys: to read",
     "platform/admin_keys.rs remove_key: to read",
@@ -448,6 +449,77 @@ mod stored {
         by.delete(key.clone(), at(made)).await.unwrap();
         assert_eq!(current(by.delete(key.clone(), at(made)).await), None);
         assert_eq!(by.proof.now().times, 1, "not decided again");
+        store.shutdown().await.unwrap();
+    }
+
+    /// A client that is answered `401` signs in again and repeats the request, and one answered `503`
+    /// with `Retry-After` repeats it: so a refusal by a new check says so only while nothing was
+    /// written for the request. After a write, it is the `503` whose outcome is not known.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn nothing_done_is_said_only_when_it_is_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        crate::testing::write_project(&store, "acme", "web").await;
+        let st = crate::testing::state(&store, dir.path());
+        let acme = Scope::Organization {
+            org: torngat_api::Name::new("acme").unwrap(),
+        };
+        let state = crate::tenancy::state_key(&acme).unwrap();
+        let moves = async || {
+            let now = store.get(&state).await.unwrap().unwrap();
+            let put = store.put(state.clone(), now.value, Precondition::None);
+            put.await.unwrap();
+        };
+        let refusals: [fn() -> ApiError; 6] = [
+            || ApiError::Unauthenticated,
+            || ApiError::TokenRefused(torngat_oidc::Refusal::SignedOut),
+            || ApiError::KeyUnchecked,
+            || ApiError::SignInUnchecked,
+            || ApiError::PermissionUnchecked,
+            || ApiError::DenyRulesUnreadable,
+        ];
+        let key = Key::new("platform", ["settings", "images"]).unwrap();
+        let stored = async || store.get(&key).await.unwrap();
+        for refusal in refusals {
+            let let_in = async || {
+                let mut by = let_in(&st, &acme).await.unwrap();
+                by.proof.again = Again(Arc::new(move || {
+                    Box::pin(std::future::ready(Err(refusal())))
+                }));
+                by
+            };
+            let put = async |by: &Authorized| {
+                let done = by.put(key.clone(), b"{}".to_vec(), Precondition::None);
+                answered(done.await).map(Result::unwrap)
+            };
+            let was = stored().await;
+            let by = let_in().await;
+            moves().await;
+            let told = put(&by).await.unwrap_err();
+            assert_eq!(told.to_string(), refusal().to_string());
+            assert!(told.says_nothing_was_done());
+            assert_eq!(stored().await, was);
+
+            let by = let_in().await;
+            put(&by).await.unwrap();
+            let once = stored().await;
+            moves().await;
+            let told = put(&by).await.unwrap_err();
+            assert!(matches!(told, ApiError::Unavailable), "{told:?}");
+            assert!(!told.says_nothing_was_done());
+            assert_eq!(stored().await, once);
+        }
+        // Nor by one more permission asked for the request, when the store moved since its decision.
+        for wrote in [false, true] {
+            let by = let_in(&st, &acme).await.unwrap();
+            if wrote {
+                let put = by.put(key.clone(), b"{}".to_vec(), Precondition::None);
+                put.await.unwrap();
+            }
+            moves().await;
+            let asked = by.also(Permission::TenancyOrganizationsGet, &acme).await;
+            assert_eq!(asked.unwrap_err().says_nothing_was_done(), !wrote);
+        }
         store.shutdown().await.unwrap();
     }
 }

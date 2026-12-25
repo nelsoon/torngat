@@ -353,6 +353,9 @@ struct Plan {
     tags: Vec<Key>,
     /// What the caller was checked against.
     checked: Option<Key>,
+    /// Whether that is one of the providers that are read. It is then not read by itself too: twice,
+    /// the longest record would not fit [`torngat_store::MAX_SET_BYTES`] beside all the rest.
+    checked_is_provider: bool,
     /// For a user: the role bindings of each node, in their order, then the providers and the custom
     /// roles of the first, then its deny rules, if they are read ([`Plan::rules`]).
     prefixes: Vec<Prefix>,
@@ -379,6 +382,7 @@ impl Plan {
             record: None,
             tags: Vec::new(),
             checked: checked.map(|s| s.key.clone()),
+            checked_is_provider: false,
             prefixes: Vec::new(),
             rules: user && *on != Scope::Platform && asked.is_some_and(Permission::deniable),
         };
@@ -405,6 +409,10 @@ impl Plan {
             let of_root = root.flat_map(|(r, _)| [given_on(r, "providers"), given_on(r, "roles")]);
             plan.prefixes = bindings.chain(of_root).collect::<Result<_, _>>()?;
         }
+        if let (Some(key), Some(providers)) = (&plan.checked, plan.prefixes.get(plan.nodes.len())) {
+            let below = key.as_str().strip_prefix(providers.as_str());
+            plan.checked_is_provider = below.is_some_and(|name| name.starts_with('/'));
+        }
         if let Some((root, _)) = plan.nodes.first().filter(|_| plan.rules) {
             plan.prefixes.push(given_on(root, "denyrules")?);
         }
@@ -414,7 +422,7 @@ impl Plan {
     fn set(&self) -> Result<ReadSet, StoreError> {
         let states = self.nodes.iter().map(|(_, key)| key);
         let keys = states.chain(&self.record).chain(&self.tags);
-        let keys = keys.chain(&self.checked);
+        let keys = keys.chain(self.checked.iter().filter(|_| !self.checked_is_provider));
         let keys = keys.cloned().collect();
         ReadSet::new(keys, self.prefixes.clone())
     }
@@ -475,7 +483,14 @@ impl Plan {
         }
         let mut tags = tags.into_iter();
         if let Some(key) = self.checked {
-            let revision = values.next().flatten().map(|v| v.revision);
+            let stored = if self.checked_is_provider {
+                let providers = rows.as_slice().get(found.nodes.len());
+                let mut providers = providers.into_iter().flatten();
+                providers.find(|(k, _)| *k == key).map(|(_, v)| v)
+            } else {
+                values.as_slice().first().and_then(Option::as_ref)
+            };
+            let revision = stored.map(|v| v.revision);
             found.checked = Some(Stamp { key, revision });
         }
         if stranger {

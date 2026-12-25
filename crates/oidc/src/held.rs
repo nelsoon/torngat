@@ -56,7 +56,7 @@ pub struct Record<'a> {
     /// The organization whose record it is.
     pub organization: Uuid,
     /// The one certificate trusted for its fetches (PEM). `None`: the system's.
-    pub ca: Option<&'a str>,
+    pub certificate: Option<&'a str>,
 }
 
 /// The key sets of organizations' providers.
@@ -197,20 +197,23 @@ impl ProviderKeys {
     }
 
     /// A token of this provider names a key that is not among [`ProviderKeys::keys`]: the provider
-    /// may sign with a new one.
-    pub fn unknown_key(&self, record: Record<'_>, now: Instant) {
+    /// may sign with a new one. Whether that key may still come: `true` while a fetch runs, or has
+    /// to wait after a failure or for a place; `false` when the provider answered one that such a
+    /// token caused less than a minute ago.
+    pub fn unknown_key(&self, record: Record<'_>, now: Instant) -> bool {
         let mut held = lock(&self.0.held);
         let Some(entry) = held.entry(record.provider, now) else {
-            return;
+            return false;
         };
         if entry.asked.is_some_and(|at| since(at, now) < MINUTE) {
-            return;
+            return entry.running.is_some() || entry.failures > 0;
         }
         if self.begin(&mut held, record, now)
             && let Some(entry) = held.entry(record.provider, now)
         {
             entry.asked = Some(now);
         }
+        true
     }
 
     /// Begins a fetch in the background, unless one runs, a failure is recent or no place is free.
@@ -241,7 +244,7 @@ impl ProviderKeys {
         let target = Target {
             source,
             issuer: record.provider.issuer.clone(),
-            ca: record.ca.map(str::to_owned),
+            ca: record.certificate.map(str::to_owned),
         };
         held.forget_unused(now);
         let inner = self.0.clone();

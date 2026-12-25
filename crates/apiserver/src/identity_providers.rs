@@ -17,7 +17,6 @@
 use std::fmt;
 use std::sync::OnceLock;
 
-use axum::Json;
 use axum::body::Bytes;
 use axum::extract::{Extension, FromRequest, Path, Request, State};
 use serde::{Deserialize, Serialize};
@@ -329,10 +328,9 @@ fn status_after(
     })
 }
 
-/// How far ahead of this server's clock a request may set `tokens_not_before`: twice
-/// `torngat_oidc::LEEWAY`, once for a provider whose clock is ahead and once for ours. To be derived
-/// from it when this crate uses that one (#557 R3-8d2).
-const NOT_BEFORE_AHEAD: Duration = Duration::minutes(2);
+/// How far ahead of this server's clock a request may set `tokens_not_before`: once for a provider
+/// whose clock is ahead and once for ours.
+const NOT_BEFORE_AHEAD: Duration = Duration::seconds(2 * torngat_oidc::LEEWAY.whole_seconds());
 
 /// Refuses to set `tokens_not_before` to a time so far ahead of `now` that nobody could sign in
 /// until then. Not in `validate()`, which a stored record must pass too ([`record`]).
@@ -719,7 +717,7 @@ pub(crate) async fn action(
         } = stop_body(st, req).await?;
         Ok((owner.provider(provider)?, None))
     } else if let Some(provider) = path.strip_suffix(ENABLE) {
-        let sent: EnableIdentityProvider = body(Json::from_request(req, st).await)?;
+        let sent: EnableIdentityProvider = body(axum::Json::from_request(req, st).await)?;
         let etag = sent.etag.ok_or_else(|| {
             ApiError::FailedPrecondition(format!(
                 "{owner}/identityProviders/{path} needs the metadata.etag that the provider was \
@@ -739,11 +737,11 @@ async fn stop_body(st: &AppState, req: Request) -> Result<DisableIdentityProvide
     let mut whole = Request::new(sent);
     *whole.extensions_mut() = head.extensions.clone();
     let sent = Bytes::from_request(whole, st).await;
-    let sent = body(sent.map(Json).map_err(Into::into))?;
+    let sent = body(sent.map(axum::Json).map_err(Into::into))?;
     if sent.is_empty() {
         return Ok(DisableIdentityProvider::default());
     }
-    body(Json::from_request(Request::from_parts(head, sent.into()), st).await)
+    body(axum::Json::from_request(Request::from_parts(head, sent.into()), st).await)
 }
 
 /// Changes `disabled` of the provider `p` and nothing else: enabled if it is still as `start` names
@@ -1058,7 +1056,8 @@ mod race_tests {
                 };
                 let mut read = None;
                 if call != "create" {
-                    let made = create(within.clone()).await.unwrap();
+                    // By a request of its own.
+                    let made = create(self::within(&st, &of).await).await.unwrap();
                     read = made.0.metadata.etag;
                     // The minute after it is over.
                     let last = idp(&org).owner.last_change;

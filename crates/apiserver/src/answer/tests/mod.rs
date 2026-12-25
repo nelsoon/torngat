@@ -1045,6 +1045,18 @@ async fn no_tenant_route_shows_an_operator_field() {
     let mut walked = 0;
     for route in table.routes().iter().filter(|r| !platform(r)) {
         let what = format!("{:?} {}", route.verb, route.path);
+        if route.path.ends_with("/whoami") {
+            // It asks for no permission and reads no object.
+            let of_acme = ask(Stored::live(), "", "");
+            let at = uri(route.path, &names);
+            let (status, headers, body) = e.send(route, &at, &of_acme, false).await;
+            let (v, found) = fields(&what, &headers, &body);
+            assert_eq!((status, found), (200, set(&["kind", "name"])), "{v}");
+            let nowhere = route.path.replace("{org}", "none");
+            is_refused(&what, 404, e.send(route, &nowhere, &of_acme, false).await);
+            walked += 1;
+            continue;
+        }
         let row = row(route).unwrap_or_else(|| panic!("{what}: the walk has no request for it"));
         // Asked with the custom method it is there for.
         let stop = route.verb == Verb::Post && route.path == PROVIDER;

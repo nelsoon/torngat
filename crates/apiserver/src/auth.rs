@@ -41,6 +41,7 @@ use crate::load::{Loaded, Loads, NodeRead, Stamp};
 use crate::role_bindings::role_as;
 use crate::routes::{self, Access, Place, Side};
 use crate::tenancy::path;
+use crate::tokens::{self, Presented};
 use crate::{ApiError, AppState, Gate, Listener, body_time, places, query};
 
 pub(crate) mod proof;
@@ -358,10 +359,9 @@ pub async fn gate(
     let state = &gate.state;
     let admitted = admit(&gate, req.method(), req.extensions()).await?;
     let place = admitted.place;
-    // The raw key goes no further than this: a handler reads the principal.
-    // No header is read: a bearer token is not a credential.
-    let presented = req.extensions_mut().remove::<ClientKey>().and_then(|k| k.0);
-    let caller = authenticate(state, presented, admitted.check, admitted.in_check).await?;
+    // The raw key goes no further than this, nor does a token: a handler reads the principal.
+    let presented = credential(&gate, &admitted, &mut req);
+    let caller = identify(state, &presented, admitted.check, admitted.in_check).await?;
     let held = if place == Place::Here && routes::takes_a_place(admitted.route) {
         // One that names no listener has no part in what is kept for the loopback one.
         let from = req.extensions().get::<Listener>().copied();
@@ -433,15 +433,71 @@ pub async fn gate(
     }
 }
 
+/// What a request comes with to say who calls.
+#[derive(Debug, Clone)]
+enum Credential {
+    /// The key that its connection proved, if it proved one.
+    Key(Option<AdminFingerprint>),
+    /// The token of a person of the organization in its path.
+    Token(Presented),
+}
+
+impl From<Option<AdminFingerprint>> for Credential {
+    fn from(key: Option<AdminFingerprint>) -> Self {
+        Self::Key(key)
+    }
+}
+
+/// What `req` comes with, taken off it, `Authorization` too, whatever it holds. A token is read only
+/// where the gate has what it is checked with ([`Gate::tokens`]), on the network listener, for a
+/// request served here on a route that names an organization which this side serves (#553), and only
+/// when the connection proved no key: a key beside a token is judged alone. Every other request is one
+/// without a token.
+fn credential(gate: &Gate, admitted: &Admitted<'_>, req: &mut Request) -> Credential {
+    let key = req.extensions_mut().remove::<ClientKey>().and_then(|k| k.0);
+    let token = tokens::take_token(req.headers_mut());
+    let network = req.extensions().get::<Listener>() == Some(&Listener::Network);
+    let here = admitted.place == Place::Here && admitted.check == KeyCheck::Current;
+    if let (None, Some(token), Some(tokens), true) = (key, token, &gate.tokens, network && here)
+        && admitted.route.is_some_and(takes_people)
+        && let Some(org) = organization_in(req.uri().path())
+        && gate
+            .only
+            .is_none_or(|side| side == Side::of_organization(org.as_str()))
+    {
+        return Credential::Token(tokens.presented(token, org));
+    }
+    Credential::Key(key)
+}
+
+/// Whether a person may call `route`.
+fn takes_people(route: &routes::Route) -> bool {
+    route.credential() == routes::Credential::TenantOrAdministrator
+}
+
+/// The organization that `path` names, whatever is wrong with the rest of it: the caller is told
+/// that once it is known who they are ([`permit`]). `None`: nobody's providers.
+fn organization_in(path: &str) -> Option<torngat_api::Name> {
+    let org = path.strip_prefix("/v1/orgs/")?.split(['/', ':']).next()?;
+    torngat_api::Name::new(org).ok()
+}
+
 /// Who calls, once their credential was checked.
 #[derive(Debug, Clone)]
 struct Caller {
     principal: Principal,
     /// What the check rested on, as it was read then: the write that the request makes must find
-    /// it so ([`proof`]). For an administrator's key the list of the keys; for a user (#557) it is
-    /// to be the state key their provider's organization has. `None`: this member's own copy, with
-    /// which nothing is served that writes.
+    /// it so ([`proof`]). For an administrator's key the list of the keys; for a person their
+    /// provider's record. `None`: this member's own copy, with which nothing is served that writes.
     checked: Option<Stamp>,
+}
+
+impl Caller {
+    /// Whether the time of what they signed in with is over, though a token is accepted for
+    /// [`torngat_oidc::LEEWAY`] more.
+    fn is_over(&self) -> bool {
+        matches!(&self.principal, Principal::User(p) if p.until <= crate::handlers::now())
+    }
 }
 
 /// What the gate's first step ([`admit`]) found of a request.
@@ -502,7 +558,39 @@ async fn admit<'g>(
     })
 }
 
-/// The gate's second step ([`gate`]): who calls, from the key the connection proved
+/// The gate's second step ([`gate`]): who calls, from what the request came with. A refusal is
+/// counted as the check (`in_check`) ends: a token's as a key's, for now (#557).
+async fn identify(
+    state: &AppState,
+    presented: &Credential,
+    check: KeyCheck,
+    in_check: Option<Check>,
+) -> Result<Caller, ApiError> {
+    let token = match presented {
+        Credential::Key(key) => return authenticate(state, *key, check, in_check).await,
+        Credential::Token(token) => token,
+    };
+    let person = signed_in(state, token, false).await;
+    let refused = matches!(
+        person,
+        Err(ApiError::Unauthenticated | ApiError::TokenRefused(_) | ApiError::SignInRefusedForNow)
+    );
+    if let (true, Some(c)) = (refused, in_check) {
+        c.refused(Instant::now());
+    }
+    person
+}
+
+/// Who `token` names; `again`: by the providers' records as they are now ([`Presented::check`]).
+async fn signed_in(state: &AppState, token: &Presented, again: bool) -> Result<Caller, ApiError> {
+    let (person, record) = token.check(&state.seam, again).await?;
+    Ok(Caller {
+        principal: Principal::User(person),
+        checked: Some(record),
+    })
+}
+
+/// Who calls, from the key the connection proved
 /// (`presented`), checked as `check` says. A refusal is counted as the check (`in_check`) ends.
 async fn authenticate(
     state: &AppState,
@@ -671,11 +759,10 @@ async fn permit(
     again: Again,
     req: &mut Request,
 ) -> Result<(Caller, Option<Response>), ApiError> {
-    // No token is a credential yet (#557), so a person is refused whatever the route asks, before
-    // anything is read, and not told to try again. Who reads tokens changes this. Taken out, it lets
-    // a person through where nothing more is asked too: `Access::AnyCaller` (the version),
-    // `Access::SignedIn` without a scope (the roles), and no route (`404`, `405`).
-    if matches!(caller.principal, Principal::User(_)) {
+    // A token says who somebody is in one organization. So a person calls the routes that take one
+    // ([`routes::Credential`]) and nothing else: not the version, the roles nor an unknown path
+    // (`404`, `405`), which ask for nothing more, and never a route of the platform.
+    if matches!(caller.principal, Principal::User(_)) && !route.is_some_and(takes_people) {
         return Err(ApiError::Unauthenticated);
     }
     if gate.only == Some(Side::Platform) && is_a_customer_s(req).await {
@@ -2382,14 +2469,14 @@ mod tests {
                 for r in routes::table().routes() {
                     let uri = r.path.replace(['{', '}'], "");
                     let answer = send(&app, request(r.verb.method(), &uri, Body::empty())).await;
+                    // What asks for no permission has nothing for an evaluator to refuse.
                     if r.access == Access::AnyCaller {
                         assert_eq!(answer.0.status(), StatusCode::OK, "{r:?}");
-                    } else if matches!(r.access, Access::SignedIn { scope: None }) {
-                        let one = r.path.ends_with("/{role}");
+                    } else if let Access::SignedIn { scope } = r.access {
+                        // There is no organization `org`, and no role `role`.
+                        let one = scope.is_some() || r.path.ends_with("/{role}");
                         let want = if one { 404 } else { 200 };
                         assert_eq!(answer.0.status(), want, "{r:?}");
-                    } else if matches!(r.access, Access::SignedIn { scope: Some(_) }) {
-                        assert_eq!(answer.0.status(), StatusCode::NOT_FOUND, "{r:?}");
                     } else {
                         assert_refused(evaluator, &answer, &format!("{r:?}"));
                     }
@@ -2463,6 +2550,7 @@ mod tests {
                 state: e.state.clone(),
                 table: Arc::default(),
                 evaluator: Arc::new(Records::default()),
+                tokens: None,
                 only: None,
             };
             let caller = Caller {
@@ -2475,15 +2563,17 @@ mod tests {
             permitted.map(|(_, answer)| answer)
         }
 
-        /// Until tokens are read (#557), a person is refused `401` on every route, the version and
-        /// an unknown path too, by an evaluator that allows everyone everything: never `503`,
-        /// which would have them try again.
+        /// A person is refused `401` on every route but those of an organization and of what is in
+        /// it, the version and an unknown path too, by an evaluator that allows everyone
+        /// everything: never `503`, which would have them try again. What the others answer them is
+        /// in `a_person_without_a_role_is_denied_on_every_route_of_an_organization`.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn a_person_is_refused_whatever_the_route_asks() {
+        async fn a_person_is_refused_where_no_token_is_taken() {
             let e = env().await;
             let table = routes::table();
             let routes = table.routes().iter().map(Some);
-            for route in routes.chain([None]) {
+            let of_people = |r: &Route| r.path.starts_with("/v1/orgs/");
+            for route in routes.chain([None]).filter(|r| !r.is_some_and(of_people)) {
                 for ann in [crate::testing::person, crate::testing::operator] {
                     let told = permitted(&e, ann(7, "ann"), route, "/v1/x").await;
                     let refused = matches!(told, Err(ApiError::Unauthenticated));
@@ -2493,33 +2583,16 @@ mod tests {
             e.store.shutdown().await.unwrap();
         }
 
-        /// A route that asks only who is signed in refuses every person until tokens are read
-        /// (#557), and every service account until their grants are (#558): what it asks is not
-        /// taken for "any authenticated caller". The administrator's key it lets in.
+        /// What `whoami` asks is not taken for "any authenticated caller": it refuses who does not
+        /// belong to the organization, and every service account, as none is told apart there yet
+        /// (#558). The administrator's key it lets in.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-        async fn signed_in_lets_the_key_in_and_no_one_else_yet() {
+        async fn whoami_is_for_who_belongs_to_the_organization() {
             let e = env().await;
-            let whoami = Route {
-                verb: Verb::Get,
-                path: "/v1/orgs/{org}/whoami",
-                group: Group::Reads,
-                access: Access::SignedIn {
-                    scope: Some(routes::ScopeFrom::Organization),
-                },
-                answer: routes::Answer::Shown,
-                query: &[],
-                handler: "",
-                refuses_others: false,
-                output: "",
-            };
-            let credential = whoami.credential();
-            assert_eq!(credential, routes::Credential::TenantOrAdministrator);
-            let gate = Gate {
-                state: e.state.clone(),
-                table: Arc::default(),
-                evaluator: Arc::new(Roles::default()),
-                only: None,
-            };
+            let table = routes::table();
+            let mut whoami = table.routes().iter().copied();
+            let whoami = whoami.find(|r| r.path == "/v1/orgs/{org}/whoami").unwrap();
+            let gate = proof::test_gate(&e.state);
             // The parameters of a path are the router's.
             let told = async |principal| {
                 let caller = Caller {
@@ -2540,15 +2613,14 @@ mod tests {
                 app.oneshot(req).await.unwrap();
                 answer.lock().unwrap().take().unwrap()
             };
-            for ann in [
+            for who in [
                 crate::testing::person(7, "ann"),
                 crate::testing::operator(7, "ann"),
+                crate::testing::service_account(1),
             ] {
-                let ann = told(ann).await;
-                assert!(matches!(ann, Err(ApiError::Unauthenticated)), "{ann:?}");
+                let told = told(who).await;
+                assert!(matches!(told, Err(ApiError::NotOf(_))), "{told:?}");
             }
-            let program = told(crate::testing::service_account(1)).await;
-            assert!(matches!(program, Err(ApiError::NotOf(_))), "{program:?}");
             // The handler gets the organization as it was read: there is none.
             let key = told(crate::testing::principal()).await.unwrap().unwrap();
             assert_eq!(key.node().unwrap().of, acme());
@@ -2596,12 +2668,7 @@ mod tests {
                 Principal::User(p)
             };
             let ask = async |principal: Principal, org: &str| {
-                let gate = Gate {
-                    state: e.state.clone(),
-                    table: Arc::default(),
-                    evaluator: Arc::new(Roles::default()),
-                    only: None,
-                };
+                let gate = proof::test_gate(&e.state);
                 let caller = Caller {
                     principal,
                     checked: None,
@@ -2665,6 +2732,7 @@ mod tests {
                     state: e.state.clone(),
                     table: Arc::default(),
                     evaluator: Arc::new(Roles::default()),
+                    tokens: None,
                     only: Some(Side::Tenant),
                 };
                 let caller = Caller {
@@ -2720,6 +2788,7 @@ mod tests {
                 state: e.state.clone(),
                 table: Arc::default(),
                 evaluator: Arc::new(Roles::default()),
+                tokens: None,
                 only: None,
             };
             let caller = Caller {
@@ -3004,6 +3073,7 @@ mod tests {
                 state: e.state.clone(),
                 table: Arc::new(routes::table()),
                 evaluator: Arc::new(Roles::default()),
+                tokens: None,
                 only: None,
             };
             let app = axum::Router::new()

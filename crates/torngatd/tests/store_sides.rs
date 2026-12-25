@@ -3134,6 +3134,13 @@ const API_OFF_LIST: &[(&str, &str, &str, &str, &str)] = &[
         "by the function that names any scope's: the platform is refused before it",
     ),
     (
+        "crates/apiserver/src/tokens.rs",
+        "read",
+        "Tenant",
+        "iam/platform",
+        "by the function that names any scope's: only the providers of the organization in the path are read",
+    ),
+    (
         "crates/apiserver/src/tenancy/delete.rs",
         "clear",
         "Tenant",
@@ -3903,6 +3910,7 @@ const NAMES_AN_ORGANIZATION: &[(&str, &str, usize, &str)] = &[(
 const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
     ("api/src/tenancy.rs", "is_on_operators_side"),
     ("crates/apiserver/src/auth.rs", "asked_of"),
+    ("crates/apiserver/src/auth.rs", "credential"),
     ("crates/apiserver/src/auth.rs", "is_a_customer_s"),
     ("crates/apiserver/src/handlers.rs", "get_operation"),
     ("crates/apiserver/src/identity_providers.rs", "create_in"),
