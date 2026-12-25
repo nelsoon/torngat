@@ -865,6 +865,11 @@ fn files_made(vars: &str, log: &str) -> Result<bool, String> {
 
 /// What a unit that runs untrusted input is allowed, for QEMU and qemu-img: no network, no
 /// privileges, and little of the host.
+///
+/// Its network part does not close a Unix socket at a path (the name resolver's, in /run): both
+/// units also have an empty `/run` (`TemporaryFileSystem=/run:ro`). Hiding sockets one by one does
+/// not hold for a unit's life: a path made after its start, or made again, is not hidden. No
+/// `ReadOnlyPaths=/run` beside it: systemd then drops the empty one.
 pub(crate) fn confined() -> Vec<String> {
     let mut p = sandbox();
     p.extend([
