@@ -147,6 +147,7 @@ impl Rule {
             },
             create_time: time::OffsetDateTime::UNIX_EPOCH,
             created_by: "laptop".to_owned(),
+            condition: None,
         };
         StoredDenyRule::decode(&named, &record.encode().unwrap())
     }

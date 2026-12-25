@@ -13,7 +13,7 @@
 //! ([`Give::InactivePermission`]). A role binding with a condition gives only when its formula was
 //! answered with true; where one that was not answered could have made the difference, nothing is
 //! decided. A deny rule only ever takes away: one that cannot be read is an error, for all whom it
-//! could be about.
+//! could be about, and one with a condition refuses unless its formula was answered with false.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -225,7 +225,8 @@ fn ask(
 }
 
 /// The formulas that [`decide`] needs answers to for the same question, in [`Facts::answers`]: those of
-/// the role bindings that would give the caller the permission. None when one without a condition does.
+/// the role bindings that would give the caller the permission, unless one without a condition does;
+/// and, when any would, those of the deny rules that would refuse it, unless one without does.
 pub fn formulas_asked<'a>(
     catalogue: &Catalogue,
     facts: &'a Facts,
@@ -237,7 +238,13 @@ pub fn formulas_asked<'a>(
         return Ok(BTreeSet::new());
     }
     let giving = giving(catalogue, facts, who, permission, scope)?;
-    let formulas: BTreeSet<_> = giving.into_iter().filter_map(|b| b.formula()).collect();
+    if giving.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let denying = denying(&rules_about(facts, who, scope), permission)?;
+    let of_rules = denying.into_iter().filter_map(DenyRule::formula);
+    let of_grants = giving.into_iter().filter_map(BindingRecord::formula);
+    let formulas: BTreeSet<_> = of_grants.chain(of_rules).collect();
     if formulas.len() > MAX_FORMULAS_ASKED {
         return Err(Undecided::TooManyFormulas);
     }
@@ -335,6 +342,7 @@ pub(crate) fn first_lacking_implied(
     imply(&mut permissions, implies);
     // Once for all of them: a user can be in many groups.
     let rules = &rules_about(facts, who, scope);
+    let mut is_open = false;
     for permission in permissions {
         let question = Question {
             catalogue,
@@ -345,9 +353,16 @@ pub(crate) fn first_lacking_implied(
             rules,
             for_giving: true,
         };
-        if let Outcome::Deny { .. } = STEPS.decide(&question)? {
-            return Ok(Some(permission));
+        match STEPS.decide(&question) {
+            Ok(Outcome::Allow { .. }) => {}
+            Ok(Outcome::Deny { .. }) => return Ok(Some(permission)),
+            // One of the others may be lacking whatever the answer is.
+            Err(Undecided::NoAnswer) => is_open = true,
+            Err(e) => return Err(e),
         }
+    }
+    if is_open {
+        return Err(Undecided::NoAnswer);
     }
     Ok(None)
 }
@@ -588,6 +603,24 @@ fn rules_about<'a>(facts: &'a Facts, who: &Who, scope: Scope<'_>) -> About<'a> {
     Ok(rules)
 }
 
+/// Those of the rules about a caller that deny them the permission, unless their conditions are false,
+/// in the order of their names. Those without a condition alone, when there are any: no other makes a
+/// difference. Never an error for a permission that no rule denies: what repairs the rules must not
+/// need them, nor the answer to a formula.
+fn denying<'a>(about: &About<'a>, permission: Permission) -> Result<Vec<&'a DenyRule>, Undecided> {
+    if !permission.deniable() {
+        return Ok(Vec::new());
+    }
+    let about = about.as_ref().map_err(Clone::clone)?;
+    let denying = about.iter().copied().filter(|r| r.denies(permission));
+    let mut rules: Vec<_> = denying.collect();
+    if rules.iter().any(|r| r.formula().is_none()) {
+        rules.retain(|r| r.formula().is_none());
+    }
+    rules.sort_by_key(|r| &r.record().name);
+    Ok(rules)
+}
+
 /// The deny rules that let nothing be decided ([`Undecided::UnreadableDenyRule`]), by the name in
 /// their key, which deletes them. For the log.
 pub fn unusable_rules(facts: &Facts) -> Vec<&str> {
@@ -640,7 +673,7 @@ impl Steps {
         if refused(self.deny)? {
             return Ok(q.deny());
         }
-        let rules = q.refusing_rules()?;
+        let rules = denying(q.rules, q.permission)?;
         if refused(self.ceiling)? {
             return Ok(q.deny());
         }
@@ -648,13 +681,10 @@ impl Steps {
             Who::Key => Outcome::Allow { by: By::AdminKey },
             Who::User(_) | Who::Account(_) => q.by_binding()?,
         };
-        Ok(match outcome {
-            Outcome::Allow { .. } if !rules.is_empty() => Outcome::Deny {
-                held_by: Vec::new(),
-                rules,
-            },
-            outcome => outcome,
-        })
+        match outcome {
+            Outcome::Allow { .. } => Ok(q.refused_by(&rules)?.unwrap_or(outcome)),
+            Outcome::Deny { .. } => Ok(outcome),
+        }
     }
 }
 
@@ -667,18 +697,26 @@ impl Question<'_> {
         }
     }
 
-    /// The organization's rules that deny the caller the permission here, in the order of their
-    /// names. Never an error for a permission that no rule denies: what repairs the rules must not
-    /// need them.
-    fn refusing_rules(&self) -> Result<Vec<Name>, Undecided> {
-        if !self.permission.deniable() {
-            return Ok(Vec::new());
+    /// The refusal by those of `rules`, which deny the caller the permission here, whose conditions are
+    /// true or that have none. `None` when every one is false. An error when one has no answer and no
+    /// other refuses: it is not passed over, and not told as a refusal by that rule.
+    fn refused_by(&self, rules: &[&DenyRule]) -> Result<Option<Outcome>, Undecided> {
+        let answer = |r: &&&DenyRule| match r.formula() {
+            None => Some(true),
+            Some(formula) => self.facts.answers.get(formula).copied(),
+        };
+        let refusing = rules.iter().filter(|r| answer(r) == Some(true));
+        let names: Vec<_> = refusing.map(|r| r.record().name.clone()).collect();
+        if !names.is_empty() {
+            return Ok(Some(Outcome::Deny {
+                held_by: Vec::new(),
+                rules: names,
+            }));
         }
-        let about = self.rules.as_ref().map_err(Clone::clone)?;
-        let denying = about.iter().filter(|r| r.denies(self.permission));
-        let mut names: Vec<_> = denying.map(|r| r.record().name.clone()).collect();
-        names.sort();
-        Ok(names)
+        if rules.iter().any(|r| answer(&r).is_none()) {
+            return Err(Undecided::NoAnswer);
+        }
+        Ok(None)
     }
 
     /// Allows by a role binding that names the caller on a node of the chain, or refuses. An error when

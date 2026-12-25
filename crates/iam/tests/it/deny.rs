@@ -9,14 +9,19 @@ use torngat_api::identity::Groups;
 use torngat_iam::{
     Account, By, Catalogue, DenyRuleDamage, DenyRuleRecord, Format, Give, MAX_DENY_RULE_RECORD_LEN,
     Misread, Outcome, Owner, Permission, Provider, Scope, StoredDenyRule, Undecided, User, Who,
-    decide, first_lacking, may_give, unusable_rules,
+    decide, first_lacking, formulas_asked, may_give, unusable_rules,
 };
 use uuid::Uuid;
 
-use crate::world::{World, active, folder, name, org, principal, project, role, scope, uid};
+use crate::world::{
+    World, active, condition, folder, name, org, principal, project, role, scope, uid,
+};
 
 /// A rule as stored, version 1. Only ever added to.
 const KNOWN: &str = r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","name":"no-prod-deletes","node":{"kind":"project","org":"acme","project":"prod"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","spec":{"principals":[{"kind":"users"},{"kind":"group","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ops"}],"except":[{"kind":"service_account","owner":{"kind":"project","org":"acme","project":"prod"},"account":"deploy","account_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e"}],"permissions":["storage.volumes.delete"],"sets":["changes"]},"create_time":"2026-12-23T10:00:00Z","created_by":"laptop"}"#;
+
+/// The same with a condition. Only ever added to.
+const KNOWN_WITH_CONDITION: &str = r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","name":"no-prod-deletes","node":{"kind":"organization","org":"acme"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","spec":{"principals":[{"kind":"users"}],"except":[],"permissions":[],"sets":["changes"]},"create_time":"2026-12-24T10:00:00Z","created_by":"laptop","condition":{"title":"Production","formula":{"env":"condition/1","text":"resource.tags['env'] == 'prod'","tags":[{"key":"env","key_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","values":[{"name":"prod","uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e"}]}]}}}"#;
 
 const READ: Permission = Permission::ComputeInstancesGet;
 const WRITE: Permission = Permission::ComputeInstancesCreate;
@@ -114,6 +119,61 @@ fn a_deny_rule_is_read_whole_or_refused() {
     assert_eq!(long.rule, Err(DenyRuleDamage::Misread(Misread::TooLong)));
 }
 
+/// A condition that is damaged is never read as none, nor passed over: the rule is not read, which
+/// stops what it could be about. Its title alone, which decides nothing, stops nobody. It takes its
+/// part of the bound of the record.
+#[test]
+fn a_rule_with_a_damaged_condition_is_not_read() {
+    let known: Value = serde_json::from_str(KNOWN_WITH_CONDITION).unwrap();
+    let with = |at: &str, value: Value| {
+        let mut v = known.clone();
+        *v.pointer_mut(at).unwrap() = value;
+        v
+    };
+    let decode =
+        |v: &Value| StoredDenyRule::decode("no-prod-deletes", v.to_string().as_bytes()).rule;
+    let rule = decode(&known).unwrap();
+    let stored = rule.record().encode().unwrap();
+    assert_eq!(stored, KNOWN_WITH_CONDITION.as_bytes());
+    assert_eq!(rule.formula().unwrap().tags[0].key, name("env"));
+
+    let unreadable = DenyRuleDamage::Misread(Misread::Unreadable);
+    let tag = &known["condition"]["formula"]["tags"][0];
+    for (at, value, damage) in [
+        ("/condition", json!(null), unreadable),
+        ("/condition", json!({}), unreadable),
+        ("/condition/formula/env", json!("condition/2"), unreadable),
+        (
+            "/condition/formula/text",
+            json!(""),
+            DenyRuleDamage::Condition,
+        ),
+        (
+            "/condition/formula/text",
+            json!("a".repeat(1025)),
+            DenyRuleDamage::Condition,
+        ),
+        (
+            "/condition/formula/tags",
+            json!([tag, tag]),
+            DenyRuleDamage::Condition,
+        ),
+        (
+            "/condition/title",
+            json!("a".repeat(8192)),
+            DenyRuleDamage::Misread(Misread::TooLong),
+        ),
+    ] {
+        assert_eq!(decode(&with(at, value)), Err(damage), "{at}");
+    }
+    let mut blank = rule.record().clone();
+    blank.condition.as_mut().unwrap().title.clear();
+    let read = decode(&with("/condition/title", json!("a\nb"))).unwrap();
+    assert_eq!(read.record(), &blank);
+    blank.condition.as_mut().unwrap().title = "a\nb".to_owned();
+    assert_eq!(blank.encode(), Err(DenyRuleDamage::Condition));
+}
+
 /// The longest rule that can be asked for is stored, whoever makes it, and read again.
 #[test]
 fn the_longest_deny_rule_fits_its_record() {
@@ -144,6 +204,7 @@ fn the_longest_deny_rule_fits_its_record() {
         },
         create_time: time::OffsetDateTime::UNIX_EPOCH,
         created_by: format!("user:orgs/{longest}/{longest}/{id} ({})", uid(1)),
+        condition: None,
     };
     let stored = record.encode().unwrap();
     assert!(stored.len() < MAX_DENY_RULE_RECORD_LEN, "{}", stored.len());
@@ -248,6 +309,7 @@ fn rule(
         },
         create_time: time::OffsetDateTime::UNIX_EPOCH,
         created_by: "laptop".to_owned(),
+        condition: None,
     };
     StoredDenyRule::decode(named, &record.encode().unwrap())
 }
@@ -580,6 +642,103 @@ fn a_rule_is_named_only_to_who_a_grant_would_allow() {
     let operation = Scope::Operation { id: "7" };
     let asked = decide(&Catalogue::predefined(), &facts, &ann(), WRITE, operation);
     assert!(matches!(asked, Ok(Outcome::Deny { rules, .. }) if rules.is_empty()));
+}
+
+/// A rule with a condition refuses what it denies unless the condition is false: with no answer
+/// nothing is decided, for the administrator neither, and no one gives it to others. Whoever is
+/// refused without the rule is told nothing of it. What lists, reads and deletes the rules needs no
+/// answer, so that a rule can always be taken away.
+#[test]
+fn a_rule_whose_condition_has_no_answer_is_not_passed_over() {
+    let (catalogue, acme) = (Catalogue::predefined(), org("acme"));
+    let formula = condition("true").formula;
+    let mut record = rule("cond", on_acme(), &[users()], &[])
+        .rule
+        .unwrap()
+        .record()
+        .clone();
+    record.condition = Some(condition("true"));
+    let cond = StoredDenyRule::decode("cond", &record.encode().unwrap());
+    let always = rule("always", on_acme(), &[users()], &[]);
+    let nobody = user("nobody", Groups::Stated(Vec::new()));
+    let ask = |rules: &[&StoredDenyRule], answer: Option<bool>, who: &Who, p| {
+        let mut facts = with(rules.iter().map(|r| (*r).clone()).collect()).facts(&acme);
+        facts.answers.extend(answer.map(|a| (formula.clone(), a)));
+        let asked = formulas_asked(&catalogue, &facts, who, p, scope(&acme));
+        let gives = first_lacking(&catalogue, &facts, who, &[p].into(), scope(&acme));
+        let got = decide(&catalogue, &facts, who, p, scope(&acme));
+        (got, asked.unwrap().len(), gives)
+    };
+    let lacks = Ok(Some(WRITE));
+    let (got, asked, gives) = ask(&[&cond], Some(true), &ann(), WRITE);
+    assert_eq!(
+        (got, asked, gives),
+        (refused_by(&["cond"]), 1, lacks.clone())
+    );
+    let (got, asked, gives) = ask(&[&cond], Some(false), &ann(), WRITE);
+    assert!(matches!(got, Ok(Outcome::Allow { .. })));
+    assert_eq!((asked, gives), (1, Ok(None)));
+    let none = Err(Undecided::NoAnswer);
+    let got = ask(&[&cond], None, &ann(), WRITE);
+    assert_eq!(got, (none, 1, Err(Undecided::NoAnswer)));
+
+    // One without a condition is enough.
+    for answer in [None, Some(false), Some(true)] {
+        let got = ask(&[&cond, &always], answer, &ann(), WRITE);
+        assert_eq!(got, (refused_by(&["always"]), 0, lacks.clone()));
+    }
+    for p in [
+        READ,
+        Permission::IamDenyRulesList,
+        Permission::IamDenyRulesDelete,
+    ] {
+        let (got, asked, _) = ask(&[&cond], None, &ann(), p);
+        assert!(matches!(got, Ok(Outcome::Allow { .. })), "{p}");
+        assert_eq!(asked, 0, "{p}");
+    }
+    let (got, asked, _) = ask(&[&cond], None, &nobody, WRITE);
+    assert_eq!((got, asked), (ask(&[], None, &nobody, WRITE).0, 0));
+    let (got, asked, _) = ask(&[&cond], None, &Who::Key, WRITE);
+    assert_eq!((got, asked), (Ok(Outcome::Allow { by: By::AdminKey }), 0));
+}
+
+/// What someone lacks in any case is told, also when a rule without an answer comes before it: they
+/// would be told to try again for nothing.
+#[test]
+fn a_certain_lack_is_told_before_a_missing_answer() {
+    let (catalogue, acme) = (Catalogue::predefined(), org("acme"));
+    let mut record = rule("cond", on_acme(), &[users()], &[])
+        .rule
+        .unwrap()
+        .record()
+        .clone();
+    record.condition = Some(condition("true"));
+    let mut w = with(vec![StoredDenyRule::decode(
+        "cond",
+        &record.encode().unwrap(),
+    )]);
+    w.grant(130, &acme, "editor", principal(CORP, "bob"));
+    let bob = user("bob", Groups::Stated(Vec::new()));
+    let facts = w.facts(&acme);
+    let lacks = |p: &[Permission]| {
+        first_lacking(
+            &catalogue,
+            &facts,
+            &bob,
+            &p.iter().copied().collect(),
+            scope(&acme),
+        )
+    };
+    // The order in which they are asked.
+    let never = Permission::IamRoleBindingsCreate;
+    assert!(WRITE < never);
+    assert_eq!(lacks(&[WRITE, never]), Ok(Some(never)));
+    assert_eq!(lacks(&[READ, WRITE]), Err(Undecided::NoAnswer));
+    let give = may_give(&catalogue, &facts, &bob, &role("admin"), scope(&acme));
+    assert!(
+        matches!(give, Ok(Give::NotHeld(Some(p))) if p != WRITE),
+        "{give:?}"
+    );
 }
 
 /// A rule holds back giving a role as a missing permission does: nobody lets someone else in with

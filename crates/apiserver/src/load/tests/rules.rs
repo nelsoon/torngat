@@ -447,3 +447,29 @@ async fn a_deleted_organization_leaves_no_deny_rule() {
     assert!(left.is_none());
     e.store.shutdown().await.unwrap();
 }
+
+/// A rule whose condition has no answer: what it denies is refused with `503`, to the administrator too,
+/// and what it does not deny goes on. It can still be read and deleted, which gives all of it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rule_whose_condition_has_no_answer_can_be_deleted() {
+    let e = Env::new().await;
+    e.grant(&org(), "admin", "ada").await;
+    let mut rule = e.rule_on(&org(), "prod").await;
+    rule["condition"] = json!({
+        "title": "", "formula": {"env": "condition/1", "text": "true", "tags": []},
+    });
+    e.put_rule("prod", rule.to_string().into_bytes()).await;
+    let ask = async |who, method, uri| e.status(e.user(who), method, uri).await;
+    const RULE: &str = "/v1/orgs/acme/denyRules/prod";
+    for (who, method, uri, want) in [
+        ("ada", "POST", NEW_NETWORK, 503),
+        ("nobody", "POST", NEW_NETWORK, 403),
+        ("ada", "GET", NETWORKS, 200),
+        ("ada", "GET", RULE, 200),
+        ("ada", "DELETE", RULE, 200),
+        ("ada", "POST", NEW_NETWORK, 200),
+    ] {
+        assert_eq!(ask(who, method, uri).await, want, "{who} {method} {uri}");
+    }
+    e.store.shutdown().await.unwrap();
+}
