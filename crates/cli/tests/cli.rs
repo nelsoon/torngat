@@ -2048,6 +2048,70 @@ async fn the_version_is_the_operators_when_the_customers_api_does_not_answer() {
     }
 }
 
+/// #553: what is asked of the platform's own organization goes to `--platform-api`, and nothing of
+/// it to `--api`; every other organization's stays there. An operation, whose path does not say
+/// whose it is, is asked of the operators' API once the customers' does not have it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cli_sends_the_platform_organization_to_the_operators_address() {
+    use torngat_apiserver::routes::Side;
+    let e = Env::new().await;
+    torngat_apiserver::ensure_platform_organization(&e.store)
+        .await
+        .unwrap();
+    testing::write_project(&e.store, "acme", "web").await;
+    let served = async |side| {
+        let app = testing::router_of(side, testing::state(&e.store, e.dir.path()));
+        let (chain, key) = &e.api_tls;
+        serve_app(app, Listener::Loopback, chain.as_bytes(), key.as_bytes()).await
+    };
+    let (customers, operators) = (served(Side::Tenant).await, served(Side::Platform).await);
+    let ca = e.dir.path().join(CA);
+    let run = async |args: &[&str], platform: &str| {
+        let apis = [customers.as_str(), platform];
+        exec_in(e.dir.path(), args, "key", apis, Some(&ca)).await
+    };
+    let operation = async |org| {
+        let id = testing::write_operation(&e.store, org).await;
+        format!("/v1/operations/{id}")
+    };
+    for args in [
+        &["api", "GET", "/v1/orgs/system"][..],
+        &["project", "create", "system/tools"],
+        &["api", "GET", "/v1/orgs/acme"],
+        &["api", "GET", &operation("acme").await],
+        &["api", "GET", &operation("system").await],
+    ] {
+        let o = run(args, &operators).await;
+        assert_eq!(o.code, 0, "{args:?}: {}", o.stderr);
+    }
+    // Neither side answers for the other.
+    let o = run(&["api", "GET", "/v1/orgs/system"], &customers).await;
+    assert_ne!(o.code, 0);
+    assert!(o.stderr.contains("on the operators' API"), "{}", o.stderr);
+    let none = format!("/v1/operations/{}", uuid::Uuid::now_v7());
+    let o = run(&["api", "GET", &none], &operators).await;
+    assert_ne!(o.code, 0);
+    assert_eq!(o.stderr.matches("not found").count(), 1, "{}", o.stderr);
+    // One side that does not answer hides nothing: the other's operation is found, or both are told.
+    let (gone, of_system) = (nowhere().await, operation("system").await);
+    let without = async |args: &[&str]| {
+        let apis = [gone.as_str(), operators.as_str()];
+        exec_in(e.dir.path(), args, "key", apis, Some(&ca)).await
+    };
+    let o = without(&["api", "GET", &of_system]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    for o in [
+        without(&["api", "GET", &none]).await,
+        run(&["api", "GET", &none], &gone).await,
+    ] {
+        assert_ne!(o.code, 0);
+        let gone = gone.trim_start_matches("https://");
+        assert!(o.stderr.contains("not found"), "{}", o.stderr);
+        assert!(o.stderr.contains(gone), "{}", o.stderr);
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn the_level_is_shown_and_held_through_the_api() {
     let e = Env::new().await;

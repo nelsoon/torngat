@@ -135,8 +135,9 @@ pub const TENANT_CALLS: &[&[&str]] = &[
     operations!["ServerCertificate", "ProjectEnd"],
 ];
 
-/// The calls the operators' API may make (#571): the administrator's operations and its own server
-/// certificate; none that a node's request asks (a join, a renewal, a volume's key).
+/// The calls the operators' API may make (#571): the administrator's operations, its own server
+/// certificate and the end of a project of the platform's own organization (#553); none that a
+/// node's request asks (a join, a renewal, a volume's key).
 pub const PLATFORM_CALLS: &[&[&str]] = &[
     SHARED_CALLS,
     API_CALLS,
@@ -153,6 +154,7 @@ pub const PLATFORM_CALLS: &[&[&str]] = &[
         "MembersEndWait",
         "AdminKeysReplace",
         "LevelHold",
+        "ProjectEnd",
     ],
 ];
 

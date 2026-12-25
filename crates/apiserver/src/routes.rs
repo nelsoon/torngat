@@ -15,9 +15,11 @@
 //! will take a tenant's token too (R3); every route takes the administrator's key, and until
 //! tenant tokens exist nothing else.
 //!
-//! Each route is on one side of the API, the customers' or the operators' ([`Side`]), which its
-//! path says ([`sides_of`]). One router serves both sides today; each gets a listener, then a
-//! program, of its own (#571).
+//! Each route is on a side of the API, the customers' or the operators' ([`Side`]), which its path
+//! says ([`sides_of`]); each side has a router and listeners, later a program, of its own (#571). An
+//! organization's routes are on both, and the organization in the path of a request says which side
+//! has it (#553): the operators' the platform's own, the customers' every other
+//! ([`crate::auth::gate`]).
 
 use std::net::SocketAddr;
 
@@ -121,13 +123,24 @@ pub enum Credential {
 pub enum Side {
     /// The customers': an organization, and what is in it.
     Tenant,
-    /// The operators': the platform (`/v1/platform/...`).
+    /// The operators': the platform (`/v1/platform/...`), and its own organization.
     Platform,
 }
 
-/// The sides that serve the route on `path` (axum's form): one, but for the version and the roles,
-/// which both do. The one place that says it. A path it does not know is on none, and no side's
-/// router serves it.
+impl Side {
+    /// The side that serves the organization `name` and what is in it.
+    pub fn of_organization(name: &str) -> Self {
+        if torngat_api::tenancy::is_on_operators_side(name) {
+            Self::Platform
+        } else {
+            Self::Tenant
+        }
+    }
+}
+
+/// The sides that have the route on `path` (axum's form): both for the version, the roles, and
+/// what is in an organization, of which each serves its own ([`Side::of_organization`]). The one
+/// place that says it. A path it does not know is on none, and no side's router serves it.
 pub fn sides_of(path: &str) -> &'static [Side] {
     let one_or_below = |of: &str| {
         path.strip_prefix(of)
@@ -138,8 +151,9 @@ pub fn sides_of(path: &str) -> &'static [Side] {
     } else if path.starts_with("/v1/platform/") {
         &[Side::Platform]
     } else if one_or_below("/v1/orgs/{org}") || path == "/v1/operations/{id}" {
-        // An operation is of a project, which its path does not say until R3-4b.
-        &[Side::Tenant]
+        // An operation is of a project, which its path does not say until R3-4b: each side finds
+        // those of its own organizations.
+        &[Side::Tenant, Side::Platform]
     } else {
         &[]
     }
@@ -596,7 +610,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     let (platform, project, operation) = (Access::platform, Access::project, Access::operation);
     let organization = Access::organization;
     let signed_in = Access::SignedIn { scope: None };
-    let of_organization = Access::SignedIn {
+    let signed_in_to_it = Access::SignedIn {
         scope: Some(ScopeFrom::Organization),
     };
     // The methods that share `POST {node}:<method>`: one the handler does not know is `404`.
@@ -1474,7 +1488,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Get,
         CUSTOM_ROLES,
         Reads,
-        of_organization,
+        signed_in_to_it,
         custom_roles::list_custom_roles,
     )
     .add(
@@ -1488,7 +1502,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Get,
         CUSTOM_ROLE,
         Reads,
-        of_organization,
+        signed_in_to_it,
         custom_roles::get_custom_role,
     )
     .add(
@@ -2105,18 +2119,19 @@ mod tests {
         assert_eq!(used, all, "a permission that no route needs");
     }
 
-    /// #571: every route is on one side, the version alone on both, and the side is the one of what
-    /// the route asks: the operators' routes are asked on the platform, with a permission of the
-    /// platform; the customers' on an organization or what is in it, with none of the platform's.
+    /// #571: a route is on the side of what it asks: the operators' alone is asked on the platform,
+    /// with a permission of the platform; on both sides are the version and what is asked on an
+    /// organization or on what is in it (#553), with no permission of the platform. None is the
+    /// customers' alone.
     #[test]
-    fn every_route_has_one_side() {
+    fn every_route_is_on_the_side_of_what_it_asks() {
         let side = |scope| -> &[Side] {
             match scope {
                 ScopeFrom::Platform => &[Side::Platform],
                 ScopeFrom::Organization
                 | ScopeFrom::Folder
                 | ScopeFrom::Project
-                | ScopeFrom::Operation => &[Side::Tenant],
+                | ScopeFrom::Operation => &[Side::Tenant, Side::Platform],
             }
         };
         for r in table().routes() {
@@ -2127,8 +2142,7 @@ mod tests {
                 }
                 // What every platform has: operators ask it too.
                 Access::SignedIn { scope: None } => &[Side::Tenant, Side::Platform],
-                // The path names an organization: a person of the platform belongs to none.
-                Access::SignedIn { scope: Some(_) } => &[Side::Tenant],
+                Access::SignedIn { scope: Some(scope) } => side(scope),
                 Access::Needs(needs) => {
                     let want = side(needs.scope);
                     let methods = needs.methods.iter().map(|(_, p)| *p);
@@ -2174,7 +2188,8 @@ mod tests {
         ] {
             assert_eq!(sides_of(path), [], "{path}");
         }
-        assert_eq!(sides_of("/v1/orgs/{org}/folders"), [Side::Tenant]);
+        let both = [Side::Tenant, Side::Platform];
+        assert_eq!(sides_of("/v1/orgs/{org}/folders"), both);
     }
 
     /// The paths of each side, all of them (#571). A path added has no line until someone has decided
@@ -2278,7 +2293,9 @@ mod tests {
 /v1/platform/volumeTypes
 /v1/platform/volumeTypes/{type}
 ";
-        for (side, known) in [(Side::Tenant, TENANT), (Side::Platform, PLATFORM)] {
+        // What is in an organization is on both: each side serves its own.
+        let platform = [PLATFORM, TENANT].concat();
+        for (side, known) in [(Side::Tenant, TENANT), (Side::Platform, &platform)] {
             let (_, table) = all(Some(side));
             let found: BTreeSet<_> = table.routes().iter().map(|r| r.path).collect();
             assert_eq!(found, known.lines().collect(), "{side:?}");

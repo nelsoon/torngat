@@ -506,6 +506,7 @@ fn test_gate(st: &AppState) -> Gate {
         state: st.clone(),
         table: Arc::default(),
         evaluator: Arc::new(torngat_iam::Roles::default()),
+        only: None,
     }
 }
 

@@ -78,7 +78,8 @@ no option to skip the check.
   again, and sends the request there (its body too). Your machine must reach ports 8443 and 8444 of every controller: if the
   one that leads cannot be reached, the error names its address. After 3 redirects, when no address is left, the
   error says that the cluster has no leader: try again a moment later. `torngat trust` uses the first address that presents the CA.
-- `--platform-api URL` (`TORNGAT_PLATFORM_API`): the operators' API, for what is under `/v1/platform/`. Without it, the
+- `--platform-api URL` (`TORNGAT_PLATFORM_API`): the operators' API, for what is under `/v1/platform/` and for
+  [your own organization](organizations.md#your-own-workloads), `system`. Without it, the
   client uses each host of `--api` at port 8444, or at 8081 for a loopback address, whatever the port given to `--api`.
   Give it when the operators' API is at another address or port, for example behind another name or another tunnel. It takes
   several addresses as `--api` does, and all of the above holds for it, with the name `platform.torngat` in place of

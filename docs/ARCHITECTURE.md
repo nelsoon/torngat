@@ -87,7 +87,8 @@ organization; no code treats an organization by its name but the platform's own,
 made empty by `init`, by `restore` and by the serving program of a leader that finds none, never deleted, and with no
 identity provider of its own; one marked for deletion is made active again; a damaged one is logged and left, and fails
 neither a start nor a restore. What the platform needs to start, join, restore, recover or admit an operator runs in no
-organization, this one included. In the keyspace `tenancy`:
+organization, this one included. The operators' side of the API serves it and no other organization, the customers'
+side the others and not this one (below, the sides). In the keyspace `tenancy`:
 
 | Key | Holds |
 |---|---|
@@ -908,10 +909,12 @@ Only the API writes a type's record; the controller's passes read it, whether it
   of the list of administrator keys is made on the revision at which the caller's key was still on it. A
   delete of a project or an organization that goes on from the mark of an earlier one is decided at the gate
   only: it does what that mark decided, and the mark was proved.
-- Every route is on one side of the API, the customers' or the operators' (`Side` and `sides_of`,
-  `crates/apiserver/src/routes.rs`; #571), which its path says: `/v1/platform/...` is the operators',
-  `/v1/orgs/{org}` with what is below it and `/v1/operations/{id}` the customers', and `/v1/version` and
-  `/v1/roles` are on both. The handlers of the operators' routes are in `crates/apiserver/src/platform/`, a file for each kind of
+- Every route is on a side of the API, the customers' or the operators' (`Side` and `sides_of`,
+  `crates/apiserver/src/routes.rs`; #571), which its path says: `/v1/platform/...` is the operators' alone;
+  `/v1/orgs/{org}` with what is below it, `/v1/operations/{id}`, `/v1/version` and `/v1/roles` are on both. The
+  organization in a request's path says which side has it (#553; `Side::of_organization`, applied by the gate): the
+  operators' the platform's own, `system`, and the customers' every other. On the customers' side `system` is a name
+  that is not there; on the operators' side any other name is an unknown path. The handlers of the operators' routes are in `crates/apiserver/src/platform/`, a file for each kind of
   object, and no customers' route has one from there (`an_operators_handler_is_in_platform`). `routes::all` makes the
   router of both sides or of one. Each side's router is served on listeners of its own, in one program in this
   version; each side gets a program of its own (#571).
@@ -1952,8 +1955,8 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   answers its own, and a client that finds another caller's socket does not connect
   (`Fault::OtherCaller`); its bounds are its caller's (`bounds::Bounds::of`: the scheduling
   caller's are 192 calls in flight on a connection, the scheduler's two windows of 64 and 64 more
-  for the round's passes, and 8 watches; the operators' API's 256 calls and 2 full readings, with no
-  `Project.End`; the customers' API's no backup; the rest as the serving caller's). The fence's pair and
+  for the round's passes, and 8 watches; the operators' API's 256 calls and 2 full readings;
+  the customers' API's no backup; the rest as the serving caller's). The fence's pair and
   the lead cross with each barrier and pinned write (`Fence`, a run's 16 bytes and the view's
   number; `Lead`, the token's two parts, `LeadToken::parts`, which is the whole of it); the
   fence stays behind the server's handle of the first form, so its rules are the same in one
@@ -2027,7 +2030,8 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   record's place and deletes the project's record and its state key. A volume's key record is made
   only on the revision of an *active* state key, so none can appear while the end reads. A key
   record made for another path stays, and only the asked path ends (Q665 b). The serving program
-  alone may ask it, one at a time on a socket. Limits: docs/SECURITY-NOTES.md, **storage**.
+  may ask it, one at a time on a socket, and each side of the API for the projects it serves (#553: the
+  operators' for those of `system`, the customers' for the rest). Limits: docs/SECURITY-NOTES.md, **storage**.
 - **The operations of S2-3c** (owner's decisions Q363 a, Q368 a, Q398 b, Q399 a; built,
   in `crates/seam/src/operations/`, plain functions like those of S2-2, asked through methods of
   `Seam` that take and answer plain data): the six on member records (`members.rs`),

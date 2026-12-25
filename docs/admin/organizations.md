@@ -76,8 +76,12 @@ torngat project create system/tools
 ```
 
 - It works as any other organization does: projects, instances, volumes, images, networks, a display name.
+- **It is on the operators' API only** (port 8444, or 8081 on the controller itself; `https://platform.torngat`). `torngat`
+  sends what is for `system` there by itself; a program of yours, such as a script or Terraform, must use that address
+  for it. On the customers' API it is answered as an organization that does not exist; only an administrator's key is told
+  where it is. The web interface, which uses the customers' API, does not show it.
 - **It cannot be deleted**, and **no identity provider can be recorded in it**: the people in it are the platform's own.
-  Today that is an administrator's key, the only way in.
+  Today that is an administrator's key, the only way in: `torngat login` refuses `system`, before it contacts anything.
 - `torngat org list` shows it, and `GET /v1/platform/organizations` too: leave it out of what you bill.
 - Customers' machines and yours share the same nodes. Nothing keeps room for yours: when the nodes are full, yours do not
   start either.

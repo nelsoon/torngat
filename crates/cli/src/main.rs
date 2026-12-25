@@ -287,8 +287,8 @@ enum Command {
     Api {
         /// GET, HEAD, POST, PATCH, PUT or DELETE (any other is refused, unsent)
         method: String,
-        /// Path and query, e.g. /v1/platform/nodes: /v1/platform/... is asked of the operators' API
-        /// (--platform-api), any other of the customers' (--api)
+        /// Path and query, e.g. /v1/platform/nodes: /v1/platform/... and /v1/orgs/system are asked of
+        /// the operators' API (--platform-api), any other of the customers' (--api)
         path: String,
         /// File with the JSON body, or - for standard input
         #[arg(long, value_parser = path_arg())]

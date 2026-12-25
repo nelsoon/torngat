@@ -21,8 +21,8 @@ const ORGANIZATIONS: List = List {
 };
 
 /// The projects' state keys, but those in the platform's own organization
-/// (`torngat_api::tenancy::SYSTEM_ORGANIZATION`, #553): the operators' API is to make, mark and
-/// end those (not yet).
+/// (`torngat_api::tenancy::SYSTEM_ORGANIZATION`, #553): the operators' API makes, marks and ends
+/// those.
 const PROJECTS: List = List {
     allowed: &["tenancy/state/orgs"],
     but: &["tenancy/state/orgs/system"],

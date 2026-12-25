@@ -217,6 +217,17 @@ impl Loads {
         })
     }
 
+    /// What [`Loads::read`] finds for `who` on `on` where nothing of `on` is stored, without a read.
+    pub(crate) fn absent(who: &Who, on: &Scope, asked: Permission) -> Result<Loaded, ApiError> {
+        let nothing = SetRead {
+            keys: Vec::new(),
+            prefixes: Vec::new(),
+            index: 0,
+        };
+        let found = Plan::new(who, on, None, Some(asked))?.found(nothing);
+        found.map_err(|key| ApiError::Internal(format!("{}: read as absent", key.as_str())))
+    }
+
     /// A turn to read the role bindings on `on`, held for as long as what was read, and by when the
     /// read must be over.
     pub(crate) async fn given(

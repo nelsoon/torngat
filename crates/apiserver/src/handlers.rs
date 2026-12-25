@@ -26,6 +26,7 @@ use crate::crud::{
 };
 use crate::merge::{Update, server_set_in};
 use crate::revision::{check_etag, etag};
+use crate::routes::Side;
 use crate::tenancy::delete::is_under_a_freeze;
 use crate::tenancy::{Resolved, uid_now};
 use crate::{ApiError, AppState};
@@ -683,16 +684,23 @@ async fn get_op(st: &AppState, scope: &Scope, id: Uuid) -> Result<Operation, Api
 
 /// `GET /v1/operations/{id}`, whose path does not say the operation's owner: the id is looked for
 /// under every project, page by page, for the administrator's key alone (the route's scope). An
-/// operation recorded by an earlier version, under no project, is not found.
+/// operation recorded by an earlier version, under no project, is not found, nor is one of an
+/// organization that the side `only` does not serve (#553).
 ///
 /// R3-4b deletes this with its route, which gives way to one under the project (#555). Nothing
 /// else may call it.
 pub async fn get_operation(
     State(st): State<AppState>,
     Path(id): Path<String>,
+    Extension(only): Extension<Option<Side>>,
 ) -> Result<Show<Operation>, ApiError> {
     let id = Uuid::parse_str(&id)
         .map_err(|_| ApiError::InvalidArgument("invalid operation id".into()))?;
+    // `ops/operations/orgs/{org}/...`
+    let served = |k: &Key| {
+        let org = k.as_str().split('/').nth(3).unwrap_or_default();
+        only.is_none_or(|side| Side::of_organization(org) == side)
+    };
     let segment = id.hyphenated().to_string();
     let all = Prefix::new("ops", ["operations", "orgs"])
         .map_err(|e| ApiError::Internal(e.to_string()))?;
@@ -700,7 +708,8 @@ pub async fn get_operation(
     loop {
         let rows = st.seam.list(&all, after.as_ref(), MAX_PAGE).await?;
         after = Some(rows.last().ok_or_else(|| no_operation(id))?.0.clone());
-        if let Some((_, v)) = rows.iter().find(|(k, _)| last_segment(k) == segment) {
+        let found = rows.iter().find(|(k, _)| last_segment(k) == segment);
+        if let Some((_, v)) = found.filter(|(k, _)| served(k)) {
             return Ok(Show(serde_json::from_slice(&v.value)?));
         }
     }

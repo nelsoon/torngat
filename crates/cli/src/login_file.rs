@@ -22,7 +22,7 @@ use crate::admin::parse_fingerprint;
 use crate::common::{ca_file, config_file};
 use crate::http::{ClusterCa, address, fetch_ca};
 use crate::issuer::https;
-use crate::login::{LoginArgs, RedirectHost};
+use crate::login::{LoginArgs, RedirectHost, refuse_the_platform_s};
 use crate::output::{FileArg, sanitize};
 use crate::session::{Place, Session};
 
@@ -205,6 +205,7 @@ pub(crate) async fn confirmed(
     let from = FileArg::given(path.to_owned(), "--file");
     let file = LoginFile::read(&from)?;
     file.agrees_with(cli, a)?;
+    refuse_the_platform_s(&file.organization)?;
     file.show();
 
     let want = parse_fingerprint(&file.ca_fingerprint).ok_or("the login file cannot be used")?;
