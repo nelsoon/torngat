@@ -52,7 +52,13 @@
 // (`torngat_seam::bounds::CALL_WITHIN`): a longer time is cut to it.
 //
 // Callers. Each call says which caller may make it: the serving program, the scheduling program,
-// or both (no word: both). The server holds an allow-list of calls per socket and refuses a call
+// or both (no word: both). Since protocol 10 (#571) two more, the customers' API and the operators'
+// API, each a part of the serving program until it has a program of its own: they may make the
+// calls with no word, `LocalGet`, `ApplyReadIndex`, `ReadBehindLeader`, `ReadSet` and
+// `Server.Certificate` (each for its own name only), the customers' also `Project.End`, the
+// operators' also the administrator's operations; no other call of the serving program's. Below,
+// "the serving caller only" is said against the scheduling caller.
+// The server holds an allow-list of calls per socket and refuses a call
 // of another caller's with `PERMISSION_DENIED`, before its body is decoded (after the protocol
 // number's check). Since protocol 5 (#144 S2-5d-3) the scheduling caller's four calls of its own
 // (`LeadToken`, `Barrier`, `TransactIn`, `VolumeKeyDestroyed`) are answered on its socket only:
@@ -263,6 +269,9 @@ enum Caller {
   CALLER_UNSTATED = 0;
   CALLER_SERVING = 1;
   CALLER_SCHEDULING = 2;
+  // The customers' API and the operators' API (protocol 10). Nothing connects as them yet.
+  CALLER_TENANT = 3;
+  CALLER_PLATFORM = 4;
 }
 
 message DescribeRequest {
@@ -1011,6 +1020,8 @@ enum ServerRole {
   SERVER_ROLE_UNSTATED = 0;
   SERVER_ROLE_CONTROLLER = 1;
   SERVER_ROLE_API = 2;
+  // The operators' API, `platform.torngat` (protocol 10).
+  SERVER_ROLE_PLATFORM = 3;
 }
 
 message ServerCertificateRequest {

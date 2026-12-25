@@ -181,6 +181,8 @@ struct With {
     ops: Option<Arc<Fake>>,
     /// A server of the scheduling caller (S2-5d-3), its handle given these answers.
     scheduling: Option<Arc<Questions>>,
+    /// A server of a side of the API's caller (#571).
+    api: Option<Caller>,
     /// The release `Describe` gives in place of this build's (protocol 6).
     release: Option<&'static str>,
     /// `Server.Certificate` of a member without the CA (S2-6b).
@@ -209,6 +211,9 @@ async fn serve(with: With) -> Served {
         Some(q) => Seam::scheduling(store.clone()).with_scheduling_questions(q),
         None => Seam::serving(store.clone(), Some(Name::new("n1").unwrap())),
     };
+    if let Some(caller) = with.api {
+        seam = seam.of_caller(caller);
+    }
     if let Some(f) = with.ops {
         seam = seam
             .with_operations(f.clone())
@@ -4060,6 +4065,75 @@ async fn a_client_for_one_caller_stops_on_the_other_s_socket() {
         .await
         .unwrap();
         assert_eq!(status.code(), tonic::Code::InvalidArgument, "{status:?}");
+        s.stop().await;
+    }
+}
+
+/// The socket of a side of the API (#571) serves its caller's calls and refuses every other of the
+/// serving program's and the scheduling program's by name (`PERMISSION_DENIED`), before its body;
+/// a client of another caller does not connect to it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_socket_of_a_side_of_the_api_serves_its_calls_alone() {
+    for caller in [Caller::Tenant, Caller::Platform] {
+        let s = serve(With {
+            api: Some(caller),
+            ..Default::default()
+        })
+        .await;
+        let one = channel(&s.path);
+        let own = calls(caller);
+        for call in SERVING_CALLS
+            .iter()
+            .chain(SCHEDULING_CALLS)
+            .flat_map(|l| l.iter())
+        {
+            if own.iter().any(|l| l.contains(call)) {
+                continue;
+            }
+            let status = call_by_path(&one, call).await.unwrap_err();
+            assert_eq!(
+                status.code(),
+                tonic::Code::PermissionDenied,
+                "{caller:?} {call}"
+            );
+        }
+        numbered(one, Some(number()))
+            .get(get("tenancy/a"))
+            .await
+            .unwrap();
+        assert_eq!(s.client().await.caller(), caller);
+        for other in [
+            Caller::Serving,
+            Caller::Scheduling,
+            Caller::Tenant,
+            Caller::Platform,
+        ] {
+            if other == caller {
+                continue;
+            }
+            // The connections before may still hold the socket's places for a moment.
+            let wrong = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let config = Config {
+                        path: s.path.clone(),
+                        server_uid: me().0,
+                        caller: other,
+                    };
+                    match Client::connect(config).await {
+                        Err(ConnectError::Unavailable(_)) => {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        answered => return answered,
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(
+                matches!(wrong, Err(ConnectError::Fault(Fault::OtherCaller))),
+                "{caller:?} {other:?}: {wrong:?}"
+            );
+        }
         s.stop().await;
     }
 }

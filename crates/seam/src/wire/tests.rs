@@ -463,6 +463,7 @@ fn the_store_s_types_cross_as_themselves() {
     for role in [
         torngat_pki::ServerRole::Controller,
         torngat_pki::ServerRole::Api,
+        torngat_pki::ServerRole::Platform,
     ] {
         assert_eq!(
             torngat_pki::ServerRole::from_wire(role.to_wire()).expect("role"),
@@ -609,11 +610,11 @@ fn what_is_not_one_is_refused() {
     assert!(<(Key, Versioned)>::from_wire(row).is_err());
 }
 
-/// A kind this version does not know, or a `oneof` left unset, is refused (H6: a third server
-/// role is not taken as one of the two).
+/// A kind this version does not know, or a `oneof` left unset, is refused (H6: a fourth server
+/// role is not taken as one of the three).
 #[test]
 fn an_unknown_kind_is_refused() {
-    for role in [0, 3, -1] {
+    for role in [0, 4, -1] {
         assert!(torngat_pki::ServerRole::from_wire(role).is_err(), "{role}");
     }
     let refused = |r: Result<(), WireError>| assert!(r.is_err());
@@ -934,7 +935,11 @@ mod operations {
                 (n("n2"), "t1".into(), vec![5], peer)
             );
         }
-        for role in [ServerRole::Controller, ServerRole::Api] {
+        for role in [
+            ServerRole::Controller,
+            ServerRole::Api,
+            ServerRole::Platform,
+        ] {
             let (back, csr) = round((role, vec![6]));
             assert_eq!((format!("{back:?}"), csr), (format!("{role:?}"), vec![6]));
         }
@@ -1113,7 +1118,7 @@ mod operations {
         assert!(Certificate::from_wire(v1::Certificate::default()).is_err());
         assert!(FirstCertificates::from_wire(v1::FirstCertificates::default()).is_err());
         let role = v1::ServerCertificateRequest {
-            role: 3,
+            role: 4,
             csr_der: vec![],
         };
         assert!(<(ServerRole, Vec<u8>)>::from_wire(role).is_err());

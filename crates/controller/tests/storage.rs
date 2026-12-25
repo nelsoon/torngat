@@ -3412,7 +3412,7 @@ async fn what_the_passes_write_in_a_project_keeps_it_or_goes_with_it() {
     pool(&e, "data", "n1").await;
     volume_type(&e, "fast", &["data"]).await;
     let api = torngat_apiserver::testing::state(&e.store, root.path());
-    let api = torngat_apiserver::router(api);
+    let api = torngat_apiserver::testing::both_sides(api);
     let call = async |method: &str, uri: &str, body: serde_json::Value| {
         let req = axum::http::Request::builder()
             .method(method)

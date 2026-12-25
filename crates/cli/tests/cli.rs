@@ -2246,7 +2246,13 @@ async fn serve_api(
     chain: &[u8],
     key: &[u8],
 ) -> String {
-    serve_app(torngat_apiserver::router(state), listener, chain, key).await
+    serve_app(
+        torngat_apiserver::testing::both_sides(state),
+        listener,
+        chain,
+        key,
+    )
+    .await
 }
 
 /// [`serve_api`] of `app`: the API's router with a layer of the test's around it.
@@ -2278,7 +2284,7 @@ impl Env {
         use axum::extract::Request;
         use axum::middleware::Next;
         use axum::response::IntoResponse;
-        let app = torngat_apiserver::router(testing::state(&self.store, self.dir.path())).layer(
+        let app = torngat_apiserver::testing::both_sides(testing::state(&self.store, self.dir.path())).layer(
             axum::middleware::from_fn(move |req: Request, next: Next| {
                 let fails = fails.clone();
                 async move {
@@ -3720,7 +3726,7 @@ async fn a_429_of_each_reason_is_tried_at_the_next_address_then_once_more() {
                     next.run(req)
                 },
             );
-            let app = torngat_apiserver::router(state).layer(layer);
+            let app = torngat_apiserver::testing::both_sides(state).layer(layer);
             let (chain, key) = (e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes());
             (serve_app(app, Listener::Network, chain, key).await, got)
         };

@@ -532,8 +532,8 @@ fn api_chain(ca: &torngat_pki::Ca) -> (String, time::OffsetDateTime) {
 /// Spec S2-6b, 3.5 point 4 (fails first: a handle without the operations that sign refused both
 /// roles, and its client did not ask): on a member without the CA, `Server.Certificate` of the
 /// role `api` is asked of the leader (the function it is given) with the caller's CSR, and its
-/// chain comes back with its leaf's expiry; the role `controller` is refused and the leader is not
-/// asked; the leader's refusal comes back as itself. In both forms of the handle: across the
+/// chain comes back with its leaf's expiry; the roles `controller` and `platform` (#571) are refused and the leader
+/// is not asked; the leader's refusal comes back as itself. In both forms of the handle: across the
 /// socket the client asks the server, though `Describe` says it does not sign.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_without_the_ca_answers_the_api_role_from_its_leader_and_refuses_the_other() {
@@ -572,14 +572,18 @@ async fn a_member_without_the_ca_answers_the_api_role_from_its_leader_and_refuse
         assert_eq!((got.chain_pem, got.not_after), (chain.clone(), not_after));
         assert_eq!(asked.lock().unwrap().len(), before + 1);
         assert_eq!(asked.lock().unwrap().last().unwrap(), b"csr");
-        match seam
-            .server_certificate(torngat_pki::ServerRole::Controller, b"csr".to_vec())
-            .await
-        {
-            Err(OpError::Unimplemented(m)) => {
-                assert!(m.contains("no controller certificate"), "{m}");
+        // The operators' caller asks its own name of the same form (#571).
+        let operators = s.here.clone().of_caller(crate::Caller::Platform);
+        for (seam, other) in [
+            (&seam, torngat_pki::ServerRole::Controller),
+            (&operators, torngat_pki::ServerRole::Platform),
+        ] {
+            match seam.server_certificate(other, b"csr".to_vec()).await {
+                Err(OpError::Unimplemented(m)) => {
+                    assert!(m.contains("no controller certificate"), "{m}");
+                }
+                r => panic!("{r:?}"),
             }
-            r => panic!("{r:?}"),
         }
         assert_eq!(asked.lock().unwrap().len(), before + 1, "not asked");
         refuse.store(true, Ordering::SeqCst);

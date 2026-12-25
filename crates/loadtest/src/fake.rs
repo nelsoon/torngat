@@ -70,7 +70,9 @@ impl Pki {
             .unwrap();
         c.alpn_protocols = vec![match role {
             torngat_pki::ServerRole::Controller => b"h2".to_vec(),
-            torngat_pki::ServerRole::Api => b"http/1.1".to_vec(),
+            torngat_pki::ServerRole::Api | torngat_pki::ServerRole::Platform => {
+                b"http/1.1".to_vec()
+            }
         }];
         c
     }

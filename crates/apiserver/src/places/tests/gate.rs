@@ -45,7 +45,7 @@ impl Env {
     }
 
     fn app(&self) -> Router {
-        crate::router(self.state.clone())
+        crate::testing::both_sides(self.state.clone())
     }
 
     fn places(&self) -> &Places {
@@ -265,7 +265,7 @@ async fn a_redirected_request_takes_no_place() {
         assert!(st.current.read_from(reads.clone()));
         st.seam = st.seam.with_read_index(reads);
         let places = st.places.clone();
-        let app = crate::router(st);
+        let app = crate::testing::both_sides(st);
         assert_eq!(status(&app, create("vm-1")).await, want);
         assert_eq!(minute(&places), (0, 0, 0));
         let _held = hold_network_places(&places);

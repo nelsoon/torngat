@@ -266,7 +266,7 @@ mod tests {
     async fn a_delete_and_an_allocation_exclude_each_other() {
         let dir = tempfile::TempDir::new().unwrap();
         let store = crate::testing::open_store(dir.path()).await;
-        let st = crate::testing::state(&store, dir.path());
+        let st = crate::testing::state_of(crate::routes::Side::Platform, &store, dir.path());
         let n = Name::new("public").unwrap();
         let pkey = PROVIDER_NETWORKS.key(&Scope::Platform, &n).unwrap();
         let rkey = allocations_key(&n).unwrap();
@@ -293,7 +293,7 @@ mod tests {
 
         // The delete reads the network and no record; an address is given after.
         let cur = st.seam.get(&pkey).await.unwrap().unwrap();
-        st.seam
+        store
             .put(
                 rkey.clone(),
                 record(json!({"203.0.113.10": Uuid::now_v7()})),
@@ -310,7 +310,7 @@ mod tests {
 
         // The address freed, the delete goes through and takes the record with it; then an
         // address given from a pass's reading made before the delete finds no network.
-        st.seam
+        store
             .put(rkey.clone(), record(json!({})), Precondition::None)
             .await
             .unwrap();
@@ -336,7 +336,7 @@ mod tests {
                 value: record(json!({"203.0.113.10": Uuid::now_v7()})),
             }],
         );
-        let e = st.seam.transact(given).await.unwrap_err();
+        let e = store.transact(given).await.unwrap_err();
         assert!(
             matches!(&e, StoreError::ConditionFailed { failed } if failed.iter().any(|f| f.position == 0)),
             "{e:?}"

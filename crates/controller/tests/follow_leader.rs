@@ -1931,7 +1931,8 @@ fn api_app(three: &Three, id: NodeId) -> axum::Router {
         loads: torngat_apiserver::load::Loads::default(),
         scheduler: torngat_seam::SchedulerStatusHandle::default(),
     };
-    torngat_apiserver::router(state).layer(axum::Extension(torngat_apiserver::testing::admin()))
+    torngat_apiserver::testing::both_sides(state)
+        .layer(axum::Extension(torngat_apiserver::testing::admin()))
 }
 
 type Ws =

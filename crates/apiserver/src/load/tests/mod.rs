@@ -1284,7 +1284,7 @@ async fn a_key_removed_while_the_body_is_read_makes_no_controller() {
         .extension(testing::admin())
         .body(body)
         .unwrap();
-    let answer = tokio::spawn(crate::router(e.st.clone()).oneshot(r));
+    let answer = tokio::spawn(crate::testing::both_sides(e.st.clone()).oneshot(r));
     begun.acquire().await.unwrap().forget();
     let other = torngat_pki::admin::AdminFingerprint([9; 32]);
     let other = AdminKeys::one(Name::new("other").unwrap(), other);

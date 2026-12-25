@@ -12,7 +12,7 @@ use torngat_api::Name;
 
 use crate::{
     API_NAME, CONTROLLER_NAME, CaHash, DNS_ROOT, KeyStorage, NODE_SAN_SUFFIX, NodeIdentity,
-    PkiError, random, sha256, spki_sha256,
+    PLATFORM_NAME, PkiError, random, sha256, spki_sha256,
 };
 
 /// Lifetime of the CA certificate.
@@ -91,6 +91,8 @@ pub enum ServerRole {
     Controller,
     /// The API ([`API_NAME`]).
     Api,
+    /// The operators' side of the API ([`PLATFORM_NAME`], #571). No listener presents it yet.
+    Platform,
 }
 
 impl ServerRole {
@@ -99,6 +101,7 @@ impl ServerRole {
         match self {
             Self::Controller => CONTROLLER_NAME,
             Self::Api => API_NAME,
+            Self::Platform => PLATFORM_NAME,
         }
     }
 }
@@ -792,6 +795,12 @@ mod tests {
         out
     }
 
+    const ROLES: [ServerRole; 3] = [
+        ServerRole::Controller,
+        ServerRole::Api,
+        ServerRole::Platform,
+    ];
+
     /// The profile of the controller's server certificate (`controller.torngat`), taken from the
     /// old path (`Ca::issue_server`, `Ca::reissue_server`) on the base of #144's
     /// `Server.Certificate` (`913c9f4d`). Never edited.
@@ -833,7 +842,17 @@ mod tests {
         "extension 2.5.29.19 critical true 3000",
     ];
 
-    /// #144 Q364 c: the profile of the two server certificates is written down, and each path
+    /// The profile of the operators' API's server certificate (`platform.torngat`, #571):
+    /// [`API_PROFILE`] but for the name, in the subject and in the extension.
+    fn platform_profile() -> Vec<&'static str> {
+        let mut profile = API_PROFILE.to_vec();
+        profile[5] = "subject 301b3119301706035504030c10706c6174666f726d2e746f726e676174";
+        profile[6] = "dns platform.torngat";
+        profile[10] = "extension 2.5.29.17 critical false 30128210706c6174666f726d2e746f726e676174";
+        profile
+    }
+
+    /// #144 Q364 c: the profile of the server certificates is written down, and each path
     /// that makes one meets it: the CA making the key (`init`, a restore), a renewal for a key
     /// given as PEM (the old path), and a CSR of the key (`Server.Certificate`).
     #[test]
@@ -843,6 +862,7 @@ mod tests {
         for (role, expected) in [
             (ServerRole::Controller, CONTROLLER_PROFILE),
             (ServerRole::Api, API_PROFILE),
+            (ServerRole::Platform, &platform_profile()),
         ] {
             let made = ca.issue_server(role).unwrap();
             let key_pem = made.key_pem.clone().unwrap();
@@ -880,7 +900,7 @@ mod tests {
         let key = node_key().unwrap();
         let key_pem = key.serialize_pem();
         let v = Validity::starting(at(1_700_000_000), LEAF_LIFETIME);
-        for role in [ServerRole::Controller, ServerRole::Api] {
+        for role in ROLES {
             let old = ca.reissue_server(role, &key_pem, v).unwrap();
             let new = ca
                 .sign_server_csr(role, &node_csr(&key).unwrap(), v)
@@ -916,7 +936,7 @@ mod tests {
         p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
         let csr = p.serialize_request(&key).unwrap();
-        for role in [ServerRole::Controller, ServerRole::Api] {
+        for role in ROLES {
             let issued = ca.sign_server_csr(role, csr.der(), v).unwrap();
             let c = parse(&issued.cert_der);
             assert_eq!(dns_sans(&c), vec![role.dns_name().to_owned()]);

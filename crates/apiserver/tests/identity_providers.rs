@@ -11,7 +11,7 @@ use tempfile::TempDir;
 use time::format_description::well_known::Rfc3339;
 use time::{Duration, OffsetDateTime};
 use torngat_api::tenancy::{State, StateKey};
-use torngat_apiserver::{router, testing};
+use torngat_apiserver::testing;
 use torngat_store::{Key, Precondition, Prefix, Store, StoreError};
 use tower::ServiceExt;
 
@@ -54,7 +54,7 @@ impl Env {
         for org in ["acme", "other"] {
             testing::write_project(&store, org, "web").await;
         }
-        let app = router(testing::state(&store, dir.path()));
+        let app = testing::both_sides(testing::state(&store, dir.path()));
         Self {
             app,
             store,
@@ -451,7 +451,7 @@ async fn an_organization_records_or_deletes_a_provider_once_a_minute() {
         assert_waits(&e.call("DELETE", CORP, None).await, 60);
         assert_eq!(e.stored().await, before);
         // Another program on the same store.
-        e.app = router(testing::state(&e.store, dir.path()));
+        e.app = testing::both_sides(testing::state(&e.store, dir.path()));
     }
     e.create("other", "corp", spec("https://idp.example")).await;
 

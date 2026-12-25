@@ -12,7 +12,7 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use torngat_apiserver::{ClientKey, revision, router, testing};
+use torngat_apiserver::{ClientKey, revision, testing};
 use torngat_pki::admin::AdminFingerprint;
 use torngat_store::Store;
 use tower::ServiceExt;
@@ -38,7 +38,7 @@ async fn env() -> Env {
 async fn env_without_projects() -> Env {
     let dir = TempDir::new().unwrap();
     let store = testing::open_store(dir.path()).await;
-    let app = router(testing::state(&store, dir.path()));
+    let app = testing::both_sides(testing::state(&store, dir.path()));
     Env {
         app,
         store,
@@ -387,7 +387,7 @@ async fn missing_keys_are_an_error_not_a_refusal() {
         };
         // A fresh server: nothing kept from a read before.
         let dir = TempDir::new().unwrap();
-        let app = router(testing::state(&e.store, dir.path()));
+        let app = testing::both_sides(testing::state(&e.store, dir.path()));
         for k in [testing::admin(), other_key()] {
             let (s, v) = call_as(&app, "GET", BASE, None, k).await;
             assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{bad:?} {v}");
@@ -3148,7 +3148,7 @@ async fn a_node_is_removed_once_empty() {
     let mut st = testing::state(&e.store, e._dir.path());
     st.seam =
         torngat_seam::Seam::serving(e.store.clone(), Some(torngat_api::Name::new("n1").unwrap()));
-    let ctl = router(st);
+    let ctl = testing::both_sides(st);
     let (s, v) = call(&ctl, "DELETE", N, None, true).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     assert!(v.to_string().contains("runs the controller"), "{v}");
@@ -5211,7 +5211,7 @@ async fn console_output_comes_from_the_status_node_and_is_served_as_bytes() {
         },
         |_, _, _| async { Err(ConsoleError::Unreachable) },
     );
-    let app = router(state);
+    let app = testing::both_sides(state);
     for node in ["n1", "n2"] {
         add_node(&e.store, node).await;
     }
@@ -5238,6 +5238,43 @@ async fn console_output_comes_from_the_status_node_and_is_served_as_bytes() {
     let body = axum::body::to_bytes(r.into_body(), 1 << 20).await.unwrap();
     assert_eq!(body, GUEST);
     assert_eq!(*asked.lock().unwrap(), [("n1".to_owned(), uid_of("n1"))]);
+    e.store.shutdown().await.unwrap();
+}
+
+/// #571: a customers' route that reads a key outside its caller's list is refused, and its answer
+/// says nothing of the key. The console output of an instance reads its node's record (as its console
+/// does, by the same function): on the serving program's handle, as the API runs today, the request
+/// goes on to the node; on the customers' caller's it is refused, while the instance is read. The
+/// list is not widened for them: the node-facing side will make that check.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_customers_route_that_reads_outside_its_list_is_refused() {
+    use torngat_apiserver::routes::Side;
+    let e = env().await;
+    add_node(&e.store, "n1").await;
+    let create = format!("{BASE}?instance_id=vm-1");
+    let (s, v) = call(&e.app, "POST", &create, Some(json!({"spec": spec()})), true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let segs = ["orgs", "acme", "projects", "web", "instances", "vm-1"];
+    edit(&e.store, &segs, "compute", |v| {
+        v["status"]["node"] = json!("n1");
+        v["status"]["node_uid"] = json!(uid_of("n1"));
+    })
+    .await;
+    let state = testing::state(&e.store, e._dir.path());
+    let customers = testing::router_of(Side::Tenant, state.clone());
+    let today = torngat_apiserver::router(state);
+    let (vm, console) = (format!("{BASE}/vm-1"), format!("{BASE}/vm-1/consoleOutput"));
+    let (s, _) = call(&today, "GET", &console, None, true).await;
+    assert_eq!(
+        s,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "the node was looked for"
+    );
+    let (s, v) = call(&customers, "GET", &console, None, true).await;
+    assert_eq!(s, StatusCode::INTERNAL_SERVER_ERROR, "{v}");
+    assert!(!v.to_string().contains("platform/"), "{v}");
+    let (s, v) = call(&customers, "GET", &vm, None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
     e.store.shutdown().await.unwrap();
 }
 
@@ -5443,7 +5480,7 @@ async fn renewal_tokens_are_made_for_enrolled_nodes_only_and_shown_once() {
     let mut st = testing::state(&e.store, e._dir.path());
     st.seam =
         torngat_seam::Seam::serving(e.store.clone(), Some(torngat_api::Name::new("n1").unwrap()));
-    let ctl = router(st);
+    let ctl = testing::both_sides(st);
     let (s, v) = call(&ctl, "POST", T, Some(json!({})), true).await;
     assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
     assert_eq!(v["error"]["status"], "FAILED_PRECONDITION", "{v}");
@@ -7992,7 +8029,7 @@ async fn a_tenancy_write_of_unknown_outcome_is_logged() {
     let store = e.store.clone();
     let store = store.with_timeouts(Duration::from_secs(10), Duration::from_millis(500));
     let dir = tempfile::TempDir::new().unwrap();
-    let app = torngat_apiserver::router(testing::state(&store, dir.path()));
+    let app = torngat_apiserver::testing::both_sides(testing::state(&store, dir.path()));
     let logs = LogCapture::start();
     let mut want = Vec::new();
     for (i, (method, uri, line)) in TENANCY_WRITES.into_iter().enumerate() {

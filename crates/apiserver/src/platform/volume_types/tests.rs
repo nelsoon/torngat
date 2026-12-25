@@ -62,6 +62,11 @@ const REACHED_WITHIN: std::time::Duration = std::time::Duration::from_secs(60);
 const GONE: &str = "NotFound(\"platform/volumeTypes/fast\")";
 
 impl Env {
+    /// The state of the operators' side: the creates of a project have the customers'.
+    fn operators(&self) -> crate::AppState {
+        crate::testing::given_to(crate::routes::Side::Platform, self.st.clone())
+    }
+
     /// The type `fast` as stored.
     async fn fast(&self) -> Option<Value> {
         let v = self.store.get(&key()).await.unwrap()?;
@@ -83,8 +88,7 @@ impl Env {
         let (keyspace, segs) = key.split_once('/').unwrap();
         let key = Key::new(keyspace, segs.split('/')).unwrap();
         let value = value.to_string().into_bytes();
-        self.st
-            .seam
+        self.store
             .put(key, value, Precondition::None)
             .await
             .unwrap();
@@ -93,7 +97,7 @@ impl Env {
     async fn remove(&self, key: &str) {
         let (keyspace, segs) = key.split_once('/').unwrap();
         let key = Key::new(keyspace, segs.split('/')).unwrap();
-        self.st.seam.delete(key, Precondition::None).await.unwrap();
+        self.store.delete(key, Precondition::None).await.unwrap();
     }
 
     /// Puts the instance `vm`, whose boot disk is of `fast` and not made, straight in the store.
@@ -123,14 +127,14 @@ impl Env {
     /// A request on the platform, with a list of the administrator keys of its own: one that shared
     /// the create's would wait for the read that [`Env::make_with`] holds, which waits for it.
     async fn on_platform(&self) -> Authorized {
-        let mut st = self.st.clone();
+        let mut st = self.operators();
         st.admin_keys = crate::admin_keys::KeyCache::new().unwrap();
         let_in(&st, &Scope::Platform).await.unwrap()
     }
 
     async fn delete(&self, at: impl AsyncFnMut(Step)) -> String {
         let by = self.on_platform().await;
-        said(delete_type_then(&self.st, &by, &fast(), None, at).await)
+        said(delete_type_then(&self.operators(), &by, &fast(), None, at).await)
     }
 
     /// A delete that stops for ever once it marked the type.
@@ -156,7 +160,8 @@ impl Env {
         let input: Input<ImageSpec> = serde_json::from_value(json!({"spec": spec})).unwrap();
         let object = (Name::new("new").unwrap(), Uuid::now_v7());
         let (images, by) = (&crate::images::IMAGES, self.on_platform().await);
-        let made = images.create_then::<_, ImageStatus>(&self.st, &by, object, input, between);
+        let st = self.operators();
+        let made = images.create_then::<_, ImageStatus>(&st, &by, object, input, between);
         said(made.await)
     }
 
@@ -287,7 +292,11 @@ async fn a_create_made_before_the_mark_refuses_the_delete() {
 async fn a_delete_cut_short_after_its_mark_is_ended_by_the_next() {
     let e = Env::new().await;
     let shown = async || {
-        let t: VolumeType = TYPES.get(&e.st, &Scope::Platform, &fast()).await.unwrap().0;
+        let t: VolumeType = TYPES
+            .get(&e.operators(), &Scope::Platform, &fast())
+            .await
+            .unwrap()
+            .0;
         t.metadata
     };
     let etag = shown().await.etag;
@@ -298,7 +307,7 @@ async fn a_delete_cut_short_after_its_mark_is_ended_by_the_next() {
     }
     assert_eq!(e.stored().await, Vec::<String>::new());
     let by = e.on_platform().await;
-    let done = delete_type_then(&e.st, &by, &fast(), etag, async |_| {}).await;
+    let done = delete_type_then(&e.operators(), &by, &fast(), etag, async |_| {}).await;
     assert_eq!(said(done), "done");
     assert_eq!(e.fast().await, None);
     e.store.shutdown().await.unwrap();
@@ -505,7 +514,7 @@ async fn a_delete_of_a_type_changed_since_its_etag_is_refused() {
     e.put_fast(edit, e.fast().await.unwrap()).await;
     let before = read().await.revision;
     let by = e.on_platform().await;
-    let refused = delete_type_then(&e.st, &by, &fast(), Some(old), async |_| {}).await;
+    let refused = delete_type_then(&e.operators(), &by, &fast(), Some(old), async |_| {}).await;
     assert!(matches!(refused, Err(ApiError::Aborted(_))), "{refused:?}");
     assert_eq!(read().await.revision, before);
     assert!(!e.marked().await);

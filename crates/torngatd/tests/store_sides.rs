@@ -91,6 +91,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
+use torngat_seam::Caller;
+
 /// The program that makes a call once the controller is split (docs/ARCHITECTURE.md).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Side {
@@ -150,6 +152,8 @@ const SIDES: &[(&str, &[Side])] = &[
     // calls. `Table::of` calls `store.raft().config()`, only to know a store by its Raft's
     // settings (the `Arc` openraft keeps): no read, no write, no other call of the store.
     ("crates/seam/src/fence.rs", &[Controller]),
+    // What the customers' API reads of a platform image, cut there too (#571).
+    ("crates/seam/src/platform_images.rs", &[Controller]),
     // The seam's server (S2-5b): the controller program's side of the socket; every store call
     // it makes is a call of the handle it is given (`the_server_holds_no_list_and_no_rule`).
     ("crates/seam/src/server/", &[Controller]),
@@ -1326,11 +1330,7 @@ fn calls(t: &[Tok]) -> Vec<Vec<String>> {
         let Some(Tok::Ident(name)) = t.get(i) else {
             continue;
         };
-        let called = is_punct(t.get(i + 1), '(')
-            || (is_punct(t.get(i + 1), ':')
-                && is_punct(t.get(i + 2), ':')
-                && is_punct(t.get(i + 3), '<'));
-        if !called || is_punct(t.get(i + 1), ':') && !turbofish_call(t, i + 3) {
+        if !is_called(t, i + 1) {
             continue;
         }
         let mut path = vec![name.clone()];
@@ -1350,12 +1350,12 @@ fn calls(t: &[Tok]) -> Vec<Vec<String>> {
     out
 }
 
-/// The methods and associated functions called in `t` (`x.f(..)`, `Type::f(..)`), each with
+/// The methods and associated functions called in `t` (`x.f(..)`, `x.f::<T>(..)`, `Type::f(..)`), each with
 /// whether it is called on a constant of `consts` (`NETWORKS.create(..)`).
 fn method_calls(t: &[Tok], consts: &BTreeMap<String, BTreeSet<String>>) -> Vec<(String, bool)> {
     let mut out = Vec::new();
     for j in 2..t.len() {
-        let (Some(Tok::Ident(m)), true) = (t.get(j), is_punct(t.get(j + 1), '(')) else {
+        let (Some(Tok::Ident(m)), true) = (t.get(j), is_called(t, j + 1)) else {
             continue;
         };
         if is_punct(t.get(j - 1), '.') {
@@ -1370,6 +1370,15 @@ fn method_calls(t: &[Tok], consts: &BTreeMap<String, BTreeSet<String>>) -> Vec<(
         }
     }
     out
+}
+
+/// Whether the name before `at` is called there: `(..)`, or `::<T>(..)`.
+fn is_called(t: &[Tok], at: usize) -> bool {
+    is_punct(t.get(at), '(')
+        || (is_punct(t.get(at), ':')
+            && is_punct(t.get(at + 1), ':')
+            && is_punct(t.get(at + 2), '<')
+            && turbofish_call(t, at + 2))
 }
 
 /// Whether the `<` at `open` closes and a `(` follows.
@@ -2941,6 +2950,241 @@ fn the_serving_side_s_keys_are_on_the_seam_s_lists() {
     assert!(!torngat_seam::SERVING_WRITES.holds_prefix("platform/nodeidentities"));
 }
 
+/// The sides of the API (#571) that run the functions of each file of the API which reaches the
+/// store: the operators' alone in their directory, both in what is shared, else the customers'. A new
+/// file is taken for the customers' alone, whose reads are the narrower ones; not so their writes, of
+/// which each side has some that the other has not. One that the operators' side runs too belongs in
+/// `SHARED`.
+fn api_sides(file: &str) -> &'static [Caller] {
+    const SHARED: [&str; 13] = [
+        "admin_keys.rs",
+        "auth.rs",
+        "creates.rs",
+        "crud.rs",
+        "freezes.rs",
+        "handlers.rs",
+        "identity_providers.rs",
+        "images.rs",
+        "load.rs",
+        "role_bindings.rs",
+        "storage.rs",
+        "tenancy.rs",
+        "tenancy/delete.rs",
+    ];
+    match file.strip_prefix("crates/apiserver/src/") {
+        None => &[],
+        Some(f) if f.starts_with("platform/") => &[Caller::Platform],
+        Some(f) if SHARED.contains(&f) => &[Caller::Tenant, Caller::Platform],
+        Some(_) => &[Caller::Tenant],
+    }
+}
+
+/// What each side of the API touches, as the scan finds it, is on its caller's lists (#571), but
+/// what [`API_OFF_LIST`] gives with a reason. The scan tells keys apart by keyspace alone where a
+/// list goes by `orgs`: that a request stays there is shown by the API's tests, each side's on its
+/// caller's handle (`testing::both_sides`).
+///
+/// What `clear` (`tenancy/delete.rs`) deletes counts here as only read, as it goes through `write_at`:
+/// each side's lists of what it may write and delete, and the API's tests, are what holds it.
+#[test]
+fn the_api_s_sides_keys_are_on_their_callers_lists() {
+    // `compute` is on a list that holds any part of it.
+    let on = |list: &torngat_seam::List, family: &str| {
+        let f = family.trim_end_matches('/');
+        list.holds_prefix(f)
+            || (!f.contains('/') && list.allowed.iter().any(|a| a.starts_with(&format!("{f}/"))))
+    };
+    let mut off = BTreeSet::new();
+    let mut seen = [0, 0];
+    for ((f, g), s) in &SCAN.sites {
+        for caller in api_sides(f) {
+            seen[usize::from(*caller == Caller::Platform)] += 1;
+            for family in &s.families {
+                let written = s.writes
+                    && !CONDITION_ONLY.contains(&(f.as_str(), g.as_str(), family.as_str()));
+                let held = on(caller.reads(), family)
+                    && (!written
+                        || on(caller.writes(), family)
+                        || on(caller.deletes_only(), family));
+                if !held {
+                    off.insert((
+                        f.as_str(),
+                        g.as_str(),
+                        format!("{caller:?}"),
+                        family.as_str(),
+                    ));
+                }
+            }
+        }
+    }
+    let known = API_OFF_LIST
+        .iter()
+        .map(|(f, g, c, k, _)| (*f, *g, (*c).to_owned(), *k));
+    assert_eq!(
+        off,
+        known.collect(),
+        "off its side's list, or listed and gone"
+    );
+    assert!(seen.iter().all(|n| *n > 10), "{seen:?}");
+}
+
+/// Why the operators' caller may not do what the writes of instances and volumes do: only the
+/// customers' routes of a project call them, though their files are for both sides.
+const ONLY_IN_PROJECTS: &str = "of a project's routes, which are the customers'";
+
+/// The keys that a function names and its side's caller may not touch so: (file, function, caller,
+/// family, why). `Caller::Platform` here: named in a function that writes, and only read.
+const API_OFF_LIST: &[(&str, &str, &str, &str, &str)] = &[
+    (
+        "crates/apiserver/src/crud.rs",
+        "create_on_node_from",
+        "Tenant",
+        "platform/nodes",
+        "of the operators' creates only (a pool, a host network)",
+    ),
+    (
+        "crates/apiserver/src/handlers.rs",
+        "node_uid",
+        "Tenant",
+        "platform/nodes",
+        "an instance's console and console output: refused on the customers' handle until the \
+         node-facing side makes this check (#571)",
+    ),
+    (
+        "crates/apiserver/src/images.rs",
+        "delete",
+        "Platform",
+        "storage",
+        "read only: the boot disks an image fills",
+    ),
+    (
+        "crates/apiserver/src/load.rs",
+        "new",
+        "Tenant",
+        "iam/platform",
+        "of a decision on the platform, which no customers' route asks",
+    ),
+    (
+        "crates/apiserver/src/load.rs",
+        "new",
+        "Tenant",
+        "iam/platform/state",
+        "of a decision on the platform, which no customers' route asks",
+    ),
+    (
+        "crates/apiserver/src/role_bindings.rs",
+        "resting",
+        "Tenant",
+        "iam/platform",
+        "of the delete of a provider of the platform only: a customers' delete searches its organization",
+    ),
+    (
+        "crates/apiserver/src/role_bindings.rs",
+        "read",
+        "Tenant",
+        "iam/platform",
+        "by the function that names any scope's: the platform is refused before it",
+    ),
+    (
+        "crates/apiserver/src/tenancy/delete.rs",
+        "clear",
+        "Tenant",
+        "iam/platform",
+        "by the function that names any scope's: only an organization or a project is cleared",
+    ),
+    (
+        "crates/apiserver/src/tenancy/delete.rs",
+        "clear",
+        "Tenant",
+        "holds/ended",
+        "of the delete of an organization, the operators': a project's clears no freeze",
+    ),
+    (
+        "crates/apiserver/src/tenancy/delete.rs",
+        "clear",
+        "Tenant",
+        "platform/holdnotes",
+        "of the delete of an organization, the operators': a project's clears no freeze",
+    ),
+    (
+        "crates/apiserver/src/platform/pools.rs",
+        "delete_pool",
+        "Platform",
+        "storage",
+        "read only: the volumes on the pool",
+    ),
+    (
+        "crates/apiserver/src/routes.rs",
+        "all",
+        "Tenant",
+        "platform/hostnetworks",
+        "the table of every route: a side's router has its own only",
+    ),
+    (
+        "crates/apiserver/src/routes.rs",
+        "all",
+        "Tenant",
+        "platform/storagepools",
+        "the table of every route: a side's router has its own only",
+    ),
+    (
+        "crates/apiserver/src/handlers.rs",
+        "create",
+        "Platform",
+        "compute",
+        ONLY_IN_PROJECTS,
+    ),
+    (
+        "crates/apiserver/src/handlers.rs",
+        "delete_then",
+        "Platform",
+        "compute",
+        ONLY_IN_PROJECTS,
+    ),
+    (
+        "crates/apiserver/src/handlers.rs",
+        "update_then",
+        "Platform",
+        "compute",
+        ONLY_IN_PROJECTS,
+    ),
+    (
+        "crates/apiserver/src/storage.rs",
+        "create_requested",
+        "Platform",
+        "storage",
+        ONLY_IN_PROJECTS,
+    ),
+    (
+        "crates/apiserver/src/storage.rs",
+        "create_volume",
+        "Platform",
+        "storage",
+        ONLY_IN_PROJECTS,
+    ),
+    (
+        "crates/apiserver/src/storage.rs",
+        "delete_volume",
+        "Platform",
+        "storage",
+        ONLY_IN_PROJECTS,
+    ),
+    (
+        "crates/apiserver/src/storage.rs",
+        "undo",
+        "Platform",
+        "storage",
+        ONLY_IN_PROJECTS,
+    ),
+    (
+        "crates/apiserver/src/storage.rs",
+        "update_volume",
+        "Platform",
+        "storage",
+        ONLY_IN_PROJECTS,
+    ),
+];
+
 /// S2-2 (owner's decision Q331 a): every use of `Seam::unbuilt_operation` is listed in
 /// [`UNBUILT`] with the operation it hands the store to and the pull request that builds that
 /// operation ([`BUILT_BY`]); a use not listed, or listed and gone, fails. Only a function of the
@@ -3115,6 +3359,14 @@ fn the_scan_sees_what_it_must() {
             vec!["crate".into(), "a".into(), "b".into()],
             vec!["g".into()],
         ]
+    );
+    // Methods: plain and turbofish, on a constant or not.
+    let t = lex("fn f() { VOLUMES.update::<View, _>(&st, n); x.put(k); K::at(1); x.len; }");
+    let consts = BTreeMap::from([("VOLUMES".to_string(), BTreeSet::new())]);
+    let called = [("update", true), ("put", false), ("at", false)];
+    assert_eq!(
+        method_calls(&t, &consts),
+        called.map(|(m, on)| (m.to_string(), on))
     );
     // Makers: by what they return.
     let t = lex(

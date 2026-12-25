@@ -517,6 +517,23 @@ fn seam_scheduling_calls_encode_as_known_answers() {
     assert_eq!(described.encode_to_vec(), [0x38, 1]); // caller: SERVING
 }
 
+/// Protocol 10 (#571): the encoding of the two callers for the API and of the operators' server role.
+/// Added beside the vectors above, which are never edited.
+#[test]
+fn seam_api_callers_and_role_encode_as_known_answers() {
+    for (caller, number) in [(v1::Caller::Tenant, 3), (v1::Caller::Platform, 4)] {
+        let asked = v1::DescribeRequest {
+            caller: caller.into(),
+        };
+        assert_eq!(asked.encode_to_vec(), [0x08, number]);
+    }
+    let certificate = v1::ServerCertificateRequest {
+        role: v1::ServerRole::Platform.into(),
+        ..Default::default()
+    };
+    assert_eq!(certificate.encode_to_vec(), [0x08, 3]);
+}
+
 /// Protocol 6 (#144 S2-6b): the encoding of what `Describe` adds (the mode, the run, the release),
 /// of a relay's request and of its three answers, and of the serving program's state. Added beside
 /// the vectors above, which are never edited.

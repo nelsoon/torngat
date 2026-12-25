@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use torngat_api::Name;
 use torngat_api::node::{SchedulerRunState, SchedulerStatus};
-use torngat_apiserver::{AppState, router, testing};
+use torngat_apiserver::{AppState, testing};
 use torngat_seam::SchedulerStatusHandle;
 use torngat_store::{Key, Precondition, Store};
 use tower::ServiceExt;
@@ -38,7 +38,7 @@ async fn env(own: Option<&str>) -> Env {
         ..testing::state(&store, dir.path())
     };
     Env {
-        app: router(state),
+        app: testing::both_sides(state),
         store,
         told,
         _dir: dir,

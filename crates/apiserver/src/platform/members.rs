@@ -855,7 +855,7 @@ mod tests {
     async fn a_record_made_while_its_node_was_removed_is_ended() {
         let dir = tempfile::TempDir::new().unwrap();
         let store = crate::testing::open_store(dir.path()).await;
-        let st = crate::testing::state(&store, dir.path());
+        let st = crate::testing::state_of(crate::routes::Side::Platform, &store, dir.path());
         let now = OffsetDateTime::now_utc();
         torngat_members::init_first(
             &store,
@@ -913,7 +913,7 @@ mod tests {
     async fn a_controller_record_whose_node_holds_the_standby_role_is_ended() {
         let dir = tempfile::TempDir::new().unwrap();
         let store = crate::testing::open_store(dir.path()).await;
-        let st = crate::testing::state(&store, dir.path());
+        let st = crate::testing::state_of(crate::routes::Side::Platform, &store, dir.path());
         let now = OffsetDateTime::now_utc();
         let member = |node: &str, kind| NewMember {
             node: Name::new(node).unwrap(),
@@ -967,7 +967,7 @@ mod tests {
     async fn the_role_controller_held_over_a_standby_being_removed_is_made_by_the_same_update() {
         let dir = tempfile::TempDir::new().unwrap();
         let store = crate::testing::open_store(dir.path()).await;
-        let st = crate::testing::state(&store, dir.path());
+        let st = crate::testing::state_of(crate::routes::Side::Platform, &store, dir.path());
         let now = OffsetDateTime::now_utc();
         let member = |node: &str, kind| NewMember {
             node: Name::new(node).unwrap(),
@@ -1130,7 +1130,7 @@ mod tests {
     async fn a_late_refused_address_undoes_the_whole_update() {
         let dir = tempfile::TempDir::new().unwrap();
         let store = crate::testing::open_store(dir.path()).await;
-        let st = crate::testing::state(&store, dir.path());
+        let st = crate::testing::state_of(crate::routes::Side::Platform, &store, dir.path());
         let now = OffsetDateTime::now_utc();
         let a: SocketAddr = "192.0.2.5:7445".parse().unwrap();
         let b: SocketAddr = "192.0.2.6:7445".parse().unwrap();
@@ -1252,7 +1252,7 @@ mod tests {
     async fn the_role_held_while_its_record_is_removing_is_refused_only_to_an_update_giving_it() {
         let dir = tempfile::TempDir::new().unwrap();
         let store = crate::testing::open_store(dir.path()).await;
-        let st = crate::testing::state(&store, dir.path());
+        let st = crate::testing::state_of(crate::routes::Side::Platform, &store, dir.path());
         let now = OffsetDateTime::now_utc();
         torngat_members::init_first(
             &store,
@@ -1342,7 +1342,7 @@ mod tests {
         use torngat_members::removal::{self, End, Removal};
         let dir = tempfile::TempDir::new().unwrap();
         let store = crate::testing::open_store(dir.path()).await;
-        let st = crate::testing::state(&store, dir.path());
+        let st = crate::testing::state_of(crate::routes::Side::Platform, &store, dir.path());
         let n1 = Name::new("n1").unwrap();
         let key = node_key(&n1).unwrap();
         let v = serde_json::json!({"metadata": {"name": "n1", "scope": {"kind": "platform"}},
@@ -1423,7 +1423,7 @@ mod tests {
         use torngat_members::removal::{self, Removal};
         let dir = tempfile::TempDir::new().unwrap();
         let store = crate::testing::open_store(dir.path()).await;
-        let st = crate::testing::state(&store, dir.path());
+        let st = crate::testing::state_of(crate::routes::Side::Platform, &store, dir.path());
         let now = OffsetDateTime::now_utc();
         let a: SocketAddr = "192.0.2.5:7445".parse().unwrap();
         let b: SocketAddr = "192.0.2.6:7445".parse().unwrap();
@@ -1590,7 +1590,7 @@ mod tests {
     async fn a_role_taken_away_between_the_api_s_read_and_the_operation_s_makes_no_member() {
         let dir = tempfile::TempDir::new().unwrap();
         let store = race_env(dir.path(), serde_json::json!(["standby-controller"])).await;
-        let st = crate::testing::state(&store, dir.path());
+        let st = crate::testing::state_of(crate::routes::Side::Platform, &store, dir.path());
         let n1 = Name::new("n1").unwrap();
         let (reached, release) = store
             .pause_next_get(torngat_store::Key::new("platform", ["nodeidentities", "n1"]).unwrap());
@@ -1615,7 +1615,7 @@ mod tests {
     async fn a_role_given_back_before_the_mark_leaves_the_record_as_it_was() {
         let dir = tempfile::TempDir::new().unwrap();
         let store = race_env(dir.path(), serde_json::json!(["compute"])).await;
-        let st = crate::testing::state(&store, dir.path());
+        let st = crate::testing::state_of(crate::routes::Side::Platform, &store, dir.path());
         let n1 = Name::new("n1").unwrap();
         let now = OffsetDateTime::now_utc();
         let id = torngat_members::create(
@@ -1695,7 +1695,7 @@ mod tests {
     ) -> NotMade {
         let dir = tempfile::TempDir::new().unwrap();
         let store = race_env(dir.path(), before).await;
-        let st = crate::testing::state(&store, dir.path());
+        let st = crate::testing::state_of(crate::routes::Side::Platform, &store, dir.path());
         let n1 = Name::new("n1").unwrap();
         let now = OffsetDateTime::now_utc();
         let boot_key = torngat_store::Key::new(
@@ -1965,10 +1965,14 @@ mod tests {
         over: bool,
     ) -> (AppState, Option<torngat_seam::testing::OverSocket>) {
         if over {
-            let (st, s) = crate::testing::state_over_socket(store, dir).await;
+            let (st, s) =
+                crate::testing::state_over_socket(crate::routes::Side::Platform, store, dir).await;
             (st, Some(s))
         } else {
-            (crate::testing::state(store, dir), None)
+            (
+                crate::testing::state_of(crate::routes::Side::Platform, store, dir),
+                None,
+            )
         }
     }
 
@@ -2112,7 +2116,13 @@ mod tests {
         if let Some(go) = held {
             here = here.with_held_make_controller(go);
         }
-        let (st, over) = crate::testing::state_over_socket_of(&store, dir.path(), here).await;
+        let (st, over) = crate::testing::state_over_socket_of(
+            crate::routes::Side::Platform,
+            &store,
+            dir.path(),
+            here,
+        )
+        .await;
         let n1 = Name::new("n1").unwrap();
         let now = OffsetDateTime::now_utc();
         let id = torngat_members::create(
@@ -2257,7 +2267,9 @@ mod tests {
     async fn a_lost_answer_of_another_member_operation_is_unavailable_at_once() {
         let dir = tempfile::TempDir::new().unwrap();
         let store = race_env(dir.path(), serde_json::json!(["standby-controller"])).await;
-        let (st, over) = crate::testing::state_over_socket(&store, dir.path()).await;
+        let (st, over) =
+            crate::testing::state_over_socket(crate::routes::Side::Platform, &store, dir.path())
+                .await;
         over.seam.client().unwrap().lose_answers(1);
         let answer = follow_roles(&st, &Name::new("n1").unwrap(), None).await;
         assert!(

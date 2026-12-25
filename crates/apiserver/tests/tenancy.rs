@@ -9,7 +9,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use torngat_api::tenancy::{State, StateKey};
-use torngat_apiserver::{router, testing};
+use torngat_apiserver::testing;
 use torngat_store::{Key, Precondition, Prefix, Store};
 use tower::ServiceExt;
 
@@ -28,7 +28,7 @@ impl Env {
     async fn new() -> Self {
         let dir = TempDir::new().unwrap();
         let store = testing::open_store(dir.path()).await;
-        let app = router(testing::state(&store, dir.path()));
+        let app = testing::both_sides(testing::state(&store, dir.path()));
         Self {
             app,
             store,

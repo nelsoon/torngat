@@ -55,7 +55,10 @@ async fn stored(e: &Env, node: &str) -> (Node, u64) {
 /// `GET /v1/platform/nodes/{node}` on the API, over the controller's store.
 async fn api_node(e: &Env, node: &str) -> Value {
     let dir = tempfile::tempdir().unwrap();
-    let app = torngat_apiserver::router(torngat_apiserver::testing::state(&e.store, dir.path()));
+    let app = torngat_apiserver::testing::both_sides(torngat_apiserver::testing::state(
+        &e.store,
+        dir.path(),
+    ));
     let req = Request::builder()
         .uri(format!("/v1/platform/nodes/{node}"))
         .extension(torngat_apiserver::testing::admin())

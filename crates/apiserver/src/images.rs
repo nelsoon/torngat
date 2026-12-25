@@ -102,7 +102,13 @@ pub(crate) async fn delete(
             && v.status.owner.is_some()
             && v.metadata.delete_time.is_none()
     };
-    if any(st, &crate::storage::VOLUMES.all()?, filling).await? {
+    // A boot disk is in its instance's project, and an instance boots only from an image of its own
+    // project or of the platform (`ImageRef::scope`): a project's image fills no disk elsewhere.
+    let volumes = match scope {
+        Scope::Platform => crate::storage::VOLUMES.all()?,
+        _ => crate::storage::VOLUMES.prefix(&scope)?,
+    };
+    if any(st, &volumes, filling).await? {
         return Err(ApiError::FailedPrecondition(format!(
             "{n} is being copied to a boot disk: try again later"
         )));

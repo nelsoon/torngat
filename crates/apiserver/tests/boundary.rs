@@ -16,7 +16,7 @@ use torngat_api::join::{CreateJoinTokenRequest, CreateRenewalTokenRequest};
 use torngat_api::settings::{BootSettings, ImageSettings};
 use torngat_api::tag::{CreateTagKeyRequest, NewTagValue};
 use torngat_api::{Name, compute, freeze, identity, image, network, node, storage, tenancy};
-use torngat_apiserver::{router, routes, testing};
+use torngat_apiserver::{routes, testing};
 use torngat_iam::Permission;
 use torngat_store::{Key, Precondition, Store};
 use tower::ServiceExt;
@@ -51,7 +51,7 @@ async fn env() -> Env {
         .await
         .unwrap();
     Env {
-        app: router(testing::state(&store, dir.path())),
+        app: testing::both_sides(testing::state(&store, dir.path())),
         store,
         _dir: dir,
     }

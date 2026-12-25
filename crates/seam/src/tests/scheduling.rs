@@ -101,11 +101,11 @@ impl Form {
 }
 
 /// One key under each prefix of `list`.
-fn under(list: &[&str]) -> Vec<Key> {
+pub(super) fn under(list: &[&str]) -> Vec<Key> {
     list.iter().map(|p| key(&format!("{p}/x"))).collect()
 }
 
-fn put_txn(k: &Key, v: &[u8]) -> Transaction {
+pub(super) fn put_txn(k: &Key, v: &[u8]) -> Transaction {
     Transaction::new(
         vec![],
         vec![Operation::Put {
@@ -889,10 +889,10 @@ async fn the_scheduling_caller_learns_only_whether_a_volume_s_key_was_destroyed_
 /// Operations, the platform key's, the backup's and a read source, as a test gives them: each
 /// counts its calls and answers "a fake".
 #[derive(Default)]
-struct Counted(std::sync::atomic::AtomicUsize);
+pub(super) struct Counted(std::sync::atomic::AtomicUsize);
 
 impl Counted {
-    fn calls(&self) -> usize {
+    pub(super) fn calls(&self) -> usize {
         self.0.load(std::sync::atomic::Ordering::SeqCst)
     }
     fn fake<T>(&self) -> OpFuture<'_, T> {
@@ -982,7 +982,7 @@ impl ReadIndexed for Counted {
 
 /// Every named operation of the handle, and its two reads behind the leader, with arguments no check
 /// past the caller's list needs: each result's error as text (`Ok` as "ok").
-async fn every_operation(seam: &Seam, source: &Counted) -> Vec<(&'static str, String)> {
+pub(super) async fn every_operation(seam: &Seam, source: &Counted) -> Vec<(&'static str, String)> {
     fn text<T>(r: Result<T, OpError>) -> String {
         r.map_or_else(|e| format!("{e:?}"), |_| "ok".into())
     }

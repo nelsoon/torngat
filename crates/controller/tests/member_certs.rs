@@ -508,7 +508,10 @@ async fn a_returning_standby_gets_a_new_peer_certificate() {
     let path = dir.path().join("node.pem");
     std::fs::write(&path, &n2.cert_pem).unwrap();
     n2.cert_path = Some(path.clone());
-    let app = torngat_apiserver::router(torngat_apiserver::testing::state(&e.store, dir.path()));
+    let app = torngat_apiserver::testing::both_sides(torngat_apiserver::testing::state(
+        &e.store,
+        dir.path(),
+    ));
     let req = axum::http::Request::builder()
         .method("POST")
         .uri("/v1/platform/nodes/n2:renewalToken")
