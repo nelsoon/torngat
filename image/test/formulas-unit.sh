@@ -93,6 +93,15 @@ if [ ${#user[@]} = 0 ]; then
   [ "$(stat -c %U "/proc/$pid")" = torngat-formulas ] || fail "it runs as another user"
   [ "$(stat -c '%U:%G %a' "$own")" = "torngat-formulas:torngat-tenant 2750" ] || fail "its directory is not for its caller alone"
   [ "$(stat -c '%G %a' "$sock")" = "torngat-tenant 660" ] || fail "its socket is not for its caller alone"
+  # Its own view of the files, by number, as /etc is hidden there: where it may write, and what it lists.
+  inside() {
+    nsenter -t "$pid" -m -- setpriv --reuid "$(id -u torngat-formulas)" --regid "$(id -g torngat-formulas)" --clear-groups "$@" 2>/dev/null || true
+  }
+  got=$(inside find / \( -path /proc -o -path /sys \) -prune -o -type d -writable -print | sort | xargs)
+  [ "$got" = "$own /tmp" ] || fail "it may write in: $got"
+  [ -n "$(inside ls /usr)" ] || fail "cannot look at its files"
+  got=$(inside ls /etc /var /run/torngat-controller | xargs)
+  [ -z "$got" ] || fail "it lists files of the node: $got"
   # The namespace of the running service, and a connection out of it to a listener that the host
   # itself reaches.
   [ "$(readlink "/proc/$pid/ns/net")" != "$(readlink /proc/1/ns/net)" ] || fail "it is in the host's network"
