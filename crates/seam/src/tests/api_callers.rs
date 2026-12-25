@@ -45,7 +45,7 @@ fn the_tenant_lists_hold_no_platform_write() {
     let (reads, writes) = (Caller::Tenant.reads(), Caller::Tenant.writes());
     for w in writes.allowed {
         assert!(!w.starts_with("platform") && !w.starts_with("keys"), "{w}");
-        let tenancy = ["tenancy/organizations", "tenancy/state"].contains(w);
+        let tenancy = ["tenancy/organizations", "tenancy/state/organizations"].contains(w);
         assert!(tenancy || w.ends_with("/orgs"), "{w}");
     }
     for k in [

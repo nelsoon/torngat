@@ -517,7 +517,7 @@ fn seam_scheduling_calls_encode_as_known_answers() {
     assert_eq!(described.encode_to_vec(), [0x38, 1]); // caller: SERVING
 }
 
-/// Protocol 9 (#571): the encoding of the two callers for the API and of the operators' server role.
+/// Protocol 10 (#571): the encoding of the two callers for the API and of the operators' server role.
 /// Added beside the vectors above, which are never edited.
 #[test]
 fn seam_api_callers_and_role_encode_as_known_answers() {

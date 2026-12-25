@@ -392,7 +392,8 @@ pub const TENANT_READS: List = List {
         "storage/orgs",
         "tenancy/organizations",
         "tenancy/orgs",
-        "tenancy/state",
+        "tenancy/state/organizations",
+        "tenancy/state/orgs",
     ],
     but: &[],
 };
@@ -412,7 +413,8 @@ pub const TENANT_WRITES: List = List {
         "storage/orgs",
         "tenancy/organizations",
         "tenancy/orgs",
-        "tenancy/state",
+        "tenancy/state/organizations",
+        "tenancy/state/orgs",
     ],
     but: &[],
 };

@@ -2947,9 +2947,11 @@ fn the_serving_side_s_keys_are_on_the_seam_s_lists() {
 
 /// The sides of the API (#571) that run the functions of each file of the API which reaches the
 /// store: the operators' alone in their directory, both in what is shared, else the customers'. A new
-/// file is the customers', the narrower lists.
+/// file is taken for the customers' alone, whose reads are the narrower ones; not so their writes, of
+/// which each side has some that the other has not. One that the operators' side runs too belongs in
+/// `SHARED`.
 fn api_sides(file: &str) -> &'static [Caller] {
-    const SHARED: [&str; 10] = [
+    const SHARED: [&str; 12] = [
         "admin_keys.rs",
         "auth.rs",
         "creates.rs",
@@ -2957,6 +2959,7 @@ fn api_sides(file: &str) -> &'static [Caller] {
         "handlers.rs",
         "images.rs",
         "load.rs",
+        "role_bindings.rs",
         "storage.rs",
         "tenancy.rs",
         "tenancy/delete.rs",
@@ -2973,6 +2976,9 @@ fn api_sides(file: &str) -> &'static [Caller] {
 /// what [`API_OFF_LIST`] gives with a reason. The scan tells keys apart by keyspace alone where a
 /// list goes by `orgs`: that a request stays there is shown by the API's tests, each side's on its
 /// caller's handle (`testing::both_sides`).
+///
+/// What `clear` (`tenancy/delete.rs`) deletes counts here as only read, as it goes through `write_at`:
+/// each side's lists of what it may write and delete, and the API's tests, are what holds it.
 #[test]
 fn the_api_s_sides_keys_are_on_their_callers_lists() {
     // `compute` is on a list that holds any part of it.

@@ -104,7 +104,8 @@ fn the_callers_lists_known_answer() {
         "storage/orgs",
         "tenancy/organizations",
         "tenancy/orgs",
-        "tenancy/state",
+        "tenancy/state/organizations",
+        "tenancy/state/orgs",
     ];
     let tenant_writes = [
         "compute/orgs",
@@ -118,7 +119,8 @@ fn the_callers_lists_known_answer() {
         "storage/orgs",
         "tenancy/organizations",
         "tenancy/orgs",
-        "tenancy/state",
+        "tenancy/state/organizations",
+        "tenancy/state/orgs",
     ];
     let t = Caller::Tenant;
     assert_eq!(t.reads().allowed, tenant_reads);
