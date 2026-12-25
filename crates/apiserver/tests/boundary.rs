@@ -1055,7 +1055,51 @@ async fn every_validate_runs_at_the_create_and_at_the_update() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_validate_runs_on_the_other_requests() {
     let e = env().await;
-    let cases: [(Method, &str, Value, Refusal); 11] = [
+    // On the node that the path names, which `validate_on` is given.
+    let given: Refusal = |body| {
+        let asked: CreateRoleBindingRequest = serde_json::from_value(body.clone()).unwrap();
+        let org = Name::new("acme").unwrap();
+        let refused = asked.validate_on(&Node::Organization { org });
+        refused.err().map(|e| e.to_string())
+    };
+    let cases: [(Method, &str, Value, Refusal); 17] = [
+        (
+            Method::POST,
+            "/v1/orgs/acme/tagKeys",
+            json!({"name": "env", "values": [{"name": "a"}, {"name": "a"}]}),
+            refusal!(CreateTagKeyRequest),
+        ),
+        (
+            Method::POST,
+            "/v1/orgs/acme/tagKeys/env/values",
+            json!({"name": "prod", "description": "a\nb"}),
+            refusal!(NewTagValue),
+        ),
+        (
+            Method::POST,
+            "/v1/orgs/acme/roles?role_id=ops",
+            json!({"permissions": []}),
+            refusal!(CreateRoleRequest),
+        ),
+        (
+            Method::PATCH,
+            "/v1/orgs/acme/roles/ops",
+            json!({"permissions": []}),
+            refusal!(UpdateRoleRequest),
+        ),
+        (
+            Method::POST,
+            "/v1/orgs/acme/denyRules?deny_rule_id=new",
+            json!({"node": {"kind": "organization", "org": "acme"}, "spec": {"principals": []}}),
+            refusal!(CreateDenyRuleRequest),
+        ),
+        (
+            Method::POST,
+            "/v1/orgs/acme/roleBindings",
+            json!({"spec": {"role": "platform.viewer",
+                            "principal": {"kind": "user", "provider": "corp", "id": "ann"}}}),
+            given,
+        ),
         (
             Method::POST,
             "/v1/platform/joinTokens",
