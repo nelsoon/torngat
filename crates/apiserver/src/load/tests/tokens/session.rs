@@ -383,7 +383,7 @@ impl SignedIn {
     fn held(&mut self) -> Arc<Held> {
         let held = Held::new(&self.e.store);
         self.e.st.seam = self.e.st.seam.clone().with_read_index(held.clone());
-        self.app = crate::customers_router(self.e.st.clone(), self.keys.clone());
+        self.app = customers(&self.e.st, &self.keys);
         held
     }
 }
@@ -489,7 +489,7 @@ async fn a_session_that_cannot_be_read_is_told_to_come_again() {
     let fails = Arc::new(Fails(AtomicUsize::new(0)));
     let seam = s.e.st.seam.clone();
     s.e.st.seam = seam.clone().with_read_index(fails);
-    s.app = crate::customers_router(s.e.st.clone(), s.keys.clone());
+    s.app = customers(&s.e.st, &s.keys);
     let again = async |s: &SignedIn, method: &str, uri: &str| {
         let (status, head, v) = s.send(request(method, uri, &ann, json!(null))).await;
         assert_eq!(status, 503, "{method} {uri}: {v}");

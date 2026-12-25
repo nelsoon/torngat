@@ -136,7 +136,7 @@ pub enum ApiError {
     #[error("a sign-in cannot be checked now: retry")]
     SignInUnchecked,
     /// The caller's session, whose secret held, is over: its time, or the settings of the provider it was
-    /// made by. `401`: a new sign-in or a renewal gives another.
+    /// made by. `401`: a new sign-in gives another.
     #[error("this session has ended: sign in again")]
     SessionEnded,
     /// As many sign-ins are made at once as may be, in the caller's organization or on this
