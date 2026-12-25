@@ -5224,9 +5224,12 @@ async fn console_output_comes_from_the_status_node_and_is_served_as_bytes() {
         v["status"]["node_uid"] = json!(uid_of("n1"));
     })
     .await;
-    let mut req = Request::get(format!("{BASE}/vm-1/consoleOutput?node=n2"))
-        .body(Body::empty())
-        .unwrap();
+    // The request cannot name another node.
+    let output = format!("{BASE}/vm-1/consoleOutput");
+    let (s, v) = call(&app, "GET", &format!("{output}?node=n2"), None, true).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST, "{v}");
+    assert!(asked.lock().unwrap().is_empty());
+    let mut req = Request::get(output).body(Body::empty()).unwrap();
     req.extensions_mut().insert(testing::admin());
     let r = app.oneshot(req).await.unwrap();
     assert_eq!(r.status(), StatusCode::OK);

@@ -931,11 +931,7 @@ impl Env {
         };
         let request = Request::builder()
             .method(route.verb.method())
-            .uri(match ask.query.as_str() {
-                ONLY_KNOWN => format!("{uri}?{ONLY_KNOWN}"),
-                // `view` is nobody's parameter: it asks for nothing more.
-                query => format!("{uri}?view=whole&{query}"),
-            })
+            .uri(format!("{uri}?{}", ask.query))
             .header(header::CONTENT_TYPE, "application/json")
             .extension(testing::admin())
             .extension(Listener::Network)
@@ -1028,7 +1024,17 @@ async fn no_tenant_route_shows_an_operator_field() {
         let why = &v["error"]["details"][0]["reason"];
         assert_eq!(why, "PRINCIPAL_IN_FLIGHT", "{what}");
         drop(held);
-        // The roles are no stored state: one alone has no parameter to refuse.
+        // `view` is nobody's parameter: nothing more can be asked for with it.
+        let whole = format!("view=whole&{}", ask.query);
+        let query = std::mem::replace(&mut ask.query, whole);
+        let v = is_refused(&what, 400, e.send(route, &at, &ask, false).await);
+        let said = v["error"]["message"].as_str().unwrap();
+        assert!(
+            said.contains("does not take the parameter view"),
+            "{what}: {said}"
+        );
+        ask.query = query;
+        // The roles are no stored state: one alone has no other parameter to refuse.
         if route.path != "/v1/roles/{role}" {
             let bad = if route.path == "/v1/roles" {
                 "page_size=x"
