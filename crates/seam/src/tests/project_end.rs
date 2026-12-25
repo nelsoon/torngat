@@ -714,7 +714,7 @@ impl std::io::Write for ToLog {
     }
 }
 
-fn keep_the_log() {
+pub(super) fn keep_the_log() {
     let _ = tracing_subscriber::fmt()
         .with_ansi(false)
         .with_writer(|| ToLog)
@@ -723,9 +723,14 @@ fn keep_the_log() {
 
 /// The lines of this module's operation that name `what`.
 fn logged(what: &str) -> Vec<String> {
+    logged_by("operations::project", what)
+}
+
+/// The lines of `module` that name `what`, once [`keep_the_log`] ran.
+pub(super) fn logged_by(module: &str, what: &str) -> Vec<String> {
     let log = String::from_utf8(LOG.lock().unwrap().clone()).unwrap();
     let lines = log
         .lines()
-        .filter(|l| l.contains("operations::project") && l.contains(what));
+        .filter(|l| l.contains(module) && l.contains(what));
     lines.map(str::to_owned).collect()
 }

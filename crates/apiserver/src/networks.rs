@@ -7,7 +7,6 @@ use serde::Deserialize;
 use torngat_api::network::{Network, NetworkError, NetworkSpec, ProviderNetwork};
 use torngat_api::view::{Empty, NetworkView};
 use torngat_api::{Name, Scope};
-use uuid::Uuid;
 
 use crate::answer::Show;
 use crate::auth::Authorized;
@@ -93,8 +92,7 @@ pub async fn create_network(
             }
         }
     }
-    let made = NETWORKS.create(&st, &authorized, n, Uuid::now_v7(), input);
-    let made: Json<Network> = made.await?;
+    let made: Json<Network> = NETWORKS.create(&st, &authorized, n, input).await?;
     Ok(made.into())
 }
 

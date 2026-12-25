@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use serde_json::{Value, json};
 use torngat_api::image::{ImageSpec, ImageStatus};
 use torngat_store::Key;
+use uuid::Uuid;
 
 use super::*;
 use crate::auth::proof::let_in;

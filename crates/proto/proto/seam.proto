@@ -56,7 +56,8 @@
 // API, each a part of the serving program until it has a program of its own: they may make the
 // calls with no word, `LocalGet`, `ApplyReadIndex`, `ReadBehindLeader`, `ReadSet` and
 // `Server.Certificate` (each for its own name only), the customers' also `Project.End`, the
-// operators' also the administrator's operations; no other call of the serving program's. Below,
+// operators' also the administrator's operations; no other call of the serving program's. Since
+// protocol 15 the customers' also `Uid.New`. Below,
 // "the serving caller only" is said against the scheduling caller.
 // The server holds an allow-list of calls per socket and refuses a call
 // of another caller's with `PERMISSION_DENIED`, before its body is decoded (after the protocol
@@ -220,6 +221,13 @@ service Operations {
   // one write. One at a time on the server: a second asked meanwhile is answered
   // `failed { conflict }`.
   rpc ProjectEnd(ProjectEndRequest) returns (OpAnswer);
+  // `Uid.New` (protocol 15, #571): a uid for one instance, volume, image or network that the
+  // customers' API is about to make. The controller program keeps it in memory until it is used,
+  // for 10 minutes at most, and takes a create from that caller only with one it keeps. Another
+  // caller, which is under no such rule, is given one that is not kept. It writes nothing and
+  // stops when its caller goes away. `failed`: `not_leader` on a replica that does not lead,
+  // `unavailable` while too many are kept or asked for.
+  rpc UidNew(UidNewRequest) returns (UidNewAnswer);
 }
 
 // `Node.ProveBoot` (protocol 6, #144 S2-6b), the boot proof's relay: the serving caller only, a
@@ -677,6 +685,9 @@ message StoreFailure {
     string refused = 12;
     // `ReadSet` only (protocol 7): nothing of what was read is given.
     SetBound set_too_large = 13;
+    // A create of the customers' API (protocol 15): its object's uid is none that `Uid.New` gave and
+    // nothing used. Definite, nothing was done: ask another and try again.
+    Unit uid_not_issued = 14;
   }
 }
 
@@ -888,6 +899,16 @@ message ProjectEndRequest {
   // The revision of the project's state key, `deleting`, as the delete last read it. Compared,
   // never stored.
   uint64 marked = 3;
+}
+
+message UidNewRequest {}
+
+message UidNewAnswer {
+  oneof answer {
+    // 16 bytes.
+    bytes uid = 1;
+    StoreFailure failed = 2;
+  }
 }
 
 message NodeRequest {

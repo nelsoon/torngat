@@ -122,6 +122,11 @@ pub enum ApiError {
     LimitsUnreadable(torngat_api::Name),
     #[error("service unavailable, retry")]
     Unavailable,
+    /// The controller program gives no uid now for the object to make (too many are asked for, or it
+    /// does not lead), or does not know the one it was made with, twice ([`crate::creates::with_new_uid`]): this
+    /// request did nothing, `503` with `Retry-After`.
+    #[error("nothing new can be made at this moment: this request did nothing, retry")]
+    NoUid,
     /// No controller is known to lead now (an election, or a controller cut off from the others):
     /// `503` with `Retry-After`. Names no controller.
     #[error("no controller leads the cluster now: retry")]
@@ -332,6 +337,7 @@ impl ApiError {
             ApiError::FailedPrecondition(_) => (StatusCode::BAD_REQUEST, "FAILED_PRECONDITION"),
             ApiError::ConstraintViolated(_) => (StatusCode::BAD_REQUEST, "CONSTRAINT_VIOLATED"),
             ApiError::Unavailable
+            | ApiError::NoUid
             | ApiError::LimitsUnreadable(_)
             | ApiError::NoLeader
             | ApiError::NotCaughtUp
@@ -365,6 +371,7 @@ impl ApiError {
                 | ApiError::PermissionUnread
                 | ApiError::DenyRulesUnreadable
                 | ApiError::NotCleared(_)
+                | ApiError::NoUid
                 | ApiError::TooManyInFlight
                 | ApiError::PrincipalInFlight
                 | ApiError::ApiBusy
@@ -499,6 +506,7 @@ impl From<StoreError> for ApiError {
             StoreError::NotLeader { .. } | StoreError::Closed | StoreError::Unavailable => {
                 ApiError::Unavailable
             }
+            StoreError::UidNotIssued => ApiError::NoUid,
             StoreError::ValueTooLarge | StoreError::TransactionTooLarge => {
                 ApiError::InvalidArgument("object too large".into())
             }
@@ -691,6 +699,20 @@ mod tests {
             let same = e.having_saved("the labels were saved".into());
             assert_eq!(same.to_string(), said);
         }
+    }
+
+    /// A create that got no uid says that it did nothing, and when to retry.
+    #[test]
+    fn a_create_without_a_uid_is_a_503_to_retry_after_a_second() {
+        let resp = ApiError::from(StoreError::UidNotIssued).into_response();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let after = resp.headers().get(axum::http::header::RETRY_AFTER);
+        assert_eq!(after, Some(&axum::http::HeaderValue::from_static("1")));
+        assert!(
+            ApiError::NoUid
+                .to_string()
+                .contains("this request did nothing")
+        );
     }
 
     /// No leader known: `503` with `Retry-After: 1`, and a message that names no controller. The

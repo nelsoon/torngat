@@ -115,6 +115,7 @@ pub const SERVING_CALLS: &[&[&str]] = &[
         "AdminKeysReplace",
         "LevelHold",
         "ProjectEnd",
+        "UidNew",
     ],
     &[
         "/torngat.seam.v1.Relay/ProveBoot",
@@ -126,13 +127,14 @@ pub const SERVING_CALLS: &[&[&str]] = &[
 const API_CALLS: &[&str] =
     store_calls!["LocalGet", "ApplyReadIndex", "ReadBehindLeader", "ReadSet"];
 
-/// The calls the customers' API may make (#571): of the operations its own server certificate and
-/// one other. An operation may be here only if it takes no evidence that the controller program
-/// does not read again itself, uses no key, signs nothing and answers no secret.
+/// The calls the customers' API may make (#571): of the operations its own server certificate, the
+/// end of a project and the uids of what it makes. An operation may be here only if it takes no
+/// evidence that the controller program does not read again itself, uses no key, signs nothing and
+/// answers no secret.
 pub const TENANT_CALLS: &[&[&str]] = &[
     SHARED_CALLS,
     API_CALLS,
-    operations!["ServerCertificate", "ProjectEnd"],
+    operations!["ServerCertificate", "ProjectEnd", "UidNew"],
 ];
 
 /// The calls the operators' API may make (#571): the administrator's operations, its own server

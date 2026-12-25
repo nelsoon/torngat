@@ -15,6 +15,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use torngat_api::Scope;
+use torngat_seam::NewUid;
 use torngat_store::{Condition, Key, Operation as Write, StoreError};
 use uuid::Uuid;
 
@@ -56,6 +57,36 @@ fn parts(
     }
     conditions.extend(read);
     (conditions, writes)
+}
+
+/// Makes something with a uid for it, by `attempt`, which says so with [`NewUid::used`] once it is made.
+/// The controller program gives the uids of what the customers' API makes and may not know this one
+/// any more (another leader, or 10 minutes): `attempt` is then run once more, with a new one.
+pub(crate) async fn with_new_uid<T, F>(
+    st: &AppState,
+    attempt: impl Fn(NewUid) -> F,
+) -> Result<T, ApiError>
+where
+    F: Future<Output = Result<T, ApiError>>,
+{
+    let uid = st.seam.new_uid().await.map_err(no_uid)?;
+    match attempt(uid.clone()).await {
+        Err(ApiError::NoUid) => {
+            uid.used();
+            attempt(st.seam.fresh_uid().await.map_err(no_uid)?).await
+        }
+        made => made,
+    }
+}
+
+/// Why no uid was given. Asking for one changes nothing, so when no answer came nothing was done.
+fn no_uid(e: StoreError) -> ApiError {
+    match e {
+        StoreError::Unavailable | StoreError::NotLeader { .. } | StoreError::Closed => {
+            ApiError::NoUid
+        }
+        e => e.into(),
+    }
 }
 
 /// Makes `object` (its key and value) in the project `within`, with its `operation` and the
@@ -189,7 +220,7 @@ pub(crate) struct Claim<'a> {
 }
 
 /// The request id of a create in a project, and what the request read at its record's key.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(crate) struct RequestId {
     /// Where the records of the kind are: `ops/<segment>`.
     segment: &'static str,
@@ -415,6 +446,8 @@ pub(crate) mod tests {
             }
             let st = &self.st;
             let (n, id) = (Name::new("new").unwrap(), Uuid::now_v7());
+            let new = st.seam.fresh_uid().await?;
+            new.used();
             let volume = json!({"volume_type": "fast", "size_gib": 1});
             let sum = json!({"sha256": "0".repeat(64)});
             let made = match kind {
@@ -435,7 +468,7 @@ pub(crate) mod tests {
                     .create_in::<VolumeSpec, torngat_api::storage::VolumeStatus>(
                         st,
                         &within,
-                        (n, id),
+                        (n, new.uid()),
                         input(volume),
                         None,
                     )
@@ -445,17 +478,17 @@ pub(crate) mod tests {
                     .create_in::<ImageSpec, torngat_api::image::ImageStatus>(
                         st,
                         &within,
-                        (n, id),
+                        (n, new.uid()),
                         input(json!({"source": {"checksum": sum}, "volume_type": "fast"})),
                         None,
                     )
                     .await?
                     .map(drop),
                 "network" => crate::networks::NETWORKS
-                    .create_in::<torngat_api::network::NetworkSpec, Value>(
+                    .create_in::<NetworkSpec, torngat_api::network::NetworkStatus>(
                         st,
                         &within,
-                        (n, id),
+                        (n, new.uid()),
                         input(json!({"private": {"cidr": "10.0.0.0/24"}})),
                         None,
                     )
@@ -544,7 +577,8 @@ pub(crate) mod tests {
         let within = resolve(&e.st, &e.web).await.unwrap();
         let id = Uuid::now_v7();
         let mut request = RequestId::new("requests", &within, id);
-        let object = || (Key::new("compute", ["orgs", "x"]).unwrap(), Vec::new());
+        // Not a resource's key: what is put at one must be one (#571).
+        let object = || (Key::new("iam", ["orgs", "x"]).unwrap(), Vec::new());
         let make = async |r: &RequestId, made: &str| {
             let claim = Some(r.claim(&json!({"made": made})).unwrap());
             let cidr = torngat_api::network::Cidr::parse("10.0.0.0/24").unwrap();

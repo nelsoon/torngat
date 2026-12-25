@@ -3,11 +3,10 @@
 //! The API marks an instance it deletes (`metadata.delete_time`, and a new generation); the
 //! instance stays in its node's wanted set, with its addresses and volumes, and its node stops it
 //! and reports it `stopped` at that generation. This pass removes it then, and only then: the
-//! object gone and its operation done are one write, on the condition that both are as read. As
-//! a safeguard, an operation found done counts as a decision too, and the object goes whatever its
-//! status says: no known version leaves one with its object. An instance whose boot volume does not decode stays, its
-//! operation not done (#602); an operation that does not decode is made again, done, and holds up
-//! nothing. Once the object is gone, the interface pass releases its addresses and the disks pass
+//! object gone and its operation done are one write, on the condition that both are as read. An
+//! operation recorded as done decides nothing: the customers' API writes operations (#571). An
+//! instance whose boot volume does not decode stays, its operation not done (#602); an operation
+//! that does not decode is made again, done, and holds up nothing. Once the object is gone, the interface pass releases its addresses and the disks pass
 //! its volumes (its boot disk as the write that removed the object settled it, from the instance's
 //! `boot_disk.keep`: `torngat_seam::remove_instance`), as for any instance that is gone, and the
 //! node gets the instance's `Remove` (`crate::node_index`).
@@ -115,9 +114,8 @@ async fn finish_deletes_then(
     Ok(removed)
 }
 
-/// Removes `inst` (read at `revision`) if its delete is decided: confirmed by its node, or, a
-/// safeguard, its operation found done, which only the write of the removal makes so. The operation
-/// is done in the same write. Whether it removed it.
+/// Removes `inst` (read at `revision`) if its delete is confirmed. Its operation is done in the same
+/// write. Whether it removed it.
 async fn finish_one(
     seam: &Seam,
     revision: u64,
@@ -125,18 +123,13 @@ async fn finish_one(
     nodes: &NodeUids,
     lets: &mut Lets,
 ) -> Result<bool, ScheduleError> {
-    let op = inst.status.pending_operation;
-    let decided = confirmed(inst, nodes)
-        || match op {
-            Some(id) => ops::is_done(seam, &inst.metadata.scope, id).await?,
-            None => false,
-        };
-    if !decided {
+    if !confirmed(inst, nodes) {
         return Ok(false);
     }
     let Some(unfrozen) = unfrozen(seam, &inst.metadata.scope, lets).await? else {
         return Ok(false);
     };
+    let op = inst.status.pending_operation;
     let with = async {
         let done = match op {
             Some(id) => ops::finish(seam, inst, id).await?,
@@ -666,17 +659,15 @@ mod tests {
         }
     }
 
-    /// The safeguard: an operation found done with its object still there (no known version leaves
-    /// that): the next pass removes the object, also if its status no longer says `stopped` by then, so
-    /// the operation never says done while the instance stays. An operation not done is never
-    /// taken for a decision.
+    /// An operation written as done does not remove a placed instance (#571): the customers' API writes
+    /// operations, and the instance may still run. It stays until its node reports it stopped, and
+    /// goes then, though its operation was done before.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_operation_done_always_ends_with_the_object_gone() {
+    async fn an_operation_written_as_done_does_not_remove_a_placed_instance() {
         let (_dir, store) = store().await;
         n1(&store).await;
         let ctl = ctl(&store);
         let op = Uuid::now_v7();
-        // Its node's word changed after the operation was written done.
         store
             .put(
                 ikey("a"),
@@ -707,6 +698,13 @@ mod tests {
                 serde_json::to_vec(&pending.ended(None, now)).unwrap(),
                 Precondition::None,
             )
+            .await
+            .unwrap();
+        assert_eq!(finish_deletes_once(ctl.sched()).await.unwrap(), 0);
+        assert!(store.get(&ikey("a")).await.unwrap().is_some());
+        let stopped = deleting("a", Some("n1"), "stopped", 2, op);
+        store
+            .put(ikey("a"), stopped, Precondition::None)
             .await
             .unwrap();
         assert_eq!(finish_deletes_once(ctl.sched()).await.unwrap(), 1);

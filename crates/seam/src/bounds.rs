@@ -108,6 +108,21 @@ pub const PLATFORM_CALLS_IN_FLIGHT: usize = 256;
 /// The operators' API's full readings in flight on its socket (#571), its backup among them.
 pub const PLATFORM_FULL_READINGS: usize = 2;
 
+/// The uids the controller program keeps for the customers' API at once (#571): given for something
+/// about to be made and not used yet. One more is refused until one is used or too old.
+pub const UIDS_UNSPENT: usize = 4096;
+
+/// How long one is kept for its use.
+pub const UID_KEPT: Duration = Duration::from_secs(600);
+
+/// How many are given in any second. A node names a port by the last 40 bits of an instance's uid,
+/// and each uid tried has a chance of an end that is in use: this bounds how many are.
+pub const UIDS_A_SECOND: usize = 50;
+
+/// How many may wait for their turn among [`UIDS_A_SECOND`]: about 5 seconds for the last of them.
+/// One more is refused.
+pub const UIDS_WAITED_FOR: usize = 5 * UIDS_A_SECOND;
+
 /// The bounds of one caller's connections, which its server refuses past and its client queues at.
 /// Zero: of a call that is not on the caller's list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

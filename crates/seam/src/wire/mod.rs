@@ -345,6 +345,7 @@ impl Wire for StoreError {
             StoreError::Io(e) => Kind::Io(e.to_string()),
             StoreError::Refused(m) => Kind::Refused(m),
             StoreError::SetTooLarge(b) => Kind::SetTooLarge(b.to_wire()),
+            StoreError::UidNotIssued => Kind::UidNotIssued(unit),
         };
         v1::StoreFailure { kind: Some(kind) }
     }
@@ -371,6 +372,7 @@ impl Wire for StoreError {
             Kind::Io(m) => StoreError::Io(std::io::Error::other(m)),
             Kind::Refused(m) => StoreError::Refused(m),
             Kind::SetTooLarge(b) => StoreError::SetTooLarge(SetBound::from_wire(b)?),
+            Kind::UidNotIssued(_) => StoreError::UidNotIssued,
         })
     }
 }

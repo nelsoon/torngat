@@ -45,7 +45,9 @@ use crate::codec::BoundedDecoder;
 /// R3-5e).
 /// 14: the same in `Members.Create`, `Members.MarkRemoving`, `Members.SetAddress` and
 /// `Members.MakeController` (#556 R3-5e).
-pub const SEAM_PROTOCOL: u32 = 14;
+/// 15: `Uid.New`, the uids of what the customers' API makes, and the failure of a create that says
+/// another (#571).
+pub const SEAM_PROTOCOL: u32 = 15;
 
 /// The metadata key every seam call carries [`SEAM_PROTOCOL`] in, as decimal text.
 pub const SEAM_PROTOCOL_HEADER: &str = "torngat-seam-protocol";
@@ -205,6 +207,7 @@ bounds! {
     BarrierRequest => FRAME,
     TransactInRequest => MAX_STORED_BYTES + FRAME,
     VolumeKeyDestroyedRequest => FRAME,
+    UidNewRequest => FRAME,
     RelayAnswer => MAX_RELAY_ANSWER_BYTES,
     ServingState => FRAME,
     // Answers.
@@ -234,6 +237,7 @@ bounds! {
     LeadAnswer => FRAME,
     BarrierAnswer => FRAME,
     VolumeKeyDestroyedAnswer => FRAME,
+    UidNewAnswer => FRAME,
     RelayRequest => FRAME,
     StateAnswer => FRAME,
 }

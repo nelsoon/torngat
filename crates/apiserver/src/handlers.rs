@@ -20,7 +20,7 @@ use uuid::Uuid;
 
 use crate::answer::Show;
 use crate::auth::Authorized;
-use crate::creates::{NotMade, RequestId, create_in};
+use crate::creates::{NotMade, RequestId, create_in, with_new_uid};
 use crate::crud::{
     CAS_RETRIES, Change, Input, Kind, invalid, new_object, put_held, retry_wait, update_object,
 };
@@ -142,7 +142,7 @@ pub struct CreateQuery {
 ///
 /// The user data is kept as its SHA-256 only: the record goes only with its project, and it must not
 /// hold what a tenant wrote there once the instance is deleted.
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub(crate) struct RequestRecord {
     target: String,
     operation: Uuid,
@@ -221,35 +221,46 @@ pub(crate) async fn create(
         ..InstanceStatus::default()
     };
     let key = instance_key(scope, &n)?;
-    let mut request = request_id.map(|request| {
+    let request = request_id.map(|request| {
         let asked = RequestRecord::new(target.clone(), id, &input);
         (RequestId::new("requests", &within, request), asked)
     });
-    let obj: Instance = new_object((scope.clone(), n, Uuid::now_v7()), input, status)?;
     // The instance, its operation and the record of the request id in one write (#157, owner's
     // decision Q297 a+; #555): concurrent and repeated creates with one id (AIP-155) all answer
     // the operation of the one that made the instance.
-    let object = (key, serde_json::to_vec(&obj)?);
     let operation = Write::Put {
         key: op_key(scope, id)?,
         value: serde_json::to_vec(&op)?,
     };
-    for _ in 0..CAS_RETRIES {
-        let claim = request.as_ref().map(|(r, asked)| r.claim(asked));
-        let claim = claim.transpose()?;
-        let (object, operation) = (object.clone(), Some(operation.clone()));
-        match create_in(&st, &within, object, operation, claim, &obj.spec).await? {
-            Ok(_) => return Ok(op),
-            Err(NotMade::NameTaken) => return Err(ApiError::AlreadyExists(target)),
-            Err(NotMade::IdUsed) => {}
+    // What each attempt borrows.
+    let (st, within, n, key, input, status) = (&st, &within, &n, &key, &input, &status);
+    let (operation, op, target, request) = (&operation, &op, &target, &request);
+    with_new_uid(st, |uid| async move {
+        let mut request = request.clone();
+        let object = (scope.clone(), n.clone(), uid.uid());
+        let obj: Instance = new_object(object, input.clone(), status.clone())?;
+        let object = (key.clone(), serde_json::to_vec(&obj)?);
+        for _ in 0..CAS_RETRIES {
+            let claim = request.as_ref().map(|(r, asked)| r.claim(asked));
+            let claim = claim.transpose()?;
+            let (object, operation) = (object.clone(), Some(operation.clone()));
+            match create_in(st, within, object, operation, claim, &obj.spec).await? {
+                Ok(_) => {
+                    uid.used();
+                    return Ok(op.clone());
+                }
+                Err(NotMade::NameTaken) => return Err(ApiError::AlreadyExists(target.clone())),
+                Err(NotMade::IdUsed) => {}
+            }
+            if let Some((r, asked)) = &mut request
+                && let Some((earlier, _)) = r.earlier(st).await?
+            {
+                return replay(st, scope, earlier, asked).await;
+            }
         }
-        if let Some((r, asked)) = &mut request
-            && let Some((earlier, _)) = r.earlier(&st).await?
-        {
-            return replay(&st, scope, earlier, asked).await;
-        }
-    }
-    Err(ApiError::Aborted("the request id changed; retry".into()))
+        Err(ApiError::Aborted("the request id changed; retry".into()))
+    })
+    .await
 }
 
 /// The key of the operation `id` of `scope`.

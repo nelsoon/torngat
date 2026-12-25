@@ -40,7 +40,7 @@ use torngat_api::{Name, Scope};
 use torngat_proto::seam::v1;
 use uuid::Uuid;
 
-use super::{Server, conn, invalid, place};
+use super::{Server, conn, holding, invalid, place};
 use crate::bounds::BACKUP_PARTS_QUEUED;
 use crate::wire::{self, Wire, WireError};
 use crate::{OpError, Seam};
@@ -105,6 +105,20 @@ impl v1::operations_server::Operations for Ops {
             },
         )
         .await
+    }
+
+    /// It writes nothing: it stops when its caller goes away.
+    async fn uid_new(
+        &self,
+        r: Request<v1::UidNewRequest>,
+    ) -> Result<Response<v1::UidNewAnswer>, Status> {
+        let place = place(&conn(&r)?.calls, "calls")?;
+        use v1::uid_new_answer::Answer;
+        let answer = Some(match self.0.seam.issue_uid().await {
+            Ok(uid) => Answer::Uid(uid.to_wire()),
+            Err(e) => Answer::Failed(e.to_wire()),
+        });
+        Ok(holding(v1::UidNewAnswer { answer }, place))
     }
 
     async fn node_renewal_token(

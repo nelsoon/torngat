@@ -20,6 +20,7 @@ use uuid::Uuid;
 use super::*;
 
 mod api_callers;
+mod customers_write;
 pub(crate) mod members;
 mod organization_state;
 mod project_end;

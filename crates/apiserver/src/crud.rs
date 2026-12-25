@@ -18,7 +18,7 @@ use uuid::Uuid;
 use crate::auth::Authorized;
 use crate::auth::proof::one_failed;
 use crate::constraints::{Asks, held};
-use crate::creates::{Claim, NotMade, create_in, make};
+use crate::creates::{Claim, NotMade, create_in, make, with_new_uid};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, decode, list, now, query, resource_path, store_key,
 };
@@ -247,14 +247,20 @@ impl Kind {
         st: &AppState,
         by: &Authorized,
         n: Name,
-        uid: Uuid,
         input: Input<S>,
     ) -> Result<Json<Object<S, So>>, ApiError>
     where
-        S: Serialize + Asks,
+        S: Serialize + Asks + Clone,
         So: Serialize + Default,
     {
-        self.create_then(st, by, (n, uid), input, async || {}).await
+        with_new_uid(st, |uid| {
+            let (object, input) = ((n.clone(), uid.uid()), input.clone());
+            async move {
+                let made = self.create_then(st, by, object, input, async || {});
+                made.await.inspect(|_| uid.used())
+            }
+        })
+        .await
     }
 
     /// [`Kind::create`], with `between` run before each write of an object of the platform (a

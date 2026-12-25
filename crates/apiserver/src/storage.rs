@@ -10,12 +10,13 @@ use time::OffsetDateTime;
 use torngat_api::storage::{StorageError, Volume, VolumePhase, VolumeSpec};
 use torngat_api::view::{Empty, VolumeView};
 use torngat_api::{Name, Object, Scope};
+use torngat_seam::NewUid;
 use torngat_store::{Condition, Key, Precondition, StoreError};
 use uuid::Uuid;
 
 use crate::answer::Show;
 use crate::auth::Authorized;
-use crate::creates::{NotMade, RequestId};
+use crate::creates::{NotMade, RequestId, with_new_uid};
 use crate::crud::{CAS_RETRIES, Input, Kind, Params, invalid, retry_wait};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, body, decode, in_own_task, name, project_scope, query,
@@ -157,8 +158,7 @@ pub async fn create_volume(
     let input = body(b)?;
     input.spec.validate()?;
     let Some(rid) = q.request_id else {
-        let made = VOLUMES.create(&st, &authorized, n, Uuid::now_v7(), input);
-        let made: Json<Volume> = made.await?;
+        let made: Json<Volume> = VOLUMES.create(&st, &authorized, n, input).await?;
         return Ok(made.into());
     };
     let within = authorized.within()?;
@@ -176,15 +176,28 @@ pub(crate) async fn create_requested(
     within: Resolved,
     n: Name,
     input: Input<VolumeSpec>,
+    request: RequestId,
+) -> Result<Volume, ApiError> {
+    let make = |uid| create_or_find(&st, &within, &n, &input, request.clone(), uid);
+    with_new_uid(&st, make).await
+}
+
+/// [`create_requested`], the volume made with `uid` if this attempt makes it.
+async fn create_or_find(
+    st: &AppState,
+    within: &Resolved,
+    n: &Name,
+    input: &Input<VolumeSpec>,
     mut request: RequestId,
+    uid: NewUid,
 ) -> Result<Volume, ApiError> {
     let scope = &within.of;
-    let target = VOLUMES.full_name(scope, &n);
+    let target = VOLUMES.full_name(scope, n);
     let new = || VolumeRequest {
         target: target.clone(),
         spec: input.spec.clone(),
         labels: input.labels.clone(),
-        uid: Uuid::now_v7(),
+        uid: uid.uid(),
         created: None,
     };
     let mut rec = new();
@@ -203,16 +216,17 @@ pub(crate) async fn create_requested(
         };
         // The volume and the record of its request in one write (#555).
         let claim = Some(request.claim(&rec)?);
-        let made = VOLUMES.create_in(&st, &within, object, input, claim);
+        let made = VOLUMES.create_in(st, within, object, input, claim);
         match made.await? {
             Ok(made) => {
+                uid.used();
                 by = by.finishing();
                 break made;
             }
             Err(NotMade::NameTaken) => return Err(ApiError::AlreadyExists(target)),
             Err(NotMade::IdUsed) => {}
         }
-        let Some((earlier, revision)) = request.earlier::<VolumeRequest>(&st).await? else {
+        let Some((earlier, revision)) = request.earlier::<VolumeRequest>(st).await? else {
             rec = new();
             continue;
         };
@@ -225,7 +239,7 @@ pub(crate) async fn create_requested(
         rec = earlier;
         // The volume and the record were one write: a volume that is not there was deleted since,
         // whatever the record says of when it was made (owner's decision Q664 a).
-        match find_by_uid(&st, scope, &n, rec.uid).await? {
+        match find_by_uid(st, scope, n, rec.uid).await? {
             Some(v) => break (v, revision),
             None => return Err(ApiError::NotFound(target)),
         }
@@ -246,7 +260,7 @@ pub(crate) async fn create_requested(
             Err(StoreError::PreconditionFailed { .. }) => {
                 // Gone, or another project's: it went with its project, which was deleted once the
                 // volume was.
-                let now = request.earlier(&st).await?;
+                let now = request.earlier(st).await?;
                 rec = now.ok_or_else(|| ApiError::NotFound(target.clone()))?.0;
             }
             Err(e) => return Err(e.into()),
@@ -262,7 +276,7 @@ pub(crate) async fn create_requested(
     // The recorded volume was deleted and an attempt brought its uid back: undo. Any attempt does,
     // not only the one that brought it back, so a retry removes what a failed undo left (#157,
     // owner's decision Q355 b).
-    undo(&st, &by, scope, &n, rec.uid, created)
+    undo(st, &by, scope, n, rec.uid, created)
         .await?
         .ok_or(ApiError::NotFound(target))
 }

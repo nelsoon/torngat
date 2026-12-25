@@ -120,6 +120,9 @@ const KNOWN: &[&str] = &[
     // sessions: on conditions of their own, the provider's record and the organization's state as the
     // token was checked against (`a_stop_during_an_exchange_wins`).
     "auth/exchange.rs commit: transact",
+    // The uid of what a create makes (#571): asking for one writes nothing.
+    "creates.rs with_new_uid: fresh_uid",
+    "creates.rs with_new_uid: new_uid",
     // A node's removal, begun by a proved write (`remove_node`): its end, in the controller program,
     // and the mark taken back when that fails (`undecommission`).
     "platform/nodes.rs finish_removal: clone",
@@ -229,7 +232,7 @@ fn a_second_write_follows_its_first_commit() {
             "platform/nodes.rs remove_node",
             "platform/nodes.rs update_node",
             "platform/volume_types.rs delete_type_then",
-            "storage.rs create_requested",
+            "storage.rs create_or_find",
             "tenancy/delete.rs delete",
         ]
     );
@@ -320,7 +323,7 @@ fn every_create_and_resize_is_checked() {
         "crud.rs delete_later: .put",
         "handlers.rs delete_then: .transact",
         "images.rs finish: .put",
-        "storage.rs create_requested: .put",
+        "storage.rs create_or_find: .put",
         // The limits themselves, the organizations, the projects, their providers, role bindings, custom
         // roles, deny rules and tags.
         "constraints.rs put_constraints: transact_within",
@@ -742,6 +745,53 @@ mod stored {
             moves().await;
             let asked = by.also(Permission::TenancyOrganizationsGet, &acme).await;
             assert_eq!(asked.unwrap_err().says_nothing_was_done(), !wrote);
+        }
+        store.shutdown().await.unwrap();
+    }
+
+    /// Nor after a create whose uid the controller program does not know: it is made again with a new one,
+    /// and a refusal then is told as it is, as nothing was written.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_create_whose_uid_is_not_known_wrote_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        crate::testing::write_project(&store, "acme", "web").await;
+        let st = crate::testing::state_of(Side::Tenant, &store, dir.path());
+        let name = |n: &str| torngat_api::Name::new(n).unwrap();
+        let web = Scope::Project {
+            org: name("acme"),
+            project: name("web"),
+        };
+        let state = crate::tenancy::state_key(&web).unwrap();
+        for refusal in [
+            || ApiError::Unauthenticated,
+            || ApiError::PermissionUnchecked,
+        ] {
+            let mut by = let_in(&st, &web).await.unwrap();
+            by.proof.again = Again(Arc::new(move || {
+                Box::pin(std::future::ready(Err(refusal())))
+            }));
+            let create = async |uid: uuid::Uuid| {
+                let network = serde_json::json!({
+                    "metadata": {"name": "lan", "scope": web, "uid": uid, "generation": 1},
+                    "spec": {"private": {"cidr": "10.0.0.0/24"}},
+                });
+                let key = torngat_seam::record::network_key(&web, &name("lan")).unwrap();
+                let value = network.to_string().into_bytes();
+                by.put(key, value, Precondition::Absent).await
+            };
+            let unknown = create(uuid::Uuid::now_v7()).await;
+            assert!(
+                matches!(unknown, Err(StoreError::UidNotIssued)),
+                "{unknown:?}"
+            );
+            let now = store.get(&state).await.unwrap().unwrap();
+            let moved = store.put(state.clone(), now.value, Precondition::None);
+            moved.await.unwrap();
+            let new = st.seam.fresh_uid().await.unwrap().uid();
+            let told = answered(create(new).await).map(Result::unwrap).unwrap_err();
+            assert_eq!(told.to_string(), refusal().to_string());
+            assert!(told.says_nothing_was_done());
         }
         store.shutdown().await.unwrap();
     }

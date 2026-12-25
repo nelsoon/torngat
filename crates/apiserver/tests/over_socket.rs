@@ -12,11 +12,14 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use torngat_api::{Name, Scope};
 use torngat_apiserver::routes::Side;
 use torngat_apiserver::{AppState, Backup, ClientKey, Runs, testing};
 use torngat_pki::admin::AdminFingerprint;
 use torngat_seam::{BackupFuture, BackupOperations, SealedBackup, Seam};
+use torngat_store::{Key, Precondition};
 use tower::ServiceExt;
+use uuid::Uuid;
 
 const KEYS: &str = "/v1/platform/adminKeys";
 
@@ -246,6 +249,101 @@ async fn a_backup_is_sent_with_its_sha_256() {
             assert_eq!(body, made);
         }
     }
+    store.shutdown().await.unwrap();
+}
+
+/// Under the rule on what the customers' caller writes (#571), its routes make an object of each of
+/// the four kinds and change it, in both forms of the handle. A create whose name is taken leaves
+/// its uid for the next one. One whose uid is not known any more, here as it was used, is made with
+/// another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_honest_create_and_update_of_each_kind_pass() {
+    let dir = TempDir::new().unwrap();
+    let store = testing::open_store(dir.path()).await;
+    testing::write_project(&store, "acme", "web").await;
+    let fast = json!({
+        "metadata": {"name": "fast", "scope": {"kind": "platform"}, "uid": Uuid::now_v7()},
+        "spec": {"pools": [], "description": ""},
+    });
+    let key = Key::new("platform", ["volumetypes", "fast"]).unwrap();
+    let put = store.put(key, fast.to_string().into_bytes(), Precondition::None);
+    put.await.unwrap();
+    let here = testing::state_of(Side::Tenant, &store, dir.path());
+    let (across, over) = testing::state_over_socket(Side::Tenant, &store, dir.path()).await;
+    let web = Scope::Project {
+        org: Name::new("acme").unwrap(),
+        project: Name::new("web").unwrap(),
+    };
+    let volume = json!({"volume_type": "fast", "size_gib": 1});
+    let image = json!({"source": {"checksum": {"sha256": "0".repeat(64)}}, "volume_type": "fast"});
+    let vm = json!({"vcpus": 1, "memory_mib": 512, "boot_disk": volume});
+    for (st, form) in [(here, "here"), (across, "over")] {
+        let app = testing::router_of(Side::Tenant, st.clone());
+        for (path, query, by_id, spec) in [
+            ("instances", "instance_id", false, vm.clone()),
+            ("instances", "instance_id", true, vm.clone()),
+            ("volumes", "volume_id", false, volume.clone()),
+            ("volumes", "volume_id", true, volume.clone()),
+            ("images", "image_id", false, image.clone()),
+            (
+                "networks",
+                "network_id",
+                false,
+                json!({"private": {"cidr": "10.0.0.0/24"}}),
+            ),
+        ] {
+            let at = format!("/v1/orgs/acme/projects/web/{path}");
+            let named = |name: &str| format!("{name}-{form}-{by_id}");
+            let send = async |method: &str, uri: String, body: Option<Value>| {
+                call(&app, method, &uri, body, testing::admin()).await
+            };
+            let create = async |name: &str| {
+                let mut uri = format!("{at}?{query}={}", named(name));
+                if by_id {
+                    uri = format!("{uri}&request_id={}", Uuid::now_v7());
+                }
+                send("POST", uri, Some(json!({"spec": spec}))).await
+            };
+            let uid_of = async |name: &str| {
+                let (s, v) = send("GET", format!("{at}/{}", named(name)), None).await;
+                assert_eq!(s, StatusCode::OK, "{v}");
+                v["metadata"]["uid"]
+                    .as_str()
+                    .unwrap()
+                    .parse::<Uuid>()
+                    .unwrap()
+            };
+            let (s, v) = create("a").await;
+            assert_eq!(s, StatusCode::OK, "{path}: {v}");
+            let labels = Some(json!({"labels": {"x": "y"}}));
+            let (s, v) = send("PATCH", format!("{at}/{}", named("a")), labels).await;
+            assert_eq!(s, StatusCode::OK, "{path}: {v}");
+
+            let next = st.seam.new_uid().await.unwrap().uid();
+            let (s, v) = create("a").await;
+            assert_eq!(s, StatusCode::CONFLICT, "{path}: {v}");
+            assert_eq!(create("b").await.0, StatusCode::OK);
+            assert_eq!(uid_of("b").await, next);
+
+            let spare = st.seam.new_uid().await.unwrap();
+            let name = Name::new(named(&format!("used-{path}"))).unwrap();
+            let used = json!({
+                "metadata": {"name": name, "scope": web, "uid": spare.uid()},
+                "spec": {"private": {"cidr": "10.0.0.0/24"}},
+            });
+            let key = torngat_seam::record::network_key(&web, &name).unwrap();
+            let put = st
+                .seam
+                .put(key, used.to_string().into_bytes(), Precondition::Absent);
+            put.await.unwrap();
+            let used = spare.uid();
+            drop(spare);
+            let (s, v) = create("c").await;
+            assert_eq!(s, StatusCode::OK, "{path}: {v}");
+            assert_ne!(uid_of("c").await, used);
+        }
+    }
+    drop(over);
     store.shutdown().await.unwrap();
 }
 

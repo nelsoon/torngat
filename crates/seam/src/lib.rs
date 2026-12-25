@@ -54,9 +54,11 @@ pub mod allocations;
 pub mod bounds;
 pub mod channel;
 pub mod client;
+mod customers_write;
 mod fence;
 pub mod heard;
 pub mod holds;
+mod issued;
 mod local;
 mod on_node;
 pub mod operations;
@@ -92,7 +94,10 @@ use torngat_store::{
 };
 use uuid::Uuid;
 
+use crate::customers_write::Written;
+
 pub use fence::{Fence, REMEMBERED_RUNS, Run};
+pub use issued::NewUid;
 pub use on_node::{compute_removal, on_node};
 pub use operations::{
     AdminKey, AdminKeys, AskLeader, BACKUP_BUSY, BackupFuture, BackupOperations, BootQuote,
@@ -611,6 +616,8 @@ impl SchedulerStatusHandle {
 pub struct Seam {
     caller: Caller,
     form: Form,
+    /// The uids this handle was given and its creates did not use ([`Seam::new_uid`]).
+    spares: issued::Spares,
 }
 
 #[derive(Clone)]
@@ -647,6 +654,8 @@ struct Here {
     source: Option<Arc<dyn ReadIndexed>>,
     /// What the controller program answers the scheduling caller ([`SchedulingQuestions`]).
     questions: Option<Arc<dyn SchedulingQuestions>>,
+    /// The uids given to the customers' caller, shared by this handle's clones.
+    issued: Arc<issued::Issued>,
     /// Tests: the next `Members.MakeController` held ([`Seam::with_held_make_controller`]).
     #[cfg(feature = "test-util")]
     held: Arc<std::sync::Mutex<Option<Arc<tokio::sync::Semaphore>>>>,
@@ -742,9 +751,11 @@ impl Seam {
                 fence,
                 source: None,
                 questions: None,
+                issued: Arc::default(),
                 #[cfg(feature = "test-util")]
                 held: Arc::default(),
             })),
+            spares: issued::Spares::default(),
         }
     }
 
@@ -779,6 +790,7 @@ impl Seam {
         Self {
             caller: client.caller(),
             form: Form::There(client),
+            spares: issued::Spares::default(),
         }
     }
 
@@ -1138,11 +1150,7 @@ impl Seam {
                     "read from its copy",
                     k,
                 )?;
-                let (store, key) = (h.store.clone(), key.clone());
-                tokio::task::spawn_blocking(move || store.local_get(&key))
-                    .await
-                    .map_err(|e| StoreError::Io(std::io::Error::other(e)))?
-                    .map(LocalRead::from)
+                from_its_copy(&h.store, key).await.map(LocalRead::from)
             }
             Form::There(c) => c.local_get(key).await,
         }
@@ -1256,7 +1264,11 @@ impl Seam {
         match &self.form {
             Form::Here(h) => {
                 self.may_write(&key)?;
-                h.store.put(key, value, precondition).await
+                let written = Written::alone(&key, Some(&value), &precondition);
+                let spent = self.may_write_records(h, written).await?;
+                let answer = h.store.put(key, value, precondition).await;
+                h.issued.settle(spent, &answer);
+                answer
             }
             Form::There(c) => c.put(key, value, precondition).await,
         }
@@ -1268,6 +1280,8 @@ impl Seam {
         match &self.form {
             Form::Here(h) => {
                 self.may_delete(&key)?;
+                let written = Written::alone(&key, None, &precondition);
+                self.may_write_records(h, written).await?;
                 h.store.delete(key, precondition).await
             }
             Form::There(c) => c.delete(key, precondition).await,
@@ -1277,13 +1291,18 @@ impl Seam {
     /// `Transact`: as [`Store::transact`]. Each condition's key must be on the read list and each
     /// operation's on the write list (a delete's: that or the deletes'); one that is not refuses the
     /// whole of it, before it is sent. The customers' caller puts an organization's state key again
-    /// as it is, on its revision, and nothing else; the operators' a project's ([`organization_state`]).
+    /// as it is, on its revision, and nothing else; the operators' a project's
+    /// ([`organization_state`]). What the customers' writes of customers' resources, here and in
+    /// [`Seam::put`] and [`Seam::delete`], is under a rule of its own ([`customers_write`]).
     pub async fn transact(&self, txn: Transaction) -> Result<u64, StoreError> {
         match &self.form {
             Form::Here(h) => {
                 self.may_transact(&txn)?;
                 self.may_put_again(&h.store, &txn).await?;
-                h.store.transact(txn).await
+                let spent = self.may_write_records(h, Written::all_of(&txn)).await?;
+                let answer = h.store.transact(txn).await;
+                h.issued.settle(spent, &answer);
+                answer
             }
             Form::There(c) => c.transact(txn).await,
         }
@@ -1351,8 +1370,8 @@ impl Seam {
             Form::There(c) => return c.transact_in(lead, fence, txn).await,
         };
         let table = self.fence_of(h, "write pinned to a lead")?;
-        // The rule on a state key put only again ([`organization_state`]) is not run here: this call
-        // never goes on the list of either caller of the API without it.
+        // The rules on what a caller of the API writes ([`organization_state`], [`customers_write`])
+        // are not run here: this call never goes on the list of either without them.
         self.may_transact(&txn)?;
         let _admitted = table.admit(fence)?;
         h.store.transact_in(lead, txn).await
@@ -1541,6 +1560,41 @@ impl Seam {
         }
     }
 
+    /// A uid for an object about to be made. For the customers' caller one that the controller
+    /// program issued ([`issued`]), as its creates are refused with any other
+    /// ([`StoreError::UidNotIssued`]): one this handle still has, or a new one. For the others a new
+    /// one of their own.
+    pub async fn new_uid(&self) -> Result<NewUid, StoreError> {
+        match self.spares.take() {
+            Some(uid) => Ok(uid),
+            None => self.fresh_uid().await,
+        }
+    }
+
+    /// [`Seam::new_uid`], never one that was given before: after a create that was refused its uid.
+    pub async fn fresh_uid(&self) -> Result<NewUid, StoreError> {
+        let uid = self.issue_uid().await?;
+        let uid = self.spares.new_uid(uid, tokio::time::Instant::now());
+        if self.caller != Caller::Tenant {
+            // Never given out again: its create may have been made though its answer was lost, and
+            // nothing would refuse a second object with it.
+            uid.used();
+        }
+        Ok(uid)
+    }
+
+    /// `Uid.New`.
+    pub(crate) async fn issue_uid(&self) -> Result<Uuid, StoreError> {
+        if self.caller != Caller::Tenant {
+            return Ok(Uuid::now_v7());
+        }
+        self.may_call(server::OPERATIONS, "UidNew")?;
+        match &self.form {
+            Form::Here(h) => h.issued.issue(&h.store).await,
+            Form::There(c) => c.new_uid().await,
+        }
+    }
+
     /// `Node.RenewalToken` ([`operations::set_renewal_token`]): whether it replaced one.
     pub async fn renewal_token(
         &self,
@@ -1717,6 +1771,14 @@ impl Seam {
         };
         certificates.server_certificate(role, csr_der).await
     }
+}
+
+/// [`Store::local_get`] off the async threads: a blocking point read of this replica's database.
+async fn from_its_copy(store: &Store, key: &Key) -> Result<torngat_store::LocalRead, StoreError> {
+    let (store, key) = (store.clone(), key.clone());
+    tokio::task::spawn_blocking(move || store.local_get(&key))
+        .await
+        .map_err(|e| StoreError::Io(std::io::Error::other(e)))?
 }
 
 /// Why a read index source gave no set: a bound passed, as itself; anything else is logged, and
