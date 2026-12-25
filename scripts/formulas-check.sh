@@ -6,7 +6,7 @@
 #   scripts/formulas-check.sh [--vendored]
 # --vendored compares formulas/vendor/ with the modules themselves, which it fetches (go.sum has their
 # hashes), and does nothing else.
-# TORNGAT_FUZZ is how long each fuzz test runs (default 20s).
+# TORNGAT_FUZZ is how many inputs each fuzz test runs (default 100000, about 20 s).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 top=$PWD
@@ -45,8 +45,9 @@ unformatted=$(find . -name vendor -prune -o -name '*.go' -exec gofmt -l {} +)
 go vet ./...
 TORNGAT_FORMULAS=100000 go test -count=1 ./...
 CGO_ENABLED=1 go test -count=1 -race ./internal/serve ./internal/wire
-# Inputs are not made shorter: Go fails with "context deadline exceeded" when the time ends meanwhile.
-fuzz() { go test "$1" -run '^$' -fuzz "^$2\$" -fuzztime "${TORNGAT_FUZZ:-20s}" -fuzzminimizetime 1x; }
+# A count and not a time: at the end of a time Go can take its own deadline for a failure ("context
+# deadline exceeded", a race in internal/fuzz). An input that finds something new is not made shorter.
+fuzz() { go test "$1" -run '^$' -fuzz "^$2\$" -fuzztime "${TORNGAT_FUZZ:-100000}x" -fuzzminimizetime 1x; }
 fuzz ./internal/formula FuzzFormula
 fuzz ./internal/serve FuzzFrame
 
