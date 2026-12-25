@@ -856,22 +856,32 @@ impl std::error::Error for Held {}
 /// after the replica saw it in it (`votes`: as a voter; otherwise: as a voter or a learner;
 /// [`Seen`]) ([`Evidence::Records`]).
 fn confirms(w: &Watch, id: NodeId, votes: bool) -> Option<Evidence> {
+    confirms_around(w, id, votes, || ())
+}
+
+/// [`confirms`], with `between` run between its two reads of the membership (tests).
+fn confirms_around(w: &Watch, id: NodeId, votes: bool, between: impl FnOnce()) -> Option<Evidence> {
     if id == w.wired.store.id() && w.refused.load(std::sync::atomic::Ordering::SeqCst) {
         return Some(Evidence::Refused);
     }
     if w.ended(id) {
         return Some(Evidence::Records);
     }
+    // What was seen first, then the membership now: all that was seen came from earlier reads of
+    // the same Raft's metrics, whose committed membership only moves forward, so a member seen and
+    // not in this later read has left. The other way round, the watch can note a member as seen
+    // after the membership was read without it (just added, or the metrics of a store just opened,
+    // empty until Raft first reports), and a member that came in is taken for one that left (#139).
+    let was_in = {
+        let seen = w.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        if votes { &seen.voters } else { &seen.members }.contains(&id)
+    };
+    between();
     let committed = w.committed();
     w.see_membership(&committed);
     let (voters, members) = committed;
-    let seen = w.seen.lock().unwrap_or_else(PoisonError::into_inner);
-    let out = if votes {
-        seen.voters.contains(&id) && !voters.contains(&id)
-    } else {
-        seen.members.contains(&id) && !members.contains(&id)
-    };
-    out.then_some(Evidence::Records)
+    let is_in = if votes { voters } else { members }.contains(&id);
+    (was_in && !is_in).then_some(Evidence::Records)
 }
 
 /// How a controller that answers `left` writes its node's leave first.
