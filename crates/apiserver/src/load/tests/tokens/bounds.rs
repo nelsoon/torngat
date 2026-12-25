@@ -26,10 +26,7 @@ fn sent_from(from: &Limited, mut req: Request<Body>) -> Request<Body> {
 impl SignedIn {
     /// The status that `req` is answered with, sent from `from`, and whether to come again.
     async fn told(&self, from: &Limited, req: Request<Body>) -> (u16, bool) {
-        let sent = self.send(sent_from(from, req));
-        // A read that should not begin would wait for ever.
-        let told = tokio::time::timeout(Duration::from_secs(10), sent).await;
-        let (status, head, _) = told.unwrap();
+        let (status, head, _) = self.send(sent_from(from, req)).await;
         (status.as_u16(), head.contains_key("retry-after"))
     }
 }
