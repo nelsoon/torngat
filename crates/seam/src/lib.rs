@@ -487,9 +487,8 @@ pub const PLATFORM_WRITES: List = List {
         "tenancy/organizations",
         "tenancy/requests",
         "tenancy/state/organizations",
-        // A project's, only to put it again as it is beside a freeze of it (#552). This list alone lets
-        // a taken-over operators' program mark or end any project's state: the rule that closes it
-        // comes before anything connects as this caller (#571 AS-6).
+        // A project's, only to put it again as it is, beside a freeze of it (#552): the list says where,
+        // [`organization_state`] that nothing else is taken.
         "tenancy/state/orgs",
     ],
     but: SERVING_WRITES.but,
@@ -946,7 +945,7 @@ impl Seam {
 
     fn may_change(&self, key: &Key, what: &str) -> Result<(), StoreError> {
         let only_again = organization_state::only_again(self.caller, key);
-        self.check(!only_again, what, key.as_str())
+        self.check(only_again.is_none(), what, key.as_str())
     }
 
     fn may_delete(&self, key: &Key) -> Result<(), StoreError> {
@@ -1212,7 +1211,7 @@ impl Seam {
     /// `Transact`: as [`Store::transact`]. Each condition's key must be on the read list and each
     /// operation's on the write list (a delete's: that or the deletes'); one that is not refuses the
     /// whole of it, before it is sent. The customers' caller puts an organization's state key again
-    /// as it is, on its revision, and nothing else ([`organization_state`]).
+    /// as it is, on its revision, and nothing else; the operators' a project's ([`organization_state`]).
     pub async fn transact(&self, txn: Transaction) -> Result<u64, StoreError> {
         match &self.form {
             Form::Here(h) => {
@@ -1286,8 +1285,8 @@ impl Seam {
             Form::There(c) => return c.transact_in(lead, fence, txn).await,
         };
         let table = self.fence_of(h, "write pinned to a lead")?;
-        // The rule on an organization's state key ([`organization_state`]) is not run here: this call
-        // never goes on the customers' caller's list without it.
+        // The rule on a state key put only again ([`organization_state`]) is not run here: this call
+        // never goes on the list of either caller of the API without it.
         self.may_transact(&txn)?;
         let _admitted = table.admit(fence)?;
         h.store.transact_in(lead, txn).await

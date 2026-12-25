@@ -339,7 +339,8 @@ async fn the_customers_caller_reads_a_platform_image_cut() {
 }
 
 /// Each prefix of a caller's lists passes in both forms, and what is off them is refused for every
-/// kind of read and write. A key of the list of deletes is deleted, alone and in a transaction, and
+/// kind of read and write. The state key that a side puts only again, as it is, is refused in any
+/// other write (`organization_state.rs` has the one that passes). A key of the list of deletes is deleted, alone and in a transaction, and
 /// never put.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_side_of_the_api_reads_and_writes_only_its_lists() {
@@ -349,9 +350,10 @@ async fn a_side_of_the_api_reads_and_writes_only_its_lists() {
     let delete = |k: &torngat_store::Key| {
         Transaction::new(vec![], vec![Operation::Delete { key: k.clone() }])
     };
-    for (caller, unread, read_only) in [
+    for (caller, again, unread, read_only) in [
         (
             Caller::Tenant,
+            "tenancy/state/organizations/",
             &[
                 "platform/nodes/n1",
                 "network/allocations/p1",
@@ -365,6 +367,7 @@ async fn a_side_of_the_api_reads_and_writes_only_its_lists() {
         ),
         (
             Caller::Platform,
+            "tenancy/state/orgs/",
             &["platform/raft/peerkeys/1", "platform/synchistory/n1"],
             &[
                 "compute/orgs/acme/x",
@@ -377,6 +380,13 @@ async fn a_side_of_the_api_reads_and_writes_only_its_lists() {
         let (here, over) = forms(&store, caller, &given).await;
         for seam in [&here, &over.seam] {
             for k in under(caller.writes().allowed) {
+                if k.as_str().starts_with(again) {
+                    let put = seam.put(k.clone(), b"1".to_vec(), Precondition::None).await;
+                    assert!(refused(put), "{caller:?} put {k}");
+                    assert!(refused(seam.transact(put_txn(&k, b"1")).await), "{k}");
+                    assert!(refused(seam.delete(k, Precondition::None).await));
+                    continue;
+                }
                 seam.transact(put_txn(&k, b"1")).await.unwrap();
                 seam.put(k.clone(), b"2".to_vec(), Precondition::None)
                     .await

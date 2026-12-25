@@ -1,11 +1,13 @@
-//! The rule on an organization's state key for the customers' API ([`Caller::Tenant`], #571).
+//! The rule on a state key that a side of the API puts only again, as it is (#571): an organization's
+//! for the customers' ([`Caller::Tenant`]), a project's for the operators' ([`Caller::Platform`]).
 //!
-//! That key says which organization has the name and whether it is active. The customers' API puts
-//! it again as it is beside a write of who may do what in the organization: its revision moves, so
-//! a write that was allowed before is refused. It never changes it, so the controller program takes
-//! nothing else from it: one organization's in a transaction, on the condition of the key's
-//! revision, with the bytes held at that revision, and only while they say active. A put or a delete
-//! by itself is refused where the lists are checked ([`Seam::put`]).
+//! That key says which organization or project has the name and whether it is active. The customers'
+//! API puts an organization's again beside a write of who may do what there, the operators' a
+//! project's beside a freeze of it (#552): its revision moves, so a write that was allowed before, or
+//! a delete's mark, is refused. Neither changes it, so the controller program takes nothing else from
+//! them: one key in a transaction, on the condition of its revision, with the bytes held at that
+//! revision, and only while they say active. A put or a delete by itself is refused where the lists
+//! are checked ([`Seam::put`]).
 
 use torngat_api::tenancy::{State, StateKey, TenancyKind};
 use torngat_store::{Condition, FailedCondition, Key, Operation, Store, StoreError, Transaction};
@@ -18,9 +20,21 @@ const ORGANIZATIONS: List = List {
     but: &[],
 };
 
-/// Whether `caller` may put `key` only again, as it is.
-pub(crate) fn only_again(caller: Caller, key: &Key) -> bool {
-    caller == Caller::Tenant && ORGANIZATIONS.holds_key(key.as_str())
+/// The projects' state keys, but those in the platform's own organization
+/// (`torngat_api::tenancy::SYSTEM_ORGANIZATION`, #553): the operators' API makes, marks and ends those.
+const PROJECTS: List = List {
+    allowed: &["tenancy/state/orgs"],
+    but: &["tenancy/state/orgs/system"],
+};
+
+/// Whose state `key` holds, if `caller` may put it only again, as it is.
+pub(crate) fn only_again(caller: Caller, key: &Key) -> Option<TenancyKind> {
+    let (keys, kind) = match caller {
+        Caller::Tenant => (&ORGANIZATIONS, TenancyKind::Organization),
+        Caller::Platform => (&PROJECTS, TenancyKind::Project),
+        _ => return None,
+    };
+    keys.holds_key(key.as_str()).then_some(kind)
 }
 
 impl Seam {
@@ -32,10 +46,12 @@ impl Seam {
         txn: &Transaction,
     ) -> Result<(), StoreError> {
         let mut puts = txn.operations.iter().filter_map(|o| match o {
-            Operation::Put { key, value } if only_again(self.caller, key) => Some((key, value)),
-            _ => None,
+            Operation::Put { key, value } => {
+                only_again(self.caller, key).map(|kind| (key, value, kind))
+            }
+            Operation::Delete { .. } => None,
         });
-        let Some((key, value)) = puts.next() else {
+        let Some((key, value, kind)) = puts.next() else {
             return Ok(());
         };
         let refused = || Err(self.refusal("change", key.as_str()));
@@ -57,8 +73,7 @@ impl Seam {
                 return Err(StoreError::ConditionFailed { failed });
             }
         };
-        let active = StateKey::decode(TenancyKind::Organization, &held.value)
-            .is_ok_and(|s| s.state == State::Active);
+        let active = StateKey::decode(kind, &held.value).is_ok_and(|s| s.state == State::Active);
         if active && held.value == *value {
             Ok(())
         } else {

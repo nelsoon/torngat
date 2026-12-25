@@ -1,5 +1,6 @@
-//! An organization's state key under the customers' caller (#571 AS-6): put again as it is, on the
-//! condition of its revision, and nothing else. Both forms of the handle.
+//! An organization's state key under the customers' caller and a project's under the operators' (#571
+//! AS-6): put again as it is, on the condition of its revision, and nothing else. Both forms of the
+//! handle.
 
 use tempfile::TempDir;
 use torngat_api::Scope;
@@ -13,6 +14,11 @@ use crate::{Caller, tenancy_state_key};
 
 fn state_of(org: &str) -> Key {
     tenancy_state_key(&Scope::Organization { org: n(org) }).unwrap()
+}
+
+fn state_of_project(project: &str) -> Key {
+    let (org, project) = (n("acme"), n(project));
+    tenancy_state_key(&Scope::Project { org, project }).unwrap()
 }
 
 fn encoded(uid: Uuid, state: State) -> Vec<u8> {
@@ -54,30 +60,41 @@ fn moved(answer: Result<u64, StoreError>) -> (usize, Option<u64>) {
 /// What a write of a provider or a role does: its own keys and the state key again, all or none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_customers_caller_puts_an_organization_s_state_again_as_it_is() {
+    puts_again(Caller::Tenant, state_of, "iam/orgs/acme/providers/p1").await;
+}
+
+/// What a freeze of a project does (#552), the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_operators_caller_puts_a_project_s_state_again_as_it_is() {
+    let freeze = "holds/orgs/acme/projects/web";
+    puts_again(Caller::Platform, state_of_project, freeze).await;
+}
+
+async fn puts_again(caller: Caller, state_of: fn(&str) -> Key, beside: &str) {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
-    let (here, over) = forms(&store, Caller::Tenant, &Default::default()).await;
-    let (k, provider) = (state_of("acme"), key("iam/orgs/acme/providers/p1"));
+    let (here, over) = forms(&store, caller, &Default::default()).await;
+    let (k, beside) = (state_of("web"), key(beside));
     let active = encoded(Uuid::now_v7(), State::Active);
     let mut revision = given(&store, &k, &active).await;
     for seam in [&here, &over.seam] {
         let absent = Condition::Absent {
-            key: provider.clone(),
+            key: beside.clone(),
         };
-        let writes = vec![put(&provider, b"p"), put(&k, &active)];
+        let writes = vec![put(&beside, b"p"), put(&k, &active)];
         let again = Transaction::new(vec![absent, at(&k, revision)], writes);
         let done = seam.transact(again.clone()).await.unwrap();
         assert!(done > revision);
         let held = store.get(&k).await.unwrap().unwrap();
         assert_eq!((held.revision, held.value), (done, active.clone()));
-        assert!(store.get(&provider).await.unwrap().is_some());
+        assert!(store.get(&beside).await.unwrap().is_some());
         // The same again: its revision has moved, and the caller is told so as by the store.
         store
-            .delete(provider.clone(), Precondition::None)
+            .delete(beside.clone(), Precondition::None)
             .await
             .unwrap();
         assert_eq!(moved(seam.transact(again).await), (1, Some(done)));
-        assert_eq!(store.get(&provider).await.unwrap(), None);
+        assert_eq!(store.get(&beside).await.unwrap(), None);
         revision = done;
     }
     drop(over);
@@ -88,9 +105,19 @@ async fn the_customers_caller_puts_an_organization_s_state_again_as_it_is() {
 /// nor made, not even at a revision guessed ahead of its next write.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_customers_caller_changes_no_organization_s_state() {
+    changes_none(Caller::Tenant, state_of).await;
+}
+
+/// Nor the operators' a project's, which its list alone would let it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_operators_caller_changes_no_project_s_state() {
+    changes_none(Caller::Platform, state_of_project).await;
+}
+
+async fn changes_none(caller: Caller, state_of: fn(&str) -> Key) {
     let dir = TempDir::new().unwrap();
     let store = open(dir.path()).await;
-    let (here, over) = forms(&store, Caller::Tenant, &Default::default()).await;
+    let (here, over) = forms(&store, caller, &Default::default()).await;
     let (uid, now) = (Uuid::now_v7(), time::OffsetDateTime::now_utc());
     let active = encoded(uid, State::Active);
     let (deleting, gone) = (
@@ -205,7 +232,7 @@ async fn the_customers_caller_changes_no_organization_s_state() {
 
 /// The limits stated in SECURITY-NOTES: a project's state key is the customers' caller's to write
 /// whole, and an organization's is the operators' and, until the customers' routes have left it,
-/// the serving program's.
+/// the serving program's. So is a project's of the platform's own organization the operators' (#553).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_the_rule_on_an_organization_s_state_leaves_open() {
     let dir = TempDir::new().unwrap();
@@ -215,10 +242,12 @@ async fn what_the_rule_on_an_organization_s_state_leaves_open() {
         project: n("web"),
     };
     let project = tenancy_state_key(&web).unwrap();
+    let of_system = key("tenancy/state/orgs/system/projects/web");
     let gone = encoded(Uuid::now_v7(), State::Gone(time::OffsetDateTime::now_utc()));
     for (caller, k) in [
         (Caller::Tenant, project),
         (Caller::Platform, state_of("acme")),
+        (Caller::Platform, of_system),
         (Caller::Serving, state_of("acme")),
     ] {
         let (here, over) = forms(&store, caller, &Default::default()).await;
