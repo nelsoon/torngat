@@ -635,7 +635,13 @@ Only the API writes a type's record; the controller's passes read it, whether it
   whole to the volume's step. The steps of all images importing on the node run at once, but at
   most two read their upload from the controller, one of a project's image and one of a platform
   image; the others wait without a call, so that the heartbeats have a stream of the session's
-  connection (it has 32; `UploadTurns`, `crates/agent/src/import.rs`). The images keep the view the pass started with, and the image part of
+  connection (it has 32; `UploadTurns`, `crates/agent/src/import.rs`). A read that fails for now
+  (the controller has too many to read, an answer that is cut, too short or does not come) gives its
+  turn on and asks for the rest after 5 to 60 s, from the last byte written on, also in the next
+  session and from another controller (`Upload`); its import fails after 30 minutes without a new
+  byte, or a day in all. The checksum is of all its parts together: if it does not match, the upload
+  is read once more from the start. A controller that does not have the upload ends the import at
+  once, but not one reached after the read began: the first may lead again. The images keep the view the pass started with, and the image part of
   a pass begins only while storage would still begin a step; the instances and networks keep the
   view the pass started with to its end until the dispatcher (D1). Storage does not wait for a
   restart for the roles that a newer view of the same stream makes due (a deviation from the #503

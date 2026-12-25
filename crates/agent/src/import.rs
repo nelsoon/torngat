@@ -7,17 +7,18 @@
 //!    then its format (by its first bytes) and the size of its disk;
 //! 3. once the image's volume is open: the copy of the disk into it.
 //!
-//! A step that was interrupted (the agent stopped, the session ended) starts over. qemu-img reads
+//! A step that was interrupted (the agent stopped, the session ended) starts over, but for the read
+//! of an upload, which goes on where it was in the next session ([`Upload`]). qemu-img reads
 //! what tenants sent: it runs in a sandbox (see [`QemuImg`]).
 
 use std::collections::{BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::{Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tonic::transport::Channel;
@@ -39,6 +40,15 @@ const PROGRESS_EVERY: Duration = Duration::from_secs(60);
 /// longer than a read may wait there for its place (12 minutes, `torngat_seam::channel::uploads`).
 /// A read that hangs would hold the turn of all images of its kind.
 const UPLOAD_WAIT: Duration = Duration::from_secs(20 * 60);
+/// How long a node tries to read an upload without a new byte of it, the waits between two tries
+/// included and those for its turn not: then its import fails.
+const UPLOAD_QUIET: Duration = Duration::from_secs(30 * 60);
+/// How long a read of an upload may take in all, from its first turn on: as long as the controller
+/// keeps an upload that is not finished.
+const UPLOAD_WITHIN: Duration = Duration::from_secs(24 * 60 * 60);
+/// The longest wait before an upload is asked for again: after the first failure and, doubled at
+/// each one, after many. At least half of it is waited.
+const UPLOAD_AGAIN: (Duration, Duration) = (Duration::from_secs(10), Duration::from_secs(60));
 /// The start of a qcow2 file.
 const QCOW2_MAGIC: &[u8; 4] = b"QFI\xfb";
 
@@ -116,15 +126,109 @@ struct Task {
     step: Step,
     handle: JoinHandle<Result<Done, String>>,
     reported: Instant,
-    /// It waits for its turn to read its upload.
+    /// It waits to read its upload: for its turn, or to ask again.
     waits: Arc<AtomicBool>,
+    /// The read of its upload, if this step is one.
+    upload: Option<Arc<Mutex<Upload>>>,
 }
 
 impl Task {
-    fn doing(&self) -> &'static str {
-        match self.waits.load(Ordering::Relaxed) {
-            true => "waiting to read its upload: another one is read",
-            false => self.step.doing(),
+    fn doing(&self) -> String {
+        if !self.waits.load(Ordering::Relaxed) {
+            return self.step.doing().into();
+        }
+        match self.upload.as_ref().and_then(|u| locked(u).failed) {
+            Some(why) => format!("waiting to read its upload again: {why}"),
+            None => "waiting to read its upload: another one is read".into(),
+        }
+    }
+}
+
+/// How far the read of an image's upload is: kept from one try to the next and from one session to
+/// the next, so that it goes on where it was.
+struct Upload {
+    /// Where it goes, and what it must be: another volume, checksum or length is another read.
+    to: PathBuf,
+    checksum: Checksum,
+    length: u64,
+    /// The bytes written there, and their checksum so far.
+    got: u64,
+    hash: crate::fetch::Hasher,
+    /// Began again from the start, as what was read in parts was not the upload.
+    restarted: bool,
+    /// Its first turn, and the session it was in.
+    began: Option<(tokio::time::Instant, u64)>,
+    /// How long it was tried since its last new byte ([`UPLOAD_QUIET`]), up to the last try.
+    quiet: Duration,
+    /// When the last try began, or got a new byte.
+    since: tokio::time::Instant,
+    /// Why its last try failed.
+    failed: Option<&'static str>,
+}
+
+impl Upload {
+    fn new(to: PathBuf, checksum: Checksum, length: u64) -> Self {
+        Self {
+            hash: crate::fetch::Hasher::new(&checksum),
+            to,
+            checksum,
+            length,
+            got: 0,
+            restarted: false,
+            began: None,
+            quiet: Duration::ZERO,
+            since: tokio::time::Instant::now(),
+            failed: None,
+        }
+    }
+
+    /// How long the next try may wait for a byte. Zero: it is over.
+    fn left(&self) -> Duration {
+        let within = self.began.map_or(UPLOAD_WITHIN, |(at, _)| {
+            UPLOAD_WITHIN.saturating_sub(at.elapsed())
+        });
+        UPLOAD_QUIET.saturating_sub(self.quiet).min(within)
+    }
+}
+
+impl std::fmt::Debug for Upload {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Upload({} of {})", self.got, self.length)
+    }
+}
+
+fn locked(u: &Mutex<Upload>) -> MutexGuard<'_, Upload> {
+    u.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How a try to read an upload failed.
+enum Unread {
+    /// Asked again later, from where it is: why, as its image says it.
+    Again(&'static str),
+    /// What was read is not the upload.
+    Wrong(&'static str),
+    /// Its import fails.
+    Failed(String),
+}
+
+impl Unread {
+    /// By the controller's answer `s`; `moved`: the read began in another session. The upload is
+    /// only on the controller that took it: another one says that it is not there, until the first
+    /// leads again.
+    fn of(s: &tonic::Status, moved: bool) -> Self {
+        use tonic::Code;
+        match s.code() {
+            Code::ResourceExhausted => Self::Again("the controller has too many uploads to read"),
+            Code::DeadlineExceeded => Self::Again("the controller did not answer in time"),
+            Code::Internal => Self::Again("the controller could not read it"),
+            // `Unknown` is a connection that was cut.
+            Code::Unavailable | Code::Aborted | Code::Cancelled | Code::Unknown => {
+                Self::Again("the controller's answer was cut")
+            }
+            Code::FailedPrecondition if moved => {
+                Self::Again("this controller does not have it: another one took it")
+            }
+            _ => Self::Failed("the upload could not be read".into()),
         }
     }
 }
@@ -149,6 +253,10 @@ pub struct Importer<T> {
     /// Told when a task ends.
     done: Arc<Notify>,
     upload_turns: UploadTurns,
+    /// The reads of uploads that are not over, by image.
+    uploads: HashMap<Uuid, Arc<Mutex<Upload>>>,
+    /// Counts the sessions.
+    session: u64,
 }
 
 /// The turns of the steps that read an upload from the controller: one read at once for the
@@ -197,6 +305,8 @@ impl<T: ImageTool> Importer<T> {
                 projects: Arc::new(Semaphore::new(1)),
                 platform: Arc::new(Semaphore::new(1)),
             },
+            uploads: HashMap::new(),
+            session: 0,
         }
     }
 
@@ -281,8 +391,9 @@ impl<T: ImageTool> Importer<T> {
     }
 
     /// Stops the steps that run: the session ended, and what they find could not be reported.
-    /// Results not yet delivered are kept for the next session.
+    /// Results not yet delivered are kept for the next session, and how far uploads were read.
     pub async fn stop_all(&mut self) {
+        self.session += 1;
         self.reported.clear();
         for (uid, h) in self.fills.drain() {
             h.abort();
@@ -315,6 +426,7 @@ impl<T: ImageTool> Importer<T> {
         let listed = |u: &Uuid| images.iter().any(|i| i.metadata.uid == *u);
         self.reported.retain(|u, _| listed(u));
         self.pending.retain(|u, _| listed(u));
+        self.uploads.retain(|u, _| listed(u));
         for uid in gone {
             if let Some(t) = self.tasks.remove(&uid) {
                 t.handle.abort();
@@ -346,18 +458,20 @@ impl<T: ImageTool> Importer<T> {
                     // The controller moved on, or a volume closed.
                     t.handle.abort();
                     self.tasks.remove(&uid);
+                    self.uploads.remove(&uid);
                     self.tool.stop(uid).await;
                 } else if !t.handle.is_finished() {
                     if t.reported.elapsed() >= PROGRESS_EVERY {
                         t.reported = Instant::now();
                         let mut r = report_of(image);
-                        r.message = t.doing().into();
+                        r.message = t.doing();
                         if let Sent::Error(e) = send(client, r, holdback).await {
                             tracing::warn!(image = %uid, error = %e, "cannot report progress");
                         }
                     }
                     continue;
                 } else if let Some(t) = self.tasks.remove(&uid) {
+                    self.uploads.remove(&uid);
                     let result = t.handle.await.unwrap_or_else(|e| Err(e.to_string()));
                     let mut r = report_of(image);
                     match result {
@@ -424,11 +538,20 @@ impl<T: ImageTool> Importer<T> {
             }
             let Some(step) = want else { continue };
             let waits = Arc::new(AtomicBool::new(false));
+            let upload = match &staging {
+                Some((to, _)) if step == Step::Download && image.spec.source.url.is_none() => {
+                    let length = image.status.download_bytes.unwrap_or(0);
+                    Some(self.upload(uid, to, &image.spec.source.checksum, length))
+                }
+                _ => None,
+            };
             let job = Job {
                 tool: self.tool.clone(),
                 client: client.clone(),
                 upload_turn: self.upload_turns.of(&image.metadata.scope),
                 waits: waits.clone(),
+                upload: upload.clone(),
+                session: self.session,
                 report: report_of(image),
                 uid,
                 url: image.spec.source.url.clone(),
@@ -461,9 +584,33 @@ impl<T: ImageTool> Importer<T> {
                     handle,
                     reported: Instant::now(),
                     waits,
+                    upload,
                 },
             );
         }
+    }
+
+    /// The read of image `uid`'s upload into `to`: the one that is not over, or a new one.
+    fn upload(
+        &mut self,
+        uid: Uuid,
+        to: &Path,
+        checksum: &Checksum,
+        length: u64,
+    ) -> Arc<Mutex<Upload>> {
+        if let Some(u) = self.uploads.get(&uid) {
+            let same = {
+                let u = locked(u);
+                u.to == *to && u.checksum == *checksum && u.length == length
+            };
+            if same {
+                return u.clone();
+            }
+        }
+        let new = Upload::new(to.to_owned(), checksum.clone(), length);
+        let new = Arc::new(Mutex::new(new));
+        self.uploads.insert(uid, new.clone());
+        new
     }
 }
 
@@ -516,6 +663,10 @@ struct Job<T> {
     upload_turn: Arc<Semaphore>,
     /// Told to its [`Task`].
     waits: Arc<AtomicBool>,
+    /// The upload to read, if the step is that.
+    upload: Option<Arc<Mutex<Upload>>>,
+    /// The session it runs in ([`Importer`]).
+    session: u64,
     report: ImageReport,
     uid: Uuid,
     url: Option<String>,
@@ -558,11 +709,13 @@ impl<T: ImageTool> Job<T> {
                             .download(url, reach, max, self.length, &self.checksum, &mut out)
                             .await?;
                     }
-                    None => self.read_upload(&mut out).await?,
+                    None => {
+                        let upload = self.upload.as_deref().ok_or("no upload to read")?;
+                        self.read_upload(upload, &mut out).await?;
+                    }
                 }
                 // qemu-img reads whole sectors: what follows the file, up to the next one, is zeros.
                 {
-                    use tokio::io::AsyncWriteExt;
                     let pad = padded(self.length) - self.length;
                     out.write_all(&vec![0u8; usize::try_from(pad).unwrap_or(0)])
                         .await
@@ -606,55 +759,144 @@ impl<T: ImageTool> Job<T> {
 }
 
 impl<T> Job<T> {
-    /// Copies the image's upload from the controller into `out` once it is its turn, checking its
-    /// length and checksum again.
-    async fn read_upload(&self, out: &mut tokio::fs::File) -> Result<(), String> {
-        use tokio::io::AsyncWriteExt;
-        self.waits.store(true, Ordering::Relaxed);
-        let turn = self.upload_turn.acquire().await;
-        self.waits.store(false, Ordering::Relaxed);
-        let _turn = turn.map_err(|_| "the upload could not be read")?;
+    /// Copies the image's upload from the controller into `out`, checking its length and checksum
+    /// again. A read that failed for now is tried again, from where it is, once its turn comes
+    /// again: other images read meanwhile.
+    async fn read_upload(
+        &self,
+        u: &Mutex<Upload>,
+        out: &mut tokio::fs::File,
+    ) -> Result<(), String> {
+        let mut most = UPLOAD_AGAIN.0;
+        loop {
+            self.waits.store(true, Ordering::Relaxed);
+            let turn = self.upload_turn.acquire().await;
+            self.waits.store(false, Ordering::Relaxed);
+            let turn = turn.map_err(|_| "the upload could not be read")?;
+            let before = locked(u).got;
+            let tried = self.read_on(u, out).await;
+            drop(turn);
+            let why = match tried {
+                Ok(()) => return Ok(()),
+                Err(Unread::Failed(why)) => return Err(why),
+                Err(Unread::Wrong(why)) => {
+                    let mut u = locked(u);
+                    // Read in parts, they may be of two uploads: once more, whole.
+                    if u.restarted || before == 0 {
+                        return Err(why.into());
+                    }
+                    u.restarted = true;
+                    u.got = 0;
+                    u.hash = crate::fetch::Hasher::new(&self.checksum);
+                    why
+                }
+                Err(Unread::Again(why)) => why,
+            };
+            let wait = {
+                let mut u = locked(u);
+                if u.got > before {
+                    most = UPLOAD_AGAIN.0;
+                }
+                let wait =
+                    most / 2 + crate::backoff::phase(most / 2, crate::backoff::spread_seed());
+                u.failed = Some(why);
+                let tried = u.since.elapsed();
+                u.quiet += tried + wait;
+                if u.left().is_zero() {
+                    let bound = if u.quiet >= UPLOAD_QUIET {
+                        let minutes = UPLOAD_QUIET.as_secs() / 60;
+                        format!("nothing new came for {minutes} minutes")
+                    } else {
+                        format!("not whole after {} hours", UPLOAD_WITHIN.as_secs() / 3600)
+                    };
+                    return Err(format!(
+                        "the upload could not be read: {bound}; at last: {why}"
+                    ));
+                }
+                wait
+            };
+            most = (most * 2).min(UPLOAD_AGAIN.1);
+            tracing::warn!(image = %self.uid, why, "an upload is not read whole: asked again");
+            self.waits.store(true, Ordering::Relaxed);
+            tokio::time::sleep(wait).await;
+        }
+    }
+
+    /// One try to read the rest of the upload `u` into `out`. What is counted in `u` was written.
+    async fn read_on(&self, u: &Mutex<Upload>, out: &mut tokio::fs::File) -> Result<(), Unread> {
+        let now = tokio::time::Instant::now;
+        let written =
+            |e: std::io::Error| Unread::Failed(format!("cannot write the staging volume: {e}"));
+        let (offset, moved, mut left) = {
+            let mut u = locked(u);
+            let at = now();
+            u.since = at;
+            let (_, session) = *u.began.get_or_insert((at, self.session));
+            (u.got, session != self.session, u.left())
+        };
         let r = &self.report;
         let req = torngat_proto::v1::ReadUploadRequest {
             org: r.org.clone(),
             project: r.project.clone(),
             name: r.name.clone(),
             uid: r.uid.clone(),
-            offset: 0,
+            offset,
         };
         let lost = |e: tonic::Status| {
             tracing::warn!(error = %e, "cannot read an upload from the controller");
-            "the upload could not be read".to_owned()
+            Unread::of(&e, moved)
         };
         let stalled = |_| {
             tracing::warn!(image = %self.uid, "the controller says nothing of an upload: given up");
-            let minutes = UPLOAD_WAIT.as_secs() / 60;
-            format!("the upload could not be read: nothing came for {minutes} minutes")
+            Unread::Again("the controller said nothing")
         };
-        let mut client = self.client.clone();
-        let answer = tokio::time::timeout(UPLOAD_WAIT, client.read_upload(req)).await;
-        let mut stream = answer.map_err(stalled)?.map_err(lost)?.into_inner();
-        let mut hash = crate::fetch::Hasher::new(&self.checksum);
-        let mut got: u64 = 0;
-        while let Some(chunk) = tokio::time::timeout(UPLOAD_WAIT, stream.message())
+        out.seek(std::io::SeekFrom::Start(offset))
             .await
-            .map_err(stalled)?
-            .map_err(lost)?
-        {
-            got = got.saturating_add(chunk.data.len() as u64);
-            if got > self.length {
-                return Err("the upload is longer than announced".into());
+            .map_err(written)?;
+        // By when the next byte must be here.
+        let until = |left: Duration| now() + left.min(UPLOAD_WAIT);
+        let mut deadline = until(left);
+        // None once all was read and only the end was cut.
+        let mut stream = None;
+        if offset < self.length || offset == 0 {
+            let mut client = self.client.clone();
+            let answer = tokio::time::timeout_at(deadline, client.read_upload(req)).await;
+            let answer = answer.map_err(stalled)?;
+            stream = Some(answer.map_err(lost)?.into_inner());
+        }
+        while let Some(stream) = &mut stream {
+            if left.is_zero() {
+                return Err(Unread::Again("it was still being read"));
             }
-            hash.update(&chunk.data);
-            out.write_all(&chunk.data)
-                .await
-                .map_err(|e| format!("cannot write the staging volume: {e}"))?;
+            let next = tokio::time::timeout_at(deadline, stream.message()).await;
+            let Some(chunk) = next.map_err(stalled)?.map_err(lost)? else {
+                break;
+            };
+            let data = chunk.data;
+            if data.is_empty() {
+                continue;
+            }
+            if locked(u).got.saturating_add(data.len() as u64) > self.length {
+                return Err(Unread::Wrong("the upload is longer than announced"));
+            }
+            out.write_all(&data).await.map_err(written)?;
+            // Written before it is counted: a session that ends here goes on from what is there.
+            out.flush().await.map_err(written)?;
+            let mut u = locked(u);
+            u.got += data.len() as u64;
+            u.hash.update(&data);
+            u.quiet = Duration::ZERO;
+            u.since = now();
+            left = u.left();
+            deadline = until(left);
         }
-        if got != self.length {
-            return Err("the upload is shorter than announced".into());
+        let u = locked(u);
+        if u.got < self.length {
+            return Err(Unread::Again("the upload is shorter than announced"));
         }
-        if !hash.matches(&self.checksum) {
-            return Err("the checksum does not match".into());
+        // A copy: a session that ends before the step does finds the whole upload again.
+        if !u.hash.clone().matches(&self.checksum) {
+            return Err(Unread::Wrong("the checksum does not match"));
         }
         Ok(())
     }
@@ -1056,7 +1298,9 @@ impl ImageTool for FakeImageTool {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use crate::testing::{Answered, HttpRequest, served};
+    use torngat_proto::v1::{ReadUploadRequest, UploadChunk};
+
+    use crate::testing::{Answered, HttpRequest, near, served};
 
     /// An import runs while its image is listed, and stops once it left the list: what a `Remove`
     /// of the image does on the node (`crate::synced`).
@@ -1453,8 +1697,9 @@ mod tests {
         service.reaches(IMAGES).await;
     }
 
-    /// A read that hangs, before its answer or after, is given up after [`UPLOAD_WAIT`] with a
-    /// reason, and the next one gets its turn.
+    /// A read that hangs, before its answer or after, is given up after [`UPLOAD_WAIT`], and the
+    /// next one gets its turn. It is asked again after that one, and fails its image with a reason
+    /// once nothing came for [`UPLOAD_QUIET`].
     #[tokio::test]
     async fn a_read_that_hangs_gives_its_turn_to_the_next() {
         for begins in [false, true] {
@@ -1479,8 +1724,20 @@ mod tests {
             tokio::time::resume();
             service.reaches(2).await;
             pass(&mut imp, &mut client, &images, staging.path()).await;
+            assert!(imp.importing(images[0].metadata.uid), "asked again");
+            // The next one hangs too; then the first has 10 minutes less its wait left.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            for (n, wait) in [(3, UPLOAD_WAIT), (4, UPLOAD_QUIET - UPLOAD_WAIT)] {
+                tokio::time::pause();
+                tokio::time::advance(wait + Duration::from_secs(10)).await;
+                tokio::time::resume();
+                service.reaches(n).await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            pass(&mut imp, &mut client, &images, staging.path()).await;
             let said = service.said.0.lock().unwrap().clone();
-            let why = "the upload could not be read: nothing came for 20 minutes";
+            let why = "the upload could not be read: nothing new came for 30 minutes; at last: \
+                       the controller said nothing";
             assert_eq!(said, [("i0".to_owned(), why.to_owned())], "{begins}");
         }
     }
@@ -1523,6 +1780,402 @@ mod tests {
         let waits = "waiting to read its upload: another one is read";
         let expected = [("i0", "downloading"), ("i1", waits)];
         assert_eq!(said, expected.map(|(i, m)| (i.to_owned(), m.to_owned())));
+    }
+
+    /// What a [`Keeper`] does with one read.
+    #[derive(Clone, Copy)]
+    enum Play {
+        /// The rest of the upload, whole.
+        Rest,
+        /// Its answer, cut after this many bytes on the wire, headers of its messages included.
+        Cut(usize),
+        /// This many messages, then an end as of a whole one.
+        Short(usize),
+        /// The rest of another upload of the same length.
+        Other,
+        /// A byte a minute.
+        Slow,
+        /// No answer.
+        Hangs,
+        Refused(tonic::Code),
+    }
+
+    /// A controller that has the upload [`content`], in messages of 1000 bytes. It does `plays` in
+    /// turn, then `then` each time.
+    #[derive(Clone)]
+    struct Keeper {
+        plays: Arc<Mutex<std::collections::VecDeque<Play>>>,
+        then: Play,
+        /// The image's name and the offset of each read.
+        asked: Arc<Mutex<Vec<(String, u64)>>>,
+        said: Said,
+    }
+
+    fn content() -> Vec<u8> {
+        (0..3500u32).map(|i| (i * 7 % 251) as u8).collect()
+    }
+
+    type Chunks = std::pin::Pin<
+        Box<dyn tokio_stream::Stream<Item = Result<UploadChunk, tonic::Status>> + Send>,
+    >;
+
+    /// One read's answer, and where its body is cut.
+    struct Reads(Keeper, Arc<Mutex<Option<usize>>>);
+
+    impl tonic::server::ServerStreamingService<ReadUploadRequest> for Reads {
+        type Response = UploadChunk;
+        type ResponseStream = Chunks;
+        type Future = std::pin::Pin<
+            Box<dyn Future<Output = Result<tonic::Response<Chunks>, tonic::Status>> + Send>,
+        >;
+
+        fn call(&mut self, r: tonic::Request<ReadUploadRequest>) -> Self::Future {
+            use tokio_stream::StreamExt;
+            let r = r.into_inner();
+            self.0.asked.lock().unwrap().push((r.name, r.offset));
+            let play = self.0.plays.lock().unwrap().pop_front();
+            let play = play.unwrap_or(self.0.then);
+            let at = usize::try_from(r.offset).unwrap();
+            let mut data = content().split_off(at);
+            let mut size = 1000;
+            match play {
+                Play::Cut(n) => *self.1.lock().unwrap() = Some(n),
+                Play::Short(n) => data.truncate(n * size),
+                Play::Other => data.reverse(),
+                Play::Slow => size = 1,
+                Play::Rest | Play::Hangs | Play::Refused(_) => {}
+            }
+            Box::pin(async move {
+                match play {
+                    Play::Hangs => std::future::pending().await,
+                    Play::Refused(c) => return Err(tonic::Status::new(c, "a reason of its own")),
+                    _ => {}
+                }
+                let parts: Vec<_> = data.chunks(size).map(<[u8]>::to_vec).collect();
+                let chunks = tokio_stream::iter(parts).then(move |data| async move {
+                    if size == 1 {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    }
+                    Ok(UploadChunk { data })
+                });
+                Ok(tonic::Response::new(Box::pin(chunks) as Chunks))
+            })
+        }
+    }
+
+    impl tonic::server::NamedService for Keeper {
+        const NAME: &'static str = torngat_proto::v1::control_server::SERVICE_NAME;
+    }
+
+    impl tower::Service<HttpRequest> for Keeper {
+        type Response = tonic::codegen::http::Response<tonic::body::Body>;
+        type Error = std::convert::Infallible;
+        type Future = Answered;
+
+        fn poll_ready(
+            &mut self,
+            _: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Result<(), Self::Error>> {
+            std::task::Poll::Ready(Ok(()))
+        }
+
+        fn call(&mut self, r: HttpRequest) -> Self::Future {
+            use http_body_util::BodyExt;
+            use tokio_stream::StreamExt;
+            let this = self.clone();
+            Box::pin(async move {
+                if r.uri().path().ends_with("/ReportImage") {
+                    let codec = torngat_proto::codec::BoundedCodec::default();
+                    let mut grpc = tonic::server::Grpc::new(codec);
+                    return Ok(grpc.unary(this.said, r).await);
+                }
+                let codec = torngat_proto::codec::BoundedCodec::default();
+                let mut grpc = tonic::server::Grpc::new(codec);
+                let cut = Arc::new(Mutex::new(None));
+                let answer = grpc.server_streaming(Reads(this, cut.clone()), r).await;
+                let cut = cut.lock().unwrap().take();
+                let Some(cut) = cut else {
+                    return Ok(answer);
+                };
+                let (head, body) = answer.into_parts();
+                let whole = body.collect().await.unwrap().to_bytes();
+                let frames = [
+                    Ok(hyper::body::Frame::data(whole.slice(..cut))),
+                    Err(tonic::Status::aborted("cut")),
+                ];
+                // Each a moment after the one before, so that the bytes are sent before the cut.
+                let frames = tokio_stream::iter(frames).then(|f| async move {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                    f
+                });
+                let body = tonic::body::Body::new(http_body_util::StreamBody::new(frames));
+                Ok(tonic::codegen::http::Response::from_parts(head, body))
+            })
+        }
+    }
+
+    impl Keeper {
+        fn new(plays: &[Play], then: Play) -> Self {
+            Self {
+                plays: Arc::new(Mutex::new(plays.iter().copied().collect())),
+                then,
+                asked: Arc::default(),
+                said: Said::default(),
+            }
+        }
+
+        fn offsets(&self) -> Vec<u64> {
+            self.asked.lock().unwrap().iter().map(|a| a.1).collect()
+        }
+
+        /// Until `n` reads were asked, on a clock that is moved on.
+        async fn reaches(&self, n: usize) {
+            let asked = async {
+                while self.offsets().len() < n {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            let asked = tokio::time::timeout(UPLOAD_AGAIN.1, asked).await;
+            assert!(asked.is_ok(), "{:?} of {n}", self.offsets());
+        }
+
+        fn last_said(&self) -> Option<String> {
+            self.said.0.lock().unwrap().last().map(|s| s.1.clone())
+        }
+    }
+
+    /// `n` images whose upload is [`content`].
+    fn kept(n: usize) -> Vec<Image> {
+        let mut images = uploaded(n);
+        for i in &mut images {
+            i.spec.source.checksum = Checksum::Sha256(torngat_pki::hex_sha256(&content()));
+            i.status.download_bytes = Some(content().len() as u64);
+        }
+        images
+    }
+
+    /// Imports the first image of a node from `keeper`, on a clock that is moved on: what it then
+    /// said, how long it took, and what is in its staging volume.
+    async fn imported(keeper: &Keeper) -> (String, Duration, Vec<u8>) {
+        let staging = tempfile::NamedTempFile::new().unwrap();
+        let images = kept(1);
+        let mut client = near(keeper.clone());
+        let mut imp = Importer::new(FakeImageTool::default());
+        let from = tokio::time::Instant::now();
+        pass(&mut imp, &mut client, &images, staging.path()).await;
+        ends(&imp, &images[0]).await;
+        let took = from.elapsed();
+        pass(&mut imp, &mut client, &images, staging.path()).await;
+        assert!(imp.uploads.is_empty(), "its read is over");
+        let mut there = std::fs::read(staging.path()).unwrap();
+        there.truncate(content().len());
+        (keeper.last_said().unwrap(), took, there)
+    }
+
+    /// Until the step of `image` ended.
+    async fn ends(imp: &Importer<FakeImageTool>, image: &Image) {
+        while !imp.tasks[&image.metadata.uid].handle.is_finished() {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    const READ: &str = "waiting for its volume";
+
+    /// A read that is refused for now, cut in the middle of a message, ended too soon or hangs is
+    /// asked again from the last whole message on, and the upload is what it should be: the
+    /// checksum over all its parts matches.
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_read_in_parts_is_whole() {
+        // A message of 1000 bytes takes 1008 on the wire.
+        let plays = [
+            Play::Refused(tonic::Code::ResourceExhausted),
+            Play::Cut(1508),
+            Play::Hangs,
+            Play::Short(1),
+            Play::Cut(3),
+            Play::Cut(1008),
+            Play::Refused(tonic::Code::Internal),
+        ];
+        let keeper = Keeper::new(&plays, Play::Rest);
+        let (said, took, there) = imported(&keeper).await;
+        assert_eq!(said, READ);
+        assert_eq!(keeper.offsets(), [0, 0, 1000, 1000, 2000, 2000, 3000, 3000]);
+        assert!(there == content());
+        assert!(took > UPLOAD_WAIT, "{took:?}");
+    }
+
+    /// All its bytes came and only the end was cut: nothing is asked again.
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_cut_at_its_end_is_whole() {
+        // Three messages of 1008 bytes and one of 508 on the wire.
+        let keeper = Keeper::new(&[Play::Cut(3 * 1008 + 508)], Play::Hangs);
+        let (said, _, there) = imported(&keeper).await;
+        assert_eq!((said.as_str(), keeper.offsets()), (READ, vec![0]));
+        assert!(there == content());
+    }
+
+    /// Parts of two uploads: read again from the start, once.
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_that_is_another_one_is_read_whole_once() {
+        let two = [Play::Cut(1508), Play::Other];
+        let keeper = Keeper::new(&two, Play::Rest);
+        let (said, _, there) = imported(&keeper).await;
+        assert_eq!((said.as_str(), keeper.offsets()), (READ, vec![0, 1000, 0]));
+        assert!(there == content());
+
+        let wrong = "the checksum does not match";
+        let keeper = Keeper::new(&two, Play::Other);
+        let (said, _, _) = imported(&keeper).await;
+        assert_eq!((said.as_str(), keeper.offsets()), (wrong, vec![0, 1000, 0]));
+        // Whole at first and wrong: as before.
+        let keeper = Keeper::new(&[], Play::Other);
+        let (said, _, _) = imported(&keeper).await;
+        assert_eq!((said.as_str(), keeper.offsets()), (wrong, vec![0]));
+    }
+
+    /// A session's end keeps what was read: the next one asks its own controller for the rest.
+    /// That one may not have the upload yet: only in the session a read began in is that the end.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_goes_on_in_the_next_session() {
+        let absent = Play::Refused(tonic::Code::FailedPrecondition);
+        let staging = tempfile::NamedTempFile::new().unwrap();
+        let images = kept(1);
+        let mut imp = Importer::new(FakeImageTool::default());
+        let first = Keeper::new(&[Play::Cut(1508)], Play::Hangs);
+        pass(&mut imp, &mut near(first.clone()), &images, staging.path()).await;
+        first.reaches(2).await;
+        imp.stop_all().await;
+
+        let second = Keeper::new(&[absent, Play::Cut(1008), absent], Play::Rest);
+        let mut client = near(second.clone());
+        pass(&mut imp, &mut client, &images, staging.path()).await;
+        ends(&imp, &images[0]).await;
+        pass(&mut imp, &mut client, &images, staging.path()).await;
+        assert_eq!(second.last_said().unwrap(), READ);
+        assert_eq!(first.offsets(), [0, 1000]);
+        assert_eq!(second.offsets(), [1000, 1000, 2000, 2000]);
+        assert!(std::fs::read(staging.path()).unwrap()[..content().len()] == content());
+
+        let keeper = Keeper::new(&[], absent);
+        let (said, _, _) = imported(&keeper).await;
+        let failed = "the upload could not be read";
+        assert_eq!((said.as_str(), keeper.offsets()), (failed, vec![0]));
+    }
+
+    /// A session that ends once the upload is whole, before the step's result: it is not read again.
+    #[tokio::test(start_paused = true)]
+    async fn an_upload_read_whole_is_not_read_again_in_the_next_session() {
+        let staging = tempfile::NamedTempFile::new().unwrap();
+        let images = kept(1);
+        let mut imp = Importer::new(FakeImageTool::default());
+        let first = Keeper::new(&[], Play::Rest);
+        pass(&mut imp, &mut near(first.clone()), &images, staging.path()).await;
+        ends(&imp, &images[0]).await;
+        imp.stop_all().await;
+
+        let second = Keeper::new(&[], Play::Hangs);
+        let mut client = near(second.clone());
+        pass(&mut imp, &mut client, &images, staging.path()).await;
+        ends(&imp, &images[0]).await;
+        pass(&mut imp, &mut client, &images, staging.path()).await;
+        assert_eq!(second.offsets(), Vec::<u64>::new());
+        assert_eq!(second.last_said().unwrap(), READ);
+    }
+
+    /// Another volume, checksum or length is another read.
+    #[test]
+    fn a_read_of_something_else_begins_at_the_start() {
+        let mut imp = Importer::new(FakeImageTool::default());
+        let (uid, a) = (Uuid::from_u128(1), Checksum::Sha256("ab".repeat(32)));
+        let b = Checksum::Sha256("cd".repeat(32));
+        let mut read = |to: &str, c: &Checksum, length| {
+            let u = imp.upload(uid, Path::new(to), c, length);
+            std::mem::replace(&mut locked(&u).got, 7)
+        };
+        assert_eq!([read("/v1", &a, 9), read("/v1", &a, 9)], [0, 7]);
+        assert_eq!([read("/v2", &a, 9), read("/v2", &b, 9)], [0, 0]);
+        assert_eq!([read("/v2", &b, 8), read("/v2", &b, 8)], [0, 7]);
+    }
+
+    /// What will not be otherwise later ends the import at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_refused_for_good_is_not_asked_again() {
+        use tonic::Code;
+        for code in [
+            Code::PermissionDenied,
+            Code::InvalidArgument,
+            Code::NotFound,
+            Code::Unauthenticated,
+            Code::Unimplemented,
+        ] {
+            let keeper = Keeper::new(&[Play::Cut(1508)], Play::Refused(code));
+            let (said, _, _) = imported(&keeper).await;
+            assert_eq!(said, "the upload could not be read", "{code:?}");
+            assert_eq!(keeper.offsets(), [0, 1000], "{code:?}");
+        }
+    }
+
+    /// A controller that fails for ever ends the import after [`UPLOAD_QUIET`] without a new byte,
+    /// with the last cause in words of the agent's own; a read that never ends, after
+    /// [`UPLOAD_WITHIN`].
+    #[tokio::test(start_paused = true)]
+    async fn a_read_that_never_succeeds_ends() {
+        use tonic::Code;
+        for (code, why) in [
+            (Code::Internal, "the controller could not read it"),
+            (
+                Code::DeadlineExceeded,
+                "the controller did not answer in time",
+            ),
+            (
+                Code::ResourceExhausted,
+                "the controller has too many uploads to read",
+            ),
+            (Code::Unavailable, "the controller's answer was cut"),
+        ] {
+            let keeper = Keeper::new(&[Play::Cut(1508)], Play::Refused(code));
+            let (said, took, _) = imported(&keeper).await;
+            let bound = "the upload could not be read: nothing new came for 30 minutes; at last: ";
+            assert_eq!(said, format!("{bound}{why}"));
+            let early = UPLOAD_QUIET - 2 * UPLOAD_AGAIN.1;
+            assert!(
+                took > early && took < UPLOAD_QUIET + UPLOAD_AGAIN.1,
+                "{took:?}"
+            );
+            // Not in step, and not all the time.
+            let tries = keeper.offsets().len();
+            assert!((30..=65).contains(&tries), "{tries}");
+        }
+        let keeper = Keeper::new(&[], Play::Slow);
+        let (said, took, _) = imported(&keeper).await;
+        assert!(
+            said.starts_with("the upload could not be read: not whole after 24 hours; at last: "),
+            "{said}"
+        );
+        let late = UPLOAD_WITHIN + UPLOAD_AGAIN.1;
+        assert!(took >= UPLOAD_WITHIN && took < late, "{took:?}");
+    }
+
+    /// While a read waits to be asked again, another image has its turn, and its own progress says
+    /// why it waits.
+    #[tokio::test(start_paused = true)]
+    async fn a_read_that_waits_to_ask_again_gives_its_turn_on() {
+        let keeper = Keeper::new(&[Play::Refused(tonic::Code::ResourceExhausted)], Play::Rest);
+        let staging = tempfile::NamedTempFile::new().unwrap();
+        let images = kept(2);
+        let mut client = near(keeper.clone());
+        let mut imp = Importer::new(FakeImageTool::default());
+        pass(&mut imp, &mut client, &images, staging.path()).await;
+        keeper.reaches(2).await;
+        let first = imp.tasks.get_mut(&images[0].metadata.uid).unwrap();
+        first.reported = first.reported.checked_sub(PROGRESS_EVERY).unwrap();
+        pass(&mut imp, &mut client, &images[..1], staging.path()).await;
+        let why = "waiting to read its upload again: the controller has too many uploads to read";
+        assert_eq!(keeper.last_said().unwrap(), why);
+        ends(&imp, &images[0]).await;
+        let asked: Vec<_> = keeper.asked.lock().unwrap().clone();
+        let names: Vec<_> = asked.iter().map(|a| a.0.as_str()).collect();
+        assert_eq!(names, ["i0", "i1", "i0"]);
     }
 
     #[test]

@@ -106,6 +106,7 @@ impl From<DialError> for FetchError {
     }
 }
 
+#[derive(Clone)]
 pub(crate) enum Hasher {
     Sha256(sha2::Sha256),
     Sha512(sha2::Sha512),

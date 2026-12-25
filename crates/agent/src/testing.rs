@@ -59,6 +59,41 @@ where
     ControlClient::new(channel)
 }
 
+/// [`served`] without a socket, so that a paused clock moves on only when nothing is to be done.
+pub(crate) fn near<S>(service: S) -> ControlClient<Channel>
+where
+    S: tower::Service<
+            HttpRequest,
+            Response = tonic::codegen::http::Response<tonic::body::Body>,
+            Error = std::convert::Infallible,
+            Future: Send,
+        > + tonic::server::NamedService
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+{
+    let (conns, incoming) = tokio::sync::mpsc::channel(4);
+    tokio::spawn(
+        tonic::transport::Server::builder()
+            .max_concurrent_streams(32)
+            .add_service(service)
+            .serve_with_incoming(tokio_stream::wrappers::ReceiverStream::new(incoming)),
+    );
+    let connector = tower::service_fn(move |_: tonic::transport::Uri| {
+        let conns = conns.clone();
+        async move {
+            let (ours, theirs) = tokio::io::duplex(1 << 16);
+            let taken = conns.send(Ok::<_, std::io::Error>(theirs)).await;
+            taken.map_err(|_| std::io::Error::other("no controller"))?;
+            Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(ours))
+        }
+    });
+    let channel = tonic::transport::Endpoint::from_static("http://controller.test")
+        .connect_with_connector_lazy(connector);
+    ControlClient::new(channel)
+}
+
 /// Whether a heartbeat on the connection of `client` is answered within 5 s: `ABORTED`, as a played
 /// service answers what it does not know.
 pub(crate) async fn beats(client: &ControlClient<Channel>) -> bool {
