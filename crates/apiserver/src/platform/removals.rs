@@ -602,6 +602,8 @@ mod tests {
     use serde::de::DeserializeOwned;
     use serde_json::json;
 
+    use torngat_api::node::MemberKind;
+
     use super::*;
     use crate::testing::{operator, person, principal};
 
@@ -754,7 +756,7 @@ mod tests {
         assert_eq!(read().await, Removal::open(1, requested));
 
         let b = sent(json!({"member": 1}));
-        let told = forget(&st, "n1", operator(7, "ann"), b).await;
+        let told = forget(&st, "n1", &ann(), b).await;
         assert!(matches!(told, Err(ApiError::AdminKeyOnly)), "{told:?}");
         store.shutdown().await.unwrap();
     }
