@@ -12,11 +12,15 @@
 //!
 //! Cut anywhere, it is finished by the next run: what is left is removed, and the directory is
 //! synced again whether or not anything was left.
+//!
+//! And `torngatd tenant-wipe` (#571), the same of the customers' program's directory
+//! ([`crate::tenant`]), which keeps the same two parts: run after it, in the same places and on the
+//! same terms, by `torngat-controller-tenant-wipe.service` as that program's user.
 
 use std::path::{Path, PathBuf};
 
 use crate::Res;
-use crate::seam_sockets::SERVING_USER;
+use crate::seam_sockets::{SERVING_USER, TENANT_USER};
 use crate::serve::{BUSY, TLS_DIR, UPLOADS_DIR};
 
 /// `torngatd serve-wipe` on the serving program's directory `data`. Refused as busy
@@ -25,12 +29,24 @@ pub(crate) fn wipe(data: &Path) -> Res<()> {
     // As the serving program does, first of all.
     crate::program::not_dumpable("serving")?;
     crate::program::never_root(rustix::process::geteuid(), "serving", SERVING_USER)?;
+    empty_held(data, BUSY)
+}
+
+/// `torngatd tenant-wipe` on the customers' program's directory `data`, as [`wipe`].
+pub(crate) fn wipe_tenant(data: &Path) -> Res<()> {
+    crate::program::not_dumpable("customers'")?;
+    crate::program::never_root(rustix::process::geteuid(), "customers'", TENANT_USER)?;
+    empty_held(data, crate::tenant::BUSY)
+}
+
+/// Empties `data` while no program holds it, or refuses with `busy`.
+fn empty_held(data: &Path, busy: &'static str) -> Res<()> {
     crate::private_dir(data)?;
-    let _held = crate::hold(data, BUSY)?;
+    let _held = crate::hold(data, busy)?;
     empty(data, || std::fs::File::open(data)?.sync_all())
 }
 
-/// The two parts of the serving program's directory `data`, the keys first.
+/// The two parts of a program's directory `data`, the keys first.
 fn parts(data: &Path) -> [PathBuf; 2] {
     [TLS_DIR, UPLOADS_DIR].map(|d| data.join(d))
 }
@@ -53,4 +69,4 @@ fn empty(data: &Path, mut sync: impl FnMut() -> std::io::Result<()>) -> Res<()> 
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

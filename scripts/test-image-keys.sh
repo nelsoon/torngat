@@ -375,6 +375,7 @@ ok 'build order, --zfs: certificates and every directory up to / checked first' 
 
 # check-usr.sh on a made-up /usr: the switch, with the drop-in's own text from build.sh.
 usr=$tmp/usr initrd=$tmp/initrd
+sysusers_d=$usr/lib/systemd/system/systemd-sysusers.service.d
 wdt=$initrd/usr/lib/modules/6.12.0-1-amd64/kernel/drivers/watchdog
 usr_tree() {
   local m
@@ -400,6 +401,10 @@ usr_tree() {
     'KERNEL=="tpmrm[0-9]*", TAG+="systemd", MODE="0660", OWNER="tss", GROUP="tss"' \
     >"$usr/lib/udev/rules.d/60-tpm-udev.rules"
   printf 'root:x:0:\ntss:x:101:\n' >"$usr/lib/torngat/root/etc/group"
+  # systemd-sysusers as Debian wants it, with the image's own drop-in (#571).
+  mkdir -p "$usr/lib/systemd/system/sysinit.target.wants" "$sysusers_d"
+  ln -s ../systemd-sysusers.service "$usr/lib/systemd/system/sysinit.target.wants/"
+  cp image/mkosi.extra/usr/lib/systemd/system/systemd-sysusers.service.d/10-torngat.conf "$sysusers_d/"
   # AppArmor (#144 step 1, S1-9b): the image's masks of Debian's unit, in /usr and in the root's
   # template; the library and the parser (stand-ins, where Debian puts them); the image's own
   # loader and root device units, their scripts and the parser's configuration.
@@ -490,6 +495,19 @@ usr_tree; sed -i '/tpmrm/s/MODE="0660"/MODE="0600"/' "$usr/lib/udev/rules.d/60-t
 usr_check fail 'usr check, /dev/tpmrm0 mode 0600 (no group access): refused' release
 usr_tree; sed -i '/^tss:/d' "$usr/lib/torngat/root/etc/group"
 usr_check fail 'usr check, no group tss in the root'"'"'s template: refused' release
+usr_tree; rm "$usr/lib/systemd/system/sysinit.target.wants/systemd-sysusers.service"
+usr_check fail 'usr check, systemd-sysusers not wanted at boot: refused' release
+usr_tree; rm -r "$sysusers_d"
+usr_check fail 'usr check, systemd-sysusers with its condition on the time of /usr: refused' release
+usr_tree; echo 'ConditionFirstBoot=yes' >>"$sysusers_d/10-torngat.conf"
+usr_check fail 'usr check, systemd-sysusers under another condition: refused' release
+usr_tree; printf '[Unit]\nConditionNeedsUpdate=/etc\n' >"$sysusers_d/20-more.conf"
+usr_check fail 'usr check, systemd-sysusers with a second drop-in: refused' release
+usr_tree; ln -s /dev/null "$usr/lib/torngat/root/etc/systemd/system/systemd-sysusers.service"
+usr_check fail 'usr check, systemd-sysusers masked in the root'"'"'s template: refused' release
+usr_tree; mkdir "$usr/lib/torngat/root/etc/systemd/system/systemd-sysusers.service.d"
+printf '[Unit]\nConditionNeedsUpdate=/etc\n' >"$usr/lib/torngat/root/etc/systemd/system/systemd-sysusers.service.d/more.conf"
+usr_check fail 'usr check, systemd-sysusers with a drop-in in the root'"'"'s template: refused' release
 for m in iTCO_wdt sp5100_tco wdat_wdt i6300esb; do
   usr_tree; rm "$wdt/$m.ko.xz"
   usr_check fail "usr check, no $m driver in the initrd: refused" release
@@ -1274,9 +1292,10 @@ if command -v apparmor_parser >/dev/null && [ -f "$shipped/torngat-agent" ]; the
   profiles_check fail 'profile, a rule file missing: refused' "$pd"
   # Q222 a: profiles without one of the denials of the password hashes (with their backups), the
   # old passwords or the SSH host keys are refused, and so is the narrower rule of before. So are
-  # profiles without the denial of the directory of either of the controller's programs (#144).
+  # profiles without the denial of the directory of any of the controller's programs (#144, #571).
   for want in 'deny /var/lib/torngat-controller{,/**} rwklmx,' \
     'deny /var/lib/torngat-controller-serve{,/**} rwklmx,' \
+    'deny /var/lib/torngat-controller-tenant{,/**} rwklmx,' \
     'deny /etc/{shadow,gshadow}* rwklmx,' 'deny /etc/nshadow rwklmx,' \
     'deny /etc/security/opasswd* rwklmx,' 'deny /etc/ssh/ssh_host_* rwklmx,'; do
     ok "profile, rules/base has: $want" grep -qxF -- "$want" "$shipped/rules/base"

@@ -12,7 +12,7 @@
 //! until then; a read stops.
 //!
 //! A server serves one caller, the one of the handle it is given: the serving program's, a side's
-//! of the API (#571: [`TENANT_CALLS`], [`PLATFORM_CALLS`]; no socket is theirs yet) or, since
+//! of the API (#571: [`TENANT_CALLS`], [`PLATFORM_CALLS`]; the second has no socket yet) or, since
 //! S2-5d-3, the scheduling program's, with its own list of calls ([`SCHEDULING_CALLS`]: the store's
 //! shared calls and its four of its own) and its own bounds ([`crate::bounds::Bounds::of`]). The
 //! fence of its barriers and pinned writes is the handle's, as every rule.

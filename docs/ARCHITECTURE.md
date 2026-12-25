@@ -427,15 +427,15 @@ Only the API writes a type's record; the controller's passes read it, whether it
   `Register` as a malformed node status. A restore or a recovery drops it. The node is told a
   removal forced only from the leader's stored start of its force (below, RR-6).
 - A controller stops (SIGINT or SIGTERM) in this order: its scheduling program, which ends at once,
-  within its unit's 10 s (#144 S2-8c); its serving program (S2-6e), whose API listeners and
+  within its unit's 10 s (#144 S2-8c), and beside it the customers' program (#571), within its unit's 8 s; its serving program (S2-6e), whose API listeners and
   control and join endpoints stop together (`Stop`: listening sockets closed at once, requests and
   calls in progress given `STOP_GRACE`, 1 s; connections accepted or queued before the socket closed
   are served in it too, their handshake given `STOP_HANDSHAKES`, 500 ms, and an API connection's first
   request `STOP_FIRST_REQUEST`, 250 ms: `tls::incoming_diverted`), within 5 s and its unit's 8 s
-  (systemd stops both first and in this order, by their units' `After=`); then the controller
-  program: the seam's two servers (their calls and running writes given `CALL_WITHIN`, 30 s; a
+  (systemd stops these first and in this order, by their units' `After=`); then the controller
+  program: the seam's servers (their calls and running writes given `CALL_WITHIN`, 30 s; a
   connection with no running call is cut after 1 s), then the peer listener and the store, within
-  `STOP_LIMIT` (112 s; the agent's stop, which waits for the three programs, has the same one) or
+  `STOP_LIMIT` (112 s; the agent's stop, which waits for all of them, has the same one) or
   until a second signal. The bounded parts are the scheduling unit's 10 s, the serving unit's 8 s, that
   second, that grace and the store's two waits (30 s each), 109 s (109.3 s measured)
   (`the_stop_fits_in_the_units_stop_timeout`); the peer listener's graceful close and Raft's stop
@@ -1699,7 +1699,8 @@ Binding the keys to the controller program through the TPM is issue 223.
 
 ### The controller's three programs (step 2)
 
-**Status: the three programs run; the rest of step 2 is being built.** A member node runs
+**Status: the three programs run, and a fourth, the customers' (#571), which serves nothing yet ([below](#the-customers-program));
+the rest of step 2 is being built.** A member node runs
 `torngatd controller` (the store and the keys), since S2-6e `torngatd serve` (the API's listeners,
 the control and join endpoints, the node index), and since S2-8c `torngatd schedule` (the leader's
 passes). Since S2-2 the serving code (the API, the control service, the
@@ -1731,7 +1732,9 @@ the customers' (`Caller::Tenant`) and the operators' (`Caller::Platform`), each 
 of keys to read, to write and to delete only, its own calls (`TENANT_CALLS`, `PLATFORM_CALLS`), its
 own bounds and the one server certificate it may ask for. The customers' puts an organization's
 state key again as it is and changes it in no other way, and the operators' a project's, beside a
-freeze of it (`organization_state.rs`). Nothing connects as either yet: both sides run in the serving program, on its handle. The API's tests give each side's routes that
+freeze of it (`organization_state.rs`). The customers' program connects as the first and asks
+nothing yet ([below](#the-customers-program)); both sides run in the serving program, on its
+handle. The API's tests give each side's routes that
 side's handle, so a route that needs a key off its side's list fails there; two do and are refused,
 an instance's console and its console output, which read the node's record (the node-facing side
 will). Since S2-4b
@@ -1758,9 +1761,10 @@ controller program's own (`own_certs::OwnNode::run`, at start and hourly:
 
 **The three programs, since S2-8c.** The controller program's part (`start_keys_side`, then
 `KeysSide::run`): the store's checks, the platform key, the `Controller`, the serving socket's
-handle, `OwnNode` and its first re-signing; then the seam's two servers (`KeysSide::seam`: on the
+handle, `OwnNode` and its first re-signing; then the seam's three servers (`KeysSide::seam`: on the
 serving socket the controller's own handle, with its operations that sign, `Volume.Key`, this node
-and the backup; on the scheduling socket the scheduling code's handle; one run of the program) and
+and the backup; on the scheduling socket the scheduling code's handle; on the customers' the first
+of these under that caller's lists, without `Volume.Key` and the backup (#571); one run of the program) and
 their sockets, so there is none while a start waits on the cluster; then its tasks (`OwnNode::run`,
 the protocol's level, the membership reconciler, the controller's own loop), which run whether the
 serving program does or not, and `follow_serving`: the desk of the keys a leader needs is open, and
@@ -1801,7 +1805,8 @@ It never runs as root, and has no directory, no key, no listener and no network 
 `the_scheduling_unit_has_no_network_no_state_and_no_capability`). On SIGTERM it ends at once.
 
 On a node the sockets are `/run/torngat-controller/serve/seam.sock` and
-`/run/torngat-controller/schedule/seam.sock`, in directories three root steps of the controller
+`/run/torngat-controller/schedule/seam.sock` (and since #571 `/run/torngat-controller/tenant/seam.sock`,
+[below](#the-customers-program)), in directories the root steps of the controller
 program's unit make (below), for the users `torngat-serving` and `torngat-scheduling`; in the test form (`--seam-dir`, which
 the agent's child form passes) in directories the program makes itself, for its own user. The seam
 stops before the peer listener and the store (`the_seam_stops_before_the_peer_listener_and_the_store`).
@@ -1835,20 +1840,22 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   program, over gRPC on a Unix socket of their own, the version of the three matched exactly
   (Q288 a). The controller program binds each socket itself, in a directory a root step of its
   unit makes with that client's group (directory 2750, socket 0660; Q410 b), knows its caller by
-  the socket and checks the kernel's credentials. Since S2-6d the unit's three root steps
+  the socket and checks the kernel's credentials. Since S2-6d the unit's root steps
   (`ExecStartPre=+/usr/bin/install -d`) make `/run/torngat-controller` (root, 0755), then in it
   `serve` (`torngat-controller`, group `torngat-serving`, 2750) and `schedule` (the same with the
-  group `torngat-scheduling` since S2-8c); with the parent root's, a link put
+  group `torngat-scheduling` since S2-8c), and since #571 `tenant` (group `torngat-tenant`; this step
+  alone may fail); with the parent root's, a link put
   where a step works (GNU `install -d` follows it and changes its target) can only be root's.
-  `/run` is read-only to the program (`ReadOnlyPaths=/run`) but for those two directories
+  `/run` is read-only to the program (`ReadOnlyPaths=/run`) but for those directories
   (`ReadWritePaths=`, each marked `-`: systemd sets up the namespace for the root steps too, before
   they made them). The program checks each directory's group against that of its client's user
-  in `/etc/passwd`, and admits that user only. Both users are in the base image's `sysusers.d`
+  in `/etc/passwd`, and admits that user only. The users are in the base image's `sysusers.d`
   (`the_seam_s_directories_are_made_by_root_in_a_directory_of_root_s`).
-  The controller's unit wants the other two programs' units (`Wants=`, not `Requires=`: one that
+  The controller's unit wants the other programs' units (`Wants=`, not `Requires=`: one that
   cannot start does not keep the store from starting), and nothing else starts them
   (`only_the_controller_program_s_unit_starts_the_serving_program`,
-  `only_the_controller_program_s_unit_starts_the_scheduling_program`). The scheduling program's unit
+  `only_the_controller_program_s_unit_starts_the_scheduling_program`,
+  `only_the_controller_program_s_unit_starts_the_customers_program`). The scheduling program's unit
   is the serving program's line by line but for its network and its directory, which it lacks, and
   the host's shared memory and message queues, which it does not see (`PrivateIPC=yes`); it
   is ordered after the serving program's, so that it stops first. The serving program's unit
@@ -2342,6 +2349,33 @@ no pass module names the platform key, the CA, `torngat_pki`, `torngat_attest`,
 `torngat_boottrust` or the links to nodes (since S2-4b a test,
 `the_scheduling_side_names_no_key_no_ca_and_no_link`); and `crates/controller/src/node_refs.rs` is called
 by passes only, so it is the scheduling program's alone (the spec had it shared).
+
+#### The customers' program
+
+`torngatd tenant` (`crates/torngatd/src/tenant.rs`, #571), unit `torngat-controller-tenant.service`, user
+`torngat-tenant`, directory `/var/lib/torngat-controller-tenant`. The customers' API moves into it, so that what reads
+customers' requests holds no link to a node, no administrator's operation and no key but its own server's. **It
+serves nothing yet**: the customers' listeners, consoles and uploads are still the serving program's.
+
+- *Its socket* is `/run/torngat-controller/tenant/seam.sock`, bound by the controller program with the other two
+  once the controller's services run, under the customers' lists (`Seam::for_customers`: `Caller::Tenant`, without the
+  backup and `Volume.Key`). A member without the services has none, and the program waits for good.
+- *Its life* is one run of the controller program, as the scheduling program's: it opens nothing before the first
+  `Describe`, ends with a failure on a fault of its client, and its unit starts it again. Only the controller
+  program's unit starts it, and nothing waits for it.
+- *A host image without its user* (from before this release) keeps nothing else from running: the root step that makes its
+  socket directory may fail (`ExecStartPre=-+`), the controller program then binds no such socket and logs what to do,
+  and the customers' unit alone fails (217/USER), not tried again before the controller program's next start. The user
+  comes with the host image: `systemd-sysusers` adds it at the next boot to the node's own `/etc`, which an update keeps
+  (its drop-in in the image has it run at every boot, whatever the time of `/usr`).
+- *Its end*: the agent and `member reset` empty its directory last, by `torngat-controller-tenant-wipe.service`
+  (`torngatd tenant-wipe`); the membership is `cleared` only once all wipes exited 0. Where the directory was never made,
+  that wipe is not run.
+- *Its limits*: the first of the programs to be killed when memory is short (`OOMScoreAdjust=300`; the
+  scheduling program -500, the controller program -900, the serving program none while it holds customers' requests), a
+  `CPUWeight=` of 100, as the scheduling program (200 for the serving, 400 for the controller program), and 1,024 tasks. Its memory has no limit of its own yet.
+- *The operators' program* comes later; its user `torngat-platform` is in the base image already, so that it needs no
+  other host image.
 
 ### The requirement and the threats
 

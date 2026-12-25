@@ -26,6 +26,8 @@ pub(crate) const CONTROLLER_UNIT: &str = "torngat-controller.service";
 pub(crate) const WIPE_UNIT: &str = "torngat-controller-wipe.service";
 /// The unit that empties the serving program's directory after it (#144 S2-6f).
 pub(crate) const SERVE_WIPE_UNIT: &str = "torngat-controller-serve-wipe.service";
+/// The unit that empties the customers' program's directory after both (#571).
+pub(crate) const TENANT_WIPE_UNIT: &str = "torngat-controller-tenant-wipe.service";
 /// The controller program's user (and group).
 pub(crate) const CONTROLLER_USER: &str = "torngat-controller";
 
@@ -105,13 +107,15 @@ pub(crate) trait Program: Send + Sync {
 enum Wipes {
     Controller,
     Serving,
+    Tenant,
 }
 
 #[cfg(test)]
 pub(crate) type Pending<'a> = std::pin::Pin<Box<dyn Future<Output = Res<()>> + Send + 'a>>;
 
-/// The controller program, its serving program and its scheduling program as child processes
-/// (tests), as their units run them: started in that order and stopped in the reverse one. Each is
+/// The controller program, its serving program, its scheduling program and the customers' program
+/// as child processes (tests), as their units run them: started in that order and stopped in the
+/// reverse one. Each is
 /// started again after a failure while it is wanted, stopped with SIGTERM, and ends when the
 /// agent ends (its standard input, a pipe from the agent, closes: `--with-parent`).
 pub(crate) struct Child {
@@ -121,9 +125,10 @@ pub(crate) struct Child {
     controller: Process,
     serving: Process,
     scheduling: Process,
+    tenant: Process,
 }
 
-/// One of the three: its arguments and its process.
+/// One of the four: its arguments and its process.
 struct Process {
     exe: PathBuf,
     args: Vec<std::ffi::OsString>,
@@ -150,15 +155,25 @@ pub(crate) fn seam_dir(data: &Path) -> PathBuf {
 /// The serving program's directory in the child form, beside the controller program's `data`:
 /// its name with `-serve`, as on a node.
 pub(crate) fn serving_dir(data: &Path) -> PathBuf {
+    beside(data, "-serve")
+}
+
+/// The customers' program's directory, as [`serving_dir`]: with `-tenant`.
+pub(crate) fn tenant_dir(data: &Path) -> PathBuf {
+    beside(data, "-tenant")
+}
+
+fn beside(data: &Path, end: &str) -> PathBuf {
     let mut name = data.file_name().unwrap_or_default().to_os_string();
-    name.push("-serve");
+    name.push(end);
     data.with_file_name(name)
 }
 
 impl Child {
-    /// The three programs of `exe`: the controller program on `data` and the agent's `socket`, the
+    /// The four programs of `exe`: the controller program on `data` and the agent's `socket`, the
     /// serving program with `listeners`, of which the controller program is given `--control`, the
-    /// scheduling program with no more than where the others' sockets are.
+    /// scheduling program with no more than where the others' sockets are, and the customers'
+    /// program with its directory too.
     pub(crate) fn new(
         exe: PathBuf,
         data: PathBuf,
@@ -183,6 +198,8 @@ impl Child {
         }
         serving.extend(listeners);
         let scheduling = common("schedule");
+        let mut tenant = common("tenant");
+        tenant.extend(["--data".into(), tenant_dir(&data).into()]);
         let at = [
             "--data".into(),
             data.into(),
@@ -200,6 +217,7 @@ impl Child {
             controller: process(controller),
             serving: process(serving),
             scheduling: process(scheduling),
+            tenant: process(tenant),
             exe,
         }
     }
@@ -207,23 +225,29 @@ impl Child {
     async fn start(&self) -> Res<()> {
         self.controller.start().await?;
         self.serving.start().await?;
-        self.scheduling.start().await
+        self.scheduling.start().await?;
+        self.tenant.start().await
     }
 
     async fn stop(&self) -> Res<()> {
+        self.tenant.stop().await?;
         self.scheduling.stop().await?;
         self.serving.stop().await?;
         self.controller.stop().await
     }
 
-    /// `torngatd controller-wipe` or `torngatd serve-wipe`, waited for (it does not follow the
-    /// agent's end: short, and its standard input is closed at once).
+    /// `torngatd controller-wipe`, `serve-wipe` or `tenant-wipe`, waited for (it does not follow
+    /// the agent's end: short, and its standard input is closed at once).
     async fn wipe(&self, whose: Wipes) -> Res<()> {
         let (wipe, args) = match whose {
             Wipes::Controller => ("controller-wipe", self.at.to_vec()),
             Wipes::Serving => {
                 let data = serving_dir(Path::new(&self.at[1]));
                 ("serve-wipe", vec!["--data".into(), data.into()])
+            }
+            Wipes::Tenant => {
+                let data = tenant_dir(Path::new(&self.at[1]));
+                ("tenant-wipe", vec!["--data".into(), data.into()])
             }
         };
         let status = tokio::process::Command::new(&self.exe)
@@ -519,14 +543,29 @@ impl Supervisor {
     /// Empties what an ended membership left, and waits until it is done: the controller's
     /// directory, as the controller user (`torngatd controller-wipe`, which refuses without the
     /// program's own evidence that the membership ended), and only once that exited 0 the serving
-    /// program's, as its user (`torngatd serve-wipe`, #144 S2-6f). Done only when both exited 0; a
-    /// failure of either is the wipe's, tried again from the first.
+    /// program's, as its user (`torngatd serve-wipe`, #144 S2-6f), then the customers' program's,
+    /// as its own (`torngatd tenant-wipe`, #571). Done only when each exited 0; a failure of any is
+    /// the wipe's, tried again from the first.
     pub(crate) async fn wipe(&self) -> Res<()> {
         self.wipe_one(Wipes::Controller).await?;
-        self.wipe_one(Wipes::Serving).await
+        self.wipe_one(Wipes::Serving).await?;
+        // Where it never was, there is nothing to empty: a base image from before its user makes
+        // none, and its wipe, which runs as that user, would fail there for good.
+        if crate::may_exist(&self.tenant_dir()) {
+            self.wipe_one(Wipes::Tenant).await?;
+        }
+        Ok(())
     }
 
-    /// One of the two. A failure carries the wipe's exit status when it is known
+    /// The customers' program's directory.
+    fn tenant_dir(&self) -> PathBuf {
+        match self {
+            Self::Child(c) | Self::External(c) => tenant_dir(Path::new(&c.at[1])),
+            _ => crate::tenant::DATA.into(),
+        }
+    }
+
+    /// One of the three. A failure carries the wipe's exit status when it is known
     /// ([`WipeFailed`]): the unit's once it failed, or the child's.
     async fn wipe_one(&self, whose: Wipes) -> Res<()> {
         match self {
@@ -534,6 +573,7 @@ impl Supervisor {
                 let unit = match whose {
                     Wipes::Controller => WIPE_UNIT,
                     Wipes::Serving => SERVE_WIPE_UNIT,
+                    Wipes::Tenant => TENANT_WIPE_UNIT,
                 };
                 // The unit's status counts only for a run of this start (a failed unit keeps the
                 // status of its last run when a start does not run it).
@@ -553,7 +593,7 @@ impl Supervisor {
             Self::Test(p) => match whose {
                 Wipes::Controller => p.wipe().await,
                 // Its own tests run the child form.
-                Wipes::Serving => Ok(()),
+                Wipes::Serving | Wipes::Tenant => Ok(()),
             },
         }
     }
@@ -1306,6 +1346,7 @@ mod tests {
             controller: process(script),
             serving: process("exec sleep 60".into()),
             scheduling: process("exec sleep 60".into()),
+            tenant: process("exec sleep 60".into()),
         };
         let supervisor = Supervisor::Child(child);
         supervisor.start().await.unwrap();
@@ -1334,6 +1375,7 @@ mod tests {
     /// its own directory and the controller program's sockets; the controller program `--control`
     /// alone of them (where one that stood down points nodes to the leader), its directory and
     /// the agent's socket. #144 S2-8c: the scheduling program, neither listener nor directory.
+    /// #571: the customers' program, its directory alone.
     #[test]
     fn the_child_form_gives_each_program_its_flags() {
         let listeners = [
@@ -1389,6 +1431,17 @@ mod tests {
                 "--with-parent",
                 "--seam-dir",
                 "/x/a-controller.seam",
+            ]
+        );
+        assert_eq!(
+            child.tenant.args,
+            [
+                "tenant",
+                "--with-parent",
+                "--seam-dir",
+                "/x/a-controller.seam",
+                "--data",
+                "/x/a-controller-tenant",
             ]
         );
     }
@@ -2156,6 +2209,40 @@ mod tests {
         std::fs::remove_file(d.join("serve-wipe")).unwrap();
         supervisor.wipe().await.unwrap();
         assert_eq!(ran(), [controller_s, serving_s]);
+    }
+
+    /// #571: the customers' program's directory is wiped last, once the other two wipes exited 0,
+    /// and its failure fails the end of the membership: `clearing`, never `cleared`. Where there is
+    /// none, its wipe is not run (a base image without its user could not run it).
+    #[tokio::test]
+    async fn a_failed_wipe_of_any_program_s_directory_fails_the_leave() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        let cfg = marked(None, Some(4));
+        write(d, &cfg);
+        let supervisor = scripted_wipes(d);
+        let clearing = Clearing::new(d, &cfg, true, true);
+        let ran = || -> Vec<String> {
+            let text = std::fs::read_to_string(d.join("ran")).unwrap();
+            std::fs::remove_file(d.join("ran")).unwrap();
+            let command = |l: &str| l.split(' ').next().unwrap().to_owned();
+            text.lines().map(command).collect()
+        };
+        let all = ["controller-wipe", "serve-wipe", "tenant-wipe"];
+        std::fs::create_dir(d.join("c-tenant")).unwrap();
+        for (at, command) in all.iter().enumerate() {
+            std::fs::write(d.join(command), "1").unwrap();
+            wipe(&supervisor, &clearing).await.unwrap_err();
+            assert_eq!(clearing.reported(), report_of(4, Some("unknown")));
+            assert_eq!(ran(), all[..=at]);
+            std::fs::remove_file(d.join(command)).unwrap();
+        }
+        wipe(&supervisor, &clearing).await.unwrap();
+        assert_eq!(clearing.reported(), report_of(4, None));
+        assert_eq!(ran(), all);
+        std::fs::remove_dir(d.join("c-tenant")).unwrap();
+        supervisor.wipe().await.unwrap();
+        assert_eq!(ran(), all[..2]);
     }
 
     /// S6-N5 (#144 S2-6f, N6 of its spec): the membership is `cleared` only once both wipes

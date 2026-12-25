@@ -69,10 +69,14 @@ waiting_for() {
     # (and, below, without restarting). Restarted 2 s after any failure without a limit, it is
     # almost never `failed` when sampled. On a node without a section: not failed (it does not run).
     # With it, on every member, whether it runs the controller's services or not, its serving
-    # program (#144 S2-6) and its scheduling program (S2-8; without the services it waits for
-    # them, active), started again without a limit too.
+    # program (#144 S2-6), its scheduling program (S2-8) and the customers' program (#571; without
+    # the services both wait for them, active), started again without a limit too. The last is
+    # asked for only where the platform extension has it: this image is installed first, and
+    # torngatd of the extension before it goes on without that program.
     if grep -q '^  "member": {' /var/lib/torngat/node.json 2>/dev/null; then
-      for u in torngat-controller torngat-controller-serve torngat-controller-schedule; do
+      for u in torngat-controller torngat-controller-serve torngat-controller-schedule torngat-controller-tenant; do
+        [ "$u" != torngat-controller-tenant ] ||
+          [ "$(systemctl show -P LoadState "$u.service")" != not-found ] || continue
         systemctl -q is-active "$u.service" || { echo "$u to be active"; return; }
       done
     else
@@ -81,11 +85,11 @@ waiting_for() {
   fi
 }
 
-# The runs of the four simple services, which are active as soon as they started, even if they
+# The runs of the five simple services, which are active as soon as they started, even if they
 # fail right after: a restart of any gives another InvocationID (empty while not running).
 runs() {
   systemctl show -P InvocationID torngatd.service torngat-controller.service torngat-controller-serve.service \
-    torngat-controller-schedule.service |
+    torngat-controller-schedule.service torngat-controller-tenant.service |
     tr '\n' ' '
 }
 uptime_s() { cut -d. -f1 /proc/uptime; }

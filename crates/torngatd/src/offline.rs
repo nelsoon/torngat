@@ -66,6 +66,8 @@ pub(crate) const HALF_UNIT: &[&str] = &[
     "Group=torngat-controller",
     "StateDirectory=torngat-controller",
     "StateDirectoryMode=0700",
+    "OOMScoreAdjust=-900",
+    "CPUWeight=400",
     "LimitCORE=0",
     "LimitNOFILE=65536",
     "MemorySwapMax=0",
@@ -210,59 +212,114 @@ impl Launch {
         Ok(running)
     }
 
-    /// Empties the serving program's directory of the node whose state directory is `data`, once
-    /// the controller half emptied the controller's (`member reset`, #144 S2-6f): on a node by the
-    /// unit the agent starts too, which stops that program first and runs as its user. What was
-    /// there and is gone: nothing is run when [`serving_left`] finds nothing.
-    pub(crate) fn empty_serving(&self, data: &Path) -> Res<Vec<PathBuf>> {
-        let left = serving_left(data)?;
+    /// Empties the serving program's and the customers' program's directories of the node whose
+    /// state directory is `data`, once the controller half emptied the controller's (`member
+    /// reset`, #144 S2-6f, #571). What was there and is gone.
+    pub(crate) fn empty_programs(&self, data: &Path) -> Res<Vec<PathBuf>> {
+        let mut gone = self.empty_one(Keeps::Serving, data)?;
+        gone.extend(self.empty_one(Keeps::Tenant, data)?);
+        Ok(gone)
+    }
+
+    /// Empties the directory of `whose`: on a node by the unit the agent starts too, which stops
+    /// that program first and runs as its user. Nothing is run when nothing is left there.
+    fn empty_one(&self, whose: Keeps, data: &Path) -> Res<Vec<PathBuf>> {
+        let left = whose.left(data)?;
         if left.is_empty() {
             return Ok(left);
         }
         let mut c = match self {
             Self::Systemd => {
                 let mut c = std::process::Command::new("/usr/bin/systemctl");
-                c.args(["start", crate::agent_side::SERVE_WIPE_UNIT]);
+                c.args(["start", whose.unit()]);
                 c
             }
             Self::Child { exe, data } => {
                 let mut c = std::process::Command::new(exe);
-                c.args(["serve-wipe", "--data"])
-                    .arg(crate::agent_side::serving_dir(data));
+                c.args([whose.command(), "--data"]).arg(whose.dir(data));
                 c
             }
             #[cfg(test)]
             Self::Thread(_) => {
                 let cdata = crate::controller_dir(data)?;
-                crate::serve_wipe::wipe(&crate::agent_side::serving_dir(&cdata))?;
+                let dir = whose.dir(&cdata);
+                match whose {
+                    Keeps::Serving => crate::serve_wipe::wipe(&dir)?,
+                    Keeps::Tenant => crate::serve_wipe::wipe_tenant(&dir)?,
+                }
                 return Ok(left);
             }
         };
         let status = c.stdin(std::process::Stdio::null()).status()?;
         if !status.success() {
-            return Err(not_emptied(&status.to_string(), &serving_left(data)?).into());
+            return Err(not_emptied(whose, &status.to_string(), &whose.left(data)?).into());
         }
         Ok(left)
     }
 }
 
-/// What a membership left in the serving program's directory of the node whose state directory is
-/// `data` ([`crate::serve_wipe::left`]): looked at by name, nothing opened.
-pub(crate) fn serving_left(data: &Path) -> Res<Vec<PathBuf>> {
-    let cdata = crate::controller_dir(data)?;
-    Ok(crate::serve_wipe::left(&crate::agent_side::serving_dir(
-        &cdata,
-    )))
+/// The programs that keep a directory of their own beside the controller program's.
+#[derive(Clone, Copy)]
+enum Keeps {
+    Serving,
+    Tenant,
 }
 
-/// What a reset says when the serving program's wipe failed (`status`) with `left` there still. With
-/// nothing left the reset run again would find nothing to do: the wipe failed after its removals
-/// (its sync, say), and the agent's start has both wipes run again.
-fn not_emptied(status: &str, left: &[PathBuf]) -> String {
-    let unit = crate::agent_side::SERVE_WIPE_UNIT;
+impl Keeps {
+    /// As texts name it.
+    fn name(self) -> &'static str {
+        match self {
+            Self::Serving => "serving",
+            Self::Tenant => "customers'",
+        }
+    }
+
+    /// Its directory, beside the controller program's `data`.
+    fn dir(self, data: &Path) -> PathBuf {
+        match self {
+            Self::Serving => crate::agent_side::serving_dir(data),
+            Self::Tenant => crate::agent_side::tenant_dir(data),
+        }
+    }
+
+    /// The unit that empties it.
+    fn unit(self) -> &'static str {
+        match self {
+            Self::Serving => crate::agent_side::SERVE_WIPE_UNIT,
+            Self::Tenant => crate::agent_side::TENANT_WIPE_UNIT,
+        }
+    }
+
+    /// The command that unit runs.
+    fn command(self) -> &'static str {
+        match self {
+            Self::Serving => "serve-wipe",
+            Self::Tenant => "tenant-wipe",
+        }
+    }
+
+    /// What a membership left in its directory of the node whose state directory is `data`
+    /// ([`crate::serve_wipe::left`]): looked at by name, nothing opened.
+    fn left(self, data: &Path) -> Res<Vec<PathBuf>> {
+        let cdata = crate::controller_dir(data)?;
+        Ok(crate::serve_wipe::left(&self.dir(&cdata)))
+    }
+}
+
+/// Whether a membership left something in the directory of either program ([`Keeps`]) of the node
+/// whose state directory is `data`.
+pub(crate) fn programs_left(data: &Path) -> Res<bool> {
+    Ok(!Keeps::Serving.left(data)?.is_empty() || !Keeps::Tenant.left(data)?.is_empty())
+}
+
+/// What a reset says when the wipe of `whose` program's directory failed (`status`) with `left`
+/// there still. With nothing left the reset run again would find nothing to do: the wipe failed
+/// after its removals (its sync, say), and the agent's start has the wipes run again.
+fn not_emptied(whose: Keeps, status: &str, left: &[PathBuf]) -> String {
+    let (program, unit) = (whose.name(), whose.unit());
     if left.is_empty() {
         return format!(
-            "the wipe of the serving program's directory failed ({status}), but nothing is left \
+            "the wipe of the {program} program's directory failed ({status}), but nothing is left \
              there and the rest of the reset is done. `journalctl -u {unit}` says why it failed; \
              start the agent, which has the wipe run again: `systemctl unmask --runtime \
              torngatd`, then `systemctl start torngatd`"
@@ -270,7 +327,7 @@ fn not_emptied(status: &str, left: &[PathBuf]) -> String {
     }
     let left: Vec<_> = left.iter().map(|p| p.display().to_string()).collect();
     format!(
-        "the serving program's directory is not emptied ({status}): it still holds {}. Look at \
+        "the {program} program's directory is not emptied ({status}): it still holds {}. Look at \
          `journalctl -u {unit}`, then run `torngatd member reset` again",
         left.join(" and ")
     )
@@ -654,7 +711,11 @@ mod tests {
                     .iter()
                     .any(|k| l.starts_with(k))
             })
-            .filter(|l| !l.starts_with("ExecStartPre=+/usr/bin/install -d "))
+            .filter(|l| {
+                let step = l.strip_prefix("ExecStartPre=");
+                let step = step.map(|c| c.strip_prefix('-').unwrap_or(c));
+                !step.is_some_and(|c| c.starts_with("+/usr/bin/install -d "))
+            })
             .filter(|l| {
                 l.strip_prefix("ReadWritePaths=").is_none_or(|paths| {
                     paths.trim().is_empty()
@@ -771,10 +832,14 @@ mod tests {
     fn a_failed_serving_wipe_says_what_to_do_next() {
         let again = "run `torngatd member reset` again";
         let start = "`systemctl start torngatd`";
-        let left = not_emptied("exit status: 1", &["/s/tls".into(), "/s/uploads".into()]);
+        let left = not_emptied(
+            Keeps::Serving,
+            "exit status: 1",
+            &["/s/tls".into(), "/s/uploads".into()],
+        );
         assert!(left.contains("/s/tls and /s/uploads"), "{left}");
         assert!(left.contains(again) && !left.contains(start), "{left}");
-        let empty = not_emptied("exit status: 1", &[]);
+        let empty = not_emptied(Keeps::Serving, "exit status: 1", &[]);
         assert!(empty.contains("nothing is left there"), "{empty}");
         assert!(empty.contains(start) && !empty.contains(again), "{empty}");
         assert!(!empty.contains("still holds"), "{empty}");

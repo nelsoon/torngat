@@ -70,6 +70,7 @@ mod seam_sockets;
 mod serve;
 mod serve_wipe;
 mod standby_api;
+mod tenant;
 use node_key::{DEFAULT_TCTI, KeyConfig, TpmMode};
 
 /// Default ports: control (mTLS, agents), join (server-only TLS, enrollment) and, on the network
@@ -494,10 +495,11 @@ enum Cmd {
         /// Ends when its standard input closes (the agent that started it as a child is gone).
         #[arg(long, hide = true)]
         with_parent: bool,
-        /// Tests only: the seam's two socket directories are DIR/serve and DIR/schedule, made by
-        /// this program (mode 2750, its own group), and its sockets admit its own user. Without
-        /// it (a node): /run/torngat-controller/serve and /schedule, made by root steps of its
-        /// unit, for the users torngat-serving and torngat-scheduling.
+        /// Tests only: the seam's socket directories are DIR/serve, DIR/schedule and DIR/tenant,
+        /// made by this program (mode 2750, its own group), and its sockets admit its own user.
+        /// Without it (a node): /run/torngat-controller/serve, /schedule and /tenant, made by root
+        /// steps of its unit, for the users torngat-serving, torngat-scheduling and
+        /// torngat-tenant.
         #[arg(long, value_name = "DIR", hide = true)]
         seam_dir: Option<PathBuf>,
     },
@@ -555,6 +557,21 @@ enum Cmd {
         #[arg(long, value_name = "DIR", hide = true)]
         seam_dir: Option<PathBuf>,
     },
+    /// The customers' program (#571): the customers' API in a process of its own, on a controller.
+    /// It serves nothing yet: the serving program does. Run by `torngat-controller-tenant.service`
+    /// as the user torngat-tenant, never as root; it asks the controller program over its socket,
+    /// and opens nothing until that one answers.
+    Tenant {
+        /// Its state directory: its server key and certificate, image uploads.
+        #[arg(long, default_value = tenant::DATA)]
+        data: PathBuf,
+        /// Ends when its standard input closes (the agent that started it as a child is gone).
+        #[arg(long, hide = true)]
+        with_parent: bool,
+        /// Tests only: the controller program's --seam-dir, run by this program's own user.
+        #[arg(long, value_name = "DIR", hide = true)]
+        seam_dir: Option<PathBuf>,
+    },
     /// Empties what an ended membership left in the controller program's directory (its store,
     /// member directory and key, the keys a leader needs), once the agent says the node holds no
     /// membership, and only with the program's own evidence that it ended. Run by
@@ -572,6 +589,13 @@ enum Cmd {
     #[command(name = "serve-wipe", hide = true)]
     ServeWipe {
         #[arg(long, default_value = "/var/lib/torngat-controller-serve")]
+        data: PathBuf,
+    },
+    /// Empties what an ended membership left in the customers' program's directory, as `serve-wipe`
+    /// does the serving program's. Run by `torngat-controller-tenant-wipe.service`.
+    #[command(name = "tenant-wipe", hide = true)]
+    TenantWipe {
+        #[arg(long, default_value = tenant::DATA)]
         data: PathBuf,
     },
     /// The controller half of an offline command (#144 step 1, S1-7a): run by the command, as the
@@ -1735,13 +1759,15 @@ async fn run(
     // the socket the program asks on.
     let (stop_membership, membership_stopped) = tokio::sync::watch::channel(false);
     let (stop_serving, mut serving_stopped) = tokio::sync::watch::channel(false);
-    // Whether the controller's directory or the serving program's is there
-    // (`/var/lib/torngat-controller`, `/var/lib/torngat-controller-serve` beside
-    // `/var/lib/torngat`): a node that never was a member has neither, and the agent has none made
+    // Whether the controller's directory, the serving program's or the customers' program's is
+    // there (`/var/lib/torngat-controller`, and that with `-serve` and `-tenant`, beside
+    // `/var/lib/torngat`): a node that never was a member has none, and the agent has none made
     // for it (the wipes' units would make them). Their metadata alone: the agent opens nothing in
     // them.
     let cdata = controller_dir(&data)?;
-    let leftovers = may_exist(&cdata) || may_exist(&agent_side::serving_dir(&cdata));
+    let leftovers = may_exist(&cdata)
+        || may_exist(&agent_side::serving_dir(&cdata))
+        || may_exist(&agent_side::tenant_dir(&cdata));
     let supervised = supervisor(&data, socket, child)?;
     // What the node reports of its membership (`status.membership`), in its first registration
     // already; then as the membership loop changes it and wipes.
@@ -2756,7 +2782,7 @@ struct Services {
     /// What follows the serving program's word ([`follow_serving`]): it holds the desk of the
     /// keys open.
     follower: Task<()>,
-    /// The seam's two servers (#144 S2-6d), stopped before the peer listener and the store.
+    /// The seam's servers (#144 S2-6d), stopped before the peer listener and the store.
     seam: seam_sockets::SeamTasks,
 }
 
@@ -2776,12 +2802,14 @@ impl Services {
                 Err(format!("seam server (serving) stopped: {r:?}").into()),
             r = &mut self.seam.scheduling =>
                 Err(format!("seam server (scheduling) stopped: {r:?}").into()),
+            r = ended(&mut self.seam.tenant) =>
+                Err(format!("seam server (customers) stopped: {r:?}").into()),
             s = ending.any() => return s,
         };
         Stop::new(result, ending.stops)
     }
 
-    /// Closes the desk of the keys a leader needs, then the seam's two servers (with
+    /// Closes the desk of the keys a leader needs, then the seam's servers (with
     /// `CALL_WITHIN` for their calls, [`seam_sockets::SeamTasks::stop`]). The serving program's
     /// listeners closed before: its unit stops first.
     async fn stop(self) {
@@ -2790,6 +2818,14 @@ impl Services {
             let _ = self.follower.await;
         }
         self.seam.stop().await;
+    }
+}
+
+/// Once `server` ended; never without one.
+async fn ended(server: &mut Option<seam_sockets::Served>) -> impl std::fmt::Debug {
+    match server {
+        Some(s) => s.await,
+        None => std::future::pending().await,
     }
 }
 
@@ -2807,7 +2843,7 @@ pub(crate) fn roster_records(wired: &torngat_peer::Wired) -> torngat_members::le
 
 /// Starts what the controller program runs of a controller's services on the store `o` opened
 /// (#144 S2-6e): the keys' side ([`start_keys_side`]: the store's checks, the platform key, the
-/// controller, its node's certificate), then its two sockets, bound only once that passed (no
+/// controller, its node's certificate), then its sockets, bound only once that passed (no
 /// socket while a start waits), then its tasks ([`KeysSide::run`]) and the seam's servers. What
 /// clients and nodes reach is the serving program's ([`serve`]), which connects to the sockets.
 /// An error is why they could not start, and nothing is left running.
@@ -2835,19 +2871,21 @@ struct KeysSide {
     /// The re-signing of its node's certificate, with the CA and the store.
     own_node: own_certs::OwnNode,
     wired: Arc<torngat_peer::Wired>,
-    /// What the seam's two servers serve ([`KeysSide::seam`]).
+    /// What the seam's servers serve ([`KeysSide::seam`]).
     seam: SeamHandles,
 }
 
 /// What the controller program's seam servers serve (#144 S2-6d): on the serving socket, the
 /// controller's own handle (its operations that sign and `Volume.Key`, with one table of open TPM
 /// challenges) with this node and its backup; on the scheduling socket, the scheduling code's
-/// handle; and beside both, the peer transport's read index, the member records, the cluster's
-/// uid and the CA's certificate. The serving socket carries the boot proof's `relay`, the one
-/// the controller was given.
+/// handle; on the customers' program's, the first of these under that caller's lists, without the
+/// backup and `Volume.Key` ([`torngat_seam::Seam::for_customers`]); and beside each, the peer
+/// transport's read index, the member records, the cluster's uid and the CA's certificate. The
+/// serving socket carries the boot proof's `relay`, the one the controller was given.
 struct SeamHandles {
     serving: torngat_seam::Seam,
     scheduling: torngat_seam::Seam,
+    tenant: torngat_seam::Seam,
     source: Arc<dyn torngat_members::leader::ReadIndexed>,
     records: torngat_members::leader::Records,
     cluster: torngat_store::ClusterUid,
@@ -2925,6 +2963,7 @@ async fn start_keys_side(
             .clone()
             .with_node(node.clone())
             .with_backup_operations(backups),
+        tenant: ctl.seam.clone().with_node(node.clone()).for_customers(),
         scheduling: ctl.scheduling_seam(),
         source: Arc::new(torngat_peer::read::ReadIndexClient::new(
             wired.dialer.clone(),
@@ -3000,7 +3039,7 @@ impl KeysSide {
         }
     }
 
-    /// The seam's two servers, of this run of the controller program (`program`), each with its
+    /// The seam's servers, of this run of the controller program (`program`), each with its
     /// socket bound where `at` says ([`seam_sockets::SeamAt::bind`]): not served yet.
     fn seam(
         &self,
@@ -3020,10 +3059,12 @@ impl KeysSide {
         };
         let serving = server(&h.serving)?.with_relay(h.relay.clone());
         let scheduling = server(&h.scheduling)?;
+        let tenant = server(&h.tenant)?;
         let sockets = at.bind()?;
         Ok(seam_sockets::SeamServers {
             serving: (serving, sockets.serving),
             scheduling: (scheduling, sockets.scheduling),
+            tenant: sockets.tenant.map(|s| (tenant, s)),
         })
     }
 }
@@ -3612,6 +3653,19 @@ async fn main_async() -> Res<()> {
         }
         Cmd::ControllerWipe { data, socket } => program::wipe(data, socket).await,
         Cmd::ServeWipe { data } => serve_wipe::wipe(&data),
+        Cmd::Tenant {
+            data,
+            with_parent,
+            seam_dir,
+        } => {
+            tenant::tenant(tenant::Args {
+                data,
+                with_parent,
+                seam_dir,
+            })
+            .await
+        }
+        Cmd::TenantWipe { data } => serve_wipe::wipe_tenant(&data),
         Cmd::ControllerHalf { data } => offline::controller_half::main(data).await,
     }
 }
@@ -4604,7 +4658,24 @@ mod tests {
         ));
         let scheduling = scheduling.expect("an explicit TimeoutStopSec in seconds");
         assert_eq!(scheduling + serving + parts, Duration::from_secs(109));
-        // With room for systemd's own time around the two it kills (0.3 s measured).
+        // The customers' program's, stopped before both too, beside the scheduling program (#571):
+        // neither unit names the other, so neither stop waits and the longer of the two counts.
+        let units = [
+            include_str!(
+                "../../../image/sysext/tree/usr/lib/systemd/system/torngat-controller-tenant.service"
+            ),
+            include_str!(
+                "../../../image/sysext/tree/usr/lib/systemd/system/torngat-controller-schedule.service"
+            ),
+        ];
+        let tenant = timeout(units[0]).expect("an explicit TimeoutStopSec in seconds");
+        assert!(tenant <= scheduling, "{tenant:?}");
+        for (unit, other) in units.iter().zip(["schedule", "tenant"]) {
+            let named = format!("torngat-controller-{other}.service");
+            let names = |l: &str| !l.starts_with('#') && l.contains(&named);
+            assert!(!unit.lines().any(names), "{named}");
+        }
+        // With room for systemd's own time around the ones it kills (0.3 s measured).
         assert!(scheduling + serving + parts + Duration::from_secs(2) < STOP_LIMIT);
         for unit in [
             include_str!("../../../image/sysext/tree/usr/lib/systemd/system/torngatd.service"),
@@ -4629,7 +4700,7 @@ mod tests {
     /// the order parent first, with the owner, group and mode the program checks before it binds
     /// (`torngat_seam::server::DIRECTORY_MODE`) and where the program binds on a node
     /// ([`seam_sockets::SEAM_DIR`]); no other command of the unit runs with full privileges; the
-    /// sandbox lets it write in those two directories only; and the base image makes the users
+    /// sandbox lets it write in those three directories only; and the base image makes the users
     /// they name.
     #[test]
     fn the_seam_s_directories_are_made_by_root_in_a_directory_of_root_s() {
@@ -4670,6 +4741,9 @@ mod tests {
                 format!("+/usr/bin/install -d -m 0755 -o root -g root {dir}"),
                 child(seam_sockets::SERVE, "torngat-serving"),
                 child(seam_sockets::SCHEDULE, "torngat-scheduling"),
+                // `-`: on a base image from before that user this step fails, and the controller
+                // program starts without that socket.
+                format!("-{}", child(seam_sockets::TENANT, "torngat-tenant")),
             ],
             "the root steps"
         );
@@ -4684,13 +4758,14 @@ mod tests {
         assert_eq!(
             writable,
             [format!(
-                "-{dir}/{} -{dir}/{}",
+                "-{dir}/{} -{dir}/{} -{dir}/{}",
                 seam_sockets::SERVE,
-                seam_sockets::SCHEDULE
+                seam_sockets::SCHEDULE,
+                seam_sockets::TENANT
             )]
         );
         assert!(settings.contains(&"ProtectSystem=strict"));
-        // /run read-only but for those two: strict alone leaves it writable once a setting such as
+        // /run read-only but for those three: strict alone leaves it writable once a setting such as
         // ProtectProc= or ProtectControlGroups= mounts it again (measured on systemd 257).
         assert!(settings.contains(&"ReadOnlyPaths=/run"));
         assert!(settings.contains(&"User=torngat-controller"));
@@ -4699,6 +4774,7 @@ mod tests {
         for user in [
             "torngat-serving",
             "torngat-scheduling",
+            "torngat-tenant",
             "torngat-controller",
         ] {
             assert!(
@@ -5835,7 +5911,7 @@ mod tests {
         }
     }
 
-    /// #144 S2-6d (spec-144-s2-6 3.6): the controller program stops its seam's two servers before
+    /// #144 S2-6d (spec-144-s2-6 3.6): the controller program stops its seam's servers before
     /// its peer listener and its store (the store must
     /// outlive the servers, which let the writes in progress end), and a server that ends on its
     /// own ends the services as any other does. A scan of the source, so a signal: the servers'
@@ -5866,12 +5942,14 @@ mod tests {
         );
         assert!(serve.contains("r = &mut self.seam.serving =>"));
         assert!(serve.contains("r = &mut self.seam.scheduling =>"));
-        // The seam's stop sends it to both servers and waits for each.
+        assert!(serve.contains("r = ended(&mut self.seam.tenant) =>"));
+        // The seam's stop sends it to every server and waits for each.
         let text = std::fs::read_to_string(src.join("seam_sockets.rs")).unwrap();
         let tasks = item(code_of(&text), "\nimpl SeamTasks {");
         let at = |s: &str| tasks.find(s).expect(s);
         assert!(at("let _ = self.stop.send(true);") < at("let _ = server.await;"));
-        assert!(tasks.contains("for server in [self.serving, self.scheduling] {"));
+        assert!(tasks.contains("let servers = [self.serving, self.scheduling];"));
+        assert!(tasks.contains("for server in servers.into_iter().chain(self.tenant) {"));
     }
 
     /// #144 S2-6e: `init` and a `restore` make no server key and no server certificate: both write
@@ -6763,7 +6841,11 @@ mod tests {
         for _ in 0..2 {
             let (after, e) = attempt().await;
             assert_eq!(after, Some(AfterStart::Retry), "{e}");
-            for which in [seam_sockets::SERVE, seam_sockets::SCHEDULE] {
+            for which in [
+                seam_sockets::SERVE,
+                seam_sockets::SCHEDULE,
+                seam_sockets::TENANT,
+            ] {
                 let socket = seam_sockets::socket_in(&d.join("seam"), which);
                 assert!(!socket.exists(), "{which} bound while the start waits");
             }

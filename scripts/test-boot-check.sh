@@ -37,8 +37,9 @@ stray=$(grep -vE '^[[:space:]]*#' <<<"$moved" | grep -v "^uptime_s() " | grep -o
 report "" "$stray" "every path waiting_for looks at is moved under the test tree"
 say() { :; }
 eval "$moved"
-# Every unit active, or none, torngat-controller as CTL says, torngat-controller-serve as SERVE and
-# torngat-controller-schedule as SCHEDULE says (active, restarting: active with another run at each sample, inactive: no run); is-failed:
+# Every unit active, or none, torngat-controller as CTL says, torngat-controller-serve as SERVE,
+# torngat-controller-schedule as SCHEDULE and torngat-controller-tenant as TENANT (active, restarting:
+# active with another run at each sample, inactive: no run; TENANT=missing: no such unit); is-failed:
 # only torngat-controller, when FAILED=yes.
 systemctl() {
   case "$1 $2" in
@@ -48,15 +49,21 @@ systemctl() {
         torngat-controller.service) [ "${CTL:-active}" != inactive ] ;;
         torngat-controller-serve.service) [ "${SERVE:-active}" != inactive ] ;;
         torngat-controller-schedule.service) [ "${SCHEDULE:-active}" != inactive ] ;;
+        torngat-controller-tenant.service) [[ ${TENANT:-active} != @(inactive|missing) ]] ;;
         *) [ "${ACTIVE:-yes}" = yes ] ;;
       esac ;;
     "show -P")
       [ "$3" != MainPID ] || { [ "$4" = torngatd.service ] && echo 4242; return; }
+      if [ "$3 $4" = "LoadState torngat-controller-tenant.service" ]; then
+        if [ "${TENANT:-active}" = missing ]; then echo not-found; else echo loaded; fi
+        return
+      fi
       local u state
       for u in "${@:4}"; do
         state=${CTL:-active}
         [ "$u" != torngat-controller-serve.service ] || state=${SERVE:-active}
         [ "$u" != torngat-controller-schedule.service ] || state=${SCHEDULE:-active}
+        [ "$u" != torngat-controller-tenant.service ] || state=${TENANT:-active}
         case "$u $state" in
           "torngatd.service "*) echo agent-run ;;
           "torngat-controller.service active") echo ctl-run ;;
@@ -68,6 +75,9 @@ systemctl() {
           "torngat-controller-schedule.service active") echo schedule-run ;;
           "torngat-controller-schedule.service restarting") echo "schedule-run-$CLOCK" ;;
           "torngat-controller-schedule.service inactive") echo ;;
+          "torngat-controller-tenant.service active") echo tenant-run ;;
+          "torngat-controller-tenant.service restarting") echo "tenant-run-$CLOCK" ;;
+          "torngat-controller-tenant.service inactive" | "torngat-controller-tenant.service missing") echo ;;
           *) echo "unexpected unit $u" >&2; return 2 ;;
         esac
       done ;;
@@ -245,10 +255,22 @@ report "" "$(waiting_for)" "member, scheduling program active at the sample: not
 report 3 "$(waits)" "member, scheduling program active but restarting: never healthy"
 SCHEDULE=active
 report 0 "$(waits)" "member, the three programs stable for 30 s: healthy"
+# The customers' program too (#571), whichever kind of member it is.
+TENANT=inactive
+report "torngat-controller-tenant to be active" "$(waiting_for)" "member, customers' program not active: not healthy"
+report 3 "$(waits)" "member, customers' program not active: never healthy"
+TENANT=restarting
+report "" "$(waiting_for)" "member, customers' program active at the sample: nothing waited for"
+report 3 "$(waits)" "member, customers' program active but restarting: never healthy"
+# The platform extension from before that program: this image is installed first.
+TENANT=missing
+report 0 "$(waits)" "member, an extension without the customers' program: healthy"
+TENANT=active
+report 0 "$(waits)" "member, the four programs stable for 30 s: healthy"
 ACTIVE=no
 report 3 "$(waits)" "member, services down: never healthy"
-# A node without a section: no program of the three runs.
-reset; touch "$T/var/lib/torngat/node.json" "$T/run/torngat/ready"; CTL=inactive SERVE=inactive SCHEDULE=inactive
+# A node without a section: no program of the four runs.
+reset; touch "$T/var/lib/torngat/node.json" "$T/run/torngat/ready"; CTL=inactive SERVE=inactive SCHEDULE=inactive TENANT=inactive
 report "" "$(waiting_for)" "no section, controller program inactive: healthy"
 report 0 "$(waits)" "no section, controller program inactive for 30 s: healthy"
 

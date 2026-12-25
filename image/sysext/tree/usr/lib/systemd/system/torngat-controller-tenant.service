@@ -1,0 +1,80 @@
+[Unit]
+# The customers' API in a process of its own (#571): what reads customers' requests holds no link to
+# a node and no operation of an administrator. It serves nothing yet: the serving program does.
+# Started and stopped by systemd with the controller program (its unit's Wants= starts this one,
+# PartOf= below stops and restarts it): no [Install] section, nothing enables it, and the agent never
+# names it.
+Description=Torngat customers' program (serves nothing yet)
+Documentation=https://github.com/nelsoon/torngat
+# After=: started after the controller and the serving program, so stopped before them; at the same
+# time as the scheduling program, neither waiting for the other
+# (the_stop_fits_in_the_units_stop_timeout). No Requires= or BindsTo= (N11), and no PartOf= the
+# serving program.
+After=torngat-controller.service torngat-controller-serve.service network-online.target systemd-sysext.service
+PartOf=torngat-controller.service
+# It lives as long as one run of the controller program and ends with a failure when that run
+# does: started again every 2 s (RestartSec=), never given up on but without its user (below).
+StartLimitIntervalSec=0
+
+[Service]
+# Never root: the program refuses to start as root. The user is made by sysusers.d, in the host
+# image: on one from before it this unit alone fails (status 217/USER) and is not started again
+# (RestartPreventExitStatus= below) before the controller program's next start, so at the latest
+# when the node starts from the new image. The controller program's log says what to do.
+User=torngat-tenant
+Group=torngat-tenant
+# Its directory, its own: the customers' API's key and certificate (tls/) and image uploads
+# (uploads/), once it serves them.
+StateDirectory=torngat-controller-tenant
+StateDirectoryMode=0700
+ExecStart=/usr/bin/torngatd tenant
+Restart=on-failure
+RestartPreventExitStatus=217
+RestartSec=2s
+# Within the scheduling program's, beside which it stops.
+TimeoutStopSec=8s
+# The first of the controller's programs to be killed when the machine is short of memory: it is the
+# one whose load customers decide, and only this score decides that between units. Its share of the
+# processor and its number of tasks are bounded; its memory is not yet (#571: measured by a load run
+# before customers use it).
+OOMScoreAdjust=300
+CPUWeight=100
+TasksMax=1024
+LimitCORE=0
+# Open files (soft and hard), as the serving program's: for its listeners and connections to come.
+LimitNOFILE=65536
+MemorySwapMax=0
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=yes
+PrivateTmp=yes
+# No shared memory nor message queue of the host's: an IPC namespace of its own (System V, POSIX
+# queues), and /dev/shm and /dev/mqueue hidden below, which PrivateDevices= leaves the host's.
+PrivateIPC=yes
+ProtectSystem=strict
+# /run read-only. ProtectSystem=strict alone does not keep it so: ProtectProc=,
+# ProtectKernelTunables= or ProtectControlGroups= below each mount /run writable again
+# (systemd 257). Connecting to its socket needs no writable mount.
+ReadOnlyPaths=/run
+ProtectHome=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# None of it is this program's: the other programs' directories (the store, the cluster CA, the
+# platform key; the other server keys) and their socket directories, the agent's socket, the node's
+# own state, the instances', the boot partition. It asks the controller program over its own socket.
+InaccessiblePaths=-/var/lib/torngat-controller -/var/lib/torngat-controller-serve -/run/torngat-controller/serve -/run/torngat-controller/schedule -/run/torngat-controller/heard -/run/torngat -/var/lib/torngat -/var/lib/torngat-vm -/run/torngat-vm-control -/efi -/boot -/dev/shm -/dev/mqueue

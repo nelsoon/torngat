@@ -45,6 +45,8 @@ deny ptrace,
 deny /var/lib/torngat-controller{,/**} rwklmx,
 # Its serving program's (its servers' keys, the uploads).
 deny /var/lib/torngat-controller-serve{,/**} rwklmx,
+# The customers' program's (its server's key, the uploads).
+deny /var/lib/torngat-controller-tenant{,/**} rwklmx,
 # The node's password hashes with their backups (shadow-, .bak, ~ and the like), the file
 # chpasswd writes before its rename, the old passwords pam_pwhistory keeps, and the SSH host keys
 # (owner's decision Q222 a; /etc is readable otherwise). sysext/check-profiles.sh refuses profiles

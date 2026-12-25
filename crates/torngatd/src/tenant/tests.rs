@@ -1,0 +1,240 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::BTreeSet;
+
+use super::*;
+use crate::serve_wipe::tests::{settings, values, words};
+
+macro_rules! unit {
+    ($name:literal) => {
+        include_str!(concat!(
+            "../../../../image/sysext/tree/usr/lib/systemd/system/",
+            $name,
+            ".service"
+        ))
+    };
+}
+
+const UNIT: &str = unit!("torngat-controller-tenant");
+
+/// #571: the customers' program refuses to run as root, whatever starts it, before it opens
+/// anything, and makes itself not dumpable first; so does its wipe.
+#[test]
+fn the_customers_program_never_runs_as_root() {
+    let refused = |uid| crate::program::never_root(uid, "customers'", TENANT_USER);
+    let e = refused(rustix::process::Uid::ROOT).unwrap_err().to_string();
+    assert!(
+        e.contains("the customers' program never runs as root"),
+        "{e}"
+    );
+    assert!(e.contains("torngat-tenant"), "{e}");
+    // What each does first.
+    let dumpable = "crate::program::not_dumpable(\"customers'\")?;";
+    let root =
+        "crate::program::never_root(rustix::process::geteuid(), \"customers'\", TENANT_USER)";
+    let program = include_str!("../tenant.rs");
+    let wipe = include_str!("../serve_wipe.rs");
+    for (text, start, first) in [
+        (
+            program,
+            "pub(crate) async fn tenant(a: Args) -> Res<()>",
+            vec!["refuse_root()?;".into()],
+        ),
+        (
+            program,
+            "\nfn refuse_root() -> Res<()>",
+            vec![dumpable.to_owned(), root.to_owned()],
+        ),
+        (
+            wipe,
+            "pub(crate) fn wipe_tenant(data: &Path) -> Res<()>",
+            vec![dumpable.to_owned(), format!("{root}?;")],
+        ),
+    ] {
+        let body = text.split_once(start).expect(start).1.lines().skip(1);
+        let does: Vec<&str> = body.map(str::trim).take(first.len()).collect();
+        assert_eq!(does, first, "{start}");
+    }
+}
+
+/// #571: its unit runs it as its own user, with no capability, no root step, a directory of its own
+/// and none it may write in but that and its private `/tmp`; the other programs' directories and
+/// sockets, the agent's socket and the node's state are hidden from it, and its own from the other
+/// two client programs. Its sandbox is the serving program's, line by line, but for the socket
+/// directory that one binds in and what each hides. The base image makes its user, and the
+/// operators' program's.
+#[test]
+fn the_customers_unit_runs_it_as_its_own_user_with_its_own_directory_only() {
+    let serving = unit!("torngat-controller-serve");
+    assert!(
+        !UNIT.lines().any(|l| l == "[Install]"),
+        "enabled by nothing"
+    );
+    for (key, want) in [
+        ("User", TENANT_USER),
+        ("Group", TENANT_USER),
+        ("StateDirectory", DATA.strip_prefix("/var/lib/").unwrap()),
+        ("StateDirectoryMode", "0700"),
+        ("CapabilityBoundingSet", ""),
+        ("AmbientCapabilities", ""),
+        ("NoNewPrivileges", "yes"),
+        ("UMask", "0077"),
+        ("LimitCORE", "0"),
+        ("ProtectSystem", "strict"),
+        ("ReadOnlyPaths", "/run"),
+        ("PrivateIPC", "yes"),
+        ("ExecStart", "/usr/bin/torngatd tenant"),
+        // Restarted after each failure, never given up on, but while its user is missing: only a new
+        // host image, so a new start of the node, brings it.
+        ("RestartPreventExitStatus", "217"),
+        ("Restart", "on-failure"),
+        ("RestartSec", "2s"),
+        ("StartLimitIntervalSec", "0"),
+    ] {
+        assert_eq!(values(UNIT, key), [want], "{key}");
+    }
+    for (key, _) in settings(UNIT) {
+        let other = key.starts_with("Exec") && key != "ExecStart";
+        let widens = [
+            "ReadWritePaths",
+            "BindPaths",
+            "SupplementaryGroups",
+            "EnvironmentFile",
+        ];
+        assert!(!other && !widens.contains(&key), "{key}");
+    }
+    let its = words(UNIT, "InaccessiblePaths");
+    for p in [
+        "-/var/lib/torngat-controller",
+        "-/var/lib/torngat-controller-serve",
+        "-/run/torngat-controller/serve",
+        "-/run/torngat-controller/schedule",
+        "-/run/torngat-controller/heard",
+        "-/run/torngat",
+        "-/var/lib/torngat",
+    ] {
+        assert!(its.contains(p), "{p}");
+    }
+    let own = [
+        "-/var/lib/torngat-controller-tenant",
+        "-/run/torngat-controller/tenant",
+    ];
+    let hidden: BTreeSet<&str> = &words(serving, "InaccessiblePaths") - &BTreeSet::from(own);
+    assert!(hidden.is_subset(&its), "{hidden:?}");
+    for unit in [serving, unit!("torngat-controller-schedule")] {
+        for p in own {
+            assert!(words(unit, "InaccessiblePaths").contains(p), "{p}");
+        }
+    }
+    // From `UMask=` on, the sandbox.
+    let sandbox = |unit| -> Vec<(&str, &str)> {
+        let own = ["ReadWritePaths", "InaccessiblePaths"];
+        let from = settings(unit)
+            .into_iter()
+            .skip_while(|(k, _)| *k != "UMask");
+        from.filter(|(k, _)| !own.contains(k)).collect()
+    };
+    assert!(sandbox(UNIT).len() > 20);
+    assert_eq!(sandbox(UNIT), sandbox(serving));
+    let users = include_str!("../../../../image/mkosi.extra/usr/lib/sysusers.d/torngat.conf");
+    for user in [TENANT_USER, "torngat-platform"] {
+        let made = format!("u! {user} ");
+        assert!(users.lines().any(|l| l.starts_with(&made)), "{user}");
+    }
+}
+
+/// #571 (plan 8.3, 16): when the machine is short of memory only `OOMScoreAdjust=` decides between
+/// units, so the customers' program goes first and the controller program last. The serving program
+/// has no score of its own while customers' requests are held in it: what they make it hold must not
+/// outlive the instances or the agent. Of the processor the customers' program is given half of the
+/// serving program's share. Its memory is not bounded yet: it serves nobody.
+#[test]
+fn the_customers_unit_is_bounded_and_killed_first() {
+    let number = |unit, key| values(unit, key)[0].parse::<i32>().unwrap();
+    assert_eq!(values(UNIT, "TasksMax"), ["1024"]);
+    let others = [
+        unit!("torngat-controller"),
+        unit!("torngat-controller-serve"),
+        unit!("torngat-controller-schedule"),
+    ];
+    assert_eq!(number(UNIT, "CPUWeight"), 100);
+    assert_eq!(others.map(|u| number(u, "CPUWeight")), [400, 200, 100]);
+    assert_eq!(values(UNIT, "OOMScoreAdjust"), ["300"]);
+    let scores = others.map(|u| values(u, "OOMScoreAdjust"));
+    assert_eq!(scores, [vec!["-900"], vec![], vec!["-500"]]);
+    assert!(!UNIT.lines().any(|l| l.starts_with("Memory")
+        && !l.starts_with("MemorySwapMax=")
+        && !l.starts_with("MemoryDenyWriteExecute=")));
+}
+
+/// #571, S6-N5 of this program: its wipe's unit is the serving program's wipe's, line by line, but
+/// for the user, the directory, the command, what it stops and starts after, and what it hides: it
+/// hides what the program's unit does. It starts after the other two wipes.
+#[test]
+fn the_customers_wipe_s_unit_is_the_serving_one_s_for_its_own_user() {
+    let unit = unit!("torngat-controller-tenant-wipe");
+    let serving = unit!("torngat-controller-serve-wipe");
+    for (key, want) in [
+        ("User", TENANT_USER),
+        ("Group", TENANT_USER),
+        ("StateDirectory", "torngat-controller-tenant"),
+        ("ExecStart", "/usr/bin/torngatd tenant-wipe"),
+        ("AssertPathExists", "!/var/lib/torngat-controller/member"),
+    ] {
+        assert_eq!(values(unit, key), [want], "{key}");
+    }
+    let own = [
+        "Description",
+        "After",
+        "Conflicts",
+        "User",
+        "Group",
+        "StateDirectory",
+        "ExecStart",
+        "InaccessiblePaths",
+    ];
+    let rest = |unit| -> Vec<(&str, &str)> {
+        let all = settings(unit).into_iter();
+        all.filter(|(k, _)| !own.contains(k)).collect()
+    };
+    assert!(rest(unit).len() > 25);
+    assert_eq!(rest(unit), rest(serving));
+    assert_eq!(
+        words(unit, "InaccessiblePaths"),
+        words(UNIT, "InaccessiblePaths")
+    );
+    let stops = [
+        "torngat-controller-tenant.service",
+        "torngat-controller.service",
+    ];
+    assert_eq!(words(unit, "Conflicts"), BTreeSet::from(stops));
+    let after = words(unit, "After");
+    let wipes = [
+        "torngat-controller-wipe.service",
+        "torngat-controller-serve-wipe.service",
+    ];
+    assert!(
+        stops.iter().chain(&wipes).all(|u| after.contains(u)),
+        "{after:?}"
+    );
+}
+
+/// #571: the wipe leaves nothing of the program's key and uploads, and refuses as busy while a
+/// customers' program holds the directory, removing nothing.
+#[test]
+fn the_customers_wipe_empties_the_directory_only_while_no_one_holds_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("tenant");
+    for f in ["tls/api.key", "uploads/0b/part"] {
+        let p = data.join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, "x").unwrap();
+    }
+    let held = crate::hold(&data, BUSY).unwrap();
+    let e = crate::serve_wipe::wipe_tenant(&data).unwrap_err();
+    assert_eq!(crate::exit_status(&*e), crate::EXIT_BUSY, "{e}");
+    assert!(data.join("tls/api.key").exists() && data.join("uploads/0b/part").exists());
+    drop(held);
+    crate::serve_wipe::wipe_tenant(&data).unwrap();
+    assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
+}

@@ -581,7 +581,8 @@ fn no_tool_s_file_rules_name_the_system_manager_the_tpm_or_the_agent_s_state() {
     }
 }
 
-/// N9: the controller's directory, and its serving program's (#144 S2-6e), are denied in every
+/// N9: the controller's directory, its serving program's (#144 S2-6e) and the customers' program's
+/// (#571) are denied in every
 /// profile, whether they exist or not: the rules are in `rules/base`, which every profile includes
 /// (checked by the include test).
 #[test]
@@ -589,6 +590,7 @@ fn the_controller_s_directory_is_denied_in_every_profile() {
     for deny in [
         "deny /var/lib/torngat-controller{,/**} rwklmx,",
         "deny /var/lib/torngat-controller-serve{,/**} rwklmx,",
+        "deny /var/lib/torngat-controller-tenant{,/**} rwklmx,",
     ] {
         assert!(statements(&rules("base")).contains(&deny), "{deny}");
     }
@@ -601,6 +603,8 @@ fn the_controller_s_directory_is_denied_in_every_profile() {
                     "/var/lib/torngat-controller-serve",
                     "/var/lib/torngat-controller-serve/tls/api.key",
                     "/var/lib/torngat-controller-serve/tls/platform-api.key",
+                    "/var/lib/torngat-controller-tenant",
+                    "/var/lib/torngat-controller-tenant/tls/api.key",
                 ] {
                     assert!(!matches(path, probe), "{name}: {s}");
                 }
@@ -1159,7 +1163,7 @@ fn the_accesses_the_loop_found_stay_allowed() {
 /// `rules/base`): the node's password hashes with their backups, the old passwords `pam_pwhistory`
 /// keeps and the SSH host keys (owner's decision Q222 a; the agent's profile reads `/etc`
 /// otherwise), and the directories of the controller and of its serving program.
-const DENIED_EVERYWHERE: [&str; 19] = [
+const DENIED_EVERYWHERE: [&str; 21] = [
     "/etc/shadow",
     "/etc/shadow-",
     "/etc/shadow.bak",
@@ -1178,6 +1182,8 @@ const DENIED_EVERYWHERE: [&str; 19] = [
     "/var/lib/torngat-controller-serve/tls/api.key",
     "/var/lib/torngat-controller-serve/tls/platform-api.key",
     "/var/lib/torngat-controller-serve",
+    "/var/lib/torngat-controller-tenant/tls/api.key",
+    "/var/lib/torngat-controller-tenant",
     "/etc/ssh/ssh_host_ed25519_key-cert.pub",
 ];
 

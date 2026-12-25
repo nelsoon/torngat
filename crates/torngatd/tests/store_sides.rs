@@ -2653,6 +2653,18 @@ fn the_scheduling_program_names_no_listener_no_upload_and_no_tcp() {
     assert_eq!(seen, ["TcpListener", "bind"].into());
 }
 
+/// #571: nor does the customers' program, until the customers' API moves into it. This reads its own
+/// file alone, not what it calls: the wait for its controller program (`Reach::connect`) and the
+/// seam's client. What a running one listens on is seen on a node (`image/test/hardening.sh`).
+#[test]
+fn the_customers_program_names_no_listener_no_upload_and_no_tcp() {
+    let files = read_files(&root());
+    let path = "crates/torngatd/src/tenant.rs";
+    let program = files.iter().find(|f| f.path == path).expect(path);
+    let found = names_a_listener_tcp_or_an_upload(&program.toks);
+    assert!(found.is_empty(), "{found:?}");
+}
+
 /// The words of `t` (code without comments and tests) that name a key, the CA or a link: the
 /// platform key (`platform_key`, `PlatformKey`), the keys, PKI, attestation and boot trust crates
 /// (`torngat_keys`, `torngat_pki`, `torngat_attest`, `torngat_boottrust`), the controller's key
