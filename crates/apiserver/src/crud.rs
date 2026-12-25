@@ -16,7 +16,9 @@ use torngat_store::{
 use uuid::Uuid;
 
 use crate::auth::Authorized;
-use crate::creates::{Claim, NamesType, NotMade, create_in, make};
+use crate::auth::proof::one_failed;
+use crate::constraints::{Asks, held};
+use crate::creates::{Claim, NotMade, create_in, make};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, decode, list, now, query, resource_path, store_key,
 };
@@ -103,6 +105,16 @@ impl<So> StatusAfter<So> for NewStatus<So> {
     fn set(self, status: &mut So) {
         *status = self.0;
     }
+}
+
+/// A change of an object of the spec `S` to write: the new `value` of its `key`, if that is still at
+/// the `revision` read.
+pub(crate) struct Change<S> {
+    pub(crate) key: Key,
+    pub(crate) value: Vec<u8>,
+    pub(crate) revision: u64,
+    pub(crate) old: S,
+    pub(crate) new: S,
 }
 
 /// Who asks for a change, and what makes of the object as stored what they read of it.
@@ -236,7 +248,7 @@ impl Kind {
         input: Input<S>,
     ) -> Result<Json<Object<S, So>>, ApiError>
     where
-        S: Serialize + NamesType,
+        S: Serialize + Asks,
         So: Serialize + Default,
     {
         self.create_then(st, by, (n, uid), input, async || {}).await
@@ -253,7 +265,7 @@ impl Kind {
         between: impl AsyncFn(),
     ) -> Result<Json<Object<S, So>>, ApiError>
     where
-        S: Serialize + NamesType,
+        S: Serialize + Asks,
         So: Serialize + Default,
     {
         if !by.on_platform() {
@@ -274,7 +286,8 @@ impl Kind {
             between().await;
             Ok(by.transact(Transaction::new(conditions, writes)).await)
         };
-        let made = make(st, object, None, None, obj.spec.volume_type(), write).await?;
+        let asked = (&Scope::Platform, &obj.spec);
+        let made = make(st, object, None, None, asked, write).await?;
         let rev = made.map_err(|_| ApiError::AlreadyExists(full_name))?;
         obj.metadata.etag = Some(etag(st.cluster, rev));
         Ok(Json(obj))
@@ -291,14 +304,13 @@ impl Kind {
         claim: Option<Claim<'_>>,
     ) -> Result<Result<(Object<S, So>, u64), NotMade>, ApiError>
     where
-        S: Serialize + NamesType,
+        S: Serialize + Asks,
         So: Serialize + Default,
     {
         let key = self.key(&within.of, &n)?;
         let mut obj = new_object((within.of.clone(), n, uid), input, So::default())?;
         let object = (key, serde_json::to_vec(&obj)?);
-        let volume_type = obj.spec.volume_type();
-        let made = create_in(st, within, object, None, claim, volume_type).await?;
+        let made = create_in(st, within, object, None, claim, &obj.spec).await?;
         Ok(made.map(|revision| {
             obj.metadata.etag = Some(etag(st.cluster, revision));
             (obj, revision)
@@ -400,9 +412,10 @@ impl Kind {
         )))
     }
 
-    /// `check` sees the object and its new spec. Without an etag, a change by the platform or by
-    /// another client in between is not an error: the patch is applied to the object as it is then.
-    /// `V` is what the caller reads of the object.
+    /// `check` sees the object and its new spec; the limits of its organization are asked after it
+    /// ([`put_held`]). Without an etag, a change by the platform or by another client in between is
+    /// not an error: the patch is applied to the object as it is then. `V` is what the caller reads
+    /// of the object.
     pub(crate) async fn update<V, S, So, F>(
         &self,
         st: &AppState,
@@ -413,15 +426,13 @@ impl Kind {
     ) -> Result<Json<Object<S, So>>, ApiError>
     where
         V: Serialize + From<Object<S, So>>,
-        S: Serialize + DeserializeOwned + PartialEq + Clone,
+        S: Serialize + DeserializeOwned + PartialEq + Clone + Asks,
         So: Serialize + DeserializeOwned + Default + PartialEq + Clone,
         F: Future<Output = Result<(), ApiError>>,
     {
         let by = by.changing()?;
         let show = async |o: Object<S, So>| Ok(V::from(o));
-        let put = async |key: Key, value: Vec<u8>, rev: u64| {
-            Ok(by.put(key, value, Precondition::Revision(rev)).await)
-        };
+        let put = async |change: Change<S>| put_held(st, &by, scope, change).await;
         let read = |v| decode(st, v);
         update_object(st, self.at(scope, n)?, upd, (&by, show), read, check, put).await
     }
@@ -483,12 +494,52 @@ impl Kind {
     }
 }
 
+/// Writes the `change` of an object in `scope` if it is still as read, on the limits that what it
+/// asks more goes by ([`held`]). The answer is a plain compare-and-swap's: when only the limits
+/// changed they are read and checked again here, as that is no change of the object.
+pub(crate) async fn put_held<S: Asks>(
+    st: &AppState,
+    by: &Authorized,
+    scope: &Scope,
+    change: Change<S>,
+) -> Result<Result<u64, StoreError>, ApiError> {
+    let Change {
+        key,
+        value,
+        revision,
+        old,
+        new,
+    } = change;
+    let asks = new.asks(Some(&old));
+    let as_read = Condition::Revision {
+        key: key.clone(),
+        revision,
+    };
+    let put = Operation::Put { key, value };
+    for failed in 0..CAS_RETRIES {
+        if failed > 0 {
+            retry_wait(failed).await;
+        }
+        let mut conditions = vec![as_read.clone()];
+        conditions.extend(held(st, scope, &asks).await?);
+        let txn = Transaction::new(conditions, vec![put.clone()]);
+        match by.transact(txn).await {
+            Err(StoreError::ConditionFailed { failed })
+                if failed.iter().all(|f| f.position != 0) => {}
+            done => return Ok(done.map_err(one_failed)),
+        }
+    }
+    Err(ApiError::Aborted(
+        "the limits of the organization kept changing: retry".into(),
+    ))
+}
+
 /// [`Kind::update`] with its own view, read and write: the one place where a `PATCH` is applied, on every
 /// attempt to the object as read for it. `reads` says who asks, and gives the object as they read
 /// it: what they sent of the server's part is compared with that. `read` decodes the value found, on
 /// every attempt, and may refuse it, before anything is answered from it. `check` may answer the
-/// status that comes with the new spec ([`StatusAfter`]). `write`, given the key, the
-/// new value and the revision read, writes the value only if the key is still at that revision
+/// status that comes with the new spec ([`StatusAfter`]). `write`, given the [`Change`],
+/// writes the value only if the key is still at the revision read
 /// (a compare-and-swap, or a store transaction with that condition among others), and answers
 /// what the store answered, `PreconditionFailed` for "changed: read again" (tried again as the
 /// plain write is), or an error that is the request's answer.
@@ -499,7 +550,7 @@ pub(crate) async fn update_object<V, R, S, So, A, F, W>(
     (by, show): Reads<'_, impl Fn(Object<S, So>) -> R>,
     read: impl Fn(Versioned) -> Result<Object<S, So>, ApiError>,
     check: impl Fn(Object<S, So>, S) -> F,
-    write: impl Fn(Key, Vec<u8>, u64) -> W,
+    write: impl Fn(Change<S>) -> W,
 ) -> Result<Json<Object<S, So>>, ApiError>
 where
     V: Serialize,
@@ -547,8 +598,14 @@ where
         new.metadata.update_time = Some(now());
         new.metadata.etag = None;
         // Compare-and-swap on the revision we read: concurrent writers cannot be lost.
-        let put = write(at.key.clone(), serde_json::to_vec(&new)?, rev).await?;
-        match put {
+        let change = Change {
+            key: at.key.clone(),
+            value: serde_json::to_vec(&new)?,
+            revision: rev,
+            old: old.spec,
+            new: new.spec.clone(),
+        };
+        match write(change).await? {
             Ok(rev) => {
                 new.metadata.etag = Some(etag(st.cluster, rev));
                 return Ok(Json(new));

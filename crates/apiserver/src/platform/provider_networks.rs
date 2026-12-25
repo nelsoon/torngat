@@ -36,13 +36,11 @@ use serde::Deserialize;
 use torngat_api::network::{Network, NetworkSpec, ProviderNetwork, ProviderNetworkSpec};
 use torngat_api::{Name, Scope};
 use torngat_seam::allocations::{self, Allocations};
-use torngat_store::{
-    Condition, Key, Operation, Precondition, Prefix, StoreError, Transaction, Versioned,
-};
+use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Transaction, Versioned};
 use uuid::Uuid;
 
 use crate::auth::Authorized;
-use crate::crud::{Input, Params, any, invalid, update_object};
+use crate::crud::{Change, Input, Params, any, invalid, put_held, update_object};
 use crate::handlers::{DeleteQuery, ListQuery, ListResponse, body, decode, name, query};
 use crate::merge::Update;
 use crate::networks::PROVIDER_NETWORKS;
@@ -156,8 +154,8 @@ pub async fn update_provider_network(
         Ok(pn)
     };
     let by = by.changing()?;
-    let put = async |key: Key, value: Vec<u8>, rev: u64| {
-        Ok(by.put(key, value, Precondition::Revision(rev)).await)
+    let put = async |change: Change<ProviderNetworkSpec>| {
+        put_held(&st, &by, &Scope::Platform, change).await
     };
     let read = |v| decode(&st, v);
     let at = PROVIDER_NETWORKS.at(&Scope::Platform, &n)?;

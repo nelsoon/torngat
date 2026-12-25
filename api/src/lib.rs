@@ -13,6 +13,7 @@
 
 pub mod admin;
 pub mod compute;
+pub mod constraints;
 pub mod deny;
 pub mod freeze;
 pub mod guest;

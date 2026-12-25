@@ -282,6 +282,8 @@ tenancy.projects.create: changes
 tenancy.projects.get: deniable
 tenancy.projects.update: changes
 tenancy.projects.delete: changes
+tenancy.constraints.get: deniable
+tenancy.constraints.update: changes
 tenancy.freezes.list: never denied
 iam.providers.list: deniable
 iam.providers.create: changes

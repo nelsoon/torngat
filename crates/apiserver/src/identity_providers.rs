@@ -36,7 +36,8 @@ use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::auth::proof::one_failed;
 use crate::crud::{
-    At, CAS_RETRIES, Input, NewStatus, Params, invalid, new_object, retry_wait, update_object,
+    At, CAS_RETRIES, Change, Input, NewStatus, Params, invalid, new_object, retry_wait,
+    update_object,
 };
 use crate::custom_roles::as_read;
 use crate::handlers::{
@@ -672,8 +673,8 @@ pub(crate) async fn update_in(
         }
         status_after(&what, &old, &new, now()).map(NewStatus)
     };
-    let write = async |key: Key, value: Vec<u8>, revision: u64| {
-        let done = put(&within, key, value, revision).await?;
+    let write = async |c: Change<IdentityProviderSpec>| {
+        let done = put(&within, c.key, c.value, c.revision).await?;
         let uid = uid.get().copied().unwrap_or_default();
         log_change(by, KIND, &what, uid, "changed", &done);
         Ok(done)
