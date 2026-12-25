@@ -873,12 +873,17 @@ fn a_role_is_not_given_when_nothing_can_be_decided() {
     assert_eq!(got, Ok(Give::NoSuchRole));
 }
 
-/// Q728 a: tags are the organization's administrator's. An editor of the organization defines and
-/// removes none, nor does the administrator of a project where the routes ask it, on the
-/// organization.
+/// Q728 a: tags are the organization's administrator's. An editor of the organization makes,
+/// attaches and removes none, nor does the administrator of a project where the routes ask it, on
+/// the organization, also for a tag of their own project.
 #[test]
 fn an_editor_cannot_tag() {
-    let writes = [Permission::IamTagKeysCreate, Permission::IamTagKeysDelete];
+    let writes = [
+        Permission::IamTagKeysCreate,
+        Permission::IamTagKeysDelete,
+        Permission::IamTagBindingsCreate,
+        Permission::IamTagBindingsDelete,
+    ];
     let acme = org("acme");
     for (on, r, may) in [
         (acme.clone(), "admin", true),

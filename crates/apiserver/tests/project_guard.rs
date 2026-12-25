@@ -674,7 +674,7 @@ fn delete_of(uid: Uuid) -> String {
 /// Every collection of a project, from the route table, keeps it from being deleted while it holds
 /// one object, and the refusal names it; the object and the request records stay, and the project
 /// is active again. A collection added without a body in [`creates`] fails here. Only the role
-/// bindings on it do not hold it back: they go with it.
+/// bindings and the tags on it do not hold it back: they go with it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn every_project_collection_blocks_its_project_s_delete() {
     let e = Env::with_project().await;
@@ -688,7 +688,7 @@ async fn every_project_collection_blocks_its_project_s_delete() {
         }) else {
             continue;
         };
-        if collection == "roleBindings" {
+        if matches!(collection, "roleBindings" | "tagBindings") {
             continue;
         }
         collections += 1;

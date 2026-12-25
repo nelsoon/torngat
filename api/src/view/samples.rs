@@ -35,7 +35,7 @@ use crate::storage::{
     Burst, DiskLimits, Fill, Limit, PoolRef, Volume, VolumeOwner, VolumePhase, VolumeSpec,
     VolumeStatus, VolumeType, VolumeTypeSpec,
 };
-use crate::tag::{TagKey, TagValue};
+use crate::tag::{TagBinding, TagKey, TagValue};
 use crate::tenancy::{
     Folder, FolderSpec, FolderStatus, Organization, OrganizationSpec, OrganizationStatus, Project,
     ProjectSpec, ProjectStatus, TenancyPhase,
@@ -261,6 +261,17 @@ pub const TAG_KEY_SHOWN: &[&str] = &[
     "values[].description",
     "values[].name",
     "values[].uid",
+];
+
+/// The fields of a tag on a project ([`tag_binding`]), all shown.
+pub const TAG_BINDING_SHOWN: &[&str] = &[
+    "key",
+    "key_uid",
+    "node.kind",
+    "node.org",
+    "node.project",
+    "value",
+    "value_uid",
 ];
 
 /// The fields of a role ([`role`]), all shown.
@@ -889,6 +900,20 @@ pub fn tag_key() -> TagKey {
         }],
         create_time: Some(time(1)),
         unreadable: true,
+    }
+}
+
+/// The value of [`tag_key`], attached to a project.
+pub fn tag_binding() -> TagBinding {
+    TagBinding {
+        node: Node::Project {
+            org: name("acme"),
+            project: name("web"),
+        },
+        key: Some(name("env")),
+        key_uid: Uuid::from_u128(14),
+        value: Some(name("prod")),
+        value_uid: Uuid::from_u128(15),
     }
 }
 

@@ -148,6 +148,9 @@ impl Given {
                 parent: None,
                 state: Some(state),
                 bindings,
+                // Not read here, where nothing looks at one. This must end with the first change that
+                // judges the condition of a role binding in `standing`: a project then needs its
+                // organization's tags here too.
                 tags: None,
             },
             providers: rows.into_iter().map(provider).collect(),
@@ -587,14 +590,8 @@ pub(crate) async fn named_to(
     found: Vec<String>,
 ) -> Result<String, ApiError> {
     let root = Scope::Organization { org: org.clone() };
-    let mut may_list = by.also(permission, &root).await;
-    // Not in one view with the decision, which what was found may have come after: both again, or the
-    // refusal would leave it out by chance.
-    if let Err(ApiError::PermissionUnchecked) = may_list {
-        by.decide_again().await?;
-        may_list = by.also(permission, &root).await;
-    }
-    match may_list {
+    // What was found may have come after the decision: a refusal must not leave it out by chance.
+    match by.also_now(permission, &root).await {
         Ok(()) => Ok(format!(": {}", some_of(found))),
         Err(ApiError::PermissionDenied { .. }) => Ok(String::new()),
         Err(e) => Err(e),
