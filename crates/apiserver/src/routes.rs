@@ -2386,9 +2386,20 @@ mod tests {
             "GET /v1/orgs/{org}/projects/{project}/images/{image}/upload",
             "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
         ];
+        // Of no permission, so no class says it: the gate looks for no freeze there, and each of them
+        // passes. A change that comes here is decided as one of `KNOWN`.
+        const NO_PERMISSION: [&str; 5] = [
+            "GET /v1/version",
+            "GET /v1/roles",
+            "GET /v1/roles/{role}",
+            "GET /v1/orgs/{org}/roles",
+            "GET /v1/orgs/{org}/roles/{role}",
+        ];
         let (mut found, mut refused) = (Vec::new(), 0);
+        let mut no_permission = Vec::new();
         for r in table().routes() {
             let Access::Needs(needs) = r.access else {
+                no_permission.push(format!("{} {}", r.verb.method(), r.path));
                 continue;
             };
             for suffix in needs.past_a_freeze {
@@ -2413,6 +2424,7 @@ mod tests {
             }
         }
         assert_eq!(found, KNOWN);
+        assert_eq!(no_permission, NO_PERMISSION);
         assert!(refused > 20, "{refused}");
     }
 
