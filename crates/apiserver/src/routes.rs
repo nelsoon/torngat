@@ -1452,15 +1452,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         organization(TenancyOrganizationsUpdate),
         tenancy::update_organization,
     )
-    .add(
-        Get,
-        WHOAMI,
-        Reads,
-        Access::SignedIn {
-            scope: ScopeFrom::Organization,
-        },
-        tokens::whoami,
-    )
+    .add(Get, WHOAMI, Reads, signed_in_to_it, tokens::whoami)
     .add(
         Get,
         IDENTITY_PROVIDERS,
