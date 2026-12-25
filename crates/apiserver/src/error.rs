@@ -123,9 +123,9 @@ pub enum ApiError {
     #[error("service unavailable, retry")]
     Unavailable,
     /// The controller program gives no uid now for the object to make (too many are asked for, or it
-    /// does not lead), or does not know the one it was made with, twice ([`crate::creates::with_new_uid`]): nothing was
-    /// done, `503` with `Retry-After`.
-    #[error("nothing new can be made at this moment: nothing was done, retry")]
+    /// does not lead), or does not know the one it was made with, twice ([`crate::creates::with_new_uid`]): this
+    /// request did nothing, `503` with `Retry-After`.
+    #[error("nothing new can be made at this moment: this request did nothing, retry")]
     NoUid,
     /// No controller is known to lead now (an election, or a controller cut off from the others):
     /// `503` with `Retry-After`. Names no controller.
@@ -338,6 +338,7 @@ impl ApiError {
             ApiError::ConstraintViolated(_) => (StatusCode::BAD_REQUEST, "CONSTRAINT_VIOLATED"),
             ApiError::Unavailable
             | ApiError::NoUid
+            | ApiError::LimitsUnreadable(_)
             | ApiError::NoLeader
             | ApiError::NotCaughtUp
             | ApiError::KeyUnchecked
@@ -370,6 +371,7 @@ impl ApiError {
                 | ApiError::PermissionUnread
                 | ApiError::DenyRulesUnreadable
                 | ApiError::NotCleared(_)
+                | ApiError::NoUid
                 | ApiError::TooManyInFlight
                 | ApiError::PrincipalInFlight
                 | ApiError::ApiBusy
@@ -592,19 +594,7 @@ impl IntoResponse for ApiError {
                 axum::http::HeaderValue::from_static("close"),
             );
         }
-        // Nothing was done: the client may send the request elsewhere, or again after a second.
-        if matches!(
-            self,
-            ApiError::NoLeader
-                | ApiError::NotCaughtUp
-                | ApiError::KeyUnchecked
-                | ApiError::PermissionUnchecked
-                | ApiError::NotCleared(_)
-                | ApiError::NoUid
-                | ApiError::TooManyInFlight
-                | ApiError::PrincipalInFlight
-                | ApiError::ApiBusy
-        ) {
+        if self.is_to_repeat() {
             resp.headers_mut().insert(
                 axum::http::header::RETRY_AFTER,
                 axum::http::HeaderValue::from_static(RETRY_AFTER),
@@ -675,14 +665,54 @@ mod tests {
         assert_eq!(a.parts(), (StatusCode::INTERNAL_SERVER_ERROR, "INTERNAL"));
     }
 
-    /// A create that got no uid says that nothing was done, and when to retry.
+    /// A refusal of a request that had saved something differs from the bare one in its message only:
+    /// the same status, headers and details. No other error is made one.
+    #[tokio::test]
+    async fn a_refusal_that_says_what_was_saved_differs_in_its_message_only() {
+        let denied = || ApiError::PermissionDenied {
+            permission: torngat_iam::Permission::PlatformNodesUpdate,
+            resource: "platform".into(),
+            roles: WouldDo {
+                predefined: vec![RoleName::new("platform.admin").unwrap()],
+                ..WouldDo::default()
+            },
+        };
+        let answer = async |e: ApiError| {
+            let (head, body) = e.into_response().into_parts();
+            let body = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            let mut body: Value = serde_json::from_slice(&body).unwrap();
+            let message = body["error"]["message"].take();
+            (head.status, head.headers, body, message)
+        };
+        let bare = answer(denied()).await;
+        let after = answer(denied().having_saved("the labels were saved".into())).await;
+        assert_eq!(bare.0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            bare.2["error"]["details"][0]["permission"],
+            "platform.nodes.update"
+        );
+        assert_eq!((after.0, after.1, after.2), (bare.0, bare.1, bare.2));
+        let said = bare.3.as_str().unwrap();
+        assert_eq!(after.3, format!("{said}: the labels were saved"));
+        for e in [ApiError::Unauthenticated, ApiError::AdminKeyOnly] {
+            let said = e.to_string();
+            let same = e.having_saved("the labels were saved".into());
+            assert_eq!(same.to_string(), said);
+        }
+    }
+
+    /// A create that got no uid says that it did nothing, and when to retry.
     #[test]
     fn a_create_without_a_uid_is_a_503_to_retry_after_a_second() {
         let resp = ApiError::from(StoreError::UidNotIssued).into_response();
         assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
         let after = resp.headers().get(axum::http::header::RETRY_AFTER);
         assert_eq!(after, Some(&axum::http::HeaderValue::from_static("1")));
-        assert!(ApiError::NoUid.to_string().contains("nothing was done"));
+        assert!(
+            ApiError::NoUid
+                .to_string()
+                .contains("this request did nothing")
+        );
     }
 
     /// No leader known: `503` with `Retry-After: 1`, and a message that names no controller. The

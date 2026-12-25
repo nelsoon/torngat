@@ -51,8 +51,7 @@ pub(crate) async fn create(
     input.spec.validate()?;
     image_volume(&n)?;
     staging_volume(&n)?;
-    let within = project.map(Authorized::within).transpose()?;
-    IMAGES.create(st, within, n, input).await
+    IMAGES.create(st, by, n, input).await
 }
 
 pub(crate) async fn get(st: &AppState, scope: Scope, image: &str) -> Result<Json<Image>, ApiError> {

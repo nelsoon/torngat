@@ -59,6 +59,7 @@ mod fence;
 pub mod heard;
 pub mod holds;
 mod issued;
+mod local;
 mod on_node;
 pub mod operations;
 mod organization_state;
@@ -1290,9 +1291,9 @@ impl Seam {
     /// `Transact`: as [`Store::transact`]. Each condition's key must be on the read list and each
     /// operation's on the write list (a delete's: that or the deletes'); one that is not refuses the
     /// whole of it, before it is sent. The customers' caller puts an organization's state key again
-    /// as it is, on its revision, and nothing else ([`organization_state`]); what it writes of
-    /// customers' resources, here and in [`Seam::put`] and [`Seam::delete`], is under a rule of its
-    /// own ([`customers_write`]).
+    /// as it is, on its revision, and nothing else; the operators' a project's
+    /// ([`organization_state`]). What the customers' writes of customers' resources, here and in
+    /// [`Seam::put`] and [`Seam::delete`], is under a rule of its own ([`customers_write`]).
     pub async fn transact(&self, txn: Transaction) -> Result<u64, StoreError> {
         match &self.form {
             Form::Here(h) => {
@@ -1369,8 +1370,8 @@ impl Seam {
             Form::There(c) => return c.transact_in(lead, fence, txn).await,
         };
         let table = self.fence_of(h, "write pinned to a lead")?;
-        // The rules on what the customers' caller writes ([`organization_state`],
-        // [`customers_write`]) are not run here: this call never goes on its list without them.
+        // The rules on what a caller of the API writes ([`organization_state`], [`customers_write`])
+        // are not run here: this call never goes on the list of either without them.
         self.may_transact(&txn)?;
         let _admitted = table.admit(fence)?;
         h.store.transact_in(lead, txn).await

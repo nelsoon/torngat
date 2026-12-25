@@ -39,6 +39,12 @@ use crate::codec::BoundedDecoder;
 /// 10: the customers' API and the operators' API as callers, each with its own calls, and the
 /// operators' API as a server role; a role that is not the caller's is refused (#571).
 /// 11: `Describe` gives this controller's own peer address, for the operators' listener (#571).
+/// 12: what a request was decided from in `Node.RenewalToken` and `Level.Hold`, and the failure that
+/// says that it changed (#556 R3-5e).
+/// 13: the same in `Members.Renew`, which has a request of its own, and in `Members.EndWait` (#556
+/// R3-5e).
+/// 14: the same in `Members.Create`, `Members.MarkRemoving`, `Members.SetAddress` and
+/// `Members.MakeController` (#556 R3-5e).
 /// 15: `Uid.New`, the uids of what the customers' API makes, and the failure of a create that says
 /// another (#571).
 pub const SEAM_PROTOCOL: u32 = 15;

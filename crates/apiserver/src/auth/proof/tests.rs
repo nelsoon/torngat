@@ -116,6 +116,10 @@ const KNOWN: &[&str] = &[
     "platform/members.rs renew: to renewable",
     "platform/nodes.rs on_node: to on_node",
     "platform/settings.rs get_level: to read",
+    // A new session, by somebody who needs no permission, and the count of an organization's
+    // sessions: on conditions of their own, the provider's record and the organization's state as the
+    // token was checked against (`a_stop_during_an_exchange_wins`).
+    "auth/exchange.rs commit: transact",
     // The uid of what a create makes (#571): asking for one writes nothing.
     "creates.rs with_new_uid: fresh_uid",
     "creates.rs with_new_uid: new_uid",

@@ -13,4 +13,7 @@
 9 d5642b34a54b9442792ace2518e67a8ee741d964f4b34d1748d17baac3154d48 number raised: Project.End, the end of a project and of its key in one write, one at a time (#555 R3-3c)
 10 9e6ca6a8e3019e2debc0b7346a9c88aeac4dc2fbdeec82296edf150aa1e18902 number raised: the customers' API and the operators' API as callers, each with its own calls, and the operators' API as a server role (#571)
 11 1f3cd20c412254ee26498d75d724b4f831577fbb30db50b77e1579fdbaea0456 number raised: Describe gives this controller's own peer address, where the serving program opens the operators' listener (#571)
-15 aa403384d1998031deb45e37da5b9d7244c523c9cd0f7bdffc81fadfee5e4b5e number raised: Uid.New, the uids of what the customers' API makes, and the store failure of a create that says another (#571)
+12 84bbc1cd1f1e70ad1a9e2afa4b6bc419baa129104907ec501d9bc3e6a2e100ac number raised: what a request was decided from in Node.RenewalToken and Level.Hold, which write only while it holds, and the failure that says it changed (#556 R3-5e)
+13 940af28a88a5dcf726b703e42bfe3a77e7cc6684bdf945b1a5d677eee1d12cbc number raised: what a request was decided from in Members.Renew, which has a request of its own, and in Members.EndWait (#556 R3-5e)
+14 9c879f69de02f8f74672cf99e5e60763f3f704a852b5b93e68e25ec60e47dbf9 number raised: what a request was decided from in Members.Create, Members.MarkRemoving, Members.SetAddress and Members.MakeController (#556 R3-5e)
+15 96242af1b0b173bb073860b04cd741175c03faaff85186b508372d41ab4669ce number raised: Uid.New, the uids of what the customers' API makes, and the store failure of a create that says another (#571)

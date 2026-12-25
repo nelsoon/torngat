@@ -52,7 +52,7 @@ pub async fn create_type(
     let n = name("volume type", &query(q)?.volume_type_id)?;
     let input = body(b)?;
     check_type(&st, &input.spec, &Default::default()).await?;
-    TYPES.create(&st, None, n, input).await
+    TYPES.create(&st, &by, n, input).await
 }
 
 pub async fn get_type(

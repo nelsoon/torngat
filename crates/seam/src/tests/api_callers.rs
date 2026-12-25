@@ -521,6 +521,13 @@ async fn a_side_of_the_api_reads_and_writes_only_its_lists() {
                     seam.delete(kind.key("a"), made).await.unwrap();
                     continue;
                 }
+                if k.as_str().starts_with(again) {
+                    let put = seam.put(k.clone(), b"1".to_vec(), Precondition::None).await;
+                    assert!(refused(put), "{caller:?} put {k}");
+                    assert!(refused(seam.transact(put_txn(&k, b"1")).await), "{k}");
+                    assert!(refused(seam.delete(k, Precondition::None).await));
+                    continue;
+                }
                 seam.transact(put_txn(&k, b"1")).await.unwrap();
                 seam.put(k.clone(), b"2".to_vec(), Precondition::None)
                     .await

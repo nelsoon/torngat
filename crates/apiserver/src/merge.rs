@@ -85,7 +85,7 @@ impl<'de, T: DeserializeOwned> Deserialize<'de> for Tagged<T> {
 }
 
 /// What a client sends to make an object whose spec is `S`: this and nothing else.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(from = "Only<New<S>>", bound = "S: DeserializeOwned")]
 pub struct Input<S> {
     pub(crate) labels: BTreeMap<String, String>,

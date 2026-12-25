@@ -21,7 +21,10 @@ use uuid::Uuid;
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::creates::{NotMade, RequestId, create_in, with_new_uid};
-use crate::crud::{CAS_RETRIES, Input, new_object, retry_wait};
+use crate::crud::{
+    CAS_RETRIES, Change, Input, Kind, invalid, new_object, put_held, retry_wait, update_object,
+};
+use crate::merge::{Update, server_set_in};
 use crate::revision::{check_etag, etag};
 use crate::routes::Side;
 use crate::tenancy::delete::is_stopped;
@@ -222,10 +225,6 @@ pub(crate) async fn create(
         let asked = RequestRecord::new(target.clone(), id, &input);
         (RequestId::new("requests", &within, request), asked)
     });
-    let input = Input {
-        labels: input.labels,
-        spec: input.spec,
-    };
     // The instance, its operation and the record of the request id in one write (#157, owner's
     // decision Q297 a+; #555): concurrent and repeated creates with one id (AIP-155) all answer
     // the operation of the one that made the instance.
@@ -240,13 +239,12 @@ pub(crate) async fn create(
         let mut request = request.clone();
         let object = (scope.clone(), n.clone(), uid.uid());
         let obj: Instance = new_object(object, input.clone(), status.clone())?;
-        let volume_type = obj.spec.boot_disk.as_ref().map(|b| &b.volume_type);
         let object = (key.clone(), serde_json::to_vec(&obj)?);
         for _ in 0..CAS_RETRIES {
             let claim = request.as_ref().map(|(r, asked)| r.claim(asked));
             let claim = claim.transpose()?;
             let (object, operation) = (object.clone(), Some(operation.clone()));
-            match create_in(st, within, object, operation, claim, volume_type).await? {
+            match create_in(st, within, object, operation, claim, &obj.spec).await? {
                 Ok(_) => {
                     uid.used();
                     return Ok(op.clone());

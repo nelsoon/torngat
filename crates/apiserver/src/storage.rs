@@ -17,7 +17,7 @@ use uuid::Uuid;
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::creates::{NotMade, RequestId, with_new_uid};
-use crate::crud::{CAS_RETRIES, Input, Kind, Params, Update, invalid, retry_wait};
+use crate::crud::{CAS_RETRIES, Input, Kind, Params, invalid, retry_wait};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, body, decode, in_own_task, name, project_scope, query,
 };
@@ -158,7 +158,7 @@ pub async fn create_volume(
     let input = body(b)?;
     input.spec.validate()?;
     let Some(rid) = q.request_id else {
-        let made: Json<Volume> = VOLUMES.create(&st, Some(within), n, input).await?;
+        let made: Json<Volume> = VOLUMES.create(&st, &authorized, n, input).await?;
         return Ok(made.into());
     };
     let within = authorized.within()?;
@@ -220,6 +220,7 @@ async fn create_or_find(
         match made.await? {
             Ok(made) => {
                 uid.used();
+                by = by.finishing();
                 break made;
             }
             Err(NotMade::NameTaken) => return Err(ApiError::AlreadyExists(target)),
@@ -275,7 +276,7 @@ async fn create_or_find(
     // The recorded volume was deleted and an attempt brought its uid back: undo. Any attempt does,
     // not only the one that brought it back, so a retry removes what a failed undo left (#157,
     // owner's decision Q355 b).
-    undo(st, scope, n, rec.uid, created)
+    undo(st, &by, scope, n, rec.uid, created)
         .await?
         .ok_or(ApiError::NotFound(target))
 }

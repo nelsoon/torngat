@@ -346,3 +346,51 @@ async fn an_honest_create_and_update_of_each_kind_pass() {
     drop(over);
     store.shutdown().await.unwrap();
 }
+
+/// One project's delete is finished at a time (`Project.End`): one that meets another tries again
+/// for about a second, then answers `409`, "being finished", its project still being deleted. Sent
+/// again after the other ended, it goes on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_s_delete_that_meets_another_s_end_says_so() {
+    let dir = TempDir::new().unwrap();
+    let store = testing::open_store(dir.path()).await;
+    let (st, over) = testing::state_over_socket(Side::Tenant, &store, dir.path()).await;
+    let app = testing::router_of(Side::Tenant, st);
+    let mut uids = Vec::new();
+    for project in ["web", "db"] {
+        testing::write_project(&store, "acme", project).await;
+        let uri = format!("/v1/orgs/acme/projects/{project}");
+        let (s, v) = call(&app, "GET", &uri, None, testing::admin()).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        uids.push(v["metadata"]["uid"].as_str().unwrap().to_owned());
+    }
+    let web = format!("/v1/orgs/acme/projects/web?uid={}", uids[0]);
+    let db = format!("/v1/orgs/acme/projects/db?uid={}", uids[1]);
+    let key = torngat_store::Key::new("keys", ["projects", &uids[0]]).unwrap();
+    let (reached, release) = store.pause_next_get(key);
+    let first = call(&app, "DELETE", &web, None, testing::admin());
+    let second = async {
+        reached.await.unwrap();
+        let since = std::time::Instant::now();
+        let (s, v) = call(&app, "DELETE", &db, None, testing::admin()).await;
+        assert_eq!(s, StatusCode::CONFLICT, "{v}");
+        assert_eq!(v["error"]["status"], "ABORTED");
+        let why = v["error"]["message"].as_str().unwrap();
+        assert!(why.contains("is being finished"), "{why}");
+        // It waited for the other in between (how long is drawn).
+        assert!(since.elapsed() >= std::time::Duration::from_millis(50));
+        let uri = db.split('?').next().unwrap();
+        let (s, v) = call(&app, "GET", uri, None, testing::admin()).await;
+        assert_eq!(
+            (s, &v["status"]["phase"]),
+            (StatusCode::OK, &json!("deleting"))
+        );
+        release.send(()).unwrap();
+    };
+    let ((s, v), ()) = tokio::join!(first, second);
+    assert_eq!(s, StatusCode::OK, "{v}");
+    let (s, v) = call(&app, "DELETE", &db, None, testing::admin()).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    drop(over);
+    store.shutdown().await.unwrap();
+}

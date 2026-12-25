@@ -92,8 +92,7 @@ pub async fn create_network(
             }
         }
     }
-    let within = Some(authorized.within()?);
-    let made: Json<Network> = NETWORKS.create(&st, within, n, input).await?;
+    let made: Json<Network> = NETWORKS.create(&st, &authorized, n, input).await?;
     Ok(made.into())
 }
 

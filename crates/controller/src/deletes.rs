@@ -126,6 +126,9 @@ async fn finish_one(
     if !confirmed(inst, nodes) {
         return Ok(false);
     }
+    let Some(unfrozen) = unfrozen(seam, &inst.metadata.scope, lets).await? else {
+        return Ok(false);
+    };
     let op = inst.status.pending_operation;
     let with = async {
         let done = match op {

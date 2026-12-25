@@ -2441,7 +2441,7 @@ fn wait_applied_is_called_only_where_allowed() {
 /// A change that adds a caller adds its file here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 33] = [
+    const ALLOWED: [&str; 41] = [
         "crates/store/src/lib.rs",
         "crates/members/src/proved.rs",
         // It names the function of `auth/proof.rs`, as a string, and calls nothing.
