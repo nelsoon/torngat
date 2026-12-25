@@ -175,7 +175,8 @@ pub enum Undecided {
 }
 
 /// Whether `who` has `permission` on `scope`. Of `facts`, only whether it is frozen is looked at for
-/// an administrator's key.
+/// an administrator's key. The formulas are asked before, by [`formulas_asked`] alone, which bounds
+/// them.
 pub fn decide(
     catalogue: &Catalogue,
     facts: &Facts,
