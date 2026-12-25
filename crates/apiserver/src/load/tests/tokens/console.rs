@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use futures_util::{SinkExt, StreamExt};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::{self, Message};
 use torngat_members::leader::Leader;
@@ -17,7 +17,7 @@ use torngat_store::{Leadership, NodeId, Unconfirmed};
 use super::session::key_of;
 use super::*;
 use crate::console::{
-    ConsoleError, Consoles, NO_LONGER_LEADS, NOT_ALLOWED, NOT_CHECKED, SIGNED_OUT, Session,
+    CUT_OFF, ConsoleError, Consoles, NO_LONGER_LEADS, NOT_ALLOWED, NOT_CHECKED, SIGNED_OUT, Session,
 };
 
 const CONSOLE: &str = "/v1/orgs/acme/projects/web/instances/vm-1/console";
@@ -91,6 +91,9 @@ struct Served {
     /// Where people are served, and where the administrator's key is.
     at: [std::net::SocketAddr; 2],
     _channel: Option<ChannelDir>,
+    /// What stops the node-facing program's side, and that whose drop ends it with no word said.
+    stop: oneshot::Sender<()>,
+    runs: oneshot::Sender<()>,
 }
 
 /// The node-facing program's side of the channel: each session it is asked for is given out.
@@ -149,6 +152,8 @@ impl Served {
         s.e.put("compute/orgs/acme/projects/web/instances/vm-1", vm)
             .await;
         let (open, opened) = mpsc::unbounded_channel();
+        let (stop, stopped) = oneshot::channel();
+        let (runs, gone) = oneshot::channel::<()>();
         let consoles = match &channel {
             None => Consoles::new(
                 |_, _, _| async { Err(ConsoleError::Unreachable) },
@@ -161,8 +166,21 @@ impl Served {
             ),
             Some(dir) => {
                 let server = consoles::Server::new(Arc::new(NodeFacing(open)));
-                let socket = dir.bind(CONSOLE_SOCKET, None);
-                tokio::spawn(server.serve(socket, std::future::pending()));
+                // Of one thread: once it is dropped nothing of it runs, as when a program is gone.
+                let program = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                let socket = {
+                    let _on = program.enter();
+                    dir.bind(CONSOLE_SOCKET, None)
+                };
+                std::thread::spawn(move || {
+                    program.spawn(server.serve(socket, async {
+                        let _ = stopped.await;
+                    }));
+                    let _ = program.block_on(gone);
+                });
                 Consoles::by_channel(consoles::Client::new(&dir.config(CONSOLE_SOCKET)))
             }
         };
@@ -205,6 +223,8 @@ impl Served {
             ended: tokio::sync::Mutex::new(ended),
             at: [at[0], at[1]],
             _channel: channel,
+            stop,
+            runs,
         }
     }
 
@@ -451,6 +471,49 @@ async fn a_console_by_the_channel_ends_with_what_let_it_in() {
     a.s.end().await;
 }
 
+/// #571: a console that its node or its guest ended is closed for good (1000); one that the channel
+/// ended with an error, or whose node-facing program stops or is gone, says to open it again (1012),
+/// as neither of them ended it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_console_by_the_channel_says_whether_to_open_it_again() {
+    let a = Served::by_channel(LONG).await;
+    let mut open = [
+        a.console(None).await,
+        a.console(None).await,
+        a.console(None).await,
+    ];
+    for console in &mut open {
+        console.stays_open(SOON).await;
+    }
+    let [ended, mut failed, mut cut] = open;
+    // Longer than the 4 KiB a piece may be.
+    failed.guest.send(vec![0; 4 * 1024 + 1]).await.unwrap();
+    assert_eq!(failed.end().await, (1012, CUT_OFF.to_owned()));
+    let Open {
+        mut ws,
+        typed,
+        guest,
+    } = ended;
+    drop((typed, guest));
+    let close = tokio::time::timeout(Duration::from_secs(10), ws.next()).await;
+    let Ok(Some(Ok(Message::Close(Some(close))))) = close else {
+        panic!("no close: {close:?}");
+    };
+    let node_s = (1000, "closed by the node");
+    assert_eq!((close.code.into(), close.reason.as_str()), node_s);
+
+    a.stop.send(()).unwrap();
+    assert_eq!(cut.end().await, (1012, CUT_OFF.to_owned()));
+    a.s.end().await;
+
+    let a = Served::by_channel(LONG).await;
+    let mut cut = a.console(None).await;
+    cut.stays_open(SOON).await;
+    drop(a.runs);
+    assert_eq!(cut.end().await, (1012, CUT_OFF.to_owned()));
+    a.s.end().await;
+}
+
 /// #571: a console over the local channel whose client is silent ends after the time for that (30
 /// minutes: `the_times_of_a_session_are_pinned`), whatever its guest writes; what it says, a ping too,
 /// begins the time again.
@@ -466,19 +529,30 @@ async fn a_console_by_the_channel_ends_without_input() {
     }
     open.ws.send(Message::binary("last")).await.unwrap();
     assert_eq!(open.typed.recv().await.unwrap(), b"last");
-    open.guest.send(b"shown".to_vec()).await.unwrap();
-    loop {
-        match open.ws.next().await.unwrap().unwrap() {
-            Message::Pong(_) => {}
-            Message::Binary(b) => assert_eq!(&b[..], b"shown"),
-            Message::Close(Some(end)) => {
-                assert_eq!((end.code.into(), end.reason.as_str()), (1000u16, "idle"));
-                break;
-            }
-            m => panic!("{m:?}"),
+    let guest = open.guest.clone();
+    tokio::spawn(async move {
+        while guest.send(b"shown".to_vec()).await.is_ok() {
+            tokio::time::sleep(idle / 40).await;
         }
-    }
+    });
+    let mut last_shown = from;
+    let closed = async {
+        loop {
+            match open.ws.next().await.unwrap().unwrap() {
+                Message::Pong(_) => {}
+                Message::Binary(b) => {
+                    assert_eq!(&b[..], b"shown");
+                    last_shown = Instant::now();
+                }
+                Message::Close(Some(end)) => break (end.code.into(), end.reason.to_string()),
+                m => panic!("{m:?}"),
+            }
+        }
+    };
+    let closed = tokio::time::timeout(idle * 5, closed).await;
+    assert_eq!(closed, Ok((1000u16, "idle".to_owned())));
     assert!(from.elapsed() >= idle * 3);
+    assert!(last_shown.elapsed() < idle / 2, "the guest was silent");
     open.released().await;
     a.s.end().await;
 }

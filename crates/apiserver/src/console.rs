@@ -7,8 +7,8 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::rejection::QueryRejection;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
@@ -19,11 +19,11 @@ use axum::response::IntoResponse;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use torngat_api::{Name, Scope};
-use torngat_seam::channel::consoles::{Client, InstancePath, Refused};
+use torngat_seam::channel::consoles::{Client, Cut, Held, InstancePath, Refused};
 use uuid::Uuid;
 
 use crate::answer::{Stream, Upgrade};
-use crate::auth::Authorized;
+use crate::auth::{Authorized, due};
 use crate::crud::jitter;
 use crate::handlers::{load_instance, name, resource_path};
 use crate::{ApiError, AppState};
@@ -89,6 +89,15 @@ enum Way {
     Nodes { read: Arc<Read>, open: Arc<Open> },
     /// Names the instance to the node-facing program, which finds its node.
     Channel(Arc<Client>),
+}
+
+/// A session that was opened.
+struct Opened {
+    session: Session,
+    /// Its node's name, where it was found here.
+    node: Option<Name>,
+    /// Whether the node-facing program was lost under it: never, where there is none between.
+    cut: Cut,
 }
 
 /// The organization, the project and the instance in a request's path.
@@ -173,26 +182,28 @@ impl Consoles {
         }
     }
 
-    /// A session on the instance `at`, and the name of its node where it was found here.
-    async fn open(
-        &self,
-        st: &AppState,
-        at: &Names,
-        may_type: bool,
-    ) -> Result<(Session, Option<Name>), ApiError> {
+    /// A session on the instance `at`.
+    async fn open(&self, st: &AppState, at: &Names, may_type: bool) -> Result<Opened, ApiError> {
         match &self.way {
             Way::Nodes { open, .. } => {
                 let (node, uid) = placed(st, at).await?;
                 let name = node.name.clone();
                 let session = open(node, uid, may_type).await.map_err(api_error)?;
-                Ok((session, Some(name)))
+                Ok(Opened {
+                    session,
+                    node: Some(name),
+                    cut: Cut::default(),
+                })
             }
             Way::Channel(client) => {
                 let of = named(st, at).await?;
-                let session = client.open(&of, may_type).await;
-                let session = session.map_err(|r| channel_error(r, of))?;
-                let (input, output) = (session.input, session.output);
-                Ok((Session { input, output }, None))
+                let held = client.open(&of, may_type).await;
+                let Held { input, output, cut } = held.map_err(|r| channel_error(r, of))?;
+                Ok(Opened {
+                    session: Session { input, output },
+                    node: None,
+                    cut,
+                })
             }
         }
     }
@@ -272,7 +283,10 @@ fn channel_error(r: Refused, of: InstancePath) -> ApiError {
     match r {
         Refused::Unreachable => api_error(ConsoleError::Unreachable),
         Refused::Busy => {
-            tracing::warn!("no place on the local channel for one more console");
+            static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+            if due(&LAST) {
+                tracing::warn!("no place on the local channel for one more console");
+            }
             ApiError::Unavailable
         }
         Refused::Taken => api_error(ConsoleError::Taken),
@@ -396,7 +410,7 @@ pub async fn console_session(
     let ws = ws.map_err(|e| ApiError::InvalidArgument(e.body_text()))?;
     // Opened before the upgrade: refusals are plain HTTP errors.
     let may_type = q.mode == Mode::Interactive;
-    let (session, node) = st.consoles.open(&st, &at, may_type).await?;
+    let Opened { session, node, cut } = st.consoles.open(&st, &at, may_type).await?;
     let (org, project, instance) = at;
     let what = format!("orgs/{org}/projects/{project}/instances/{instance}");
     let node = node.as_ref().map(tracing::field::display);
@@ -412,7 +426,8 @@ pub async fn console_session(
             let within = st.consoles.within;
             let refused = refused(&by, let_in, within);
             let leads = || leads(&st, since);
-            let (end, typed, shown) = relay(socket, session, q.mode, within, leads, refused).await;
+            let (end, typed, shown) =
+                relay(socket, session, cut, q.mode, within, leads, refused).await;
             // What was typed is never logged: only how much.
             tracing::info!(
                 instance = %what, mode = ?q.mode, seconds = started.elapsed().as_secs(),
@@ -460,6 +475,10 @@ pub(crate) const NOT_CHECKED: &str =
 
 /// Why a session ends when the node closed its side.
 const BY_THE_NODE: &str = "closed by the node";
+
+/// Why a session ends when what is between the API and the node ended under it (the node-facing
+/// program: [`Cut`]), sent with close code 1012 (service restart): neither the node nor its guest did.
+pub(crate) const CUT_OFF: &str = "the console was cut off: open the session again";
 
 /// Why a session ends when the client closed it, or its connection is gone.
 const BY_THE_CLIENT: &str = "closed by the client";
@@ -586,10 +605,12 @@ async fn refused(by: &Authorized, let_in: tokio::time::Instant, within: Within) 
 /// and shown. A session that ends because this controller no longer leads, or whose node closed it
 /// and this controller no longer leads within [`NODE_CLOSE_SETTLE`] (the node ends its sessions with
 /// its controller session, as at a leader change), is closed with code 1012 and
-/// [`NO_LONGER_LEADS`]: the client opens it again, at the new leader.
+/// [`NO_LONGER_LEADS`]: the client opens it again, at the new leader. So is one that was `cut`, with
+/// [`CUT_OFF`].
 async fn relay(
     socket: WebSocket,
     session: Session,
+    cut: Cut,
     mode: Mode,
     Within {
         idle,
@@ -655,6 +676,7 @@ async fn relay(
         e = refused => e,
     };
     let (end, code) = match end {
+        BY_THE_NODE if cut.is_cut() => (CUT_OFF, close_code::RESTART),
         BY_THE_NODE if !lost_within(&leads, NODE_CLOSE_SETTLE).await => (end, close_code::NORMAL),
         BY_THE_NODE | NO_LONGER_LEADS => (NO_LONGER_LEADS, close_code::RESTART),
         SIGNED_OUT | NOT_ALLOWED => (end, close_code::POLICY),

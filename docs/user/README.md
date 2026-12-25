@@ -261,7 +261,8 @@ ended, or you may no longer use the console.
   frame says why. Messages are at most 4 KiB; input is limited to 16 KiB/s: a long paste goes slowly.
 - A session also closes, with code 1012 and "open the session again", when the service that holds it moves
   elsewhere in the platform. That close is 1012 when the service stops holding it, also when the guest's node ended the session first; the
-  closes above use 1000. A session the guest or node ends now closes up to 1 s later than before. Open it again: the request may be redirected (above), and for a few seconds just after
+  closes above use 1000. A session cut off between the platform's API and the node, by a restart or a
+  fault there, closes with 1012 too, "the console was cut off: open the session again". A session the guest or node ends now closes up to 1 s later than before. Open it again: the request may be redirected (above), and for a few seconds just after
   it may answer `503`: try again. What the guest wrote in between is in the console output.
 - A session closes with code 1008 when you may no longer use it: "your session has ended, or your key was removed: sign
   in again", or "you may no longer use this console: open it again to see why" (the answer to the new request says it).

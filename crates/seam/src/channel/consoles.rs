@@ -4,8 +4,9 @@
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc::error::SendTimeoutError;
 use tokio::sync::{Semaphore, mpsc, watch};
@@ -18,7 +19,7 @@ use v1::consoles_client::ConsolesClient;
 use v1::consoles_server::ConsolesServer;
 
 use super::{Config, Connection, NAMES, connection, stopping, taken};
-use crate::local;
+use crate::local::{self, warns};
 use crate::server::{RELEASE, Socket};
 use crate::wire::Wire;
 
@@ -61,6 +62,10 @@ pub const TIMING: Timing = Timing {
 /// What the client waits for an answer beyond [`Timing::answer_within`]; and what a session has,
 /// once a side ended it, to give on what was said before.
 const MARGIN: Duration = Duration::from_secs(5);
+
+/// How long the end of a session waits to be told apart from the server's own stop: the program that
+/// stops ends its nodes' sessions too, at times first.
+const STOP_SETTLE: Duration = Duration::from_millis(200);
 
 /// The instance a console is asked of, as a client named it: never shown.
 #[derive(Clone, PartialEq, Eq)]
@@ -164,6 +169,25 @@ fn refused(r: i32) -> Refused {
 pub struct Session {
     pub input: mpsc::Sender<Vec<u8>>,
     pub output: mpsc::Receiver<Vec<u8>>,
+}
+
+/// A [`Session`] as the customers' program holds it.
+#[derive(Debug)]
+pub struct Held {
+    pub input: mpsc::Sender<Vec<u8>>,
+    pub output: mpsc::Receiver<Vec<u8>>,
+    pub cut: Cut,
+}
+
+/// Whether a session was cut off: the node-facing program stops or is gone, or the connection to it
+/// broke, and neither the node nor its guest ended it. Known once a half of the session is closed.
+#[derive(Debug, Clone, Default)]
+pub struct Cut(Arc<AtomicBool>);
+
+impl Cut {
+    pub fn is_cut(&self) -> bool {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 /// An answer of [`Consoles`].
@@ -391,14 +415,19 @@ impl v1::consoles_server::Consoles for Serves {
         let server = self.0.clone();
         tokio::spawn(async move {
             let mut stop = server.stopping.subscribe();
-            let ended = tokio::select! {
+            let mut ended = tokio::select! {
                 e = server.session(typed, &tx) => e,
                 () = tx.closed() => Ok(()),
                 _ = stop.wait_for(|s| *s) => Err(stopping()),
             };
-            // Said if there is room: the end of the stream says enough.
+            let stops = tokio::time::timeout(STOP_SETTLE, stop.wait_for(|s| *s));
+            if ended.is_ok() && matches!(stops.await, Ok(Ok(_))) {
+                ended = Err(stopping());
+            }
+            // Behind what was shown before; without it the end would be the node's. A client that does
+            // not take it finds its connection cut.
             if let Err(e) = ended {
-                let _ = tx.try_send(Err(e));
+                taken(&tx, Err(e), MARGIN).await;
             }
         });
         Ok(Response::new(ReceiverStream::new(rx)))
@@ -410,6 +439,8 @@ impl v1::consoles_server::Consoles for Serves {
 pub struct Client {
     client: ConsolesClient<Connection>,
     timing: Timing,
+    /// When it was last warned that a console could not be asked for.
+    warned: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Client {
@@ -419,6 +450,7 @@ impl Client {
         Self {
             client: ConsolesClient::new(connection(config, WINDOW, CALLS).0),
             timing: TIMING,
+            warned: Arc::default(),
         }
     }
 
@@ -437,7 +469,9 @@ impl Client {
         match tokio::time::timeout(within, call).await {
             Ok(Ok(t)) => Ok(t),
             Ok(Err(s)) => {
-                tracing::warn!(code = ?s.code(), "a console could not be asked for");
+                if warns(&self.warned) {
+                    tracing::warn!(code = ?s.code(), "a console could not be asked for");
+                }
                 Err(Refused::Unreachable)
             }
             Err(_) => Err(Refused::Unreachable),
@@ -474,8 +508,8 @@ impl Client {
     /// Opens a session on the instance `of`; `may_type`: one that types. It ends when the caller
     /// drops it or a half of it (what was typed before is given on, then the node's side closes)
     /// and when the node, or the node-facing program, ends it (its halves close, once what was
-    /// shown before is read).
-    pub async fn open(&self, of: &InstancePath, may_type: bool) -> Result<Session, Refused> {
+    /// shown before is read; [`Held::cut`] says which).
+    pub async fn open(&self, of: &InstancePath, may_type: bool) -> Result<Held, Refused> {
         use v1::shown::Message as Down;
         use v1::typed::Message as Up;
         let typed = |m| v1::Typed { message: Some(m) };
@@ -501,6 +535,8 @@ impl Client {
         let (input, mut input_rx) = mpsc::channel(QUEUE);
         let (output_tx, output) = mpsc::channel(QUEUE);
         let within = self.timing.take_within;
+        let cut = Cut::default();
+        let says = cut.clone();
         tokio::spawn(async move {
             // What was typed, then the end of the input, on which the server ends the call.
             let typing = async {
@@ -526,10 +562,13 @@ impl Client {
                 tokio::time::sleep(within).await;
             };
             let showing = async {
-                while let Ok(Some(v1::Shown {
-                    message: Some(Down::Data(d)),
-                })) = down.message().await
-                {
+                loop {
+                    let d = match down.message().await.map(|s| s.map(|s| s.message)) {
+                        Ok(Some(Some(Down::Data(d)))) => d,
+                        Ok(None) => return,
+                        // Before the halves close, which is at this task's end.
+                        _ => return says.0.store(true, Ordering::Release),
+                    };
                     // For a caller that is gone, read to the end all the same.
                     let given = output_tx.send_timeout(d, within).await;
                     if let Err(SendTimeoutError::Timeout(_)) = given {
@@ -547,6 +586,6 @@ impl Client {
                 () = gone => {}
             }
         });
-        Ok(Session { input, output })
+        Ok(Held { input, output, cut })
     }
 }
