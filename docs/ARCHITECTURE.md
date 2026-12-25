@@ -845,10 +845,11 @@ Only the API writes a type's record; the controller's passes read it, whether it
   `DENY_RULES_UNREADABLE`.
 
   Rules are made, listed, read and deleted at `/v1/orgs/{org}/denyRules` (`crates/apiserver/src/deny_rules.rs`), those on a
-  project too: a permission on the project alone does not do. None is changed. The server puts the uid of the node and of each
-  provider in what is stored. Every write is made on the revision of the organization's state key, read before the rules, and puts
+  project too: a permission on the project alone does not do. None is changed. The server puts the uid of the node, of each
+  provider and of each service account in what is stored. Every write is made on the revision of the organization's state key, read before the rules, and puts
   that key again as it is: so the bound of 32 is exact, and what was decided before is decided again. An identity provider that a
-  rule is about is not deleted (`none_names`); one that only an exception names is. The rules on a project that is deleted stay, as
+  rule is about is not deleted (`none_names`), nor is a service account (`none_names_account`); one that only an exception
+  names is. The rules on a project that is deleted stay, as
   `node_gone`, and hold nothing.
 
   The **role bindings of an organization and of a project** (`crates/apiserver/src/role_bindings.rs`) are

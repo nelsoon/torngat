@@ -501,6 +501,8 @@ of its reads, lists, creates and changes:
   `"principal": {"kind": "service_account", "owner": {"kind": "organization", "org": "acme"}, "account": "app"}`. The role
   bindings of a deleted account stay, and give nothing, with the reason `account_gone`; remove them. An account made
   again under the name does not get them.
+- A deny rule can be about an account of the organization, or let one through, in the API alone for now. An account that a
+  rule is about cannot be deleted: delete the rule first.
 - An account never adds a key to an account, not even with the role `admin`, so it cannot give `admin` to
   anyone either: a person does both.
 - A key is recorded by its fingerprint. Never send a key or a certificate. It ends after 90 days unless the request

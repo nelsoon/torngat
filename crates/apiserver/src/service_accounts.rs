@@ -19,10 +19,10 @@ use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
 use time::UtcOffset;
 use torngat_api::iam::{
-    AccountOwner, CreateServiceAccountKeyRequest, CreateServiceAccountRequest, KeyLifetimeError,
-    MAX_ACCOUNT_KEYS, MAX_ACCOUNT_KEYS_PER_ORGANIZATION, MAX_ACCOUNTS_PER_ORGANIZATION,
-    ServiceAccount, ServiceAccountKey, ServiceAccountMeta, ServiceAccountSpec,
-    ServiceAccountStatus,
+    AccountOwner, AccountRef, CreateServiceAccountKeyRequest, CreateServiceAccountRequest,
+    KeyLifetimeError, MAX_ACCOUNT_KEYS, MAX_ACCOUNT_KEYS_PER_ORGANIZATION,
+    MAX_ACCOUNTS_PER_ORGANIZATION, ServiceAccount, ServiceAccountKey, ServiceAccountMeta,
+    ServiceAccountSpec, ServiceAccountStatus,
 };
 use torngat_api::view::Empty;
 use torngat_api::{Etag, Name};
@@ -34,6 +34,7 @@ use uuid::Uuid;
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
+use crate::deny_rules::none_names_account;
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, body, in_own_task, last_segment, name, now, page, query,
     store_key,
@@ -94,6 +95,40 @@ pub(crate) fn account_key(org: &Name, n: &Name) -> Result<Key, ApiError> {
         "iam",
         &["orgs", org.as_str(), "serviceaccounts", n.as_str()],
     )
+}
+
+/// There is no account `of` for a request to name.
+pub(crate) fn no_such_account(of: &AccountRef) -> ApiError {
+    let name = of.owner.full_name(&of.account);
+    invalid(format!("there is no service account {name}"))
+}
+
+/// The account `of`, which a request names, is there and its uid cannot be read.
+pub(crate) fn unreadable_account(of: &AccountRef) -> ApiError {
+    let name = of.owner.full_name(&of.account);
+    ApiError::FailedPrecondition(format!(
+        "service account {name} has a record that cannot be read"
+    ))
+}
+
+/// The uid of the account `asked`, which a request of the organization `org` names, and the condition
+/// that its record is still the same. Only the organization's own are recorded yet (#558). One that is
+/// disabled can be named.
+pub(crate) async fn nameable(
+    st: &AppState,
+    org: &Name,
+    asked: &AccountRef,
+) -> Result<(Uuid, Condition), ApiError> {
+    let owner = AccountOwner::Organization { org: org.clone() };
+    if asked.owner != owner {
+        return Err(no_such_account(asked));
+    }
+    let key = account_key(org, &asked.account)?;
+    let found = st.seam.get(&key).await?;
+    let v = found.as_ref().ok_or_else(|| no_such_account(asked))?;
+    let read = AccountRecord::decode(&owner, asked.account.as_str(), &v.value);
+    let uid = read.ok_or_else(|| unreadable_account(asked))?.uid;
+    Ok((uid, as_read(key, found.as_ref())))
 }
 
 /// The digits are in two halves, as one part of a key holds 63 at most.
@@ -202,6 +237,9 @@ async fn write_in(
                 let is = old.as_ref().map(|old| old.uid).ok_or(v.revision);
                 if *first.get_or_insert(is) != is {
                     return Err(ApiError::Aborted(format!("{} changed: retry", a.path())));
+                }
+                if matches!(change, Change::Delete(_)) {
+                    none_names_account(st, &a.org, &a.name, is.ok(), &a.path()).await?;
                 }
                 match (change, old) {
                     (Change::Delete(_), None) => delete_unread(st, a).await?,

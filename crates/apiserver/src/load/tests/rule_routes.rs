@@ -143,8 +143,6 @@ async fn a_deny_rule_is_made_only_of_what_there_is() {
     };
     let mut given_uid = group("idp");
     given_uid["provider_uid"] = json!(IDP);
-    let owner = json!({"kind": "organization", "org": "acme"});
-    let account = json!({"kind": "service_account", "owner": owner, "account": "bot"});
     let project =
         |org: &str, project: &str| json!({"kind": "project", "org": org, "project": project});
     for (asked, status, says) in [
@@ -179,7 +177,7 @@ async fn a_deny_rule_is_made_only_of_what_there_is() {
             "set by the server",
         ),
         (
-            with("/spec/principals/0", account),
+            with("/spec/principals/0", account("bot")),
             400,
             "no service account orgs/acme/",
         ),
@@ -515,6 +513,173 @@ async fn a_deny_rule_is_made_on_what_is_there_when_it_is_written() {
     assert!(said.contains("idp is disabled"), "{said}");
     assert_eq!(e.stored_rules().await, 0);
     e.store.shutdown().await.unwrap();
+}
+
+/// The organization's account `name`, as a rule names it.
+fn account(name: &str) -> Value {
+    let owner = json!({"kind": "organization", "org": "acme"});
+    json!({"kind": "service_account", "owner": owner, "account": name})
+}
+
+const BOT: &str = "/v1/orgs/acme/serviceAccounts/bot";
+const BOT_KEY: &str = "iam/orgs/acme/serviceaccounts/bot";
+
+impl Env {
+    /// Makes the account `bot`: its uid.
+    async fn bot(&self) -> Value {
+        let make = "/v1/orgs/acme/serviceAccounts?service_account_id=bot";
+        let made = self.key_gets(("POST", make, json!({})), 200).await;
+        made["metadata"]["uid"].clone()
+    }
+}
+
+/// #558: a rule names an account of the organization, as whom it is about and as whom it lets through,
+/// on the organization and on a project of it. The server sets its uid. One that is disabled can be
+/// named; one that is not there, of a project or whose record cannot be read cannot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deny_rule_names_an_account_with_its_uid() {
+    let e = Env::new().await;
+    let bot = e.bot().await;
+    let off = json!({"spec": {"disabled": true}});
+    e.key_gets(("PATCH", BOT, off), 200).await;
+    let mut named = account("bot");
+    named["account_uid"] = bot;
+    for (rule, on) in [("above", org()), ("below", web())] {
+        let mut asked = body(&on, json!([account("bot")]));
+        asked["spec"]["except"] = json!([account("bot")]);
+        let made = e.key_gets(("POST", &new(rule), asked), 200).await;
+        assert_eq!(made["spec"]["principals"], json!([named]));
+        assert_eq!(made["spec"]["except"], json!([named]));
+        assert_eq!(e.key_gets(get(&of(rule)), 200).await, made);
+    }
+    let mut of_web = account("bot");
+    of_web["owner"] = json!({"kind": "project", "org": "acme", "project": "web"});
+    e.put("iam/orgs/acme/serviceaccounts/damaged", json!({"v": 2}))
+        .await;
+    for (who, says) in [
+        (
+            account("none"),
+            "there is no service account orgs/acme/serviceAccounts/none",
+        ),
+        (
+            of_web,
+            "there is no service account orgs/acme/projects/web/",
+        ),
+        (
+            account("damaged"),
+            "/damaged has a record that cannot be read",
+        ),
+        (named, "set by the server"),
+    ] {
+        for list in ["principals", "except"] {
+            let mut asked = everyone(&org());
+            asked["spec"][list] = json!([who]);
+            let v = e.key_gets(("POST", &new("x"), asked), 400).await;
+            assert!(why(&v).contains(says), "{list}: {v}");
+        }
+    }
+    assert_eq!(e.stored_rules().await, 2);
+    e.store.shutdown().await.unwrap();
+}
+
+/// An account that a rule is about is not deleted, a damaged one neither: made again under its name, it
+/// would be another, which the rule does not hold. One that only an exception names is, and the
+/// exception then lets nobody through. A rule that cannot be read could name it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_that_a_deny_rule_names_is_not_deleted() {
+    let e = Env::new().await;
+    for damaged in [false, true] {
+        e.bot().await;
+        let about = body(&web(), json!([account("bot")]));
+        e.key_gets(("POST", &new("about"), about), 200).await;
+        let mut lets = everyone(&org());
+        lets["spec"]["except"] = json!([account("bot")]);
+        let lets_through = format!("lets-through-{damaged}");
+        e.key_gets(("POST", &new(&lets_through), lets), 200).await;
+        if damaged {
+            e.put(BOT_KEY, json!({"v": 2})).await;
+        }
+        let delete = ("DELETE", BOT, json!({}));
+        let v = e.key_gets(delete.clone(), 400).await;
+        assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
+        assert!(why(&v).ends_with(": orgs/acme/denyRules/about"), "{v}");
+        e.key_gets(("DELETE", &of("about"), json!({})), 200).await;
+        e.put_rule("damaged", b"x".to_vec()).await;
+        let v = e.key_gets(delete.clone(), 400).await;
+        assert!(why(&v).contains("denyRules/damaged cannot be read"), "{v}");
+        e.key_gets(("DELETE", &of("damaged"), json!({})), 200).await;
+        e.key_gets(delete, 200).await;
+    }
+    assert_eq!(e.stored_rules().await, 2);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A rule made while the account's delete is under way, after it looked at the rules: the delete is
+/// decided again, and refused by a rule that is about the account, not by one that lets it through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rule_made_during_the_delete_of_its_account_holds_it_back() {
+    for (list, status) in [
+        ("principals", StatusCode::BAD_REQUEST),
+        ("except", StatusCode::OK),
+    ] {
+        let e = Env::new().await;
+        e.bot().await;
+        // Read after the rules.
+        let count = at("iam/orgs/acme/accountkeycount");
+        let (reached, go) = e.store.pause_after_next_get(count);
+        let make = async {
+            reached.await.unwrap();
+            let mut asked = everyone(&org());
+            asked["spec"][list] = json!([account("bot")]);
+            e.key_gets(("POST", &new("late"), asked), 200).await;
+            drop(go);
+        };
+        let delete = ("DELETE", BOT, json!({}));
+        let (found, said) = e.call_beside(Roles::default(), delete, make).await;
+        assert_eq!(found, status, "{list}: {said}");
+        let there = e.store.get(&at(BOT_KEY)).await.unwrap().is_some();
+        assert_eq!(there, list == "principals");
+        assert_eq!(e.stored_rules().await, 1);
+        e.store.shutdown().await.unwrap();
+    }
+}
+
+/// The account deleted while a rule that names it is made, after its record was read: no rule is made
+/// of its uid. Made again meanwhile, the rule is about the one there is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deny_rule_names_no_account_deleted_meanwhile() {
+    for list in ["principals", "except"] {
+        for again in [false, true] {
+            let what = format!("{list}, made again: {again}");
+            let e = Env::new().await;
+            let was = e.bot().await;
+            let (reached, go) = e.store.pause_after_next_get(at(BOT_KEY));
+            let mut is = Value::Null;
+            let replaced = async {
+                reached.await.unwrap();
+                e.key_gets(("DELETE", BOT, json!({})), 200).await;
+                if again {
+                    is = e.bot().await;
+                }
+                drop(go);
+            };
+            let mut asked = everyone(&org());
+            asked["spec"][list] = json!([account("bot")]);
+            let new = new("late");
+            let asked = ("POST", &new[..], asked);
+            let (status, said) = e.call_beside(Roles::default(), asked, replaced).await;
+            if again {
+                assert_eq!(status, StatusCode::OK, "{what}: {said}");
+                assert_ne!(is, was);
+                assert_eq!(parsed(&said)["spec"][list][0]["account_uid"], is, "{what}");
+            } else {
+                assert_eq!(status, StatusCode::BAD_REQUEST, "{what}: {said}");
+                assert!(said.contains("there is no service account"), "{said}");
+                assert_eq!(e.stored_rules().await, 0, "{what}");
+            }
+            e.store.shutdown().await.unwrap();
+        }
+    }
 }
 
 /// A rule on a project stays when the project goes, says so, and holds nothing in another one of the

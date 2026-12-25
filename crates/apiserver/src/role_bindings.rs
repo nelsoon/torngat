@@ -45,7 +45,7 @@ use crate::identity_providers::{no_such_provider, uid_to_name, whole_record};
 use crate::load::{NodeRead, SearchTurn, custom_roles, decoded, given_on, node};
 use crate::merge::Tagged;
 use crate::revision::etag;
-use crate::service_accounts::account_key;
+use crate::service_accounts::{account_key, no_such_account, unreadable_account};
 use crate::tenancy::delete::state_as;
 use crate::tenancy::{Body, changed, log_change, path, resolved, state_now, unreadable, write_at};
 use crate::{ApiError, AppState};
@@ -355,17 +355,10 @@ impl Given {
         let who = match asked {
             Grantee::User(who) | Grantee::Group(who) => who,
             Grantee::ServiceAccount(a) => {
-                let name = a.owner.full_name(&a.account);
                 let (at, uid) = match self.account(asked) {
                     Some(AccountRead::There { at, uid }) => (at.clone(), *uid),
-                    Some(AccountRead::Unreadable) => {
-                        let why =
-                            format!("service account {name} has a record that cannot be read");
-                        return Err(ApiError::FailedPrecondition(why));
-                    }
-                    None | Some(AccountRead::NotThere) => {
-                        return Err(invalid(format!("there is no service account {name}")));
-                    }
+                    Some(AccountRead::Unreadable) => return Err(unreadable_account(a)),
+                    None | Some(AccountRead::NotThere) => return Err(no_such_account(a)),
                 };
                 let who = AccountRef {
                     account_uid: Some(uid),
