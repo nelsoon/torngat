@@ -3,7 +3,9 @@
 
 use std::collections::BTreeSet;
 
-use torngat_api::deny::MAX_DENY_RULES_PER_ORGANIZATION;
+use torngat_api::deny::{
+    MAX_DENY_EXCEPTIONS, MAX_DENY_PRINCIPALS, MAX_DENY_RULES_PER_ORGANIZATION,
+};
 use torngat_api::identity::MAX_PROVIDERS_PER_ORGANIZATION;
 
 use super::custom_routes::sources;
@@ -388,6 +390,19 @@ async fn the_largest_deny_rule_is_made() {
     let mut asked = body(&web(), json!(about));
     asked["spec"]["except"] = json!(except);
     e.gets(e.user("ada"), ("POST", &new("wide"), asked), 200)
+        .await;
+    // Of eight accounts: each is a condition, and none is the provider that ada signed in with.
+    let mut accounts = Vec::new();
+    for i in 0..MAX_DENY_PRINCIPALS + MAX_DENY_EXCEPTIONS {
+        let name = format!("a{i}");
+        let make = format!("/v1/orgs/acme/serviceAccounts?service_account_id={name}");
+        e.key_gets(("POST", &make, json!({})), 200).await;
+        accounts.push(account(&name));
+    }
+    let (about, except) = accounts.split_at(MAX_DENY_PRINCIPALS);
+    let mut asked = body(&web(), json!(about));
+    asked["spec"]["except"] = json!(except);
+    e.gets(e.user("ada"), ("POST", &new("accounts"), asked), 200)
         .await;
     e.store.shutdown().await.unwrap();
 }
