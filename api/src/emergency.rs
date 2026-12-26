@@ -24,8 +24,6 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
-/// The most passkeys of one account.
-pub const MAX_PASSKEYS: usize = 4;
 /// Longest name of a passkey, in characters.
 pub const MAX_PASSKEY_NAME: usize = 64;
 /// How long a code can be used unless the request says otherwise, and at most.
@@ -227,7 +225,7 @@ pub struct EmergencyAccount {
         skip_serializing_if = "Option::is_none"
     )]
     pub code_expire_time: Option<OffsetDateTime>,
-    /// Its passkeys. While the account is `blocked` they do not sign in.
+    /// Its passkeys, four at most. While the account is `blocked` they do not sign in.
     pub passkeys: Vec<EmergencyPasskey>,
     /// How often one of its passkeys was ever used, and how often they changed.
     pub uses: u64,

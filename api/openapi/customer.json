@@ -1830,7 +1830,7 @@
             "description": "When a passkey was last refused as its counter went back: there may be a copy of it."
           },
           "passkeys": {
-            "description": "Its passkeys. While the account is `blocked` they do not sign in.",
+            "description": "Its passkeys, four at most. While the account is `blocked` they do not sign in.",
             "items": {
               "$ref": "#/components/schemas/EmergencyPasskey"
             },
