@@ -6249,7 +6249,7 @@
             ]
           },
           "member_fault": {
-            "description": "What is wrong with the node's copy of the store, as the node reports it (`cannot_catch_up`); a later release may add others. Absent: nothing.",
+            "description": "What is wrong with the node as a controller, as the node reports it: its copy of the store (`cannot_catch_up`), or the customers' API does not run on it (`customers_api_not_running`); a later release may add others. One at a time: a node with both shows `cannot_catch_up`. Absent: nothing.",
             "type": [
               "string",
               "null"

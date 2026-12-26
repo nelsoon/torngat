@@ -66,8 +66,8 @@
 // the serving socket refuses them by name. `Describe` names the caller the client is, and the
 // server answers the caller its socket serves: a client that finds another caller's socket ends,
 // as on another number (`torngat_seam::client::Fault::OtherCaller`). Since protocol 6 the two
-// services the controller program asks of the serving program, `Relay` and `Serving`, are the
-// serving socket's only: the scheduling socket refuses them by name.
+// services the controller program asks of the serving program, `Relay` and `Serving`, are refused by
+// name on the scheduling socket; since protocol 17 the customers' socket has `Serving` too.
 //
 // Answers. A call's own answer is `ok` or a typed failure inside the message (`StoreFailure`,
 // `OpFailure`), so that every error crosses as the variant and the text it had in one process.
@@ -268,6 +268,9 @@ service Relay {
 // per connection; not among the calls in flight, and not bound by the 30 s of a call: the server
 // answers its head at once and sends nothing on its answer stream, which ends with the call
 // (with no status when the server stops). The relay's calls end the same ways.
+// Since protocol 17 (#571) the tenant caller too, on its own socket: the customers' program sends
+// `serving = true` once the customers' API's listeners are open. What it says goes into the node's
+// report (`customers_api_not_running`), and nothing is decided from it.
 service Serving {
   rpc State(stream ServingState) returns (stream StateAnswer);
 }

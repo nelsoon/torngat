@@ -85,6 +85,10 @@ pub const HEALTH_REMOVAL_UNREADABLE: &str = "removal_unreadable";
 /// `health.reason`: the node's copy of the store cannot catch up by itself
 /// (`status.member_fault`, [`super::MEMBER_FAULT_CANNOT_CATCH_UP`]; #141).
 pub const HEALTH_CANNOT_CATCH_UP: &str = super::MEMBER_FAULT_CANNOT_CATCH_UP;
+/// `health.reason`: the customers' API does not run on this controller (`status.member_fault`,
+/// [`super::MEMBER_FAULT_CUSTOMERS_API_NOT_RUNNING`]; #571). The `controller` role only, and after
+/// every other error of it: a node with two shows the other one.
+pub const HEALTH_CUSTOMERS_API_NOT_RUNNING: &str = super::MEMBER_FAULT_CUSTOMERS_API_NOT_RUNNING;
 /// `health.reason`: the scheduler of the controller that leads places nothing, since the store
 /// answers it no barrier, read or confirmation in time (`status.scheduler`,
 /// [`super::SCHEDULER_STORE_UNANSWERED`]; #157 PR B2). On that controller's own node only.
@@ -95,7 +99,7 @@ pub const HEALTH_SCHEDULER_NOT_RUNNING: &str = super::SCHEDULER_NOT_RUNNING;
 
 /// Every health reason this release sets, the node's tokens apart (one a later release adds to
 /// its compute `error` or its `member_fault` is shown as it comes). Only ever added to.
-pub const HEALTH_REASONS: [&str; 14] = [
+pub const HEALTH_REASONS: [&str; 15] = [
     HEALTH_WAITING,
     HEALTH_FORCE_WAITS,
     HEALTH_FORCED,
@@ -110,6 +114,7 @@ pub const HEALTH_REASONS: [&str; 14] = [
     HEALTH_CANNOT_CATCH_UP,
     HEALTH_STORE_UNANSWERED,
     HEALTH_SCHEDULER_NOT_RUNNING,
+    HEALTH_CUSTOMERS_API_NOT_RUNNING,
 ];
 
 /// `placement.reason`, reserved (owner's decision Q264): a role that needs configuration before it
@@ -418,8 +423,10 @@ impl Node {
                 "error: its membership of the store cannot be told".into(),
             ));
         }
-        // The node's word (#141): shown, nothing decides from it.
-        if let Some(f) = self.status.member_fault.as_deref() {
+        // The node's word (#141): shown, nothing decides from it. That it has no customers' API
+        // comes last (below).
+        let fault = self.status.member_fault.as_deref();
+        if let Some(f) = fault.filter(|f| *f != HEALTH_CUSTOMERS_API_NOT_RUNNING) {
             let message = if f == HEALTH_CANNOT_CATCH_UP {
                 "error: this controller's copy of the store cannot catch up by itself; see the \
                  admin guide, 'A controller that was away too long'"
@@ -453,6 +460,18 @@ impl Node {
                 _ => format!("error: the scheduler is paused: {reason}"),
             };
             return Some(RoleHealth::new(H::Error, Some(reason), message).since(s.since));
+        }
+        // The node's word again (#571): on a controller only.
+        if let Some(f) = fault.filter(|_| role == Role::Controller) {
+            let message = "error: the customers' API does not run on this controller; if it leads, \
+                           there is none in the cluster: `journalctl -u torngat-controller-tenant` \
+                           on the node says why; if the user torngat-tenant is missing, update \
+                           the node's host image; see the admin guide, 'A controller without the \
+                           customers' API'";
+            return Some(
+                RoleHealth::new(H::Error, Some(f), message.into())
+                    .since(self.status.member_fault_since),
+            );
         }
         let member = self
             .status

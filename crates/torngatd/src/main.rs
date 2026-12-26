@@ -2857,6 +2857,11 @@ async fn start_services(
     let seam = keys.seam(seam_at, program)?;
     // Taken before the servers serve: no word of the serving program is missed.
     let serves = seam.serving.0.serving();
+    let customers = seam.tenant.as_ref().map(|(server, _)| server.serving());
+    // Without its socket: a word that never comes.
+    let customers = customers.unwrap_or_else(|| tokio::sync::watch::channel(false).1);
+    let waits = (program::CUSTOMERS_AWAY_AFTER, program::CUSTOMERS_BACK_AFTER);
+    tokio::spawn(program::follow_customers(customers, reports.clone(), waits));
     let services = keys.run(serves, desk, reports, data, seam.serve());
     tracing::info!(node = %node, member = o.m.id, "torngatd running (controller)");
     Ok(services)

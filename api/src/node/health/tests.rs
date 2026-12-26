@@ -364,6 +364,7 @@ fn the_reason_codes_are_these() {
             "cannot_catch_up",
             "store_unanswered",
             "scheduler_not_running",
+            "customers_api_not_running",
         ]
     );
     assert_eq!(
@@ -846,6 +847,40 @@ fn the_scheduler_not_running_known_answer() {
     assert_eq!(serde_json::to_string(&roles_view(&n)).unwrap(), text);
     let back: Vec<RoleStatus> = serde_json::from_str(text).unwrap();
     assert_eq!(back, roles_view(&n));
+}
+
+/// #571: the `controller` role's health on a node whose customers' API does not run: a known answer,
+/// only ever added to. Every other error of the role is shown before it, and a member that is no
+/// controller shows nothing of it.
+#[test]
+fn the_customers_api_not_running_known_answer() {
+    let mut n = node(&["controller"], Value::Null);
+    n.status.member = Some(member(MemberState::Voter));
+    n.status.member_fault = Some("customers_api_not_running".into());
+    n.status.member_fault_since = Some(at(300));
+    let text = r#"[{"role":"controller","health":{"state":"error","reason":"customers_api_not_running","since":"1970-01-01T00:05:00Z","message":"error: the customers' API does not run on this controller; if it leads, there is none in the cluster: `journalctl -u torngat-controller-tenant` on the node says why; if the user torngat-tenant is missing, update the node's host image; see the admin guide, 'A controller without the customers' API'"}}]"#;
+    assert_eq!(serde_json::to_string(&roles_view(&n)).unwrap(), text);
+    let back: Vec<RoleStatus> = serde_json::from_str(text).unwrap();
+    assert_eq!(back, roles_view(&n));
+
+    let reason = |n: &Node| n.health_of(Role::Controller).unwrap().reason.unwrap();
+    for paused_by in ["scheduler_not_running", "store_unanswered"] {
+        n.status.scheduler = paused(paused_by);
+        assert_eq!(reason(&n), paused_by);
+    }
+    n.status.scheduler = paused("waiting_for_nodes");
+    assert_eq!(reason(&n), "customers_api_not_running");
+    n.status.member_error = Some("a member record cannot be read".into());
+    assert_eq!(reason(&n), HEALTH_MEMBER_ERROR);
+
+    let mut standby = node(&["standby-controller"], Value::Null);
+    standby.status.member = Some(MemberStatus {
+        kind: MemberKind::NonVoting,
+        ..member(MemberState::Ready)
+    });
+    standby.status.member_fault = n.status.member_fault;
+    let h = standby.health_of(Role::StandbyController).unwrap();
+    assert_eq!((h.state, h.reason), (HealthState::Ready, None));
 }
 
 /// #141 PR 2: the member role's health with the fault on the wire: a known answer, only ever

@@ -823,6 +823,46 @@ async fn eventually_shown(says: &SchedulerSays, placing: bool) {
     assert!(within.is_ok(), "placing is not {placing}");
 }
 
+/// The customers' program says on its own socket that it serves (protocol 17, #571): said while its
+/// call is open, and not when the connection is cut or the server stops. The relay stays the serving
+/// socket's, and the operators' API has neither.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_customers_program_says_on_its_socket_that_it_serves() {
+    for (api, says) in [(Caller::Tenant, true), (Caller::Platform, false)] {
+        let s = serve(With {
+            api: Some(api),
+            ..Default::default()
+        })
+        .await;
+        let one = channel(&s.path);
+        let relay = call_by_path(&one, "/torngat.seam.v1.Relay/ProveBoot").await;
+        assert_eq!(
+            relay.unwrap_err().code(),
+            tonic::Code::PermissionDenied,
+            "{api:?}"
+        );
+        let mut serving = s.serving.clone();
+        assert!(!*serving.borrow());
+        let (_tx, state) = tokio::sync::watch::channel(true);
+        let c = s.client().await;
+        if !says {
+            let refused = c.report_customers(state).await;
+            assert!(matches!(refused, Err(StoreError::Unavailable)), "{api:?}");
+            s.stop().await;
+            continue;
+        }
+        let call = tokio::spawn(async move { c.report_customers(state).await });
+        let wait = Duration::from_secs(10);
+        let said = tokio::time::timeout(wait, serving.wait_for(|s| *s)).await;
+        assert!(said.is_ok_and(|s| s.is_ok()), "never said");
+        cut_all(&s.conns);
+        let gone = tokio::time::timeout(wait, serving.wait_for(|s| !*s)).await;
+        assert!(gone.is_ok_and(|s| s.is_ok()), "still said");
+        let _ = tokio::time::timeout(wait, call).await.unwrap();
+        s.stop().await;
+    }
+}
+
 /// The scheduler's state (protocol 16) is the scheduling socket's only: the serving socket and one
 /// of each side of the API refuse it by name, before a call is taken. A scheduling
 /// server given no place to keep it answers that it takes none.

@@ -215,7 +215,7 @@ impl Running {
 /// Keeps a call of `what` open, opened again after [`REOPEN`] when its connection was lost (a
 /// stall of the same run; its client's fault ends the program otherwise): why it is not, once a
 /// newer serving program's call took its place.
-async fn kept_open<F>(what: &str, open: impl Fn() -> F) -> String
+pub(crate) async fn kept_open<F>(what: &str, open: impl Fn() -> F) -> String
 where
     F: Future<Output = Result<Ended, StoreError>>,
 {

@@ -290,9 +290,11 @@ pub struct Report {
     /// meeting rule): the agent writes the node's leave before it answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub left: Option<u64>,
-    /// What is wrong with its copy of the store, as its replica says (#141): a lowercase token,
-    /// [`torngat_api::node::MEMBER_FAULT_CANNOT_CATCH_UP`] now. The agent relays it in the node's
-    /// status (`status.member_fault`) while the report is fresh. Absent: none.
+    /// What is wrong with its copy of the store, as its replica says (#141), else that its customers'
+    /// program does not serve (#571): a lowercase token,
+    /// [`torngat_api::node::MEMBER_FAULT_CANNOT_CATCH_UP`] or
+    /// [`torngat_api::node::MEMBER_FAULT_CUSTOMERS_API_NOT_RUNNING`] now. The agent relays it in the
+    /// node's status (`status.member_fault`) while the report is fresh. Absent: none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member_fault: Option<String>,
 }

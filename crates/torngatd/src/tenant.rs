@@ -167,6 +167,13 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
     listeners.spawn(async move { format!("the uploads' socket stopped: {:?}", finished.await) });
     tasks.spawn(log_places(places));
     tasks.spawn(fault(client.clone()));
+    // Only now, with the listeners open.
+    let (serves, said) = tokio::sync::watch::channel(true);
+    let says = client.clone();
+    tasks.spawn(async move {
+        let _serves = serves;
+        crate::serve::kept_open("the state", || says.report_customers(said.clone())).await
+    });
     tasks.spawn(follow(client, current.clone()));
     let renewer = certs::Renewer {
         certs: vec![(cert, slot)],

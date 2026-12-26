@@ -133,8 +133,11 @@ torngat node force-remove n2 standby-controller [--confirm n2] [--drop-report-ti
 `node get` (or `node show`) prints the node's record as JSON. Its `status.controller_refusal`, when there, says why
 the node's controller program refuses to start (`recovery_cut_short`: a `torngatd recover-store` cut short): what the
 node reports, a hint to check on the node ([A recovery cut short](backup.md#a-recovery-cut-short)). Its
-`status.member_fault`, when there, says what the node reports is wrong with its copy of the store (`cannot_catch_up`:
-[A controller that was away too long](nodes.md#a-controller-that-was-away-too-long)); its role's health shows it too.
+`status.member_fault`, when there, says what the node reports is wrong with it as a controller: `cannot_catch_up`, its
+copy of the store ([A controller that was away too long](nodes.md#a-controller-that-was-away-too-long)), or
+`customers_api_not_running`, the customers' API does not run on it
+([A controller without the customers' API](nodes.md#a-controller-without-the-customers-api)). It shows one at a time,
+the first of these; the role's health shows it too.
 On the node of the controller that leads, and only in that controller's answer, its `status.scheduler` says whether
 its scheduler places (`placing`) or not (`paused`, with a `reason` and `since`): see
 [A paused scheduler](nodes.md#a-paused-scheduler).

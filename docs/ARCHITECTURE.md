@@ -386,7 +386,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   `unknown`. Only `ready` takes work: the scheduler reads the same function on the stored record, which holds no
   removal list (a role being removed is not held). The member roles show `removing` (their removal not over),
   `error` (display only: `member_error`, then `cannot_catch_up` when the node reports `status.member_fault`, #141,
-  before the member record's state, its `removing` and `removed` included), else their member record's state;
+  before the member record's state, its `removing` and `removed` included; on `controller`, then the scheduler's
+  reason, then `customers_api_not_running`, #571), else their member record's state;
   `storage` and `gateway` are listed by name. `since` is the removal's time, or `status.compute_since`
   (`status.member_fault_since` for the member fault), which `Register` stamps when the report's state or error
   changes. `NodePhase` has `provisioning`, `joining`, `active` and `decommissioned`; only `active` is in service
@@ -1585,7 +1586,11 @@ instance's link cleared (one transaction).
   controller program reports `member_fault: cannot_catch_up` to the agent (`Guard::fault`, at its next report),
   which relays it from a fresh report only in `status.member_fault`; `Register` stamps `status.member_fault_since`
   when it changes, and the member role's health shows `error`, `cannot_catch_up` (#141 PR 2, Q261). The node's word:
-  shown, acted on by nothing.
+  shown, acted on by nothing. The same field says that a controller has no customers' API (#571, owner's decision
+  Q797 a: the lead stays): `program::follow_customers` reads what the customers' program says on its socket
+  (`Serving.State`, below), and after 30 s without it the report carries `customers_api_not_running`, unless
+  `cannot_catch_up` is there, until the program has served for 5 s. On a host image without the user
+  `torngat-tenant` there is no such socket, which counts as a program that never serves.
 - A joining member with no data (#404, Q381 a, Q389 b; `torngat_peer::leader::follow_named`, spawned by
   `Standby::start`): it holds no record and knows no voter, so it cannot make a round, and its listener takes only
   the leader its instruction named. If the lead has moved before its first data, it asks that leader alone
@@ -1854,7 +1859,7 @@ of S2-3a-1, the join's five of S2-3a-2, a voter's `Server.Certificate` (Q364 c),
 `Volume.Key` (S2-3b), and the six on member records, `AdminKeys.Replace` and `Level.Hold`
 (S2-3c) through it. Since S2-3c the handle gives the store to nothing: no method of `Seam`
 answers the store or Raft. The seam's contract exists since S2-5a
-(`crates/proto/proto/seam.proto`, protocol 16 since #571 (12 to 14 are #556 R3-5e's), with this member's peer address in `Describe`; its conversions are in
+(`crates/proto/proto/seam.proto`, protocol 17 since #571 (12 to 14 are #556 R3-5e's), with this member's peer address in `Describe`; its conversions are in
 `torngat_seam::wire`), and since S2-5b a server and a client of its store calls, since S2-5c of
 its operations and `Backup.Make`, since S2-5d of the eight of S2-3c (`torngat_seam::server`,
 `torngat_seam::client`); since S2-6d the controller program runs the server, and since S2-6e
@@ -2044,7 +2049,7 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   (`torngat-seam-run`), refused before the body when it names another or none, after the
   store's check, so that a serving program never goes on against a controller program started
   again (`Fault::OtherRun`), while one that reconnects to the same run goes on. Two services are
-  asked the other way, on the serving socket only (the scheduling socket refuses both by name):
+  asked the other way, on the serving socket (the scheduling socket refuses both by name):
   `Relay.ProveBoot`, the boot proof's relay, whose requests the controller program sends and the
   serving program answers with its links (`torngat_seam::relay`: `RelayOverSeam` on the
   controller program's side, `Client::serve_relay` on the other; one call at a time, a newer one
@@ -2052,7 +2057,9 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   and the stream of the node's last proof it carried, by a stream number of the controller
   program's own; the controller program makes the relay and gives it to its server,
   `Server::with_relay`, and to its boot proof); and `Serving.State`, a stream on which the
-  serving program says whether it serves, `false` once it ends in any way (`Server::serving`).
+  serving program says whether it serves, `false` once it ends in any way (`Server::serving`). Since protocol 17
+  (#571) the customers' program says the same on its own socket, once its listeners are open
+  (`Client::report_customers`).
   Since protocol 16 (#571) the scheduling socket has one of the kind too, and the serving socket
   not: on `Scheduling.State` the scheduling program says its scheduler's state, the controller
   program keeps the last in memory (`SchedulerSays`, one given to the handles of its sockets with

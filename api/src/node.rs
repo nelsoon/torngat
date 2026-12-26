@@ -1422,13 +1422,17 @@ pub struct NodeStatus {
     /// reason added later reads here too. Absent: none known, or a node of an earlier release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub controller_refusal: Option<String>,
-    /// What is wrong with the node's copy of the store, as the node reports it (`cannot_catch_up`);
-    /// a later release may add others. Absent: nothing.
+    /// What is wrong with the node as a controller, as the node reports it: its copy of the store
+    /// (`cannot_catch_up`), or the customers' API does not run on it (`customers_api_not_running`);
+    /// a later release may add others. One at a time: a node with both shows `cannot_catch_up`.
+    /// Absent: nothing.
     ///
-    /// What is wrong with the node's copy of the store, as its member's replica reports it (#141,
-    /// untrusted: the controller program's word, relayed by the agent, shown in the member role's
-    /// health and acted on by nothing): [`MEMBER_FAULT_CANNOT_CATCH_UP`] now. A lowercase token, so
-    /// that one added later reads here too. Absent: none, or a node of an earlier release.
+    /// What is wrong with the node's copy of the store, as its member's replica reports it (#141),
+    /// or with its customers' program (#571). Untrusted: the controller program's word, relayed by
+    /// the agent, shown in the member role's health and acted on by nothing:
+    /// [`MEMBER_FAULT_CANNOT_CATCH_UP`], else [`MEMBER_FAULT_CUSTOMERS_API_NOT_RUNNING`]. A
+    /// lowercase token, so that one added later reads here too. Absent: none, or a node of an earlier
+    /// release.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub member_fault: Option<String>,
     /// When `member_fault` last changed. Absent: not known.
@@ -1763,6 +1767,11 @@ pub const CONTROLLER_REFUSAL_RECOVERY_CUT_SHORT: &str = "recovery_cut_short";
 /// it knows answers, or it knows none it can ask (#141). Not set while the controllers it reaches
 /// have no leader themselves.
 pub const MEMBER_FAULT_CANNOT_CATCH_UP: &str = "cannot_catch_up";
+
+/// `status.member_fault` (#571): the node runs a controller, and its customers' program has not said
+/// for 30 s that it serves: there is no customers' API on it, and none in the cluster while it
+/// leads. A listener that is open and does not answer is not seen.
+pub const MEMBER_FAULT_CUSTOMERS_API_NOT_RUNNING: &str = "customers_api_not_running";
 
 /// What a node reports of its membership of the group that keeps the store's copies: at most one of
 /// the three parts.

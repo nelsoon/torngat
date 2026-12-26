@@ -3,8 +3,8 @@
 //! stream of its own socket (`Scheduling.State`, [`crate::client::Client::report_scheduler`]), the
 //! controller program keeps the last word in memory ([`SchedulerSays`]), and a program that serves
 //! node reads asks for it (`Scheduler.State`, [`crate::Seam::scheduler_state`]). Display only:
-//! nothing decides from it, and it is never stored. No program does either yet: until the switch
-//! the liveness stream carries the state ([`crate::heard`]).
+//! nothing decides from it, and it is never stored. No program does either yet (#571): the
+//! liveness stream carries the state ([`crate::heard`]).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};

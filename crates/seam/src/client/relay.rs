@@ -168,6 +168,16 @@ impl Client {
         ended
     }
 
+    /// Says that the customers' program serves (`Serving.State` on its own socket, protocol 17,
+    /// #571), as [`Client::report_serving`] says it of the serving program. The controller program
+    /// decides nothing from it.
+    pub async fn report_customers(
+        &self,
+        state: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Ended, StoreError> {
+        self.report_serving(state).await
+    }
+
     /// Says the scheduler's state (`Scheduling.State`, protocol 16, the scheduling caller's): the one
     /// `state` holds now, then each change, the changes within [`SAID_EVERY`] coalesced, and without
     /// one the same again every [`SAID_AGAIN`] (the server drops one that fails its checks), until the
