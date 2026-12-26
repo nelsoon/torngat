@@ -65,14 +65,14 @@ impl Emergency {
     }
 
     /// The text of a code.
-    async fn code(&self, org: &str, act: &str) -> String {
+    pub(super) async fn code(&self, org: &str, act: &str) -> String {
         let (status, v) = self.new_code(org, act).await;
         assert_eq!(status, 200, "{act}: {v}");
         v["code"].as_str().unwrap().to_owned()
     }
 
     /// The organization `fresh`, with nothing in it.
-    async fn make_fresh(&self) {
+    pub(super) async fn make_fresh(&self) {
         let new = "/v1/platform/organizations?organization_id=fresh";
         let (status, v) = self.operator("POST", new, json!({"spec": {}})).await;
         assert_eq!(status, 200, "{v}");
@@ -97,7 +97,7 @@ impl Emergency {
         confirmed(device, code, &v)
     }
 
-    async fn enrol(&self, org: &str, code: &str, device: &mut Device) -> (u16, Value) {
+    pub(super) async fn enrol(&self, org: &str, code: &str, device: &mut Device) -> (u16, Value) {
         let body = self.until_confirmed(org, code, device).await;
         self.step(org, "confirmEnrolment", body).await
     }

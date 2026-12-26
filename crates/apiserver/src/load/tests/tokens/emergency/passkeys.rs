@@ -232,6 +232,37 @@ async fn a_frozen_organization_s_account_gets_no_passkey() {
     m.s.end().await;
 }
 
+/// Whoever has another organization's emergency account is not told here that this one is frozen, or why:
+/// what they enrol there is answered the same as when it is not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_freeze_is_not_told_to_another_organization_s_account() {
+    let m = Emergency::new().await;
+    m.make_fresh().await;
+    let code = m.code("fresh", "newSetupCode").await;
+    let (status, v) = m.enrol("fresh", &code, &mut device(5)).await;
+    assert_eq!(status, 200, "{v}");
+    let (status, begun) = m.begins(&m.device).await;
+    assert_eq!(status, 200, "{begun}");
+    let enrol = without_a_code(made(&mut device(2), "", &begun));
+    let confirm = m.until_added(&m.device, &mut device(3), "safe").await;
+    let told = async || {
+        [
+            m.step("fresh", "enrol", enrol.clone()).await,
+            m.step("fresh", "confirmEnrolment", confirm.clone()).await,
+        ]
+    };
+    let before = told().await;
+    for (status, v) in &before {
+        assert!(*status == 400 && why(v).contains("ask for another"), "{v}");
+    }
+    let fresh = Scope::Organization {
+        org: Name::new("fresh").unwrap(),
+    };
+    m.s.e.freeze_to(&fresh, "changes").await;
+    assert_eq!(told().await, before);
+    m.s.end().await;
+}
+
 /// Of two removals at once that would leave none, one passkey stays. A sign-in that comes between what a
 /// removal reads and its write, with the passkey that goes or with another, leaves no session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

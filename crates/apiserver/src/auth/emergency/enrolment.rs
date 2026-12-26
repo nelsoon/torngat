@@ -90,9 +90,13 @@ pub(crate) async fn enrol(
         attestation_object: bytes(&asked.attestation_object)?,
     };
     let taken = by.taken(&org, asked.code.as_deref(), &asked.sealed);
-    let who = taken.await?.who;
-    let next = by.passkeys()?.enrol(&who, &asked.sealed, &answer, now());
-    to_sign(next.map_err(|why| not_taken(&org, why))?)
+    let taken = taken.await?;
+    let next = by
+        .passkeys()?
+        .enrol(&taken.who, &asked.sealed, &answer, now());
+    let next = next.map_err(|why| not_taken(&org, why))?;
+    by.is_still_fit(&org, &taken).await?;
+    to_sign(next)
 }
 
 /// `POST /v1/orgs/{org}/emergency:confirmEnrolment`: the passkey is the account's from here on.
@@ -142,14 +146,21 @@ impl Stranger {
         let found = read(&self.state, org).await?;
         let who = found.account();
         let who = who.and_then(|a| a.adds(found.code.as_ref()).ok());
-        let taken = Taken {
+        Ok(Taken {
             code: None,
             // Another organization's, or the account changed: told as one that is over.
             who: who.ok_or_else(ask_again)?,
             found,
-        };
-        self.is_fit(org, &taken.found, taken.needs()).await?;
-        Ok(taken)
+        })
+    }
+
+    /// To ask once what is sealed held for `taken`. Without a code nothing before that says that whoever
+    /// asks is of this organization, and nobody else is told that it is frozen; with one, it was asked.
+    async fn is_still_fit(&self, org: &Name, taken: &Taken) -> Result<(), ApiError> {
+        match taken.code {
+            Some(_) => Ok(()),
+            None => self.is_fit(org, &taken.found, taken.needs()).await,
+        }
     }
 
     async fn by_code(&self, org: &Name, code: &str) -> Result<Taken, ApiError> {
@@ -205,6 +216,7 @@ impl Stranger {
         let at = now();
         let passkey = self.passkeys()?.confirm(&taken.who, sealed, &answer, at);
         let passkey = passkey.map_err(|why| not_taken(org, why))?;
+        self.is_still_fit(org, &taken).await?;
         let needs = taken.needs();
         let Taken { code, found, .. } = taken;
         let with = code.as_ref().map(|(_, record)| record.kind());
