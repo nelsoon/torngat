@@ -251,8 +251,8 @@ an organization is frozen, its projects. Everything else stays refused.
 - The customer's people still sign in, read everything, list the freezes, and open the consoles of instances.
 - They can disable an identity provider of their organization, as that only takes access away. They cannot enable it again
   before the lift.
-- They can remove a key of a [service account](changes.md#service-accounts-can-be-recorded), for the same reason. They
-  cannot add one, nor make, disable, enable or delete an account.
+- They can turn off a [service account](changes.md#service-accounts-can-be-recorded) and remove a key of it, for the same
+  reason. They cannot add a key, nor make, turn on or delete an account.
 - What was asked for before the freeze goes on: a disk or an image that was being deleted is deleted, an image that was
   being fetched arrives, and so does the delete of a project that had begun when you froze its organization.
 - **An instance that was being deleted is not removed until the lift**, or until you allow deletes, though it is stopped.
