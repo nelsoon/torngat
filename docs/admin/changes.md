@@ -93,6 +93,25 @@ What else changes:
 - To go back to the previous version, move the two options back to `torngat-controller-serve.service`. Uploads that are not
   `ready` are lost again.
 
+## People and service accounts can use the customers' API
+
+- People of an organization can [sign in](../user/sign-in.md) with their own account, once you have recorded their
+  [identity provider](identity-providers.md) and given somebody a [role](cli.md#roles-and-access). A program can use the
+  key of a service account on its connection, as an administrator does with theirs. Each may do what the roles given to
+  them allow.
+- **Roles, service accounts and keys that were recorded before count from this version on.** Before you update, look at
+  what is there, and remove what you do not know:
+  - the roles: `torngat access list --org ORG` for each organization, and `torngat access list --project ORG/PROJECT` for
+    each project of it;
+  - the service accounts: `torngat api GET /v1/orgs/ORG/serviceAccounts`, and the keys of each:
+    `torngat api GET /v1/orgs/ORG/serviceAccounts/ACCOUNT/keys`.
+- **Only on the customers' address for the network, port 8443.** On `127.0.0.1:8080`, and for the operators' API, an
+  administrator's key is still the only way in.
+- **The controllers must reach the identity providers**, at port 443 of public addresses, and resolve their names: a
+  controller fetches a provider's signing keys itself. Where it cannot, a sign-in is answered `503`. A firewall in front of
+  the controllers must let that out; nothing new comes in.
+- Update every controller before you tell people: one of an earlier release refuses a sign-in with `401`.
+
 ## The permissions on identity providers have other names (breaking)
 
 `iam.providers.list`, `get`, `create`, `update` and `delete` are now `iam.identityProviders.list`, `get`, `create`,
