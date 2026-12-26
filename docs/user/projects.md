@@ -114,14 +114,15 @@ Your settings stay: the instances that should run start again by themselves then
   freeze's refusal, and that of the limit after the lift. Someone who must lose access meanwhile is removed at your
   identity provider: they cannot sign in again, but the session they have goes on to its end (1 hour after they signed in
   unless you chose another time, 24 hours at most). To stop them at once, disable the identity provider: that signs out
-  everybody of it, until the lift. A service account can still be turned off (`disabled`), and not on again before the lift, and a key of
+  everybody of it, until the lift. If you signed in with that provider yourself, add `--acknowledge-lock-out`: you are signed out
+  too. A service account can still be turned off (`disabled`), and not on again before the lift, and a key of
   it removed; a request that turns it off and changes anything else is refused. The message says what is frozen and the operator's reason. In `details`, `reason` is `FROZEN`, and
   `metadata` has the frozen `resource`, the id of the `freeze`, its `level` and the operator's reason as
   `freeze_reason`; only `resource` when the freeze's record is damaged. Someone who may not make the change anyway gets
   the usual refusal, which does not speak of the freeze.
 - You can still sign in, read everything, and open the console of an instance. An administrator of a frozen organization can
   still **disable** an identity provider, for example when its signing key was stolen, but not enable it again before the
-  lift.
+  lift. For the one they signed in with, that needs `--acknowledge-lock-out`, and nobody of it signs in before the lift.
 - An instance that was being deleted when the freeze came is stopped, at both levels, and stays until the lift, or until the operator allows deletes, then
   goes by itself; its
   operation still says "waiting for the instance's node to stop it". A volume or an image

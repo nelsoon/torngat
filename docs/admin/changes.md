@@ -114,7 +114,8 @@ What else changes:
   controller fetches a provider's signing keys itself. Where it cannot, a sign-in is answered `503`. A firewall in front of
   the controllers must let that out; nothing new comes in.
 - **An `admin` who disables the identity provider that they signed in with is refused it** (`409 WOULD_LOCK_OUT`) until they add
-  `--acknowledge-lock-out`: it locks them out too. A script with an administrator's key is not asked.
+  `--acknowledge-lock-out`: it locks them out too. A script with an administrator's key is not asked. While a controller of an earlier
+  release leads, it disables without asking.
 - Update every controller before you tell people: one of an earlier release refuses a sign-in with `401`.
 
 ## The permissions on identity providers have other names (breaking)

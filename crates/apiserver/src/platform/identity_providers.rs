@@ -35,7 +35,7 @@ fn within(by: Authorized) -> Within {
 }
 
 /// The keys of the platform's providers ([`Owner::new`]).
-fn keys() -> Result<(Prefix, Prefix, Key), ApiError> {
+pub(crate) fn keys() -> Result<(Prefix, Prefix, Key), ApiError> {
     Ok((
         (&store_key("iam", &["platform", "providers"])?).into(),
         (&store_key("iam", &["gone", "platform", "providers"])?).into(),

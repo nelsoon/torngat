@@ -138,9 +138,10 @@ torngat provider disable --platform ops
 
 1. **Disable the provider in every organization that uses it**: `torngat provider disable acme/corp`. Each organization
    has its own record, and `disable` stops that one only. Look for the same issuer with `torngat provider list --org`
-   for each organization. No deny rule holds an administrator's key back. An `admin` of the organization can be
-   refused by a [deny rule](../user/access.md#deny-rules-what-nobody-may-do-whatever-their-roles): they delete the rule
-   first, or ask you.
+   for each organization. **An `admin` who signed in with that same provider adds `--acknowledge-lock-out`**: without it they are
+   refused, and the provider is NOT stopped. An administrator's key does not need it. No deny rule holds an administrator's
+   key back. An `admin` of the organization can be refused by a
+   [deny rule](../user/access.md#deny-rules-what-nobody-may-do-whatever-their-roles): they delete the rule first, or ask you.
    If the platform uses it too (`torngat provider list --platform`), disable it there:
    `torngat provider disable --platform ops`.
 2. **Replace the key at the provider**, and see that the stolen one is gone from its key set (the address in `jwks_uri` of

@@ -164,8 +164,10 @@ torngat deny-rule delete acme/no-prod-deletes
 - An exception for somebody of an identity provider that was deleted since lets nobody through. The rule still says `active`.
 - **A rule can hold back the emergency stop of an identity provider**, when it denies you every change or `iam.identityProviders.update`.
   Delete the rule first, or ask the platform's operator, whose key no rule holds back.
-- **Who disables the identity provider that they signed in with locks themselves out**, and everybody else of it. Nothing asks
-  you first. An `admin` of another provider, or the platform's operator with their key, enables it again.
+- **Who disables the identity provider that they signed in with locks themselves out**, and everybody else of it. So you
+  are refused that (`409 WOULD_LOCK_OUT`, the provider is NOT stopped) until you say that you know it:
+  `torngat provider disable acme/corp --acknowledge-lock-out`. When the provider's signing key is stolen, do say it. An `admin` of
+  another provider, or the platform's operator with their key, enables it again.
 
 `torngat deny-rule list` is for an `admin` and an `auditor` of the organization. **STATE** (`status.state` in the API) says what each does:
 

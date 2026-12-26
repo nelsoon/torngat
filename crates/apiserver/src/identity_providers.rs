@@ -1128,6 +1128,59 @@ mod race_tests {
         store.shutdown().await.unwrap();
     }
 
+    /// #557: who stops a provider without the acknowledgement: refused to a person of it, an operator
+    /// for one of the platform's; not to a person of another provider of its name, to a service
+    /// account, whatever its uid, or to an administrator's key.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_a_person_of_the_provider_is_asked() {
+        use crate::testing::{self, operator, person, service_account};
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = testing::open_store(dir.path()).await;
+        testing::write_project(&store, "acme", "web").await;
+        let of_platform = crate::platform::identity_providers::keys().unwrap();
+        let of_platform = Owner::new(Scope::Platform, of_platform).provider("idp");
+        for (side, p) in [
+            (crate::routes::Side::Tenant, idp("acme")),
+            (crate::routes::Side::Platform, of_platform.unwrap()),
+        ] {
+            let st = testing::state_of(side, &store, dir.path());
+            let on_platform = p.owner.scope == Scope::Platform;
+            let let_in = async || crate::auth::proof::let_in(&st, &Scope::Platform).await;
+            let within = async || match on_platform {
+                false => within(&st, &p.owner.scope).await,
+                true => Within::Platform {
+                    by: let_in().await.unwrap(),
+                    stops: true,
+                },
+            };
+            let key = testing::principal();
+            let spec = json!({"spec": {"issuer": "https://idp.example", "audiences": ["torngat"]}});
+            let spec = serde_json::from_value(spec).unwrap();
+            let made = create_in(&st, &key, within().await, p.clone(), spec).await;
+            let uid = made.unwrap().0.metadata.uid.as_u128();
+            let person = if on_platform { operator } else { person };
+            let stop = async |by: &Principal, acknowledged: bool| {
+                let set = Set::Disabled { acknowledged };
+                set_disabled(&st, by, within().await, p.clone(), set).await
+            };
+            let refused = stop(&person(uid, "ann"), false).await;
+            assert!(
+                matches!(refused, Err(ApiError::WouldLockOut(_))),
+                "{refused:?}"
+            );
+            for (by, acknowledged) in [
+                (person(uid, "ann"), true),
+                (person(uid + 1, "ann"), false),
+                (service_account(uid), false),
+                (key, false),
+            ] {
+                let done = stop(&by, acknowledged).await.unwrap();
+                assert!(done.0.spec.disabled, "{by:?}");
+            }
+        }
+        store.shutdown().await.unwrap();
+    }
+
     /// A provider written, or another one recorded or deleted, between a delete's reading and its
     /// write: the delete is refused and nothing is written.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
