@@ -243,7 +243,7 @@ impl Served {
     /// The same, or the status that refused it.
     async fn asked(&self, text: Option<&str>) -> Result<Open, StatusCode> {
         let at = self.at[usize::from(text.is_none())];
-        self.console_at(at, text).await
+        self.asked_at(at, text).await
     }
 
     /// The console, opened with the key number `n` of a service account.
@@ -251,10 +251,15 @@ impl Served {
         let key = testing::proved(Some(torngat_pki::admin::AdminFingerprint([n; 32])));
         let app = self.s.app.clone().layer(axum::Extension(key));
         let at = serve(app, &self.from).await;
-        self.console_at(at, None).await
+        let open = self.asked_at(at, None).await;
+        open.unwrap_or_else(|s| panic!("{s}"))
     }
 
-    async fn console_at(&self, at: std::net::SocketAddr, text: Option<&str>) -> Open {
+    async fn asked_at(
+        &self,
+        at: std::net::SocketAddr,
+        text: Option<&str>,
+    ) -> Result<Open, StatusCode> {
         let mut req = format!("ws://{at}{CONSOLE}").into_client_request().unwrap();
         if let Some(text) = text {
             let bearer = format!("Bearer {text}").parse().unwrap();
