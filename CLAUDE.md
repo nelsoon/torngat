@@ -152,7 +152,8 @@ summary (it is our change record, SOC 2 CC8.1). The template is in
    A diff that touches any path below is High, whatever the table gives: the risk gate fails it
    without `risk-high-approved` (`.github/workflows/test-integrity.yml`; a script checks the lists match).
    Gate paths: `crates/keys/`, `crates/pki/`, `crates/attest/`, `crates/proto/`,
-   `crates/oidc/`, `crates/iam/`, `crates/fetch/`, `crates/accounts/`, `api/`, `proto/`,
+   `crates/oidc/`, `crates/iam/`, `crates/fetch/`, `crates/accounts/`, `crates/formula-client/`, `formulas/`,
+   `api/`, `proto/`,
    `.github/`, `.claude/`, `.config/`, `CLAUDE.md`, `docs/SECURITY-NOTES.md`.
 
 2. Badge, alert and dots must agree:

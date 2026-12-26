@@ -492,7 +492,7 @@ gate_mutant() { # gate_mutant LABEL SED-SCRIPT FILE: caught when gate_paths repo
 }
 gate_mutant 'a path dropped from the gate' 's/|\\\.config\///' "$ti"
 gate_mutant 'a crates path dropped from the gate' 's/(keys|pki|attest|proto|/(keys|pki|attest|/' "$ti"
-for c in oidc iam fetch accounts; do
+for c in oidc iam fetch accounts formula-client; do
   gate_mutant "crates/$c dropped from the gate" "s/|$c//" "$ti"
   gate_mutant "crates/$c dropped from CLAUDE.md's Gate paths" "s/\`crates\\/$c\\/\`, //" CLAUDE.md
 done
