@@ -194,7 +194,10 @@ keep; a session that nobody holds; a sign-in that is refused) within a minute fr
 IPv6 address counts with its whole /64), that address gets `429 RESOURCE_EXHAUSTED` ("too many failed
 authentications from this address") until the minute has passed, even with the administrator's key. Other machines behind
 the same NAT or in the same /64 share that count, so a stray or hostile one there can keep you out of the network
-listener a minute at a time. A request whose key cannot be checked now (the controller cannot read the cluster's
+listener a minute at a time. A key that is not known on an organization's route, where a service account's key could be
+meant, counts once a minute only; after 120 refusals in a minute that key alone gets the `429`. And one address has at most
+8 sessions, 8 keys of service accounts and 4 lists of identity providers read at the same time: a request past that gets
+`503 UNAVAILABLE`, is not counted, and can be sent again. A request whose key cannot be checked now (the controller cannot read the cluster's
 store, for example when it is cut off from the others: the API answers `503 UNAVAILABLE`, "the caller's key cannot
 be checked now: retry"; or it has not caught up with the cluster yet: "this controller has not caught up with the
 cluster yet: retry") is not a refused request and does not count: retry it, here or at another controller. The

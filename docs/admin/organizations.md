@@ -204,8 +204,11 @@ torngat freeze lift acme/web --reason "paid"
 **What a freeze refuses.** Every create, change and delete in what is frozen, with `403 PERMISSION_DENIED` and your reason.
 That holds for everyone, also for you with an administrator key on the customer's own routes. No role is
 given or taken away there either, and the
-limits of a frozen organization are not changed. Someone who must lose access at once is stopped at the customer's identity provider, or
-by disabling the provider. A service account of the organization can still be turned off, and a key of it removed.
+limits of a frozen organization are not changed. **Someone who must lose access at once** is stopped by disabling the
+identity provider they signed in with: that signs out everybody of it, and it cannot be enabled again before the lift.
+Removing them at the provider stops only their next sign-in: their session goes on to its end, 1 hour after they signed in
+unless the organization chose another time, 24 hours at most, and until then they can read and open consoles. A service
+account of the organization can still be turned off, and a key of it removed.
 
 **The level `changes`.** The instances run as without a freeze: one whose process ended is started again, within about 10
 seconds, less often while it keeps ending; one that waits for a node is placed; one that was asked for just before the freeze
