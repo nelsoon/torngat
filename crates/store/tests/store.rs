@@ -2541,8 +2541,9 @@ fn transact_is_called_only_where_allowed() {
 /// (`crates/apiserver/src/platform/state.rs`, #557, likewise), `Volume.Key`
 /// (`crates/controller/src/volume_keys.rs`, #555, likewise), `Project.End`
 /// (`crates/seam/src/operations/project.rs`, #555, likewise), the API's plain writes made on the
-/// proof of their request (`crates/apiserver/src/auth/proof.rs`, #556, likewise), and the sessions of
-/// people who sign in (`crates/apiserver/src/auth/exchange.rs`, #558, likewise), with their tests,
+/// proof of their request (`crates/apiserver/src/auth/proof.rs`, #556, likewise), the sessions of
+/// people who sign in (`crates/apiserver/src/auth/exchange.rs`, #558, likewise) and that of an emergency
+/// account (`crates/apiserver/src/auth/emergency.rs`, #557, likewise), with their tests,
 /// the freeze's tests (`crates/controller/tests/freeze.rs`, #552) and the operations' writes on a
 /// request's decision (`crates/members/src/proved.rs`, #556, likewise). (A struct literal or a decoded
 /// entry is not caught by a name: those are for tests and the decoders.)
@@ -2586,6 +2587,8 @@ fn a_transaction_entry_is_made_only_where_allowed() {
             || f == "crates/apiserver/src/load/tests/proof.rs"
             || f == "crates/apiserver/src/auth/exchange.rs"
             || f == "crates/apiserver/src/load/tests/tokens/exchange.rs"
+            || f == "crates/apiserver/src/auth/emergency.rs"
+            || f == "crates/apiserver/src/load/tests/tokens/emergency.rs"
             || f == "crates/controller/tests/freeze.rs"
             || f == "crates/members/src/proved.rs"
     };
