@@ -168,7 +168,7 @@ func (m *maker) truth(depth int) *node {
 	return n
 }
 
-// condition makes a formula on condition/1: the tags in each of their forms, and times.
+// condition makes a formula on condition/1: the tags in each of their forms, times, and constants.
 func (m *maker) condition(depth int) *node {
 	of := func() *node { return m.condition(depth - 1) }
 	if depth > 0 {
@@ -191,7 +191,7 @@ func (m *maker) condition(depth int) *node {
 		tag = part("index", tags, key)
 	}
 	equal := pick(m, []string{"==", "!="})
-	switch m.IntN(8) {
+	switch m.IntN(9) {
 	case 0:
 		return &node{op: "has", s: key.s, parts: []*node{tags}}
 	case 1:
@@ -202,6 +202,12 @@ func (m *maker) condition(depth int) *node {
 		return part(equal, m.constant("string"), tag)
 	case 4:
 		return part(equal, tag, m.constant("string"))
+	case 5:
+		of := pick(m, []string{"int", "string", "bool"})
+		if m.IntN(2) == 0 {
+			return part("in", m.constant(of), part("list", m.constant(of), m.constant(of)))
+		}
+		return part(equal, m.constant(of), m.constant(of))
 	}
 	return part(pick(m, []string{"<", "<=", ">", ">=", equal}), m.time(2), m.time(2))
 }
@@ -345,6 +351,17 @@ func TestTheComparisonFindsAPlantedBug(t *testing.T) {
 
 // What the generator makes has every part of the language that is allowed.
 func TestTheGeneratorMakesEveryAllowedPart(t *testing.T) {
+	makes(t, func(m *maker) *node { return m.of("bool", 5) }, []string{"int", "string", "bool", "name",
+		"list", "not", "neg", "cond", "or", "and", "==",
+		"!=", "<", "<=", ">", ">=", "in", "+", "-", "*", "/", "%", "index", "field", "has", "size",
+		"contains", "startsWith", "endsWith", "all", "exists"})
+	makes(t, func(m *maker) *node { return m.condition(5) }, []string{"int", "string", "bool", "name",
+		"list", "time", "not", "cond", "or", "and", "==",
+		"!=", "<", "<=", ">", ">=", "in", "index", "field", "has"})
+}
+
+func makes(t *testing.T, one func(*maker) *node, want []string) {
+	t.Helper()
 	m := &maker{Rand: rand.New(rand.NewPCG(1, 0))}
 	seen := map[string]bool{}
 	var look func(n *node)
@@ -355,11 +372,8 @@ func TestTheGeneratorMakesEveryAllowedPart(t *testing.T) {
 		}
 	}
 	for range 5_000 {
-		look(m.of("bool", 5))
+		look(one(m))
 	}
-	want := []string{"int", "string", "bool", "name", "list", "not", "neg", "cond", "or", "and", "==",
-		"!=", "<", "<=", ">", ">=", "in", "+", "-", "*", "/", "%", "index", "field", "has", "size",
-		"contains", "startsWith", "endsWith", "all", "exists"}
 	slices.Sort(want)
 	if got := slices.Sorted(maps.Keys(seen)); !slices.Equal(got, want) {
 		t.Errorf("makes %v", got)

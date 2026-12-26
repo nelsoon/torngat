@@ -16,10 +16,10 @@ use torngat_api::custom_limit::{LimitedKind, MAX_EXPRESSION_LEN};
 use torngat_formula_client::frame::{MAX_FRAME, read_frame, write_frame};
 use torngat_formula_client::message::{Failed, Truth};
 use torngat_formula_client::{
-    CallError, CheckedCondition, Down, Evaluated, Formulas, MAX_CONDITIONS, MeasuredCondition,
-    NamedTag, Reason,
+    CallError, CheckedCondition, Down, Evaluated, Formulas, MAX_CONDITIONS, MAX_CONDITIONS_CHECKED,
+    MeasuredCondition, NamedTag, Reason,
 };
-use torngat_iam::{FormulaEnv, MAX_FORMULA_LEN, MAX_FORMULAS_ASKED};
+use torngat_iam::{FormulaEnv, MAX_CONDITIONS_PER_NODE, MAX_FORMULA_LEN, MAX_FORMULAS_ASKED};
 
 const HELLO: &str = r#"{"protocol":1,"views":["condition/1"],"implementation":"cel-go 0.33.5"}"#;
 const LIMITS: &str = r#"{"protocol":1,"views":["limit/image/1","limit/instance/1","limit/network/1","limit/volume/1"],"implementation":"cel-go 0.33.5"}"#;
@@ -261,6 +261,35 @@ async fn a_request_on_conditions_over_a_bound_is_not_sent() {
     assert_eq!(p.bodies().len(), sent.len());
 }
 
+/// A check has at most as many formulas as a node can have, and none with an escape that the look for
+/// its tags does not know: such a formula is not sent, so a right answer to one is never `Lost`.
+#[tokio::test]
+async fn a_check_of_conditions_has_its_own_bound_and_no_other_escape() {
+    let none = r#"{"names":[],"tags":[],"depth":1,"nodes":1}"#;
+    let results = vec![none; MAX_CONDITIONS_CHECKED].join(",");
+    let p = StandIn::new(HELLO, &format!(r#"{{"id":ID,"results":[{results}]}}"#));
+    let c = p.client();
+    let full = ["true"; MAX_CONDITIONS_CHECKED];
+    let checked = c.check_conditions(&full).await.unwrap();
+    assert_eq!(checked.results.len(), 32);
+    let asked = c.check_conditions(&["true"; MAX_CONDITIONS_CHECKED + 1]);
+    assert_eq!(asked.await, Err(CallError::Unasked));
+    for escape in [
+        r"\x6f",
+        r"\r",
+        r"\157",
+        r"\u006f",
+        r"\U0000006f",
+        r"\a",
+        r"\?",
+    ] {
+        let formula = format!("resource.tags.env == 'pr{escape}d'");
+        let asked = c.check_conditions(&[&formula]).await;
+        assert_eq!(asked, Err(CallError::Unasked), "{formula}");
+    }
+    assert_eq!(p.bodies().len(), 2);
+}
+
 /// A client is for limits or for conditions, and so is its program: the one is never asked about the
 /// other.
 #[tokio::test]
@@ -292,6 +321,7 @@ async fn limits_and_conditions_are_asked_of_their_own_program() {
 #[test]
 fn the_bounds_and_the_view_of_conditions_are_those_of_what_is_stored() {
     assert_eq!(MAX_CONDITIONS, MAX_FORMULAS_ASKED);
+    assert_eq!(MAX_CONDITIONS_CHECKED, MAX_CONDITIONS_PER_NODE);
     assert_eq!(MAX_EXPRESSION_LEN, MAX_FORMULA_LEN);
     let env = serde_json::to_value(FormulaEnv::Condition1).unwrap();
     assert!(HELLO.contains(&env.to_string()));

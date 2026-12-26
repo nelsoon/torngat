@@ -1,7 +1,6 @@
 package formula
 
 import (
-	"maps"
 	"slices"
 
 	"cel.dev/cel-go/cel"
@@ -20,9 +19,9 @@ const (
 	maxRecursion = 32
 )
 
-// functions is the allowed part of the language: each function with its overloads. A function whose
-// price cel-go does not count is not here (conversions, format), nor one that runs a language of its
-// own (matches).
+// functions is the allowed part of the language in limits: each function with its overloads. A
+// function whose price cel-go does not count is not here (conversions, format), nor one that runs a
+// language of its own (matches).
 var functions = map[string][]string{
 	"_&&_":                nil,
 	"_||_":                nil,
@@ -49,26 +48,44 @@ var functions = map[string][]string{
 	"endsWith":            nil,
 }
 
-// withTimes is the allowed part for a view that has a time: functions, and besides a time that the
-// formula writes, and the order of two times. cel-go counts 1 for each of them. That is right for the
-// order; for timestamp() it is as long as its text is short, so it takes only a text that is a time
-// (isTime). Nothing else is allowed on a time: no duration, no part of a date, no conversion.
-var withTimes = func() map[string][]string {
-	all := maps.Clone(functions)
-	all["timestamp"] = []string{"string_to_timestamp"}
-	for name, overload := range map[string]string{
-		"_<_": "less_timestamp", "_<=_": "less_equals_timestamp",
-		"_>_": "greater_timestamp", "_>=_": "greater_equals_timestamp",
-	} {
-		all[name] = append(slices.Clone(all[name]), overload)
-	}
-	return all
-}()
+// language is the allowed part of CEL on a view.
+type language struct {
+	macros    []string
+	functions map[string][]string
+	// whether a list has only constants that the formula writes
+	constants bool
+}
 
-// language is the environment without the names of a view.
-func language(parts map[string][]string) []cel.EnvOption {
-	allowed := env.NewLibrarySubset().AddIncludedMacros("all", "exists", "has")
-	for name, overloads := range parts {
+var ofLimits = language{macros: []string{"all", "exists", "has"}, functions: functions}
+
+// ofConditions is a list of its own and not that of the limits with more in it: what can do nothing
+// with tags of exact values and a time is not in it, as a part can be added later and never taken
+// away. cel-go counts 1 for timestamp() and for the order of two times. That is right for the order;
+// for timestamp() it is as long as its text is short, so it takes only a text that is a time (isTime).
+var ofConditions = language{
+	macros: []string{"has"},
+	functions: map[string][]string{
+		"_&&_":      nil,
+		"_||_":      nil,
+		"!_":        nil,
+		"_?_:_":     nil,
+		"_==_":      nil,
+		"_!=_":      nil,
+		"_<_":       {"less_timestamp"},
+		"_<=_":      {"less_equals_timestamp"},
+		"_>_":       {"greater_timestamp"},
+		"_>=_":      {"greater_equals_timestamp"},
+		"_[_]":      {"index_map"},
+		"@in":       {"in_list", "in_map"},
+		"timestamp": {"string_to_timestamp"},
+	},
+	constants: true,
+}
+
+// options is the environment without the names of a view.
+func (l language) options() []cel.EnvOption {
+	allowed := env.NewLibrarySubset().AddIncludedMacros(l.macros...)
+	for name, overloads := range l.functions {
 		f := &env.Function{Name: name}
 		for _, id := range overloads {
 			f.Overloads = append(f.Overloads, &env.Overload{ID: id})
@@ -167,7 +184,7 @@ func (w *walk) one(e ast.Expr, depth int) *Failed {
 		return w.one(s.Operand(), depth+1)
 	case ast.CallKind:
 		c := e.AsCall()
-		if _, ok := w.view.functions[c.FunctionName()]; !ok {
+		if _, ok := w.view.language.functions[c.FunctionName()]; !ok {
 			return w.fail(e, NotAllowed)
 		}
 		switch args := c.Args(); c.FunctionName() {
@@ -192,7 +209,13 @@ func (w *walk) one(e ast.Expr, depth int) *Failed {
 		}
 		return w.all(depth+1, c.Args()...)
 	case ast.ListKind:
-		return w.all(depth+1, e.AsList().Elements()...)
+		elements := e.AsList().Elements()
+		for _, e := range elements {
+			if w.view.language.constants && e.Kind() != ast.LiteralKind {
+				return w.fail(e, NotAllowed)
+			}
+		}
+		return w.all(depth+1, elements...)
 	case ast.ComprehensionKind:
 		return w.comprehension(e, depth+1)
 	}

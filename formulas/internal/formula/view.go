@@ -17,10 +17,9 @@ import (
 
 // View is what a formula can read: names, each with its type.
 type View struct {
-	Name   string
-	fields map[string]*kind
-	// the allowed part of the language here
-	functions map[string][]string
+	Name     string
+	fields   map[string]*kind
+	language language
 	// whether it has the tags of a node
 	tagged bool
 	env    *cel.Env
@@ -82,11 +81,11 @@ func NewView(name string, declared map[string]any) (*View, error) {
 	if err != nil {
 		return nil, err
 	}
-	v := &View{Name: name, fields: all.fields, functions: functions, tagged: all.holds(isTags)}
-	if all.holds(func(k *kind) bool { return k.is(types.TimestampKind) }) {
-		v.functions = withTimes
+	v := &View{Name: name, fields: all.fields, language: ofLimits, tagged: all.holds(isTags)}
+	if v.tagged {
+		v.language = ofConditions
 	}
-	options := append(language(v.functions), cel.CustomTypeProvider(objects))
+	options := append(v.language.options(), cel.CustomTypeProvider(objects))
 	for name, k := range v.fields {
 		options = append(options, cel.Variable(name, k.t))
 	}

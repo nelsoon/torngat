@@ -1,7 +1,6 @@
 package serve
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -40,7 +39,7 @@ func TestTheProtocolOfConditionsKnownAnswers(t *testing.T) {
 		{
 			`{"id":1,"op":"check","env":"condition/1","formulas":["resource.tags.env in ['prod','dev'] && has(resource.tags.team)","request.time < timestamp('2027-06-30T00:00:00Z')","resource.tags.env.size() == 4","request.time < timestamp('soon')"]}`,
 			`{"id":1,"results":[{"names":["resource.tags"],"tags":[{"key":"env","values":["dev","prod"]},{"key":"team","values":[]}],"depth":5,"nodes":11},` +
-				`{"names":["request.time"],"tags":[],"depth":3,"nodes":5},{"failed":"not_allowed","at":8},{"failed":"not_allowed","at":24}]}`,
+				`{"names":["request.time"],"tags":[],"depth":3,"nodes":5},{"failed":"not_allowed","at":22},{"failed":"not_allowed","at":24}]}`,
 		},
 		{
 			`{"id":2,"op":"evaluate","env":"condition/1","formulas":["resource.tags['cost-center'] == 'r-12'","resource.tags.env == 'dev'","resource.tags.team == 'core'","request.time > timestamp('2027-03-01T00:00:00Z')"],"input":` + input + `}`,
@@ -80,7 +79,9 @@ func TestARequestHasSoManyFormulas(t *testing.T) {
 }
 
 // 96 of the longest conditions, with as many tags or times as a formula can have, and what is said of
-// them: they fit a frame and are answered in the time of a request. The log has the times.
+// them: they fit a frame and are answered in the time of a request. The log has the times. A check
+// answers with the values, each quote in them as two bytes again beside what is around them: 96 of
+// those would pass a frame, so the client has at most `checked` in one check.
 func TestTheLargestRequestsOnConditions(t *testing.T) {
 	s := asConditions(t)
 	// What is slow here is the machine: the times are read in the log, without load.
@@ -94,24 +95,35 @@ func TestTheLargestRequestsOnConditions(t *testing.T) {
 		values = append(values, fmt.Sprintf("'%c%c'", 'a'+i/26, 'a'+i%26))
 	}
 	const input = `{"resource":{"tags":{"a":"zz"}},"request":{"time":"2027-03-01T00:00:00.123456789Z"}}`
+	// MAX_CONDITIONS_CHECKED of crates/formula-client.
+	const checked = 32
 	for name, text := range map[string]string{
 		"times":  fill("request.time!=timestamp('2027-03-01T05:30:00.123456788+05:30')", 6),
 		"tags":   fill("resource.tags.a!='c'", 6),
 		"values": "!(resource.tags.a in[" + strings.Join(values, ",") + "])",
+		"html":   "resource.tags.a!='" + strings.Repeat("<>&", 333) + "'",
+		"quotes": "resource.tags.a!='" + strings.Repeat(`"`, 1000) + "'",
 	} {
 		var asked []string
 		for i := range wire.MaxConditions {
 			// A text of its own each: none is kept already.
 			asked = append(asked, fmt.Sprintf("%s//%02d", text, i))
 		}
-		texts, _ := json.Marshal(asked)
 		for op, with := range map[string]string{"check": "", "evaluate": `,"input":` + input} {
+			asked := asked
+			if op == "check" && name == "quotes" {
+				asked = asked[:checked]
+			}
+			texts := string(asJSON(asked))
 			body := fmt.Sprintf(`{"id":1,"op":"%s","env":"condition/1","formulas":%s%s}`, op, texts, with)
 			start := time.Now()
 			answer := c.ask(body)
 			t.Logf("%-6s %-8s %3d KiB asked, %3d KiB answered in %s", name, op, len(body)>>10, len(answer)>>10, time.Since(start))
-			if n := strings.Count(answer, `"nodes"`) + strings.Count(answer, `{"value":true}`); n != wire.MaxConditions {
+			if n := strings.Count(answer, `"nodes"`) + strings.Count(answer, `{"value":true}`); n != len(asked) {
 				t.Errorf("%s: %s: %d have an answer: %.300s", name, op, n, answer)
+			}
+			if len(answer) > wire.MaxFrame {
+				t.Errorf("%s: %s: an answer of %d bytes", name, op, len(answer))
 			}
 		}
 	}

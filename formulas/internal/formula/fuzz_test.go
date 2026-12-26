@@ -23,6 +23,8 @@ func FuzzFormula(f *testing.F) {
 
 // The same of conditions, and that an answer rests on the tags that the formula is said to name alone.
 func FuzzCondition(f *testing.F) {
+	// The program takes these escapes, and the API's scan does not: no vectors.
+	f.Add(`resource.tags.env == '\x00' || resource.tags.env in ['\000', '\x00\x00']`)
 	fuzz(f, conditions(f), "testdata/conditions", tagged)
 }
 
@@ -91,10 +93,15 @@ func onlyNamed(input Input, named []NamedTag) Input {
 	some := map[string]any{}
 	for _, tag := range named {
 		if value, ok := all[tag.Key]; ok {
-			some[tag.Key] = "\x00"
-			if slices.Contains(tag.Values, value.(string)) {
-				some[tag.Key] = value
+			if !slices.Contains(tag.Values, value.(string)) {
+				// The program takes '\x00' in a formula, which the API's scan refuses: not one of those.
+				other := "\x00"
+				for slices.Contains(tag.Values, other) {
+					other += "\x00"
+				}
+				value = other
 			}
+			some[tag.Key] = value
 		}
 	}
 	return Input{"resource": map[string]any{"tags": some}, "request": input["request"]}

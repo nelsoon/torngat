@@ -2,6 +2,7 @@
 package serve
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -115,12 +116,23 @@ func read(c net.Conn) ([]byte, error) {
 }
 
 func send(c net.Conn, message any) bool {
-	body, err := json.Marshal(message)
-	if err != nil {
+	body := asJSON(message)
+	if body == nil {
 		return false
 	}
 	c.SetWriteDeadline(time.Now().Add(transfer))
 	return wire.WriteFrame(c, body) == nil
+}
+
+// asJSON writes `<`, `>` and `&` as they are, where Go would take six bytes for each. nil is an error.
+func asJSON(message any) []byte {
+	var body bytes.Buffer
+	to := json.NewEncoder(&body)
+	to.SetEscapeHTML(false)
+	if to.Encode(message) != nil {
+		return nil
+	}
+	return bytes.TrimSuffix(body.Bytes(), []byte("\n"))
 }
 
 // answer gives nil for a request whose time went by before its turn came: nobody waits for it.

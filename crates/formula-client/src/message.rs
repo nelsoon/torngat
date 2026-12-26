@@ -17,6 +17,9 @@ pub const PROTOCOL: u32 = 1;
 pub const MAX_FORMULAS: usize = MAX_PER_KIND;
 /// Most formulas of one request on conditions: `MAX_FORMULAS_ASKED` of `crates/iam`.
 pub const MAX_CONDITIONS: usize = 96;
+/// Most formulas of one check of conditions: as many as a node can have. The answer has the values that
+/// they name, and that of more could pass a frame.
+pub const MAX_CONDITIONS_CHECKED: usize = 32;
 /// Largest input of a request, as JSON, in bytes.
 pub const MAX_INPUT: usize = 128 * 1024;
 /// Longest name that a program gives itself.
@@ -37,10 +40,11 @@ impl View {
         }
     }
 
-    pub fn max_formulas(self) -> usize {
-        match self {
-            Self::Limit(_) => MAX_FORMULAS,
-            Self::Condition => MAX_CONDITIONS,
+    pub fn max_formulas(self, op: Op) -> usize {
+        match (self, op) {
+            (Self::Limit(_), _) => MAX_FORMULAS,
+            (Self::Condition, Op::Check) => MAX_CONDITIONS_CHECKED,
+            (Self::Condition, Op::Evaluate) => MAX_CONDITIONS,
         }
     }
 
@@ -240,7 +244,8 @@ impl Of for Checked {
 
 impl Of for CheckedCondition {
     /// And every tag is in the formula, as far as that is seen without reading it: a text that it had
-    /// to write with an escape is not looked for. None is named without the field, nor the field
+    /// to write with an escape is not looked for. Those are the five that `scan` lets through; a
+    /// formula with another was not sent. None is named without the field, nor the field
     /// without one.
     fn can_be_of(&self, formula: &str, view: View) -> bool {
         let is_there = |text: &String| {

@@ -38,9 +38,10 @@ Go is the version in `go.mod`. Nothing is fetched: every module is in `vendor/`.
 ## Rules
 
 - **The language** is the list in `internal/formula/language.go`. It is a contract: a part is only
-  ever added, it is standard CEL, and it comes with vectors. cel-go's own extensions stay out. What a
-  view adds goes by the types of its fields: one with a `time` has `timestamp('...')` and the order of
-  times (`withTimes`), and `tags` are used in the forms of `exact` alone. The limits have neither.
+  ever added, it is standard CEL, and it comes with vectors. cel-go's own extensions stay out. Limits
+  and conditions have a list each (`ofLimits`, `ofConditions`), and nothing goes from one to the other
+  by itself. A view with a field of the type `tags` has that of conditions, and its tags are used in
+  the forms of `exact` alone.
 - **Vectors** (`internal/formula/testdata/vectors/`, and `testdata/conditions/vectors/`) are only added, in a new file, and name no
   implementation. A case that the fuzzer finds becomes one.
 - **Another version of cel-go** has a pull request of its own: `go.mod`, `vendor/`, `licences.toml`

@@ -203,7 +203,8 @@ func TestAnInputOfConditions(t *testing.T) {
 	}
 }
 
-// What conditions add to the language is in no view of the limits, whose formulas mean what they did.
+// What conditions have besides is in no view of the limits, whose formulas mean what they did, and
+// conditions have a list of their own, shorter than that of the limits.
 func TestOnlyConditionsHaveTimesAndNamedTags(t *testing.T) {
 	for name, v := range views(t) {
 		m, f := v.make("project.tags.env.startsWith('p') && size(project.tags) > 0")
@@ -215,10 +216,9 @@ func TestOnlyConditionsHaveTimesAndNamedTags(t *testing.T) {
 		}
 	}
 	v := conditions(t)
-	for name := range v.env.Functions() {
-		if _, ok := functions[name]; !ok && name != "timestamp" {
-			t.Errorf("conditions have %s", name)
-		}
+	want := []string{"!_", "@in", "_!=_", "_&&_", "_<=_", "_<_", "_==_", "_>=_", "_>_", "_?_:_", "_[_]", "_||_", "timestamp"}
+	if got := slices.Sorted(maps.Keys(v.env.Functions())); !slices.Equal(got, want) {
+		t.Errorf("conditions have %q", got)
 	}
 	for _, text := range []string{"google.protobuf.Timestamp == google.protobuf.Timestamp", "timestamp == timestamp"} {
 		if _, f := v.make(text); f == nil || f.Reason != UnknownName {

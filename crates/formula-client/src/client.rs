@@ -166,6 +166,7 @@ impl Formulas {
     }
 
     /// Whether each formula can be kept for a condition, and the tags that it names. Runs none.
+    /// At most [`MAX_CONDITIONS_CHECKED`](crate::MAX_CONDITIONS_CHECKED) of them.
     pub async fn check_conditions(
         &self,
         formulas: &[&str],
@@ -194,7 +195,7 @@ impl Formulas {
         input: Option<&RawValue>,
     ) -> Result<Answered<T>, CallError> {
         let fits = self.views.contains(&view)
-            && (1..=view.max_formulas()).contains(&formulas.len())
+            && (1..=view.max_formulas(op)).contains(&formulas.len())
             && input.is_none_or(|i| i.get().len() <= MAX_INPUT)
             && formulas.iter().all(|f| scan(f).is_ok());
         if !fits {

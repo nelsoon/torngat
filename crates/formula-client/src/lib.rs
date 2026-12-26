@@ -26,6 +26,6 @@ pub mod message;
 
 pub use client::{ANSWER_WITHIN, Answered, CONNECTIONS, CallError, Down, Formulas};
 pub use message::{
-    Checked, CheckedCondition, Evaluated, MAX_CONDITIONS, MAX_FORMULAS, MAX_INPUT,
-    MeasuredCondition, NamedTag, PROTOCOL, Reason,
+    Checked, CheckedCondition, Evaluated, MAX_CONDITIONS, MAX_CONDITIONS_CHECKED, MAX_FORMULAS,
+    MAX_INPUT, MeasuredCondition, NamedTag, PROTOCOL, Reason,
 };

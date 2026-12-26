@@ -929,11 +929,13 @@ Only the API writes a type's record; the controller's passes read it, whether it
   The same program judges the **conditions** of role bindings and deny rules (below) when it is started with the word
   `conditions`: it then serves one view, `condition/1` (`formulas/conditions/views/`, made from
   `crates/formula-client/src/condition.rs`), takes 96 formulas in a request instead of 8, and answers no limit. The view
-  has `resource.tags` and `request.time`. A tag is asked for by its exact key and compared with exact values only
+  has `resource.tags` and `request.time`. `resource` is the organization or the project that is asked about, and its tags
+  are its own and those that it inherits; anything else later is another view. Its part of the language is a list of its own
+  (`ofConditions`), shorter than that of the limits: no arithmetic, no function on texts or lists, no loop. A tag is asked for by its exact key and compared with exact values only
   (`has(resource.tags.env)`, `'env' in resource.tags`, `==`, `!=` and `in ['a', 'b']`; `resource.tags['cost-center']` for a
   key with a hyphen), and the check answers which keys and values those are. A time is compared with another, or with one
   that is written (`timestamp('2027-03-01T00:00:00Z')`); there are no durations. The API gives the time: the program never
-  reads a clock for it. In the client that is `Formulas::for_conditions`, `check_conditions` and `evaluate_conditions`. No
+  reads a clock for it. In the client that is `Formulas::for_conditions`, `check_conditions` (32 formulas at most, as its answer repeats the values) and `evaluate_conditions`. No
   unit starts it for conditions yet, and nothing asks it.
 
   `GET /v1/roles` and `GET /v1/roles/{role}` (`crates/apiserver/src/roles.rs`) answer the predefined roles from
