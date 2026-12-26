@@ -369,6 +369,34 @@ async fn a_rule_made_after_the_mark_does_not_stop_the_delete() {
     e.store.shutdown().await.unwrap();
 }
 
+/// Two deletes at once: a rule made after the mark of the first is seen by the second, which puts the
+/// project back. The first then ends nothing, and says that the project changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_project_put_back_by_another_delete_is_not_ended() {
+    let e = Env::new().await;
+    let env = e.does("POST", KEYS, env_key()).await;
+    e.does("POST", WEB_TAGS, tag("env", "prod")).await;
+    let uid = uid(&e.store, &web()).await;
+    let ended = torngat_seam::project_key::key(uid).unwrap();
+    let (reached, go) = e.store.pause_after_next_put(at(WEB_STATE));
+    let second = async {
+        reached.await.unwrap();
+        e.rule_naming(&org(), "late", naming(&env, None)).await;
+        assert!(!e.web_is_active().await);
+        refused(e.deletes_web().await, 400, "take them off first: env");
+        assert!(e.web_is_active().await);
+        drop(go);
+    };
+    let uri = format!("/v1/orgs/acme/projects/web?uid={uid}");
+    let asked = ("DELETE", &uri[..], json!({}));
+    let (status, v) = e.call_beside(Roles::default(), asked, second).await;
+    assert_eq!(status, 409, "{v}");
+    assert!(v.contains("changed: read it again"), "{v}");
+    assert!(e.web_is_active().await);
+    assert!(e.store.get(&ended).await.unwrap().is_none());
+    e.store.shutdown().await.unwrap();
+}
+
 /// A delete cut after its mark and sent again, when a rule reads the project's tag by then: the
 /// project is active again with its tag, and its key was not destroyed. Without the rule it ends, and
 /// its key does.

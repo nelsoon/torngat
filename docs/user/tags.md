@@ -24,8 +24,8 @@ torngat tag key delete acme/env
 - Names and descriptions do not change. A key or a value that is deleted and made again is a new one.
 - **A key or a value that is attached cannot be deleted**: take it off first. The answer names the first ten places, if you
   may read the tags.
-- A key or a value that a rule about who may do what names cannot be deleted either: delete the rule first, or the role
-  that was given under it. No rule can name one yet. A deny rule that cannot be read could name any: delete it first.
+- A key or a value that the condition of a deny rule or of a grant names cannot be deleted either: delete the deny rule, or
+  take back the grant, first. No condition can be set yet. A deny rule that cannot be read could name any: delete it first.
 - `tag key list` can say that a key **cannot be read**. It cannot be deleted either while something has its tag, or may have
   it: `list` the tags of the places the answer names, take off those that show an identifier in place of a key (below), then
   delete the key.
