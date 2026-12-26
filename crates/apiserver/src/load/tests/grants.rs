@@ -1298,6 +1298,9 @@ pub(super) fn conditions(title: &str) -> (Value, Value) {
 async fn a_condition_is_in_every_answer_about_its_role_binding() {
     let e = Env::new().await;
     let off = e.disabled_provider().await;
+    let bad = Uuid::from_u128(99);
+    e.put_raw("iam/orgs/acme/providers/bad", b"{".to_vec())
+        .await;
     let web_uid = uid(&e.store, &web()).await;
     let (titled, whole) = conditions("In production");
     let mut bad_title = titled.clone();
@@ -1315,6 +1318,9 @@ async fn a_condition_is_in_every_answer_about_its_role_binding() {
         ("idp", Some(&titled), Some(&whole), json!({})),
         ("idp", Some(&bad_title), Some(&conditions("").1), json!({})),
         ("off", Some(&titled), Some(&whole), disabled),
+        // Its provider could be the one whose record cannot be read.
+        ("bad", Some(&titled), Some(&whole), json!({})),
+        ("bad", None, None, json!({})),
         ("idp", None, None, json!({"applies": true})),
         ("idp", Some(&damaged), None, unreadable.clone()),
     ];
@@ -1323,9 +1329,10 @@ async fn a_condition_is_in_every_answer_about_its_role_binding() {
         for (provider, stored, shown, status) in &cases {
             let id = Uuid::now_v7();
             let mut record = grant(id, &on, Some(node_uid), "viewer", "ann");
-            if *provider == "off" {
-                record["principal"]["provider"] = json!("off");
-                record["principal"]["provider_uid"] = json!(off);
+            if *provider != "idp" {
+                let uid = if *provider == "off" { off } else { bad };
+                record["principal"]["provider"] = json!(provider);
+                record["principal"]["provider_uid"] = json!(uid);
             }
             let mut spec = json!({"role": "viewer", "principal": record["principal"]});
             if let Some(shown) = shown {
@@ -1349,6 +1356,37 @@ async fn a_condition_is_in_every_answer_about_its_role_binding() {
             for all in [&list, &policy] {
                 assert!(all.as_array().unwrap().contains(&one), "{one}: {all}");
             }
+        }
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// The log line of a role binding that is removed says when it had a condition, and nothing of what
+/// the condition says; that of one without a condition does not.
+#[tokio::test]
+async fn a_removed_role_binding_s_condition_is_in_the_log() {
+    let e = Env::new().await;
+    let (_set, lines) = crate::places::tests::logged("removed");
+    for (n, stored) in [(1, None), (2, Some(conditions("In production").0))] {
+        let id = Uuid::now_v7();
+        let mut record = grant(id, &org(), Some(e.acme), "viewer", "ann");
+        if let Some(stored) = &stored {
+            record["condition"] = stored.clone();
+        }
+        e.put_given(&org(), id, record).await;
+        let taken = e.takes(Roles::default(), &org(), &id.to_string()).await;
+        assert_eq!(taken.0, StatusCode::OK, "{}", taken.1);
+        let all = lines();
+        assert_eq!(all.len(), n, "{all:?}");
+        let line = &all[n - 1];
+        assert!(line.contains(&id.to_string()), "{line}");
+        assert_eq!(
+            line.contains("with a condition"),
+            stored.is_some(),
+            "{line}"
+        );
+        for part in ["In production", "resource.tags"] {
+            assert!(!line.contains(part), "{line}");
         }
     }
     e.store.shutdown().await.unwrap();

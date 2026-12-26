@@ -767,7 +767,8 @@ fn log(
             let (origin, node) = (b.origin, b.node_uid.unwrap_or_default());
             let (what, who) = (role_as(&b.role, b.role_owner), shown_as(&b.principal));
             let uid = b.role_uid.map(|u| format!(" ({u})")).unwrap_or_default();
-            let what = format!("{what}{uid} to {who} on {node}, {origin:?}");
+            let when = b.condition.as_ref().map_or("", |_| ", with a condition");
+            let what = format!("{what}{uid} to {who} on {node}, {origin:?}{when}");
             (b.uid, what)
         }
     };

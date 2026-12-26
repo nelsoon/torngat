@@ -56,8 +56,8 @@ torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --project acme/web
   there; if not, it says that they are not shown.
 - **COUNTS** is `no` with a reason when a grant gives nothing: `provider_disabled` or `provider_gone` for its identity
   provider, `account_gone` for a service account that was deleted, `unreadable` when what is stored is
-  damaged. Revoke a damaged one, and give the role again. `unknown` means that it cannot be told now, and `by its condition`
-  that a [condition](#when-a-condition-is-shown) decides.
+  damaged. Revoke a damaged one, and give the role again. `unknown` means that it cannot be told now, and `conditional`
+  that it has a [condition](#when-a-condition-is-shown): it gives its role at most while that is true.
 - What you take back is gone from the next request on.
 
 ## Roles of your own
@@ -187,8 +187,8 @@ A request that is refused for such a damaged rule answers `503` with the reason 
 A role that was given, or a deny rule, can be shown with a **condition**: a formula that decides whether it counts. **You cannot make one**:
 a request with a `condition` is refused with `400`. This is only how to read one, should you see it.
 
-- **A role with a condition is given only while the formula is true.** COUNTS then says `by its condition`; `no` with a reason still means
-  that it gives nothing, whatever the formula says. It never counts as the last `admin` of the organization, nor for giving a role to others.
+- **A role with a condition is given only while the formula is true.** COUNTS then says `conditional`, also when it cannot be told now
+  whether the rest of it counts; `no` with a reason still means that it gives nothing, whatever the formula says. It never counts as the last `admin` of the organization, nor for giving a role to others.
 - **A deny rule with a condition refuses unless the formula is false.** STATE says `active`.
 - When the formula has no answer, a request that depends on it is refused with `503`: it is not let through.
 - `torngat access list` and `torngat deny-rule list` have a column CONDITION when something they list has one: the formula, after
@@ -196,7 +196,7 @@ a request with a `condition` is refused with `400`. This is only how to read one
 - **The title is only a name, and decides nothing.** Read the formula. The title can be empty.
 
 In the API it is `spec.condition`; without the field, there is no condition. When `spec` itself is not there, what is stored is damaged,
-and nothing is known of a condition. A role that only its condition decides has no `status.applies`.
+and nothing is known of a condition. A role with a condition has no `status.applies`, unless that is `false`.
 
 ```json
 {

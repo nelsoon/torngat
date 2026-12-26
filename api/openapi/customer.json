@@ -655,7 +655,7 @@
         "type": "object"
       },
       "Condition": {
-        "description": "When a role binding gives its role, or a deny rule refuses.",
+        "description": "When a role binding gives its role, or a deny rule refuses. Whoever reads one reads all of it: a field that is not known is refused, as it could change what the formula means.",
         "properties": {
           "formula": {
             "description": "A role binding gives its role only while this is true; a deny rule refuses unless this is false.",

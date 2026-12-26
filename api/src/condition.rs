@@ -8,10 +8,8 @@ use uuid::Uuid;
 
 use crate::Name;
 
-/// When a role binding gives its role, or a deny rule refuses.
-///
-/// Whoever reads one reads all of it: a field that is not known is refused, as it could change what
-/// the formula means.
+/// When a role binding gives its role, or a deny rule refuses. Whoever reads one reads all of it: a
+/// field that is not known is refused, as it could change what the formula means.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use torngat_api::condition::Condition;
 use torngat_api::deny::DenyPrincipal;
 use torngat_api::iam::{Node, Principal};
 
@@ -951,7 +952,7 @@ pub const ROLE_BINDINGS: Columns = Columns {
         let counts = match v["status"]["applies"].as_bool() {
             Some(true) => "yes".into(),
             Some(false) => format!("no: {}", field(v, "/status/reason")),
-            None if !v["spec"]["condition"].is_null() => "by its condition".into(),
+            None if !v["spec"]["condition"].is_null() => "conditional".into(),
             // A provider's record cannot be read.
             None => "unknown".into(),
         };
@@ -1288,12 +1289,14 @@ pub const NETWORKS: Columns = Columns {
 /// The condition of a role binding or a deny rule: its formula, after its title if it has one.
 fn condition(v: &Value) -> String {
     let c = &v["spec"]["condition"];
-    match (c["title"].as_str(), c["formula"].as_str()) {
-        (None | Some(""), Some(formula)) => formula.into(),
-        (Some(title), Some(formula)) => format!("{}: {formula}", Value::from(title)),
-        _ if v["spec"].is_object() && c.is_null() => "-".into(),
+    if v["spec"].is_object() && c.is_null() {
+        return "-".into();
+    }
+    match serde_json::from_value(c.clone()) {
+        Ok(Condition { title, formula, .. }) if title.is_empty() => formula,
+        Ok(Condition { title, formula, .. }) => format!("{}: {formula}", Value::from(title)),
         // The whole cannot be read, or this version cannot tell what its condition says.
-        _ => "unknown".into(),
+        Err(_) => "unknown".into(),
     }
 }
 
@@ -1339,17 +1342,24 @@ mod tests {
         let rule = |title: &str| of(json!({"title": title, "formula": "a == 'b'", "tags": []}));
         let mut off = rule("Off");
         off["status"] = json!({"applies": false, "reason": "provider_disabled"});
+        let mut later = rule("Later");
+        later["spec"]["condition"]["negated"] = json!(true);
         let plain = json!({"spec": {"role": "viewer"}, "status": {"applies": true}});
+        let untold = json!({"spec": {"role": "viewer"}, "status": {}});
         let unreadable = json!({"status": {"applies": false, "reason": "unreadable"}});
         let items = [
             (
                 rule("Say \"no\""),
-                "by its condition",
+                "conditional",
                 r#""Say \"no\"": a == 'b'"#,
             ),
-            (rule(""), "by its condition", "a == 'b'"),
+            // The server answers the same while the record of its provider cannot be read.
+            (rule(""), "conditional", "a == 'b'"),
+            (untold, "unknown", "-"),
             (off, "no: provider_disabled", r#""Off": a == 'b'"#),
-            (of(json!({"later": 1})), "by its condition", "unknown"),
+            (of(json!({"later": 1})), "conditional", "unknown"),
+            // All that this version knows, and one field more.
+            (later, "conditional", "unknown"),
             (plain.clone(), "yes", "-"),
             (unreadable.clone(), "no: unreadable", "unknown"),
         ];
