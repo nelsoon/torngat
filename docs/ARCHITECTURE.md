@@ -2400,7 +2400,8 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
     it finds the node itself; no program uses it yet. At most 64 sessions and 16
     outputs at once, one more refused; pieces of 4 KiB, each taken within 60 s; a session ends on
     both sides when either ends or stops, and its client can tell the node's end (close code 1000)
-    from the loss of the node-facing program (1012).
+    from the loss of the node-facing program (1012). A socket that cannot be bound, or whose server ended,
+    is bound again every 30 s (`keep_consoles`), and the program goes on without it meanwhile.
   - *Finished uploads*, served by an API program (the customers' program:
     `/run/torngat-controller/uploads-tenant/uploads.sock`) to the node-facing one:
     `Finished(image, offset)`. The server opens the file without following a link and sends whole
