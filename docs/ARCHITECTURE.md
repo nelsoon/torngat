@@ -27,9 +27,10 @@ Every object has metadata (validated name, scope, uid, cell, generation, etag, t
 `spec` (desired state) and a `status` (observed state). API conventions follow Google's API
 Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time return an
 `Operation`, stored under the project it was made in (`ops/operations/<project's path>/<id>`; one
-of the platform under `ops/operations/platform/`), with the times it began and ended. Creates accept a `request_id` for idempotency; an instance create, and a volume create
-with a `request_id`, run to their end in a task of their own when the client goes away (hyper
-drops the request's future). Updates carry an `etag`. An etag is a
+of the platform under `ops/operations/platform/`), with the times it began and ended. Creates accept a `request_id` for idempotency. The creates of
+instances, volumes, images, networks, provider networks and volume types run to their end in a task of
+their own when the client goes away (hyper drops the request's future), so one may be made although its
+client left. Updates carry an `etag`. An etag is a
 revision token (`crates/apiserver/src/revision.rs`): a format version, the cluster uid and the store
 revision, base64url in quotes. It is opaque by contract, not hidden: anyone can decode it, and
 it carries no authority (the server only compares it with what it stores). No raw store
@@ -160,6 +161,9 @@ platform and of its own organization before they write a first key record under 
 network in a project goes through one function, `creates::create_in`, and is one transaction: the object, on the
 condition that none has its name; its operation, if it has one; the record of its request id, if it has one; and the
 condition of `transact_within` on the project. Its uid comes from the controller program (`creates::with_new_uid`).
+Once the customers' API runs in a program of its own (#571), that is 50 a second for all customers together: at most 25
+creates of one principal then ask for one at once (`Places::wait_for_uid`), its further ones wait, and a create that
+got none within 6 seconds is answered `503` with `Retry-After`. Until then a uid is made without a wait.
 So nothing is made in a project that does not exist, is being deleted, or
 is another one with the same name than the request saw. The record of a request id (`ops/requests/<project's path>/<id>`
 for instances, `ops/volumerequests/...` for volumes; format version 1) says what was asked, and a create that asks for

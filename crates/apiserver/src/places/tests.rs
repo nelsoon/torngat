@@ -257,6 +257,7 @@ fn the_minute_s_summary_says_what_was_held_back_and_only_then() {
             peak_of_one: 2,
             busy: 6,
             over_own: 4,
+            no_uid: 0,
             most_refused: vec![said(4, 4), said(1, 3), said(3, 2)],
         }
     );
@@ -505,3 +506,5 @@ async fn a_minute_with_denials_is_logged_once() {
 }
 #[cfg(feature = "test-util")]
 mod gate;
+#[cfg(feature = "test-util")]
+mod uids;

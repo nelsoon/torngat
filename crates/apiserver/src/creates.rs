@@ -15,6 +15,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use torngat_api::Scope;
+use torngat_iam::Principal;
 use torngat_seam::NewUid;
 use torngat_store::{Condition, Key, Operation as Write, StoreError};
 use uuid::Uuid;
@@ -59,21 +60,31 @@ fn parts(
     (conditions, writes)
 }
 
-/// Makes something with a uid for it, by `attempt`, which says so with [`NewUid::used`] once it is made.
-/// The controller program gives the uids of what the customers' API makes and may not know this one
-/// any more (another leader, or 10 minutes): `attempt` is then run once more, with a new one.
+/// Makes something for `by` with a uid for it, by `attempt`, which says so with [`NewUid::used`] once
+/// it is made. The controller program gives the uids of what the customers' API makes and may not know
+/// this one any more (another leader, or 10 minutes): `attempt` is then run once more, with a new one.
+/// Each is waited for in the share of `by` ([`crate::places::Places::wait_for_uid`]), of which
+/// nothing is held while `attempt` runs.
+///
+/// To be run to its end ([`crate::handlers::in_own_task`]): cut while `attempt` writes, the uid would be
+/// the next create's while the write uses it, and be lost to both when that is refused.
 pub(crate) async fn with_new_uid<T, F>(
     st: &AppState,
+    by: &Principal,
     attempt: impl Fn(NewUid) -> F,
 ) -> Result<T, ApiError>
 where
     F: Future<Output = Result<T, ApiError>>,
 {
-    let uid = st.seam.new_uid().await.map_err(no_uid)?;
+    let (places, asks) = (&st.places, st.clone());
+    let uid = places.wait_for_uid(by, async move { asks.seam.new_uid().await });
+    let uid = uid.await?.map_err(no_uid)?;
     match attempt(uid.clone()).await {
         Err(ApiError::NoUid) => {
             uid.used();
-            attempt(st.seam.fresh_uid().await.map_err(no_uid)?).await
+            let asks = st.clone();
+            let fresh = places.wait_for_uid(by, async move { asks.seam.fresh_uid().await });
+            attempt(fresh.await?.map_err(no_uid)?).await
         }
         made => made,
     }

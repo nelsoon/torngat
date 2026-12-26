@@ -3,7 +3,8 @@
 //! ([`crate::auth`]); this bounds what a caller that is known can.
 //!
 //! Every request served here takes one place, once its caller is authenticated and before it is
-//! authorized or its body is read ([`crate::auth::gate`]), or is refused at once: nothing waits.
+//! authorized or its body is read ([`crate::auth::gate`]), or is refused at once: nothing waits
+//! for a place.
 //! The version alone takes none ([`crate::routes::takes_a_place`]), nor does a request that is
 //! refused `401`, sent to the leader or told that there is none. A place is a value ([`Held`])
 //! that gives itself back when it is dropped, so every end of the request gives it back: an
@@ -16,6 +17,10 @@
 //! every caller is one, an administrator key); the rest, shared. A principal has at most
 //! [`MAX_PER_PRINCIPAL`] from the network; on the loopback listener it has no bound of its own.
 //!
+//! Of the creates that have a place, at most [`UID_SHARE`] of one principal ask for a uid at once
+//! ([`Places::wait_for_uid`], #571): all customers wait for one in the same line. Its further ones
+//! wait for it with their places held, [`UID_WITHIN`] in all at most.
+//!
 //! Each program counts for itself, in memory: the two listeners of a side share one [`Places`]
 //! through [`crate::AppState`], the operators' side has its own ([`Places::operators`]), nothing is
 //! stored, a new leader starts at zero.
@@ -25,6 +30,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
+use tokio::sync::Semaphore;
 use torngat_iam::{PersonOwner, Principal, Subject};
 use torngat_pki::admin::AdminFingerprint;
 use uuid::Uuid;
@@ -53,6 +59,14 @@ pub const MAX_PER_PRINCIPAL: u32 = 128;
 pub const OPERATORS_MAX_REQUESTS: u32 = 128;
 pub const OPERATORS_LOOPBACK_RESERVE: u32 = 32;
 pub const OPERATORS_MAX_PER_PRINCIPAL: u32 = 64;
+/// Creates of one principal that ask for a uid at once, from both listeners of a side together: half
+/// of what the line that all customers' creates wait in moves in a second
+/// ([`torngat_seam::bounds::UIDS_A_SECOND`]), so one principal delays the others by about a second at
+/// most. A starting judgement, as the others.
+pub const UID_SHARE: usize = 25;
+/// How long a create waits for a uid, for its principal's share and in the line together: a second
+/// more than the last one of a full line waits for its turn.
+pub const UID_WITHIN: Duration = Duration::from_secs(6);
 /// How often what was held back is logged, at most ([`Places::log_every_minute`]).
 pub const LOG_EVERY: Duration = Duration::from_secs(60);
 
@@ -156,6 +170,9 @@ struct State {
     /// Requests from the network being served, per principal: none at zero, so never more entries
     /// than places.
     by_key: HashMap<Caller, u32>,
+    /// The share of each principal whose creates wait for a uid: none that no create is in, and each
+    /// create has a place, so never more entries than places.
+    for_uid: HashMap<Caller, Share>,
     minute: Minute,
     /// The requests refused since the last line for want of a permission: not one line each.
     denied: Refused,
@@ -177,6 +194,14 @@ impl State {
     }
 }
 
+/// One principal's share of the line for uids.
+#[derive(Debug)]
+struct Share {
+    turns: Arc<Semaphore>,
+    /// The creates that have one of its turns or wait for one.
+    creates: u32,
+}
+
 /// What happened since the last [`Summary`].
 #[derive(Debug, Default)]
 struct Minute {
@@ -186,6 +211,8 @@ struct Minute {
     /// Requests refused, by reason.
     busy: u64,
     over_own: u64,
+    /// Creates whose wait for a uid came to its limit.
+    no_uid: u64,
     refused: Refused,
 }
 
@@ -235,6 +262,7 @@ struct Summary {
     peak_of_one: u32,
     busy: u64,
     over_own: u64,
+    no_uid: u64,
     /// The three principals refused most, the most first: label, who, refusals.
     most_refused: Vec<(String, Caller, u64)>,
 }
@@ -272,6 +300,7 @@ impl Places {
                 shared: bounds.total.saturating_sub(reserved),
                 platform: bounds.platform_reserve,
                 by_key: HashMap::new(),
+                for_uid: HashMap::new(),
                 minute: Minute::default(),
                 denied: Refused::default(),
             }),
@@ -339,6 +368,55 @@ impl Places {
         })
     }
 
+    /// What `asked`, which asks for a uid for a create of `principal`, answers. It is asked once the
+    /// principal has fewer than [`UID_SHARE`] others that ask, in the order they came; `503`, as when
+    /// no uid is given, when both waits together take more than [`UID_WITHIN`]. The request has its
+    /// place, and holds nothing else that another one waits for.
+    ///
+    /// Once asked it is heard to its end, in a task of its own, also when the time is over (a create is
+    /// itself in one, which only its client's leaving does not end): a uid that nobody waits for any
+    /// more is then given to the next create ([`torngat_seam::NewUid`]), not lost. Until that end it
+    /// keeps its turn in the share, and the request's place.
+    pub(crate) async fn wait_for_uid<T: Send + 'static>(
+        &self,
+        principal: &Principal,
+        asked: impl Future<Output = T> + Send + 'static,
+    ) -> Result<T, ApiError> {
+        let share = self.share(principal);
+        let answer = tokio::time::timeout(UID_WITHIN, async {
+            let turn = share.turns.clone().acquire_owned().await;
+            let ask = async move {
+                let _until_answered = (turn, share);
+                asked.await
+            };
+            tokio::spawn(carry(ask)).await
+        });
+        match answer.await {
+            Ok(answer) => answer.map_err(|e| ApiError::Internal(e.to_string())),
+            Err(_) => {
+                let mut st = self.lock();
+                st.minute.no_uid += 1;
+                st.minute.refused.add(&self.0.bounds, principal);
+                Err(ApiError::NoUid)
+            }
+        }
+    }
+
+    fn share(&self, principal: &Principal) -> InShare {
+        let key = Caller::from(principal);
+        let mut st = self.lock();
+        let share = st.for_uid.entry(key.clone()).or_insert_with(|| Share {
+            turns: Arc::new(Semaphore::new(UID_SHARE)),
+            creates: 0,
+        });
+        share.creates += 1;
+        InShare {
+            places: self.clone(),
+            key,
+            turns: share.turns.clone(),
+        }
+    }
+
     /// The places taken: by requests being served, and by tasks that outlived theirs.
     #[cfg(test)]
     fn in_flight(&self) -> u32 {
@@ -358,7 +436,7 @@ impl Places {
             };
             std::mem::replace(&mut st.minute, from_now)
         };
-        let worth = last.busy + last.over_own > 0
+        let worth = last.busy + last.over_own + last.no_uid > 0
             || last.peak > bounds.total / 2
             || last.peak_of_one > bounds.per_principal / 2;
         worth.then(|| Summary {
@@ -366,6 +444,7 @@ impl Places {
             peak_of_one: last.peak_of_one,
             busy: last.busy,
             over_own: last.over_own,
+            no_uid: last.no_uid,
             most_refused: last.refused.most(),
         })
     }
@@ -409,6 +488,7 @@ impl Places {
                     of_one_key = self.0.bounds.per_principal,
                     refused_busy = s.busy,
                     refused_one_key = s.over_own,
+                    refused_no_uid = s.no_uid,
                     most_refused = in_words(&s.most_refused),
                     "API requests at once"
                 );
@@ -437,6 +517,27 @@ impl Drop for Held {
             *n -= 1;
             if *n == 0 {
                 st.by_key.remove(key);
+            }
+        }
+    }
+}
+
+/// A create in its principal's [`Share`], until this is dropped: its ask for a uid was answered, or it
+/// was cut before it asked.
+#[derive(Debug)]
+struct InShare {
+    places: Places,
+    key: Caller,
+    turns: Arc<Semaphore>,
+}
+
+impl Drop for InShare {
+    fn drop(&mut self) {
+        let mut st = self.places.lock();
+        if let Some(share) = st.for_uid.get_mut(&self.key) {
+            share.creates -= 1;
+            if share.creates == 0 {
+                st.for_uid.remove(&self.key);
             }
         }
     }

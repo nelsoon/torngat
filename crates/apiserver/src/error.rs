@@ -124,9 +124,10 @@ pub enum ApiError {
     LimitsUnreadable(torngat_api::Name),
     #[error("service unavailable, retry")]
     Unavailable,
-    /// The controller program gives no uid now for the object to make (too many are asked for, or it
-    /// does not lead), or does not know the one it was made with, twice ([`crate::creates::with_new_uid`]): this
-    /// request did nothing, `503` with `Retry-After`.
+    /// The controller program gives no uid now for the object to make (too many are asked for, it does
+    /// not lead, or the wait for one was too long: [`crate::places::UID_WITHIN`]), or does not know
+    /// the one it was made with, twice ([`crate::creates::with_new_uid`]): this request did nothing,
+    /// `503` with `Retry-After`.
     #[error("nothing new can be made at this moment: this request did nothing, retry")]
     NoUid,
     /// No controller is known to lead now (an election, or a controller cut off from the others):

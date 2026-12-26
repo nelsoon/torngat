@@ -9,13 +9,16 @@ use axum::response::Response;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use torngat_iam::{Evaluator, Facts, Outcome, Permission, Scope, Undecided, Who};
-use torngat_store::{Key, Store};
+use torngat_seam::{NewUid, Seam};
+use torngat_store::{Key, Precondition, Store};
 use tower::ServiceExt as _;
 
 use super::*;
 use crate::admin_keys::{AdminKey, AdminKeys};
 use crate::body_time::{BODY_IDLE, BODY_TIME};
-use crate::testing::{self, hold_network_places, hold_places};
+use crate::creates::{tests::Env as Creates, with_new_uid};
+use crate::routes::Side;
+use crate::testing::{self, hold_network_places, hold_places, state_over_socket_of};
 use crate::{AppState, Backup};
 
 const NODES: &str = "/v1/platform/nodes";
@@ -209,6 +212,145 @@ async fn a_held_back_request_does_nothing() {
     assert_eq!(status(&app, create("vm-1")).await, 200);
     assert!(e.store.get(&instance("vm-1")).await.unwrap().is_some());
     e.store.shutdown().await.unwrap();
+}
+
+/// A create of each kind that waited too long for its principal's share of the line for uids (#571),
+/// from either listener, is a `503` to send again after a second, and did nothing; its place was held
+/// until then. Another principal's share is not its own.
+#[tokio::test]
+async fn a_create_that_waits_too_long_for_a_uid_does_nothing() {
+    let e = Env::new(Bounds::default()).await;
+    let app = e.app();
+    let _another = uids::whole_share(e.places(), &testing::person(1, "ann"));
+    let own = uids::whole_share(e.places(), &testing::principal());
+    let mut asked_for = tokio::task::JoinSet::new();
+    let volume = json!({"volume_type": "fast", "size_gib": 1});
+    let by_id = format!("volumes?request_id={}&volume_id", Uuid::now_v7());
+    let source = json!({"checksum": {"sha256": "0".repeat(64)}});
+    let image = json!({"source": source, "volume_type": "fast"});
+    let network = json!({"private": {"cidr": "10.0.0.0/24"}});
+    let (_, writes) = e.store.op_counts();
+    for (asked, spec) in [
+        (
+            "instances?instance_id",
+            json!({"vcpus": 1, "memory_mib": 2048}),
+        ),
+        ("volumes?volume_id", volume.clone()),
+        (&by_id, volume),
+        ("images?image_id", image),
+        ("networks?network_id", network),
+    ] {
+        for from in [Listener::Network, Listener::Loopback] {
+            let uri = format!("/v1/orgs/acme/projects/web/{asked}=new");
+            let body = json!({ "spec": spec }).to_string();
+            let r = request("POST", &uri, admin(), from).map(|_| Body::from(body));
+            let app = app.clone();
+            asked_for.spawn(async move { (uri, send(&app, r).await) });
+        }
+    }
+    let requests = u32::try_from(asked_for.len()).unwrap();
+    let all_wait = [UID_SHARE as u32, UID_SHARE as u32 + requests];
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    while uids::waiting(e.places()) != all_wait {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(e.places().in_flight(), requests);
+    // Nothing but the clock is left to wait for.
+    tokio::time::pause();
+    while let Some(answer) = asked_for.join_next().await {
+        let (uri, (status, headers, v)) = answer.unwrap();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{uri}: {v}");
+        assert_eq!(headers[header::RETRY_AFTER], "1", "{uri}");
+        let why = ApiError::NoUid.to_string();
+        assert_eq!(v["error"]["message"], why, "{uri}");
+    }
+    tokio::time::resume();
+    assert_eq!(e.places().in_flight(), 0);
+    assert_eq!(e.store.op_counts().1, writes, "nothing written");
+    drop(own);
+    assert_eq!(status(&app, create("vm-1")).await, 200);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Creates cut while they write under a name that is taken, over the socket between the two programs,
+/// lose no uid (#571), again and again for each kind that takes no request id: a uid that a write still
+/// uses is not given to the next create, which would be refused it and throw it away.
+#[tokio::test]
+async fn a_create_cut_while_it_is_refused_a_taken_name_loses_no_uid() {
+    let e = Creates::new().await;
+    let store = &e.store;
+    let dir = tempfile::tempdir().unwrap();
+    let gives = Seam::serving(store.clone(), None);
+    let (st, over) = state_over_socket_of(Side::Tenant, store, dir.path(), gives.clone()).await;
+    let app = testing::router_of(Side::Tenant, st.clone());
+    let source = json!({"checksum": {"sha256": "0".repeat(64)}});
+    let mut cut = 0;
+    for (keyspace, asked, spec) in [
+        (
+            "images",
+            "images?image_id",
+            json!({"source": source, "volume_type": "fast"}),
+        ),
+        (
+            "network",
+            "networks?network_id",
+            json!({"private": {"cidr": "10.0.0.0/24"}}),
+        ),
+        (
+            "storage",
+            "volumes?volume_id",
+            json!({"volume_type": "fast", "size_gib": 1}),
+        ),
+    ] {
+        let create = || {
+            let uri = format!("/v1/orgs/acme/projects/web/{asked}=new");
+            let body = json!({ "spec": spec }).to_string();
+            request("POST", &uri, admin(), Listener::Network).map(|_| Body::from(body))
+        };
+        assert_eq!(status(&app, create()).await, StatusCode::OK, "{asked}");
+        assert_eq!(status(&app, create()).await, StatusCode::CONFLICT);
+        let kind = asked.split('?').next().unwrap();
+        let key = Key::new(keyspace, ["orgs", "acme", "projects", "web", kind, "new"]);
+        let key = key.unwrap();
+        let taken = store.get(&key).await.unwrap().unwrap().value;
+        // The next create, of the same name, but for the reads: they would wait for the write.
+        let next = |uid: NewUid| {
+            let mut new: Value = serde_json::from_slice(&taken).unwrap();
+            new["metadata"]["uid"] = json!(uid.uid());
+            let new = serde_json::to_vec(&new).unwrap();
+            let made = st.seam.put(key.clone(), new, Precondition::Absent);
+            async move { made.await.map_err(ApiError::from) }
+        };
+        let cut_before = cut;
+        for _ in 0..5 {
+            let given = gives.uids_unspent();
+            let until = tokio::time::Instant::now() + Duration::from_millis(200);
+            store.stall_apply_until(until).unwrap();
+            let client = tokio::spawn(app.clone().oneshot(create()));
+            // Its write has its uid, and waits for the store.
+            while gives.uids_unspent() >= given && !client.is_finished() {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            client.abort();
+            cut += u32::from(client.await.is_err());
+            let next = with_new_uid(&st, &testing::person(1, "ann"), next).await;
+            assert!(next.is_err(), "{next:?}");
+            until_all_free(&st.places).await;
+        }
+        assert!(cut > cut_before, "none of the {kind} was cut");
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while gives.uids_unspent() != st.seam.uids_spare() {
+        let (given, spare) = (gives.uids_unspent(), st.seam.uids_spare());
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{cut} cut: {given} given and not used, {spare} known"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(over);
+    store.shutdown().await.unwrap();
 }
 
 /// Case 7: a caller with no key, or one the store does not hold, takes no place, from either

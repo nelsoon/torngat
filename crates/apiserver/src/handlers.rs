@@ -258,7 +258,7 @@ pub(crate) async fn create(
     // What each attempt borrows.
     let (st, within, n, key, input, status) = (&st, &within, &n, &key, &input, &status);
     let (operation, op, target, request) = (&operation, &op, &target, &request);
-    with_new_uid(st, |uid| async move {
+    with_new_uid(st, within.by.principal(), |uid| async move {
         let mut request = request.clone();
         let object = (scope.clone(), n.clone(), uid.uid());
         let obj: Instance = new_object(object, input.clone(), status.clone())?;

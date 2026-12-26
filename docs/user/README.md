@@ -16,8 +16,8 @@ caller is refused with `401 UNAUTHENTICATED`, which always means that nothing wa
 this from its key file ([connect](../admin/cli.md#connect)). `torngat version` shows which version the server runs.
 `GET /v1/orgs/{org}/whoami` answers who your request is made as (`404 NOT_FOUND` if there is no such organization).
 
-Any request can answer `503 UNAVAILABLE` when the platform cannot answer it in time, after up to 10 seconds: try
-again a little later. With a `Retry-After` header, nothing was done: try again after that many seconds. A create,
+Any request can answer `503 UNAVAILABLE` when the platform cannot answer it in time, after up to 10 seconds; a create may
+first wait for its turn, up to 6 seconds, in rare cases twice: try again a little later. With a `Retry-After` header, nothing was done: try again after that many seconds. A create,
 change or delete answered `503` without it (or not answered at all) may still have been made: read the object first,
 then repeat only what is missing (a create repeated after it was made answers `409 ALREADY_EXISTS`, a delete `404
 NOT_FOUND`; a change sent with the old `etag` is refused if the first one was made). So a `409` or `404` right after
@@ -37,11 +37,14 @@ image, stopped coming for 30 seconds. Nothing was done: send it again.
 
 To repeat the create of an instance or a volume without reading first, give it `request_id={uuid}` in its query, a new
 UUID for each create, kept for its retries; ids are per project. No other create takes one: read the object before you
-send the create again. A create sent again with the same `request_id`
+send the create again, as a create goes on to its end, and may be made, although you closed the connection.
+A create sent again with the same `request_id`
 makes nothing twice: it answers what the first one made (for an instance, its operation; for a volume, the volume, or
 `404 NOT_FOUND` once it was deleted), makes it now if the first one made nothing, or answers `409 ALREADY_EXISTS` if the
 name was taken by another create, not by yours: then your create made nothing. `503 UNAVAILABLE` means that its outcome
-is not known: try again with the same `request_id`. Once it was used, the same `request_id` for another name, `spec` or
+is not known: try again with the same `request_id`. With a `Retry-After` header it says that this try did nothing, but
+an earlier one may have made it: send the same `request_id` again too. When very many things are being made at once, your
+creates may later have to wait for their turn, and one that waited 6 seconds gets such a `503`. Once it was used, the same `request_id` for another name, `spec` or
 labels is refused with `400 INVALID_ARGUMENT`; a create that was refused did not use it. In a project that was deleted
 and made again with the same name, no `request_id` was used yet. A volume that you deleted
 is not made again by its create sent again: that answers `404 NOT_FOUND`, also when the first one was cut short.

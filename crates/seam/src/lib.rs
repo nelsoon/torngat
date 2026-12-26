@@ -931,6 +931,21 @@ impl Seam {
         self
     }
 
+    /// Tests: the uids that this handle, the controller program's own, gave and that no write used.
+    #[cfg(feature = "test-util")]
+    pub fn uids_unspent(&self) -> usize {
+        match &self.form {
+            Form::Here(h) => h.issued.unspent(),
+            Form::There(_) => 0,
+        }
+    }
+
+    /// Tests: the uids that this handle was given and gives to its next creates.
+    #[cfg(feature = "test-util")]
+    pub fn uids_spare(&self) -> usize {
+        self.spares.count()
+    }
+
     /// The operations that sign, for the operation `call` of the caller's list, or the refusal
     /// `missing`: in the second form the client's, when `Describe` said the controller program has
     /// them.
