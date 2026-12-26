@@ -89,6 +89,7 @@ impl SignedIn {
             person: &person,
             token_iat: from,
             provider_generation: 1,
+            lasts: None,
         };
         let client = Name::new("cli").unwrap();
         let (token, session) = StoredSession::make(&sign_in, client, from).unwrap();

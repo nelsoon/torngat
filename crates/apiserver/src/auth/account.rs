@@ -34,7 +34,7 @@ impl Sent {
     /// It, as it is remembered when it turns out to be nobody's.
     pub(super) fn unknown(&self) -> UnknownKey {
         UnknownKey {
-            key: self.key,
+            key: self.key.into(),
             org: self.org.clone(),
         }
     }

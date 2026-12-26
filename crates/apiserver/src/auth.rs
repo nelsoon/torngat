@@ -50,6 +50,7 @@ use crate::role_bindings::role_as;
 use crate::routes::{self, Access, Place, ScopeFrom, Side};
 use crate::tenancy::path;
 use crate::tokens::{self, Presented, Vouched};
+use crate::web::take_cookies;
 use crate::{ApiError, AppState, Gate, Listener, body_time, places, query};
 
 pub(crate) mod account;
@@ -494,7 +495,11 @@ pub async fn gate(
 /// Whether the log says of each request to `route` who made it: one that may change something, or that
 /// opens a console.
 fn is_logged(route: &routes::Route) -> bool {
-    route.verb != routes::Verb::Get || route.path.ends_with("/console")
+    route.verb != routes::Verb::Get || is_console(route)
+}
+
+fn is_console(route: &routes::Route) -> bool {
+    route.path.ends_with("/console")
 }
 
 /// Says in the log, once for a request, that it goes to its handler, and by whom: an administrator
@@ -553,10 +558,12 @@ enum Credential {
     /// The key that its connection proved, an administrator's or a service account's of the
     /// organization in its path.
     KeyThere(account::Sent),
-    /// The session of a person of the organization in its path, or a bearer that is none.
+    /// The session of a person of the organization in its path, or a bearer or a cookie that is none.
     Session(session::Sent),
+    /// A session's cookie, sent by something else than the web interface's pages.
+    OtherOrigin,
     /// On a controller that does not lead, a bearer with the form of a session, or any sent to a route
-    /// about sessions: it cannot be judged here, so it is neither good nor refused.
+    /// about sessions, or a session's cookie: it cannot be judged here, so it is neither good nor refused.
     NotHere,
 }
 
@@ -571,10 +578,14 @@ impl From<Option<AdminFingerprint>> for Credential {
 /// where the gate has what it is checked with ([`Gate::tokens`]), on the network listener, for a
 /// request served here on a route that names an organization which this side serves (#553), and only
 /// when the connection proved no key: a key beside a bearer is judged alone. Every other request is
-/// one without a bearer. In the same place, but at the exchange, a key can be a service account's.
+/// one without a bearer. In the same place, but at the exchange, a key can be a service account's; and
+/// but there and at a console, which has no way for it yet, the organization's cookie is a session's. It
+/// is looked at last: with no key proved and no `Authorization` sent, good or not.
 fn credential(gate: &Gate, admitted: &Admitted<'_>, req: &mut Request) -> Credential {
     let key = req.extensions_mut().remove::<ClientKey>().and_then(|k| k.0);
+    let has_bearer = req.headers().contains_key(header::AUTHORIZATION);
     let token = tokens::take_token(req.headers_mut());
+    let cookies = take_cookies(req.headers_mut());
     let network = req.extensions().get::<Listener>() == Some(&Listener::Network);
     let here = admitted.place == Place::Here && admitted.check == KeyCheck::Current;
     let access = admitted.route.map(|r| r.access);
@@ -599,7 +610,18 @@ fn credential(gate: &Gate, admitted: &Admitted<'_>, req: &mut Request) -> Creden
                 return Credential::Token(by.presented(token, org));
             }
             (None, Some(token)) if here => {
-                return Credential::Session(session::Sent::new(token.session(), org, by));
+                return Credential::Session(session::Sent::new(token.session(), false, org, by));
+            }
+            (None, None) if !exchange && !has_bearer && !admitted.route.is_some_and(is_console) => {
+                if let Some(web) = by.web()
+                    && let Some(session) = cookies.session_at(&org)
+                {
+                    return match web.is_application(req.headers()) {
+                        false => Credential::OtherOrigin,
+                        true if !here => Credential::NotHere,
+                        true => Credential::Session(session::Sent::new(session, true, org, by)),
+                    };
+                }
             }
             _ => {}
         }
@@ -745,7 +767,8 @@ async fn admit<'g>(
 
 /// The gate's second step ([`gate`]): who calls, from what the request came with. A refusal is
 /// counted as the check (`in_check`) ends: a token's as a key's, for now (#557), and
-/// that of an account's key which nobody recorded once ([`UnknownKeys`]).
+/// that of an account's key which nobody recorded, or of a cookie whose session is gone, once
+/// ([`UnknownKeys`]).
 async fn identify(
     state: &AppState,
     presented: &Credential,
@@ -754,6 +777,7 @@ async fn identify(
 ) -> Result<Caller, ApiError> {
     let key = match presented {
         Credential::KeyThere(sent) => Some(sent.unknown()),
+        Credential::Session(sent) => sent.unknown(),
         _ => None,
     };
     if let (Some(c), Some(key)) = (&in_check, &key)
@@ -767,6 +791,7 @@ async fn identify(
         Credential::Token(token) => signed_in(state, token, false).await,
         Credential::Session(sent) => sent.check(state).await,
         Credential::NotHere => return Err(ApiError::SignInUnchecked),
+        Credential::OtherOrigin => return Err(ApiError::OtherOrigin),
     };
     let (Some(c), Err(e)) = (in_check, &caller) else {
         return caller;
@@ -1037,7 +1062,9 @@ async fn permit(
         Asked::Undecoded(answer) => Ok((caller, Some(answer))),
         Asked::Exchange => {
             let source = req.extensions().get::<Limited>().map(|l| l.source);
-            let exchange = Exchange::new(gate, caller.clone(), again, source)?;
+            let web = gate.tokens.as_ref().and_then(|t| t.web());
+            let of_sign_in = web.is_some_and(|web| web.is_sign_in(req.headers()));
+            let exchange = Exchange::new(gate, caller.clone(), again, source, of_sign_in)?;
             req.extensions_mut().insert(exchange);
             Ok((caller, None))
         }
@@ -2576,7 +2603,7 @@ mod tests {
         let t0 = Instant::now();
         let l = RefusalLimit::at(t0);
         let key = |n| UnknownKey {
-            key: AdminFingerprint([n; 32]),
+            key: AdminFingerprint([n; 32]).into(),
             org: torngat_api::Name::new("acme").unwrap_or_else(|_| unreachable!()),
         };
         let admit = |source, now| l.admit(source, now).unwrap_or_else(|e| unreachable!("{e}"));

@@ -6,7 +6,8 @@
 //!    ([`ReadPlaces`]). Past it the answer is `503` to come again, which counts nothing.
 //! 2. A key that nobody recorded counts against its address once in [`REFUSAL_WINDOW`], and after
 //!    [`MAX_ASKS`] refusals in it is answered `429`, it alone, before anything is read for it
-//!    ([`UnknownKeys`]).
+//!    ([`UnknownKeys`]). So does the session in a browser's cookie: a page goes on sending it when it was
+//!    ended elsewhere.
 //!
 //! A credential that ended, or is of a disabled account, was somebody's: it never counts, and has the
 //! share as its bound, as a good one does. An address is what refusals are counted by ([`Source`]).
@@ -97,10 +98,26 @@ impl Drop for ReadPlace {
     }
 }
 
-/// A key that nobody recorded in the organization it was sent to: in another it is another guess.
+/// What a program or a page goes on sending when it is nobody's any more.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum Kept {
+    /// A service account's key.
+    Key(AdminFingerprint),
+    /// The session of a browser's cookie: the SHA-256 of its text.
+    Cookie([u8; 32]),
+}
+
+impl From<AdminFingerprint> for Kept {
+    fn from(key: AdminFingerprint) -> Self {
+        Self::Key(key)
+    }
+}
+
+/// A key, or a cookie's session, that is not there in the organization it was sent to: in another it is
+/// another guess.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct UnknownKey {
-    pub(super) key: AdminFingerprint,
+    pub(super) key: Kept,
     pub(super) org: Name,
 }
 
@@ -138,7 +155,7 @@ mod tests {
         let mut keys = UnknownKeys::default();
         let mut refused = |n: u8| {
             let org = Name::new("acme").unwrap_or_else(|_| unreachable!());
-            let key = AdminFingerprint([n; 32]);
+            let key = AdminFingerprint([n; 32]).into();
             keys.refused(UnknownKey { key, org })
         };
         assert!((0..=16).all(&mut refused));

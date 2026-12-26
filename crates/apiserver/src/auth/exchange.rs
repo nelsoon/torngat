@@ -29,10 +29,11 @@ use std::collections::HashMap;
 
 use axum::Json;
 use axum::extract::Extension;
-use axum::http::header::CACHE_CONTROL;
+use axum::http::header::{CACHE_CONTROL, SET_COOKIE};
 use time::OffsetDateTime;
 use torngat_api::Name;
-use torngat_api::session::{CreateSessionRequest, CreateSessionResponse, SessionInfo};
+use torngat_api::session::{CreateSessionRequest, CreateSessionResponse, SessionInfo, WEB_CLIENT};
+use torngat_api::tenancy::{Organization, OrganizationSpec, OrganizationStatus};
 use torngat_iam::{
     NewSessionError, Owner, Person, PersonOwner, SessionCount, SignIn, StoredSession,
     session_count_path, session_path,
@@ -45,6 +46,7 @@ use torngat_store::{
 use zeroize::Zeroize;
 
 use super::proof::Again;
+use super::session::is_web;
 use super::*;
 use crate::answer::{Answer, Answered, Show};
 use crate::crud::retry_wait;
@@ -52,14 +54,16 @@ use crate::handlers::{body, now, store_key};
 use crate::load::LOAD_WITHIN;
 use crate::merge::Tagged;
 use crate::shape::Form;
-use crate::tenancy::{Body, read_state, state_key};
+use crate::tenancy::{Body, find, read_state, state_key};
+use crate::web::session_cookie;
 
 /// Exchanges at once in one organization. They end one after another on its count in any case: a few
 /// keep the tries few. Chosen, not measured, as [`AT_ONCE`] is.
 pub const AT_ONCE_IN_ORGANIZATION: usize = 4;
 /// Exchanges at once in one program.
 pub const AT_ONCE: usize = 32;
-/// Sessions of one person in an organization: one more ends the oldest.
+/// Sessions of one person in an organization: one more ends the oldest, and a sign-in in a browser the
+/// oldest of a browser alone, as a website can make one begin.
 pub const MAX_SESSIONS_PER_PERSON: usize = 8;
 /// Sessions of an organization, those that ended and are not yet removed too.
 pub const MAX_SESSIONS: u32 = 4096;
@@ -162,6 +166,8 @@ pub(crate) struct Exchange {
     again: Again,
     /// Where the request came from, for the log.
     source: Option<Source>,
+    /// Whether the web interface's pages of the sign-in sent it.
+    of_sign_in: bool,
     /// Held until the request is over.
     _arriving: Arc<Taken>,
 }
@@ -322,6 +328,7 @@ impl Exchange {
         caller: Caller,
         again: Again,
         source: Option<Source>,
+        of_sign_in: bool,
     ) -> Result<Self, ApiError> {
         if matches!(caller.principal, Principal::AdminKey { .. }) {
             return Err(ApiError::FailedPrecondition(
@@ -337,6 +344,7 @@ impl Exchange {
             caller,
             again,
             source,
+            of_sign_in,
             _arriving: arriving,
         })
     }
@@ -345,8 +353,19 @@ impl Exchange {
     async fn make(&self, client: Name) -> Result<NewSession, ApiError> {
         let tokens = self.gate.tokens.as_ref();
         let tokens = tokens.ok_or(ApiError::Unauthenticated)?;
+        let by = SignedInNow::of(&self.caller)?;
+        let web = client.as_str() == WEB_CLIENT;
+        if web && !self.of_sign_in {
+            return Err(ApiError::OtherOrigin);
+        }
+        // A provider's token of one kind of sign-in is worth nothing to a thief at the other.
+        if web != by.vouched.web {
+            return Err(ApiError::FailedPrecondition(
+                "this sign-in is of another kind of client: sign in again".into(),
+            ));
+        }
         let places = &tokens.exchanges().made;
-        let _place = places.take(SignedInNow::of(&self.caller)?.org)?;
+        let _place = places.take(by.org)?;
         // Boxed: with the time limit around it, the future is nested too deep for the compiler.
         let made = tokio::time::timeout(MADE_WITHIN, Box::pin(self.tries(client)));
         made.await.unwrap_or(Err(ApiError::SignInBusy))
@@ -389,11 +408,21 @@ impl Exchange {
             return Ok(None);
         };
 
+        let web = client.as_str() == WEB_CLIENT;
+        let lasts = match web {
+            true => match self.web_session(&by).await? {
+                None => return Ok(None),
+                lasts => lasts,
+            },
+            false => None,
+        };
+
         let now = now();
         let from = SignIn {
             person: by.person,
             token_iat: by.vouched.issued,
             provider_generation: by.vouched.generation,
+            lasts,
         };
         let made = StoredSession::make(&from, client.clone(), now);
         let (token, session) = made.map_err(|e| match e {
@@ -403,7 +432,7 @@ impl Exchange {
         })?;
         let id = token.id();
 
-        let (mut ended, oldest) = no_longer_kept(&by, own_rows, now);
+        let (mut ended, oldest) = no_longer_kept(&by, own_rows, web, now)?;
         // Read after the count: a session removed since is not in it or moved the count, and the
         // write then fails. The part is one in 256, by what is random in the new session's name.
         let part = sessions_under(by.org, &[&id.id()[..2]])?;
@@ -447,6 +476,20 @@ impl Exchange {
         let new = Some((key, value));
         let made = stored.commit(&found, kept + 1, new, ended).await?;
         Ok(made.then_some((token, session)))
+    }
+
+    /// How long the organization lets a session of the web interface last, as it says now. `None`: it
+    /// is another one, or gone.
+    async fn web_session(&self, by: &SignedInNow<'_>) -> Result<Option<time::Duration>, ApiError> {
+        let of = organization(by.org);
+        let found = find::<OrganizationSpec, OrganizationStatus>(&self.gate.state, &of).await;
+        let found: Organization = match found {
+            Ok(found) => found,
+            Err(ApiError::NotFound(_)) => return Ok(None),
+            Err(e) => return Err(unread(by.org, e)),
+        };
+        let lasts = time::Duration::seconds(found.spec.web_session().into());
+        Ok((found.metadata.uid == by.uid).then_some(lasts))
     }
 
     /// Sessions of the organization that ended, [`REMOVED`] at most, looked for in [`PAGES`] pages from
@@ -511,18 +554,29 @@ impl Exchange {
 
     fn answer(
         &self,
-        by: Principal,
+        mut by: Principal,
         token: SessionToken,
         session: &StoredSession,
     ) -> Result<NewSession, ApiError> {
         let (id, client) = (token.id().id(), session.client());
         let (person, source) = (by.name(), self.source);
         tracing::info!(%person, session = id, %client, ?source, "signed in: a session was made");
-        Ok(NewSession(CreateSessionResponse {
-            token: std::mem::take(&mut *token.encode()),
-            session: session_info(id, session),
-            who: tokens::who(by),
-        }))
+        let told = session_info(id, session);
+        let mut text = token.encode();
+        let cookie = is_web(session)
+            .then(|| session_cookie(SignedInNow::of(&self.caller)?.org, &text, told.expires_in))
+            .transpose()?;
+        if let Principal::User(person) = &mut by {
+            person.until = told.expire_time;
+        }
+        Ok(NewSession {
+            told: CreateSessionResponse {
+                token: cookie.is_none().then(|| std::mem::take(&mut *text)),
+                session: told,
+                who: tokens::who(by),
+            },
+            cookie,
+        })
     }
 }
 
@@ -593,25 +647,35 @@ fn ended_of(
 }
 
 /// Of the person's own sessions, those to remove for one more: those that are over, and the oldest
-/// others past [`MAX_SESSIONS_PER_PERSON`]. No more than that many in all: there never are.
-fn no_longer_kept(by: &SignedInNow<'_>, own: Rows, now: OffsetDateTime) -> (Vec<Key>, Vec<Key>) {
+/// others past [`MAX_SESSIONS_PER_PERSON`], of a browser alone when the new one is (`web`). No more than
+/// that many in all: there never are.
+fn no_longer_kept(
+    by: &SignedInNow<'_>,
+    own: Rows,
+    web: bool,
+    now: OffsetDateTime,
+) -> Result<(Vec<Key>, Vec<Key>), ApiError> {
     // `None`, for one that is over, comes first.
     let mut own: Vec<_> = own
         .into_iter()
         .map(|(key, v)| {
             let going = session_at(by, &key, &v).filter(|s| !s.ended(now));
-            (going.map(|s| s.create_time()), key)
+            (going.map(|s| (s.create_time(), is_web(&s))), key)
         })
         .collect();
     own.sort();
-    let over = own.iter().filter(|(made, _)| made.is_none()).count();
-    let past = (own.len() + 1).saturating_sub(MAX_SESSIONS_PER_PERSON);
-    let keys = own.into_iter().map(|(_, key)| key);
-    let mut ended: Vec<_> = keys
-        .take(over.max(past).min(MAX_SESSIONS_PER_PERSON))
-        .collect();
-    let oldest = ended.split_off(over.min(ended.len()));
-    (ended, oldest)
+    let lasting = own.split_off(own.partition_point(|(made, _)| made.is_none()));
+    let past = (lasting.len() + 1).saturating_sub(MAX_SESSIONS_PER_PERSON);
+    let may_go = lasting
+        .into_iter()
+        .filter(|(made, _)| !web || made.is_some_and(|(_, of_web)| of_web));
+    let oldest: Vec<_> = may_go.map(|(_, key)| key).take(past).collect();
+    if oldest.len() < past {
+        return Err(ApiError::PersonSessionsFull);
+    }
+    let ended = own.into_iter().map(|(_, key)| key);
+    let ended = ended.take(MAX_SESSIONS_PER_PERSON.saturating_sub(oldest.len()));
+    Ok((ended.collect(), oldest))
 }
 
 /// The sessions of `org` were not read: nothing was done. Logged at most once every few seconds.
@@ -624,20 +688,27 @@ fn unread(org: &Name, why: impl std::fmt::Display) -> ApiError {
     ApiError::SignInUnchecked
 }
 
-/// A new session, told this once. Its token is erased when it is dropped, sent or not.
+/// A new session, told this once: its token in the body, or in the cookie of a browser. The body's is
+/// erased when it is dropped, sent or not.
 #[derive(Debug)]
-pub(crate) struct NewSession(CreateSessionResponse);
+pub(crate) struct NewSession {
+    told: CreateSessionResponse,
+    cookie: Option<HeaderValue>,
+}
 
 impl Drop for NewSession {
     fn drop(&mut self) {
-        self.0.token.zeroize();
+        self.told.token.zeroize();
     }
 }
 
 impl IntoResponse for NewSession {
     fn into_response(self) -> Response {
-        let told = Json(&self.0);
-        (StatusCode::CREATED, [(CACHE_CONTROL, "no-store")], told).into_response()
+        let told = Json(&self.told);
+        let mut answer = (StatusCode::CREATED, [(CACHE_CONTROL, "no-store")], told).into_response();
+        let cookie = self.cookie.clone().map(|cookie| (SET_COOKIE, cookie));
+        answer.headers_mut().extend(cookie);
+        answer
     }
 }
 

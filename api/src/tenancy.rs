@@ -23,6 +23,10 @@ pub const MAX_DESCRIPTION_LEN: usize = 256;
 pub const MAX_FOLDER_DEPTH: usize = 4;
 /// Most folders in an organization.
 pub const MAX_FOLDERS_PER_ORGANIZATION: usize = 256;
+/// Bounds of `web_session_seconds`: 15 minutes to 24 hours.
+pub const WEB_SESSION_SECONDS: std::ops::RangeInclusive<u32> = 900..=86_400;
+/// `web_session_seconds` when none is given: 1 hour.
+pub const DEFAULT_WEB_SESSION_SECONDS: u32 = 3600;
 /// The platform's own organization: the operators' own projects. The platform makes it itself.
 pub const SYSTEM_ORGANIZATION: &str = "system";
 /// Names no organization can be created with.
@@ -49,6 +53,8 @@ pub enum TenancyError {
     Description,
     #[error("this organization name is reserved")]
     ReservedName,
+    #[error("web_session_seconds must be 900 (15 minutes) to 86400 (24 hours)")]
+    WebSession,
 }
 
 /// Whether an organization can be created with this name.
@@ -89,11 +95,26 @@ pub struct OrganizationSpec {
     /// it.
     #[serde(default)]
     pub description: String,
+    /// How long a session of the web interface lasts from its sign-in, in seconds: 900 (15 minutes) to
+    /// 86400 (24 hours), 3600 (1 hour) when there is none. It never lasts longer than a day from the
+    /// issue of the provider's token. A change is for the sessions made after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_session_seconds: Option<u32>,
 }
 
 impl OrganizationSpec {
     pub fn validate(&self) -> Result<(), TenancyError> {
-        validate_texts(&self.display_name, &self.description)
+        validate_texts(&self.display_name, &self.description)?;
+        if !WEB_SESSION_SECONDS.contains(&self.web_session()) {
+            return Err(TenancyError::WebSession);
+        }
+        Ok(())
+    }
+
+    /// The seconds that a session of the web interface lasts.
+    pub fn web_session(&self) -> u32 {
+        self.web_session_seconds
+            .unwrap_or(DEFAULT_WEB_SESSION_SECONDS)
     }
 }
 
@@ -302,6 +323,7 @@ mod tests {
             let organization = OrganizationSpec {
                 display_name: display_name.clone(),
                 description: description.clone(),
+                web_session_seconds: None,
             }
             .validate();
             let folder = FolderSpec {
@@ -339,6 +361,28 @@ mod tests {
             "a\u{200B}b".into(),
         ] {
             assert_eq!(check("", &bad), Err(TenancyError::Description), "{bad:?}");
+        }
+    }
+
+    /// An hour where none is set, which the organization's record then does not name: a record of
+    /// before the setting reads the same, and is written the same.
+    #[test]
+    fn a_web_session_lasts_fifteen_minutes_to_a_day() {
+        let of = |v| serde_json::from_value::<OrganizationSpec>(v).unwrap();
+        let none = of(json!({"display_name": "", "description": ""}));
+        assert_eq!((none.web_session(), none.validate()), (3600, Ok(())));
+        for (seconds, ok) in [
+            (0, false),
+            (899, false),
+            (900, true),
+            (86_400, true),
+            (86_401, false),
+        ] {
+            let spec = of(json!({"web_session_seconds": seconds}));
+            assert_eq!(spec.web_session(), seconds);
+            assert_eq!(spec.validate().is_ok(), ok, "{seconds}");
+            let written = serde_json::to_value(&spec).unwrap();
+            assert_eq!(written["web_session_seconds"], json!(seconds));
         }
     }
 

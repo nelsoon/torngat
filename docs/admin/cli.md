@@ -503,7 +503,7 @@ See [storage](storage.md).
 torngat org create acme --display-name "Acme Inc." [--description TEXT] [--request-id UUID]
 torngat org list
 torngat org show acme
-torngat org update acme --display-name "Acme Group"
+torngat org update acme --display-name "Acme Group" [--description TEXT] [--web-session SECONDS|default]
 torngat org delete acme [--confirm acme]
 torngat org constraints show acme
 torngat org constraints set acme [--max-vcpus N] [--max-memory-mib N] [--max-volume-gib N]

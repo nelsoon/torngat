@@ -29,6 +29,7 @@ fn a_person_s_own_sessions_are_not_among_the_others() {
         vouched: Vouched {
             issued: OffsetDateTime::UNIX_EPOCH,
             generation: 1,
+            web: false,
         },
     };
     let holder = Holder::person(person.provider_uid, "ann");

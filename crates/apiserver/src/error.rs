@@ -15,7 +15,7 @@ use torngat_api::iam::{
     ACCOUNT_DISABLED, DENIED_BY_RULE, KEY_EXPIRED, MAX_CUSTOM_ROLES_NAMED, MAX_DENY_RULES_NAMED,
     PermissionDenied, RoleName,
 };
-use torngat_api::session::{ORGANIZATION_SESSIONS_FULL, SESSION_ENDED};
+use torngat_api::session::{ORGANIZATION_SESSIONS_FULL, PERSON_SESSIONS_FULL, SESSION_ENDED};
 use torngat_seam::OpError;
 use torngat_seam::holds::Hold;
 use torngat_store::StoreError;
@@ -182,6 +182,15 @@ pub enum ApiError {
          administrator"
     )]
     SessionsFull,
+    /// A sign-in in a browser of somebody who has as many sessions as they can, none of them of one:
+    /// it ends no other kind. The same answer.
+    #[error("you have the most sessions you can have, none of them of a browser: sign out of one")]
+    PersonSessionsFull,
+    /// With a cookie, or for a session of the web interface, from anything but its own pages: any page
+    /// under the same domain has the browser send the cookie. Nothing was looked at, and nothing is
+    /// counted.
+    #[error("this can be asked by the web interface's own pages alone")]
+    OtherOrigin,
     /// The same answer, to a token whose signature was checked and which was refused by a list of
     /// providers that may be out of date: that check is work, so it is counted against the caller's
     /// address as a refusal.
@@ -366,6 +375,8 @@ kinds! {
     SignInBusy: SERVICE_UNAVAILABLE Unavailable true,
     SessionNotEnded: SERVICE_UNAVAILABLE Unavailable true,
     SessionsFull: TOO_MANY_REQUESTS ResourceExhausted false,
+    PersonSessionsFull: TOO_MANY_REQUESTS ResourceExhausted false,
+    OtherOrigin: FORBIDDEN PermissionDenied false,
     SignInRefusedForNow: SERVICE_UNAVAILABLE Unavailable true,
     PermissionDenied: FORBIDDEN PermissionDenied false,
     Frozen: FORBIDDEN PermissionDenied false,
@@ -448,6 +459,7 @@ impl ApiError {
             ApiError::PrincipalInFlight => ("PRINCIPAL_IN_FLIGHT", place()),
             ApiError::ApiBusy => ("API_BUSY", place()),
             ApiError::SessionsFull => (ORGANIZATION_SESSIONS_FULL, none),
+            ApiError::PersonSessionsFull => (PERSON_SESSIONS_FULL, none),
             ApiError::SessionEnded => (SESSION_ENDED, none),
             ApiError::AccountDisabled => (ACCOUNT_DISABLED, none),
             ApiError::KeyExpired => (KEY_EXPIRED, none),
@@ -633,6 +645,7 @@ impl IntoResponse for ApiError {
                 | ApiError::KeyExpired
                 | ApiError::TokenRefused(_)
                 | ApiError::TooManyRefusals
+                | ApiError::OtherOrigin
                 | ApiError::BodyTooSlow
         ) {
             resp.headers_mut().insert(
@@ -808,6 +821,14 @@ mod tests {
                 r#"{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"ORGANIZATION_SESSIONS_FULL"}],"message":"this organization has the most sessions it can have: sign out elsewhere, or ask its administrator","status":"RESOURCE_EXHAUSTED"}}"#,
             ),
             (
+                ApiError::PersonSessionsFull,
+                r#"{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"PERSON_SESSIONS_FULL"}],"message":"you have the most sessions you can have, none of them of a browser: sign out of one","status":"RESOURCE_EXHAUSTED"}}"#,
+            ),
+            (
+                ApiError::OtherOrigin,
+                r#"{"error":{"code":403,"message":"this can be asked by the web interface's own pages alone","status":"PERMISSION_DENIED"}}"#,
+            ),
+            (
                 ApiError::SignInRefusedForNow,
                 r#"{"error":{"code":503,"message":"a sign-in cannot be checked now: retry","status":"UNAVAILABLE"}}"#,
             ),
@@ -972,7 +993,7 @@ mod tests {
                 "NotCleared",
             ]
         );
-        assert_eq!(ApiError::kinds().len(), 46);
+        assert_eq!(ApiError::kinds().len(), 48);
     }
 
     /// What an open console waits for: a store that does not answer, in each form that a check of a

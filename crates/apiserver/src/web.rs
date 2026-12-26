@@ -1,0 +1,250 @@
+//! What the API does for the web interface (#558): its two origins, the cookie of its sessions, and
+//! the headers that let its pages read an answer.
+//!
+//! The pages are on another origin than the API, under one registrable domain with it, so a browser
+//! sends the cookie with a request of any page under that domain. The API therefore takes a cookie
+//! only with the `Origin` of the application's own pages (`auth::credential`), and the exchange makes
+//! such a session only for the pages of the sign-in ([`crate::auth::exchange`]). Without the two
+//! origins there is no session of the web interface, and no cookie is looked at.
+
+use std::str::FromStr;
+use std::sync::Arc;
+
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::middleware::Next;
+use axum::response::{IntoResponse, Response};
+use torngat_api::Name;
+use torngat_pki::SessionToken;
+use zeroize::Zeroizing;
+
+use crate::ApiError;
+
+/// How long a browser keeps the answer to its question whether it may send a request, in seconds.
+const PREFLIGHT_KEPT: HeaderValue = HeaderValue::from_static("600");
+
+/// The methods of the whole API: what every path is said to take.
+const METHODS: HeaderValue = HeaderValue::from_static("GET, POST, PUT, PATCH, DELETE");
+
+/// An origin as a browser writes it: `https://`, a name in small letters, and the port unless it is
+/// 443. It is compared byte for byte.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin(HeaderValue);
+
+impl FromStr for Origin {
+    type Err = &'static str;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let bad = "an origin is https://NAME or https://NAME:PORT, as a browser writes it: in small \
+                   letters, without port 443, and with nothing after it";
+        let at = s.strip_prefix("https://").ok_or(bad)?;
+        let (host, port) = at
+            .split_once(':')
+            .map_or((at, None), |(host, port)| (host, Some(port)));
+        let of_a_name = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-';
+        let is_label = |l: &str| !l.is_empty() && l.bytes().all(of_a_name);
+        let is_port = |p: &str| {
+            let read = p.parse::<u16>().ok().filter(|n| ![0, 443].contains(n));
+            read.is_some_and(|n| n.to_string() == p)
+        };
+        if !host.split('.').all(is_label) || !port.is_none_or(is_port) {
+            return Err(bad);
+        }
+        HeaderValue::from_str(s).map(Self).map_err(|_| bad)
+    }
+}
+
+/// Where the pages of the web interface are.
+#[derive(Debug, Clone)]
+pub struct WebInterface {
+    /// Of the application, which calls the API with a session.
+    application: Origin,
+    /// Of the pages of the sign-in, which hand a provider's token in for one.
+    sign_in: Origin,
+}
+
+impl WebInterface {
+    pub fn new(application: Origin, sign_in: Origin) -> Result<Self, &'static str> {
+        if application == sign_in {
+            return Err(
+                "the pages of the sign-in are on an origin of their own, not on the application's",
+            );
+        }
+        Ok(Self {
+            application,
+            sign_in,
+        })
+    }
+
+    /// Whether the application's pages sent a request with these headers. One without an `Origin`, or
+    /// with several, is nobody's.
+    pub(crate) fn is_application(&self, headers: &HeaderMap) -> bool {
+        origin(headers) == Some(&self.application.0)
+    }
+
+    /// Whether the pages of the sign-in did.
+    pub(crate) fn is_sign_in(&self, headers: &HeaderMap) -> bool {
+        origin(headers) == Some(&self.sign_in.0)
+    }
+}
+
+fn origin(headers: &HeaderMap) -> Option<&HeaderValue> {
+    let mut all = headers.get_all(header::ORIGIN).iter();
+    all.next().filter(|_| all.next().is_none())
+}
+
+/// The layer outside the gate that lets the pages read what is answered to them, a refusal too. The
+/// question of a browser whether it may send a request is answered here, before who asks is known, and
+/// the same for every path.
+pub(crate) async fn across_origins(
+    State(web): State<Arc<WebInterface>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let headers = req.headers();
+    let ours = web.is_application(headers) || web.is_sign_in(headers);
+    let from = origin(headers).filter(|_| ours).cloned();
+    let preflight = req.method() == Method::OPTIONS
+        && headers.contains_key(header::ORIGIN)
+        && headers.contains_key(header::ACCESS_CONTROL_REQUEST_METHOD);
+    let mut answer = if preflight {
+        StatusCode::NO_CONTENT.into_response()
+    } else {
+        next.run(req).await
+    };
+    let told = answer.headers_mut();
+    told.append(header::VARY, HeaderValue::from_static("origin"));
+    if preflight {
+        // Else the router says here what the path takes, so whether it is there.
+        told.insert(header::ALLOW, METHODS);
+    }
+    let Some(from) = from else { return answer };
+    let mut tell = |name: HeaderName, value| told.insert(name, HeaderValue::from_static(value));
+    tell(header::ACCESS_CONTROL_ALLOW_CREDENTIALS, "true");
+    if preflight {
+        let headers = "authorization, content-type";
+        tell(header::ACCESS_CONTROL_ALLOW_HEADERS, headers);
+        told.insert(header::ACCESS_CONTROL_ALLOW_METHODS, METHODS);
+        told.insert(header::ACCESS_CONTROL_MAX_AGE, PREFLIGHT_KEPT);
+    } else {
+        tell(header::ACCESS_CONTROL_EXPOSE_HEADERS, "retry-after");
+    }
+    told.insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, from);
+    answer
+}
+
+/// The name of the cookie of a session at `org`: one for each organization, so that a browser can have
+/// a session at several. `__Host-`: the browser takes it only from this host itself, over TLS.
+fn cookie_name(org: &Name) -> String {
+    format!("__Host-torngat-session-{org}")
+}
+
+/// `Set-Cookie` for the session `text` at `org`, for the `seconds` that it lasts.
+pub(crate) fn session_cookie(
+    org: &Name,
+    text: &str,
+    seconds: u64,
+) -> Result<HeaderValue, ApiError> {
+    let name = cookie_name(org);
+    let cookie = Zeroizing::new(format!(
+        "{name}={text}; Max-Age={seconds}; Path=/; Secure; HttpOnly; SameSite=Strict"
+    ));
+    let mut value = HeaderValue::from_str(&cookie)
+        .map_err(|_| ApiError::Internal("a session's cookie is no header".into()))?;
+    value.set_sensitive(true);
+    Ok(value)
+}
+
+/// `Set-Cookie` that takes the cookie at `org` away.
+pub(crate) fn no_cookie(org: &Name) -> Result<HeaderValue, ApiError> {
+    session_cookie(org, "", 0)
+}
+
+/// The cookies of a request.
+pub(crate) struct Cookies(Vec<HeaderValue>);
+
+/// Takes `Cookie` off the request, whatever it holds: no handler sees it.
+pub(crate) fn take_cookies(headers: &mut HeaderMap) -> Cookies {
+    let all = headers.get_all(header::COOKIE).iter().cloned().collect();
+    headers.remove(header::COOKIE);
+    Cookies(all)
+}
+
+impl Cookies {
+    /// The session of the cookie at `org`; `None`: there is no such cookie. `Some(None)`: it is no
+    /// session, or its name is there twice, as when another host of the domain sent one more.
+    pub(crate) fn session_at(&self, org: &Name) -> Option<Option<SessionToken>> {
+        let name = cookie_name(org);
+        let mut values = self
+            .0
+            .iter()
+            .flat_map(|all| all.as_bytes().split(|c| *c == b';'))
+            .filter_map(|one| {
+                let value = one.trim_ascii().strip_prefix(name.as_bytes())?;
+                value.strip_prefix(b"=")
+            });
+        let first = values.next()?;
+        let alone = values.next().is_none();
+        let text = std::str::from_utf8(first).ok().filter(|_| alone);
+        Some(text.and_then(|text| SessionToken::parse(text).ok()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    #[test]
+    fn an_origin_is_taken_as_a_browser_writes_it_alone() {
+        for good in [
+            "https://console.example.com",
+            "https://console.example.com:8443",
+            "https://localhost",
+        ] {
+            assert!(good.parse::<Origin>().is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "null",
+            "*",
+            "https://",
+            "http://console.example.com",
+            "https://console.example.com/",
+            "https://console.example.com:443",
+            "https://console.example.com:0",
+            "https://console.example.com:08443",
+            "https://console.example.com:65536",
+            "https://console.example.com:",
+            "https://Console.example.com",
+            "https://*.example.com",
+            "https://console..example.com",
+            "https://console.example.com.",
+            "https://me@console.example.com",
+            "https://console.example.com https://x",
+            " https://console.example.com",
+        ] {
+            assert!(bad.parse::<Origin>().is_err(), "{bad}");
+        }
+        let one: Origin = "https://a.example".parse().unwrap();
+        assert!(WebInterface::new(one.clone(), one.clone()).is_err());
+        assert!(WebInterface::new(one, "https://b.example".parse().unwrap()).is_ok());
+    }
+
+    /// The whole of it: a browser that has the cookie keeps what it was told.
+    #[test]
+    fn the_session_cookie_known_answer() {
+        let acme = Name::new("acme").unwrap();
+        let cookie = session_cookie(&acme, "torngatu1.a.b.c", 3600).unwrap();
+        assert_eq!(
+            cookie,
+            "__Host-torngat-session-acme=torngatu1.a.b.c; Max-Age=3600; Path=/; Secure; HttpOnly; \
+             SameSite=Strict"
+        );
+        assert!(cookie.is_sensitive() && !format!("{cookie:?}").contains("torngatu1"));
+        assert_eq!(
+            no_cookie(&acme).unwrap(),
+            "__Host-torngat-session-acme=; Max-Age=0; Path=/; Secure; HttpOnly; SameSite=Strict"
+        );
+    }
+}

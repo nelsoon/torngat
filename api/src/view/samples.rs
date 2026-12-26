@@ -173,7 +173,12 @@ pub const NETWORK_HIDDEN: &[&str] = &["status.message"];
 
 /// The description and the labels too, which the operator writes at the create (owner's decision
 /// Q663 a).
-pub const ORGANIZATION_SHOWN: &[&str] = &["spec.description", "spec.display_name", "status.phase"];
+pub const ORGANIZATION_SHOWN: &[&str] = &[
+    "spec.description",
+    "spec.display_name",
+    "spec.web_session_seconds",
+    "status.phase",
+];
 
 // An organization, a folder, a project and an identity provider hide only what `META_HIDDEN` has.
 pub const ORGANIZATION_HIDDEN: &[&str] = &[];
@@ -939,6 +944,7 @@ pub fn organization() -> Organization {
         spec: OrganizationSpec {
             display_name: "Acme Inc.".to_owned(),
             description: "web shop".to_owned(),
+            web_session_seconds: Some(1800),
         },
         status: OrganizationStatus {
             phase: Some(TenancyPhase::Active),
