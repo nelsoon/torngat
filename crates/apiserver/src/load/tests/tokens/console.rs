@@ -581,6 +581,27 @@ async fn a_console_by_the_channel_ends_without_input() {
     a.s.end().await;
 }
 
+/// The log says once who opened a console, by which session, and not again at each check of it. On one
+/// thread: the lines are of the thread that asks.
+#[tokio::test]
+async fn the_log_says_once_who_opened_a_console() {
+    let a = Served::new(SOON, LONG).await;
+    a.s.e.grant(&web(), "editor", "ann").await;
+    let ann = a.s.signed("ann").await;
+    let id = torngat_pki::SessionToken::parse(&ann).unwrap();
+    let id = id.id().id();
+    let (_set, lines) = crate::places::tests::logged("a request was allowed");
+    let before = a.cut.asked.load(Ordering::SeqCst);
+    let mut open = a.console(Some(&ann)).await;
+    open.stays_open(SOON * 4).await;
+    assert!(a.cut.asked.load(Ordering::SeqCst) >= before + 3);
+    let lines = lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let want = format!("session=\"{id}\" method=GET path={CONSOLE}");
+    assert!(lines[0].ends_with(&want), "{lines:?}");
+    a.s.end().await;
+}
+
 /// The same path ends the console of an administrator's key that was taken off the list.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_open_console_ends_with_its_key() {

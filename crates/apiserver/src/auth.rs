@@ -26,7 +26,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use axum::RequestExt;
-use axum::extract::{MatchedPath, Path, Request, State};
+use axum::extract::{MatchedPath, Path, Query, Request, State};
 use axum::http::{Extensions, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
@@ -455,6 +455,9 @@ pub async fn gate(
                 drain(req.into_body());
                 return Err(e);
             }
+            if let Some(route) = admitted.route.filter(|r| is_logged(r)) {
+                log_let_through(&caller, route, &mut req).await;
+            }
             req.extensions_mut().insert(caller.principal);
             req.extensions_mut().insert(gate.only);
             if held.is_none() {
@@ -486,6 +489,58 @@ pub async fn gate(
             Err(ApiError::NoLeader)
         }
     }
+}
+
+/// Whether the log says of each request to `route` who made it: one that may change something, or that
+/// opens a console.
+fn is_logged(route: &routes::Route) -> bool {
+    route.verb != routes::Verb::Get || route.path.ends_with("/console")
+}
+
+/// Says in the log, once for a request, that it goes to its handler, and by whom: an administrator
+/// key's name, a service account with its uid and its key's name, or a person with the id of their
+/// session. Not that it changed anything: the handler may still refuse it. The names are those the
+/// handler reads: in the path, and in that of what a create makes (never that name alone: S-R23), where
+/// the route has a parameter for it.
+async fn log_let_through(caller: &Caller, route: &routes::Route, req: &mut Request) {
+    let session = caller.session.as_ref().map(|open| &open.id);
+    let (account_uid, key) = account_of(&caller.principal);
+    let path = path_for_the_log(route.path, req).await;
+    let mut takes = route.query.iter();
+    let id = takes.find(|p| p.ends_with("_id") && **p != "request_id");
+    let new = id.and_then(|id| {
+        let Query(sent) = Query::<Vec<(String, String)>>::try_from_uri(req.uri()).ok()?;
+        let (_, name) = sent.iter().find(|(p, _)| p == id)?;
+        Some(format!("{path}/{}", for_the_log(name)))
+    });
+    tracing::info!(caller = %caller.principal.name(), account_uid, key, session,
+        method = %req.method(), %path, new = new.map(tracing::field::display), "a request was allowed");
+}
+
+/// The path of `req`, which `route` is that of, with its names decoded as the handler gets them.
+async fn path_for_the_log(route: &str, req: &mut Request) -> String {
+    let params = req.extract_parts::<Path<Vec<(String, String)>>>().await;
+    let mut params = params.into_iter().flat_map(|Path(params)| params);
+    let mut shown = |part: &str| {
+        if !part.starts_with('{') {
+            return part.to_owned();
+        }
+        let (_, name) = params.next().unwrap_or_default();
+        for_the_log(&name).to_owned()
+    };
+    let parts: Vec<_> = route.split('/').map(&mut shown).collect();
+    parts.join("/")
+}
+
+/// Longer than any name in a path, or a key's fingerprint, with a custom method after it.
+const MAX_NAME_IN_LOG: usize = 96;
+
+/// `text`, or `?` when it is not written as a name: the caller chose it, and it can be long, meant to
+/// look like another line, or a token put there by mistake (each has a `.`).
+fn for_the_log(text: &str) -> &str {
+    let named = |c: u8| c.is_ascii_alphanumeric() || b"-_:".contains(&c);
+    let is_name = (1..=MAX_NAME_IN_LOG).contains(&text.len()) && text.bytes().all(named);
+    if is_name { text } else { "?" }
 }
 
 /// What a request comes with to say who calls.
