@@ -6,7 +6,7 @@
 //! - `secret`: 32 random bytes (64 hex). Only its SHA-256 is stored.
 //!
 //! The secret's size, hash at rest and constant-time comparison are a join token's
-//! ([`crate::token`]). Nothing makes or takes one yet (#558).
+//! ([`crate::token`]). The customers' API makes and takes them (#558).
 
 use std::fmt;
 

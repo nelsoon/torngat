@@ -9,8 +9,14 @@ Once one is recorded and a person has a [role](cli.md#roles-and-access), they si
 controller's own `127.0.0.1:8080`, which stays for administrators' keys.
 
 **Somebody whom you remove at the provider keeps the session they have until it ends**, 1 hour after they signed in unless
-you chose another `--max-token-age`, 24 hours at most. To end it at once, take their roles away, or
-[make everybody sign in again](#when-something-is-wrong).
+you chose another `--max-token-age`, 24 hours at most. To stop them at once, do one of these:
+
+- Make a [deny rule](../user/access.md#deny-rules-what-nobody-may-do-whatever-their-roles) about that person that denies
+  everything. The session stays, and is refused what the rule denies.
+- [Make everybody of that provider sign in again](#when-something-is-wrong): this ends every session, theirs too.
+
+Taking away their own roles is not enough when they are in a group that has one: the session keeps the groups that the
+provider named at the sign-in.
 
 ## Before you record one
 
@@ -178,8 +184,9 @@ fetched again as long as the provider lists it.
   **Before you enable a provider again, check its record** as in step 3 above.
 - When another administrator changes the provider at the same moment, or disables it once more, `enable` does not try
   again: look at the provider first, as it can have been changed for a reason.
-- `disable --acknowledge-lock-out` says that you know you may lock yourself out. Nothing asks for it yet:
-  an `admin` who signed in with that provider is out until an administrator's key enables it again.
+- **An `admin` who disables the provider that they signed in with locks themselves out**, and everybody else of it, until an
+  administrator's key, or an `admin` of another provider, enables it again. Nothing asks them first yet:
+  `disable --acknowledge-lock-out` says that you know it, and changes nothing today.
 - **A damaged record.** When a provider's record cannot be read, reading it and listing the organization's providers
   answer `UNAVAILABLE`, and recording another one is refused with a message that names it. `torngat provider delete
   acme/corp` then refuses too, and gives an etag: give it back with `--etag` to delete the record all the same. The name

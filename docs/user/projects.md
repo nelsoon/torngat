@@ -7,8 +7,6 @@ tests.
 ## What does not work yet
 
 - **There are no folders** to group projects in. A project with a `parent` is refused.
-- **There are no user accounts yet**: every request is made with a key the platform lets in (see
-  [the user guide](README.md)).
 
 ## Name, display name, uid
 

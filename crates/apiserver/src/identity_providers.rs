@@ -725,7 +725,8 @@ pub(crate) fn to_disable(
     name: &str,
     OrEmpty(b): OrEmpty<DisableIdentityProvider>,
 ) -> Result<ProviderName, ApiError> {
-    // Not asked for until somebody can sign in through a provider (#557 R3-8d2).
+    // Not asked for yet (#557), also of who signed in through this very provider: an administrator's
+    // key enables it again (docs/admin/identity-providers.md).
     let DisableIdentityProvider {
         acknowledge_lock_out: _,
     } = body(b)?;

@@ -99,7 +99,13 @@ backups) is the **operators' API**. Each has its own two listeners and answers `
   does not stop the rest: it is tried again every 30 seconds, and the log of the serving program says `the operators' API
   does not listen here` with the reason. `torngat node get` does not show it.
 
-With several controllers, each one answers the API. A controller that does not lead the store checks your key, then
+**Where an organization has an [identity provider](identity-providers.md), every controller must reach it**: port 443 of its public address,
+outward, and a name server that knows its name. The controllers fetch its signing keys themselves; where they cannot, a
+sign-in is answered `503`.
+
+With several controllers, each one answers the API. A person's session, a sign-in and a service account's key are taken by the
+controller that leads only: any other answers `503` with `Retry-After`, and the client tries the next address that it
+has. With an administrator's key, a controller that does not lead the store checks your key, then
 sends the client to the network address (port 8443, or 8444 for the operators' API) of the controller that leads, which checks it again and does the
 work. That address is the IP address the controllers know the leader by (its peer address, which `torngat member
 list` shows) at that port, whatever `--api-tls` and `--platform-api-tls` say: so with several controllers, keep each one's
@@ -174,16 +180,17 @@ If another program holds port 8443 (or 8080) on the controller (for 8444 and 808
 does not start (it is tried again every 2 seconds), and its log says `API on <address>: Address already in use`: free
 the port, or move the listener with `--api-tls` as above.
 
-The API answers anyone who reaches the port, then refuses every request that does not come with an administrator's
-key ([Administrator keys](cli.md#administrator-keys)): the client proves the key in the TLS handshake, with a
+The API answers anyone who reaches the port, then refuses every request of a caller it does not know. An administrator's
+key ([Administrator keys](cli.md#administrator-keys)) is taken on every listener: the client proves the key in the TLS handshake, with a
 certificate, and each request is checked against the keys the cluster keeps (a key just added is taken within a
-second; a removed key is refused at once). On each listener on its own, it
+second; a removed key is refused at once). Port 8443, and no other, also takes a person who
+[signed in](identity-providers.md) and the key of a service account, in their own organization. On each listener on its own, it
 bounds what those callers can hold: at most 256 TLS handshakes in progress (10 seconds each) and 1024 open
 connections, a request's headers 64 KiB at most, sent within 10 seconds (an idle connection is closed after 10
 seconds). A flood on the network listener does not use up the loopback listener's share.
 
 On the network listener, after 10 refused requests (no client certificate, or one whose key the cluster does not
-keep) within a minute from one address (an
+keep; a session that nobody holds; a sign-in that is refused) within a minute from one address (an
 IPv6 address counts with its whole /64), that address gets `429 RESOURCE_EXHAUSTED` ("too many failed
 authentications from this address") until the minute has passed, even with the administrator's key. Other machines behind
 the same NAT or in the same /64 share that count, so a stray or hostile one there can keep you out of the network

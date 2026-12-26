@@ -100,7 +100,11 @@ What else changes:
   key of a service account on its connection, as an administrator does with theirs. Each may do what the roles given to
   them allow.
 - **Roles, service accounts and keys that were recorded before count from this version on.** Before you update, look at
-  what you gave: `torngat access list --org ORG` for each organization.
+  what is there, and remove what you do not know:
+  - the roles: `torngat access list --org ORG` for each organization, and `torngat access list --project ORG/PROJECT` for
+    each project of it;
+  - the service accounts: `torngat api GET /v1/orgs/ORG/serviceAccounts`, and the keys of each:
+    `torngat api GET /v1/orgs/ORG/serviceAccounts/ACCOUNT/keys`.
 - **Only on the customers' address for the network, port 8443.** On `127.0.0.1:8080`, and for the operators' API, an
   administrator's key is still the only way in.
 - **The controllers must reach the identity providers**, at port 443 of public addresses, and resolve their names: a
