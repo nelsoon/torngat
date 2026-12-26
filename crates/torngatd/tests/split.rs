@@ -2535,12 +2535,13 @@ fn a_console_crosses_the_two_programs() {
     );
 
     let at_work = |mut console: Console| {
-        console.until_shown(&says);
         console.types("uname\r");
         console.until_shown("uname");
         console
     };
-    let mut console = at_work(Console::opened(&n, &ca));
+    let mut console = Console::opened(&n, &ca);
+    console.until_shown(&says);
+    let mut console = at_work(console);
     let second = Console::open(&n, &ca, "interactive").map(drop).unwrap_err();
     assert!(second.starts_with("HTTP/1.1 409 "), "{second}");
     // What was typed last, right before the client left, reaches the guest: a watcher sees it.
