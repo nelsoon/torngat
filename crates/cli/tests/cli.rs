@@ -1762,6 +1762,10 @@ async fn custom_limits_are_made_changed_and_deleted() {
     let team = ok(&[&team[..], &from_file].concat()).await.json();
     assert_eq!(team["expression"], "resource.labels['team']\n  != ''");
     assert_eq!(team["on"], json!(["create"]));
+    // As some editors end a line, it is the same formula.
+    std::fs::write(&file, "resource.labels['team']\r\n  != ''\r\n").unwrap();
+    let again = limit(&["update", "acme/team", "--expression-file=team.cel"]);
+    assert_eq!(ok(&again).await.json(), team);
     let listed = ok(&limit(&["list", "--org", "acme"])).await.stdout;
     let rows = listed.lines();
     let rows: Vec<_> = rows

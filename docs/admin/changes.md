@@ -555,7 +555,8 @@ of its reads, lists, creates and changes:
 - After an update with another version of the formula program, each create and change that such a limit is on asks the program
   twice, as the limits were checked by the version before. Nothing is refused for that, but the program is full sooner. It
   ends for an organization once the formula of each of its limits is written anew: an `admin` changes it in any way that
-  means the same, a space say.
+  means the same, a space inside the formula say (one at the end of
+  a formula file is not sent).
 
 ## Roles can be given on organizations and projects
 

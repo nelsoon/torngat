@@ -91,7 +91,8 @@ fn read(path: &Path) -> Result<String, String> {
     if holds_private_key(text.as_bytes()) {
         return Err(format!("{file} holds a private key: nothing was sent"));
     }
-    Ok(text.trim().to_owned())
+    // The end of a line as some editors write it: a formula has no such character.
+    Ok(text.replace("\r\n", "\n").trim().to_owned())
 }
 
 #[derive(Subcommand, Debug)]
@@ -121,7 +122,8 @@ pub(crate) enum CustomLimitCmd {
         #[arg(long)]
         message: String,
     },
-    /// Change what is given of a limit, in one step: there is no moment without it. Its kind stays
+    /// Change what is given of a limit, in one step: there is no moment without it. Its kind stays. Of
+    /// two changes of the same field at once, the later stays
     #[command(group = ArgGroup::new("change").required(true).multiple(true)
         .args(["on", "expression", "expression_file", "message"]))]
     Update {

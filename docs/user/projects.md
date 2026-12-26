@@ -107,7 +107,8 @@ torngat custom-limit delete acme/prod-size
 ```
 
 A limit is written `ORG/LIMIT`. Put a formula in single quotes, or in a file: `--expression-file size.cel`. `--on create` or
-`--on update` makes the limit count for one of the two only.
+`--on update` makes the limit count for one of the two only. To see a limit
+(`list`, `show`) you need a role on the organization: with one on a project alone, ask an `admin`.
 
 The same limit in the API:
 

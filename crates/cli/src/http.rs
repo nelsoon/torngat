@@ -1223,7 +1223,7 @@ fn of_custom_limits(detail: &Value) -> String {
     } else {
         ""
     };
-    format!("{again}\nTo see what is asked:{named}")
+    format!("{again}\nTo see what is asked (needs a role on the organization):{named}")
 }
 
 /// What a refusal for want of a permission adds to its message: the roles that would do, those that
@@ -1705,7 +1705,8 @@ mod tests {
             limit("custom/x", "orgs/a b"),
         ];
         assert_eq!(told("violations", &odd), "X: no");
-        let see = "To see what is asked:\n  torngat custom-limit show acme/size";
+        let see = "To see what is asked (needs a role on the organization):\n  \
+                   torngat custom-limit show acme/size";
         let size = limit("custom/size", "orgs/acme");
         let both = told("violations", &[fixed, size.clone()]);
         assert_eq!(both, format!("X: no\n{see}"));
