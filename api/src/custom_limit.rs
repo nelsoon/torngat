@@ -7,7 +7,7 @@
 //! Nothing here reads a formula as CEL: that is done in a program of its own. [`scan`] only bounds
 //! the text before any parser gets it.
 //!
-//! They will be written at `/v1/orgs/{org}/constraints/custom`, and stored together, in one record
+//! They are written at `/v1/orgs/{org}/constraints/custom`, and stored together, in one record
 //! ([`CustomLimitsRecord`]). Nothing asks them yet: no request is refused for one.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -81,7 +81,8 @@ pub struct CustomLimit {
     pub message: String,
 }
 
-/// The body that makes a custom limit. Its name is in the address.
+/// The body that makes a custom limit. Its name is in the address. Not enforced yet: no request is
+/// checked against a custom limit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -172,7 +173,7 @@ impl UpdateCustomLimitRequest {
 }
 
 /// A custom limit, as it is answered. Who made or changed it is in the record alone: every member
-/// reads this answer.
+/// reads this answer. Not enforced yet: no request is checked against it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CustomLimitView {

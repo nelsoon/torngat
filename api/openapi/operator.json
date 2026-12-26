@@ -1312,7 +1312,7 @@
       },
       "CreateCustomLimitRequest": {
         "additionalProperties": false,
-        "description": "The body that makes a custom limit. Its name is in the address.",
+        "description": "The body that makes a custom limit. Its name is in the address. Not enforced yet: no request is checked against a custom limit.",
         "properties": {
           "expression": {
             "description": "The formula, in CEL. The request passes when it is true.",
@@ -1675,7 +1675,7 @@
         "type": "object"
       },
       "CustomLimitView": {
-        "description": "A custom limit, as it is answered. Who made or changed it is in the record alone: every member reads this answer.",
+        "description": "A custom limit, as it is answered. Who made or changed it is in the record alone: every member reads this answer. Not enforced yet: no request is checked against it.",
         "properties": {
           "create_time": {
             "$ref": "#/components/schemas/Time"

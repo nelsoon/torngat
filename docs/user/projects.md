@@ -91,13 +91,46 @@ torngat org constraints set acme --max-vcpus none
 
 ### Limits with a formula (being built)
 
-An `admin` of the organization can already store limits of its own at `/v1/orgs/{org}/constraints/custom`, each with a
-formula in CEL. **They hold nothing back yet**: no request is checked against them. Until a later release does so, rely on
-the limits above alone.
+An `admin` of the organization can already store limits of its own, each with a formula in
+[CEL](https://cel.dev). **They hold nothing back yet**: no request is checked against them. Until a later release does so,
+rely on the limits above alone.
 
-- `503` "a formula cannot be checked now": nothing was stored. Send the request again.
-- `503` "the custom limits of orgs/acme cannot be read" (reason `CUSTOM_LIMITS_UNREADABLE`): what is stored is damaged. An
-  `admin` deletes all of them, with `DELETE /v1/orgs/{org}/constraints/custom`, and makes them again.
+```
+POST /v1/orgs/acme/constraints/custom?custom_limit_id=prod-size
+{
+  "kind": "instance",
+  "on": ["create", "update"],
+  "expression": "resource.spec.vcpus <= old.spec.vcpus || resource.spec.vcpus <= 8",
+  "message": "At most 8 vCPUs. Ask the platform team for more."
+}
+```
+
+- `kind` is `instance`, `volume`, `image` or `network`, and `on` says when the limit counts: `create`, `update` or both. The
+  request will pass when the formula is true; else whoever sent it reads `message`.
+- A formula reads `resource`, the object as it would be stored (`name`, `labels`, `spec`), `old`, the same before an update,
+  `project` (`name`, `tags`) and `request.method`. The fields in `spec` have the names they have in the API, and are always there:
+  `0`, `false`, empty text or an empty list when they are not set, so `old.spec.vcpus` is `0` at a create. An image has
+  `source.fetched` and `source.host`, the host of its address, in place of the address, and a network has `kind`, `cidr` and
+  `provider_network`. User data and SSH keys cannot be read.
+- Look whether a label or a tag is there before you read it: `'env' in resource.labels && resource.labels['env'] == 'prod'`.
+- A limit on volumes does not see boot disks: those are `resource.spec.boot_disk` of an instance. `source.host` is the first
+  host only: an address can send on to another.
+- The language is a part of CEL: comparisons, `&&`, `||`, `!`, `? :`, `in`, `+ - * / %`, `size`, `contains`, `startsWith`,
+  `endsWith`, `has`, `all` and `exists`. Numbers are whole. There are no regular expressions, no conversions and no times.
+- At most 8 limits on one kind, 1,024 bytes for a formula and 256 characters for a message.
+- `GET /v1/orgs/{org}/constraints/custom` lists them, and `GET`, `PATCH` and `DELETE .../custom/{name}` are for one. A
+  `PATCH` with any of `on`, `expression` and `message` replaces the limit in one step: there is no moment without it. Its kind
+  stays.
+- There is one `etag` for all the limits of the organization: a change of one makes the `etag` of the others old, and a request
+  with an old one is refused (`409`). Leave it out when you change several at once.
+
+| Refused with | Why, and what to do |
+|---|---|
+| `400 INVALID_ARGUMENT` | the formula, the message or a field is not allowed: the text says what, and where in the formula |
+| `400 FAILED_PRECONDITION` | there are 8 limits on that kind already |
+| `409 ALREADY_EXISTS` | the organization has a limit of that name: change that one, or take another name |
+| `503` "a formula cannot be checked now" | nothing was stored. Send the request again. If the same formula stays without an answer while others get one, make it simpler |
+| `503` "the custom limits of orgs/acme cannot be read" (reason `CUSTOM_LIMITS_UNREADABLE`) | what is stored is damaged, or of another version. If the platform was just updated, or put back to the version before, ask its operator first: the limits may be read again later. Else an `admin` deletes all of them, with `DELETE /v1/orgs/{org}/constraints/custom`, and makes them again |
 
 ## When the operator froze it
 

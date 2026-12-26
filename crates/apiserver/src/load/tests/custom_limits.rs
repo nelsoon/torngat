@@ -98,6 +98,7 @@ async fn a_custom_limit_is_checked_and_kept_and_read_by_all() {
     let asked = e.program.asked();
     assert_eq!(asked.len(), 1, "{asked:?}");
     assert_eq!(asked[0]["formulas"], json!(["resource.spec.vcpus <= 8"]));
+    assert_eq!(asked[0]["env"], "limit/instance/1");
 
     let record = e.custom_limits().await;
     let kept = record.get("size").unwrap();
@@ -128,7 +129,10 @@ async fn a_custom_limit_is_checked_and_kept_and_read_by_all() {
     let (_, all) = e.sends("GET", CUSTOM, json!(null)).await;
     assert_eq!(all["items"], json!([made]));
     // None of it is the record that cannot be read.
-    assert_eq!(e.sends("DELETE", CUSTOM, json!(null)).await.0, 400);
+    let (status, said) = e.sends("DELETE", CUSTOM, json!(null)).await;
+    assert_eq!(status, 400);
+    let why = "orgs/acme has custom limits that can be read: delete each by its name";
+    assert_eq!(said["error"]["message"], why);
     let gone = e.sends("DELETE", &one("size"), json!(null)).await;
     assert_eq!(gone, (200, json!({})));
     assert_eq!(e.sends("GET", &one("size"), json!(null)).await.0, 404);
@@ -398,6 +402,9 @@ async fn custom_limits_that_cannot_be_read_are_deleted_whole() {
         400,
         "there are none"
     );
+    let none = "orgs/acme has no custom limits that cannot be read";
+    let said = e.sends("DELETE", CUSTOM, json!(null)).await.1;
+    assert_eq!(said["error"]["message"], none);
     e.put_raw(RECORD, b"{\"v\":2,\"limits\":[]}".to_vec()).await;
     let before = e.stored_custom().await;
     for (method, uri, body) in [
@@ -444,6 +451,54 @@ async fn custom_limits_made_at_once_are_all_kept_within_the_bound() {
         // Over the bound, no turn with the program in time, or changed too often meanwhile.
         assert!([400, 409, 503].contains(status), "{said}");
     }
+    e.store.shutdown().await.unwrap();
+}
+
+/// Of two creates of one name one is made. One whose name was taken after it looked is refused, and
+/// the formula that is there stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_name_is_not_made_twice_at_once() {
+    let e = env(measured).await;
+    let create = async |formula| {
+        let limit = limit("volume", formula);
+        e.sends("POST", &new("size"), limit).await
+    };
+    let (a, b) = tokio::join!(create("1 < 2"), create("2 < 3"));
+    let (made, refused) = if a.0 == 200 { (a, b) } else { (b, a) };
+    assert_eq!((made.0, refused.0), (200, 409), "{} {}", made.1, refused.1);
+    let kept = e.custom_limits().await;
+    assert_eq!(kept.limits().len(), 1);
+    let formula = &kept.get("size").unwrap().limit.expression;
+    assert_eq!(made.1["expression"], json!(formula));
+
+    let first = e.stored_custom().await.unwrap().value;
+    assert_eq!(e.sends("DELETE", &one("size"), json!(null)).await.0, 200);
+    let by = let_in(&e.st, &org()).await.unwrap();
+    let (store, then) = (e.store.clone(), first.clone());
+    let by = by.meanwhile(async move {
+        let put = store.put(at(RECORD), then, Precondition::None);
+        put.await.unwrap();
+    });
+    // The write fails first for the state key alone, so that the request is decided again.
+    change_state(&e.st, &org(), e.acme, Meanwhile::PutBack).await;
+    let asked = e.program.asked().len();
+    let q = serde_json::from_value(json!({"custom_limit_id": "size"}));
+    let body = serde_json::from_value(limit("volume", "3 < 4"));
+    let made = crate::custom_limits::create_custom_limit(
+        State(e.st.clone()),
+        Extension(testing::principal()),
+        Extension(by),
+        Path("acme".to_owned()),
+        Ok(axum::extract::Query(q.unwrap())),
+        Ok(axum::Json(body.unwrap())),
+    );
+    let refused = made.await.err();
+    assert!(
+        matches!(refused, Some(ApiError::AlreadyExists(_))),
+        "{refused:?}"
+    );
+    assert_eq!(e.program.asked().len(), asked + 1, "the name was free then");
+    assert_eq!(e.stored_custom().await.unwrap().value, first);
     e.store.shutdown().await.unwrap();
 }
 

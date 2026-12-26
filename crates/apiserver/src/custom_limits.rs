@@ -403,12 +403,13 @@ pub async fn delete_custom_limits(
     let within = authorized.within()?;
     in_own_task(async move {
         let read = st.seam.get(&key).await?;
-        let unreadable = read.filter(|v| CustomLimitsRecord::decode(&v.value).is_err());
-        let unreadable = unreadable.ok_or_else(|| {
-            ApiError::FailedPrecondition(format!(
-                "the custom limits of orgs/{org} can be read: delete each by its name"
-            ))
-        })?;
+        let refused = |why| ApiError::FailedPrecondition(format!("orgs/{org} {why}"));
+        let unreadable = read.ok_or_else(|| refused("has no custom limits that cannot be read"))?;
+        if CustomLimitsRecord::decode(&unreadable.value).is_ok() {
+            return Err(refused(
+                "has custom limits that can be read: delete each by its name",
+            ));
+        }
         let read = as_read(key.clone(), Some(unreadable.revision));
         let done = transact_within(&within, vec![read], vec![Operation::Delete { key }]).await?;
         let object = format!("orgs/{org}");
