@@ -186,8 +186,10 @@ fetched again as long as the provider lists it.
 - When another administrator changes the provider at the same moment, or disables it once more, `enable` does not try
   again: look at the provider first, as it can have been changed for a reason.
 - **An `admin` who disables the provider that they signed in with locks themselves out**, and everybody else of it, until an
-  administrator's key, or an `admin` of another provider, enables it again. Nothing asks them first yet:
-  `disable --acknowledge-lock-out` says that you know it, and changes nothing today.
+  administrator's key, or an `admin` of another provider, enables it again. So they are refused it (`409 WOULD_LOCK_OUT`, the provider
+  is NOT stopped) until they say that they know it: `disable --acknowledge-lock-out`. **When the provider's signing key is stolen, do say
+  it.** An administrator's key, an `admin` of another provider and a service account are not asked. Nothing asks about another
+  change that signs them out for good, such as other client ids.
 - **A damaged record.** When a provider's record cannot be read, reading it and listing the organization's providers
   answer `UNAVAILABLE`, and recording another one is refused with a message that names it. `torngat provider delete
   acme/corp` then refuses too, and gives an etag: give it back with `--etag` to delete the record all the same. The name
@@ -212,7 +214,7 @@ again, and a change of `ca` or of the client ids (`audiences`). Check them with 
 |---|---|
 | Create, list | `POST /v1/orgs/{org}/identityProviders?identity_provider_id={name}`, `GET /v1/orgs/{org}/identityProviders` |
 | Read, change, delete | `GET`, `PATCH`, `DELETE /v1/orgs/{org}/identityProviders/{name}` |
-| Stop it now | `POST /v1/orgs/{org}/identityProviders/{name}:disable`, no body, or `{"acknowledge_lock_out": true}` |
+| Stop it now | `POST /v1/orgs/{org}/identityProviders/{name}:disable`, no body, or `{"acknowledge_lock_out": true}`, which a person who signed in with it must send |
 | Accept it again | `POST /v1/orgs/{org}/identityProviders/{name}:enable`, body `{"etag": "..."}`: the `metadata.etag` you read |
 
 The platform's own are at `/v1/platform/identityProviders`, with the same requests.

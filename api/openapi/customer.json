@@ -1442,7 +1442,7 @@
         "description": "The emergency stop of an identity provider: every token of it is refused from then on. It changes `disabled` and nothing else, and names no version, so that no other change holds it back.",
         "properties": {
           "acknowledge_lock_out": {
-            "description": "The caller knows that they may lock themselves out. The server does not ask for it yet.",
+            "description": "The caller knows that this is the provider that they signed in with, and that they and everyone else of it are locked out. Without it a person is refused that, with `WOULD_LOCK_OUT`.",
             "type": "boolean"
           }
         },

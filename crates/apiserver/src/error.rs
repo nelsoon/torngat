@@ -254,7 +254,8 @@ pub enum ApiError {
     /// answer lost, is done.
     #[error("this key is recorded for the service account already, as {0}")]
     KeyRecorded(torngat_api::Name),
-    /// Without it, nobody could administer the organization any more: the message says why.
+    /// It would leave the organization without anybody to administer it, or lock its own caller out:
+    /// the message says why.
     #[error("{0}")]
     WouldLockOut(String),
     /// The change is an administrator key's alone, and its caller is somebody else.

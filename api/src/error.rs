@@ -45,7 +45,8 @@ pub enum Status {
     FailedPrecondition,
     Unavailable,
     Internal,
-    /// A `409`: without it, nobody could administer the organization any more.
+    /// A `409`: it would leave the organization without anybody to administer it, or lock its own caller
+    /// out.
     WouldLockOut,
     /// A `400`: the request goes over limits of its organization.
     ConstraintViolated,

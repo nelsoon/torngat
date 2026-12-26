@@ -1198,7 +1198,8 @@ async fn a_person_who_signed_in_changes_nothing_under_a_freeze() {
     assert_eq!(s.e.store.get(&at(NETWORK_KEY)).await.unwrap(), was);
 
     const IDP: &str = "/v1/orgs/acme/identityProviders/idp";
-    let stop = |by: &str| request("POST", &format!("{IDP}:disable"), by, json!({}));
+    let known = json!({"acknowledge_lock_out": true});
+    let stop = |by: &str| request("POST", &format!("{IDP}:disable"), by, known.clone());
     // Who may not stop it is told so, and not of the freeze.
     let (status, _, v) = s.send(stop(&ann)).await;
     assert_eq!(status, 403, "{v}");
@@ -1206,6 +1207,47 @@ async fn a_person_who_signed_in_changes_nothing_under_a_freeze() {
     let (status, _, v) = s.send(stop(&ada)).await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(s.get(WHOAMI, &ada).await.0, 401);
+    s.end().await;
+}
+
+/// #557: who stops the identity provider that they signed in with says that they know it: without that
+/// nothing is stopped, and they are still signed in. For another provider they are not asked, nor is an
+/// administrator's key for any.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_stops_their_own_provider_is_asked_first() {
+    const ALL: &str = "/v1/orgs/acme/identityProviders";
+    let s = SignedIn::new().await;
+    s.e.grant(&org(), "admin", "ada").await;
+    let make = json!({"spec": {"issuer": "https://corp.example", "audiences": ["torngat"]}});
+    let new = format!("{ALL}?identity_provider_id=corp");
+    s.e.done("POST", &new, make).await;
+    let ada = s.signed("ada").await;
+    let stop = async |provider: &str, body: Value| {
+        let uri = format!("{ALL}/{provider}:disable");
+        let (status, _, v) = s.send(request("POST", &uri, &ada, body)).await;
+        (status.as_u16(), v)
+    };
+    let was = s.e.store.get(&at(IDP_KEY)).await.unwrap();
+    for body in [json!({}), json!({"acknowledge_lock_out": false})] {
+        let (status, v) = stop("idp", body).await;
+        let error = &v["error"];
+        assert_eq!((status, &error["status"]), (409, &json!("WOULD_LOCK_OUT")));
+        let said = error["message"].as_str().unwrap();
+        assert!(said.contains("acknowledge_lock_out"), "{said}");
+    }
+    assert_eq!(s.e.store.get(&at(IDP_KEY)).await.unwrap(), was);
+    assert_eq!(s.get(WHOAMI, &ada).await.0, 200);
+
+    let (status, v) = stop("corp", json!({})).await;
+    assert_eq!((status, &v["spec"]["disabled"]), (200, &json!(true)), "{v}");
+    let (status, v) = stop("idp", json!({"acknowledge_lock_out": true})).await;
+    assert_eq!((status, &v["spec"]["disabled"]), (200, &json!(true)), "{v}");
+    assert_eq!(s.get(WHOAMI, &ada).await.0, 401);
+
+    s.change(|r| r["spec"]["disabled"] = json!(false)).await;
+    let idp = format!("{ALL}/idp:disable");
+    let stopped = s.e.done("POST", &idp, json!({})).await;
+    assert_eq!(stopped["spec"]["disabled"], true);
     s.end().await;
 }
 

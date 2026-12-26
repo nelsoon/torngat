@@ -93,12 +93,12 @@ pub(crate) async fn disable_platform_identity_provider(
     Extension(Target(provider)): Extension<Target>,
     b: OrEmpty<DisableIdentityProvider>,
 ) -> Result<Show<IdentityProviderView>, ApiError> {
-    let p = to_disable(Owner::new(Scope::Platform, keys()?), &provider, b)?;
+    let (p, set) = to_disable(Owner::new(Scope::Platform, keys()?), &provider, b)?;
     let within = Within::Platform {
         by: authorized,
         stops: true,
     };
-    in_own_task(async move { set_disabled(&st, &by, within, p, None).await }).await
+    in_own_task(async move { set_disabled(&st, &by, within, p, set).await }).await
 }
 
 /// `POST /v1/platform/identityProviders/{provider}:enable`.
@@ -109,9 +109,9 @@ pub(crate) async fn enable_platform_identity_provider(
     Extension(Target(provider)): Extension<Target>,
     b: Body<EnableIdentityProvider>,
 ) -> Result<Show<IdentityProviderView>, ApiError> {
-    let (p, etag) = to_enable(Owner::new(Scope::Platform, keys()?), &provider, b)?;
+    let (p, set) = to_enable(Owner::new(Scope::Platform, keys()?), &provider, b)?;
     let within = within(authorized);
-    in_own_task(async move { set_disabled(&st, &by, within, p, Some(etag)).await }).await
+    in_own_task(async move { set_disabled(&st, &by, within, p, set).await }).await
 }
 
 pub async fn delete_platform_identity_provider(
