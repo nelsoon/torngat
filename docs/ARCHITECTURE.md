@@ -912,7 +912,9 @@ Only the API writes a type's record; the controller's passes read it, whether it
   an object of one kind to be made or changed. `api/src/custom_limit.rs` has the limit, its bounds and the plain scan
   of a formula before any parser, and `api/src/custom_limit/views.rs` the fields that a formula reads, a numbered view
   for each kind (`limit/instance/1`). The program that will run the formulas knows the fields and their types from
-  `formulas/views/*.json`, which a test of `api/` makes from the types and compares. No route takes a custom limit yet.
+  `formulas/views/*.json`, which a test of `api/` makes from the types and compares.
+  An organization's are one record (`api/src/custom_limit/record.rs`, version 1): the text of each formula, and what its
+  check found. No route takes a custom limit yet, and nothing stores one.
   `crates/formula-client` is how the API will ask that program: over a local socket, version 1 of a protocol of ours
   (four bytes of length, a JSON body of at most 192 KiB), at most four requests at once and 250 ms for each. One that
   was sent is followed to its end also when its caller is gone. Whatever is not an answer in the protocol fails every
