@@ -442,6 +442,47 @@ func TestACheckKeepsNothing(t *testing.T) {
 	}
 }
 
+// Whoever tries formulas that no limit has puts none out that a limit is made of, nor the order in
+// which they go. The answer is the one of an evaluation, of a kept formula too.
+func TestATrialLeavesTheKeptFormulasAsTheyWere(t *testing.T) {
+	e := NewEngine(views(t))
+	v := e.Views["limit/instance/1"]
+	input, _ := v.Input(said(t, instance))
+	var kept []string
+	for i := range maxKept {
+		kept = append(kept, fmt.Sprintf("%d < 1000", i))
+		if value, f := e.Evaluate(context.Background(), v, kept[i], input); f != nil || value != (i < 1000) {
+			t.Fatalf("%s: %t, %+v", kept[i], value, f)
+		}
+	}
+	oldest, _ := e.look(v, kept[0])
+	for i := range maxKept {
+		if value, f := e.Try(context.Background(), v, fmt.Sprintf("%d >= 1000", i), input); f != nil || value != (i >= 1000) {
+			t.Fatalf("%d: %t, %+v", i, value, f)
+		}
+	}
+	if value, f := e.Try(context.Background(), v, kept[0], input); f != nil || !value {
+		t.Errorf("%t, %+v", value, f)
+	}
+	if again, _ := e.look(v, kept[0]); again != oldest {
+		t.Error("made again")
+	}
+	if len(e.kept) != maxKept {
+		t.Errorf("keeps %d", len(e.kept))
+	}
+	at := e.order.Back()
+	for _, text := range kept {
+		if at.Value.(entry).text != text {
+			t.Fatalf("%s is in the place of %s", at.Value.(entry).text, text)
+		}
+		at = at.Prev()
+	}
+	// One that cannot be kept has the reason of an evaluation.
+	if _, f := e.Try(context.Background(), v, "resource.none", input); f == nil || f.Reason != UnknownName {
+		t.Errorf("%+v", f)
+	}
+}
+
 func TestTheImplementationIsTheOneThatIsBuiltIn(t *testing.T) {
 	content, err := os.ReadFile("../../go.mod")
 	if err != nil {

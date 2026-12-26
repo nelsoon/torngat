@@ -184,6 +184,7 @@ async fn the_formula_protocol_known_answers() {
             Act::Say(
                 r#"{"id":ID,"results":[{"value":true},{"value":false},{"failed":"missing_key","at":2},{"failed":"too_slow"}]}"#,
             ),
+            Act::Say(TRUE),
         ],
     );
     let c = p.client();
@@ -224,6 +225,8 @@ async fn the_formula_protocol_known_answers() {
     );
     let passes: Vec<_> = evaluated.results.iter().map(Evaluated::passes).collect();
     assert_eq!(passes, [true, false, false, false]);
+    let tried = c.try_out(VM, "a", &json!({})).await.unwrap();
+    assert!(tried.results[0].passes());
 
     let hello = concat!(
         r#"{"protocol":1,"views":["limit/instance/1","limit/volume/1","limit/image/1","limit/network/1"],"implementation":"torngat "#,
@@ -235,7 +238,8 @@ async fn the_formula_protocol_known_answers() {
         [
             hello,
             r#"{"id":1,"op":"check","env":"limit/instance/1","formulas":["resource.spec.vcpus <= 8","1.5 < 2.0"]}"#,
-            r#"{"id":2,"op":"evaluate","env":"limit/instance/1","formulas":["a","b","c['d']","e"],"input":{"n":9007199254740993}}"#,
+            r#"{"id":2,"op":"evaluate","env":"limit/instance/1","formulas":["a","b","c['d']","e"],"keep":true,"input":{"n":9007199254740993}}"#,
+            r#"{"id":3,"op":"evaluate","env":"limit/instance/1","formulas":["a"],"keep":false,"input":{}}"#,
         ]
     );
     for (reason, word) in [

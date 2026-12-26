@@ -35,6 +35,8 @@ async fn a_formula_is_tried_on_what_a_limit_would_read() {
         assert_eq!(e.ask("POST", uri, body).await.0, 200);
     }
     let input = || program.asked().pop().unwrap()["input"].clone();
+    // A formula that no limit has takes the place of none that one has: the program does not keep it.
+    let keeps = || program.asked().pop().unwrap()["keep"].as_bool().unwrap();
     // The words of it make a limit read the tags.
     let reads_all = "true // project.tags";
     let project = json!({"name": "web", "tags": {"env": "dev"}});
@@ -43,10 +45,12 @@ async fn a_formula_is_tried_on_what_a_limit_would_read() {
         e.own(&[("x", of, BOTH, reads_all)]).await;
         assert_eq!(e.create(kind, "one", &spec).await.0, 200, "{kind}");
         let made = input();
+        assert!(keeps(), "{kind}: a create");
         assert_eq!(made["project"], project);
         let labels = json!({"labels": {"a": "b"}});
         assert_eq!(e.patch(kind, "one", labels).await.0, 200, "{kind}");
         let changed = input();
+        assert!(keeps(), "{kind}: an update");
         assert_eq!(changed["request"]["method"], "update");
 
         e.own(&[("x", of, BOTH, "false")]).await;
@@ -62,11 +66,13 @@ async fn a_formula_is_tried_on_what_a_limit_would_read() {
             let asked = json!({"expression": formula, "object": given, "project": project});
             assert_eq!(e.result(asked).await, want, "{kind}: {formula}");
             assert_eq!(input(), made, "{kind}: given");
+            assert!(!keeps(), "{kind}: given");
             let asked = json!({"expression": formula, "existing": existing(kind, "one")});
             assert_eq!(e.result(asked).await, want, "{kind}: {formula}");
             let mut as_it_is = made.clone();
             as_it_is["resource"]["labels"] = json!({"a": "b"});
             assert_eq!(input(), as_it_is, "{kind}: existing");
+            assert!(!keeps(), "{kind}: existing");
         }
         // What exists has the label already: put without it, it is changed the other way.
         let back = json!({
@@ -77,6 +83,7 @@ async fn a_formula_is_tried_on_what_a_limit_would_read() {
         other_way["old"] = changed["resource"].clone();
         other_way["resource"] = changed["old"].clone();
         assert_eq!(input(), other_way, "{kind}: a change");
+        assert!(!keeps(), "{kind}: a change");
         assert_eq!(e.made().await, before, "{kind}");
         assert_eq!(e.store.get(&at(OWN)).await.unwrap(), limits, "{kind}");
     }

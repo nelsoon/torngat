@@ -10,6 +10,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"sync"
@@ -116,8 +117,12 @@ func TestTheProtocolKnownAnswers(t *testing.T) {
 			`{"id":1,"results":[{"names":["resource.spec.vcpus"],"depth":4,"nodes":5},{"failed":"not_allowed","at":0}]}`,
 		},
 		{
-			`{"id":2,"op":"evaluate","env":"limit/volume/1","formulas":["true","resource.spec.size_gib == 9007199254740992","'é' == project.tags.x","resource"],"input":` + aVolume("data", 9007199254740993) + `}`,
+			`{"id":2,"op":"evaluate","env":"limit/volume/1","formulas":["true","resource.spec.size_gib == 9007199254740992","'é' == project.tags.x","resource"],"keep":true,"input":` + aVolume("data", 9007199254740993) + `}`,
 			`{"id":2,"results":[{"value":true},{"value":false},{"failed":"missing_key","at":19},{"failed":"type"}]}`,
+		},
+		{
+			`{"id":4,"op":"evaluate","env":"limit/volume/1","formulas":["resource.name == 'data'"],"keep":false,"input":` + aVolume("data", 1) + `}`,
+			`{"id":4,"results":[{"value":true}]}`,
 		},
 		{
 			`{"id":18446744073709551615,"op":"check","env":"limit/volume/1","formulas":["true"]}`,
@@ -125,12 +130,29 @@ func TestTheProtocolKnownAnswers(t *testing.T) {
 		},
 		// An input that is not one of the view, in one field.
 		{
-			`{"id":3,"op":"evaluate","env":"limit/volume/1","formulas":["true","false"],"input":` + strings.Replace(aVolume("data", 1), "fast", `","more":"`, 1) + `}`,
+			`{"id":3,"op":"evaluate","env":"limit/volume/1","formulas":["true","false"],"keep":true,"input":` + strings.Replace(aVolume("data", 1), "fast", `","more":"`, 1) + `}`,
 			`{"id":3,"results":[{"failed":"other"},{"failed":"other"}]}`,
 		},
 	} {
 		if answer := c.ask(turn[0]); answer != turn[1] {
 			t.Errorf("%s\nanswers %s\nnot     %s", turn[0], answer, turn[1])
+		}
+	}
+}
+
+// The formulas of a request that says so are kept, and no others.
+func TestARequestSaysWhetherItsFormulasAreKept(t *testing.T) {
+	s := start(t)
+	c := s.greeted(t)
+	for _, turn := range []struct {
+		formulas, keep string
+		kept           int
+	}{
+		{`["true","false"]`, "false", 0}, {`["true","false"]`, "true", 2}, {`["1 == 1","true"]`, "false", 2},
+	} {
+		c.ask(`{"id":1,"op":"evaluate","env":"limit/volume/1","formulas":` + turn.formulas + `,"keep":` + turn.keep + `,"input":` + aVolume("data", 1) + `}`)
+		if n := reflect.ValueOf(s.Engine).Elem().FieldByName("kept").Len(); n != turn.kept {
+			t.Errorf("%s, keep %s: %d are kept, not %d", turn.formulas, turn.keep, n, turn.kept)
 		}
 	}
 }
@@ -155,7 +177,7 @@ func TestTheAnswersStandInTheOrderOfTheFormulas(t *testing.T) {
 			measures = append(measures, said[i][2])
 		}
 		formulas := `"env":"limit/volume/1","formulas":[` + strings.Join(texts, ",") + `]`
-		if got, want := c.ask(`{"id":1,"op":"evaluate",`+formulas+`,"input":`+aVolume("data", 7)+`}`), `{"id":1,"results":[`+strings.Join(values, ",")+`]}`; got != want {
+		if got, want := c.ask(`{"id":1,"op":"evaluate",`+formulas+`,"keep":true,"input":`+aVolume("data", 7)+`}`), `{"id":1,"results":[`+strings.Join(values, ",")+`]}`; got != want {
 			t.Fatalf("%v: %s, not %s", order, got, want)
 		}
 		if got, want := c.ask(`{"id":2,"op":"check",`+formulas+`}`), `{"id":2,"results":[`+strings.Join(measures, ",")+`]}`; got != want {
@@ -230,7 +252,7 @@ func TestCallersAtOnceSeeNothingOfEachOther(t *testing.T) {
 			})
 			for i := range 100 {
 				size := 12*i + n
-				body := fmt.Sprintf(`{"id":%d,"op":"evaluate","env":"limit/volume/1","formulas":%s,"input":%s}`, i, ask, aVolume(name, size))
+				body := fmt.Sprintf(`{"id":%d,"op":"evaluate","env":"limit/volume/1","formulas":%s,"keep":true,"input":%s}`, i, ask, aVolume(name, size))
 				last := `{"failed":"missing_key","at":%d}`
 				if n == 0 {
 					last = `{"value":true}`

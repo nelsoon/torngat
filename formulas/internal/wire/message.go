@@ -46,6 +46,8 @@ type Request struct {
 	Formulas []string
 	// Input is nil for a check. Otherwise its numbers are json.Number: nothing is rounded.
 	Input map[string]any
+	// Keep tells that the formulas of an evaluation will be asked again.
+	Keep bool
 }
 
 // ParseRequest reads a request of at most `most` formulas.
@@ -58,7 +60,7 @@ func ParseRequest(body []byte, most int) (Request, error) {
 	fields, _ := v.(map[string]any)
 	evaluate := fields["op"] == "evaluate"
 	if evaluate {
-		names = append(names, "input")
+		names = append(names, "keep", "input")
 	} else if fields["op"] != "check" {
 		return Request{}, errJSON
 	}
@@ -69,10 +71,11 @@ func ParseRequest(body []byte, most int) (Request, error) {
 	env, ok2 := fields["env"].(string)
 	formulas, ok3 := texts(fields["formulas"])
 	input, ok4 := fields["input"].(map[string]any)
-	if !ok1 || !ok2 || !ok3 || ok4 != evaluate || len(formulas) == 0 || len(formulas) > most {
+	keep, ok5 := fields["keep"].(bool)
+	if !ok1 || !ok2 || !ok3 || ok4 != evaluate || ok5 != evaluate || len(formulas) == 0 || len(formulas) > most {
 		return Request{}, errJSON
 	}
-	return Request{id, env, formulas, input}, nil
+	return Request{id, env, formulas, input, keep}, nil
 }
 
 // Answer has one result for each formula, in their order.

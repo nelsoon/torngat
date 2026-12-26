@@ -950,7 +950,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   built static and without cgo. It does the same five steps for a check and before a first run: the parser with its
   own bounds, a walk that refuses what is not in our part of the language (`internal/formula/language.go`), the check
   of types against the view, a look at the types it gave, and the making of the program to run, which it keeps by view
-  and text (2,048 of them). A run has a cost limit and 50 ms, a request 200 ms, and four requests run at once. It
+  and text (2,048 of them) when the request says so: not for a formula that is only tried. A run has a cost limit and 50 ms, a request 200 ms, and four requests run at once. It
   runs on a controller and a standby controller ([the formula program](#the-formula-program)); the check of a custom limit asks it, and each create or change that one is on.
   `formulas/README.md` has the rules for its tests and for another version of the library.
 

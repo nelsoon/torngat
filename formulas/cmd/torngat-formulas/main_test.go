@@ -219,7 +219,7 @@ func request(op string, formulas []string, input string) string {
 	if op == "check" {
 		input = ""
 	} else {
-		input = `,"input":` + input
+		input = `,"keep":true,"input":` + input
 	}
 	return fmt.Sprintf(`{"id":1,"op":"%s","env":"limit/instance/1","formulas":%s%s}`, op, texts, input)
 }

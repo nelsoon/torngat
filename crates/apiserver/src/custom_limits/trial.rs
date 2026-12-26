@@ -149,7 +149,7 @@ where
 
     let turn = st.formulas.turn(org).await?;
     checked(&turn, org, (kind, expression)).await?;
-    let answer = turn.evaluate(kind, &[expression], &input).await;
+    let answer = turn.try_out(kind, expression, &input).await;
     let mut answer = answer.map_err(|why| unanswered(org, why))?;
     let (result, reason) = match answer.results.pop() {
         Some(Evaluated::Failed(Failed { reason, at })) if reason != Reason::TooSlow => {

@@ -34,7 +34,7 @@ func onTags(formulas []string) string {
 	for i := range 28 {
 		tags[fmt.Sprintf("tag-%d-%s", i, strings.Repeat("n", 50))] = strings.Repeat("v", 63)
 	}
-	ask := map[string]any{"id": 1, "op": "evaluate", "env": "condition/1", "formulas": formulas,
+	ask := map[string]any{"id": 1, "op": "evaluate", "env": "condition/1", "formulas": formulas, "keep": true,
 		"input": map[string]any{"resource": map[string]any{"name": "web-1", "kind": "instance", "tags": tags}}}
 	body, _ := json.Marshal(ask)
 	return string(body)

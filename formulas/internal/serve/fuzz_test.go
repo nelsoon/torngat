@@ -20,7 +20,7 @@ func FuzzFrame(f *testing.F) {
 	}
 	frame(hello)
 	frame(`{"id":1,"op":"check","env":"limit/instance/1","formulas":["resource.spec.vcpus <= 8","1.5 < 2.0"]}`)
-	frame(`{"id":2,"op":"evaluate","env":"limit/volume/1","formulas":["true","resource.labels.team == 'core'"],"input":` + aVolume("data", 1) + `}`)
+	frame(`{"id":2,"op":"evaluate","env":"limit/volume/1","formulas":["true","resource.labels.team == 'core'"],"keep":true,"input":` + aVolume("data", 1) + `}`)
 	f.Add([]byte{0, 3, 0, 1})
 	f.Add([]byte{0, 0, 0, 5, '{', '}'})
 	f.Fuzz(func(t *testing.T, sent []byte) {

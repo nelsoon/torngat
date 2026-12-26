@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -65,12 +66,15 @@ func TestMessagesAreTakenOnlyAsTheVersionWritesThem(t *testing.T) {
 	}
 
 	r, err := ParseRequest([]byte(`{"id":18446744073709551615,"op":"check","env":"limit/instance/1","formulas":["a","b"]}`), 8)
-	if err != nil || !reflect.DeepEqual(r, Request{1<<64 - 1, "limit/instance/1", []string{"a", "b"}, nil}) {
+	if err != nil || !reflect.DeepEqual(r, Request{1<<64 - 1, "limit/instance/1", []string{"a", "b"}, nil, false}) {
 		t.Fatalf("%+v, %v", r, err)
 	}
-	r, err = ParseRequest([]byte(`{"id":2,"op":"evaluate","env":"e","formulas":["a"],"input":{}}`), 8)
-	if err != nil || r.Input == nil {
-		t.Fatalf("%+v, %v", r, err)
+	for _, keep := range []bool{true, false} {
+		body := fmt.Sprintf(`{"id":2,"op":"evaluate","env":"e","formulas":["a"],"keep":%t,"input":{}}`, keep)
+		r, err = ParseRequest([]byte(body), 8)
+		if err != nil || r.Input == nil || r.Keep != keep {
+			t.Fatalf("%+v, %v", r, err)
+		}
 	}
 	nine := strings.Repeat(`"a",`, 8) + `"a"`
 	for _, bad := range []string{
@@ -85,17 +89,21 @@ func TestMessagesAreTakenOnlyAsTheVersionWritesThem(t *testing.T) {
 		`{"id":-1,"op":"check","env":"e","formulas":["a"]}`,
 		`{"id":18446744073709551616,"op":"check","env":"e","formulas":["a"]}`,
 		`{"id":1,"op":"check","env":"e","formulas":["a"],"input":{}}`,
-		`{"id":1,"op":"evaluate","env":"e","formulas":["a"]}`,
-		`{"id":1,"op":"evaluate","env":"e","formulas":["a"],"input":null}`,
-		`{"id":1,"op":"evaluate","env":"e","formulas":["a"],"input":[]}`,
-		`{"id":1,"op":"evaluate","env":"e","formulas":["a"],"input":{"a":1,"a":2}}`,
-		`{"id":1,"op":"evaluate","env":"e","formulas":["a"],"input":{"a":{"b":1,"b":2}}}`,
+		`{"id":1,"op":"check","env":"e","formulas":["a"],"keep":true}`,
+		`{"id":1,"op":"evaluate","env":"e","formulas":["a"],"keep":true}`,
+		`{"id":1,"op":"evaluate","env":"e","formulas":["a"],"input":{}}`,
+		`{"id":1,"op":"evaluate","env":"e","formulas":["a"],"keep":null,"input":{}}`,
+		`{"id":1,"op":"evaluate","env":"e","formulas":["a"],"keep":1,"input":{}}`,
+		`{"id":1,"op":"evaluate","env":"e","formulas":["a"],"keep":true,"input":null}`,
+		`{"id":1,"op":"evaluate","env":"e","formulas":["a"],"keep":true,"input":[]}`,
+		`{"id":1,"op":"evaluate","env":"e","formulas":["a"],"keep":true,"input":{"a":1,"a":2}}`,
+		`{"id":1,"op":"evaluate","env":"e","formulas":["a"],"keep":true,"input":{"a":{"b":1,"b":2}}}`,
 		`{"ID":1,"op":"check","env":"e","formulas":["a"]}`,
 		`{"id":1,"op":"check","op":"check","env":"e","formulas":["a"]}`,
 		`{"id":1,"op":"check","env":"e","formulas":["a"],}`,
 		`{"id":1,"op":"check","env":"e","formulas":["a"]}{}`,
 		"{\"id\":1,\"op\":\"check\",\"env\":\"\xff\",\"formulas\":[\"a\"]}",
-		`{"id":1,"op":"evaluate","env":"e","formulas":["a"],"input":{"a":` + strings.Repeat("[", 20) + strings.Repeat("]", 20) + `}}`,
+		`{"id":1,"op":"evaluate","env":"e","formulas":["a"],"keep":true,"input":{"a":` + strings.Repeat("[", 20) + strings.Repeat("]", 20) + `}}`,
 		strings.Repeat("[", MaxFrame),
 	} {
 		if _, err := ParseRequest([]byte(bad), MaxFormulas); err == nil {

@@ -1,4 +1,4 @@
-//! The messages, version 1. A change of one raises [`PROTOCOL`].
+//! The messages, version 1. A change of one raises [`PROTOCOL`], from the first release on.
 
 use std::collections::BTreeSet;
 
@@ -96,8 +96,17 @@ pub struct Request<'a> {
     pub env: &'a str,
     pub formulas: &'a [&'a str],
     /// For [`Op::Evaluate`] alone.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub input: Option<&'a RawValue>,
+    #[serde(flatten)]
+    pub run: Option<Run<'a>>,
+}
+
+/// How formulas are run.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Run<'a> {
+    /// Whether they will be asked again: the program keeps them then, in place of the ones that were
+    /// not asked for the longest time.
+    pub keep: bool,
+    pub input: &'a RawValue,
 }
 
 /// One result for each formula, in their order.
