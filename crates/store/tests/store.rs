@@ -2434,14 +2434,15 @@ fn wait_applied_is_called_only_where_allowed() {
 /// no freeze is on it), and the writes of the API's requests
 /// (`crates/apiserver/src/auth/proof.rs`, #556: each on what its request was decided from), and the
 /// sessions of people who sign in (`crates/apiserver/src/auth/exchange.rs`, #558: with the count of
-/// their organization, on the condition that it is as read), with the tests of these, the freeze's
+/// their organization, on the condition that it is as read; `crates/apiserver/src/auth/emergency.rs`,
+/// #557: an emergency account's, on its records as read), with the tests of these, the freeze's
 /// tests (`crates/controller/tests/freeze.rs`, #552: an instance placed in the change that freezes
 /// it), and the writes of the controller program's operations that rest on a request's decision
 /// (`crates/members/src/proved.rs`, #556: one key, as read, and what the request was decided from).
 /// A change that adds a caller adds its file here by name.
 #[test]
 fn transact_is_called_only_where_allowed() {
-    const ALLOWED: [&str; 41] = [
+    const ALLOWED: [&str; 43] = [
         "crates/store/src/lib.rs",
         "crates/members/src/proved.rs",
         // It names the function of `auth/proof.rs`, as a string, and calls nothing.
@@ -2451,6 +2452,8 @@ fn transact_is_called_only_where_allowed() {
         "crates/apiserver/src/load/tests/proof.rs",
         "crates/apiserver/src/auth/exchange.rs",
         "crates/apiserver/src/load/tests/tokens/exchange.rs",
+        "crates/apiserver/src/auth/emergency.rs",
+        "crates/apiserver/src/load/tests/tokens/emergency.rs",
         "crates/controller/src/join.rs",
         "crates/apiserver/src/handlers.rs",
         "crates/apiserver/src/platform/nodes.rs",

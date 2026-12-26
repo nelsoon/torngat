@@ -159,7 +159,7 @@ pub(crate) async fn challenge(
 
 /// `POST /v1/orgs/{org}/emergency:signIn`: a session for whoever answered with a passkey of the
 /// account, in the browser's cookie.
-pub(crate) async fn sign_in(
+pub(crate) async fn login(
     Extension(by): Extension<Stranger>,
     Path(org): Path<Name>,
     asked: Body<EmergencySignInRequest>,
@@ -177,7 +177,7 @@ pub(crate) async fn sign_in(
         user_handle: bytes(&asked.user_handle)?,
     };
     // In a task of its own: whoever goes away once their challenge is used up does not stop the write.
-    let made = tokio::spawn(async move { by.sign_in(&org, &asked.sealed, &answer).await });
+    let made = tokio::spawn(async move { by.login(&org, &asked.sealed, &answer).await });
     made.await
         .map_err(|e| ApiError::Internal(format!("a sign-in stopped: {e}")))?
 }
@@ -240,7 +240,7 @@ impl Stranger {
         })
     }
 
-    async fn sign_in(
+    async fn login(
         &self,
         org: &Name,
         sealed: &str,
@@ -255,7 +255,7 @@ impl Stranger {
         let has = has.unwrap_or_default();
         let checked = self
             .passkeys()?
-            .sign_in(bound_to(org), sealed, answer, uid, &has, at);
+            .finish_sign_in(bound_to(org), sealed, answer, uid, &has, at);
         let source = self.source;
         let passkey = match checked {
             Ok(passkey) => passkey,

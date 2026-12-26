@@ -1773,7 +1773,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         EMERGENCY_SIGN_IN,
         Writes,
         Access::Stranger,
-        crate::auth::emergency::sign_in,
+        crate::auth::emergency::login,
     )
     .add(
         Get,

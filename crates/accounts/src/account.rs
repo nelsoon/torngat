@@ -335,7 +335,7 @@ impl Account {
         Ok(self.passkeys.iter().map(|h| h.passkey.clone()).collect())
     }
 
-    /// The account after a sign-in that held, with `passkey` as [`crate::Passkeys::sign_in`] gave it.
+    /// The account after a sign-in that held, with `passkey` as [`crate::Passkeys::finish_sign_in`] gave it.
     pub fn signed_in(&self, passkey: Passkey, now: OffsetDateTime) -> Result<(Self, Use), Refused> {
         let mut after = self.clone();
         let id = passkey.credential_id();

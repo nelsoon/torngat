@@ -137,7 +137,7 @@ impl Passkeys {
     ///
     /// An answer that is refused does not use its challenge up, so one with [`Refused::CounterBack`]
     /// can be sent again and again until the challenge ends: not one record for each.
-    pub fn sign_in(
+    pub fn finish_sign_in(
         &self,
         organization: Uuid,
         sealed: &str,

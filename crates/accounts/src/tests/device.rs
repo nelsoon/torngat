@@ -234,7 +234,7 @@ pub fn answered(
     answer: &SignInAnswer,
     has: &[Passkey],
 ) -> Result<Passkey, Refused> {
-    s.sign_in(ORG, sealed, answer, who().account, has, now())
+    s.finish_sign_in(ORG, sealed, answer, who().account, has, now())
 }
 
 pub fn as_sent(_: &mut SignInAnswer) {}
