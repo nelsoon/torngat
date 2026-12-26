@@ -151,6 +151,7 @@ Instances, volumes, images and networks are in a project of your organization: `
 Make the project first: a create in a project that does not exist answers `404 NOT_FOUND`. See
 [Projects](projects.md) to create, list and change projects, and [Who may do what](access.md) to give people roles in them.
 [Tags](tags.md) are keys and values that an organization attaches to itself and to its projects.
+[Service accounts](service-accounts.md) for programs: make one, give it a key, replace the key.
 
 ## Instances
 

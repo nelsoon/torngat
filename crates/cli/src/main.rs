@@ -19,6 +19,7 @@ mod nodes;
 mod output;
 mod placement;
 mod provider;
+mod service_account;
 mod session;
 mod settings;
 mod storage;
@@ -69,6 +70,7 @@ use nodes::{
 use output::FileArg;
 use placement::PlacementCmd;
 use provider::ProviderCmd;
+use service_account::ServiceAccountCmd;
 use settings::{
     BOOT_SETTING, BootCmd, LevelCmd, NewNodesCmd, NodeWritesCmd, StreamsCmd, cert_sha256,
     change_boot, change_signer, level, new_nodes, node_writes, print_boot, signer_sha256, streams,
@@ -118,14 +120,14 @@ struct Cli {
     /// trust` writes it), else the node's own copy, /var/lib/torngat/identity/ca.pem
     #[arg(long, global = true, env = "TORNGAT_CA_FILE", value_parser = path_arg())]
     ca_file: Option<PathBuf>,
-    /// The administrator's key file (certificate and private key, PEM), made with `torngat
-    /// admin-key new`: the client proves this key to the API. Default:
-    /// ~/.config/torngat/admin.pem
+    /// The key file (certificate and private key, PEM) of an administrator, made with `torngat
+    /// admin-key new`, or of a service account (`torngat service-account key create`): the client
+    /// proves this key to the API. Default: ~/.config/torngat/admin.pem
     #[arg(long, global = true, env = "TORNGAT_KEY_FILE", value_parser = path_arg())]
     key_file: Option<PathBuf>,
-    /// The session to act with, by its name: a person's sign-in, in place of the administrator's
-    /// key. An option goes before a variable, of --key-file and this; both as options, or both as
-    /// variables, are refused. Default: the key file if there is one, else the one session there is
+    /// The session to act with, by its name: a person's sign-in, in place of a key file. An option
+    /// goes before a variable, of --key-file and this; both as options, or both as variables, are
+    /// refused. Default: the key file if there is one, else the one session there is
     #[arg(long, global = true, env = "TORNGAT_SESSION", value_parser = common::parse_name)]
     session: Option<torngat_api::Name>,
     /// Whether --key-file and --session were given as options, not by their variables.
@@ -199,6 +201,9 @@ enum Command {
     /// Tags: the keys and values of an organization, attached to it (--org) or to a project (--project)
     #[command(subcommand)]
     Tag(TagCmd),
+    /// Service accounts of an organization: identities for programs, and their keys
+    #[command(subcommand)]
+    ServiceAccount(ServiceAccountCmd),
     /// Nodes
     #[command(subcommand)]
     Node(NodeCmd),
@@ -419,6 +424,7 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
         Command::DenyRule(cmd) => deny_rule::run(c, cli, cmd).await,
         Command::Role(cmd) => access::role(c, cli, cmd).await,
         Command::Tag(cmd) => tag::run(c, cli, cmd).await,
+        Command::ServiceAccount(cmd) => service_account::run(c, cli, cmd).await,
         Command::Node(NodeCmd::Crud(k)) => crud(c, &NODE, cli, k).await,
         Command::Member(MemberCmd::List { removed: true }) => {
             show_removals(c, cli, None, true, |r| {
@@ -768,6 +774,22 @@ mod tests {
         let mut v = vec!["torngat"];
         v.extend_from_slice(argv);
         Cli::try_parse_from(v).unwrap().command
+    }
+
+    /// The command line of the page on service accounts says where the API is: with a key file nothing
+    /// else does, and the default is this machine.
+    #[test]
+    fn the_page_s_program_goes_to_the_customers_api() {
+        let page = include_str!("../../../docs/user/service-accounts.md");
+        let (_, used) = page.split_once("\n## Use it\n").unwrap();
+        let line = used.lines().find(|l| l.starts_with("torngat ")).unwrap();
+        let cli = Cli::try_parse_from(line.split(' ')).unwrap();
+        assert!(!cli.api.is_empty());
+        for api in &cli.api {
+            assert!(api.starts_with("https://192.0.2.") && api.ends_with(":8443"));
+        }
+        assert!(cli.ca_file.is_some() && cli.key_file.is_some());
+        assert!(matches!(cli.command, Command::Whoami { organization } if organization.is_some()));
     }
 
     #[test]

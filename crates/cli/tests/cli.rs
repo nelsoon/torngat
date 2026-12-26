@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 use torngat_apiserver::{Listener, testing};
 use torngat_store::{Key, Precondition};
 
+#[path = "cli/service_account.rs"]
+mod service_account;
 #[path = "cli/session.rs"]
 mod session;
 
@@ -4830,6 +4832,14 @@ async fn key_armour_is_refused_in_every_free_text_input() {
         vec!["admin-key", "add", "x", "@"],
         vec!["admin-key", "remove", "x", "--fingerprint=@"],
         vec!["admin-key", "new", "--label=@"],
+        vec![
+            "service-account",
+            "key",
+            "create",
+            "acme/app",
+            "ci",
+            "--fingerprint=@",
+        ],
         vec!["boot", "remove-signer", "db", "--sha256=@"],
         image(&["--description=@", "--sha256", "ab"]),
         image(&["--sha256=@"]),

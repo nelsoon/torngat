@@ -602,6 +602,8 @@ of its reads, lists, creates and changes:
 - Under a [freeze](organizations.md#freeze-a-customer), an account can still be turned off and a key removed. Nothing else of
   an account is changed, and none is turned on, before the lift.
 - One that cannot be read is in the list with `unreadable`. None of its keys works; delete it and make it again.
+- `torngat service-account` makes, lists, stops and deletes them, and adds and removes their keys. `key create --out FILE` makes the key on
+  the machine it runs on ([Service accounts](../user/service-accounts.md)).
 
 ## The log says who asked for each change
 

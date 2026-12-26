@@ -11,7 +11,8 @@ publish = false
 [dependencies]
 getrandom = "0.4"
 pem = "4"
-rcgen = { version = "0.14", features = ["x509-parser"] }
+# `zeroize`: a key pair's encoded key can be erased (the crate is the one below).
+rcgen = { version = "0.14", features = ["x509-parser", "zeroize"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 # The signature algorithms of `tls::provider`, as aws-lc-rs implements them (rustls' own dependency).
 rustls-webpki = { version = "0.103", default-features = false, features = ["aws-lc-rs", "std"] }
