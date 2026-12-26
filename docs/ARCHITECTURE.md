@@ -922,9 +922,9 @@ Only the API writes a type's record; the controller's passes read it, whether it
   Each create and change of an instance, a volume, an image or a network asks them where it asks the fixed limits
   (`constraints::held`), of the object as it would be stored (`crates/apiserver/src/custom_limits/judge.rs`). Only a
   clear `true` passes: a formula that is false is `400 CONSTRAINT_VIOLATED`, told with the fixed limits that the request
-  is over; one without an answer is `400 CONSTRAINT_FAILED`; no program is `503`. A change is asked about by the limits
+  is over; one without an answer is `400 CONSTRAINT_FAILED`; no program, or no time left for the formula, is `503`. A change is asked about by the limits
   that read a field it changes, by the fields that the check found or by the formula's own words, and by those that
-  read nothing of the object. A stop and a delete ask nothing,
+  read nothing of the object, which the list of the check alone says. A stop and a delete ask nothing,
   nor does a kind without a limit: that is one read more. A limit that another version of the program checked is
   checked again in the same request, until it is saved again.
   The write is on the condition that the record is as read, or still absent; and when a formula reads the project's

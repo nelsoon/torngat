@@ -549,6 +549,10 @@ of its reads, lists, creates and changes:
   ([Limits with a formula](../user/projects.md#limits-with-a-formula)). **Those that were saved with an earlier build held nothing
   back; from this one on they refuse**: list them after the update and delete those that were a trial. A formula that cannot be
   answered for a request refuses it with the new status `CONSTRAINT_FAILED`.
+- After an update with another version of the formula program, each create and change that such a limit is on asks the program
+  twice, as the limits were checked by the version before. Nothing is refused for that, but the program is full sooner. It
+  ends for an organization once the formula of each of its limits is written anew: an `admin` changes it in any way that
+  means the same, a space say.
 
 ## Roles can be given on organizations and projects
 

@@ -1,9 +1,9 @@
 //! What the custom limits of an organization say of a create or a change of one of their kinds.
 //!
 //! **Only a clear `true` passes.** A formula that is false is a limit that the request goes over, and
-//! one that gives no answer refuses it too; without the program's own answer nothing is made or
-//! changed, and the request is told to come again. A kind that no limit is on asks nothing of the
-//! program, nor does a delete or a stop.
+//! one that gives no answer refuses it too; without the program's own answer, or the time for a
+//! formula, nothing is made or changed, and the request is told to come again. A kind that no limit
+//! is on asks nothing of the program, nor does a delete or a stop.
 //!
 //! The write is on the condition that the record of the limits is as it was read, or still absent:
 //! a limit made in between fails it, and the request is judged again. A formula that reads the
@@ -31,7 +31,7 @@ use torngat_store::Condition;
 
 use super::{limits_key, stored};
 use crate::constraints::Asks;
-use crate::formulas::unanswered;
+use crate::formulas::{log_due, unanswered};
 use crate::handlers::in_own_task;
 use crate::tag_bindings::{as_read, tags_by_name};
 use crate::{ApiError, AppState};
@@ -55,7 +55,12 @@ pub(crate) async fn judged<S: Asks, So>(
     new: &Object<S, So>,
 ) -> Result<Judged, ApiError> {
     let mut judged = Judged::default();
-    let (Scope::Project { org, project }, Some((kind, seen))) = (scope, S::seen(new)) else {
+    let (org, project) = match scope {
+        Scope::Project { org, project } => (org, project),
+        // What custom limits are on is in projects alone.
+        Scope::Platform | Scope::Organization { .. } => return Ok(judged),
+    };
+    let Some((kind, seen)) = S::seen(new) else {
         return Ok(judged);
     };
     let old = match old {
@@ -87,12 +92,18 @@ pub(crate) async fn judged<S: Asks, So>(
         Some(old) => Input::update(old, seen, project),
     };
     let results = answers(st, org, kind, limits.clone(), input).await?;
+    let mut late = false;
     for (StoredCustomLimit { limit, .. }, result) in limits.iter().zip(results) {
         match result {
             Evaluated::Failed(Failed { reason, .. }) => {
                 let limit = &limit.name;
-                tracing::warn!(%org, %limit, ?reason, "a custom limit gave no answer");
-                judged.failed.push(Failure::new(limit, org));
+                if log_due(org) {
+                    tracing::warn!(%org, %limit, ?reason, "a custom limit gave no answer");
+                }
+                match reason {
+                    Reason::TooSlow => late = true,
+                    _ => judged.failed.push(Failure::new(limit, org)),
+                }
             }
             result if result.passes() => {}
             Evaluated::Truth(_) => {
@@ -101,6 +112,10 @@ pub(crate) async fn judged<S: Asks, So>(
                 judged.over.push((text, violation));
             }
         }
+    }
+    // Another time there may be an answer, which helps only where nothing else refuses.
+    if late && judged.over.is_empty() && judged.failed.is_empty() {
+        return Err(ApiError::FormulasUnanswered);
     }
     Ok(judged)
 }
@@ -170,15 +185,15 @@ async fn answers(
 const OBJECT: [&str; 2] = ["resource", "old"];
 
 /// Whether `limit` is on this request: a create, or a change of the fields `changed`. One that reads
-/// nothing of the object is on every change: nothing says which it could let pass.
+/// nothing of the object is on every change: nothing says which it could let pass. Its check alone
+/// says so: by the words, a comment that names the object would put a limit on no change.
 fn counts(limit: &StoredCustomLimit, changed: Option<&[Vec<String>]>) -> bool {
     let on = &limit.limit.on;
     let Some(changed) = changed else {
         return on.contains(&LimitedMethod::Create);
     };
     on.contains(&LimitedMethod::Update)
-        && (!reads::<&str>(limit, &OBJECT, &[])
-            || changed.iter().any(|field| reads(limit, &OBJECT, field)))
+        && (!names(limit, &OBJECT, &[]) || changed.iter().any(|field| reads(limit, &OBJECT, field)))
 }
 
 /// The fields of the view that differ between `old` and `new`: `["spec", "vcpus"]`. The labels are
@@ -202,24 +217,26 @@ fn changed<S: Serialize>(old: &Seen<S>, new: &Seen<S>) -> Result<Vec<Vec<String>
     Ok(found)
 }
 
-/// Whether the formula of `limit` may read the field `path` of one of `roots`; with no path, anything
-/// of them. By the fields that its check found, or by its text, where the field's own name is
-/// written, or something that holds it is used whole. The text says it too often (in a comment, in a
-/// text), and then the limit is asked where it need not be.
-fn reads<P: AsRef<str>>(limit: &StoredCustomLimit, roots: &[&str], path: &[P]) -> bool {
-    let path: Vec<&str> = path.iter().map(AsRef::as_ref).collect();
-    let named = limit.names.iter().any(|name| {
+/// Whether the check of `limit` found that it reads the field `path` of one of `roots`, something of
+/// it or what holds it; with no path, anything of them.
+fn names(limit: &StoredCustomLimit, roots: &[&str], path: &[&str]) -> bool {
+    limit.names.iter().any(|name| {
         let mut name = name.split('.');
         name.next().is_some_and(|root| roots.contains(&root))
-            && name.zip(&path).all(|(a, b)| a == *b)
-    });
-    let written = |(word, goes_on): (&str, bool)| match path.split_last() {
-        None => roots.contains(&word),
-        Some((field, above)) => {
-            word == *field || !goes_on && (roots.contains(&word) || above.contains(&word))
-        }
+            && name.zip(path).all(|(a, b)| a == *b)
+    })
+}
+
+/// Whether the formula of `limit` may read the field `path` of one of `roots`: by what its check
+/// found ([`names`]), or by its text, where the field's own name is written, or something that holds
+/// it is used whole. The text says it too often (in a comment, in a text), and then the limit is
+/// asked where it need not be.
+fn reads<P: AsRef<str>>(limit: &StoredCustomLimit, roots: &[&str], path: &[P]) -> bool {
+    let path: Vec<&str> = path.iter().map(AsRef::as_ref).collect();
+    let written = |(word, goes_on): (&str, bool)| {
+        path.last() == Some(&word) || !goes_on && (roots.contains(&word) || path.contains(&word))
     };
-    named || words(&limit.limit.expression).any(written)
+    names(limit, roots, &path) || words(&limit.limit.expression).any(written)
 }
 
 /// The words of a formula, each with whether a `.` comes next, so that a field of it is read.
@@ -252,8 +269,8 @@ mod tests {
         serde_json::from_value(limit).unwrap()
     }
 
-    /// Whether a change of the field `path` alone is held to a limit, also when the program said
-    /// that it reads nothing.
+    /// Whether a change of the field `path` alone is held to a limit, also when the program left the
+    /// field out of what it said that the formula reads; and always when it said nothing of the object.
     #[test]
     fn a_formula_s_words_say_what_it_can_read() {
         let changes = |path: &str| vec![path.split('.').map(str::to_owned).collect()];
@@ -285,11 +302,25 @@ mod tests {
             ("'env' in resource.labels", "labels", true),
             // Too often, and never too seldom.
             ("resource.name != 'vcpus'", "spec.vcpus", true),
-            // Of the project alone, or of nothing: no change is told apart.
-            ("project.name != 'a'", "spec.vcpus", true),
-            ("false", "labels", true),
         ] {
-            assert_eq!(counts(formula, &[], path), held, "{formula}: {path}");
+            let names = ["resource.name"];
+            assert_eq!(counts(formula, &names, path), held, "{formula}: {path}");
+        }
+        // Of the project alone, or of nothing: no change is told apart, whatever words stand in a
+        // comment or a text.
+        for (formula, names) in [
+            ("project.name != 'a'", &["project.name"][..]),
+            ("false", &[]),
+            ("false // no change of any resource.", &[]),
+            ("false // as old.spec.vcpus", &[]),
+            ("project.name != 'resource.'", &["project.name"]),
+            ("project.tags['old.a'] == 'b'", &["project.tags"]),
+            // The program left out all that it reads: asked too often.
+            ("resource.spec.vcpus < 9", &[]),
+        ] {
+            for path in ["spec.vcpus", "spec.memory_mib", "labels"] {
+                assert!(counts(formula, names, path), "{formula}: {path}");
+            }
         }
         // What the program said counts too, on its own.
         for (names, path, held) in [

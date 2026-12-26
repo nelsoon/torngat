@@ -144,7 +144,11 @@ func (m *made) run(ctx context.Context, input Input) (ref.Val, *Failed) {
 	}
 	failed := &Failed{Reason: Other}
 	var stopped interpreter.EvalCancelledError
-	if ctx.Err() != nil || errors.As(err, &stopped) {
+	switch cancelled := errors.As(err, &stopped); {
+	case cancelled && stopped.Cause == interpreter.CostLimitExceeded:
+		failed.Reason = TooComplex
+		return nil, failed
+	case cancelled, ctx.Err() != nil:
 		failed.Reason = TooSlow
 		return nil, failed
 	}

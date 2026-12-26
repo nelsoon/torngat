@@ -4,10 +4,11 @@
 //! organization has at most [`PER_ORGANIZATION`] with it ([`Formulas::turn`]): one whose formulas
 //! take long leaves places for the others.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
@@ -84,8 +85,26 @@ impl Formulas {
 
 /// The answer to a request of `org` whose formulas the program did not answer for.
 pub(crate) fn unanswered(org: &Name, why: CallError) -> ApiError {
-    tracing::warn!(%org, error = %why, "a formula of an organization was not checked");
+    if log_due(org) {
+        tracing::warn!(%org, error = %why, "a formula of an organization was not checked");
+    }
     ApiError::FormulasUnanswered
+}
+
+/// How often what goes wrong with the formulas of one organization is logged.
+const LOG_EVERY: Duration = Duration::from_secs(10);
+
+/// Whether something that went wrong with the formulas of `org` is logged now: each of its requests
+/// can meet the same.
+pub(crate) fn log_due(org: &Name) -> bool {
+    static LAST: Mutex<BTreeMap<Name, Instant>> = Mutex::new(BTreeMap::new());
+    let mut last = LAST.lock().unwrap_or_else(PoisonError::into_inner);
+    last.retain(|_, at| at.elapsed() < LOG_EVERY);
+    let due = !last.contains_key(org);
+    if due {
+        last.insert(org.clone(), Instant::now());
+    }
+    due
 }
 
 #[cfg(test)]
@@ -116,6 +135,17 @@ mod tests {
         drop(third);
         drop(program.turn(&corp).await.unwrap());
         assert_eq!(count(), 1);
+    }
+
+    /// What goes wrong for each request of one organization is logged once in a while, and leaves
+    /// another's to be logged too.
+    #[test]
+    fn a_failure_of_an_organization_s_formulas_is_logged_once() {
+        let [one, two] = ["log-one", "log-two"].map(|n| Name::new(n).unwrap());
+        assert_eq!(
+            [&one, &one, &two, &two].map(log_due),
+            [true, false, true, false]
+        );
     }
 
     /// The operators' side cannot reach the program: that is said, and to come again does not help.

@@ -109,7 +109,9 @@ POST /v1/orgs/acme/constraints/custom?custom_limit_id=prod-size
 - **What exists stays as it is** when a limit is made. A change of it is checked by the limits on `update` that read a field
   it changes: with the limit above, an instance of 16 vCPUs can get another label or less memory. A limit that reads nothing of the
   object, only the project, is checked at every change. To make smaller what is over a limit, compare with `old`, as above.
-- A stop, a delete and a read are never checked. A start is a change of `power_state`.
+- A stop, a delete and a read are never checked. A start is a change of `power_state`, so a limit can refuse to start a
+  stopped instance; and one can refuse to turn a volume's `delete_protection` off. An `admin` of the organization can always
+  delete the limit, and then it can be done.
 - A formula reads `resource`, the object as it would be stored (`name`, `labels`, `spec`), `old`, the same before an update,
   `project` (`name`, `tags`) and `request.method`. The fields in `spec` have the names they have in the API, and are always there:
   `0`, `false`, empty text or an empty list when they are not set, so `old.spec.vcpus` is `0` at a create. An image has
@@ -132,8 +134,8 @@ A create or a change of what a limit is on can be refused with:
 | Refused with | Why, and what to do |
 |---|---|
 | `400 CONSTRAINT_VIOLATED` | a formula is false. `error.details` lists every limit that the request is over, those above too; one of these is `custom/` and its name, with its `message`. Ask for something else, or ask an `admin` to change the limit |
-| `400 CONSTRAINT_FAILED` | a formula has no answer for this request: it reads a label or a tag that is not there, divides by zero, or takes too long. Sending it again does not help. `error.details` lists these limits: an `admin` corrects or deletes them |
-| `503` "a formula cannot be checked now" | nothing was made or changed. Send the request again |
+| `400 CONSTRAINT_FAILED` | a formula has no answer for this request: it reads a label or a tag that is not there, divides by zero, or has too much to go through. Sending it again does not help. `error.details` lists these limits: an `admin` corrects or deletes them |
+| `503` "a formula cannot be checked now" | nothing was made or changed. Send the request again. If it stays so while other requests get through, an `admin` makes the formula simpler |
 | `503` "the custom limits of orgs/acme cannot be read" | see the table below: nothing of these four kinds is made or changed until an `admin` deals with it |
 
 And saving a limit with:

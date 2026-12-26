@@ -17,9 +17,24 @@ const BOTH: &[&str] = &["create", "update"];
 const TAGS: &str = "/v1/orgs/acme/projects/web/tagBindings";
 const WEB_TAGS: &str = "iam/orgs/acme/projects/web/tags";
 
+/// A formula that the program has no time for.
+const NO_TIME: &str = "'late' == 'late'";
+
+/// What a formula reads, as a program says it that leaves out which field of the object it is.
+fn names(formula: &str) -> Vec<String> {
+    let (code, _) = formula.split_once(" // ").unwrap_or((formula, ""));
+    let roots = code.split(' ').filter_map(|word| {
+        let root = word.split('.').next();
+        root.filter(|root| ["resource", "old", "project"].contains(root))
+    });
+    roots.map(|root| format!("{root}.name")).collect()
+}
+
 /// A formula of which `<field> <= <number>`, `<field> == '<text>'`, and `true` and `false`, joined by
-/// `&&`, is what it is; a field that is not there has no answer, nor has anything else.
+/// `&&`, is what it is, before a comment; a field that is not there has no answer, nor has anything
+/// else.
 fn run(formula: &str, input: &Value) -> Option<bool> {
+    let (formula, _) = formula.split_once(" // ").unwrap_or((formula, ""));
     let of = |part: &str| {
         let words: Vec<_> = part.split(' ').collect();
         let [field, op, value] = words[..] else {
@@ -44,6 +59,7 @@ fn runs(request: &Value) -> Option<Value> {
     }
     let formulas = request["formulas"].as_array().unwrap().iter();
     let said = formulas.map(|f| match run(f.as_str().unwrap(), &request["input"]) {
+        _ if f == NO_TIME => json!({"failed": "too_slow"}),
         Some(value) => json!({ "value": value }),
         None => json!({"failed": "missing_key"}),
     });
@@ -51,7 +67,7 @@ fn runs(request: &Value) -> Option<Value> {
 }
 
 /// The record of the limits, each a name, a kind, what it is on and a formula, as the check of
-/// `stand-in 1` left them: it found that they read nothing.
+/// `stand-in 1` left them ([`names`]).
 fn own(limits: &[(&str, &str, &[&str], &str)]) -> Vec<u8> {
     let at = time::OffsetDateTime::from_unix_timestamp(1_797_242_400).unwrap();
     let mut record = CustomLimitsRecord::default();
@@ -64,7 +80,7 @@ fn own(limits: &[(&str, &str, &[&str], &str)]) -> Vec<u8> {
             limit,
             language: LANGUAGE.to_owned(),
             view: VIEW,
-            names: Vec::new(),
+            names: names(expression),
             depth: 1,
             nodes: 1,
             checked_with: "stand-in 1".into(),
@@ -282,8 +298,44 @@ async fn without_the_program_only_what_its_limits_are_on_waits() {
     }
 }
 
-/// A change is asked about by the limits that read something of what it changes. The check of these
-/// said that they read nothing: the text of a formula is enough.
+/// #561: a limit that the program had no time for is no answer for good: to come again is what
+/// helps. One that is false, or that has no answer whatever the time, is said all the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_limit_without_the_time_for_it_waits() {
+    let (e, _program) = with_program().await;
+    let ok = ("ok", "volume", BOTH, "true");
+    let late = ("late", "volume", BOTH, NO_TIME);
+    e.own(&[ok]).await;
+    let made = e.create("volumes", "one", &volume(1)).await;
+    assert_eq!(made.0, 200, "{}", made.1);
+    let before = e.made().await;
+    e.own(&[late, ok]).await;
+    let more = json!({"spec": {"size_gib": 2}});
+    let new = format!("{PROJECT}/volumes?volume_id=two");
+    for (method, uri, body) in [
+        ("POST", new, json!({"spec": volume(1)})),
+        ("PATCH", format!("{PROJECT}/volumes/one"), more),
+    ] {
+        let (status, headers, said) = e.call(key(), method, &uri, body).await;
+        assert_eq!(status, 503, "{method}: {said}");
+        assert!(headers.contains_key(header::RETRY_AFTER), "{method}");
+        assert!(said.contains("cannot be checked now"), "{said}");
+    }
+    let no = ("no", "volume", BOTH, "false");
+    let odd = ("odd", "volume", BOTH, "resource.labels.none == 'a'");
+    e.own(&[late, no]).await;
+    let refused = e.create("volumes", "two", &volume(1)).await;
+    assert_eq!(violated(&refused), ["custom/no"]);
+    e.own(&[late, odd]).await;
+    let refused = e.create("volumes", "two", &volume(1)).await;
+    assert_eq!(failed(&refused), ["custom/odd"]);
+    assert_eq!(e.made().await, before);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A change is asked about by the limits that read something of what it changes, by the text of the
+/// formula too, as the check of these left out which field they read. One that reads nothing of the
+/// object is asked at each, whatever a comment or a text of it says.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_change_is_held_to_the_limits_that_read_what_it_changes() {
     let (e, program) = with_program().await;
@@ -311,7 +363,9 @@ async fn a_change_is_held_to_the_limits_that_read_what_it_changes() {
         ("resource.labels.a == 'b'", more_labels, true),
         // Nothing of the object: no change is told apart.
         ("false", more_memory.clone(), true),
-        ("project.name == 'other'", more_memory, true),
+        ("project.name == 'other'", more_memory.clone(), true),
+        ("false // no change of any resource.", cpus.clone(), true),
+        ("project.name == 'old.'", more_memory, true),
         // A stop is always let through, with nothing else.
         ("false", stop_and_label, true),
         ("resource.spec.power_state == 'running'", stop, false),

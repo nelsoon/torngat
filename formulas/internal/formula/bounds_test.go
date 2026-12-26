@@ -46,7 +46,7 @@ func TestTheMostCostlyFormulasEndInTimeAndMemory(t *testing.T) {
 		took := time.Since(start)
 		runtime.ReadMemStats(&after)
 		cancel()
-		if failed != nil && failed.Reason != TooSlow {
+		if failed != nil && failed.Reason != TooSlow && failed.Reason != TooComplex {
 			t.Errorf("%s: %+v", name, failed)
 		}
 		memory := after.TotalAlloc - before.TotalAlloc
