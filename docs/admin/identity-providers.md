@@ -195,7 +195,7 @@ fetched again as long as the provider lists it.
   it.** An administrator's key, an `admin` of another provider and a service account are not asked. Nothing asks about another
   change that signs them out for good, such as other client ids. The
   [emergency account](organizations.md#its-emergency-account) of an organization is not asked either, and can enable the provider
-  again.
+  again once the sign-in pages exist.
 - **A damaged record.** When a provider's record cannot be read, reading it and listing the organization's providers
   answer `UNAVAILABLE`, and recording another one is refused with a message that names it. `torngat provider delete
   acme/corp` then refuses too, and gives an etag: give it back with `--etag` to delete the record all the same. The name

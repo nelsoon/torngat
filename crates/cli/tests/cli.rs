@@ -1257,6 +1257,25 @@ async fn a_code_for_the_emergency_account_goes_to_a_file() {
     let o = e.run(&[&recover[..], &["--confirm=acme"]].concat()).await;
     assert!(o.stderr.contains("no emergency account"), "{}", o.stderr);
     assert!(!out.exists(), "no code, no file");
+
+    // An answer that is lost, or has no code: the recovery may have taken effect. A refusal did not.
+    let confirmed = [&recover[..], &["--confirm=acme"]].concat();
+    let mut told = Vec::new();
+    for status in [200, 403, 503] {
+        let (api, _) = changing_provider(&e, Vec::new(), 9, status).await;
+        told.push((e.exec(&confirmed, "key", &api).await, status != 403));
+    }
+    let got = counter();
+    let mute = unanswering(&e, got.clone()).await;
+    told.push((e.exec(&confirmed, "key", &mute).await, true));
+    assert_eq!(count(&got), 1);
+    told.push((e.exec(&confirmed, "key", &nowhere().await).await, false));
+    for (n, (o, may_be)) in told.into_iter().enumerate() {
+        assert_eq!(o.code, 1, "{n}: {}", o.stderr);
+        let said = o.stderr.contains("may be blocked already");
+        assert_eq!(said, may_be, "{n}: {}", o.stderr);
+        assert!(!out.exists(), "{n}");
+    }
     e.store.shutdown().await.unwrap();
 }
 

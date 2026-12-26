@@ -249,7 +249,8 @@ pub(crate) enum OrgCmd {
         name: Name,
     },
     /// Make the code with which somebody of an organization enrols the first passkey of its emergency
-    /// account, on the sign-in's page. The organization must be empty; the newest code alone can be used
+    /// account, on the sign-in's page. Without --recover the organization must be empty. The newest code
+    /// alone can be used
     EmergencyCode {
         #[arg(value_parser = parse_name)]
         name: Name,
@@ -506,7 +507,17 @@ pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), Strin
                 "newSetupCode"
             };
             let path = format!("{ORGS_PATH}/{name}:{act}");
-            let until = made_secret(c, &path, "code", out, *ttl_seconds).await?;
+            let until = made_secret(c, &path, "code", out, *ttl_seconds).await;
+            let until = until.inspect_err(|e| {
+                // It may have been made, and nobody has the code.
+                let lost = e.is_unknown() || e.status == 200 || e.status >= 500;
+                if *recover && lost {
+                    eprintln!(
+                        "The account may be blocked already, by a code that is lost. Look at it with \
+                         `torngat org emergency {name}`, then run this again for another code."
+                    );
+                }
+            })?;
             println!(
                 "Code for the emergency account of {name} written to the file given to --out (used \
                  once, expires {until})."

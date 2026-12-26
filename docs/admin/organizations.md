@@ -100,10 +100,11 @@ If somebody hostile is in the organization, keep them out before you let anybody
    service account that you do not know (`torngat service-account disable acme/deploy`). Neither stops the organization's
    [emergency account](#its-emergency-account), if it has one (`torngat org emergency acme`): stop it with
    `torngat org emergency-code acme --recover --out acme-code`. Its passkeys and its session are over from then on, until the
-   code is used. Now nobody hostile can sign in.
+   code is used: keep the code to yourself until step 4, or delete the file and make another code then. Now nobody hostile can
+   sign in.
 3. Recover, with a provider that you trust or a new one. One can be recorded a minute after the last was recorded or deleted.
 4. Lift the freeze. Then the new administrator removes the rest: the roles that they do not know (`torngat access list --org acme`),
-   those on projects too, the service accounts and the providers.
+   those on projects too, the service accounts and the providers. Hand the code of the emergency account over now, if you made one.
 
 | It says | Do |
 |---|---|
@@ -145,7 +146,8 @@ torngat org emergency acme
   recorded. An organization in use that has no emergency account cannot get one yet.
 - The second shows whether the account opens (`open`), its passkeys and how often it was used. An `admin` and an `auditor` of the
   organization can read it too, at `/v1/orgs/acme/emergency`.
-- It is made with the role `platform.admin` or an administrator's key.
+- The code is made with the role `platform.admin` or an administrator's key. The account is not shown to `platform.admin`: only
+  to an administrator's key, and to those of the organization.
 
 **When the passkey is lost, or somebody hostile has it**, make another code with an **administrator's key**:
 
@@ -163,6 +165,12 @@ torngat org emergency-code acme --recover --out acme-code
    is used; if it is not, make another.
 4. What the account did before stays: look for roles, service accounts and identity providers that nobody knows, then lift the
    freeze.
+
+If the command ends without an answer (a lost connection), **the recovery may have taken effect**, and its code is lost:
+`torngat org emergency acme` then says `blocked`, with a `code_expire_time`. Send it again, for a code that you have.
+
+**After a restore from a backup that is older than a recovery, recover again.** The restore brings back the account as it was
+then, with the passkeys that the recovery ended.
 
 Each recovery writes a warning with `event=operator_recovery` in the log of the controller that leads. If the person got no
 answer to the last step of the code's use, they should try to sign in first: the passkey may be the account's already.
