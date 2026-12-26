@@ -22,6 +22,9 @@ ChecksumInput
 Cidr
 ComputeConstraints
 ComputeConstraintsInput
+Condition
+ConditionTag
+ConditionTagValue
 Consistency
 ConstraintViolated
 Constraints

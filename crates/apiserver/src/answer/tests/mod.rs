@@ -12,8 +12,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use torngat_api::compute::Instance;
+use torngat_api::condition::{Condition, ConditionTag, ConditionTagValue};
 use torngat_api::constraints::{Constraints, ConstraintsRecord, ConstraintsSpec};
-use torngat_api::deny::DenyPrincipal;
+use torngat_api::deny::{DenyPrincipal, NewDenyRuleSpec};
 use torngat_api::iam::{AccountOwner, Node, RoleBinding, RoleName, ServiceAccount};
 use torngat_api::identity::IdentityProvider;
 use torngat_api::image::{Checksum, Image, ImagePhase};
@@ -24,8 +25,8 @@ use torngat_api::tenancy::{Organization, Project, State, StateKey};
 use torngat_api::view::samples::{self, MARKERS, paths};
 use torngat_api::{Name, Object, Operation};
 use torngat_iam::{
-    AccountKeyCount, AccountRecord, BindingRecord, DenyRuleRecord, Format, StoredRole,
-    StoredTagKey, StoredTagValue, Tags, encode_tags,
+    AccountKeyCount, AccountRecord, BindingRecord, DenyRuleRecord, Format, Formula, FormulaEnv,
+    NamedTag, NamedValue, StoredRole, StoredTagKey, StoredTagValue, Tags, encode_tags,
 };
 use torngat_seam::holds::{self, Hold};
 use torngat_store::{Key, Precondition, Prefix, Store};
@@ -116,6 +117,27 @@ struct Stored {
     bindings: bool,
     /// The limits of the organization, if some are set.
     limits: Option<ConstraintsSpec>,
+}
+
+/// The record of the condition `shown`.
+fn stored_condition(shown: Condition) -> torngat_iam::Condition {
+    let value = |v: ConditionTagValue| NamedValue {
+        name: v.name,
+        uid: v.uid,
+    };
+    let tag = |t: ConditionTag| NamedTag {
+        key: t.key,
+        key_uid: t.key_uid,
+        values: t.values.into_iter().map(value).collect(),
+    };
+    torngat_iam::Condition {
+        title: shown.title,
+        formula: Formula {
+            env: FormulaEnv::Condition1,
+            text: shown.formula,
+            tags: shown.tags.into_iter().map(tag).collect(),
+        },
+    }
 }
 
 /// The freeze that [`samples::freeze`] shows whole.
@@ -314,8 +336,13 @@ impl Stored {
         put("iam", &["orgs", "acme", "roles", "viewer"], role);
         // Of its people who may be named, only in an exception: the provider can be deleted.
         let rule = samples::deny_rule();
-        let mut spec = rule.spec.unwrap();
-        spec.principals = vec![DenyPrincipal::Users {}];
+        let shown = rule.spec.unwrap();
+        let spec = NewDenyRuleSpec {
+            principals: vec![DenyPrincipal::Users {}],
+            except: shown.except,
+            permissions: shown.permissions,
+            sets: shown.sets,
+        };
         let rule = DenyRuleRecord {
             v: Format,
             uid: rule.metadata.uid.unwrap(),
@@ -325,7 +352,7 @@ impl Stored {
             spec,
             create_time: time,
             created_by: MARKERS[0].to_owned(),
-            condition: None,
+            condition: shown.condition.map(stored_condition),
         };
         let rule = rule.encode().unwrap();
         put("iam", &["orgs", "acme", "denyrules", "freeze"], rule);
@@ -400,7 +427,7 @@ impl Stored {
                 create_time: metadata.create_time.unwrap(),
                 created_by: metadata.created_by.unwrap(),
                 origin: metadata.origin.unwrap(),
-                condition: None,
+                condition: spec.condition.map(stored_condition),
             };
             let mut put_stored = |b: &BindingRecord| {
                 let value = b.encode().unwrap().unwrap();
@@ -414,6 +441,7 @@ impl Stored {
             stored.uid = Uuid::from_u128(12);
             stored.role = RoleName::new("viewer").unwrap();
             (stored.role_owner, stored.role_uid) = (None, None);
+            stored.condition = None;
             put_stored(&stored);
         }
         let ServiceAccount {

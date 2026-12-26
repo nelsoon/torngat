@@ -18,12 +18,13 @@ use crate::compute::{
     BootDisk, Capability, DiskRef, ImageRef, Instance, InstancePhase, InstanceSpec, InstanceStatus,
     PowerState, Runtime,
 };
+use crate::condition::{Condition, ConditionTag, ConditionTagValue};
 use crate::constraints::{
     ComputeConstraints, Constraints, ConstraintsSpec, MaxInstance, NetworkConstraints,
     ProjectImages, StorageConstraints,
 };
 use crate::deny::{
-    DenyPrincipal, DenyRule, DenyRuleMeta, DenyRuleState, DenyRuleStatus, NewDenyRuleSpec,
+    DenyPrincipal, DenyRule, DenyRuleMeta, DenyRuleSpec, DenyRuleState, DenyRuleStatus,
     PermissionSet,
 };
 use crate::freeze::{
@@ -232,6 +233,12 @@ pub const ROLE_BINDING_SHOWN: &[&str] = &[
     "metadata.node_uid",
     "metadata.origin",
     "metadata.uid",
+    "spec.condition.formula",
+    "spec.condition.tags[].key",
+    "spec.condition.tags[].key_uid",
+    "spec.condition.tags[].values[].name",
+    "spec.condition.tags[].values[].uid",
+    "spec.condition.title",
     "spec.principal.id",
     "spec.principal.kind",
     "spec.principal.provider",
@@ -253,6 +260,12 @@ pub const POLICY_SHOWN: &[&str] = &[
     "bindings[].metadata.node_uid",
     "bindings[].metadata.origin",
     "bindings[].metadata.uid",
+    "bindings[].spec.condition.formula",
+    "bindings[].spec.condition.tags[].key",
+    "bindings[].spec.condition.tags[].key_uid",
+    "bindings[].spec.condition.tags[].values[].name",
+    "bindings[].spec.condition.tags[].values[].uid",
+    "bindings[].spec.condition.title",
     "bindings[].spec.principal.id",
     "bindings[].spec.principal.kind",
     "bindings[].spec.principal.provider",
@@ -280,6 +293,12 @@ pub const DENY_RULE_SHOWN: &[&str] = &[
     "metadata.node.project",
     "metadata.node_uid",
     "metadata.uid",
+    "spec.condition.formula",
+    "spec.condition.tags[].key",
+    "spec.condition.tags[].key_uid",
+    "spec.condition.tags[].values[].name",
+    "spec.condition.tags[].values[].uid",
+    "spec.condition.title",
     "spec.except[].account",
     "spec.except[].account_uid",
     "spec.except[].id",
@@ -1052,6 +1071,22 @@ pub fn policy() -> Policy {
     }
 }
 
+/// The condition of a role binding or a deny rule, with the tag that it names.
+pub fn condition() -> Condition {
+    Condition {
+        title: "In production".to_owned(),
+        formula: "resource.tags['env'] == 'prod'".to_owned(),
+        tags: vec![ConditionTag {
+            key: name("env"),
+            key_uid: Uuid::from_u128(16),
+            values: vec![ConditionTagValue {
+                name: name("prod"),
+                uid: Uuid::from_u128(17),
+            }],
+        }],
+    }
+}
+
 /// A deny rule on a project, about a group and an account that it also lets through.
 pub fn deny_rule() -> DenyRule {
     let (org, project) = (name("acme"), name("web"));
@@ -1078,11 +1113,12 @@ pub fn deny_rule() -> DenyRule {
             create_time: Some(time(1)),
             created_by: Some("test".to_owned()),
         },
-        spec: Some(NewDenyRuleSpec {
+        spec: Some(DenyRuleSpec {
             principals: vec![group.clone(), account.clone()],
             except: vec![group, account],
             permissions: vec!["storage.volumes.delete".to_owned()],
             sets: vec![PermissionSet::Changes],
+            condition: Some(condition()),
         }),
         status: DenyRuleStatus {
             state: Some(DenyRuleState::Active),
@@ -1229,6 +1265,7 @@ pub fn role_binding() -> RoleBinding {
             role_owner: Some(RoleOwner::Organization),
             role_uid: Some(Uuid::from_u128(11)),
             principal,
+            condition: Some(condition()),
         }),
         status: RoleBindingStatus {
             applies: Some(true),

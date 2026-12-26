@@ -56,7 +56,8 @@ torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --project acme/web
   there; if not, it says that they are not shown.
 - **COUNTS** is `no` with a reason when a grant gives nothing: `provider_disabled` or `provider_gone` for its identity
   provider, `account_gone` for a service account that was deleted, `unreadable` when what is stored is
-  damaged. Revoke a damaged one, and give the role again. `unknown` means that it cannot be told now.
+  damaged. Revoke a damaged one, and give the role again. `unknown` means that it cannot be told now, and `by its condition`
+  that a [condition](#when-a-condition-is-shown) decides.
 - What you take back is gone from the next request on.
 
 ## Roles of your own
@@ -180,6 +181,38 @@ torngat deny-rule delete acme/no-prod-deletes
 
 A request that is refused for such a damaged rule answers `503` with the reason `DENY_RULES_UNREADABLE`. An `admin` deletes the one that is
 `unreadable`, by its name (`torngat deny-rule delete`), and makes it again. Nothing of what it said is shown: keep a copy of your rules. The same answer comes when there are more than 32: delete some.
+
+## When a condition is shown
+
+A role that was given, or a deny rule, can be shown with a **condition**: a formula that decides whether it counts. **You cannot make one**:
+a request with a `condition` is refused with `400`. This is only how to read one, should you see it.
+
+- **A role with a condition is given only while the formula is true.** COUNTS then says `by its condition`; `no` with a reason still means
+  that it gives nothing, whatever the formula says. It never counts as the last `admin` of the organization, nor for giving a role to others.
+- **A deny rule with a condition refuses unless the formula is false.** STATE says `active`.
+- When the formula has no answer, a request that depends on it is refused with `503`: it is not let through.
+- `torngat access list` and `torngat deny-rule list` have a column CONDITION when something they list has one: the formula, after
+  its title in quotes. `-` is no condition; `unknown` means that it cannot be told, which is not the same.
+- **The title is only a name, and decides nothing.** Read the formula. The title can be empty.
+
+In the API it is `spec.condition`; without the field, there is no condition. When `spec` itself is not there, what is stored is damaged,
+and nothing is known of a condition. A role that only its condition decides has no `status.applies`.
+
+```json
+{
+  "title": "In production",
+  "formula": "resource.tags['env'] == 'prod'",
+  "tags": [
+    {
+      "key": "env", "key_uid": "0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b",
+      "values": [{"name": "prod", "uid": "0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c"}]
+    }
+  ]
+}
+```
+
+`tags` are the [tag](tags.md) keys and values that the formula names, with the identifiers they had when the condition was saved: one
+deleted and made again under the same name has another.
 
 ## Keep access small
 

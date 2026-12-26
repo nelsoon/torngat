@@ -299,11 +299,13 @@ pub(crate) enum RoleCmd {
 }
 
 /// How many role bindings make a user or a group administrator of the organization; `None` when the
-/// server could not tell whether one of them counts.
+/// server could not tell whether one of them counts. One with a condition does not: it can stop giving
+/// its role with nobody left to change it.
 fn administrators(bindings: &[Value]) -> Option<usize> {
     let is_one = |b: &&Value| {
         b["spec"]["role"] == "admin"
             && b["spec"]["role_owner"].is_null()
+            && b["spec"]["condition"].is_null()
             && matches!(
                 b["spec"]["principal"]["kind"].as_str(),
                 Some("user" | "group")
@@ -696,5 +698,10 @@ mod tests {
         // Whether it counts was not computed: nothing is known of how many there are.
         both[1]["status"] = json!({});
         assert_eq!(administrators(&both), None);
+        // Nor is it of one with a condition, which is no administrator whatever that says.
+        both[1]["spec"]["condition"] = json!({"title": "", "formula": "true", "tags": []});
+        assert_eq!(administrators(&both), Some(1));
+        both[1]["status"] = json!({"applies": true});
+        assert_eq!(administrators(&both), Some(1));
     }
 }

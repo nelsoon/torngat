@@ -1275,3 +1275,104 @@ async fn a_condition_without_an_answer_refuses_its_holder_alone() {
     assert_eq!(e.ids(&org()).await, before);
     e.store.shutdown().await.unwrap();
 }
+
+/// A condition with the title `title`, as it is stored and as it is shown.
+pub(super) fn conditions(title: &str) -> (Value, Value) {
+    let tags = json!([{
+        "key": "env", "key_uid": Uuid::from_u128(16),
+        "values": [{"name": "prod", "uid": Uuid::from_u128(17)}],
+    }]);
+    let text = "resource.tags['env'] == 'prod'";
+    let formula = json!({"env": "condition/1", "text": text, "tags": tags});
+    (
+        json!({"title": title, "formula": formula}),
+        json!({"title": title, "formula": text, "tags": tags}),
+    )
+}
+
+/// Every answer that has a role binding has its condition, also when its title was left blank as one
+/// that no request could have. It does not say that such a one applies, which only the condition
+/// can. One without a condition is as it was, and one whose condition is damaged is not shown as one
+/// without.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_condition_is_in_every_answer_about_its_role_binding() {
+    let e = Env::new().await;
+    let off = e.disabled_provider().await;
+    let web_uid = uid(&e.store, &web()).await;
+    let (titled, whole) = conditions("In production");
+    let mut bad_title = titled.clone();
+    bad_title["title"] = json!("a\u{202E}b");
+    let mut damaged = titled.clone();
+    damaged["formula"]["env"] = json!("condition/2");
+    let ask = async |uri: &str| {
+        let (status, _, body) = e.call(Roles::default(), "GET", uri, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{uri}: {body}");
+        parsed(&body)
+    };
+    let disabled = json!({"applies": false, "reason": "provider_disabled"});
+    let unreadable = json!({"applies": false, "reason": "unreadable"});
+    let cases = [
+        ("idp", Some(&titled), Some(&whole), json!({})),
+        ("idp", Some(&bad_title), Some(&conditions("").1), json!({})),
+        ("off", Some(&titled), Some(&whole), disabled),
+        ("idp", None, None, json!({"applies": true})),
+        ("idp", Some(&damaged), None, unreadable.clone()),
+    ];
+    for (on, node_uid) in [(org(), e.acme), (web(), web_uid)] {
+        let mut want = Vec::new();
+        for (provider, stored, shown, status) in &cases {
+            let id = Uuid::now_v7();
+            let mut record = grant(id, &on, Some(node_uid), "viewer", "ann");
+            if *provider == "off" {
+                record["principal"]["provider"] = json!("off");
+                record["principal"]["provider_uid"] = json!(off);
+            }
+            let mut spec = json!({"role": "viewer", "principal": record["principal"]});
+            if let Some(shown) = shown {
+                spec["condition"] = (*shown).clone();
+            }
+            if let Some(stored) = stored {
+                record["condition"] = (*stored).clone();
+            }
+            e.put_given(&on, id, record).await;
+            let spec = (*status != unreadable).then_some(spec);
+            want.push((id, spec, status));
+        }
+        let place = collection(&on);
+        let policy = place.replace("/roleBindings", "/policy");
+        let list = ask(place).await["items"].take();
+        let policy = ask(&policy).await["bindings"].take();
+        for (id, spec, status) in want {
+            let one = ask(&format!("{place}/{id}")).await;
+            assert_eq!(one.get("spec"), spec.as_ref(), "{one}");
+            assert_eq!(one["status"], *status, "{one}");
+            for all in [&list, &policy] {
+                assert!(all.as_array().unwrap().contains(&one), "{one}: {all}");
+            }
+        }
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// Nobody can save a condition yet: a request that has one, `null` too, is refused, and no role is
+/// given without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_binding_is_not_made_with_a_condition() {
+    let e = Env::new().await;
+    let before = e.ids(&org()).await;
+    let (stored, shown) = conditions("");
+    let new = json!({"title": "", "formula": "true"});
+    for condition in [new, stored, shown, Value::Null] {
+        for at in ["", "/spec"] {
+            let mut asked = give("viewer", "user", "ann");
+            asked.pointer_mut(at).unwrap()["condition"] = condition.clone();
+            let (status, _, body) = e.call(Roles::default(), "POST", ACME, asked).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        }
+    }
+    assert_eq!(e.ids(&org()).await, before);
+    // It is the field alone that is refused.
+    let (status, v) = e.gives(Roles::default(), &org(), "viewer", "ann").await;
+    assert_eq!(status, StatusCode::OK, "{v}");
+    e.store.shutdown().await.unwrap();
+}

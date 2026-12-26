@@ -6,6 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 use torngat_api::Name;
+use torngat_api::condition::{self, ConditionTag, ConditionTagValue};
 use torngat_api::deny::MAX_DENY_RULES_PER_ORGANIZATION;
 use torngat_api::iam::validate_role_texts;
 use torngat_api::tag::{MAX_TAG_KEYS_PER_ORGANIZATION, MAX_TAG_VALUES_PER_KEY};
@@ -95,6 +96,36 @@ impl Condition {
 
     pub(crate) fn has_title(&self) -> bool {
         validate_role_texts(&self.title, "").is_ok()
+    }
+
+    /// As an answer shows it: all of it but the environment, which is not said while there is one
+    /// alone. Every field is named, for a new one, or a second environment, to be decided here.
+    pub fn shown(self) -> condition::Condition {
+        let Self { title, formula } = self;
+        let Formula {
+            env: FormulaEnv::Condition1,
+            text,
+            tags,
+        } = formula;
+        let value = |NamedValue { name, uid }| ConditionTagValue { name, uid };
+        let tag = |t| {
+            let NamedTag {
+                key,
+                key_uid,
+                values,
+            } = t;
+            let values = values.into_iter().map(value).collect();
+            ConditionTag {
+                key,
+                key_uid,
+                values,
+            }
+        };
+        condition::Condition {
+            title,
+            formula: text,
+            tags: tags.into_iter().map(tag).collect(),
+        }
     }
 }
 

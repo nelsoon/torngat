@@ -9,7 +9,7 @@ use torngat_api::deny::{
 use torngat_api::identity::MAX_PROVIDERS_PER_ORGANIZATION;
 
 use super::custom_routes::sources;
-use super::grants::parsed;
+use super::grants::{conditions, parsed};
 use super::rules::{denied_by, rule_key};
 use super::*;
 
@@ -124,6 +124,72 @@ async fn a_deny_rule_is_made_read_and_deleted() {
     }
     let v = e.gets(e.user("pat"), post, 409).await;
     assert!(why(&v).contains("n1"), "there already: {v}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// Every answer that has a deny rule has its condition, also when its title was left blank as one that
+/// no request could have. One without is as it was, and one that is damaged is not shown as a rule
+/// without a condition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_condition_is_in_every_answer_about_its_deny_rule() {
+    let e = Env::new().await;
+    let (titled, whole) = conditions("In production");
+    let mut bad_title = titled.clone();
+    bad_title["title"] = json!("a\u{202E}b");
+    let mut damaged = titled.clone();
+    damaged["formula"]["env"] = json!("condition/2");
+    let plain = json!({
+        "principals": [{"kind": "users"}], "except": [], "permissions": [], "sets": ["changes"],
+    });
+    let with = |condition: Value| {
+        let mut spec = plain.clone();
+        spec["condition"] = condition;
+        spec
+    };
+    let mut all = Vec::new();
+    for (name, on, stored, spec) in [
+        ("a", org(), Some(titled.clone()), with(whole.clone())),
+        ("b", web(), Some(titled), with(whole)),
+        ("c", org(), Some(bad_title), with(conditions("").1)),
+        ("d", org(), None, plain.clone()),
+        ("e", org(), Some(damaged), Value::Null),
+    ] {
+        let mut rule = e.rule_on(&on, name).await;
+        if let Some(condition) = stored {
+            rule["condition"] = condition;
+        }
+        e.put_rule(name, rule.to_string().into_bytes()).await;
+        let one = e.key_gets(get(&of(name)), 200).await;
+        assert_eq!(one["spec"], spec, "{name}");
+        let state = if spec.is_null() {
+            "unreadable"
+        } else {
+            "active"
+        };
+        assert_eq!(one["status"], json!({"state": state}), "{name}");
+        all.push(one);
+    }
+    assert_eq!(e.key_gets(get(RULES), 200).await, json!({"items": all}));
+    e.store.shutdown().await.unwrap();
+}
+
+/// Nobody can save a condition yet: a request that has one, `null` too, is refused, and no rule is made
+/// without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deny_rule_is_not_made_with_a_condition() {
+    let e = Env::new().await;
+    let (stored, shown) = conditions("");
+    let new_one = json!({"title": "", "formula": "true"});
+    for condition in [new_one, stored, shown, Value::Null] {
+        for at in ["", "/spec"] {
+            let mut asked = everyone(&org());
+            asked.pointer_mut(at).unwrap()["condition"] = condition.clone();
+            e.key_gets(("POST", &new("x"), asked), 400).await;
+        }
+    }
+    assert_eq!(e.stored_rules().await, 0);
+    // It is the field alone that is refused.
+    e.key_gets(("POST", &new("x"), everyone(&org())), 200).await;
     e.store.shutdown().await.unwrap();
 }
 

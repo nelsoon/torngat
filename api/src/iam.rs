@@ -25,6 +25,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
+use crate::condition::Condition;
 use crate::network::IpRange;
 use crate::{Etag, Name};
 
@@ -394,8 +395,8 @@ impl AccountOwner {
 
 /// The role that a role binding gives, and who has it.
 ///
-/// In an answer. In a request it is [`NewRoleBindingSpec`], which has the same fields and takes no
-/// other.
+/// In an answer. In a request it is [`NewRoleBindingSpec`], which has the same fields but the
+/// condition, and takes no other.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RoleBindingSpec {
@@ -417,6 +418,14 @@ pub struct RoleBindingSpec {
     )]
     pub role_uid: Option<Uuid>,
     pub principal: Principal,
+    /// The binding gives its role only while this holds; absent when it always gives it.
+    #[cfg_attr(feature = "schema", schemars(with = "Condition"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub condition: Option<Condition>,
 }
 
 /// The role that a role binding is to give, and to whom.
@@ -592,7 +601,8 @@ pub enum NotApplied {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RoleBindingStatus {
-    /// Whether the binding gives its role now; absent where it was not computed.
+    /// Whether the binding gives its role now; absent where it was not computed, as when only its
+    /// condition decides, which is asked at each request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub applies: Option<bool>,
     /// Why not, when it does not.
@@ -603,8 +613,8 @@ pub struct RoleBindingStatus {
 /// One role, given in one place to one user, one group or one service account.
 ///
 /// As an answer shows it. Not an [`crate::Object`]: it has no name, no labels, and can sit on a
-/// folder. A field of a later release is passed over, but for one in `node` or in `principal`, which
-/// are what requests name too.
+/// folder. A field of a later release is passed over, but for one in `node`, in `principal` or in
+/// `condition`.
 ///
 /// A role binding only ever gives: none denies anything or narrows another. So one that cannot be
 /// read gives nothing, and is shown without its `spec`, to be revoked by its id. What denies is

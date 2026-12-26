@@ -1125,6 +1125,74 @@
         "description": "Whether a node runs its compute side. Known values: `active`, `held`, `off`. A later release may add others.",
         "type": "string"
       },
+      "Condition": {
+        "description": "When a role binding gives its role, or a deny rule refuses.",
+        "properties": {
+          "formula": {
+            "description": "A role binding gives its role only while this is true; a deny rule refuses unless this is false.",
+            "type": "string"
+          },
+          "tags": {
+            "description": "The organization's tags that the formula names. Set by the server.",
+            "items": {
+              "$ref": "#/components/schemas/ConditionTag"
+            },
+            "type": "array"
+          },
+          "title": {
+            "description": "A name for people, which decides nothing. It can be empty.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "title",
+          "formula",
+          "tags"
+        ],
+        "type": "object"
+      },
+      "ConditionTag": {
+        "description": "A tag key that a formula names, and those of its values that it names.",
+        "properties": {
+          "key": {
+            "$ref": "#/components/schemas/Name"
+          },
+          "key_uid": {
+            "description": "A tag key deleted and made again under its name is another one, with another uid.",
+            "format": "uuid",
+            "type": "string"
+          },
+          "values": {
+            "items": {
+              "$ref": "#/components/schemas/ConditionTagValue"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "key",
+          "key_uid",
+          "values"
+        ],
+        "type": "object"
+      },
+      "ConditionTagValue": {
+        "description": "A value of a tag key that a formula names.",
+        "properties": {
+          "name": {
+            "$ref": "#/components/schemas/Name"
+          },
+          "uid": {
+            "format": "uuid",
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "uid"
+        ],
+        "type": "object"
+      },
       "Consistency": {
         "description": "How a read is served.",
         "oneOf": [
@@ -1868,8 +1936,7 @@
               {
                 "type": "null"
               }
-            ],
-            "description": "With the uids that the server set."
+            ]
           },
           "status": {
             "$ref": "#/components/schemas/DenyRuleStatus"
@@ -1970,8 +2037,12 @@
         "type": "object"
       },
       "DenyRuleSpec": {
-        "description": "What a request asks of a deny rule.",
+        "description": "What a deny rule says: what was asked, with the uids that the server set.",
         "properties": {
+          "condition": {
+            "$ref": "#/components/schemas/Condition",
+            "description": "The rule refuses unless this is false; absent when it always refuses."
+          },
           "except": {
             "description": "Those of them that it lets through.",
             "items": {
@@ -1980,7 +2051,7 @@
             "type": "array"
           },
           "permissions": {
-            "description": "By name. Whether there is such a one, and whether a rule may deny it, only the server knows.",
+            "description": "By name.",
             "items": {
               "type": "string"
             },
@@ -8458,6 +8529,10 @@
       "RoleBindingSpec": {
         "description": "The role that a role binding gives, and who has it.",
         "properties": {
+          "condition": {
+            "$ref": "#/components/schemas/Condition",
+            "description": "The binding gives its role only while this holds; absent when it always gives it."
+          },
           "principal": {
             "$ref": "#/components/schemas/Principal"
           },
@@ -8484,7 +8559,7 @@
         "description": "Whether a role binding gives its role now.",
         "properties": {
           "applies": {
-            "description": "Whether the binding gives its role now; absent where it was not computed.",
+            "description": "Whether the binding gives its role now; absent where it was not computed, as when only its condition decides, which is asked at each request.",
             "type": [
               "boolean",
               "null"
