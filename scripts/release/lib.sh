@@ -54,3 +54,49 @@ debian_setting() {
   esac || die "$1 in $file is not filled in or not valid: '$v'"
   echo "$v"
 }
+
+# static FILE: no program interpreter and no shared library needed.
+static() {
+  local headers
+  headers=$(LC_ALL=C readelf -ldW "$1") || return 1
+  ! grep -qE 'Requesting program interpreter|\(NEEDED\)' <<<"$headers"
+}
+
+# formula_program FILE: a static program for x86_64 Linux, as the image runs it.
+formula_program() {
+  local header
+  header=$(LC_ALL=C readelf -hW "$1") && static "$1" &&
+    grep -qE '^ *Class: +ELF64$' <<<"$header" && grep -qE '^ *Type: +EXEC ' <<<"$header" &&
+    grep -qE '^ *Machine: +Advanced Micro Devices X86-64$' <<<"$header" &&
+    grep -qE '^ *OS/ABI: +UNIX - (System V|GNU)$' <<<"$header"
+}
+
+# file_list JOB DIR: what the job JOB of the release workflow hands on, as "NAME=SHA256 NAME=SHA256".
+# DIR must hold exactly those files.
+file_list() {
+  local version names name sum list=
+  version=$(workspace_version) || return 1
+  case $1 in
+    binaries) names=("torngat_${version}_x86_64-linux-musl" torngatd) ;;
+    formulas) names=(torngat-formulas) ;;
+    image)
+      names=("torngat-platform_$version.raw")
+      if attach_host_image; then names+=("torngat_$version.raw"); fi ;;
+    *) die "no job of the release workflow hands on files as '$1'" ;;
+  esac
+  for name in "${names[@]}"; do
+    [ -f "$2/$name" ] && [ ! -L "$2/$name" ] || die "$2 must hold the file $name"
+    sum=$(sha256sum <"$2/$name") || return 1
+    list+=" $name=${sum%% *}"
+  done
+  (shopt -s nullglob dotglob; all=("$2"/*); [ ${#all[@]} = ${#names[@]} ]) ||
+    die "$2 must hold only: ${names[*]}"
+  echo "${list# }"
+}
+# give_files JOB DIR: that list as the step's output files, for take-files.sh in the jobs that take them.
+give_files() {
+  local list
+  list=$(file_list "$1" "$2") || return 1
+  echo "files=$list" >>"${GITHUB_OUTPUT:-/dev/stdout}"
+  echo "$1 hands on: $list" >&2
+}

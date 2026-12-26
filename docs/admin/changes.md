@@ -82,12 +82,12 @@ What else changes:
   that wait for their turn, at most 25 of one key, account or person in the line at once. One that waited 6 seconds is
   answered `503 UNAVAILABLE` with `Retry-After: 1`, and nothing was done.
 - When a node's membership ends, and at `torngatd member reset`, its directory is emptied too.
-- A platform extension can also have the formula program, `torngat-formulas.service`, as the user `torngat-formulas`,
-  which this host image makes too. It will check the conditions that customers write in custom limits; nothing uses it
-  yet, and the extension of a release does not have it yet. Where it is, it starts and stops with the controller program,
-  and a later host update's trial boot waits for it to run. `systemctl cat torngat-formulas` says whether a node has it.
-  After a change to an extension without it, the program that runs goes on until `systemctl stop torngat-formulas` or the
-  next reboot.
+- The platform extension of a release also has the formula program, `torngat-formulas.service`, as the user
+  `torngat-formulas`, which this host image makes too. It will check the conditions that customers write in custom
+  limits; nothing uses it yet. It starts and stops with the controller program, and a later host update's trial boot
+  waits for it to run. `systemctl cat torngat-formulas` says whether a node has it. An extension you build yourself
+  can be without it. After a change to one, the program that runs goes on until `systemctl stop torngat-formulas` or
+  the next reboot.
 - When a machine runs out of memory, the customers' program is the first of a controller's programs to be stopped and
   the controller program the last.
 - To go back to the previous version, move the two options back to `torngat-controller-serve.service`. Uploads that are not

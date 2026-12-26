@@ -2536,8 +2536,8 @@ socket's. It parses what customers write, so it has nothing: no key, no store, n
   of the four programs: a customer's formula can end it, and none may keep a good image from being marked good.
   One that ends it often enough still can: see docs/SECURITY-NOTES.md.
 - *An extension without it*: `image/build.sh --formulas PATH` puts it there with the licences of its modules, and the
-  build takes a static program only. Without the option there is neither program nor unit, and the build says so. **A
-  release has none yet**: its build has no Go.
+  build takes a static program only. Without the option there is neither program nor unit, and the build says so. A
+  release always has it: its workflow builds the program in a job of its own and stops without it (docs/RELEASING.md).
 - *What looks at it*: `image/test/formulas-unit.sh` runs it under its unit as root, in CI (workflow `formulas`), and
   `image/test/hardening.sh` looks at it on a node.
 

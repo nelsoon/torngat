@@ -13,12 +13,6 @@ repo=$(cd "$(dirname "$0")/../.." && pwd)
 out=$1
 version=$(workspace_version)
 musl=x86_64-unknown-linux-musl
-# static FILE: no program interpreter and no shared library needed.
-static() {
-  local headers
-  headers=$(LC_ALL=C readelf -ldW "$1") || return 1
-  ! grep -qE 'Requesting program interpreter|\(NEEDED\)' <<<"$headers"
-}
 cd "$repo"
 # AWS-LC (aws-lc-sys, the crypto of rustls) built from its source in Cargo.lock, never a system
 # install its build script would otherwise look for (OPENSSL_DIR, pkg-config): =0 turns that
@@ -36,3 +30,4 @@ static "$cli" || die "$cli is not a static executable"
 mkdir -p "$out"
 install -m 0755 target/release/torngatd "$out/torngatd"
 install -m 0755 "$cli" "$out/torngat_${version}_x86_64-linux-musl"
+give_files binaries "$out"
