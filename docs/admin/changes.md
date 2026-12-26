@@ -573,7 +573,10 @@ of its reads, lists, creates and changes:
   `journalctl -u torngat-controller-serve` for operators'.
 - The log grows by one line of about 300 bytes for each such request. One that only reads adds none. An image
   that is uploaded adds one line for each of its parts, 10,000 at most.
-- A `?` in `path=` stands for text that is not a name.
+- A create that names in its query what it makes has the path of that as `new=`. A `?` stands for text that is not a name.
+- **journald drops lines when a program logs too many**: by default more than 10,000 in 30 seconds, or a few times that on a
+  disk with much space. It says so: `journalctl -u systemd-journald | grep Suppressed`. If you must keep every line, raise
+  `LogRateLimitBurst=` for the unit in a drop-in.
 
 ## The log names the administrator key that changed a node
 

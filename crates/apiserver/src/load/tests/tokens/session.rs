@@ -329,6 +329,8 @@ async fn the_log_says_once_who_made_a_request_that_may_change_something() {
         format!("{NETWORKS}/{}", "a".repeat(97)),
         format!("{NETWORKS}/{bob}"),
     );
+    let (twice, slash) = (format!("{NETWORKS}/n%2531"), format!("{NETWORKS}/n%2F1"));
+    let dots = secret.replace('.', "%2E");
     let hidden = by_session("DELETE", &format!("{NETWORKS}/?"));
     let given = by_session("POST", super::super::grants::WEB);
     for (method, uri, text, body, status, want) in [
@@ -351,9 +353,28 @@ async fn the_log_says_once_who_made_a_request_that_may_change_something() {
             404,
             Some(by_session("DELETE", &n1)),
         ),
+        // The names are those that the handler reads, decoded once.
+        (
+            "DELETE",
+            "/v1/orgs/acme/projects/w%65b/networks/n%31",
+            &ann,
+            json!({}),
+            404,
+            Some(by_session("DELETE", &n1)),
+        ),
+        ("DELETE", &twice, &ann, json!({}), 400, Some(hidden.clone())),
+        ("DELETE", &slash, &ann, json!({}), 400, Some(hidden.clone())),
         ("DELETE", &odd, &ann, json!({}), 400, Some(hidden.clone())),
         ("DELETE", &long, &ann, json!({}), 400, Some(hidden.clone())),
-        ("DELETE", &secret, &ann, json!({}), 400, Some(hidden)),
+        (
+            "DELETE",
+            &secret,
+            &ann,
+            json!({}),
+            400,
+            Some(hidden.clone()),
+        ),
+        ("DELETE", &dots, &ann, json!({}), 400, Some(hidden)),
         (
             "DELETE",
             CURRENT,
@@ -372,10 +393,72 @@ async fn the_log_says_once_who_made_a_request_that_may_change_something() {
     }
     let (_set, lines) = crate::places::tests::logged("a request was allowed");
     let labels = json!({"labels": {"by": "key"}});
-    s.e.done("PATCH", PROVIDER, labels).await;
+    // Nor is the organization hidden so; a session is nobody's under a name that is not plain.
+    let odd = "/v1/orgs/ac%6De/identityProviders/idp";
+    s.e.done("PATCH", odd, labels).await;
     let by_key = format!("caller=test method=PATCH path={PROVIDER}");
     assert!(lines()[0].ends_with(&by_key), "{:?}", lines());
     s.end().await;
+}
+
+/// The line of a create has the name of what it makes, as the handler reads it from the query, and
+/// nothing else of the query; one that is not written as a name is not repeated.
+#[tokio::test]
+async fn the_log_says_what_a_create_makes() {
+    const VOLUMES: &str = "/v1/orgs/acme/projects/web/volumes";
+    let s = SignedIn::new().await;
+    s.e.grant(&org(), "admin", "ann").await;
+    let ann = s.signed("ann").await;
+    let retry = Uuid::nil();
+    for (path, query, new) in [
+        (NETWORKS, "?network_id=n%31".to_owned(), Some("n1")),
+        (NETWORKS, format!("?network_id={ann}"), Some("?")),
+        (NETWORKS, "?network_id=".to_owned(), Some("?")),
+        (NETWORKS, String::new(), None),
+        (
+            VOLUMES,
+            format!("?request_id={retry}&volume_id=v1"),
+            Some("v1"),
+        ),
+    ] {
+        let (_set, lines) = crate::places::tests::logged("a request was allowed");
+        let uri = format!("{path}{query}");
+        // The body is wrong: that it is allowed is all that the line says.
+        let (status, _, v) = s.send(request("POST", &uri, &ann, json!({"x": 1}))).await;
+        assert_eq!(status, 400, "{uri}: {v}");
+        let new = new.map_or_else(String::new, |name| format!(" new={path}/{name}"));
+        let want = format!("method=POST path={path}{new}");
+        assert!(lines()[0].ends_with(&want), "{:?}", lines());
+    }
+    // Sent twice, it is refused before the line.
+    let (_set, lines) = crate::places::tests::logged("a request was allowed");
+    let uri = format!("{NETWORKS}?network_id=n1&network_id=n2");
+    let (status, ..) = s.send(request("POST", &uri, &ann, json!({}))).await;
+    assert_eq!(status, 400);
+    assert!(lines().is_empty(), "{:?}", lines());
+    s.end().await;
+}
+
+/// Each create that takes the name of what it makes in the query has one such parameter, by which the
+/// log finds it (`auth::log_let_through`).
+#[test]
+fn a_create_names_what_it_makes_in_one_parameter() {
+    let table = crate::routes::table();
+    let ids = |query: &[&str]| {
+        let ids = query.iter().filter(|p| p.ends_with("_id"));
+        ids.filter(|p| **p != "request_id").count()
+    };
+    let logged = |r: &&crate::routes::Route| r.verb != crate::routes::Verb::Get;
+    let (mut with, routes) = (0, table.routes().iter().filter(logged));
+    for route in routes {
+        let n = ids(route.query);
+        with += n;
+        assert!(
+            n == 0 || (n == 1 && route.verb == crate::routes::Verb::Post),
+            "{route:?}"
+        );
+    }
+    assert!(with >= 15, "{with}");
 }
 
 /// The caller's own session as it is shown, without anything secret; a key has none.
