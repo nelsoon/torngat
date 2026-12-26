@@ -2176,6 +2176,9 @@ mod tests {
             ));
             let clearing = Clearing::new(d, &cfg, true, true);
             let e = wipe(&supervisor, &clearing).await.unwrap_err();
+            // The script ran: one that did not start is `unknown` too.
+            let ended = e.downcast_ref::<WipeFailed>().and_then(|w| w.status);
+            assert_eq!(ended, Some(i32::from(status)), "{e}");
             assert_eq!(wipe_reason(&*e), reason, "{status}: {e}");
             assert_eq!(clearing.reported(), report_of(4, Some(reason)), "{status}");
         }
