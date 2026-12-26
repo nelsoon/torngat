@@ -368,6 +368,33 @@ async fn a_recovery_ends_the_emergency_session() {
     m.s.end().await;
 }
 
+/// N7: there is one record of a session of the account at most: a new sign-in takes the last one's place,
+/// whose cookie is over, and no count of sessions has it. It ends itself as any session does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn there_is_never_more_than_one_emergency_session() {
+    let m = Emergency::new().await;
+    let (first, second) = (m.cookie().await, m.cookie().await);
+    assert_eq!(m.get(WHOAMI, &first).await.0, 401);
+    // The first one's end is not the second's.
+    let end = |cookie: &str| cooked("DELETE", CURRENT, cookie, json!(null));
+    assert_eq!(m.s.send(end(&first)).await.0, 401);
+    assert_eq!(m.get(WHOAMI, &second).await.0, 200);
+    let count = async || m.s.e.store.get(&at(COUNT_KEY)).await.unwrap().is_some();
+    assert_eq!(m.rows("iam/orgs/acme/sessions").await, 0);
+    assert!(!count().await);
+    let everywhere = m.rows("iam/orgs/acme/local").await;
+    assert_eq!(everywhere, 4, "the account, its session and two uses");
+    // Not at the place that a person's would have.
+    let (_, text) = second.split_once('=').unwrap();
+    assert!(m.s.e.store.get(&at(&key_of(text))).await.unwrap().is_none());
+
+    assert_eq!(m.s.send(end(&second)).await.0, 200);
+    assert_eq!(m.get(WHOAMI, &second).await.0, 401);
+    assert!(m.s.e.store.get(&at(SESSION_KEY)).await.unwrap().is_none());
+    assert!(!count().await);
+    m.s.end().await;
+}
+
 /// What others change in the organization while a passkey is checked does not stop the sign-in, whose
 /// challenge is used up; a change of the account or of its code does, and nothing is written.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
