@@ -291,8 +291,10 @@ async fn the_sign_in_s_pages_alone_ask() {
             let (status, _, v) = m.s.send(from(origin, page(uri, json!(null)))).await;
             assert_eq!(status, 403, "{uri} {origin:?}: {v}");
         }
-        let system = uri.replace("acme", "system");
-        assert_eq!(m.s.send(page(&system, json!(null))).await.0, 401);
+        for other in ["system", "%73ystem", "%61cme"] {
+            let uri = uri.replace("acme", other);
+            assert_eq!(m.s.send(page(&uri, json!(null))).await.0, 401, "{uri}");
+        }
         let mut local = page(uri, json!(null));
         local.extensions_mut().remove::<Listener>();
         assert_eq!(m.s.send(local).await.0, 401);

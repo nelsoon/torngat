@@ -403,7 +403,11 @@ pub async fn gate(
 ) -> Result<Response, ApiError> {
     let state = &gate.state;
     let admitted = admit(&gate, req.method(), req.extensions()).await?;
-    if admitted.route.is_some_and(|r| r.access == Access::Stranger) {
+    // A customer's organization is an unknown path on the operators' side, by the steps below.
+    let operators = gate.only == Some(Side::Platform);
+    if admitted.route.is_some_and(|r| r.access == Access::Stranger)
+        && !(operators && is_a_customer_s(&mut req).await)
+    {
         req.extensions_mut().remove::<ClientKey>();
         return emergency::let_in(&gate, admitted, req, next).await;
     }

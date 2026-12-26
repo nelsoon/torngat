@@ -88,12 +88,12 @@ pub(super) async fn let_in(
     read_params(req.uri(), gate.state.cluster)?;
     query::check(req.uri(), admitted.route.map_or(&[], |r| r.query))?;
     let network = req.extensions().get::<Listener>() == Some(&Listener::Network);
-    let elsewhere = |org: Name| {
+    // One whose name is written another way is of no side.
+    let ours = organization_in(req.uri().path()).is_some_and(|org| {
         let side = Side::of_organization(org.as_str());
-        gate.only.is_some_and(|only| only != side)
-    };
-    let here = network && !organization_in(req.uri().path()).is_some_and(elsewhere);
-    let tokens = gate.tokens.as_ref().filter(|_| here);
+        gate.only.is_none_or(|only| only == side)
+    });
+    let tokens = gate.tokens.as_ref().filter(|_| network && ours);
     let tokens = tokens.ok_or(ApiError::Unauthenticated)?;
     let web = tokens.web().ok_or(ApiError::Unauthenticated)?;
     if !web.is_sign_in(req.headers()) {
