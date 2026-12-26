@@ -68,11 +68,11 @@ tenancy.projects.delete: admin
 tenancy.constraints.get: viewer, editor, admin, auditor
 tenancy.constraints.update: admin
 tenancy.freezes.list: viewer, editor, admin, auditor
-iam.providers.list: admin, auditor
-iam.providers.create: admin
-iam.providers.get: admin, auditor
-iam.providers.update: admin
-iam.providers.delete: admin
+iam.identityProviders.list: admin, auditor
+iam.identityProviders.create: admin
+iam.identityProviders.get: admin, auditor
+iam.identityProviders.update: admin
+iam.identityProviders.delete: admin
 iam.roleBindings.list: admin, auditor
 iam.roleBindings.create: admin
 iam.roleBindings.get: admin, auditor

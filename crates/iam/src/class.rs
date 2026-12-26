@@ -33,9 +33,9 @@ impl Permission {
             | Self::PlatformBackupDownload
             | Self::PlatformNodesMakeController => Class::KeyOnly,
             Self::TenancyConstraintsUpdate
-            | Self::IamProvidersCreate
-            | Self::IamProvidersUpdate
-            | Self::IamProvidersDelete
+            | Self::IamIdentityProvidersCreate
+            | Self::IamIdentityProvidersUpdate
+            | Self::IamIdentityProvidersDelete
             | Self::IamDenyRulesCreate
             | Self::IamDenyRulesDelete
             | Self::IamTagKeysCreate
@@ -88,8 +88,8 @@ impl Permission {
             | Self::TenancyProjectsDelete
             | Self::TenancyConstraintsGet
             | Self::TenancyFreezesList
-            | Self::IamProvidersList
-            | Self::IamProvidersGet
+            | Self::IamIdentityProvidersList
+            | Self::IamIdentityProvidersGet
             | Self::IamRoleBindingsList
             | Self::IamRoleBindingsCreate
             | Self::IamRoleBindingsGet
@@ -216,11 +216,11 @@ tenancy.projects.delete: Open
 tenancy.constraints.get: Open
 tenancy.constraints.update: PredefinedOnly
 tenancy.freezes.list: Open
-iam.providers.list: Open
-iam.providers.create: PredefinedOnly
-iam.providers.get: Open
-iam.providers.update: PredefinedOnly
-iam.providers.delete: PredefinedOnly
+iam.identityProviders.list: Open
+iam.identityProviders.create: PredefinedOnly
+iam.identityProviders.get: Open
+iam.identityProviders.update: PredefinedOnly
+iam.identityProviders.delete: PredefinedOnly
 iam.roleBindings.list: Open
 iam.roleBindings.create: Open
 iam.roleBindings.get: Open

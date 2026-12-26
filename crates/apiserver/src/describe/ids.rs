@@ -47,15 +47,15 @@ pub(super) const SHARED: [(&str, &str); 57] = [
     ),
     (
         "PATCH /v1/orgs/{org}/identityProviders/{provider}",
-        "iam.providers.update",
+        "iam.identityProviders.update",
     ),
     (
         "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
-        "iam.providers.disable",
+        "iam.identityProviders.disable",
     ),
     (
         "POST /v1/orgs/{org}/identityProviders/{provider}:enable",
-        "iam.providers.enable",
+        "iam.identityProviders.enable",
     ),
     ("GET /v1/orgs/{org}", "tenancy.organizations.get"),
     ("GET /v1/orgs/{org}/catalog/images", "catalog.images.list"),

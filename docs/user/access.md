@@ -156,7 +156,7 @@ torngat deny-rule delete acme/no-prod-deletes
   `{"kind": "service_account", "owner": {"kind": "organization", "org": "acme"}, "account": "app"}`. An account that a rule is about cannot be deleted:
   delete the rule first. An exception for an account that was deleted since lets nobody through.
 - An exception for somebody of an identity provider that was deleted since lets nobody through. The rule still says `active`.
-- **A rule can hold back the emergency stop of an identity provider**, when it denies you every change or `iam.providers.update`.
+- **A rule can hold back the emergency stop of an identity provider**, when it denies you every change or `iam.identityProviders.update`.
   Delete the rule first, or ask the platform's operator, whose key no rule holds back.
 - **Who disables the identity provider that they signed in with locks themselves out**, and everybody else of it. Nothing asks
   you first. An `admin` of another provider, or the platform's operator with their key, enables it again.
@@ -167,7 +167,7 @@ torngat deny-rule delete acme/no-prod-deletes
 |---|---|
 | `active` | it counts |
 | `node_gone` | its project was deleted. It stops nobody, also in a new project of that name: delete it |
-| `unreadable` | what is stored is damaged. **Nobody in the organization can do anything until it is deleted**, but list and delete rules |
+| `unreadable` | what is stored is damaged, or names a permission that was renamed. **Nobody in the organization can do anything until it is deleted**, but list and delete rules |
 | `unknown` (in the API: not there) | what the project's state is cannot be read now: ask again |
 
 A request that is refused for such a damaged rule answers `503` with the reason `DENY_RULES_UNREADABLE`. An `admin` deletes the one that is

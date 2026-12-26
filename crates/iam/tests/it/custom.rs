@@ -387,6 +387,59 @@ fn a_stored_permission_this_version_does_not_know_is_passed_over_alone() {
     assert_eq!(told(&catalogue, &w.facts(&web)), []);
 }
 
+/// The permissions on an organization's identity providers had other names (`iam.providers.*`), and a
+/// role stored then keeps them as text: they give nothing, also not what they gave, do not stop its
+/// administrator from giving the role, and the rest of it and the organization's other roles go on.
+#[test]
+fn a_stored_role_with_the_earlier_names_of_the_providers_gives_none_of_them() {
+    let earlier =
+        ["list", "create", "get", "update", "delete"].map(|v| format!("iam.providers.{v}"));
+    let now: Vec<_> = (Permission::ALL.iter())
+        .filter(|p| p.name().starts_with("iam.identityProviders."))
+        .collect();
+    assert_eq!(now.len(), earlier.len());
+    let mut names: Vec<_> = earlier.iter().map(String::as_str).collect();
+    let only = record("only", ROLE + 1, &names).encode().unwrap().unwrap();
+    names.push(READ.name());
+    let ops = record("ops", ROLE, &names).encode().unwrap().unwrap();
+    let whole = record("whole", ROLE + 2, &[WRITE.name()]);
+    let whole = whole.encode().unwrap().unwrap();
+    let catalogue = read(&[("only", &only), ("ops", &ops), ("whole", &whole)]);
+
+    let acme = org("acme");
+    let mut w = world();
+    for (id, r, who) in [
+        (100, "ops", "ann"),
+        (101, "only", "bob"),
+        (102, "whole", "cat"),
+    ] {
+        let uid = ROLE + (id - 100);
+        let r = (r, RoleOwner::Organization, uid);
+        grant(&mut w, id, &acme, r, principal(CORP, who));
+    }
+    let [ann, bob, cat, dan] = ["ann", "bob", "cat", "dan"].map(of_acme);
+    for p in now {
+        for who in [&ann, &bob, &cat] {
+            assert!(!allows(&w, &catalogue, who, *p, &acme), "{p}");
+        }
+    }
+    for (name, holds) in [("ops", vec![READ]), ("only", vec![])] {
+        let r = catalogue.find(&role(name), Some(RoleOwner::Organization));
+        let r = r.unwrap();
+        assert_eq!(r.permissions, holds.into_iter().collect());
+        assert_eq!(r.custom.as_ref().unwrap().inactive, BTreeSet::new());
+    }
+    w.grant(110, &acme, "admin", principal(CORP, "dan"));
+    let owner = Some(RoleOwner::Organization);
+    let (facts, ops) = (w.facts(&acme), role("ops"));
+    let give = |who| may_give_role(&catalogue, &facts, who, &ops, owner, scope(&acme)).unwrap();
+    assert_eq!(give(&dan), Give::Yes);
+    assert_eq!(give(&bob), Give::NotHeld(Some(READ)));
+    assert!(allows(&w, &catalogue, &ann, READ, &acme));
+    assert!(allows(&w, &catalogue, &cat, WRITE, &acme));
+    assert_eq!(told(&catalogue, &w.facts(&acme)), []);
+}
+
 /// X7: whatever is wrong with a stored role, its grants give nothing and say why, and every other
 /// role and grant goes on.
 #[test]

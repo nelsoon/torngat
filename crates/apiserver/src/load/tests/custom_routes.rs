@@ -333,7 +333,14 @@ async fn a_custom_role_is_made_only_of_what_one_may_hold() {
         body
     };
     for (body, why) in [
-        (of(&["iam.providers.update"]), "iam.providers.update"),
+        (
+            of(&["iam.identityProviders.update"]),
+            "iam.identityProviders.update",
+        ),
+        (
+            of(&["iam.providers.get"]),
+            "permissions[0]: there is no such permission",
+        ),
         (
             of(&["platform.backup.download"]),
             "platform.backup.download",

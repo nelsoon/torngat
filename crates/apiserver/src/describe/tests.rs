@@ -868,8 +868,8 @@ GET /v1/platform/placement/volumes platform.placement.listVolumes
 GET /v1/roles iam.predefinedRoles.list
 GET /v1/roles/{role} iam.predefinedRoles.get
 GET /v1/version version.get
-POST /v1/orgs/{org}/identityProviders/{provider}:disable iam.providers.disable
-POST /v1/orgs/{org}/identityProviders/{provider}:enable iam.providers.enable
+POST /v1/orgs/{org}/identityProviders/{provider}:disable iam.identityProviders.disable
+POST /v1/orgs/{org}/identityProviders/{provider}:enable iam.identityProviders.enable
 POST /v1/orgs/{org}/projects/{project}/images/{image}/upload:finish compute.images.finishUpload
 POST /v1/orgs/{org}/projects/{project}/roleBindings iam.projectRoleBindings.create
 POST /v1/orgs/{org}/projects/{project}/tagBindings iam.projectTagBindings.create

@@ -112,6 +112,29 @@ What else changes:
   the controllers must let that out; nothing new comes in.
 - Update every controller before you tell people: one of an earlier release refuses a sign-in with `401`.
 
+## The permissions on identity providers have other names (breaking)
+
+`iam.providers.list`, `get`, `create`, `update` and `delete` are now `iam.identityProviders.list`, `get`, `create`,
+`update` and `delete`, as the path says. An earlier name is refused in a request, and nothing that is stored is changed.
+
+- **Before the update, look for deny rules with an earlier name**, in every organization: `torngat deny-rule list --org ORG`,
+  then `torngat deny-rule show ORG/NAME`. After the update such a rule cannot be read, and **nobody in that organization can
+  do anything until it is deleted** (`503`, `DENY_RULES_UNREADABLE`), but list and delete rules. So before the update:
+  1. Make a second rule under another name, for the same people and place, with all the other permissions of the old one.
+  2. To go on refusing the create, update and delete of identity providers, give that rule `--changes` too. It stops **every**
+     change there, not only those of identity providers.
+  3. **A denial of `list` or `get` of the identity providers cannot be kept across the update**: no other rule says it. Until
+     step 5, people whose role allows it can read them.
+  4. Delete the old rule.
+  5. After all controllers are updated, make the rule with the new names, and delete the second one.
+
+  A rule that names none of the five permissions is not affected.
+- **An organization's own role with an earlier name** goes on without that permission: only `iam.providers.list` and
+  `iam.providers.get` could be in one. The role no longer shows it. After the update, add the new name to it:
+  `torngat role update ORG/ROLE --add iam.identityProviders.list,iam.identityProviders.get`.
+- The predefined roles hold the new names, so nothing changes for who has them.
+- In the API's description the `operationId` of these calls has the new name too. A client made from it is made again.
+
 ## The operators' API has its own port, name and certificate (breaking)
 
 **Update all controllers together, and `torngat` on every machine that uses it, at the same time.** Do not update one

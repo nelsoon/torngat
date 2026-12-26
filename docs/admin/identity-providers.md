@@ -165,7 +165,7 @@ fetched again as long as the provider lists it.
   sign in with this provider. More than 120 seconds after the controller's time is refused: if your time of now is, the
   controller's clock is behind. In an emergency, disable the provider first: no clock holds that back. `date -d` is that of Linux (GNU): elsewhere, write the time yourself, in UTC, as
   `2026-12-22T10:01:00Z`. A time earlier than the one there takes that sign-out back: the command does it, and says so.
-- Disabling never has to wait. A deny rule of the organization that denies all changes, or `iam.providers.update`, does refuse it to
+- Disabling never has to wait. A deny rule of the organization that denies all changes, or `iam.identityProviders.update`, does refuse it to
   the organization's own `admin` (`403`, with the rule's name), and a damaged rule does too (`503`). An administrator's key is held
   back by no rule. What makes the keys be fetched again (`enable`, `--new-keys`, another `--provider-ca`,
   `--no-provider-ca`) can be done once a minute for each provider, and an organization can record or delete one provider

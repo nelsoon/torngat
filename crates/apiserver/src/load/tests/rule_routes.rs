@@ -474,7 +474,7 @@ async fn a_deny_rule_holds_back_the_stop_of_a_provider() {
     e.key_gets(("POST", &new("freeze"), everyone(&org())), 200)
         .await;
     let v = e.gets(e.user("ada"), stop.clone(), 403).await;
-    let denied = denied_by("iam.providers.update", "orgs/acme", &["freeze"]);
+    let denied = denied_by("iam.identityProviders.update", "orgs/acme", &["freeze"]);
     assert_eq!(v["error"]["details"], denied);
     e.put_rule("freeze", b"x".to_vec()).await;
     e.gets(e.user("ada"), stop.clone(), 503).await;

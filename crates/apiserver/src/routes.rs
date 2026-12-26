@@ -1742,38 +1742,38 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Get,
         IDENTITY_PROVIDERS,
         Reads,
-        organization(IamProvidersList),
+        organization(IamIdentityProvidersList),
         identity_providers::list_identity_providers,
     )
     .add(
         Post,
         IDENTITY_PROVIDERS,
         Writes,
-        organization(IamProvidersCreate),
+        organization(IamIdentityProvidersCreate),
         identity_providers::create_identity_provider,
     )
     .add(
         Get,
         IDENTITY_PROVIDER,
         Reads,
-        organization(IamProvidersGet),
+        organization(IamIdentityProvidersGet),
         identity_providers::get_identity_provider,
     )
     .add(
         Patch,
         IDENTITY_PROVIDER,
         Writes,
-        organization(IamProvidersUpdate),
+        organization(IamIdentityProvidersUpdate),
         identity_providers::update_identity_provider,
     )
     .add_methods(
         Post,
         IDENTITY_PROVIDER,
         Writes,
-        organization(IamProvidersUpdate)
+        organization(IamIdentityProvidersUpdate)
             .with_methods(&[
-                (identity_providers::DISABLE, IamProvidersUpdate),
-                (identity_providers::ENABLE, IamProvidersUpdate),
+                (identity_providers::DISABLE, IamIdentityProvidersUpdate),
+                (identity_providers::ENABLE, IamIdentityProvidersUpdate),
             ])
             .with_past_a_freeze(&[identity_providers::DISABLE]),
         custom(
@@ -1789,7 +1789,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Delete,
         IDENTITY_PROVIDER,
         Writes,
-        organization(IamProvidersDelete),
+        organization(IamIdentityProvidersDelete),
         identity_providers::delete_identity_provider,
     )
     .add(
@@ -3145,9 +3145,9 @@ mod tests {
             Err(ApiError::NotFound(format!("start {x}")))
         }
         const PATH: &str = "/v1/orgs/{org}/identityProviders/{provider}";
-        const STOP: Permission = Permission::IamProvidersDelete;
-        const START: Permission = Permission::IamProvidersUpdate;
-        let access = Access::organization(Permission::IamProvidersGet)
+        const STOP: Permission = Permission::IamIdentityProvidersDelete;
+        const START: Permission = Permission::IamIdentityProvidersUpdate;
+        let access = Access::organization(Permission::IamIdentityProvidersGet)
             .with_methods(&[(":start", START), (":stop", STOP)]);
         let r = no_routes().add_methods(
             Verb::Post,
@@ -3340,14 +3340,14 @@ PATCH /v1/platform/freezes/{id} platform.freezes.update
 POST /v1/platform/freezes/{id} platform.freezes.lift
 POST /v1/platform/freezes/{id}:lift platform.freezes.lift
 GET /v1/orgs/{org}/freezes tenancy.freezes.list
-GET /v1/orgs/{org}/identityProviders iam.providers.list
-POST /v1/orgs/{org}/identityProviders iam.providers.create
-GET /v1/orgs/{org}/identityProviders/{provider} iam.providers.get
-PATCH /v1/orgs/{org}/identityProviders/{provider} iam.providers.update
-POST /v1/orgs/{org}/identityProviders/{provider} iam.providers.update
-POST /v1/orgs/{org}/identityProviders/{provider}:disable iam.providers.update
-POST /v1/orgs/{org}/identityProviders/{provider}:enable iam.providers.update
-DELETE /v1/orgs/{org}/identityProviders/{provider} iam.providers.delete
+GET /v1/orgs/{org}/identityProviders iam.identityProviders.list
+POST /v1/orgs/{org}/identityProviders iam.identityProviders.create
+GET /v1/orgs/{org}/identityProviders/{provider} iam.identityProviders.get
+PATCH /v1/orgs/{org}/identityProviders/{provider} iam.identityProviders.update
+POST /v1/orgs/{org}/identityProviders/{provider} iam.identityProviders.update
+POST /v1/orgs/{org}/identityProviders/{provider}:disable iam.identityProviders.update
+POST /v1/orgs/{org}/identityProviders/{provider}:enable iam.identityProviders.update
+DELETE /v1/orgs/{org}/identityProviders/{provider} iam.identityProviders.delete
 GET /v1/orgs/{org}/constraints tenancy.constraints.get
 PUT /v1/orgs/{org}/constraints tenancy.constraints.update
 GET /v1/orgs/{org}/policy iam.policy.get

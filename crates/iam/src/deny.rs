@@ -312,11 +312,11 @@ tenancy.projects.delete: changes
 tenancy.constraints.get: deniable
 tenancy.constraints.update: changes
 tenancy.freezes.list: never denied
-iam.providers.list: deniable
-iam.providers.create: changes
-iam.providers.get: deniable
-iam.providers.update: changes
-iam.providers.delete: changes
+iam.identityProviders.list: deniable
+iam.identityProviders.create: changes
+iam.identityProviders.get: deniable
+iam.identityProviders.update: changes
+iam.identityProviders.delete: changes
 iam.roleBindings.list: deniable
 iam.roleBindings.create: changes
 iam.roleBindings.get: deniable
