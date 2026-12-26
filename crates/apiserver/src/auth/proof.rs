@@ -284,7 +284,7 @@ impl Authorized {
     /// name, everybody who belongs there reads it, and so whoever may change it
     /// (`each_changed_object_has_a_permission_to_read_it`).
     pub(crate) async fn may_read(&self) -> Result<bool, ApiError> {
-        let (Some(asked), On::Node(on)) = &self.proof.asked else {
+        let (Some(asked), On::Node(on) | On::PastAFreeze(on)) = &self.proof.asked else {
             return Ok(false);
         };
         let Some((kind, _)) = asked.name().rsplit_once('.') else {
@@ -297,6 +297,16 @@ impl Authorized {
             Ok(()) => Ok(true),
             Err(ApiError::PermissionDenied { .. }) => Ok(false),
             Err(e) => Err(e),
+        }
+    }
+
+    /// On a route that a freeze lets through ([`On::PastAFreeze`]), for a body that asks for another
+    /// change than the one it does so for: refused under a freeze, as on any other route. It is part of
+    /// the proof ([`Authorized::also`]): a freeze that comes before the write refuses it too.
+    pub(crate) async fn unless_frozen(&self) -> Result<(), ApiError> {
+        match &self.proof.asked {
+            (Some(asked), On::PastAFreeze(on)) => self.also_now(*asked, on).await,
+            _ => Ok(()),
         }
     }
 

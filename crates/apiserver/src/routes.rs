@@ -234,7 +234,8 @@ pub struct Needs {
     pub methods: &'static [(&'static str, Permission)],
     /// The suffixes of those `methods` that go through on what the operator froze (#552), though a
     /// freeze refuses their permission, and `""` for the route without a method: they only read, or
-    /// only take access away (`what_passes_a_freeze_known_answer`).
+    /// only take access away (`what_passes_a_freeze_known_answer`). Where that depends on the body, the
+    /// handler asks the freeze about the rest ([`crate::auth::Authorized::unless_frozen`]).
     pub past_a_freeze: &'static [&'static str],
 }
 
@@ -2062,7 +2063,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Patch,
         ACCOUNT,
         Writes,
-        organization(IamServiceAccountsUpdate),
+        organization(IamServiceAccountsUpdate).with_past_a_freeze(&[""]),
         service_accounts::update_service_account,
     )
     .add(
@@ -2723,12 +2724,15 @@ mod tests {
     /// What goes through on what the operator froze (#552) against the class of its permission, and
     /// every change that goes through, written out. One added is something that a frozen customer
     /// can do from then on, so it is the owner's decision. The rule (Q754): only what takes access
-    /// away and nothing else, but for the taking away of a role. Every read goes through.
+    /// away and nothing else, but for the taking away of a role. Every read goes through. The change of
+    /// a service account goes through here, and its handler asks the freeze about all of it but the
+    /// turning off (`a_frozen_customer_can_still_turn_an_account_off`).
     #[test]
     fn what_passes_a_freeze_known_answer() {
-        const KNOWN: [&str; 3] = [
+        const KNOWN: [&str; 4] = [
             "GET /v1/orgs/{org}/projects/{project}/images/{image}/upload",
             "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
+            "PATCH /v1/orgs/{org}/serviceAccounts/{account}",
             "DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}",
         ];
         // Of no permission, so no class says it: the gate looks for no freeze there, and each of them

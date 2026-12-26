@@ -19,16 +19,16 @@ pub const MAX_CHANGES: usize = 16;
 /// What a freeze that stops does while it refuses deletes.
 pub const ENFORCED: [&str; 3] = [
     "nodes are told to stop its instances, and none starts",
-    "changes and deletes are refused; an identity provider can still be disabled, and a key of a \
-     service account removed",
+    "changes and deletes are refused; an identity provider and a service account can still be \
+     disabled, and a key of a service account removed",
     "an instance that was being deleted stays until the freeze is lifted or allows deletes",
 ];
 
 /// What a freeze that stops does while it allows deletes.
 pub const ENFORCED_BUT_DELETES: [&str; 3] = [
     ENFORCED[0],
-    "changes are refused; an identity provider can still be disabled, and a key of a \
-     service account removed",
+    "changes are refused; an identity provider and a service account can still be \
+     disabled, and a key of a service account removed",
     "what is in it can be deleted, with its disks, unless another freeze on it refuses; what is \
      frozen itself cannot",
 ];

@@ -679,7 +679,7 @@ async fn a_change_that_leaves_disabled_out_enables_no_account() {
 
 /// Q754: an administrator of a frozen organization, and an administrator's key, take a key from an
 /// account at each level, also by a request that was let in before the freeze, and change nothing else
-/// of an account: they add no key, make, change or delete no account.
+/// of an account but turning it off (the next test): they add no key, make or delete no account.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_frozen_customer_can_still_remove_an_account_s_key() {
     let e = Env::new().await;
@@ -706,7 +706,7 @@ async fn a_frozen_customer_can_still_remove_an_account_s_key() {
         let before = e.store.export().await.unwrap();
         for (method, uri, body) in [
             ("POST", keys.clone(), key("new", 20 + n)),
-            ("PATCH", account.clone(), is_disabled(true)),
+            ("PATCH", account.clone(), is_disabled(false)),
             ("DELETE", account.clone(), json!({})),
             ("POST", format!("{ALL}?service_account_id=new"), json!({})),
         ] {
@@ -722,6 +722,103 @@ async fn a_frozen_customer_can_still_remove_an_account_s_key() {
         assert!(e.accounts().await["app"].keys.is_empty(), "{level}");
         e.lift(&freeze).await;
         e.done("DELETE", &account, json!({})).await;
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// Q754: under a freeze an account is turned off, at each level and by whoever may, also by a request
+/// let in before the freeze and with the account sent back as it was read. It is not turned on again,
+/// also not by a request let in before, and what turns it off and asks for anything else is refused
+/// for the freeze, as every other change is. Who may not change an account is told that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_frozen_customer_can_still_turn_an_account_off() {
+    const APP: &str = "/v1/orgs/acme/serviceAccounts/app";
+    const RECORD: &str = "iam/orgs/acme/serviceaccounts/app";
+    let e = Env::new().await;
+    e.grant(&org(), "admin", "ann").await;
+    e.grant(&org(), "editor", "eddy").await;
+    e.new_account("app").await;
+    e.new_key("app", "ci", 1).await;
+    let disabled = async || {
+        e.keys_follow_their_accounts().await;
+        e.accounts().await["app"].disabled
+    };
+    // The account as it is read, to be sent back with `disabled` so.
+    let read_with = async |off: bool| {
+        let mut read = e.done("GET", APP, json!(null)).await;
+        read["spec"]["disabled"] = json!(off);
+        read
+    };
+    let on = async || {
+        let etag = &read_with(false).await["metadata"]["etag"];
+        json!({"etag": etag, "spec": {"disabled": false}})
+    };
+    for level in LEVELS {
+        let mut freeze = String::new();
+        let frozen = async || freeze = e.freeze_to(&org(), level).await;
+        let off = ("PATCH", APP, is_disabled(true), RECORD);
+        let (status, body) = e.call_then(e.user("ann"), off, frozen).await;
+        assert_eq!(status, StatusCode::OK, "{level}: {body}");
+        assert!(disabled().await, "{level}");
+        e.lift(&freeze).await;
+
+        let let_in = ("PATCH", APP, on().await, RECORD);
+        let frozen = async || freeze = e.freeze_to(&org(), level).await;
+        let (status, body) = e.call_then(e.user("ann"), let_in, frozen).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{level}: {body}");
+        assert!(body.contains("FROZEN"), "{level}: {body}");
+        assert!(disabled().await, "{level}");
+
+        let before = e.store.export().await.unwrap();
+        for asked in [
+            on().await,
+            read_with(false).await,
+            is_disabled(false),
+            json!({}),
+            json!({"spec": {}}),
+            json!({"spec": {"disabled": null}}),
+            json!({"spec": {"disabled": "true"}}),
+            json!({"spec": {"disabled": true, "roles": []}}),
+            json!({"spec": {"disabled": true}, "labels": {"a": "1"}}),
+            json!({"spec": {"disabled": true}, "labels": null}),
+            json!({"spec": {"disabled": true}, "uid": Uuid::nil()}),
+            json!({"spec": {"disabled": true}, "name": "other"}),
+            json!([]),
+        ] {
+            let by_ann = e.call(e.user("ann"), "PATCH", APP, asked.clone()).await;
+            let by_key = e.call(Roles::default(), "PATCH", APP, asked.clone()).await;
+            for (status, _, body) in [by_ann, by_key] {
+                assert_eq!(status, StatusCode::FORBIDDEN, "{level} {asked}: {body}");
+                assert!(body.contains("FROZEN"), "{level} {asked}: {body}");
+            }
+        }
+        let (status, _, body) = e
+            .call(e.user("eddy"), "PATCH", APP, is_disabled(true))
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{level}: {body}");
+        assert!(!body.contains("FROZEN"), "{level}: {body}");
+        // It is off already: nothing is written.
+        for asked in [is_disabled(true), read_with(true).await] {
+            let by_ann = e.call(e.user("ann"), "PATCH", APP, asked.clone()).await;
+            assert_eq!(by_ann.0, StatusCode::OK, "{level}: {}", by_ann.2);
+            e.done("PATCH", APP, asked).await;
+        }
+        assert_eq!(e.store.export().await.unwrap(), before, "{level}");
+        e.lift(&freeze).await;
+
+        // Asked under the freeze, with the etag that it was read with and not with an older one.
+        let stale = json!({"etag": on().await["etag"], "spec": {"disabled": true}});
+        e.done("PATCH", APP, on().await).await;
+        let freeze = e.freeze_to(&org(), level).await;
+        let (status, _, body) = e.call(e.user("ann"), "PATCH", APP, stale).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{level}: {body}");
+        assert!(!disabled().await, "{level}");
+        let read = read_with(true).await;
+        let (status, _, body) = e.call(e.user("ann"), "PATCH", APP, read).await;
+        assert_eq!(status, StatusCode::OK, "{level}: {body}");
+        assert!(disabled().await, "{level}");
+        e.lift(&freeze).await;
+        e.done("PATCH", APP, on().await).await;
     }
     e.store.shutdown().await.unwrap();
 }
