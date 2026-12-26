@@ -1734,9 +1734,10 @@ fn the_default_timings_keep_their_constraints() {
 /// Code review B1 (10c round 2): the forced controller started again. Raft's metrics hold no
 /// membership until its replica has started, so whether it is the only voter is decided from the
 /// membership its replica loaded: its first round is waited for before anything is served. Its
-/// old voter takes the call's connection and answers nothing until the test closes it, so the
-/// first round lasts as long as the test wants (#139: it ended by itself after a second); `lineage`
-/// runs as soon as the store has opened, several times over (not a timing that happens to work).
+/// old voter takes the call's connection and answers nothing until the test closes it, a second
+/// later: well within the dialer's `HANDSHAKE_TIMEOUT`, which would end the round too (#139: it
+/// ended after a second, as the test looked). `lineage` runs as soon as the store has opened,
+/// several times over (not a timing that happens to work).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_forced_controller_started_again_holds_back_its_start_for_its_first_round() {
     let ca = Arc::new(Ca::generate().unwrap());
@@ -1777,8 +1778,13 @@ async fn a_forced_controller_started_again_holds_back_its_start_for_its_first_ro
             timing,
             first,
         ));
-        let called = tokio::time::timeout(soon, silent.accept()).await;
-        let (called, _) = called.expect("the old voter is called").unwrap();
+        let (called, _) = tokio::select! {
+            biased;
+            _ = &mut first_done => panic!("the start was not held back for the first call"),
+            c = tokio::time::timeout(soon, silent.accept()) => {
+                c.expect("the old voter is called").unwrap()
+            }
+        };
         assert!(
             tokio::time::timeout(Duration::from_secs(1), &mut first_done)
                 .await
