@@ -1,8 +1,8 @@
 [Unit]
-# What clients and nodes reach of a controller, in a process of its own (#144 S2-6e). Started and
+# What nodes and operators reach of a controller, in a process of its own (#144 S2-6e). Started and
 # stopped by systemd with the controller program (its unit's Wants= starts this one, PartOf= below
 # stops and restarts it): no [Install] section, nothing enables it, and the agent never names it.
-Description=Torngat serving program (API, control and join endpoints)
+Description=Torngat serving program (operators' API, control and join endpoints)
 Documentation=https://github.com/nelsoon/torngat
 # After=: started after the controller program, so stopped before it; its writes in progress end
 # there. No Requires= or BindsTo= on it (N11): this program never starts the controller program.
@@ -17,8 +17,8 @@ StartLimitIntervalSec=0
 # controller program's, whose directory it cannot open.
 User=torngat-serving
 Group=torngat-serving
-# Its directory, its own: the keys and certificates of the customers' API, of the operators' API and
-# of the control and join endpoints (tls/), and image uploads (uploads/).
+# Its directory, its own: the keys and certificates of the operators' API and of the control and join
+# endpoints (tls/), and the platform's image uploads (uploads/).
 StateDirectory=torngat-controller-serve
 StateDirectoryMode=0700
 # The liveness stream's socket directory (#144 S2-8b): made by a root step (+: as root, outside the
@@ -36,14 +36,14 @@ RestartSec=2s
 # It closes its listeners and ends within 5 s. This and the controller program's own stop are
 # waited for by the agent within its limit (the_stop_fits_in_the_units_stop_timeout).
 TimeoutStopSec=8s
-# No OOMScoreAdjust= while customers' requests are held here (#571): kept for longer, it would cost
-# instances or the agent when the machine is short of memory.
+# Killed after the customers' program and the instances when the machine is short of memory, before the
+# controller program: nodes and operators need it, and no customer's request is held here (#571).
+OOMScoreAdjust=-500
 CPUWeight=200
-# It holds the private keys of its three server certificates.
+# It holds the private keys of its two server certificates.
 LimitCORE=0
 # Open files (soft and hard): the bounds on TLS handshakes in progress (1024 control + 256 join +
-# 256 on each of the API's four listeners, two for customers and two for operators) and on open API
-# connections (1024 on each), so that silent connections cannot use up the descriptors the rest
+# 256 on each of the operators' API's two listeners) and on open API connections (1024 on each), so that silent connections cannot use up the descriptors the rest
 # needs.
 LimitNOFILE=65536
 MemorySwapMax=0

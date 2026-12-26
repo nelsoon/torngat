@@ -1352,7 +1352,7 @@ async fn a_handle_without_operations_refuses_the_server_certificate() {
     let seam = Seam::serving(store.clone(), None);
     for role in [
         torngat_pki::ServerRole::Controller,
-        torngat_pki::ServerRole::Api,
+        torngat_pki::ServerRole::Platform,
     ] {
         match seam.server_certificate(role, b"csr".to_vec()).await {
             Err(OpError::Unimplemented(m)) => {

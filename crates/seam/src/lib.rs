@@ -142,10 +142,10 @@ pub enum Caller {
     /// The scheduling program (`torngatd schedule`, user `torngat-scheduling`; #144 S2-4): the
     /// leader's passes over resources.
     Scheduling,
-    /// The customers' API (#571): a program of its own later, until then the serving program's
-    /// work. The customers' program connects as it and asks nothing yet.
+    /// The customers' API (`torngatd tenant`, user `torngat-tenant`; #571).
     Tenant,
-    /// The operators' API (#571): as [`Caller::Tenant`], but nothing connects as it yet.
+    /// The operators' API (#571): a program of its own later, until then the serving program's
+    /// work. Nothing connects as it yet.
     Platform,
 }
 
@@ -189,15 +189,11 @@ impl Caller {
     }
 
     /// The server certificates it may ask for ([`Seam::server_certificate`]): those of the
-    /// listeners its program has. The serving program has the node-facing endpoints and, until each
-    /// API has a program, the listeners of both sides of the API (#571).
+    /// listeners its program has. The serving program has the node-facing endpoints and, until the
+    /// operators' API has a program, its listeners (#571).
     pub fn server_roles(self) -> &'static [ServerRole] {
         match self {
-            Caller::Serving => &[
-                ServerRole::Controller,
-                ServerRole::Api,
-                ServerRole::Platform,
-            ],
+            Caller::Serving => &[ServerRole::Controller, ServerRole::Platform],
             Caller::Scheduling => &[],
             Caller::Tenant => &[ServerRole::Api],
             Caller::Platform => &[ServerRole::Platform],

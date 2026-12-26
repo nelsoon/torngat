@@ -193,8 +193,9 @@ const SIDES: &[(&str, &[Side])] = &[
     // The daemon by file (start-up, the controllers' meeting, the offline commands' controller
     // half, recovery, the backup), so that a new file there fails until it is given a side.
     ("crates/torngatd/src/backup.rs", &[Controller]),
-    // The server certificates (#144 Q364 c): the serving program's, which asks
-    // `Server.Certificate` on its handle (and `run_void`'s, on the function itself).
+    // The server certificates (#144 Q364 c): the serving program's and, since #571, the customers'
+    // program's, each of which asks `Server.Certificate` on its handle (and `run_void`'s, on the
+    // function itself).
     ("crates/torngatd/src/certs.rs", &[Serving]),
     ("crates/torngatd/src/main.rs", &[Controller]),
     ("crates/torngatd/src/meeting.rs", &[Controller]),
@@ -2794,9 +2795,42 @@ fn reached_from(files: &[File], path: &str) -> BTreeMap<(usize, usize), (usize, 
 }
 
 /// The words of a listener, TCP or an upload in what the customers' program runs: (file, function,
-/// words). Its uploads' directory and the local socket on which it gives them to the serving program;
-/// no TCP and no HTTP server of its own.
+/// words). The customers' API's listeners, its uploads' directory and the local socket on which it
+/// gives them to the serving program.
 const CUSTOMERS_PROGRAM_NAMES: &[(&str, &str, &[&str])] = &[
+    // Not run: a method `open`, found by its name for the opening of a file.
+    ("crates/agent/src/lib.rs", "dial", &["TcpStream"]),
+    // The API's two listeners: opened with the controller's TLS, served by the API server's router.
+    ("crates/apiserver/src/error.rs", "into_response", &["axum"]),
+    ("crates/apiserver/src/lib.rs", "serve", &["axum", "hyper"]),
+    ("crates/apiserver/src/lib.rs", "serve_app", &["TcpStream"]),
+    (
+        "crates/apiserver/src/lib.rs",
+        "serve_tls_until",
+        &["TcpStream"],
+    ),
+    (
+        "crates/controller/src/tls.rs",
+        "api_incoming",
+        &["TcpListener", "TcpStream"],
+    ),
+    ("crates/controller/src/tls.rs", "handshake", &["TcpStream"]),
+    (
+        "crates/controller/src/tls.rs",
+        "incoming_diverted",
+        &["TcpListener", "TcpStream"],
+    ),
+    (
+        "crates/controller/src/tls.rs",
+        "listen",
+        &["TcpListener", "TcpSocket", "bind"],
+    ),
+    ("crates/controller/src/tls.rs", "offer", &["TcpStream"]),
+    (
+        "crates/controller/src/tls.rs",
+        "queued",
+        &["TcpListener", "TcpStream"],
+    ),
     // The clean-up of its uploads.
     ("crates/controller/src/uploads.rs", "clean_up", &["Uploads"]),
     (
@@ -2829,25 +2863,107 @@ const CUSTOMERS_PROGRAM_NAMES: &[(&str, &str, &[&str])] = &[
     ),
 ];
 
-/// #571: the customers' program has no TCP and no HTTP listener, until the customers' API moves into
-/// it. Its own file names none and no upload; in the functions it runs ([`reached_from`]) the words
-/// are exactly [`CUSTOMERS_PROGRAM_NAMES`]: its uploads and the local socket it gives them on. Not
-/// seen: a method of a type the calling file never names, a call through a `pub use` (such as
-/// `torngat_controller::serve_join`), and tonic's own `serve(addr)`, which names no listener. What a
-/// running one listens on is seen on a node (`image/test/hardening.sh`).
+/// Every function that names a link, an endpoint or another caller among those that [`reached_from`]
+/// takes for ones the customers' program may run, and why it gives that program none of them.
+const NAMED_AND_NOT_GIVEN: &[(&str, &str, &[&str])] = &[
+    // Not run: `Controller::new`, found for `Stop::new` in the same file, and what that one calls.
+    ("crates/controller/src/lib.rs", "new", &["links"]),
+    (
+        "crates/controller/src/serving.rs",
+        "new",
+        &["Links", "Liveness", "links"],
+    ),
+    // Not run: the two handles on the store itself, which only the controller program has.
+    ("crates/seam/src/lib.rs", "scheduling", &["Scheduling"]),
+    ("crates/seam/src/lib.rs", "serving", &["Serving"]),
+    // What each caller has, by the caller: this program connects as `Caller::Tenant`.
+    ("crates/seam/src/bounds.rs", "of", CALLERS),
+    ("crates/seam/src/lib.rs", "reads", CALLERS),
+    ("crates/seam/src/server/mod.rs", "calls", CALLERS),
+];
+
+/// The callers but the customers' that are named in what the program's file reaches.
+const CALLERS: &[&str] = &["Platform", "Scheduling", "Serving"];
+
+/// The words of `t` that name what the nodes' side of the serving program has: the links to nodes and
+/// when they were heard, their index, the control and the join endpoint, the boot proofs' relay, the
+/// liveness stream, what that program says of itself, and another caller than the customers'.
+fn names_a_link_or_an_endpoint(t: &[Tok]) -> BTreeSet<&str> {
+    const WORDS: &[&str] = &[
+        "Links",
+        "links",
+        "Liveness",
+        "NodeIndex",
+        "node_index",
+        "serve_join",
+        "JoinService",
+        "JoinPass",
+        "ControlService",
+        "ControlServiceServer",
+        "BootRelay",
+        "HeardThrough",
+        "bind_heard",
+        "bind_consoles",
+        "show_scheduler",
+        "report_serving",
+    ];
+    let words = t.iter().filter_map(|x| match x {
+        Tok::Ident(w) => Some(w.as_str()),
+        _ => None,
+    });
+    let mut out: BTreeSet<_> = words.filter(|w| WORDS.contains(w)).collect();
+    for w in t.windows(4) {
+        if let [
+            Tok::Ident(c),
+            Tok::Punct(':'),
+            Tok::Punct(':'),
+            Tok::Ident(who),
+        ] = w
+            && c == "Caller"
+            && CALLERS.contains(&who.as_str())
+        {
+            out.insert(who);
+        }
+    }
+    out
+}
+
+/// #571: the customers' program names no link to a node, no control or join endpoint and no other
+/// caller of the controller program ([`names_a_link_or_an_endpoint`]) in its own file; in the functions
+/// it runs ([`reached_from`]) those that do are exactly [`NAMED_AND_NOT_GIVEN`]. Its own file
+/// names no listener and no upload of a kind of its own; in those functions the words are exactly
+/// [`CUSTOMERS_PROGRAM_NAMES`]: its two listeners, its uploads and the local socket it gives them on.
+/// Not seen: a method of a type the calling file never names, a call through a
+/// `pub use` (such as `torngat_controller::serve_join`; the word itself is), and tonic's own
+/// `serve(addr)`, which names no listener. What a running one listens on is seen on a node
+/// (`image/test/hardening.sh`).
 #[test]
-fn the_customers_program_names_only_its_uploads_and_no_tcp() {
+fn the_customers_program_names_no_link_and_no_endpoint() {
     let files = read_files(&root());
     let path = "crates/torngatd/src/tenant.rs";
     let program = files.iter().find(|f| f.path == path).expect(path);
     let found = names_a_listener_tcp_or_an_upload(&program.toks);
     assert!(found.is_empty(), "{found:?}");
+    let found = names_a_link_or_an_endpoint(&program.toks);
+    assert!(found.is_empty(), "{found:?}");
+    // The matcher sees them, in the program that has them.
+    let serve = "crates/torngatd/src/serve.rs";
+    let serve = files.iter().find(|f| f.path == serve).expect(serve);
+    let seen = names_a_link_or_an_endpoint(&serve.toks);
+    for w in ["links", "serve_join", "JoinPass", "bind_heard", "Serving"] {
+        assert!(seen.contains(w), "{w}: {seen:?}");
+    }
 
     let mut found: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
+    let mut links: BTreeMap<(&str, &str), BTreeSet<&str>> = BTreeMap::new();
     let mut ways = String::new();
     let reached = reached_from(&files, path);
     for (i, k) in reached.keys().copied() {
         let (f, g) = (&files[i], &files[i].funcs[k]);
+        let words = names_a_link_or_an_endpoint(&f.toks[g.sig..g.body.1]);
+        if !words.is_empty() {
+            links.entry((&f.path, &g.name)).or_default().extend(words);
+        }
         let words = names_a_listener_tcp_or_an_upload(&f.toks[g.sig..g.body.1]);
         if !words.is_empty() {
             found.entry((&f.path, &g.name)).or_default().extend(words);
@@ -2860,11 +2976,13 @@ fn the_customers_program_names_only_its_uploads_and_no_tcp() {
             ways += "its own file\n";
         }
     }
-    let pinned: BTreeMap<_, _> = CUSTOMERS_PROGRAM_NAMES
-        .iter()
-        .map(|(f, g, w)| ((*f, *g), w.iter().copied().collect()))
-        .collect();
-    assert_eq!(found, pinned, "found by:\n{ways}");
+    let pins = |of: &[(&'static str, &'static str, &[&'static str])]| -> BTreeMap<_, _> {
+        of.iter()
+            .map(|(f, g, w)| ((*f, *g), w.iter().copied().collect()))
+            .collect()
+    };
+    assert_eq!(links, pins(NAMED_AND_NOT_GIVEN));
+    assert_eq!(found, pins(CUSTOMERS_PROGRAM_NAMES), "found by:\n{ways}");
 }
 
 /// The words of `t` (code without comments and tests) that name a key, the CA or a link: the
@@ -3290,8 +3408,8 @@ const API_OFF_LIST: &[(&str, &str, &str, &str, &str)] = &[
         "node_uid",
         "Tenant",
         "platform/nodes",
-        "an instance's console and console output: refused on the customers' handle until the \
-         node-facing side makes this check (#571)",
+        "an instance's console and console output where the API holds the links itself (the \
+         operators' side): the customers' program asks on the local channel (#571)",
     ),
     (
         "crates/apiserver/src/images.rs",

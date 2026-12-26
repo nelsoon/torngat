@@ -2085,11 +2085,9 @@ async fn standby_with_api(
 }
 
 /// The operators' API's two addresses for a standby, on two loopback addresses of their own; the
-/// customers' API's and the control and join endpoints' are not opened.
+/// control and join endpoints' are not opened.
 async fn api_at() -> crate::Addresses {
     crate::Addresses {
-        api: address(ip(1)),
-        api_tls: address(ip(3)),
         platform_api: address(ip(1)),
         platform_api_tls: Some(address(ip(3))),
         control: address(ip(1)),
@@ -2157,7 +2155,17 @@ async fn a_standby_serves_the_api_with_a_certificate_the_leader_issued() {
     let data = tempfile::tempdir().unwrap();
     let d = data.path();
     let at = api_at().await;
-    let (standby, c, mut serving) = standby_with_api(&leader, cluster, d, at, |_| {}).await;
+    // One that was a controller has the customers' pair from before #571: its serving program's no more.
+    let (chain, key) = crate::certs::files(torngat_pki::ServerRole::Api);
+    let old = |d: &Path| [chain, key].map(|f| serving_tls(d).join(f));
+    let before = |d: &Path| {
+        std::fs::create_dir_all(serving_tls(d)).unwrap();
+        old(d)
+            .iter()
+            .for_each(|f| std::fs::write(f, "old").unwrap());
+    };
+    let (standby, c, mut serving) = standby_with_api(&leader, cluster, d, at, before).await;
+    assert!(old(d).iter().all(|f| !f.exists()));
 
     let (leaf, status, _) = api_up(&admin, at.platform_api, "/v1/version").await;
     assert_eq!(status, 200);
@@ -2199,8 +2207,9 @@ async fn a_standby_serves_the_api_with_a_certificate_the_leader_issued() {
         None,
         "reported as running the services"
     );
-    // E19: no customers' listener on a standby.
-    for closed in [at.control, at.join, at.api, at.api_tls] {
+    // E19. (No customers' listener either: they are the customers' program's, which waits here,
+    // `a_switch_cut_before_the_restart_is_finished_at_the_next_start`.)
+    for closed in [at.control, at.join] {
         assert!(tokio::net::TcpStream::connect(closed).await.is_err());
     }
     // #144 S2-8b: nor the liveness stream's socket, whose directory it does not even make.

@@ -177,8 +177,20 @@ pub const CONFIRMED_FOR: Duration = Duration::from_secs(3);
 /// Eight times the longest election timeout.
 pub const CONFIRM_GRACE: Duration = Duration::from_secs(10);
 
+/// How often a leader is confirmed: by the node index's task while it serves, by [`confirm_lead`].
+pub const CONFIRM_EVERY: Duration = Duration::from_secs(1);
+
+/// How long a quorum may take to acknowledge this replica as the leader. Past it the answer is
+/// late, not negative: a leader cut off from its quorum, or an overloaded one, is never told.
+/// About the election timeout (600 to 1200 ms): a healthy quorum answers in milliseconds.
+pub const CONFIRM_QUORUM: Duration = Duration::from_secs(1);
+
+/// How long this replica may take to apply what was committed before a confirmation (a slow
+/// disk or a large batch): also late, not negative.
+pub const CONFIRM_APPLY: Duration = Duration::from_secs(2);
+
 /// Whether this controller is current: as the leader ([`Lead`]), shared by whoever confirms it
-/// (the node index's task) and whoever asks; and as a member that does not lead ([`Follow`]),
+/// (the node index's task, or [`confirm_lead`] in a program without one) and whoever asks; and as a member that does not lead ([`Follow`]),
 /// recorded by [`follow_leader`].
 #[derive(Clone)]
 pub struct Current(Arc<CurrentState>);
@@ -356,6 +368,26 @@ pub async fn follow_leader(current: Current, every: Duration) {
                     "this member's copy does not follow the leader now: nothing is served from it");
             }
             was = now;
+        }
+    }
+}
+
+/// Records the leader's half of `current` while it runs, in a program without a node index (whose
+/// task records it otherwise): every `every`, while this replica takes itself for the leader (else
+/// [`follow_leader`] records the other half), the outcome of `confirm` (a confirmation bounded by
+/// [`CONFIRM_QUORUM`] and [`CONFIRM_APPLY`]). Without it nothing here ever says that a leader cut
+/// off from its quorum has lost ([`Current::lost_since`]). Runs until dropped.
+pub async fn confirm_lead<F>(current: Current, every: Duration, confirm: impl Fn() -> F)
+where
+    F: Future<Output = Result<u64, Unconfirmed>>,
+{
+    let mut tick = tokio::time::interval(every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tick.tick().await;
+        if current.0.view.believes_leader() {
+            let at = Instant::now();
+            current.record(at, &confirm().await.map(drop));
         }
     }
 }

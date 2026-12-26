@@ -981,8 +981,13 @@ impl ReadIndexed for Counted {
 }
 
 /// Every named operation of the handle, and its two reads behind the leader, with arguments no check
-/// past the caller's list needs: each result's error as text (`Ok` as "ok").
-pub(super) async fn every_operation(seam: &Seam, source: &Counted) -> Vec<(&'static str, String)> {
+/// past the caller's list needs (the server certificate asked is `role`'s): each result's error as text
+/// (`Ok` as "ok").
+pub(super) async fn every_operation(
+    seam: &Seam,
+    source: &Counted,
+    role: torngat_pki::ServerRole,
+) -> Vec<(&'static str, String)> {
     fn text<T>(r: Result<T, OpError>) -> String {
         r.map_or_else(|e| format!("{e:?}"), |_| "ok".into())
     }
@@ -1149,10 +1154,7 @@ pub(super) async fn every_operation(seam: &Seam, source: &Counted) -> Vec<(&'sta
         ),
         (
             "server_certificate",
-            text(
-                seam.server_certificate(torngat_pki::ServerRole::Api, b"csr".to_vec())
-                    .await,
-            ),
+            text(seam.server_certificate(role, b"csr".to_vec()).await),
         ),
     ]
 }
@@ -1179,7 +1181,8 @@ async fn a_scheduling_handle_is_refused_every_operation() {
     };
     let scheduling = give(Seam::scheduling(store.clone()));
     let counts = store.op_counts();
-    let answers = every_operation(&scheduling, &given).await;
+    let role = torngat_pki::ServerRole::Controller;
+    let answers = every_operation(&scheduling, &given, role).await;
     for (call, answer) in &answers {
         assert!(
             answer.starts_with("Store(Refused(\"Scheduling may not call "),
@@ -1190,7 +1193,7 @@ async fn a_scheduling_handle_is_refused_every_operation() {
     assert_eq!(given.calls(), 0, "no trait object called");
     // The same list rules the serving handle: none of these is refused by it.
     let serving = give(Seam::serving(store.clone(), None));
-    for (call, answer) in every_operation(&serving, &given).await {
+    for (call, answer) in every_operation(&serving, &given, role).await {
         assert!(!answer.contains("may not call"), "{call}: {answer}");
     }
     assert_eq!(given.calls(), REACHING_A_TRAIT);

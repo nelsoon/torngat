@@ -33,8 +33,7 @@ ExecStartPre=+/usr/bin/install -d -m 2750 -o torngat-controller -g torngat-sched
 # without that socket: nodes, operators and the scheduler do not wait for the customers' program.
 ExecStartPre=-+/usr/bin/install -d -m 2750 -o torngat-controller -g torngat-tenant /run/torngat-controller/tenant
 # Where the customers' program binds the socket of its finished uploads, for the serving program: its
-# own directory, made here and not by a root step of its own unit, whose missing user would then fail
-# that step, and RestartPreventExitStatus= there does not hold for a step.
+# own directory, made here with the one above, so that its own unit has no root step.
 ExecStartPre=-+/usr/bin/install -d -m 2750 -o torngat-tenant -g torngat-serving /run/torngat-controller/uploads-tenant
 # The formula program's socket directory (#561), for the customers' program's group: here for the same
 # reason. That program checks it before it binds.

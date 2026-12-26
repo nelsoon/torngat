@@ -173,7 +173,7 @@ impl Child {
     /// The four programs of `exe`: the controller program on `data` and the agent's `socket`, the
     /// serving program with `listeners`, of which the controller program is given `--control`, the
     /// scheduling program with no more than where the others' sockets are, and the customers'
-    /// program with its directory too.
+    /// program with its directory and the `listeners` that are its own ([`crate::tenant::FLAGS`]).
     pub(crate) fn new(
         exe: PathBuf,
         data: PathBuf,
@@ -196,10 +196,13 @@ impl Child {
         if let Some(i) = listeners.iter().position(|f| f == "--control") {
             controller.extend(listeners.iter().skip(i).take(2).cloned());
         }
-        serving.extend(listeners);
+        let (customers, others): (Vec<_>, Vec<_>) = (listeners.chunks(2))
+            .partition(|f| crate::tenant::FLAGS.iter().any(|own| f[0] == *own));
+        serving.extend(others.concat());
         let scheduling = common("schedule");
         let mut tenant = common("tenant");
         tenant.extend(["--data".into(), tenant_dir(&data).into()]);
+        tenant.extend(customers.concat());
         let at = [
             "--data".into(),
             data.into(),
@@ -1375,7 +1378,8 @@ mod tests {
     /// its own directory and the controller program's sockets; the controller program `--control`
     /// alone of them (where one that stood down points nodes to the leader), its directory and
     /// the agent's socket. #144 S2-8c: the scheduling program, neither listener nor directory.
-    /// #571: the customers' program, its directory alone.
+    /// #571: the customers' program, its directory and the two listeners that are its own, which the
+    /// serving program refuses.
     #[test]
     fn the_child_form_gives_each_program_its_flags() {
         let listeners = [
@@ -1383,6 +1387,8 @@ mod tests {
             "127.0.0.1:7443",
             "--api",
             "127.0.0.1:8080",
+            "--api-tls",
+            "127.0.0.1:8443",
             "--platform-api",
             "127.0.0.1:8081",
         ];
@@ -1418,8 +1424,6 @@ mod tests {
                 "/x/a-controller-serve",
                 "--control",
                 "127.0.0.1:7443",
-                "--api",
-                "127.0.0.1:8080",
                 "--platform-api",
                 "127.0.0.1:8081",
             ]
@@ -1442,6 +1446,10 @@ mod tests {
                 "/x/a-controller.seam",
                 "--data",
                 "/x/a-controller-tenant",
+                "--api",
+                "127.0.0.1:8080",
+                "--api-tls",
+                "127.0.0.1:8443",
             ]
         );
     }

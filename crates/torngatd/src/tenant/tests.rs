@@ -86,9 +86,7 @@ fn the_customers_unit_runs_it_as_its_own_user_with_its_own_directory_only() {
         ("PrivateIPC", "yes"),
         ("ExecStart", "/usr/bin/torngatd tenant"),
         ("ReadWritePaths", "-/run/torngat-controller/uploads-tenant"),
-        // Restarted after each failure, never given up on, but while its user is missing: only a new
-        // host image, so a new start of the node, brings it.
-        ("RestartPreventExitStatus", "217"),
+        // Restarted after each failure, whatever its status, and never given up on.
         ("Restart", "on-failure"),
         ("RestartSec", "2s"),
         ("StartLimitIntervalSec", "0"),
@@ -146,11 +144,36 @@ fn the_customers_unit_runs_it_as_its_own_user_with_its_own_directory_only() {
     }
 }
 
+/// #571 (P4, D3): on a host image without its user the customers' program is not started, so it does
+/// not fail and is not tried again every 2 s: its unit waits for the directory that the controller
+/// program's root step makes for that user's group, which cannot be made without it (seen on systemd
+/// 257). With the user no failure is the last one, one that ends with 217 as the others.
+#[test]
+fn the_customers_unit_is_not_started_without_its_user_and_else_always_started_again() {
+    let dir = format!("{SEAM_DIR}/{TENANT}");
+    assert_eq!(values(UNIT, "ConditionPathExists"), [&dir]);
+    let steps = values(unit!("torngat-controller"), "ExecStartPre");
+    let made: Vec<_> = steps.iter().filter(|s| s.ends_with(&dir)).collect();
+    // "-": without the user the step fails and the controller program starts all the same.
+    let step =
+        format!("-+/usr/bin/install -d -m 2750 -o torngat-controller -g {TENANT_USER} {dir}");
+    assert_eq!(made, [&step]);
+    assert!(words(UNIT, "After").contains("torngat-controller.service"));
+    for no in ["RestartPreventExitStatus", "SuccessExitStatus"] {
+        assert!(values(UNIT, no).is_empty(), "{no}");
+    }
+    // The one condition: nothing else keeps it from starting.
+    let mut other = settings(UNIT).into_iter().map(|(k, _)| k);
+    assert!(!other.any(
+        |k| k.starts_with("Assert") || k.starts_with("Condition") && k != "ConditionPathExists"
+    ));
+}
+
 /// #571 (plan 8.3, 16): when the machine is short of memory only `OOMScoreAdjust=` decides between
 /// units, so the customers' program goes first and the controller program last. The serving program
-/// has no score of its own while customers' requests are held in it: what they make it hold must not
-/// outlive the instances or the agent. Of the processor the customers' program is given half of the
-/// serving program's share. Its memory is not bounded yet: it serves nobody.
+/// outlives the instances, as the scheduling program: it holds no customer's request. Of the
+/// processor the customers' program is given half of the serving program's share. Its memory is not
+/// bounded yet: the limit comes from a load run.
 #[test]
 fn the_customers_unit_is_bounded_and_killed_first() {
     let number = |unit, key| values(unit, key)[0].parse::<i32>().unwrap();
@@ -164,7 +187,7 @@ fn the_customers_unit_is_bounded_and_killed_first() {
     assert_eq!(others.map(|u| number(u, "CPUWeight")), [400, 200, 100]);
     assert_eq!(values(UNIT, "OOMScoreAdjust"), ["300"]);
     let scores = others.map(|u| values(u, "OOMScoreAdjust"));
-    assert_eq!(scores, [vec!["-900"], vec![], vec!["-500"]]);
+    assert_eq!(scores, [["-900"], ["-500"], ["-500"]]);
     assert!(!UNIT.lines().any(|l| l.starts_with("Memory")
         && !l.starts_with("MemorySwapMax=")
         && !l.starts_with("MemoryDenyWriteExecute=")));
@@ -220,6 +243,68 @@ fn the_customers_wipe_s_unit_is_the_serving_one_s_for_its_own_user() {
         stops.iter().chain(&wipes).all(|u| after.contains(u)),
         "{after:?}"
     );
+}
+
+/// #571 (fails first: nothing here recorded the leader's confirmations): on the controller that
+/// leads the customers' program is confirmed as the leader through its own handle, and one cut off
+/// from its quorum, though it still takes itself for the leader, has lost the lead after the grace.
+/// That ends its consoles (`a_console_on_a_cut_off_leader_ends_within_its_grace`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_customers_program_of_a_cut_off_leader_loses_the_lead() {
+    use torngat_members::leader::Lead;
+    use torngat_seam::testing::{LeaderReads, over_socket};
+    use torngat_store::{ClusterUid, Leadership, Node, Store};
+    async fn until(what: &str, mut is: impl FnMut() -> bool) {
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        while !is() {
+            assert!(std::time::Instant::now() < end, "not in time: {what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let net = torngat_store::testnet::TestNet::default();
+    let mut stores = Vec::new();
+    for id in 1..=3 {
+        let at = dir.path().join(id.to_string());
+        let config = torngat_store::default_config();
+        let store = Store::open(&at, id, config, net.factory(id)).await.unwrap();
+        net.register(id, store.raft().clone());
+        stores.push(store);
+    }
+    let voters = (1..=3).map(|id| (id, Node::default())).collect();
+    stores[0].initialize(voters).await.unwrap();
+    until("a leader", || stores.iter().any(|s| s.believes_leader())).await;
+    let leader = stores.iter().find(|s| s.believes_leader()).unwrap();
+    let over = over_socket(
+        Seam::serving(leader.clone(), None).for_customers(),
+        Arc::new(LeaderReads(leader.clone())),
+        Arc::new(|_| None),
+        ClusterUid::from_bytes([7; 16]),
+        "the CA's certificate".into(),
+    )
+    .await;
+    let client = over.seam.client().unwrap().clone();
+    let grace = Duration::from_secs(3);
+    let current = Current::with_bounds(client.clone(), Duration::from_millis(2500), grace);
+    let opened = std::time::Instant::now();
+    let following = tokio::spawn(follow(client.clone(), current.clone()));
+
+    until("confirmed", || current.lead() == Lead::Serving).await;
+    tokio::time::sleep(grace + Duration::from_millis(500)).await;
+    assert!(!current.lost_since(opened), "confirmed all along");
+
+    leader.raft().runtime_config().elect(false);
+    net.isolate(leader.id());
+    until("lost", || current.lost_since(opened)).await;
+    assert!(
+        client.believes_leader(),
+        "what ended it is the confirmation"
+    );
+    following.abort();
+    drop(over);
+    for store in stores {
+        store.shutdown().await.unwrap();
+    }
 }
 
 /// #571: the wipe leaves nothing of the program's key and uploads, and refuses as busy while a

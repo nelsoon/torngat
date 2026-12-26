@@ -30,27 +30,57 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
-## A controller has a fourth program (breaking)
+## The customers' API runs in a program of its own (breaking)
 
-**For this update, install the host image first, then the platform extension**: the other way round than
+A controller has a fourth program, the customers' program: `torngatd tenant`, unit `torngat-controller-tenant.service`,
+as the user `torngat-tenant`, with its data in `/var/lib/torngat-controller-tenant`. It answers the customers' API
+(ports 8443 and 8080), which the serving program did before. Addresses and ports stay as they are.
+
+**Before you update a controller:**
+
+- **Let image uploads and imports end on the controller that leads.** An image that a customer uploaded and that is not
+  `ready` yet is lost when that controller is updated: its import fails, and the customer uploads it again. Images that are
+  `ready`, and images given by a URL, are not affected.
+- **If you moved the customers' API with `--api` or `--api-tls`**, look at the drop-in of
+  `torngat-controller-serve.service`: these two options belong to `torngat-controller-tenant.service` now. Write them in a
+  drop-in there, as in [this example](install.md#the-api), **after the host image and just before the extension**, and
+  take them out of the other right after the extension. Written earlier, they stop the customers' program of the version
+  before, which does not know them: it is started again every 2 seconds, and the host image's trial boot is not marked
+  good. Until they are out of the other, the serving program of this version refuses to start and says so in its log,
+  and the operators' API and the nodes' connections of that controller are down.
+- **If you moved the control endpoint with `--control`** and gave no `--api-tls`: the customers' API followed that address
+  before, and is now on every IPv4 address of the controller. To keep it on one, give `--api-tls` in the drop-in and at the
+  moment of the point above: after the host image and just before the extension.
+
+**Then install the host image first, and the platform extension after it**: the other way round than
 [usual](#updating-the-platform). One controller at a time, with [`torngatd host-update
 stage`](#updating-a-nodes-operating-system), which keeps the node's data.
 
-- The new program is the customers' program, `torngatd tenant`, unit `torngat-controller-tenant.service`, as the user
-  `torngat-tenant`, with its data in `/var/lib/torngat-controller-tenant`. The customers' API moves into it in a later
-  version. **It serves no customer yet**: addresses, ports and options stay as they are.
-- It starts, stops and restarts with the controller program: do not enable or start it yourself. Its log is
-  `journalctl -u torngat-controller-tenant`.
-- The host image makes its user, and one more, `torngat-platform`, that nothing uses yet (`getent passwd torngat-tenant
-  torngat-platform` on the node shows both).
-- With the extension installed first, the controller works as before: only `torngat-controller-tenant` fails and stays
-  stopped, and the controller program's log says that the user `torngat-tenant` is missing. Install the host image: the
-  node adds the user when it starts from it, and the program runs.
-- **If `systemctl cat torngat-controller-schedule` finds no such unit on the node, install the extension first there**: the new
-  host image waits at its first start for [the scheduling program](#the-scheduling-runs-in-a-program-of-its-own-breaking),
-  which only the extension has.
-- Once both are installed, a later host update's trial boot is marked good on a controller or a standby controller only
-  when this program, too, has run for 30 seconds without restarting.
+- **With the extension installed first, the customers' API of that controller is down** until it has the host image: the
+  user `torngat-tenant` is missing, so `torngat-controller-tenant` is not started (it is inactive, not failed), and the
+  controller program's log says so. If that controller leads, the cluster has no customers' API meanwhile. Nodes,
+  instances and the operators' API work.
+- **If `systemctl cat torngat-controller-schedule` finds no such unit on the node, install the extension first there all the
+  same**, and the host image right after: the new host image waits at its first start for
+  [the scheduling program](#the-scheduling-runs-in-a-program-of-its-own-breaking), which only the extension has.
+- The host image makes the program's user, and one more, `torngat-platform`, that nothing uses yet (`getent passwd
+  torngat-tenant torngat-platform` on the node shows both).
+- A later host update's trial boot is marked good on a controller or a standby controller only when this program, too,
+  has run for 30 seconds without restarting.
+
+What else changes:
+
+- It starts, stops and restarts with the controller program: do not enable or start it yourself. What the customers' API
+  logs is in `journalctl -u torngat-controller-tenant`.
+- While it does not run on the controller that leads, commands for organizations and projects fail and consoles close;
+  nodes, instances, scheduling and the operators' API go on. No other controller takes the lead for it.
+- The certificate of the customers' API and its key (`tls/api.pem`, `tls/api.key`) are made anew in the program's own
+  directory. The serving program removes the pair it had. A copy that someone took of the old key can answer as the
+  customers' API until its certificate ends (at most a year).
+- An open console ends at the update, as at every restart.
+- Customers' instances, volumes, images and networks are made at most 50 a second, all customers together. The creates past
+  that wait for their turn, at most 25 of one key, account or person in the line at once. One that waited 6 seconds is
+  answered `503 UNAVAILABLE` with `Retry-After: 1`, and nothing was done.
 - When a node's membership ends, and at `torngatd member reset`, its directory is emptied too.
 - A platform extension can also have the formula program, `torngat-formulas.service`, as the user `torngat-formulas`,
   which this host image makes too. It will check the conditions that customers write in custom limits; nothing uses it
@@ -60,6 +90,8 @@ stage`](#updating-a-nodes-operating-system), which keeps the node's data.
   next reboot.
 - When a machine runs out of memory, the customers' program is the first of a controller's programs to be stopped and
   the controller program the last.
+- To go back to the previous version, move the two options back to `torngat-controller-serve.service`. Uploads that are not
+  `ready` are lost again.
 
 ## The operators' API has its own port, name and certificate (breaking)
 
@@ -81,10 +113,9 @@ controller leads. Instances and nodes are not affected.
   `platform.torngat`, as in [this example](nodes.md#add-a-node).
 - A standby answers the operators' API only: nothing listens on its ports 8443 and 8080 any more. Under a controller
   of the earlier version it answers no API. Its old certificate for `api.torngat` (`tls/api.pem`, `tls/api.key`) is not used
-  any more unless the node becomes a controller: both files stay on the node, and the certificate stays valid for up
-  to 30 days.
-- The serving program warns at start while both APIs answer on one address, as they do by default. With one controller, you
-  can move the customers' to another network with `--api-tls`. With several, do not: the others send customers to the
+  any more: the serving program removes both files, and the certificate stays valid for up to 30 days.
+- Both APIs answer on one address by default. With one controller, you can move the customers' to another network with
+  `--api-tls`. With several, do not: the others send customers to the
   leader's peer address, port 8443.
 
 ## A change sends only what changes (breaking)
@@ -312,9 +343,6 @@ of its reads, lists, creates and changes:
 - `torngat` now waits and tries once more when every controller answered such a `429`.
 - A request must send its data within 30 seconds; a part of an image may take longer, but not stop for 30 seconds.
   Otherwise it is ended with `408 DEADLINE_EXCEEDED`, and nothing was done. Before, there was no limit.
-- Prepared, and in effect once the customers' API runs in a program of its own: customers' creates past 50 a second wait
-  for their turn, at most 25 of one key, account or person in the line at once. One that waited 6 seconds is answered
-  `503 UNAVAILABLE` with `Retry-After: 1`, and nothing was done.
 - The create of a volume without a `request_id`, an image, a network, a provider network or a volume type now goes on to
   its end when its client goes away, as that of an instance already did: it may be made, and it counts among the
   requests at once until then.

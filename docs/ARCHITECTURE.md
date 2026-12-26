@@ -161,9 +161,9 @@ platform and of its own organization before they write a first key record under 
 network in a project goes through one function, `creates::create_in`, and is one transaction: the object, on the
 condition that none has its name; its operation, if it has one; the record of its request id, if it has one; and the
 condition of `transact_within` on the project. Its uid comes from the controller program (`creates::with_new_uid`).
-Once the customers' API runs in a program of its own (#571), that is 50 a second for all customers together: at most 25
-creates of one principal then ask for one at once (`Places::wait_for_uid`), its further ones wait, and a create that
-got none within 6 seconds is answered `503` with `Retry-After`. Until then a uid is made without a wait.
+For the customers' API that is 50 a second for all customers together: at most 25
+creates of one principal ask for one at once (`Places::wait_for_uid`), its further ones wait, and a create that
+got none within 6 seconds is answered `503` with `Retry-After`. The operators' API makes its uids itself, without a wait.
 So nothing is made in a project that does not exist, is being deleted, or
 is another one with the same name than the request saw. The record of a request id (`ops/requests/<project's path>/<id>`
 for instances, `ops/volumerequests/...` for volumes; format version 1) says what was asked, and a create that asks for
@@ -1070,8 +1070,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   operators' the platform's own, `system`, and the customers' every other. On the customers' side `system` is a name
   that is not there; on the operators' side any other name is an unknown path. The handlers of the operators' routes are in `crates/apiserver/src/platform/`, a file for each kind of
   object, and no customers' route has one from there (`an_operators_handler_is_in_platform`). `routes::all` makes the
-  router of both sides or of one. Each side's router is served on listeners of its own, in one program in this
-  version; each side gets a program of its own (#571).
+  router of both sides or of one. Each side's router is served on listeners of its own: the customers' in a program of
+  its own ([below](#the-customers-program)), the operators' in the serving program until it gets one too (#571).
 - An authenticated request that is served here takes a place, or is answered `429` at once
   (`crates/apiserver/src/places.rs`): 320 in all for both listeners of the customers' side, of which 32 are kept for the loopback
   listener and 32 for callers that run the platform (the last 16 of those for administrator keys), and at most 128 for
@@ -1108,8 +1108,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   any handler), with one more round after `Retry-After` (at most 2 s) when nothing was done at any
   address; it follows at most 3 redirects, each to `https://` at an IP address (never a name), the
   same path and query, and a server verified by the cluster CA as the side's name (`api.torngat`,
-  or `platform.torngat` for `/v1/platform/...`). `torngatd serve` warns when `--api-tls` does not
-  take the peer address at port 8443, or a `--platform-api-tls` given at 8444. Reads served by a
+  or `platform.torngat` for `/v1/platform/...`). `torngatd tenant` warns when `--api-tls` does not
+  take the peer address at port 8443, and `torngatd serve` when a `--platform-api-tls` given does not at 8444. Reads served by a
   controller from its own copy come later, group by group, from the same table. A console session
   is sent to the leader in the same way, before the upgrade; a session ends, with close code 1012,
   once its controller no longer leads (`AppState.leader` not `Me`, or `AppState.current` lost after
@@ -1834,9 +1834,9 @@ Binding the keys to the controller program through the TPM is issue 223.
 
 ### The controller's three programs (step 2)
 
-**Status: the three programs run, and a fourth, the customers' (#571), which serves no customer yet ([below](#the-customers-program));
+**Status: the three programs run, and a fourth, which is the customers' API (#571, [below](#the-customers-program));
 the rest of step 2 is being built.** A member node runs
-`torngatd controller` (the store and the keys), since S2-6e `torngatd serve` (the API's listeners,
+`torngatd controller` (the store and the keys), since S2-6e `torngatd serve` (the operators' API's listeners,
 the control and join endpoints, the node index), and since S2-8c `torngatd schedule` (the leader's
 passes). Since S2-2 the serving code (the API, the control service, the
 node index and its `Sync` streams, and since S2-3a-2 the join endpoint) reaches the store only
@@ -1873,11 +1873,11 @@ exact state of its key, a record written again keeps its uid and, but for a shor
 of which something may be on a node is not removed, and a new one has a uid that the
 controller program gave (`Seam::new_uid`, the call `Uid.New`; `issued.rs`: in memory, 4,096 at most,
 10 minutes each, 50 a second, forgotten with the lead). The customers'
-program connects as the first and asks nothing yet ([below](#the-customers-program)); both sides
-run in the serving program, on its handle. The API's tests give each side's routes that
+program connects as the first ([below](#the-customers-program)); the operators' side
+runs in the serving program, on its handle. The API's tests give each side's routes that
 side's handle, so a route that needs a key off its side's list fails there; two do and are refused,
 an instance's console and its console output, where the API finds the node itself, as in the serving
-program. Asked for on the local channel (`Consoles::by_channel`), as the customers' program will,
+program. Asked for on the local channel (`Consoles::by_channel`), as the customers' program does,
 they read no node and run on the customers' handle. Since S2-4b
 the scheduling code runs on that handle: its passes are given a context of their own
 (`torngat_controller::Sched`: the scheduling handle, the liveness source, the scheduler's run, its
@@ -1916,7 +1916,7 @@ socket. A member without the services binds the serving socket alone, for its AP
 
 The serving program (`crates/torngatd/src/serve.rs`) waits for the socket and its first `Describe`
 with no port and no file of its own open, then does what the mode says. With the services: uploads,
-its three server certificates asked on the handle, the listeners of the API's two sides, the control and join
+its two server certificates asked on the handle, the operators' API's listeners, the control and join
 endpoints, the liveness stream's socket (S2-8b, below; bound once the control endpoint listens),
 the renewer, the clean-up of uploads, the relay, `Serving.State`, and what the API shows of the
 scheduler. It runs no scheduling loop (`the_serving_program_runs_no_scheduling_loop`). Without: the
@@ -1927,7 +1927,8 @@ only the log says so. It lives as long as one run of its controller program (Q51
 a failure on any `Fault` (another run, release, protocol, store or user, or no server once
 connected) and when one of its tasks ends, and its unit starts it again. A connection that breaks and
 comes back to the same run goes on. Its end changes no Raft term. It never runs as root, and its
-directory holds `tls/` (its three pairs) and `uploads/`, nothing else.
+directory holds `tls/` (its two pairs; a pair of the customers' API from before #571 is removed at its start) and
+`uploads/`, nothing else.
 
 The scheduling program (`crates/torngatd/src/schedule.rs`, S2-8c) waits for the scheduling socket
 and its first `Describe` with nothing else open, then calls the serving program's liveness stream
@@ -1972,8 +1973,8 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
 | Command | `torngatd controller` (unchanged) | `torngatd serve` | `torngatd schedule` |
 | Unit | `torngat-controller.service` (unchanged) | `torngat-controller-serve.service` | `torngat-controller-schedule.service` |
 | User | `torngat-controller` (unchanged) | `torngat-serving` | `torngat-scheduling` |
-| State directory | `/var/lib/torngat-controller` (unchanged): the store, the CA key, the platform key, the member key, the recovery state | `/var/lib/torngat-controller-serve`: its three server keys and certificates (`tls/`), uploads | none |
-| Network | the peer port only | the customers' and the operators' API, two listeners each, the control endpoint, the join endpoint | none |
+| State directory | `/var/lib/torngat-controller` (unchanged): the store, the CA key, the platform key, the member key, the recovery state | `/var/lib/torngat-controller-serve`: its two server keys and certificates (`tls/`), uploads | none |
+| Network | the peer port only | the operators' API's two listeners, the control endpoint, the join endpoint | none |
 | Holds | Raft, the state machine, both keys, the member roster | the node index, the links to nodes, the administrator-key cache, the per-address limits, the clean-up of its uploads | the leader's passes (scheduler, deletes, disks, storage, interfaces, images, operations, the removal of compute, reachability) and the liveness table |
 | Never | a listener a client or a node can reach | a store file, a Raft vote, the CA key, the platform key | any key, any store file, any listener, any network socket |
 | Started by | the agent | the controller program's unit | the controller program's unit |
@@ -2293,8 +2294,8 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   its expiry: `torngat_controller::signing::server_certificate` signs with
   `Ca::sign_server_csr`, from its own clock, the certificate the CA made from the key itself
   before (same profile, held to the same bytes by a known answer). The serving half,
-  `crates/torngatd/src/certs.rs`, names no CA: it makes and keeps the keys, asks on the
-  serving program's handle when a pair is missing at start or a certificate is due (two
+  `crates/torngatd/src/certs.rs`, names no CA: it makes and keeps the keys, asks on its
+  program's handle when a pair is missing at start or a certificate is due (two
   thirds of its life, or expired; at start and hourly), checks the answer's leaf (the key asked
   for, the cluster CA, exactly one subject-alternative-name entry that is a DNS name equal to the
   role's, valid now), then writes and presents it as before. A controller that stood down
@@ -2303,8 +2304,8 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   `crates/torngatd/src/own_certs.rs`: its own node's certificate. No leader guard, by design: every voter serves both roles, a
   controller promoted makes its first pair while still a learner, and a leader just deposed
   must still renew. Limit (S2-N7): the operation checks the CSR and nothing else and has no
-  bound, so a taken-over serving program can have any of the names signed for a key of its own, as
-  often as it asks; it already holds both keys. The member's form (a member without the CA,
+  bound, so a taken-over serving program can have either of its two names signed for a key of its own, as
+  often as it asks (a taken-over customers' program `api.torngat`); it already holds both keys. The member's form (a member without the CA,
   which asks the leader on its peer connection) is on the serving socket since S2-6b
   (`torngat_seam::FromLeader`), and its serving program uses it since S2-6e.
 - **The operation that uses the platform key** (S2-3b, owner's decisions Q363 a, Q365 c,
@@ -2389,9 +2390,8 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   confirmations is a later one (`Current::unbroken_since`): that socket's calls fail or wait then,
   the scheduling socket's may not. The client calls again, so its opening is after the gap.
 - **The local channel for consoles and finished uploads** (#571 AS-4): on a controller the serving
-  and the customers' program each serve one of its sockets, and nothing asks on them yet: until the
-  customers' API moves into the customers' program, the serving program still
-  serves consoles and uploads in its own process. Its contract is `console.proto` (its own
+  and the customers' program each serve one of its sockets and ask on the other's: the only way between
+  the two. Its contract is `console.proto` (its own
   protocol number 1, the release matched), its code `torngat_seam::channel`, over two sockets
   bound with the seam's code:
   - *Consoles*, served by the node-facing program (`/run/torngat-controller/console/console.sock`, the
@@ -2399,9 +2399,9 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
     `Output` and `Session`. The caller names an instance; the server reads the instance and its
     node's record itself and asks the link of the node that holds the instance's `node_uid`
     (`crates/controller/src/local_channel.rs`), once, when it opens; a caller that knows the
-    instance's id says it, and another of the same names is not found. The API has a form that asks
-    here (`Consoles::by_channel`, `crates/apiserver/src/console.rs`) and answers a refusal as where
-    it finds the node itself; no program uses it yet. At most 64 sessions and 16
+    instance's id says it, and another of the same names is not found. The customers' program asks
+    here (`Consoles::by_channel`, `crates/apiserver/src/console.rs`), and its API answers a refusal as where
+    an API finds the node itself. At most 64 sessions and 16
     outputs at once, one more refused; pieces of 4 KiB, each taken within 60 s; a session ends on
     both sides when either ends or stops, and its client can tell the node's end (close code 1000)
     from the loss of the node-facing program (1012). A socket that cannot be bound, or whose server ended,
@@ -2422,8 +2422,7 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
     of a project of `system`, is never asked of the customers' program: it is read from the
     node-facing program's own directory until the operators' program keeps those
     (`FinishedUploads::keeps`). `ReadUpload` reads a customer's project's image that way where the
-    control service is given that program's uploads (`Serving::with_project_uploads`; no running
-    program does yet): it answers at once and waits for a turn inside its stream, since the endpoint cuts a
+    control service is given that program's uploads (`Serving::with_project_uploads`, as the serving program does): it answers at once and waits for a turn inside its stream, since the endpoint cuts a
     call not answered in 30 s.
 - **Leadership.** The leader's controller program hands leadership to a caught-up voter after
   10 s without its serving program, at most once a minute (Q287 a). It does not for its
@@ -2519,9 +2518,9 @@ by passes only, so it is the scheduling program's alone (the spec had it shared)
 socket's. It parses what customers write, so it has nothing: no key, no store, no network, no file of the node.
 
 - *Its socket* is `/run/torngat-formulas/s`. A root step of the controller program's unit makes the directory
-  (`torngat-formulas`, group `torngat-tenant`, 2750), for the reason given for the uploads' one below. The program binds
-  nothing in a directory with another owner or mode, or in a link. Only the customers' program's user can reach it,
-  and the serving program, which serves the customers' API until that moves, cannot.
+  (`torngat-formulas`, group `torngat-tenant`, 2750): one in its own unit would fail again and again on a host image
+  without this user. The program binds nothing in a directory with another owner or mode, or in a link. Only the
+  customers' program's user can reach it.
 - *No network* takes a `/run` of its own too, empty but for that directory (`TemporaryFileSystem=/run:ro`): a socket at
   a path, such as the name resolver's, is reached from any network namespace.
 - *Its life*: only the controller program's unit starts it (`Wants=`), and it stops and restarts with it. It starts
@@ -2542,27 +2541,35 @@ socket's. It parses what customers write, so it has nothing: no key, no store, n
 #### The customers' program
 
 `torngatd tenant` (`crates/torngatd/src/tenant.rs`, #571), unit `torngat-controller-tenant.service`, user
-`torngat-tenant`, directory `/var/lib/torngat-controller-tenant`. The customers' API moves into it, so that what reads
-customers' requests holds no link to a node, no administrator's operation and no key but its own server's. **It
-serves no customer yet**: the customers' listeners, consoles and uploads are still the serving program's, which
-makes the customers' state with the constructor this program will use (`AppState::customers`: without the backup and
-the scheduler's state, which are the operators').
+`torngat-tenant`, directory `/var/lib/torngat-controller-tenant`. It is the customers' API, so that what reads
+customers' requests holds no link to a node, no administrator's operation and no key but its own server's
+(`the_customers_program_names_no_link_and_no_endpoint`). Its state is made by `AppState::customers`: without the backup and
+the scheduler's state, which are the operators'.
+
+- *Its listeners* are the customers' two, under `api.torngat`: 8443 on the network (`--api-tls`, by default on every IPv4
+  address) and 8080 on loopback (`--api`). The key is its own (`tls/api.key`), made, checked and renewed by the code of the
+  serving program's pairs. It opens them last, once it has its certificate, its uploads' socket and its state; one that
+  cannot be opened ends it, and its unit starts it again. The serving program refuses the two flags and names their
+  new place. As the operators' side does, it follows the leader (`follow_leader`) to say where to send a request.
+  On the leader it asks a confirmation of the lead each second itself (`torngat_members::leader::confirm_lead`), which in the
+  serving program the node index does: a console of a leader cut off from its quorum ends by it.
+- *Its consoles* it asks of the serving program (`Consoles::by_channel`, the local channel, above).
 
 - *Its socket* is `/run/torngat-controller/tenant/seam.sock`, bound by the controller program with the other two
   once the controller's services run, under the customers' lists (`Seam::for_customers`: `Caller::Tenant`, without the
   backup and `Volume.Key`). A member without the services has none, and the program waits for good.
-- *Its finished uploads* (none yet) it serves to the serving program (the local channel, above), and it removes from
+- *Its finished uploads*, those of projects' images, it serves to the serving program (the local channel, above), and it removes from
   its own `uploads/` those that no project's image takes any more, as the serving program does from its own
   (`uploads::run_for_projects` reads `images/orgs` alone: its list holds no platform image). The socket's directory
   (`torngat-tenant`, group `torngat-serving`, 2750) is made by a root step of the controller program's unit. Its own
-  unit has no root step: with its user missing that step would fail, again every 2 s, since
-  `RestartPreventExitStatus=217` holds for the program itself only.
+  unit has no root step.
 - *Its life* is one run of the controller program, as the scheduling program's: it opens nothing before the first
-  `Describe`, ends with a failure on a fault of its client, or once its uploads' socket is not served, and its unit starts it again. Only the controller
+  `Describe`, ends with a failure on a fault of its client, or once a listener or its uploads' socket is not served, and its unit starts it again. Only the controller
   program's unit starts it, and nothing waits for it.
 - *A host image without its user* (from before this release) keeps nothing else from running: the root step that makes its
   socket directory may fail (`ExecStartPre=-+`), the controller program then binds no such socket and logs what to do,
-  and the customers' unit alone fails (217/USER), not tried again before the controller program's next start. A look-up
+  and the customers' unit alone is not started: its condition is that directory (`ConditionPathExists=`), so a missing
+  user is no failure and no loop, and every failure is started again. That controller has no customers' API then. A look-up
   of the user that *failed* ends the controller program's start instead, and its unit tries again after 2 s. The user
   comes with the host image: `systemd-sysusers` adds it at the next boot to the node's own `/etc`, which an update keeps
   (its drop-in in the image has it run at every boot, whatever the time of `/usr`).
@@ -2570,7 +2577,7 @@ the scheduler's state, which are the operators').
   (`torngatd tenant-wipe`); the membership is `cleared` only once all wipes exited 0. Where the directory was never made,
   that wipe is not run.
 - *Its limits*: the first of the programs to be killed when memory is short (`OOMScoreAdjust=300`; the
-  scheduling program -500, the controller program -900, the serving program none while it holds customers' requests), a
+  scheduling program -500, the controller program -900, the serving program -500), a
   `CPUWeight=` of 100, as the scheduling program (200 for the serving, 400 for the controller program), and 1,024 tasks. Its memory has no limit of its own yet.
 - *The operators' program* comes later; its user `torngat-platform` is in the base image already, so that it needs no
   other host image.

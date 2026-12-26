@@ -577,16 +577,17 @@ async fn a_member_without_the_ca_answers_the_platform_role_from_its_leader_and_r
         assert_eq!((got.chain_pem, got.not_after), (chain.clone(), not_after));
         assert_eq!(asked.lock().unwrap().len(), before + 1);
         assert_eq!(asked.lock().unwrap().last().unwrap(), b"csr");
-        for other in [
-            torngat_pki::ServerRole::Controller,
-            torngat_pki::ServerRole::Api,
-        ] {
-            match seam.server_certificate(other, b"csr".to_vec()).await {
-                Err(OpError::Unimplemented(m)) => {
-                    assert!(m.contains("no controller certificate"), "{m}");
-                }
-                r => panic!("{r:?}"),
+        let other = |role| seam.server_certificate(role, b"csr".to_vec());
+        match other(torngat_pki::ServerRole::Controller).await {
+            Err(OpError::Unimplemented(m)) => {
+                assert!(m.contains("no controller certificate"), "{m}");
             }
+            r => panic!("{r:?}"),
+        }
+        // The customers' API's is not the serving caller's to ask, anywhere (#571).
+        match other(torngat_pki::ServerRole::Api).await {
+            Err(OpError::Store(torngat_store::StoreError::Refused(_))) => {}
+            r => panic!("{r:?}"),
         }
         assert_eq!(asked.lock().unwrap().len(), before + 1, "not asked");
         refuse.store(true, Ordering::SeqCst);

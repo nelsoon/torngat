@@ -1,7 +1,7 @@
 //! The two callers for the API, the customers' ([`Caller::Tenant`]) and the operators'
 //! ([`Caller::Platform`], #571): what each may ask and is refused, in both forms of the handle. Their
-//! lists written out are in `crates/seam/tests/callers.rs`. The customers' program connects as the first
-//! and asks nothing yet.
+//! lists written out are in `crates/seam/tests/callers.rs`. The customers' program connects as the first,
+//! nothing as the second yet.
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -229,7 +229,7 @@ pub(super) async fn forms(
 
 /// The names of the refused calls among [`every_operation`]'s, sorted.
 async fn refused_operations(seam: &Seam, given: &Counted) -> BTreeSet<&'static str> {
-    let answers = every_operation(seam, given).await;
+    let answers = every_operation(seam, given, ServerRole::Api).await;
     let refused = answers.into_iter().filter(|(_, a)| a.contains(" may not "));
     refused.map(|(call, _)| call).collect()
 }
@@ -269,7 +269,7 @@ async fn the_platform_caller_cannot_ask_a_volume_key() {
         "scheduler_state",
         "set_level_hold",
     ]);
-    // `every_operation` asks the certificate of `api.torngat`.
+    // `refused_operations` asks the certificate of `api.torngat`.
     let platform = &node | &BTreeSet::from(["server_certificate"]);
     for (caller, want) in [
         (Caller::Platform, platform),
@@ -341,8 +341,8 @@ async fn each_side_of_the_api_ends_only_its_own_projects() {
 
 /// Each side of the API is given the certificate of its own name alone, in both forms: another's is
 /// refused before the operation is asked. Of the other two, the serving program, which has the
-/// listeners of both sides and the nodes' endpoints, is given all three, and the scheduling program
-/// none.
+/// operators' listeners and the nodes' endpoints, is given those two and not the customers' API's, and
+/// the scheduling program none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_caller_gets_only_its_own_server_name() {
     const ROLES: [ServerRole; 3] = [
@@ -356,7 +356,10 @@ async fn each_caller_gets_only_its_own_server_name() {
     for (caller, own) in [
         (Caller::Tenant, &[ServerRole::Api][..]),
         (Caller::Platform, &[ServerRole::Platform]),
-        (Caller::Serving, &ROLES),
+        (
+            Caller::Serving,
+            &[ServerRole::Controller, ServerRole::Platform],
+        ),
         (Caller::Scheduling, &[]),
     ] {
         assert_eq!(caller.server_roles(), own, "{caller:?}");
