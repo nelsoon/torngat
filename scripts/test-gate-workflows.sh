@@ -4,7 +4,7 @@
 # label check of claude-review.yml, run as they are in a scratch git repository with a stub `gh`
 # (labels and label events from the test, no network), and static checks of the permissions and
 # Claude tool rules in the workflows.
-# Needs python3 with PyYAML (python3-yaml) and git. Usage: scripts/test-gate-workflows.sh [-v]
+# Needs python3 with PyYAML (python3-yaml), jq and git. Usage: scripts/test-gate-workflows.sh [-v]
 set -euo pipefail
 export LC_ALL=C
 cd "$(dirname "$0")/.."
@@ -33,22 +33,31 @@ PY
 }
 for j in approvals-reset test-integrity risk-gate; do block "$j" >"$tmp/$j.sh"; done
 
-# A stub gh: labels from $tmp/labels (one per line), label events from $tmp/events ("label actor",
-# oldest first), DELETE calls logged to $tmp/deleted.
+# A stub gh, which answers in the API's JSON and runs the caller's --jq on it, as gh does: labels from
+# $tmp/labels (one per line), events from $tmp/events (JSON, oldest first), the last push from
+# $tmp/pushed (JSON), the branch that the PR is on from $tmp/below. No file: the call fails. DELETE
+# calls are logged to $tmp/deleted.
 mkdir -p "$tmp/bin"
+echo main >"$tmp/below"
 cat >"$tmp/bin/gh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 args="$*"
 case $args in
-  *"-X DELETE "*) printf '%s\n' "${args##*/labels/}" | sed 's/ .*//' >>"$STUB/deleted" ;;
-  *"/labels --jq"*) if [ -e "$STUB/labels-fail" ]; then echo "stub gh: labels call failed" >&2; exit 1; fi
-    cat "$STUB/labels" ;;
-  *"/events?per_page=100"*)
-    l=$(sed -n 's/.*\.label\.name == "\([^"]*\)".*/\1/p' <<<"$args")
-    awk -v l="$l" '$1 == l { print $2 }' "$STUB/events" ;;
+  *"-X DELETE "*) printf '%s\n' "${args##*/labels/}" | sed 's/ .*//' >>"$STUB/deleted"; exit ;;
+esac
+[ "${*: -2:1}" = --jq ] || { echo "stub gh: no --jq at the end: $args" >&2; exit 3; }
+case ${args%% --jq *} in
+  "api repos/o/r/issues/1/labels") if [ -e "$STUB/labels-fail" ]; then echo "stub gh: labels call failed" >&2; exit 1; fi
+    json=$(jq -nR '[inputs | select(. != "") | {name: ., color: "cf222e"}]' "$STUB/labels") ;;
+  "api --paginate repos/o/r/issues/1/events?per_page=100")
+    if [ -e "$STUB/events-fail" ]; then echo "stub gh: events call failed" >&2; exit 1; fi
+    json=$(cat "$STUB/events") ;;
+  "api -X GET repositories/7/activity -f ref=refs/heads/feature/x -F per_page=1") json=$(cat "$STUB/pushed") ;;
+  "api repos/o/r/pulls/1") json=$(jq -nR '{number: 1, base: {ref: input}}' "$STUB/below") ;;
   *) echo "stub gh: unexpected call: $args" >&2; exit 3 ;;
 esac
+jq -r "${*: -1}" <<<"$json"
 SH
 chmod +x "$tmp/bin/gh"
 
@@ -89,14 +98,34 @@ pr() {
   (cd "$repo" && eval "$2")
   g add -A && g commit -qm "$1" --allow-empty
 }
-# gate JOB LABELS EVENTS [RESET]: run the job's block on the current branch (RESET: the result of
-# approvals-reset, default success); prints pass or fail.
+# gate JOB LABELS EVENTS [RESET] [PUSHED]: run the job's block on the current branch; prints pass or
+# fail. EVENTS: "LABEL ACTOR [SECOND]" for a label added, "base_ref_changed ACTOR SECOND" for another
+# base, and so on. RESET: the result of approvals-reset, default success. PUSHED: the second of the
+# last push, default 10, before the default of the events, 20; none: it cannot be read; empty: no push
+# is listed; or "SECOND SHA", when that is not of this head.
+at() { printf '2026-01-01T00:00:%02dZ' "$1"; }
 gate() {
+  local head what who when pushed=${5:-10}
+  head=$(g rev-parse HEAD)
   printf '%s' "$2" | tr ',' '\n' >"$tmp/labels"
-  printf '%s' "$3" | tr ',' '\n' >"$tmp/events"
+  # As the API writes them: only the event of a label has one, and an account that is gone is null.
+  while read -r what who when; do
+    [ -n "$what" ] || continue
+    jq -n --arg e "$what" --arg who "$who" --arg at "$(at "${when:-20}")" '
+      (if $who == "gone" then null else {login: $who, type: "User"} end) as $actor
+      | if $e | test("base|stack") then {event: $e} else {event: "labeled", label: {name: $e, color: "cf222e"}} end
+      | . + {actor: $actor, created_at: $at, commit_id: null}'
+  done <<<"${3//,/$'\n'}" | jq -s . >"$tmp/events"
+  case $pushed in
+    none) rm -f "$tmp/pushed" ;;
+    empty) echo '[]' >"$tmp/pushed" ;;
+    *) case $pushed in *" "*) what=${pushed#* } ;; *) what=$head ;; esac
+      jq -n --arg sha "$what" --arg at "$(at "${pushed% *}")" \
+        '[{before: "0", after: $sha, ref: "refs/heads/feature/x", timestamp: $at, activity_type: "push"}]' >"$tmp/pushed" ;;
+  esac
   : >"$tmp/deleted"
   if (cd "$repo" && STUB=$tmp PATH=$tmp/bin:$PATH BASE=main OWNER=owner PR=1 REPO=o/r RESET=${4:-success} \
-    bash "$tmp/$1.sh") >"$tmp/out" 2>&1; then echo pass; else echo fail; fi
+    HEAD_REF=feature/x HEAD_REPO=7 HEAD_SHA=$head bash "$tmp/$1.sh") >"$tmp/out" 2>&1; then echo pass; else echo fail; fi
 }
 integrity() { # test-integrity.sh of this branch, run directly on the current branch
   if (cd "$repo" && scripts/test-integrity.sh main) >"$tmp/out" 2>&1; then echo pass; else echo fail; fi
@@ -186,6 +215,99 @@ done
 pr "rename out of keys" 'mkdir -p crates/moved && git mv crates/keys/src/lib.rs crates/moved/lib.rs'
 check "risk-gate: a file moved out of crates/keys" fail "$(gate risk-gate risk:low "")"
 
+# --- An approval counts only for the diff that the owner saw ------------------------------------
+# On a PR that needs both labels. In a run that is no push, approvals-reset is skipped: that alone
+# says nothing of the labels, which it may have failed to take off, or not have come to yet.
+pr "needs both" 'printf "#[ignore]\n" >>crates/x/src/lib.rs; echo b >>CLAUDE.md'
+both=risk:low,risk-high-approved,tests-change-approved
+fresh() { # fresh LABEL WANT EVENTS [RESET] [PUSHED]: the same for each gate and its own label
+  local job l
+  for job in risk-gate test-integrity; do
+    l=risk-high-approved; [ $job = risk-gate ] || l=tests-change-approved
+    check "$job: $1" "$2" "$(gate $job "$both" "${3//LABEL/$l}" "${4:-skipped}" "${5:-10}")"
+  done
+}
+fresh "label after the push, also in a re-run" pass "LABEL owner 20"
+fresh "label, push, then an edited title" fail "LABEL owner 20" skipped 30
+fresh "label, push, then closed and opened again" fail "LABEL owner 20,LABEL-x owner 40" skipped 30
+fresh "label, push, then a label of the Claude app" fail "LABEL owner 20,risk:low claude[bot] 40" skipped 30
+fresh "label, push, then a run before the reset has ended, the push not listed yet" fail "LABEL owner 20" skipped "10 aaaa"
+fresh "label, push, label again" pass "LABEL owner 20,LABEL owner 40" skipped 30
+fresh "label, push, label again by someone else" fail "LABEL owner 20,LABEL claude[bot] 40" skipped 30
+fresh "label in the second of the push" fail "LABEL owner 20" skipped 20
+fresh "label, another base, then an edited title" fail "LABEL owner 20,base_ref_changed owner 30"
+fresh "label, a base that GitHub moved, then an edited title" fail "LABEL owner 20,automatic_base_change_succeeded owner 30"
+fresh "label, then put in a stack" fail "LABEL owner 20,added_to_stack owner 30"
+fresh "label, then taken out of a stack" fail "added_to_stack owner 15,LABEL owner 20,removed_from_stack owner 30"
+fresh "another base and a stack, then the label" pass "base_ref_changed owner 14,added_to_stack owner 15,LABEL owner 20"
+fresh "label by an account that is gone" fail "LABEL gone 20"
+# When the push is not known, or of another commit, the list may be late: the log says to run it again.
+again() { grep -q "run this job again" "$tmp/out" && echo "$1, run again" || echo "$1"; }
+one=("risk:low,risk-high-approved" "risk-high-approved owner 20" skipped)
+check "risk-gate: the last push cannot be read" "fail, run again" "$(again "$(gate risk-gate "${one[@]}" none)")"
+check "risk-gate: no push is listed" "fail, run again" "$(again "$(gate risk-gate "${one[@]}" empty)")"
+check "risk-gate: the push is not listed yet" "fail, run again" "$(again "$(gate risk-gate "${one[@]}" "10 aaaa")")"
+check "risk-gate: a later push" fail "$(again "$(gate risk-gate "${one[@]}" 30)")"
+touch "$tmp/events-fail"
+fresh "the events cannot be read" fail "LABEL owner 20"
+rm "$tmp/events-fail"
+# Each label for itself: the one given again does not bring the other.
+one_again="risk-high-approved owner 20,tests-change-approved owner 20,risk-high-approved owner 40"
+check "risk-gate: its label given again after a push" pass "$(gate risk-gate "$both" "$one_again" skipped 30)"
+check "test-integrity: only the other label given again after a push" fail "$(gate test-integrity "$both" "$one_again" skipped 30)"
+
+# --- A stack: what comes from the PR below is said, and changes no result -----------------------
+# stacked NAME BELOW OWN: a PR with OWN on the branch `below`, itself a PR from main with BELOW.
+stacked() {
+  pr "$1, below" "$2"
+  g update-ref refs/remotes/origin/below HEAD
+  (cd "$repo" && eval "$3")
+  g add -A && g commit -qm "$1" --allow-empty
+}
+# said JOB [LABELS EVENTS]: the job's result, and what it says of the PR's own changes.
+said() {
+  local got; got=$(gate "$1" "${2:-risk:low}" "${3:-}")
+  grep -q "own changes pass" "$tmp/out" && got+=" own-pass"
+  grep -q "own changes fail" "$tmp/out" && got+=" own-fail"
+  grep -q "own changes touch: none of these$" "$tmp/out" && got+=" own-none"
+  grep -q "own changes touch: CLAUDE.md$" "$tmp/out" && got+=" own-some"
+  echo "$got"
+}
+weaken='printf "#[ignore]\n" >>crates/x/src/lib.rs' high='echo b >>CLAUDE.md' plain='echo b >>docs/x.md'
+echo below >"$tmp/below"
+stacked "weakened below" "$weaken" "$plain"
+check "stack: weakened below, clean itself: fails, and says so" "fail own-pass" "$(said test-integrity)"
+check "stack: weakened below, the owner approved" pass \
+  "$(said test-integrity tests-change-approved "tests-change-approved owner")"
+check "stack: weakened below, approval by someone else" "fail own-pass" \
+  "$(said test-integrity tests-change-approved "tests-change-approved claude[bot]")"
+echo main >"$tmp/below"
+check "stack: not in one, nothing is said of it" fail "$(said test-integrity)"
+echo gone >"$tmp/below"
+check "stack: no branch of the PR below" fail "$(said test-integrity)"
+rm "$tmp/below"
+check "stack: the PR below cannot be read" fail "$(said test-integrity)"
+echo below >"$tmp/below"
+stacked "weakened itself" "$plain" "$weaken"
+check "stack: weakened itself" "fail own-fail" "$(said test-integrity)"
+stacked "weakened in both" "$weaken" "$weaken"
+check "stack: weakened in both" "fail own-fail" "$(said test-integrity)"
+stacked "clean" "$plain" "$plain"
+check "stack: clean in both" pass "$(said test-integrity)"
+check "stack: clean in both, tests-weakened" fail "$(said test-integrity tests-weakened "tests-weakened claude[bot]")"
+check "stack: ordinary paths in both" pass "$(said risk-gate)"
+check "stack: ordinary paths in both, risk:high" fail "$(said risk-gate risk:high)"
+stacked "high below" "$high" "$plain"
+check "stack: a High path below only: fails, and says so" "fail own-none" "$(said risk-gate)"
+echo gone >"$tmp/below"
+check "stack: a High path, no branch of the PR below" fail "$(said risk-gate)"
+rm "$tmp/below"
+check "stack: a High path, the PR below cannot be read" fail "$(said risk-gate)"
+echo below >"$tmp/below"
+stacked "high itself" "$plain" "$high"
+check "stack: a High path of its own" "fail own-some" "$(said risk-gate)"
+echo main >"$tmp/below"
+
 # --- claude-review.yml: the risk job fails without exactly one risk label ------------------------
 wf=.github/workflows/claude-review.yml block risk-review >"$tmp/risk-label.sh"
 check "risk label check: no label" fail "$(gate risk-label "" "")"
@@ -216,11 +338,21 @@ ok("test-integrity.yml: workflow permissions are contents: read", w["permissions
 j = w["jobs"]
 reset = j["approvals-reset"]
 ok("approvals-reset: only pull-requests: write", reset["permissions"] == {"pull-requests": "write"})
-ok("approvals-reset: runs on synchronize, first attempt only",
-   reset["if"] == "github.event.action == 'synchronize' && github.run_attempt == 1")
+ok("approvals-reset: runs on synchronize and on a changed base, not on another edit, first attempt only",
+   reset["if"] == "(github.event.action == 'synchronize' || github.event.changes.base.ref.from != '')"
+                  " && github.run_attempt == 1")
+# PyYAML reads the key `on` as true.
+ok("test-integrity.yml: a changed base starts a run",
+   w[True] == {"pull_request": {"types": ["opened", "synchronize", "reopened", "labeled", "unlabeled", "edited"]}})
 for name in ("test-integrity", "risk-gate"):
     env = next(s["env"] for s in j[name]["steps"] if "run" in s)
     ok(f"{name}: gets the result of approvals-reset", env.get("RESET") == "${{ needs.approvals-reset.result }}")
+    ok(f"{name}: gets the head of the pull request",
+       all(env.get(n) == f"${{{{ github.event.pull_request.head.{f} }}}}"
+           for n, f in (("HEAD_REF", "ref"), ("HEAD_REPO", "repo.id"), ("HEAD_SHA", "sha"))))
+approvals = [re.search(r"^approved\(\) \{.*?^\}", s["run"], re.S | re.M).group()
+             for name in ("test-integrity", "risk-gate") for s in j[name]["steps"] if "run" in s]
+ok("both gates count an approval in the same way", approvals[0] == approvals[1])
 ok("approvals-reset: no checkout, no action", all("uses" not in s for s in reset["steps"]))
 for name in ("test-integrity", "risk-gate"):
     job = j[name]

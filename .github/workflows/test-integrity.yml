@@ -1,28 +1,41 @@
 name: test-integrity
 on:
   pull_request:
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened, labeled, unlabeled, edited]
 permissions:
   contents: read
 # The approval labels (risk-high-approved, tests-change-approved) count only while they are on the
 # PR and only if the repository owner made the latest `labeled` event for them (issue events API).
 # Labels and events are read live, so re-running a job after a label change sees the change.
+# That event must also be later than the last push to the PR's branch and the last change of its base
+# (also when it was put in a stack or taken out: the gates then compare with another branch), or the
+# owner approved another diff: approvals-reset fails on a fork PR, and a run that is no push (an
+# edited title, a re-open, a label) skips it, or can come before it has ended. The times are those
+# that GitHub records, of the push in the activity of the head's repository: a commit's own dates are
+# written by its author. An answer that is missing, or is not about this head, means not approved.
 # The label tests-weakened (added or removed by the security review at each run) fails
 # test-integrity unless the owner adds tests-change-approved. Its `labeled` and `unlabeled` events
 # start a new run, also after an earlier one passed: the review uses the Claude app's token, which
 # starts workflows (github.token would not).
+# `edited` is there for a changed base: the gates compare with the base, so it is judged anew. It also
+# comes with a changed title or description. The gates then run too, in full: a job left out counts as
+# a passed check on the same commit, so an `if` that leaves them out would pass what had failed.
+# In a stack the gates compare with `main`, so a PR answers for those below it too. When one fails, it
+# says whether the PR's own changes, against the PR below, are the reason. That changes no result.
 # The run blocks take every value from env (no expression inside the script): they are run as they
 # are by scripts/test-gate-workflows.sh. The intended repository rule runs these required checks
 # from main's copy of this file (docs/adlc-harness.md, "What the settings enforce today").
 jobs:
   approvals-reset:
-    # A push to the PR makes the owner's approvals stale: they covered another diff. This is the one
+    # A push to the PR, or another base, makes the owner's approvals stale: they covered another diff.
+    # A changed title or description does not (`changes.base` is not there then). This is the one
     # job with a write permission, pull-requests: write, the narrowest that removes a label from a
     # pull request. It checks out nothing and runs no code from the PR. On a fork PR the token is
-    # read-only and this job fails; the labels then stay and the owner removes them by hand. Only on
-    # the first attempt: a re-run must not remove an approval the owner gave after the push. The
-    # gates count approvals only when this job succeeded or was skipped.
-    if: github.event.action == 'synchronize' && github.run_attempt == 1
+    # read-only and this job fails; the labels then stay, and count for nothing until the owner removes
+    # them and adds them again. Only on the first attempt: a re-run must not remove an approval the
+    # owner gave after the push. The gates count no approval when this job failed; that it was skipped
+    # says nothing of the labels, whose time is looked at always.
+    if: (github.event.action == 'synchronize' || github.event.changes.base.ref.from != '') && github.run_attempt == 1
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write
@@ -37,7 +50,7 @@ jobs:
           for l in risk-high-approved tests-change-approved; do
             if grep -Fxq -- "$l" <<<"$labels"; then
               gh api -X DELETE "repos/$REPO/issues/$PR/labels/$l" --silent
-              echo "removed $l: new commits need a new approval"
+              echo "removed $l: new commits, or another base, need a new approval"
             fi
           done
   test-integrity:
@@ -59,22 +72,41 @@ jobs:
       - env:
           BASE: ${{ github.base_ref }}
           GH_TOKEN: ${{ github.token }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.id }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           OWNER: ${{ github.repository_owner }}
           PR: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
           RESET: ${{ needs.approvals-reset.result }}
         run: |
           set -euo pipefail
-          approved() { # label $1 is on the PR and the owner added it last, and no reset failed
+          approved() { # label $1 is on the PR, the owner added it last, after the last push and the last base
             case $RESET in success | skipped) ;; *)
               echo "approvals-reset ended '$RESET': approval labels do not count in this run." >&2
               return 1 ;;
             esac
+            # In an `if`, so `set -e` is off here: each call that fails says "not approved" itself.
             gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name' | grep -Fxq -- "$1" || return 1
-            by=$(gh api --paginate "repos/$REPO/issues/$PR/events?per_page=100" \
-              --jq ".[] | select(.event == \"labeled\" and .label.name == \"$1\") | .actor.login" | tail -n 1)
-            [ "$by" = "$OWNER" ] && return 0
-            echo "$1 was last added by '$by', not by the owner: it does not count." >&2
+            local events last by at push based
+            events=$(gh api --paginate "repos/$REPO/issues/$PR/events?per_page=100" \
+              --jq '.[] | [.event, .label.name // "-", .actor.login // "-", .created_at] | @tsv') || return 1
+            last=$(awk -F '\t' -v l="$1" '$1 == "labeled" && $2 == l { v = $3 " " $4 } END { print v }' <<<"$events")
+            by=${last% *} at=${last#* }
+            if [ "$by" != "$OWNER" ]; then
+              echo "$1 was last added by '$by', not by the owner: it does not count." >&2
+              return 1
+            fi
+            push=$(gh api -X GET "repositories/$HEAD_REPO/activity" -f ref="refs/heads/$HEAD_REF" -F per_page=1 \
+              --jq '.[0] | "\(.after) \(.timestamp)"') || push="not known"
+            if [ "${push% *}" != "$HEAD_SHA" ]; then
+              echo "$1 does not count in this run: the last push that GitHub lists ($push) is not of this commit ($HEAD_SHA). The list may only be late: run this job again. Only if that does not help, the owner removes the label and adds it again." >&2
+              return 1
+            fi
+            # Another base, or in or out of a stack, whose PRs are compared with `main`.
+            based=$(awk -F '\t' '$1 ~ /^(base_ref_changed|automatic_base_change_succeeded|added_to_stack|removed_from_stack)$/ { v = $4 } END { print v }' <<<"$events")
+            [[ $at > ${push#* } && $at > $based ]] && return 0
+            echo "$1 was added at $at, not after the last push (${push#* }) and the last change of the base or the stack (${based:-none}): it does not count. The owner removes it and adds it again." >&2
             return 1
           }
           if approved tests-change-approved; then
@@ -91,12 +123,23 @@ jobs:
             echo "The security review found a weakened test and added the label tests-weakened (see its PR comment)." >&2
             echo "Restore the test (the next security review then removes the label), or the owner approves the change with tests-change-approved." >&2
           fi
-          if git cat-file -e "origin/$BASE:scripts/test-integrity.sh" 2>/dev/null; then
-            git show "origin/$BASE:scripts/test-integrity.sh" > scripts/.test-integrity-base.sh
-            chmod +x scripts/.test-integrity-base.sh
-            scripts/.test-integrity-base.sh "origin/$BASE"
-          else
-            scripts/test-integrity.sh "origin/$BASE"
+          checker=scripts/test-integrity.sh
+          if git cat-file -e "origin/$BASE:$checker" 2>/dev/null; then
+            git show "origin/$BASE:$checker" > scripts/.test-integrity-base.sh
+            checker=scripts/.test-integrity-base.sh
+            chmod +x "$checker"
+          fi
+          if ! "$checker" "origin/$BASE"; then
+            # Only said, for the owner who reads it: the job has failed.
+            below=$(gh api "repos/$REPO/pulls/$PR" --jq .base.ref) || below=$BASE
+            if [ "$below" != "$BASE" ] && git rev-parse -q --verify "origin/$below^{commit}" >/dev/null; then
+              if "$checker" "origin/$below" >/dev/null 2>&1; then
+                echo "This PR's own changes pass, against the PR below ($below): the above comes from the PRs below. The label is needed here all the same, as the merge brings them too." >&2
+              else
+                echo "This PR's own changes fail too, against the PR below ($below)." >&2
+              fi
+            fi
+            exit 1
           fi
           if (( weakened )); then exit 1; fi
   risk-gate:
@@ -120,22 +163,41 @@ jobs:
       - env:
           BASE: ${{ github.base_ref }}
           GH_TOKEN: ${{ github.token }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.id }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           OWNER: ${{ github.repository_owner }}
           PR: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
           RESET: ${{ needs.approvals-reset.result }}
         run: |
           set -euo pipefail
-          approved() { # label $1 is on the PR and the owner added it last, and no reset failed
+          approved() { # label $1 is on the PR, the owner added it last, after the last push and the last base
             case $RESET in success | skipped) ;; *)
               echo "approvals-reset ended '$RESET': approval labels do not count in this run." >&2
               return 1 ;;
             esac
+            # In an `if`, so `set -e` is off here: each call that fails says "not approved" itself.
             gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name' | grep -Fxq -- "$1" || return 1
-            by=$(gh api --paginate "repos/$REPO/issues/$PR/events?per_page=100" \
-              --jq ".[] | select(.event == \"labeled\" and .label.name == \"$1\") | .actor.login" | tail -n 1)
-            [ "$by" = "$OWNER" ] && return 0
-            echo "$1 was last added by '$by', not by the owner: it does not count." >&2
+            local events last by at push based
+            events=$(gh api --paginate "repos/$REPO/issues/$PR/events?per_page=100" \
+              --jq '.[] | [.event, .label.name // "-", .actor.login // "-", .created_at] | @tsv') || return 1
+            last=$(awk -F '\t' -v l="$1" '$1 == "labeled" && $2 == l { v = $3 " " $4 } END { print v }' <<<"$events")
+            by=${last% *} at=${last#* }
+            if [ "$by" != "$OWNER" ]; then
+              echo "$1 was last added by '$by', not by the owner: it does not count." >&2
+              return 1
+            fi
+            push=$(gh api -X GET "repositories/$HEAD_REPO/activity" -f ref="refs/heads/$HEAD_REF" -F per_page=1 \
+              --jq '.[0] | "\(.after) \(.timestamp)"') || push="not known"
+            if [ "${push% *}" != "$HEAD_SHA" ]; then
+              echo "$1 does not count in this run: the last push that GitHub lists ($push) is not of this commit ($HEAD_SHA). The list may only be late: run this job again. Only if that does not help, the owner removes the label and adds it again." >&2
+              return 1
+            fi
+            # Another base, or in or out of a stack, whose PRs are compared with `main`.
+            based=$(awk -F '\t' '$1 ~ /^(base_ref_changed|automatic_base_change_succeeded|added_to_stack|removed_from_stack)$/ { v = $4 } END { print v }' <<<"$events")
+            [[ $at > ${push#* } && $at > $based ]] && return 0
+            echo "$1 was added at $at, not after the last push (${push#* }) and the last change of the base or the stack (${based:-none}): it does not count. The owner removes it and adds it again." >&2
             return 1
           }
           labels=$(gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name')
@@ -159,6 +221,13 @@ jobs:
           fi
           if (( high && !ok )); then
             echo "High risk: the owner must review and add the risk-high-approved label." >&2
+            # Only said, as in test-integrity: which of the paths are this PR's own.
+            below=$(gh api "repos/$REPO/pulls/$PR" --jq .base.ref) || below=$BASE
+            if [ -n "$paths" ] && [ "$below" != "$BASE" ] &&
+              own=$(git -c core.quotepath=off diff -z --no-renames --name-only "origin/$below...HEAD" | tr '\0' '\n'); then
+              own=$(grep -Fxf <(printf '%s\n' "$paths") <<<"$own" | paste -sd ' ' || true)
+              echo "Against the PR below ($below), this PR's own changes touch: ${own:-none of these}" >&2
+            fi
             exit 1
           fi
           echo "risk-gate: ok"
