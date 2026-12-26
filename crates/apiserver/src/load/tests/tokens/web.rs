@@ -585,6 +585,19 @@ async fn who_sends_no_credential_holds_nobody_back() {
             }
         }
     }
+    // Nor does a session's cookie where none is looked at.
+    let console = "/v1/orgs/acme/projects/web/instances/vm-1/console";
+    let without_web = customers(&s.e.st, &s.keys);
+    for n in 0..2 * MAX_REFUSALS {
+        let exchange = cooked("POST", SESSIONS, &cookie, json!({}));
+        let unknown = "/v1/orgs/acme/no";
+        for req in [exchange, get(console, &cookie), get(unknown, &cookie)] {
+            assert_eq!(ask(&address, req).await.0, 401, "{n}");
+        }
+        let req = sent_from(&address, get(WHOAMI, &cookie));
+        let told = without_web.clone().oneshot(req).await.unwrap();
+        assert_eq!(told.status(), 401, "{n}");
+    }
     assert_eq!(ask(&address, get(WHOAMI, &cookie)).await.0, 200);
     let by_hand = request("GET", WHOAMI, &cli, json!(null));
     assert_eq!(ask(&address, by_hand).await.0, 200);

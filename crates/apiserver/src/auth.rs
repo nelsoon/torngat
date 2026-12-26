@@ -563,7 +563,8 @@ enum Credential {
     /// A session's cookie, sent by something else than the web interface's pages.
     OtherOrigin,
     /// Nothing, where people sign in: a browser drops its cookie as the session ends, and a page left
-    /// open asks on. That guesses nothing, so it is refused uncounted.
+    /// open asks on. Or a cookie where none is looked at. Neither guesses anything, so it is refused
+    /// uncounted.
     Nothing,
     /// On a controller that does not lead, a bearer with the form of a session, or any sent to a route
     /// about sessions, or a session's cookie: it cannot be judged here, so it is neither good nor refused.
@@ -584,7 +585,7 @@ impl From<Option<AdminFingerprint>> for Credential {
 /// one without a bearer. In the same place, but at the exchange, a key can be a service account's; and
 /// but there and at a console, which has no way for it yet, the organization's cookie is a session's. It
 /// is looked at last: with no key proved and no `Authorization` sent, good or not. A request on that
-/// listener with none of the three comes with nothing.
+/// listener with none of the three, or with a cookie where none is looked at, comes with nothing.
 fn credential(gate: &Gate, admitted: &Admitted<'_>, req: &mut Request) -> Credential {
     let key = req.extensions_mut().remove::<ClientKey>().and_then(|k| k.0);
     let has_bearer = req.headers().contains_key(header::AUTHORIZATION);
@@ -630,9 +631,8 @@ fn credential(gate: &Gate, admitted: &Admitted<'_>, req: &mut Request) -> Creden
             _ => {}
         }
     }
-    let of_its_path = organization_in(req.uri().path());
-    let has_cookie = of_its_path.is_some_and(|org| cookies.session_at(&org).is_some());
-    let nothing = key.is_none() && !has_bearer && !has_cookie;
+    // A cookie that is looked at was answered above.
+    let nothing = key.is_none() && !has_bearer;
     match gate.tokens.is_some() && network && nothing {
         true => Credential::Nothing,
         false => Credential::Key(key),
