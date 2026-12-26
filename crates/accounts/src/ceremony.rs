@@ -26,8 +26,10 @@ pub struct Enrolling {
     pub organization: Uuid,
     /// The account's uid. The device keeps it and gives it back at each sign-in.
     pub account: Uuid,
-    /// The id of the code it is done with, if with one.
+    /// The id of the code it is done with, or that the account is open by when it adds a passkey itself.
     pub code: Option<String>,
+    /// When it does, how often its passkeys had changed: so any change ends what was begun before it.
+    pub changes: Option<u64>,
 }
 
 shows_nothing!(Asked, Enrolling, Passkeys);
@@ -39,16 +41,19 @@ impl Enrolling {
             organization: self.organization,
             account: Some(self.account),
             code: self.code.clone(),
+            changes: self.changes,
         }
     }
 }
 
-fn sign_in(organization: Uuid) -> Bound {
+/// Of an answer by a passkey that the account has.
+fn of_any(purpose: Purpose, organization: Uuid) -> Bound {
     Bound {
-        purpose: Purpose::SignIn,
+        purpose,
         organization,
         account: None,
         code: None,
+        changes: None,
     }
 }
 
@@ -91,6 +96,14 @@ impl Passkeys {
         Ok(Asked { options, sealed })
     }
 
+    /// Whether `sealed` is of an enrolment, here and not over, that some account does by itself, which only
+    /// who showed a passkey of that account got: what can be said before anything is read for it.
+    pub fn is_by_itself(&self, sealed: &str, now: OffsetDateTime) -> Result<(), Refused> {
+        let bound = self.seal.bound(sealed, now)?;
+        let own = bound.changes.is_some();
+        own.then_some(()).ok_or(Refused::Challenge)
+    }
+
     /// The first step's check. Nothing is to be written: the new passkey is inside the challenge that
     /// this gives, whose answer goes to [`Passkeys::confirm`].
     pub fn enrol(
@@ -125,16 +138,28 @@ impl Passkeys {
     /// The challenge of a sign-in. It names nobody, but whoever reads the sealed text finds the
     /// organization's uid in it: a route must not tell by it whether an organization exists.
     pub fn begin_sign_in(&self, organization: Uuid, now: OffsetDateTime) -> Result<Asked, Refused> {
+        self.asked(of_any(Purpose::SignIn, organization), now)
+    }
+
+    /// The same for the account that is to enrol another passkey: its answer signs nobody in, and that of
+    /// a sign-in does not do for it ([`Passkeys::finish_proof`]).
+    pub fn begin_proof(&self, organization: Uuid, now: OffsetDateTime) -> Result<Asked, Refused> {
+        self.asked(of_any(Purpose::Prove, organization), now)
+    }
+
+    fn asked(&self, bound: Bound, now: OffsetDateTime) -> Result<Asked, Refused> {
         let (options, state) = self.library.begin_sign_in()?;
-        let sealed = self.seal.close(sign_in(organization), state, None, now)?;
+        let sealed = self.seal.close(bound, state, None, now)?;
         Ok(Asked { options, sealed })
     }
 
-    /// Whether `sealed` is a challenge for a sign-in at the organization `org` that is not over: what can
-    /// be said of an answer before anything is read for it.
+    /// Whether `sealed` is a challenge for a sign-in or a proof at the organization `org` that is not
+    /// over: what can be said of an answer before anything is read for it.
     pub fn is_asked(&self, org: Uuid, sealed: &str, now: OffsetDateTime) -> Result<(), Refused> {
-        let opened = self.seal.open(sealed, &sign_in(org), now);
-        opened.map(|_| ())
+        let bound = self.seal.bound(sealed, now)?;
+        let asked = [Purpose::SignIn, Purpose::Prove].map(|purpose| of_any(purpose, org));
+        let held = asked.contains(&bound);
+        held.then_some(()).ok_or(Refused::Challenge)
     }
 
     /// Whether `account`, one of `organization` whose passkeys are `has`, signed in. The caller finds
@@ -153,7 +178,21 @@ impl Passkeys {
         has: &[Passkey],
         now: OffsetDateTime,
     ) -> Result<Passkey, Refused> {
-        let bound = sign_in(organization);
+        let bound = of_any(Purpose::SignIn, organization);
+        self.signed_in(&bound, sealed, answer, account, Some(has), now)
+    }
+
+    /// Whether `account` has shown one of `has`, as [`Passkeys::finish_sign_in`] says it of a sign-in.
+    pub fn finish_proof(
+        &self,
+        organization: Uuid,
+        sealed: &str,
+        answer: &SignInAnswer,
+        account: Uuid,
+        has: &[Passkey],
+        now: OffsetDateTime,
+    ) -> Result<Passkey, Refused> {
+        let bound = of_any(Purpose::Prove, organization);
         self.signed_in(&bound, sealed, answer, account, Some(has), now)
     }
 

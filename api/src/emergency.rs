@@ -11,6 +11,12 @@
 //! `emergency:confirmEnrolment` the answer to one sign-in with the new passkey. Nothing is recorded before
 //! the last.
 //!
+//! The account itself enrols another passkey on the same pages by the same three requests, without a code:
+//! the first hands in the answer of a passkey that it has to a challenge asked for with
+//! `?purpose=enrolment`, and the others go on by what is sealed. The passkey is then one more, and not the
+//! only one. An administrator of the organization removes one
+//! (`POST /v1/orgs/{org}/emergency:removePasskey`).
+//!
 //! Bytes are base64url text without padding, as a browser writes them.
 
 use std::fmt;
@@ -18,6 +24,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
+/// The most passkeys of one account.
+pub const MAX_PASSKEYS: usize = 4;
 /// Longest name of a passkey, in characters.
 pub const MAX_PASSKEY_NAME: usize = 64;
 /// How long a code can be used unless the request says otherwise, and at most.
@@ -96,12 +104,24 @@ pub struct EmergencyCode {
     pub expire_time: OffsetDateTime,
 }
 
-/// Body of `POST /v1/orgs/{org}/emergency:beginEnrolment`.
+/// Body of `POST /v1/orgs/{org}/emergency:beginEnrolment`: a code, or the answer of a passkey that the
+/// account has.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct BeginEmergencyEnrolment {
-    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// To a challenge of `emergency:challenge?purpose=enrolment`: that of a sign-in does not do.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<EmergencySignInRequest>,
+}
+
+impl BeginEmergencyEnrolment {
+    pub fn validate(&self) -> Result<(), EmergencyError> {
+        let one = self.code.is_some() != self.answer.is_some();
+        one.then_some(()).ok_or(EmergencyError::CodeOrAnswer)
+    }
 }
 
 /// The answer to `POST /v1/orgs/{org}/emergency:beginEnrolment`: what a page gives to
@@ -121,6 +141,10 @@ pub struct EmergencyEnrolment {
     pub user_name: String,
     /// The `alg` of each of `pubKeyCredParams`, the first preferred.
     pub algorithms: Vec<i64>,
+    /// The `id` of each of `excludeCredentials`: the passkeys that the account has already. Not with a
+    /// code, which replaces them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude_credentials: Vec<String>,
     /// Sent back with the answer, as it is.
     pub sealed: String,
     /// The seconds it can be answered in.
@@ -133,7 +157,9 @@ pub struct EmergencyEnrolment {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct EnrolEmergencyPasskey {
-    pub code: String,
+    /// If it was begun with one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
     /// Of the challenge.
     pub sealed: String,
     /// `response.clientDataJSON`.
@@ -142,14 +168,17 @@ pub struct EnrolEmergencyPasskey {
     pub attestation_object: String,
 }
 
-/// Body of `POST /v1/orgs/{org}/emergency:confirmEnrolment`. From its answer on the passkey is the only
-/// one of the account, and the code is used.
+/// Body of `POST /v1/orgs/{org}/emergency:confirmEnrolment`. From its answer on the passkey is the
+/// account's: the only one, and the code is used; or one more, without a code.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ConfirmEmergencyEnrolment {
-    pub code: String,
-    /// What the passkey is called: where it is kept, not whose it is. 1 to 64 characters.
+    /// If it was begun with one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    /// What the passkey is called: where it is kept, not whose it is. 1 to 64 characters, and not the
+    /// name of another of the account's.
     pub name: String,
     /// The answer to the challenge of `emergency:enrol`.
     pub answer: EmergencySignInRequest,
@@ -162,6 +191,15 @@ impl ConfirmEmergencyEnrolment {
         let shown = shown && !self.name.chars().any(crate::is_hidden);
         shown.then_some(()).ok_or(EmergencyError::PasskeyName)
     }
+}
+
+/// Body of `POST /v1/orgs/{org}/emergency:removePasskey`. The last one is not removed. The account's
+/// session ends.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RemoveEmergencyPasskey {
+    pub name: String,
 }
 
 /// An organization's emergency account, as `GET /v1/orgs/{org}/emergency` answers.
@@ -179,7 +217,7 @@ pub struct EmergencyAccount {
     pub code_expire_time: Option<OffsetDateTime>,
     /// Its passkeys. While the account is `blocked` they do not sign in.
     pub passkeys: Vec<EmergencyPasskey>,
-    /// How often it ever signed in, and how often its passkeys changed.
+    /// How often one of its passkeys was ever used, and how often they changed.
     pub uses: u64,
     pub changes: u64,
     /// When a passkey was last refused as its counter went back: there may be a copy of it.
@@ -229,6 +267,8 @@ pub enum EmergencyError {
         "name must be 1 to {MAX_PASSKEY_NAME} characters, none of them a control or hidden one"
     )]
     PasskeyName,
+    #[error("send either code or answer")]
+    CodeOrAnswer,
 }
 
 /// Nothing of what is in it.
@@ -297,15 +337,51 @@ mod tests {
         assert_eq!(shown, nothing);
     }
 
+    fn known<T: Serialize + serde::de::DeserializeOwned + PartialEq + fmt::Debug>(
+        value: &T,
+        text: &str,
+    ) {
+        assert_eq!(serde_json::to_string(value).unwrap(), text);
+        assert_eq!(serde_json::from_str::<T>(text).unwrap(), *value);
+    }
+
+    /// The forms without a code.
+    fn by_the_account_itself(answer: EmergencySignInRequest, mut asked: EmergencyEnrolment) {
+        let sent = serde_json::to_string(&answer).unwrap();
+        let mut begin = BeginEmergencyEnrolment {
+            code: None,
+            answer: Some(answer.clone()),
+        };
+        known(&begin, &format!(r#"{{"answer":{sent}}}"#));
+        assert_eq!(begin.validate(), Ok(()));
+        begin.code = Some("c".to_owned());
+        assert_eq!(begin.validate(), Err(EmergencyError::CodeOrAnswer));
+        (begin.code, begin.answer) = (None, None);
+        assert_eq!(begin.validate(), Err(EmergencyError::CodeOrAnswer));
+        asked.exclude_credentials = vec!["aWQ".to_owned()];
+        let text = serde_json::to_string(&asked).unwrap();
+        known(&asked, &text);
+        assert!(text.contains(r#""algorithms":[-7,-257],"exclude_credentials":["aWQ"],"#));
+        let enrol = EnrolEmergencyPasskey {
+            code: None,
+            sealed: "c2U".to_owned(),
+            client_data_json: "e30".to_owned(),
+            attestation_object: "b2I".to_owned(),
+        };
+        let text = r#"{"sealed":"c2U","client_data_json":"e30","attestation_object":"b2I"}"#;
+        known(&enrol, text);
+        let name = "vault".to_owned();
+        let confirm = ConfirmEmergencyEnrolment {
+            code: None,
+            name: name.clone(),
+            answer,
+        };
+        known(&confirm, &format!(r#"{{"name":"vault","answer":{sent}}}"#));
+        known(&RemoveEmergencyPasskey { name }, r#"{"name":"vault"}"#);
+    }
+
     #[test]
     fn the_emergency_enrolment_known_answers() {
-        fn known<T: Serialize + serde::de::DeserializeOwned + PartialEq + fmt::Debug>(
-            value: &T,
-            text: &str,
-        ) {
-            assert_eq!(serde_json::to_string(value).unwrap(), text);
-            assert_eq!(serde_json::from_str::<T>(text).unwrap(), *value);
-        }
         let s = |s: &str| s.to_owned();
         let at = OffsetDateTime::UNIX_EPOCH;
         known(&NewEmergencyCode::default(), "{}");
@@ -328,7 +404,10 @@ mod tests {
         };
         let text = r#"{"code":"torngate1.a.b","expire_time":"1970-01-01T00:00:00Z"}"#;
         known(&code, text);
-        let begin = BeginEmergencyEnrolment { code: s("c") };
+        let begin = BeginEmergencyEnrolment {
+            code: Some(s("c")),
+            answer: None,
+        };
         known(&begin, r#"{"code":"c"}"#);
         let asked = EmergencyEnrolment {
             challenge: s("Y2g"),
@@ -336,6 +415,7 @@ mod tests {
             user_id: s("dWlk"),
             user_name: s("acme emergency"),
             algorithms: vec![-7, -257],
+            exclude_credentials: Vec::new(),
             sealed: s("c2U"),
             expires_in: 60,
         };
@@ -345,7 +425,7 @@ mod tests {
         );
         known(&asked, text);
         let enrol = EnrolEmergencyPasskey {
-            code: s("c"),
+            code: Some(s("c")),
             sealed: s("c2U"),
             client_data_json: s("e30"),
             attestation_object: s("b2I"),
@@ -354,7 +434,7 @@ mod tests {
             r#"{"code":"c","sealed":"c2U","client_data_json":"e30","attestation_object":"b2I"}"#;
         known(&enrol, text);
         let mut confirm = ConfirmEmergencyEnrolment {
-            code: s("c"),
+            code: Some(s("c")),
             name: s("safe, head office"),
             answer: EmergencySignInRequest {
                 sealed: s("c2U"),
@@ -382,6 +462,7 @@ mod tests {
             assert_eq!(confirm.validate(), Err(EmergencyError::PasskeyName));
         }
         let shown = format!("{code:?} {begin:?} {asked:?} {enrol:?} {confirm:?}");
+        by_the_account_itself(confirm.answer.clone(), asked.clone());
         assert_eq!(shown.matches("{ .. }").count(), 5, "{shown}");
         assert!(
             !shown.contains("torngate1") && !shown.contains("c2U"),

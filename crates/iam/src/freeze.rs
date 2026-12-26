@@ -81,7 +81,8 @@ impl Permission {
             | Self::IamServiceAccountsUpdate
             | Self::IamServiceAccountsDelete
             | Self::IamServiceAccountKeysCreate
-            | Self::IamServiceAccountKeysDelete => UnderFreeze::Refused,
+            | Self::IamServiceAccountKeysDelete
+            | Self::IamEmergencyRemovePasskey => UnderFreeze::Refused,
             Self::ComputeInstancesDelete
             | Self::ComputeImagesDelete
             | Self::StorageVolumesDelete
@@ -228,6 +229,7 @@ iam.roleBindings.get: Stays
 iam.roleBindings.delete: Refused
 iam.policy.get: Stays
 iam.emergency.get: Stays
+iam.emergency.removePasskey: Refused
 iam.roles.create: Refused
 iam.roles.update: Refused
 iam.roles.delete: Refused

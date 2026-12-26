@@ -124,6 +124,56 @@ fn a_recovery_blocks_at_once_until_its_code_is_used() {
     assert_eq!(stored.account.unwrap().uid(), uid);
 }
 
+/// The account takes passkeys to its bound, each id and each name once, and gives one up by its name,
+/// never the last. Each change is counted and ends what the account began to enrol before it.
+#[test]
+fn passkeys_are_added_and_removed_by_their_names() {
+    let (code, mut stored) = Stored::new();
+    let (_, first) = device(1);
+    stored.enrol(&code, &first).unwrap();
+    let mut account = stored.account.unwrap();
+    let code = Some(&stored.code);
+    let names = |a: &Account| -> Vec<String> { a.labels().map(|(l, ..)| l.to_owned()).collect() };
+    let last = account.removed("blue key", now()).err();
+    assert_eq!(last, Some(Refused::Last));
+    for (n, label) in (2..).zip(["safe", "office", "vault"]) {
+        let (_, new) = device(n);
+        let refused = |p: &Passkey, l: &str| account.added(p.clone(), l, now()).err();
+        assert_eq!(refused(&new, "blue key"), Some(Refused::NameTaken));
+        assert_eq!(refused(&new, "a\nb"), Some(Refused::Malformed));
+        assert_eq!(refused(&first, label), Some(Refused::NotAsked));
+        let before = account.adds(code).unwrap();
+        let (after, used) = account.added(new, label, now()).unwrap();
+        assert_eq!(
+            (used.what(), used.number()),
+            (What::Added, account.changes())
+        );
+        assert_eq!(used.place().0, "changes");
+        account = after;
+        assert_ne!(account.adds(code).unwrap().changes, before.changes);
+    }
+    assert_eq!(names(&account), ["blue key", "safe", "office", "vault"]);
+    assert_eq!(account.has_room(), Err(Refused::Full));
+    let full = account.added(device(9).1, "more", now()).err();
+    assert_eq!(full, Some(Refused::Full));
+    // It is stored, and opens as before.
+    let account = Account::decode(ORG, &account.encode().unwrap()).unwrap();
+    assert_eq!(account.passkeys(code).unwrap().len(), MAX_PASSKEYS);
+
+    let (account, used) = account.removed("blue key", now()).unwrap();
+    assert_eq!((used.what(), used.number()), (What::Removed, 4));
+    assert_eq!(names(&account), ["safe", "office", "vault"]);
+    assert_eq!((account.changes(), account.uses()), (5, 0));
+    assert!(!account.passkeys(code).unwrap().contains(&first));
+    let gone = account.removed("blue key", now()).err();
+    assert_eq!(gone, Some(Refused::NotTheAccounts));
+    // One that waits for a recovery's code enrols nothing by itself.
+    let there = Found::Account(account.clone());
+    let made = CodeRecord::recovery(ORG, code, &there, DAY, now());
+    let newer = made.unwrap().1;
+    assert_eq!(account.adds(Some(&newer)).err(), Some(Refused::Blocked));
+}
+
 /// Either record may be damaged or gone: a recovery is still made and used, and nothing opens before.
 #[test]
 fn a_recovery_needs_one_record_at_most() {

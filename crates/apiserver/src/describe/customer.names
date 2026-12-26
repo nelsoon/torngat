@@ -18,6 +18,7 @@ CatalogPool
 CatalogVolumeType
 CatalogVolumeTypeList
 CatalogVolumeTypeSpec
+ChallengePurpose
 Checksum
 ChecksumInput
 Cidr
@@ -156,6 +157,7 @@ ProjectSpecPatch
 ProjectStatusView
 ProjectView
 ProjectViewList
+RemoveEmergencyPasskey
 RoleBinding
 RoleBindingList
 RoleBindingMeta

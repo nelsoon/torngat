@@ -104,7 +104,7 @@ described! {
         Allocation, ResourceClaim;
     crate::emergency: EmergencyChallenge, EmergencySignInRequest, NewEmergencyCode, EmergencyCode,
         BeginEmergencyEnrolment, EmergencyEnrolment, EnrolEmergencyPasskey,
-        ConfirmEmergencyEnrolment, EmergencyAccount, EmergencyState, EmergencyPasskey;
+        ConfirmEmergencyEnrolment, RemoveEmergencyPasskey, EmergencyAccount, EmergencyState, EmergencyPasskey;
     crate::session: CreateSessionRequest, SessionInfo, CreateSessionResponse;
     crate::settings: TpmSettings, LevelSettings, LevelHold, BootSettings, NodeStreams,
         StreamsFrom, NodeStreamsSettings, BudgetMode, NodeWritesSettings, NodeWritesChange,

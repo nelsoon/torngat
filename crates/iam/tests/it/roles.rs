@@ -79,6 +79,7 @@ iam.roleBindings.get: admin, auditor
 iam.roleBindings.delete: admin
 iam.policy.get: admin, auditor
 iam.emergency.get: admin, auditor
+iam.emergency.removePasskey: admin
 iam.roles.create: admin
 iam.roles.update: admin
 iam.roles.delete: admin

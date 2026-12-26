@@ -57,6 +57,64 @@ fn both_algorithms_enrol_and_sign_in() {
     }
 }
 
+/// An answer that was given for a sign-in starts no enrolment, nor the reverse.
+#[test]
+fn a_proof_is_no_sign_in_and_a_sign_in_no_proof() {
+    let s = site();
+    let d = Device::es256();
+    let has = [passkey(&s, &d)];
+    let account = who().account;
+    let (proof, sign_in) = (s.begin_proof(ORG, now()), s.begin_sign_in(ORG, now()));
+    for (asked, proves) in [(proof.unwrap(), true), (sign_in.unwrap(), false)] {
+        let answer = d.signed(&asked);
+        let as_a_proof = || s.finish_proof(ORG, &asked.sealed, &answer, account, &has, now());
+        let as_a_sign_in = || answered(&s, &asked.sealed, &answer, &has);
+        let refused = match proves {
+            true => as_a_sign_in(),
+            false => as_a_proof(),
+        };
+        assert_eq!(refused.err(), Some(Refused::Challenge), "{proves}");
+        let other = s.finish_proof(Uuid::nil(), &asked.sealed, &answer, account, &has, now());
+        assert_eq!(other.err(), Some(Refused::Challenge), "{proves}");
+        assert!(if proves { as_a_proof() } else { as_a_sign_in() }.is_ok());
+    }
+}
+
+/// What an account enrols by itself is for the passkeys it had when it began, and no code's.
+#[test]
+fn an_enrolment_by_the_account_ends_with_any_change_of_it() {
+    let s = site();
+    let d = Device::es256();
+    let itself = |changes| Enrolling {
+        changes: Some(changes),
+        ..who()
+    };
+    let asked = s.begin_enrolment(&itself(1), "ann", &[], now()).unwrap();
+    let answer = d.enrolled(&asked);
+    for other in [itself(2), who()] {
+        let next = s.enrol(&other, &asked.sealed, &answer, now());
+        assert_eq!(next.err(), Some(Refused::Challenge));
+    }
+    let next = s.enrol(&itself(1), &asked.sealed, &answer, now()).unwrap();
+    for sealed in [&asked.sealed, &next.sealed] {
+        assert_eq!(s.is_by_itself(sealed, now()), Ok(()));
+        let late = s.is_by_itself(sealed, now() + LIFETIME);
+        assert_eq!(late, Err(Refused::AskAgain));
+    }
+    let with_a_code = s.begin_enrolment(&who(), "ann", &[], now());
+    for asked in [
+        with_a_code,
+        s.begin_sign_in(ORG, now()),
+        s.begin_proof(ORG, now()),
+    ] {
+        let held = s.is_by_itself(&asked.unwrap().sealed, now());
+        assert_eq!(held, Err(Refused::Challenge), "no other shows it");
+    }
+    let confirmed = |who: &Enrolling| s.confirm(who, &next.sealed, &d.signed(&next), now());
+    assert_eq!(confirmed(&itself(2)).err(), Some(Refused::Challenge));
+    assert!(confirmed(&itself(1)).is_ok());
+}
+
 #[test]
 fn an_enrolment_counts_after_one_sign_in() {
     let s = site();
