@@ -144,7 +144,8 @@ browser. The platform has no web interface yet: leave them out until it does. Wh
 - Both names and the API's are under one domain of yours, such as `example.com`. Put nothing else on the API's name, and
   no page that a customer writes anywhere under that domain.
 - Browsers do not trust the cluster's own certificate. They need a front with a certificate that they trust, which sends to the
-  controller that leads.
+  controller that leads. Today all browsers behind such a front count as one address, and one that is refused ten times in a
+  minute holds back all the others: wait for the release that has the web interface.
 - At the identity provider, the web interface needs a client of its own, apart from the command line's, with sign-in by device
   code turned off.
 - Give every controller the same two.
@@ -204,8 +205,8 @@ bounds what those callers can hold: at most 256 TLS handshakes in progress (10 s
 connections, a request's headers 64 KiB at most, sent within 10 seconds (an idle connection is closed after 10
 seconds). A flood on the network listener does not use up the loopback listener's share.
 
-On the network listener, after 10 refused requests (no client certificate, or one whose key the cluster does not
-keep; a session that nobody holds; a sign-in that is refused) within a minute from one address (an
+On the network listener, after 10 refused requests (a client certificate whose key the cluster does not
+keep; on the operators' API, none at all too; a session that nobody holds; a sign-in that is refused) within a minute from one address (an
 IPv6 address counts with its whole /64), that address gets `429 RESOURCE_EXHAUSTED` ("too many failed
 authentications from this address") until the minute has passed, even with the administrator's key. Other machines behind
 the same NAT or in the same /64 share that count, so a stray or hostile one there can keep you out of the network

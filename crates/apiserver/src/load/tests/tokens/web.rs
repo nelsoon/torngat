@@ -564,6 +564,48 @@ async fn a_gone_session_is_counted_once() {
     s.end().await;
 }
 
+/// A browser drops its cookie as the session ends, and a page left open asks on with nothing: nobody
+/// behind its address pays, on any path. A wrong credential counts as before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_sends_no_credential_holds_nobody_back() {
+    let s = SignedIn::with_web().await;
+    let nobody = nothing(&s).await;
+    let (cookie, cli) = (s.cookie("ann").await, s.signed("ann").await);
+    let address = an_address();
+    let ask = async |from: &Limited, req| s.send(sent_from(from, req)).await;
+    // The cookies of others are none of this organization.
+    let bare = |uri: &str| get(uri, "a=b; __Host-torngat-session-beta=x");
+    for n in 0..2 * MAX_REFUSALS {
+        for uri in [WHOAMI, NETWORKS, "/v1/platform/organizations", "/no"] {
+            let mut without = bare(uri);
+            without.headers_mut().remove(header::COOKIE);
+            for req in [bare(uri), without] {
+                let (status, _, v) = ask(&address, req).await;
+                assert_eq!((status.as_u16(), &v), (401, &nobody), "{n} {uri}");
+            }
+        }
+    }
+    assert_eq!(ask(&address, get(WHOAMI, &cookie)).await.0, 200);
+    let by_hand = request("GET", WHOAMI, &cli, json!(null));
+    assert_eq!(ask(&address, by_hand).await.0, 200);
+
+    // What is sent as a credential, and is none.
+    for in_cookie in [true, false] {
+        let address = an_address();
+        for n in 0..MAX_REFUSALS {
+            let wrong = match in_cookie {
+                true => get(WHOAMI, &format!("{NAME}=x")),
+                false => request("GET", WHOAMI, "x.y.z", json!(null)),
+            };
+            assert_eq!(ask(&address, wrong).await.0, 401, "{n}");
+        }
+        for held_back in [get(WHOAMI, &cookie), bare(WHOAMI)] {
+            assert_eq!(ask(&address, held_back).await.0, 429);
+        }
+    }
+    s.end().await;
+}
+
 /// A late answer to an old request must not take away the cookie of a newer sign-in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cookies_are_cleared_at_sign_out_alone() {

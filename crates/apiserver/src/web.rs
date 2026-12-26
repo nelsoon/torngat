@@ -10,6 +10,7 @@
 use std::str::FromStr;
 use std::sync::Arc;
 
+use axum::body::Bytes;
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
@@ -31,6 +32,13 @@ const METHODS: HeaderValue = HeaderValue::from_static("GET, POST, PUT, PATCH, DE
 /// 443. It is compared byte for byte.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Origin(HeaderValue);
+
+impl Origin {
+    /// Its name, without the port.
+    fn host(&self) -> Option<&[u8]> {
+        self.0.as_bytes().split(|c| *c == b':').nth(1)
+    }
+}
 
 impl FromStr for Origin {
     type Err = &'static str;
@@ -81,9 +89,10 @@ pub struct WebInterface {
 
 impl WebInterface {
     pub fn new(application: Origin, login: Origin) -> Result<Self, &'static str> {
-        if application == login {
+        // Nor another port of it: a browser does not keep the cookies of two ports apart.
+        if application.host() == login.host() {
             return Err(
-                "the pages of the sign-in are on an origin of their own, not on the application's",
+                "the pages of the sign-in are on a name of their own, not on the application's",
             );
         }
         Ok(Self { application, login })
@@ -162,7 +171,8 @@ pub(crate) fn session_cookie(
     let cookie = Zeroizing::new(format!(
         "{name}={text}; Max-Age={seconds}; Path=/; Secure; HttpOnly; SameSite=Strict"
     ));
-    let mut value = HeaderValue::from_str(&cookie)
+    // Its bytes, not a copy: they are erased with it.
+    let mut value = HeaderValue::from_maybe_shared(Bytes::from_owner(cookie))
         .map_err(|_| ApiError::Internal("a session's cookie is no header".into()))?;
     value.set_sensitive(true);
     Ok(value)
@@ -240,7 +250,9 @@ mod tests {
             assert!(bad.parse::<Origin>().is_err(), "{bad}");
         }
         let one: Origin = "https://a.example".parse().unwrap();
-        assert!(WebInterface::new(one.clone(), one.clone()).is_err());
+        for same in ["https://a.example", "https://a.example:8443"] {
+            assert!(WebInterface::new(one.clone(), same.parse().unwrap()).is_err());
+        }
         assert!(WebInterface::new(one, "https://b.example".parse().unwrap()).is_ok());
     }
 

@@ -107,9 +107,14 @@ before its end, if your provider gave it what it needs for that. When it cannot,
 sign in again.
 
 In a browser, a session lasts 1 hour from the sign-in, or as long as your organization chose (15 minutes to 24 hours), and is not
-renewed: sign in again. It ends sooner when you sign out, when your administrator changes or stops the identity provider,
-and when you sign in in a ninth place: that ends your oldest session in a browser, and no session of the command line. The web
-interface is not there yet.
+renewed: sign in again. It ends sooner when you sign out, and when your administrator changes or stops the identity provider.
+The web interface is not there yet.
+
+You can have 8 sessions in an organization, of the command line and in browsers together. One more:
+
+- with `torngat login` ends the oldest of them, whichever it is;
+- in a browser ends the oldest in a browser. If all 8 are of the command line, none ends and the sign-in is refused: sign out of
+  one with `torngat logout`.
 
 With the command-line client:
 
