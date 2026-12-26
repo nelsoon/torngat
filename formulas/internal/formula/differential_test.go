@@ -20,6 +20,12 @@ var (
 	someTexts = []string{"", "", "a", "b", "ab", "abc", "dev", "prod", "env", "team", "é", "e\u0301",
 		"𝄞", "\uffff", "a\nb", "it's", `q"q`, `b\s`, "0", "true"}
 	someKeys = []string{"env", "team", "a", "missing"}
+	// Some are the same moment, and some a nanosecond or a leap day apart.
+	someTimes = []string{"2027-03-01T00:00:00Z", "2027-03-01T00:00:00.0Z", "2027-03-01T05:30:00+05:30",
+		"2027-02-28T23:59:00-00:01", "2027-02-28T23:59:59.999999999Z", "2027-03-01T00:00:00.000000001Z",
+		"2027-03-01T00:00:00+01:00", "2028-02-29T23:59:59Z", "2028-03-01T00:00:00Z", "2100-02-28T23:59:59Z",
+		"2100-03-01T00:59:59+01:00", "1969-12-31T23:59:59.5Z", "1970-01-01T00:00:00Z", "2000-02-29T12:00:00Z",
+		"0001-01-01T00:00:00Z", "0001-01-01T00:01:00+00:01", "9999-12-31T23:59:59.999999999Z"}
 )
 
 // The names of limit/instance/1 by their type.
@@ -162,6 +168,54 @@ func (m *maker) truth(depth int) *node {
 	return n
 }
 
+// condition makes a formula on condition/1: the tags in each of their forms, and times.
+func (m *maker) condition(depth int) *node {
+	of := func() *node { return m.condition(depth - 1) }
+	if depth > 0 {
+		switch m.IntN(6) {
+		case 0, 1:
+			return part("and", of(), of())
+		case 2, 3:
+			return part("or", of(), of())
+		case 4:
+			return part("not", of())
+		}
+		if m.IntN(3) == 0 {
+			return part("cond", of(), of(), of())
+		}
+	}
+	tags := &node{op: "name", s: "resource.tags"}
+	key := &node{op: "string", s: pick(m, someKeys), form: m.IntN(4)}
+	tag := &node{op: "field", s: key.s, parts: []*node{tags}}
+	if m.IntN(2) == 0 {
+		tag = part("index", tags, key)
+	}
+	equal := pick(m, []string{"==", "!="})
+	switch m.IntN(8) {
+	case 0:
+		return &node{op: "has", s: key.s, parts: []*node{tags}}
+	case 1:
+		return part("in", key, tags)
+	case 2:
+		return part("in", tag, part("list", m.constant("string"), m.constant("string"), m.constant("string")))
+	case 3:
+		return part(equal, m.constant("string"), tag)
+	case 4:
+		return part(equal, tag, m.constant("string"))
+	}
+	return part(pick(m, []string{"<", "<=", ">", ">=", equal}), m.time(2), m.time(2))
+}
+
+func (m *maker) time(depth int) *node {
+	switch at := m.IntN(6); {
+	case at < 3:
+		return &node{op: "time", s: pick(m, someTimes), form: m.IntN(4)}
+	case at == 3 && depth > 0:
+		return part("cond", m.condition(0), m.time(depth-1), m.time(depth-1))
+	}
+	return &node{op: "name", s: "request.time"}
+}
+
 // object makes a value of a type of a view, and gives every field in it its whole name.
 func (m *maker) object(k *kind, name string, named map[string]any) any {
 	if k.fields != nil {
@@ -179,6 +233,11 @@ func (m *maker) object(k *kind, name string, named map[string]any) any {
 		v = pick(m, someTexts)
 	case types.BoolKind:
 		v = m.IntN(2) == 0
+	case types.TimestampKind:
+		text := pick(m, someTimes)
+		named[name] = momentOf(text)
+		at, _ := instant(text)
+		return at
 	case types.ListKind:
 		list := []any{}
 		for range m.IntN(4) {
@@ -198,11 +257,20 @@ func (m *maker) object(k *kind, name string, named map[string]any) any {
 
 // differences runs `count` formulas on both evaluators, and gives those whose answers differ.
 func differences(t *testing.T, s second, seed uint64, count int) (differ []string, failed int) {
-	v := views(t)["limit/instance/1"]
+	limit := func(m *maker) *node { return m.of("bool", 1+m.IntN(5)) }
+	return differencesOf(t, views(t)["limit/instance/1"], limit, s, seed, count)
+}
+
+func conditionDifferences(t *testing.T, s second, seed uint64, count int) (differ []string, failed int) {
+	condition := func(m *maker) *node { return m.condition(m.IntN(5)) }
+	return differencesOf(t, conditions(t), condition, s, seed, count)
+}
+
+func differencesOf(t *testing.T, v *View, makes func(*maker) *node, s second, seed uint64, count int) (differ []string, failed int) {
 	m := &maker{Rand: rand.New(rand.NewPCG(seed, 0))}
 	refused := 0
 	for range count {
-		formula := m.of("bool", 1+m.IntN(5))
+		formula := makes(m)
 		made, f := v.make(formula.String())
 		if f != nil {
 			// Its size alone can be wrong with it.
@@ -235,6 +303,15 @@ func differences(t *testing.T, s second, seed uint64, count int) (differ []strin
 // Generated formulas give the same answer in cel-go and in the second evaluator, on generated
 // objects. TORNGAT_FORMULAS is how many; every seed is another set of them.
 func TestTwoEvaluatorsGiveTheSameAnswers(t *testing.T) {
+	theSameAnswers(t, differences)
+}
+
+func TestTwoEvaluatorsGiveTheSameAnswersToConditions(t *testing.T) {
+	theSameAnswers(t, conditionDifferences)
+}
+
+func theSameAnswers(t *testing.T, differences func(*testing.T, second, uint64, int) ([]string, int)) {
+	t.Helper()
 	count, seed := 20_000, rand.Uint64()
 	if n, err := strconv.Atoi(os.Getenv("TORNGAT_FORMULAS")); err == nil {
 		count = n
@@ -257,6 +334,11 @@ func TestTheComparisonFindsAPlantedBug(t *testing.T) {
 	for _, bug := range []string{"and", "modulo"} {
 		if differ, _ := differences(t, second{bug}, 1, 20_000); len(differ) == 0 {
 			t.Errorf("%s: not found", bug)
+		}
+	}
+	for _, bug := range []string{"and", "offset"} {
+		if differ, _ := conditionDifferences(t, second{bug}, 1, 20_000); len(differ) == 0 {
+			t.Errorf("%s: not found in conditions", bug)
 		}
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"slices"
 	"strings"
@@ -25,14 +26,16 @@ type vector struct {
 	Refused Reason
 	// Reads are the names that the check gives for one that it takes.
 	Reads []string
+	// Tags are the tags that the check says it names: on condition/1 alone.
+	Tags []NamedTag
 	// Answer is what it gives, or Fails why it gives none.
 	Answer *bool
 	Fails  Reason
 }
 
-func vectors(t testing.TB) []vector {
+func vectors(t testing.TB, dir string) []vector {
 	t.Helper()
-	files, err := filepath.Glob("testdata/vectors/*.json")
+	files, err := filepath.Glob(dir + "/vectors/*.json")
 	if err != nil || len(files) == 0 {
 		t.Fatalf("no vectors: %v", err)
 	}
@@ -52,13 +55,22 @@ func vectors(t testing.TB) []vector {
 }
 
 func TestTheVectorsOfTheLanguage(t *testing.T) {
-	e := NewEngine(views(t))
-	v := e.Views["limit/instance/1"]
-	input, ok := v.Input(said(t, instance))
+	theVectorsHold(t, views(t)["limit/instance/1"], "testdata", instance)
+}
+
+// Those of condition/1, of whose formulas the check also tells every tag, and which have times.
+func TestTheVectorsOfConditions(t *testing.T) {
+	theVectorsHold(t, conditions(t), "testdata/conditions", tagged)
+}
+
+func theVectorsHold(t *testing.T, v *View, dir, object string) {
+	t.Helper()
+	e := NewEngine(map[string]*View{v.Name: v})
+	input, ok := v.Input(said(t, object))
 	if !ok {
 		t.Fatal("the object is not one of the view")
 	}
-	for _, c := range vectors(t) {
+	for _, c := range vectors(t, dir) {
 		m, refused := e.Check(v, c.Formula)
 		answer, failed := e.Evaluate(context.Background(), v, c.Formula, input)
 		if c.Refused != "" {
@@ -75,6 +87,8 @@ func TestTheVectorsOfTheLanguage(t *testing.T) {
 			t.Errorf("%q: refused as %s", c.Formula, refused.Reason)
 		case !slices.Equal(m.Names, c.Reads):
 			t.Errorf("%q: reads %q", c.Formula, m.Names)
+		case !reflect.DeepEqual(m.Tags, c.Tags):
+			t.Errorf("%q: names the tags %q", c.Formula, m.Tags)
 		case c.Answer == nil && (failed == nil || failed.Reason != c.Fails):
 			t.Errorf("%q: gives %v, %v, and must fail as %s", c.Formula, answer, failed, c.Fails)
 		case c.Answer != nil && (failed != nil || answer != *c.Answer):
@@ -152,6 +166,63 @@ func TestAnInputMustBeAsItsViewSays(t *testing.T) {
 	} {
 		if _, ok := v.Input(said(t, bad)); ok {
 			t.Errorf("%s is taken", bad)
+		}
+	}
+}
+
+// The time of an input is read as one in a formula is; the tags are any texts.
+func TestAnInputOfConditions(t *testing.T) {
+	v := conditions(t)
+	const input = `{"resource": {"tags": {TAGS}}, "request": {"time": TIME}}`
+	is := func(tags, at string) bool {
+		_, ok := v.Input(said(t, strings.NewReplacer("TAGS", tags, "TIME", at).Replace(input)))
+		return ok
+	}
+	for _, at := range []string{"2027-03-01T00:00:00Z", "2027-03-01T00:00:00.123456789Z", "2027-03-01T02:00:00+02:00"} {
+		if !is(`"a": "b", "": "not a name"`, `"`+at+`"`) {
+			t.Errorf("%s is refused", at)
+		}
+	}
+	for _, at := range []string{`""`, `"2027-03-01"`, `"2027-02-30T00:00:00Z"`, `"10000-01-01T00:00:00Z"`, `1803859200`, `null`, `true`} {
+		if is("", at) {
+			t.Errorf("%s is taken for a time", at)
+		}
+	}
+	if is(`"a": 1`, `"2027-03-01T00:00:00Z"`) {
+		t.Error("a number is taken for a tag")
+	}
+	if is(`"a": "b"}, "name": {`, `"2027-03-01T00:00:00Z"`) {
+		t.Error("another field is taken")
+	}
+	// To the nanosecond.
+	for at, want := range map[string]bool{"00.999999999Z": true, "01Z": false} {
+		in, ok := v.Input(said(t, strings.NewReplacer("TAGS", "", "TIME", `"2027-03-01T00:00:`+at+`"`).Replace(input)))
+		if got, f := NewEngine(nil).Evaluate(context.Background(), v, "request.time < timestamp('2027-03-01T00:00:01Z')", in); !ok || f != nil || got != want {
+			t.Errorf("at %s: %t, %+v", at, got, f)
+		}
+	}
+}
+
+// What conditions add to the language is in no view of the limits, whose formulas mean what they did.
+func TestOnlyConditionsHaveTimesAndNamedTags(t *testing.T) {
+	for name, v := range views(t) {
+		m, f := v.make("project.tags.env.startsWith('p') && size(project.tags) > 0")
+		if f != nil || m.measured.Tags != nil {
+			t.Errorf("%s: %+v, %+v", name, m, f)
+		}
+		if _, f := v.make("timestamp('2027-03-01T00:00:00Z') == timestamp('2027-03-01T00:00:00Z')"); f == nil || f.Reason != NotAllowed {
+			t.Errorf("%s has times: %+v", name, f)
+		}
+	}
+	v := conditions(t)
+	for name := range v.env.Functions() {
+		if _, ok := functions[name]; !ok && name != "timestamp" {
+			t.Errorf("conditions have %s", name)
+		}
+	}
+	for _, text := range []string{"google.protobuf.Timestamp == google.protobuf.Timestamp", "timestamp == timestamp"} {
+		if _, f := v.make(text); f == nil || f.Reason != UnknownName {
+			t.Errorf("%s: %+v", text, f)
 		}
 	}
 }

@@ -4,11 +4,14 @@
 over a local socket (AGPL-3.0-or-later; `vendor/` has its own licences). docs/ARCHITECTURE.md says
 where it stands, docs/SECURITY-NOTES.md what it must hold.
 
-- `views/`: what a formula can read, made by a test of `api/`. Not edited by hand.
+- `views/`: what the formula of a limit can read, made by a test of `api/`. Not edited by hand.
+- `conditions/views/`: the same for the condition of a role binding or a deny rule, from
+  `crates/formula-client/src/condition.rs`, whose test compares them.
 - `internal/formula`: the allowed part of the language, its bounds, the check and the run.
 - `internal/wire`: the program's side of the protocol of `crates/formula-client`.
 - `internal/serve`: connections, turns and time.
-- `cmd/torngat-formulas`: the program.
+- `cmd/torngat-formulas`: the program. With the word `conditions` after its socket it serves conditions,
+  and otherwise limits, never both.
 - `../image/sysext/tree/usr/lib/systemd/system/torngat-formulas.service`: how it runs on a node;
   `../image/test/formulas-unit.sh` looks at it there.
 - `internal/scancheck`: compares the API's scan of a formula with CEL's own reader. A check only.
@@ -28,14 +31,17 @@ Go is the version in `go.mod`. Nothing is fetched: every module is in `vendor/`.
     TORNGAT_FORMULAS=100000 go test ./internal/formula -run TwoEvaluators -v   # more formulas
     TORNGAT_SEED=1 go test ./internal/formula -run TwoEvaluators -v            # the same again
     go test ./internal/formula -run '^$' -fuzz FuzzFormula -fuzztime 1m
+    go test ./internal/formula -run '^$' -fuzz FuzzCondition -fuzztime 1m
     go test ./internal/serve -run '^$' -fuzz FuzzFrame -fuzztime 1m
     CGO_ENABLED=1 go test -race ./internal/serve                               # needs a C compiler
 
 ## Rules
 
 - **The language** is the list in `internal/formula/language.go`. It is a contract: a part is only
-  ever added, it is standard CEL, and it comes with vectors. cel-go's own extensions stay out.
-- **Vectors** (`internal/formula/testdata/vectors/`) are only added, in a new file, and name no
+  ever added, it is standard CEL, and it comes with vectors. cel-go's own extensions stay out. What a
+  view adds goes by the types of its fields: one with a `time` has `timestamp('...')` and the order of
+  times (`withTimes`), and `tags` are used in the forms of `exact` alone. The limits have neither.
+- **Vectors** (`internal/formula/testdata/vectors/`, and `testdata/conditions/vectors/`) are only added, in a new file, and name no
   implementation. A case that the fuzzer finds becomes one.
 - **Another version of cel-go** has a pull request of its own: `go.mod`, `vendor/`, `licences.toml`
   and the name in `internal/formula/formula.go`. It changes no vector and no number in `conformance-answered.json`. If
@@ -47,3 +53,6 @@ Go is the version in `go.mod`. Nothing is fetched: every module is in `vendor/`.
   vectors that the scan refuses first.
 - **What cel-go does and the language does not say:** the smallest whole number `% -1` is an
   overflow; `[1, 2,]` is a list; an index past the end of a list fails as `other`, not `missing_key`.
+- **A written time** is less than cel-go takes: `yyyy-mm-ddThh:mm:ss`, at most nine digits of a second,
+  and `Z` or an offset, in capital letters; from year 1 to 9999, without a leap second. Another one is
+  refused by the check, as `not_allowed`.

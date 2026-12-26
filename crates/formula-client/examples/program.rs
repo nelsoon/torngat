@@ -5,6 +5,7 @@
 //!
 //! `program PROGRAM TESTDATA`: the program, and `formulas/internal/formula/testdata`.
 
+use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Child, Command};
@@ -12,8 +13,13 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::Value;
+use time::OffsetDateTime;
+use torngat_api::Name;
 use torngat_api::custom_limit::LimitedKind;
-use torngat_formula_client::{CallError, Checked, Down, Evaluated, Formulas, MAX_FORMULAS, Reason};
+use torngat_formula_client::{
+    CallError, Checked, CheckedCondition, Down, Evaluated, Formulas, MAX_CONDITIONS, MAX_FORMULAS,
+    NamedTag, Reason,
+};
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -35,6 +41,9 @@ struct Vector {
     refused: Option<Reason>,
     #[serde(default)]
     reads: Vec<String>,
+    /// On conditions alone.
+    #[serde(default)]
+    tags: Vec<NamedTag>,
     answer: Option<bool>,
     fails: Option<Reason>,
 }
@@ -43,8 +52,8 @@ struct Vector {
 struct Running(Child);
 
 impl Running {
-    async fn start(program: &str, socket: &Path) -> Result<Self, Failure> {
-        let mut running = Self(Command::new(program).arg(socket).spawn()?);
+    async fn start(program: &str, socket: &Path, views: &[&str]) -> Result<Self, Failure> {
+        let mut running = Self(Command::new(program).arg(socket).args(views).spawn()?);
         for _ in 0..500 {
             if tokio::net::UnixStream::connect(socket).await.is_ok() {
                 return Ok(running);
@@ -65,6 +74,86 @@ impl Drop for Running {
     }
 }
 
+/// The input of the vectors of conditions.
+#[derive(Deserialize)]
+struct Node {
+    resource: Tags,
+    request: Asked,
+}
+
+#[derive(Deserialize)]
+struct Tags {
+    tags: BTreeMap<Name, String>,
+}
+
+#[derive(Deserialize)]
+struct Asked {
+    #[serde(with = "time::serde::rfc3339")]
+    time: OffsetDateTime,
+}
+
+fn vectors(testdata: &Path) -> Result<Vec<Vector>, Failure> {
+    let mut vectors: Vec<Vector> = Vec::new();
+    for file in std::fs::read_dir(testdata.join("vectors"))? {
+        let file = std::fs::read(file?.path())?;
+        vectors.extend(serde_json::from_slice::<Vec<Vector>>(&file)?);
+    }
+    if vectors.is_empty() {
+        return Err("no vectors".into());
+    }
+    Ok(vectors)
+}
+
+/// The same for the program that serves conditions: its vectors, each tag that they name, and a full
+/// request.
+async fn conditions(program: &str, testdata: &Path, socket: &Path) -> Result<usize, Failure> {
+    let on: Node = serde_json::from_slice(&std::fs::read(testdata.join("instance.json"))?)?;
+    let (tags, now) = (on.resource.tags, on.request.time);
+    let _running = Running::start(program, socket, &["conditions"]).await?;
+    let mut formulas = Formulas::for_conditions(socket.to_owned());
+    formulas.set_within(WITHIN);
+    let (mut holding, mut wrong) = (0, 0);
+    for v in vectors(testdata)? {
+        let one = [v.formula.as_str()];
+        let checked = match formulas.check_conditions(&one).await {
+            // A name in backticks: refused either way.
+            Err(CallError::Unasked) if v.refused.is_some() => continue,
+            said => said?.results,
+        };
+        let ran = formulas.evaluate_conditions(&one, &tags, now).await?;
+        let as_checked = match (&checked[..], v.refused) {
+            ([CheckedCondition::Measured(m)], None) => m.names == v.reads && m.tags == v.tags,
+            ([CheckedCondition::Failed(f)], Some(why)) => f.reason == why,
+            _ => false,
+        };
+        if as_checked && has_run(&v, &ran.results) {
+            holding += 1;
+        } else {
+            wrong += 1;
+            eprintln!("not as its vector says: {:?}", v.formula);
+        }
+    }
+    if wrong > 0 {
+        return Err(format!("{wrong} vectors of conditions are wrong").into());
+    }
+    let many = ["has(resource.tags.env) && request.time > timestamp('2020-01-01T00:00:00Z')";
+        MAX_CONDITIONS];
+    let ran = formulas.evaluate_conditions(&many, &tags, now).await?;
+    if ran.results.len() != many.len() || !ran.results.iter().all(Evaluated::passes) {
+        return Err("a full request on conditions does not pass".into());
+    }
+    Ok(holding)
+}
+
+/// Whether the one result is what `v` says.
+fn has_run(v: &Vector, ran: &[Evaluated]) -> bool {
+    match ran {
+        [Evaluated::Truth(t)] => Some(t.value) == v.answer,
+        [Evaluated::Failed(f)] => Some(f.reason) == v.refused.or(v.fails),
+        _ => false,
+    }
+}
+
 /// Whether the program says of `v` what `v` says; `None` for one that the scan refuses, which is not
 /// sent.
 async fn holds(formulas: &Formulas, v: &Vector, input: &Value) -> Result<Option<bool>, CallError> {
@@ -82,12 +171,7 @@ async fn holds(formulas: &Formulas, v: &Vector, input: &Value) -> Result<Option<
         ([Checked::Failed(f)], Some(why)) => f.reason == why,
         _ => false,
     };
-    let as_ran = match &ran[..] {
-        [Evaluated::Truth(t)] => Some(t.value) == v.answer,
-        [Evaluated::Failed(f)] => Some(f.reason) == v.refused.or(v.fails),
-        _ => false,
-    };
-    Ok(Some(as_checked && as_ran))
+    Ok(Some(as_checked && has_run(v, &ran)))
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -98,18 +182,13 @@ async fn main() -> Result<(), Failure> {
     };
     let testdata = Path::new(testdata);
     let input: Value = serde_json::from_slice(&std::fs::read(testdata.join("instance.json"))?)?;
-    let mut vectors: Vec<Vector> = Vec::new();
-    for file in std::fs::read_dir(testdata.join("vectors"))? {
-        vectors.extend(serde_json::from_slice::<Vec<Vector>>(&std::fs::read(
-            file?.path(),
-        )?)?);
-    }
+    let vectors = vectors(testdata)?;
 
     let dir = tempfile::tempdir()?;
     // As its unit's: the program refuses another.
     std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o2750))?;
     let socket = dir.path().join("s");
-    let running = Running::start(program, &socket).await?;
+    let running = Running::start(program, &socket, &[]).await?;
     let mut formulas = Formulas::new(socket.clone());
     formulas.set_within(WITHIN);
     let (mut wrong, mut unsent) = (0, 0);
@@ -123,7 +202,7 @@ async fn main() -> Result<(), Failure> {
             }
         }
     }
-    if vectors.is_empty() || wrong > 0 {
+    if wrong > 0 {
         return Err(format!("{wrong} of {} vectors are wrong", vectors.len()).into());
     }
 
@@ -156,10 +235,13 @@ async fn main() -> Result<(), Failure> {
     if formulas.evaluate(VM, &many, &input).await != Err(CallError::Down(Down::NoSocket)) {
         return Err("a program that is gone is not down".into());
     }
-    let _again = Running::start(program, &socket).await?;
+    let _again = Running::start(program, &socket, &[]).await?;
     if !all_pass(formulas.evaluate(VM, &many, &input).await?.results) {
         return Err("a program that was started again does not answer".into());
     }
+    let conditions =
+        conditions(program, &testdata.join("conditions"), &dir.path().join("c")).await?;
+    println!("program: {conditions} vectors of conditions hold");
     println!(
         "program: {} vectors hold, {unsent} more were stopped by the scan and not sent; it comes back",
         vectors.len() - unsent

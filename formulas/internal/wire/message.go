@@ -8,8 +8,10 @@ import (
 const (
 	// Protocol is the version of the messages, and the only one the program takes.
 	Protocol = 1
-	// MaxFormulas is the most formulas of one request.
+	// MaxFormulas is the most formulas of one request on limits.
 	MaxFormulas = 8
+	// MaxConditions is the most of one on conditions: MAX_FORMULAS_ASKED of crates/iam.
+	MaxConditions = 96
 	// maxImplementation is the longest name that a side gives itself.
 	maxImplementation = 64
 )

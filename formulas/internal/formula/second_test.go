@@ -13,10 +13,10 @@ import (
 // no code with cel-go: its own tree, a printer that writes the fewest brackets the grammar allows,
 // and the evaluation. The tests compare the two (differential_test.go).
 
-// Values are int64, string, bool, []any and map[string]any; an evalError is no value.
+// Values are int64, string, bool, moment, []any and map[string]any; an evalError is no value.
 type evalError string
 
-// node is a part of a formula. Its op is int, string, bool, name, list, not, neg, cond, or, and, an
+// node is a part of a formula. Its op is int, string, bool, time, name, list, not, neg, cond, or, and, an
 // operator as it is written, index, field, has, size, contains, startsWith, endsWith, all or exists.
 type node struct {
 	op    string
@@ -86,6 +86,8 @@ func (n *node) String() string {
 		return quote(n.s, n.form)
 	case "bool":
 		return fmt.Sprint(n.b)
+	case "time":
+		return "timestamp(" + quote(n.s, n.form) + ")"
 	case "name":
 		return n.s
 	case "list":
@@ -130,6 +132,49 @@ type second struct {
 	bug string
 }
 
+// moment is a time: the seconds since the first day of year 0 in UTC, and the nanoseconds in the second.
+type moment [2]int64
+
+// momentOf reads a time that is written right: yyyy-mm-ddThh:mm:ss, a fraction, and Z or an offset.
+func momentOf(text string) moment {
+	digits := func(s string) (n int64) {
+		for _, d := range s {
+			n = 10*n + int64(d-'0')
+		}
+		return n
+	}
+	year, month, day := digits(text[:4]), digits(text[5:7]), digits(text[8:10])
+	days := day - 1
+	leap := func(y int64) bool { return y%4 == 0 && (y%100 != 0 || y%400 == 0) }
+	for y := range year {
+		days += 365
+		if leap(y) {
+			days++
+		}
+	}
+	for m := range month - 1 {
+		days += []int64{31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31}[m]
+		if m == 1 && leap(year) {
+			days++
+		}
+	}
+	seconds := ((days*24+digits(text[11:13]))*60+digits(text[14:16]))*60 + digits(text[17:19])
+	rest, nanos := text[19:], int64(0)
+	if rest[0] == '.' {
+		end := strings.IndexAny(rest, "Z+-")
+		nanos = digits((rest[1:end] + "000000000")[:9])
+		rest = rest[end:]
+	}
+	if rest != "Z" {
+		offset := (digits(rest[1:3])*60 + digits(rest[4:6])) * 60
+		if rest[0] == '-' {
+			offset = -offset
+		}
+		seconds -= offset
+	}
+	return moment{seconds, nanos}
+}
+
 func isError(v any) bool { _, ok := v.(evalError); return ok }
 
 func (s second) eval(n *node, names map[string]any) any {
@@ -143,6 +188,11 @@ func (s second) eval(n *node, names map[string]any) any {
 		return n.b
 	case "name":
 		return names[n.s]
+	case "time":
+		if s.bug == "offset" {
+			return momentOf(n.s[:19] + "Z")
+		}
+		return momentOf(n.s)
 	case "list":
 		list := []any{}
 		for _, e := range p {
@@ -237,6 +287,9 @@ func order(a, b any) int {
 		return big.NewInt(a).Cmp(big.NewInt(b.(int64)))
 	case string:
 		return slices.Compare([]rune(a), []rune(b.(string))) // by code point
+	case moment:
+		other := b.(moment)
+		return slices.Compare(a[:], other[:])
 	}
 	switch {
 	case a == b:

@@ -9,21 +9,55 @@ use serde_json::value::RawValue;
 use torngat_api::custom_limit::views::declaration;
 use torngat_api::custom_limit::{LimitedKind, MAX_PER_KIND};
 
+use crate::condition;
+
 /// The version this release speaks, and the only one it takes.
 pub const PROTOCOL: u32 = 1;
-/// Most formulas of one request.
+/// Most formulas of one request on a limit.
 pub const MAX_FORMULAS: usize = MAX_PER_KIND;
+/// Most formulas of one request on conditions: `MAX_FORMULAS_ASKED` of `crates/iam`.
+pub const MAX_CONDITIONS: usize = 96;
 /// Largest input of a request, as JSON, in bytes.
 pub const MAX_INPUT: usize = 128 * 1024;
 /// Longest name that a program gives itself.
 const MAX_IMPLEMENTATION_LEN: usize = 64;
+
+/// What a formula is written for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum View {
+    Limit(LimitedKind),
+    Condition,
+}
+
+impl View {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Limit(kind) => kind.view(),
+            Self::Condition => condition::VIEW,
+        }
+    }
+
+    pub fn max_formulas(self) -> usize {
+        match self {
+            Self::Limit(_) => MAX_FORMULAS,
+            Self::Condition => MAX_CONDITIONS,
+        }
+    }
+
+    fn names(self) -> BTreeSet<String> {
+        match self {
+            Self::Limit(kind) => names(kind),
+            Self::Condition => names_in(&condition::declaration()),
+        }
+    }
+}
 
 /// The first message of each side.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hello {
     pub protocol: u32,
-    /// The views it knows (`limit/instance/1`).
+    /// The views it knows (`limit/instance/1`), or asks about.
     pub views: Vec<String>,
     /// Which program and version it is: what a formula was checked with. For the operator, never for
     /// a customer.
@@ -31,13 +65,11 @@ pub struct Hello {
 }
 
 impl Hello {
-    /// Whether formulas on every view of this release can be asked of the program that says this.
-    pub(crate) fn serves_all(&self) -> bool {
+    /// Whether formulas on each of `views` can be asked of the program that says this.
+    pub(crate) fn serves_all(&self, views: &[String]) -> bool {
         let name = &self.implementation;
         self.protocol == PROTOCOL
-            && LimitedKind::ALL
-                .iter()
-                .all(|k| self.views.iter().any(|v| v == k.view()))
+            && views.iter().all(|v| self.views.contains(v))
             && (1..=MAX_IMPLEMENTATION_LEN).contains(&name.len())
             && name.bytes().all(|b| b == b' ' || b.is_ascii_graphic())
     }
@@ -146,44 +178,103 @@ pub enum Checked {
     Failed(Failed),
 }
 
-/// A result, against the formula it is said to be of, for a limit on `kind`.
+/// The key of a tag that a formula names, with the values that it compares it with. They are as the
+/// formula has them: none need be the name of a tag.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NamedTag {
+    pub key: String,
+    pub values: Vec<String>,
+}
+
+/// What the formula of a condition that can be kept is like.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MeasuredCondition {
+    /// The fields it reads.
+    pub names: Vec<String>,
+    /// Every tag that its answer can rest on, in the order of their keys, each once with its values
+    /// in their order, each once.
+    pub tags: Vec<NamedTag>,
+    /// Of the parsed formula.
+    pub depth: u32,
+    pub nodes: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum CheckedCondition {
+    Measured(MeasuredCondition),
+    Failed(Failed),
+}
+
+/// A result, against the formula it is said to be of, on `view`.
 pub(crate) trait Of {
-    fn can_be_of(&self, formula: &str, kind: LimitedKind) -> bool;
+    fn can_be_of(&self, formula: &str, view: View) -> bool;
 }
 
 impl Of for Failed {
-    fn can_be_of(&self, formula: &str, _: LimitedKind) -> bool {
+    fn can_be_of(&self, formula: &str, _: View) -> bool {
         self.at
             .is_none_or(|at| at as usize <= formula.chars().count())
     }
 }
 
 impl Of for Evaluated {
-    fn can_be_of(&self, formula: &str, kind: LimitedKind) -> bool {
+    fn can_be_of(&self, formula: &str, view: View) -> bool {
         match self {
             Self::Truth(_) => true,
-            Self::Failed(f) => f.can_be_of(formula, kind),
+            Self::Failed(f) => f.can_be_of(formula, view),
         }
     }
 }
 
 impl Of for Checked {
-    /// Every name is of a field of the view, once.
-    fn can_be_of(&self, formula: &str, kind: LimitedKind) -> bool {
+    fn can_be_of(&self, formula: &str, view: View) -> bool {
         match self {
-            Self::Measured(m) => {
-                let mut fields = names(kind);
-                m.names.iter().all(|n| fields.remove(n))
-            }
-            Self::Failed(f) => f.can_be_of(formula, kind),
+            Self::Measured(m) => are_of(&m.names, view),
+            Self::Failed(f) => f.can_be_of(formula, view),
         }
     }
+}
+
+impl Of for CheckedCondition {
+    /// And every tag is in the formula, as far as that is seen without reading it: a text that it had
+    /// to write with an escape is not looked for. None is named without the field, nor the field
+    /// without one.
+    fn can_be_of(&self, formula: &str, view: View) -> bool {
+        let is_there = |text: &String| {
+            formula.contains(text.as_str()) || text.contains(['\\', '\'', '"', '\n', '\t'])
+        };
+        match self {
+            Self::Measured(m) => {
+                are_of(&m.names, view)
+                    && m.tags.is_empty() != m.names.iter().any(|n| n == "resource.tags")
+                    && m.tags.is_sorted_by(|a, b| a.key < b.key)
+                    && m.tags.iter().all(|t| {
+                        t.values.is_sorted_by(|a, b| a < b)
+                            && t.values.iter().chain([&t.key]).all(is_there)
+                    })
+            }
+            Self::Failed(f) => f.can_be_of(formula, view),
+        }
+    }
+}
+
+/// Whether every name is of a field of the view, once.
+fn are_of(names: &[String], view: View) -> bool {
+    let mut fields = view.names();
+    names.iter().all(|n| fields.remove(n))
 }
 
 /// The names that a formula on `kind` can be said to read: every field of the view and every object
 /// in it (`resource`, `resource.spec`, `resource.spec.disks`). What is in a list or a map goes by
 /// the name of the list or the map.
 pub fn names(kind: LimitedKind) -> BTreeSet<String> {
+    names_in(&declaration(kind))
+}
+
+fn names_in(declaration: &Value) -> BTreeSet<String> {
     fn under(fields: &Value, at: &str, all: &mut BTreeSet<String>) {
         for (name, declared) in fields.as_object().into_iter().flatten() {
             let name = format!("{at}{name}");
@@ -192,7 +283,7 @@ pub fn names(kind: LimitedKind) -> BTreeSet<String> {
         }
     }
     let mut all = BTreeSet::new();
-    under(&declaration(kind)["fields"], "", &mut all);
+    under(&declaration["fields"], "", &mut all);
     all
 }
 

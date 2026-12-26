@@ -56,8 +56,16 @@ type Failed struct {
 type Measured struct {
 	// Names are the fields that it reads.
 	Names []string `json:"names"`
-	Depth int      `json:"depth"`
-	Nodes int      `json:"nodes"`
+	// Tags are the tags that it names; nil, and not in the answer, on a view without.
+	Tags  []NamedTag `json:"tags,omitzero"`
+	Depth int        `json:"depth"`
+	Nodes int        `json:"nodes"`
+}
+
+// NamedTag is the key of a tag that a formula names, with the values that it compares it with.
+type NamedTag struct {
+	Key    string   `json:"key"`
+	Values []string `json:"values"`
 }
 
 // made is a checked formula, ready to run.
@@ -88,7 +96,8 @@ func (v *View) makeOf(text string, t *cel.Type) (*made, *Failed) {
 		return nil, &Failed{Reason: NotAllowed, At: &i}
 	}
 	tree := parsed.NativeRep()
-	w := walk{view: v, info: tree.SourceInfo(), names: map[string]bool{}}
+	w := walk{view: v, info: tree.SourceInfo(), names: map[string]bool{},
+		tags: map[string]map[string]bool{}, used: map[int64]bool{}}
 	if f := w.one(tree.Expr(), 1); f != nil {
 		return nil, f
 	}
@@ -108,10 +117,21 @@ func (v *View) makeOf(text string, t *cel.Type) (*made, *Failed) {
 	if err != nil {
 		return nil, &Failed{Reason: Other}
 	}
-	// Never nil, which would be null in the answer.
-	names := slices.AppendSeq([]string{}, maps.Keys(w.names))
-	slices.Sort(names)
-	return &made{program, tree.SourceInfo(), Measured{names, w.depth, w.nodes}}, nil
+	measured := Measured{Names: sorted(w.names), Depth: w.depth, Nodes: w.nodes}
+	if v.tagged {
+		measured.Tags = []NamedTag{}
+		for _, key := range sorted(w.tags) {
+			measured.Tags = append(measured.Tags, NamedTag{key, sorted(w.tags[key])})
+		}
+	}
+	return &made{program, tree.SourceInfo(), measured}, nil
+}
+
+// sorted is never nil, which would be null in the answer.
+func sorted[T any](names map[string]T) []string {
+	all := slices.AppendSeq([]string{}, maps.Keys(names))
+	slices.Sort(all)
+	return all
 }
 
 func control(r rune) bool { return unicode.IsControl(r) && r != '\n' && r != '\t' }

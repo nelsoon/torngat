@@ -1,6 +1,7 @@
 package formula
 
 import (
+	"maps"
 	"slices"
 
 	"cel.dev/cel-go/cel"
@@ -48,10 +49,26 @@ var functions = map[string][]string{
 	"endsWith":            nil,
 }
 
+// withTimes is the allowed part for a view that has a time: functions, and besides a time that the
+// formula writes, and the order of two times. cel-go counts 1 for each of them. That is right for the
+// order; for timestamp() it is as long as its text is short, so it takes only a text that is a time
+// (isTime). Nothing else is allowed on a time: no duration, no part of a date, no conversion.
+var withTimes = func() map[string][]string {
+	all := maps.Clone(functions)
+	all["timestamp"] = []string{"string_to_timestamp"}
+	for name, overload := range map[string]string{
+		"_<_": "less_timestamp", "_<=_": "less_equals_timestamp",
+		"_>_": "greater_timestamp", "_>=_": "greater_equals_timestamp",
+	} {
+		all[name] = append(slices.Clone(all[name]), overload)
+	}
+	return all
+}()
+
 // language is the environment without the names of a view.
-func language() []cel.EnvOption {
+func language(parts map[string][]string) []cel.EnvOption {
 	allowed := env.NewLibrarySubset().AddIncludedMacros("all", "exists", "has")
-	for name, overloads := range functions {
+	for name, overloads := range parts {
 		f := &env.Function{Name: name}
 		for _, id := range overloads {
 			f.Overloads = append(f.Overloads, &env.Overload{ID: id})
@@ -79,6 +96,10 @@ type walk struct {
 	names map[string]bool
 	// the names that the loop around makes; nil outside of one
 	loop []string
+	// the tags that it names: each key with its values
+	tags map[string]map[string]bool
+	// where the tags of the view are used in one of the forms of exact
+	used map[int64]bool
 }
 
 func (w *walk) fail(e ast.Expr, why Reason) *Failed {
@@ -115,6 +136,9 @@ func (w *walk) one(e ast.Expr, depth int) *Failed {
 		}
 	case ast.IdentKind:
 		if name := e.AsIdent(); w.view.fields[name] != nil {
+			if w.isWholeTags(e, w.view.fields[name]) {
+				return w.fail(e, NotAllowed)
+			}
 			w.names[name] = true
 		} else if !slices.Contains(w.loop, name) {
 			return w.fail(e, UnknownName)
@@ -124,16 +148,42 @@ func (w *walk) one(e ast.Expr, depth int) *Failed {
 		// A field goes by its whole name alone. An object that is used in another way than for one
 		// of its fields is read whole, and so named.
 		if k, name, parts := w.field(e); k != nil {
+			if w.isWholeTags(e, k) {
+				return w.fail(e, NotAllowed)
+			}
 			w.names[name] = true
 			w.nodes += parts - 1
 			w.depth = max(w.depth, depth+parts-1)
 			return w.bounds(e)
 		}
-		return w.one(e.AsSelect().Operand(), depth+1)
+		s := e.AsSelect()
+		if s.IsTestOnly() {
+			w.exact(s.Operand(), s.FieldName())
+		}
+		// The check of types says it of another object. This one is not to be read whole.
+		if k, _, _ := w.field(s.Operand()); k != nil && k.fields != nil && k.holds(isTags) {
+			return w.fail(e, UnknownName)
+		}
+		return w.one(s.Operand(), depth+1)
 	case ast.CallKind:
 		c := e.AsCall()
-		if _, ok := functions[c.FunctionName()]; !ok {
+		if _, ok := w.view.functions[c.FunctionName()]; !ok {
 			return w.fail(e, NotAllowed)
+		}
+		switch args := c.Args(); c.FunctionName() {
+		case "_==_", "_!=_":
+			w.compared(args[0], args[1])
+			w.compared(args[1], args[0])
+		case "@in":
+			if key, ok := text(args[0]); ok {
+				w.exact(args[1], key)
+			} else if args[1].Kind() == ast.ListKind {
+				w.compared(args[0], args[1].AsList().Elements()...)
+			}
+		case "timestamp":
+			if c.IsMemberFunction() || len(args) != 1 || !isTime(args[0]) {
+				return w.fail(e, NotAllowed)
+			}
 		}
 		if c.IsMemberFunction() {
 			if f := w.one(c.Target(), depth+1); f != nil {
@@ -148,6 +198,73 @@ func (w *walk) one(e ast.Expr, depth int) *Failed {
 	}
 	// A constant of another type, or a map or an object that the formula makes.
 	return w.fail(e, NotAllowed)
+}
+
+// Tags are used in these forms alone, k and v being texts that the formula writes:
+//
+//	has(tags.k)   'k' in tags   tags.k == 'v'   tags.k != 'v'   tags.k in ['v', ...]
+//
+// with tags['k'] for tags.k too, as a key can have a hyphen. So all that a formula asks of them is
+// known when it is saved, by names that then stand for the tags of that day: one that is deleted and
+// made again is another. Any other use, also of an object that has them in it, is refused.
+
+// isWholeTags tells whether e, a field, has the tags in it and is in none of these forms.
+func (w *walk) isWholeTags(e ast.Expr, k *kind) bool {
+	return k.holds(isTags) && !w.used[e.ID()]
+}
+
+// exact notes that a formula asks for a key, if e is the tags.
+func (w *walk) exact(e ast.Expr, key string, values ...string) {
+	if k, _, _ := w.field(e); k == nil || !k.tags {
+		return
+	}
+	w.used[e.ID()] = true
+	if w.tags[key] == nil {
+		w.tags[key] = map[string]bool{}
+	}
+	for _, v := range values {
+		w.tags[key][v] = true
+	}
+}
+
+// compared notes what e is compared with, if it is a tag and they are texts.
+func (w *walk) compared(e ast.Expr, with ...ast.Expr) {
+	values := make([]string, len(with))
+	for i, v := range with {
+		var ok bool
+		if values[i], ok = text(v); !ok {
+			return
+		}
+	}
+	switch e.Kind() {
+	case ast.SelectKind:
+		if s := e.AsSelect(); !s.IsTestOnly() {
+			w.exact(s.Operand(), s.FieldName(), values...)
+		}
+	case ast.CallKind:
+		if c := e.AsCall(); c.FunctionName() == "_[_]" {
+			if key, ok := text(c.Args()[1]); ok {
+				w.exact(c.Args()[0], key, values...)
+			}
+		}
+	}
+}
+
+// text is a text that the formula writes.
+func text(e ast.Expr) (string, bool) {
+	if e.Kind() != ast.LiteralKind {
+		return "", false
+	}
+	s, ok := e.AsLiteral().(types.String)
+	return string(s), ok
+}
+
+func isTime(e ast.Expr) bool {
+	s, ok := text(e)
+	if ok {
+		_, ok = instant(s)
+	}
+	return ok
 }
 
 // comprehension is what all() and exists() turn into. A loop in a loop is refused, and so is one
@@ -218,7 +335,7 @@ func typed(e ast.Expr, a *ast.AST) *Failed {
 
 func known(t *types.Type) bool {
 	switch t.Kind() {
-	case types.BoolKind, types.IntKind, types.StringKind, types.StructKind:
+	case types.BoolKind, types.IntKind, types.StringKind, types.TimestampKind, types.StructKind:
 		return true
 	case types.ListKind, types.MapKind:
 		return !slices.ContainsFunc(t.Parameters(), func(p *types.Type) bool { return !known(p) })

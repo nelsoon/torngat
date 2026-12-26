@@ -49,6 +49,7 @@ CGO_ENABLED=1 go test -count=1 -race ./internal/serve ./internal/wire
 # deadline exceeded", a race in internal/fuzz). An input that finds something new is not made shorter.
 fuzz() { go test "$1" -run '^$' -fuzz "^$2\$" -fuzztime "${TORNGAT_FUZZ:-100000}x" -fuzzminimizetime 1x; }
 fuzz ./internal/formula FuzzFormula
+fuzz ./internal/formula FuzzCondition
 fuzz ./internal/serve FuzzFrame
 
 # The same program from two places, static.
