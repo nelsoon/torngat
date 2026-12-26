@@ -100,6 +100,7 @@ fn check_object(object: &SampleObject) -> Result<(), ApiError> {
     let labels = match object {
         SampleObject::Instance(o) => {
             o.spec.validate()?;
+            o.spec.boot_volume(&o.name)?;
             &o.labels
         }
         SampleObject::Volume(o) => {

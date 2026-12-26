@@ -14,6 +14,9 @@ use crate::network::NetworkSpec;
 use crate::storage::VolumeSpec;
 use crate::tag::MAX_TAGS_PER_NODE;
 
+/// Most tags that count for a project: its own and those of its organization.
+const MAX_TAGS: usize = 2 * MAX_TAGS_PER_NODE;
+
 /// The body that tries a formula: on `object` in `project`, as if it were made; on `existing`, as if
 /// it were made as it is now; or on both, as if `existing` were changed to `object`. Whether such an
 /// object could be made or changed otherwise is not looked at, nor is any limit.
@@ -84,7 +87,8 @@ impl<S: Viewed> From<&Sample<S>> for Seen<S::View> {
 #[serde(deny_unknown_fields)]
 pub struct SampleProject {
     pub name: Name,
-    /// Its tags and those it would have from the organization: the value's name by the key's.
+    /// Its tags and those it would have from the organization: the value's name by the key's. Of a
+    /// project with this name that exists, its tags are not looked up: give each one.
     #[serde(default)]
     pub tags: BTreeMap<Name, Name>,
 }
@@ -116,7 +120,7 @@ pub enum TrialError {
     What,
     #[error("object must have the kind and the name of existing: neither can be changed")]
     Another,
-    #[error("project has more than {MAX_TAGS_PER_NODE} tags")]
+    #[error("project has more than {MAX_TAGS} tags")]
     Tags,
 }
 
@@ -125,7 +129,7 @@ impl TestCustomLimitRequest {
     /// and the object are checked as they are for a limit and for a create.
     pub fn validate(&self) -> Result<LimitedKind, TrialError> {
         let tags = self.project.as_ref().map_or(0, |p| p.tags.len());
-        if tags > MAX_TAGS_PER_NODE {
+        if tags > MAX_TAGS {
             return Err(TrialError::Tags);
         }
         match (&self.object, &self.project, &self.existing) {
@@ -211,10 +215,8 @@ mod tests {
             assert_eq!(read(asked.clone()).validate(), want, "{asked}");
         }
         let tags = |n: usize| (0..n).map(|i| (format!("k{i}"), json!("v")));
-        for (n, want) in [
-            (MAX_TAGS_PER_NODE, volumes),
-            (MAX_TAGS_PER_NODE + 1, Err(TrialError::Tags)),
-        ] {
+        // 16 of the project and 16 of its organization, none by the same key.
+        for (n, want) in [(32, volumes), (33, Err(TrialError::Tags))] {
             let tags: Value = tags(n).collect::<serde_json::Map<_, _>>().into();
             let asked = json!({
                 "expression": "true", "object": volume("a"), "project": {"name": "web", "tags": tags},

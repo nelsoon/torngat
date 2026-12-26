@@ -196,8 +196,8 @@ async fn a_trial_is_refused_as_a_save_and_a_create_are() {
         }
     });
     e.st.formulas = program.formulas();
-    let on = |object: Value| json!({"object": object, "project": {"name": "web"}});
-    let good = on(given("volumes", &volume(1)));
+    let on_true = |object: &Value| json!({"expression": "true", "object": object, "project": {"name": "web"}});
+    let good = on_true(&given("volumes", &volume(1)));
     let with = |formula: &str| {
         let mut body = good.clone();
         body["expression"] = json!(formula);
@@ -237,7 +237,17 @@ async fn a_trial_is_refused_as_a_save_and_a_create_are() {
     label["volume"]["labels"] = json!({"NOT ONE": "a"});
     let mut unknown = given("volumes", &volume(1));
     unknown["volume"]["spec"]["sise_gib"] = json!(1);
+    let mut disk = instance(1, 64, 1);
+    disk["boot_disk"] = json!({"volume_type": "fast", "size_gib": 10, "image": {"name": "debian"}});
+    let mut long = given("instances", &disk);
+    assert_eq!(e.ask("POST", TEST, on_true(&long)).await.0, 200);
+    long["instance"]["name"] = json!("a".repeat(60));
+    let (_, said) = e.ask("POST", TEST, on_true(&long)).await;
+    let message = said["error"]["message"].as_str().unwrap();
+    assert!(message.contains("too long for its boot disk"), "{message}");
+    let before = before + 2;
     for object in [
+        long,
         given("volumes", &volume(0)),
         given("instances", &instance(0, 64, 1)),
         given("images", &image(Some("ftp://images.example/a"))),
@@ -245,8 +255,7 @@ async fn a_trial_is_refused_as_a_save_and_a_create_are() {
         label,
         unknown,
     ] {
-        let mut body = on(object);
-        body["expression"] = json!("true");
+        let body = on_true(&object);
         let (status, said) = e.ask("POST", TEST, body.clone()).await;
         assert_eq!(status, 400, "{body}: {said}");
     }
@@ -265,5 +274,50 @@ async fn a_trial_is_refused_as_a_save_and_a_create_are() {
     waits(&e, "true").await;
     assert!(e.store.get(&at(OWN)).await.unwrap().is_none());
     assert!(e.made().await.is_empty());
+    e.store.shutdown().await.unwrap();
+}
+
+/// #561: a trial takes one of its organization's two turns with the program, from the check to the
+/// answer: with two there, a third is told to come again and asks nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_trial_takes_a_turn_of_its_organization() {
+    static GO_ON: AtomicBool = AtomicBool::new(false);
+    let mut e = env().await;
+    let program = FormulaProgram::start(e._dir.path().join("formulas"), |request| {
+        // One is held in its check, the other in its run.
+        let held = match request["formulas"][0].as_str()? {
+            "true" => request["op"] == "check",
+            "true && true" => request["op"] == "evaluate",
+            _ => false,
+        };
+        tokio::task::block_in_place(|| {
+            while held && !GO_ON.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        });
+        runs(request)
+    });
+    e.st.formulas = program.formulas();
+    let try_one = async |formula: &str| {
+        let object = given("volumes", &volume(1));
+        let body = json!({"expression": formula, "object": object, "project": {"name": "web"}});
+        e.ask("POST", TEST, body).await
+    };
+    let third = async {
+        // The check of one, the check and the run of the other.
+        while program.asked().len() < 3 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let refused = try_one("false").await;
+        let asked = program.asked().len();
+        GO_ON.store(true, Ordering::Relaxed);
+        (refused, asked)
+    };
+    let (one, two, (refused, asked)) =
+        tokio::join!(try_one("true"), try_one("true && true"), third);
+    assert_eq!((refused.0, asked), (503, 3), "{}", refused.1);
+    let yes = (200, json!({"result": "true"}));
+    assert_eq!((&one, &two), (&yes, &yes));
+    assert_eq!(try_one("false").await, (200, json!({"result": "false"})));
     e.store.shutdown().await.unwrap();
 }

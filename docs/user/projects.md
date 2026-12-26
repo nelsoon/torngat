@@ -165,12 +165,13 @@ torngat custom-limit test --org acme --kind instance --object-file vm.json --in-
 
 - `result` is `true`, `false`, or `no_answer` with a `reason`. A request passes only when it is `true`.
 - The file has what the API takes to make the object, and its name. `--in-project` and `--tag` say what the project is like: it need
-  not exist. Leave user data out: no formula reads it.
+  not exist. Of one that does, its tags are not looked up: give each one. Leave user data out: no formula reads it.
 - `--existing web/vm1` in their place takes an object that exists, with its project's tags, as if it were made as it is now. With
   `--object-file` too, it is changed to what the file has, which `old` is for. You must be allowed to read the object and the tags.
 - In the API it is `POST /v1/orgs/{org}/constraints/custom:test`:
   `{"expression": "...", "object": {"instance": {"name": "vm1", "spec": {...}}}, "project": {"name": "web", "tags": {"env": "prod"}}}`,
-  or with `"existing": {"kind": "instance", "project": "web", "name": "vm1"}` in place of `project`.
+  or with `"existing": {"kind": "instance", "project": "web", "name": "vm1"}` in place of `object` and
+  `project`. With `object` kept, it is a change to that object.
 - Only this formula is tried: other limits can still refuse the object, and a change that does not touch what a limit
   reads is not checked by it.
 - A formula that could not be saved is refused as when it is saved (below). While the operator has frozen the organization, none can

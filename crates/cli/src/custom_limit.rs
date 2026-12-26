@@ -166,7 +166,8 @@ pub(crate) enum CustomLimitCmd {
         /// {"name": ..., "labels": {...}, "spec": {...}}. With --existing: what that one is changed to
         #[arg(long, value_name = "FILE", value_parser = path_arg(), required_unless_present = "existing")]
         object_file: Option<PathBuf>,
-        /// The name of the project it would be in, which need not exist
+        /// The name of the project it would be in, which need not exist. Of one that does, its tags are
+        /// not looked up: give each one with --tag
         #[arg(long, value_name = "NAME", value_parser = parse_name,
             conflicts_with = "existing", required_unless_present = "existing")]
         in_project: Option<Name>,
@@ -264,7 +265,12 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &CustomLimitCmd) -> Result<(
                 body["existing"] = json!({"kind": kind, "project": project, "name": name});
             }
             if let Some(name) = in_project {
-                let tags: BTreeMap<_, _> = tag.iter().cloned().collect();
+                let mut tags = BTreeMap::new();
+                for (key, value) in tag {
+                    if tags.insert(key, value).is_some() {
+                        return Err("a tag key is given twice".into());
+                    }
+                }
                 body["project"] = json!({"name": name, "tags": tags});
             }
             let path = format!("{}:test", collection(org));

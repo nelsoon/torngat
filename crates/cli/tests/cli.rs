@@ -2004,6 +2004,11 @@ async fn custom_limits_are_made_changed_and_deleted() {
             2,
             "cannot be used with",
         ),
+        (
+            trial(&[&["--expression=true", "--tag=env=dev"], &given[..]].concat()),
+            1,
+            "a tag key is given twice",
+        ),
         (trial(&["--expression=(", there]), 1, "a bracket"),
         (
             trial(&["--expression=true", there, no_file]),

@@ -9560,7 +9560,7 @@
             "additionalProperties": {
               "$ref": "#/components/schemas/Name"
             },
-            "description": "Its tags and those it would have from the organization: the value's name by the key's.",
+            "description": "Its tags and those it would have from the organization: the value's name by the key's. Of a project with this name that exists, its tags are not looked up: give each one.",
             "type": "object"
           }
         },
