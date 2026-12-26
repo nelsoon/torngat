@@ -78,6 +78,7 @@ iam.roleBindings.create: admin
 iam.roleBindings.get: admin, auditor
 iam.roleBindings.delete: admin
 iam.policy.get: admin, auditor
+iam.emergency.get: admin, auditor
 iam.roles.create: admin
 iam.roles.update: admin
 iam.roles.delete: admin
@@ -103,6 +104,7 @@ platform.organizations.get: platform.viewer, platform.admin
 platform.organizations.delete: platform.admin
 platform.organizations.setup: platform.admin
 platform.organizations.recover: the administrator's key only
+platform.organizations.recoverEmergencyAccount: the administrator's key only
 platform.identityProviders.list: platform.viewer, platform.admin
 platform.identityProviders.create: platform.admin
 platform.identityProviders.get: platform.viewer, platform.admin

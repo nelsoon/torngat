@@ -869,14 +869,15 @@ impl Routes {
 pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     use crate::handlers::*;
     use crate::platform::{
-        self, admin_keys, administrators, backup, freezes as platform_freezes, host_networks,
-        identity_providers as operators, join_tokens, members, nodes, organizations, placement,
-        pools, provider_networks, registrations, removals, renewal_tokens, settings, volume_types,
+        self, admin_keys, administrators, backup, emergency_codes, freezes as platform_freezes,
+        host_networks, identity_providers as operators, join_tokens, members, nodes, organizations,
+        placement, pools, provider_networks, registrations, removals, renewal_tokens, settings,
+        volume_types,
     };
     use crate::{
-        catalog, console, constraints, custom_limits, custom_roles, deny_rules, freezes,
-        identity_providers, images, networks, role_bindings, roles, service_accounts, storage,
-        tag_bindings, tags, tenancy, tokens,
+        auth::emergency::enrolment, catalog, console, constraints, custom_roles, deny_rules,
+        emergency_account, freezes, identity_providers, images, networks, role_bindings, roles,
+        service_accounts, storage, tag_bindings, tags, tenancy, tokens,
     };
     use Group::*;
     use Verb::*;
@@ -926,6 +927,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const OWN_SESSION: &str = "/v1/orgs/{org}/sessions/current";
     const EMERGENCY_CHALLENGE: &str = "/v1/orgs/{org}/emergency:challenge";
     const EMERGENCY_SIGN_IN: &str = "/v1/orgs/{org}/emergency:signIn";
+    const EMERGENCY_ACCOUNT: &str = "/v1/orgs/{org}/emergency";
     const IDENTITY_PROVIDERS: &str = "/v1/orgs/{org}/identityProviders";
     const IDENTITY_PROVIDER: &str = "/v1/orgs/{org}/identityProviders/{provider}";
     const FREEZES: &str = "/v1/platform/freezes";
@@ -1630,12 +1632,24 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         platform(PlatformOrganizationsSetup).with_methods(&[
             (administrators::SETUP, PlatformOrganizationsSetup),
             (administrators::RECOVER, PlatformOrganizationsRecover),
+            (emergency_codes::FIRST, PlatformOrganizationsSetup),
+            (
+                emergency_codes::RECOVERY,
+                PlatformOrganizationsRecoverEmergencyAccount,
+            ),
         ]),
         custom(administrators::SETUP, administrators::set_up_organization),
-        vec![custom(
-            administrators::RECOVER,
-            administrators::recover_organization,
-        )],
+        vec![
+            custom(
+                administrators::RECOVER,
+                administrators::recover_organization,
+            ),
+            custom(emergency_codes::FIRST, emergency_codes::new_setup_code),
+            custom(
+                emergency_codes::RECOVERY,
+                emergency_codes::recover_emergency_account,
+            ),
+        ],
     )
     .add(
         Get,
@@ -1790,6 +1804,34 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Writes,
         Access::Stranger,
         crate::auth::emergency::login,
+    )
+    .add(
+        Post,
+        enrolment::BEGIN,
+        Writes,
+        Access::Stranger,
+        enrolment::begin,
+    )
+    .add(
+        Post,
+        enrolment::ENROL,
+        Writes,
+        Access::Stranger,
+        enrolment::enrol,
+    )
+    .add(
+        Post,
+        enrolment::CONFIRM,
+        Writes,
+        Access::Stranger,
+        enrolment::confirm,
+    )
+    .add(
+        Get,
+        EMERGENCY_ACCOUNT,
+        Reads,
+        organization(IamEmergencyGet),
+        emergency_account::get_emergency_account,
     )
     .add(
         Get,
@@ -2530,7 +2572,7 @@ mod tests {
                 || r.path == "/v1/orgs/{org}/identityProviders"
                 || r.path == "/v1/orgs/{org}/identityProviders/{provider}"
                 || r.path == "/v1/orgs/{org}/constraints"
-                || r.path.starts_with("/v1/orgs/{org}/constraints/custom")
+                || r.path == "/v1/orgs/{org}/emergency"
                 || r.path == "/v1/orgs/{org}/policy"
                 || r.path == "/v1/orgs/{org}/roleBindings"
                 || r.path == "/v1/orgs/{org}/roleBindings/{binding}"
@@ -2547,7 +2589,7 @@ mod tests {
                 || r.path.contains("/tagBindings") && r.verb != Verb::Get
             {
                 // The organization itself, the collection of its projects, the freezes in it, its
-                // identity providers, its limits, its own roles, its deny rules and tag keys, the role
+                // identity providers, its limits, its emergency account, its own roles, its deny rules and tag keys, the role
                 // bindings on it, its service accounts, the catalog as it is read in it.
                 Scope::Organization { org: "a-org" }
             } else if r.path == "/v1/orgs/{org}/projects/{project}"
@@ -2595,6 +2637,10 @@ mod tests {
         let of_the_emergency_account = [
             (Verb::Post, "/v1/orgs/{org}/emergency:challenge"),
             (Verb::Post, "/v1/orgs/{org}/emergency:signIn"),
+            // With a code of the platform's operator.
+            (Verb::Post, "/v1/orgs/{org}/emergency:beginEnrolment"),
+            (Verb::Post, "/v1/orgs/{org}/emergency:enrol"),
+            (Verb::Post, "/v1/orgs/{org}/emergency:confirmEnrolment"),
         ];
         assert_eq!(stranger, of_the_emergency_account);
         // Asked by a handler once it has read the body (`Authorized::also`), each with a test of
@@ -2742,6 +2788,10 @@ mod tests {
 /v1/orgs/{org}/denyRules/{rule}
 /v1/orgs/{org}/emergency:challenge
 /v1/orgs/{org}/emergency:signIn
+/v1/orgs/{org}/emergency:beginEnrolment
+/v1/orgs/{org}/emergency:enrol
+/v1/orgs/{org}/emergency:confirmEnrolment
+/v1/orgs/{org}/emergency
 /v1/orgs/{org}/tagKeys
 /v1/orgs/{org}/tagKeys/{key}
 /v1/orgs/{org}/tagKeys/{key}/values
@@ -2851,7 +2901,7 @@ mod tests {
         // passes. A change that comes here is decided as one of `KNOWN`: those that are here make a
         // session, as a frozen customer's people still sign in and read, its emergency account too, and
         // end one's own.
-        const NO_PERMISSION: [&str; 11] = [
+        const NO_PERMISSION: [&str; 14] = [
             "GET /v1/version",
             "GET /v1/roles",
             "GET /v1/roles/{role}",
@@ -2861,6 +2911,12 @@ mod tests {
             "DELETE /v1/orgs/{org}/sessions/current",
             "POST /v1/orgs/{org}/emergency:challenge",
             "POST /v1/orgs/{org}/emergency:signIn",
+            // The use of a code of the operator. Its handler refuses a first one while the organization is
+            // frozen (`empty_is_asked_again_when_a_first_code_is_used`) and lets a recovery's through, as
+            // it resets an account that was there.
+            "POST /v1/orgs/{org}/emergency:beginEnrolment",
+            "POST /v1/orgs/{org}/emergency:enrol",
+            "POST /v1/orgs/{org}/emergency:confirmEnrolment",
             "GET /v1/orgs/{org}/roles",
             "GET /v1/orgs/{org}/roles/{role}",
         ];
@@ -3056,6 +3112,18 @@ mod tests {
                 "recover_organization",
                 "RecoverOrganization",
                 "OrganizationAdministrator",
+            ),
+            (
+                ":newSetupCode",
+                "new_setup_code",
+                "NewEmergencyCode",
+                "EmergencyCode",
+            ),
+            (
+                ":recoverEmergencyAccount",
+                "recover_emergency_account",
+                "NewEmergencyCode",
+                "EmergencyCode",
             ),
             (
                 ":disable",
@@ -3460,6 +3528,8 @@ DELETE /v1/platform/organizations/{org} platform.organizations.delete
 POST /v1/platform/organizations/{org} platform.organizations.setup
 POST /v1/platform/organizations/{org}:setup platform.organizations.setup
 POST /v1/platform/organizations/{org}:recover platform.organizations.recover
+POST /v1/platform/organizations/{org}:newSetupCode platform.organizations.setup
+POST /v1/platform/organizations/{org}:recoverEmergencyAccount platform.organizations.recoverEmergencyAccount
 GET /v1/platform/identityProviders platform.identityProviders.list
 POST /v1/platform/identityProviders platform.identityProviders.create
 GET /v1/platform/identityProviders/{provider} platform.identityProviders.get
@@ -3546,6 +3616,10 @@ GET /v1/orgs/{org}/sessions/current own-session
 DELETE /v1/orgs/{org}/sessions/current own-session
 POST /v1/orgs/{org}/emergency:challenge nobody-known
 POST /v1/orgs/{org}/emergency:signIn nobody-known
+POST /v1/orgs/{org}/emergency:beginEnrolment nobody-known
+POST /v1/orgs/{org}/emergency:enrol nobody-known
+POST /v1/orgs/{org}/emergency:confirmEnrolment nobody-known
+GET /v1/orgs/{org}/emergency iam.emergency.get
 GET /v1/roles signed-in
 GET /v1/roles/{role} signed-in
 GET /v1/operations/{id} ops.operations.get
@@ -3764,6 +3838,8 @@ DELETE /v1/platform/organizations/{org}: platform.admin
 POST /v1/platform/organizations/{org}: platform.admin
 POST /v1/platform/organizations/{org}:setup: platform.admin
 POST /v1/platform/organizations/{org}:recover: the administrator's key only
+POST /v1/platform/organizations/{org}:newSetupCode: platform.admin
+POST /v1/platform/organizations/{org}:recoverEmergencyAccount: the administrator's key only
 GET /v1/platform/identityProviders: platform.viewer, platform.admin
 POST /v1/platform/identityProviders: platform.admin
 GET /v1/platform/identityProviders/{provider}: platform.viewer, platform.admin
@@ -3790,6 +3866,7 @@ POST /v1/orgs/{org}/identityProviders/{provider}: admin
 POST /v1/orgs/{org}/identityProviders/{provider}:disable: admin
 POST /v1/orgs/{org}/identityProviders/{provider}:enable: admin
 DELETE /v1/orgs/{org}/identityProviders/{provider}: admin
+GET /v1/orgs/{org}/emergency: admin, auditor
 GET /v1/orgs/{org}/constraints: viewer, editor, admin, auditor
 PUT /v1/orgs/{org}/constraints: admin
 GET /v1/orgs/{org}/constraints/custom: viewer, editor, admin, auditor
@@ -3875,6 +3952,9 @@ GET /v1/orgs/{org}/sessions/current: whose session it is
 DELETE /v1/orgs/{org}/sessions/current: whose session it is
 POST /v1/orgs/{org}/emergency:challenge: nobody known
 POST /v1/orgs/{org}/emergency:signIn: nobody known
+POST /v1/orgs/{org}/emergency:beginEnrolment: nobody known
+POST /v1/orgs/{org}/emergency:enrol: nobody known
+POST /v1/orgs/{org}/emergency:confirmEnrolment: nobody known
 GET /v1/roles: who signed in
 GET /v1/roles/{role}: who signed in
 GET /v1/operations/{id}: the administrator's key only

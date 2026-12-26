@@ -29,6 +29,7 @@ impl Permission {
         match self {
             Self::PlatformMembersForget
             | Self::PlatformOrganizationsRecover
+            | Self::PlatformOrganizationsRecoverEmergencyAccount
             | Self::PlatformAdminKeysList
             | Self::PlatformAdminKeysCreate
             | Self::PlatformAdminKeysDelete
@@ -98,6 +99,7 @@ impl Permission {
             | Self::IamRoleBindingsGet
             | Self::IamRoleBindingsDelete
             | Self::IamPolicyGet
+            | Self::IamEmergencyGet
             | Self::IamRolesCreate
             | Self::IamRolesUpdate
             | Self::IamRolesDelete
@@ -229,6 +231,7 @@ iam.roleBindings.create: Open
 iam.roleBindings.get: Open
 iam.roleBindings.delete: Open
 iam.policy.get: Open
+iam.emergency.get: Open
 iam.roles.create: Open
 iam.roles.update: Open
 iam.roles.delete: Open
@@ -254,6 +257,7 @@ platform.organizations.get: Open
 platform.organizations.delete: Open
 platform.organizations.setup: PredefinedOnly
 platform.organizations.recover: KeyOnly
+platform.organizations.recoverEmergencyAccount: KeyOnly
 platform.identityProviders.list: Open
 platform.identityProviders.create: PredefinedOnly
 platform.identityProviders.get: Open

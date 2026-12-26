@@ -335,17 +335,33 @@ pub const CONSTRAINTS_SHOWN: &[&str] = &[
     "update_time",
 ];
 
-/// The fields of a custom limit ([`custom_limit`]), all shown.
-pub const CUSTOM_LIMIT_SHOWN: &[&str] = &[
-    "create_time",
-    "etag",
-    "expression",
-    "kind",
-    "message",
-    "name",
-    "on[]",
-    "update_time",
+/// The fields of what an organization is shown of its emergency account ([`emergency_account`]).
+pub const EMERGENCY_ACCOUNT_SHOWN: &[&str] = &[
+    "changes",
+    "code_expire_time",
+    "counter_back_time",
+    "passkeys[].create_time",
+    "passkeys[].last_use_time",
+    "passkeys[].name",
+    "state",
+    "uses",
 ];
+
+pub fn emergency_account() -> crate::emergency::EmergencyAccount {
+    let at = time::OffsetDateTime::UNIX_EPOCH;
+    crate::emergency::EmergencyAccount {
+        state: crate::emergency::EmergencyState::Blocked,
+        code_expire_time: Some(at),
+        passkeys: vec![crate::emergency::EmergencyPasskey {
+            name: "safe".to_owned(),
+            create_time: at,
+            last_use_time: Some(at),
+        }],
+        uses: 2,
+        changes: 1,
+        counter_back_time: Some(at),
+    }
+}
 
 /// The fields of a tag key ([`tag_key`]), all shown.
 pub const TAG_KEY_SHOWN: &[&str] = &[

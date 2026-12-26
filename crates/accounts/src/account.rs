@@ -215,6 +215,11 @@ impl CodeRecord {
         self.kind
     }
 
+    /// When the code ends that this is of.
+    pub fn expire_time(&self) -> OffsetDateTime {
+        self.expire_time
+    }
+
     /// Who enrols with `code`, for both steps ([`crate::Passkeys::enrol`]): if it is the newest, not past
     /// its end and not used. Only the account tells that it was used: any code where there is no account, and
     /// a recovery's over one that cannot be read, is taken until its end.
@@ -317,6 +322,26 @@ impl Account {
 
     pub fn uid(&self) -> Uuid {
         self.uid
+    }
+
+    /// The name of each passkey, when it was enrolled and when it last signed in.
+    pub fn labels(&self) -> impl Iterator<Item = (&str, OffsetDateTime, Option<OffsetDateTime>)> {
+        let held = self.passkeys.iter();
+        held.map(|h| (h.label.as_str(), h.enrol_time, h.last_use_time))
+    }
+
+    /// How many sign-ins there ever were, those refused for their counter too.
+    pub fn uses(&self) -> u64 {
+        self.sign_ins
+    }
+
+    /// How often its passkeys changed.
+    pub fn changes(&self) -> u64 {
+        self.changes
+    }
+
+    pub fn counter_back_time(&self) -> Option<OffsetDateTime> {
+        self.counter_back_time
     }
 
     /// The id of the code that this account has answered, if it is open: `code` is the newest code record

@@ -1,0 +1,560 @@
+//! The codes of the emergency account: how the platform's operator makes one
+//! (`crate::platform::emergency_codes`), and how it is used (`crate::auth::emergency::enrolment`).
+
+use torngat_api::emergency::EmergencyState;
+
+use super::super::super::grants::parsed;
+use super::*;
+use crate::tenancy::race_tests::{Meanwhile, change_state};
+
+const FIRST: &str = "newSetupCode";
+const RECOVERY: &str = "recoverEmergencyAccount";
+const NAME: &str = "safe, head office";
+
+fn fresh() -> Scope {
+    Scope::Organization {
+        org: Name::new("fresh").unwrap(),
+    }
+}
+
+fn why(v: &Value) -> &str {
+    v["error"]["message"].as_str().unwrap()
+}
+
+/// The answer of `device` to the challenge `v` for a new passkey.
+fn made(device: &mut Device, code: &str, v: &Value) -> Value {
+    device.account = URL_SAFE_NO_PAD
+        .decode(v["user_id"].as_str().unwrap())
+        .unwrap();
+    let answer = device.enrolled(&asked(v));
+    json!({
+        "code": code,
+        "sealed": v["sealed"],
+        "client_data_json": text(&answer.client_data_json),
+        "attestation_object": text(&answer.attestation_object),
+    })
+}
+
+/// The answer to the challenge `v` for one sign-in with it.
+fn confirmed(device: &Device, code: &str, v: &Value) -> Value {
+    let asked = asked(v);
+    let answer = handed(&asked.sealed, &device.signed(&asked));
+    json!({"code": code, "name": NAME, "answer": answer})
+}
+
+fn asked(v: &Value) -> Asked {
+    Asked {
+        options: json!({"publicKey": {"challenge": v["challenge"]}}),
+        sealed: v["sealed"].as_str().unwrap().to_owned(),
+    }
+}
+
+impl Emergency {
+    /// The answer to a request of the administrator's key to the operators' API.
+    async fn operator(&self, method: &str, uri: &str, body: Value) -> (u16, Value) {
+        let told = self.s.e.call(Roles::default(), method, uri, body).await;
+        (told.0.as_u16(), parsed(&told.2))
+    }
+
+    async fn new_code(&self, org: &str, act: &str) -> (u16, Value) {
+        let uri = format!("/v1/platform/organizations/{org}:{act}");
+        self.operator("POST", &uri, json!({})).await
+    }
+
+    /// The text of a code.
+    async fn code(&self, org: &str, act: &str) -> String {
+        let (status, v) = self.new_code(org, act).await;
+        assert_eq!(status, 200, "{act}: {v}");
+        v["code"].as_str().unwrap().to_owned()
+    }
+
+    /// The organization `fresh`, with nothing in it.
+    async fn make_fresh(&self) {
+        let new = "/v1/platform/organizations?organization_id=fresh";
+        let (status, v) = self.operator("POST", new, json!({"spec": {}})).await;
+        assert_eq!(status, 200, "{v}");
+    }
+
+    async fn step(&self, org: &str, step: &str, body: Value) -> (u16, Value) {
+        let uri = format!("/v1/orgs/{org}/emergency:{step}");
+        let (status, _, v) = self.s.send(page(&uri, body)).await;
+        (status.as_u16(), v)
+    }
+
+    /// The request that confirms a passkey of `device`, for which `code` was used until then.
+    async fn until_confirmed(&self, org: &str, code: &str, device: &mut Device) -> Value {
+        let (status, v) = self
+            .step(org, "beginEnrolment", json!({"code": code}))
+            .await;
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(v["algorithms"], json!([-7, -257]));
+        assert_eq!(v["user_name"], json!(format!("{org} emergency")));
+        let (status, v) = self.step(org, "enrol", made(device, code, &v)).await;
+        assert_eq!(status, 200, "{v}");
+        confirmed(device, code, &v)
+    }
+
+    async fn enrol(&self, org: &str, code: &str, device: &mut Device) -> (u16, Value) {
+        let body = self.until_confirmed(org, code, device).await;
+        self.step(org, "confirmEnrolment", body).await
+    }
+
+    async fn signs_in(&self, org: &str, device: &Device) -> Answered {
+        let uri = SIGN_IN.replace("acme", org);
+        let answer = self.answered_at(org, device).await;
+        self.s.send(page(&uri, answer)).await
+    }
+
+    async fn seen(&self, org: &str) -> Value {
+        let uri = format!("/v1/orgs/{org}/emergency");
+        let (status, v) = self.operator("GET", &uri, json!({})).await;
+        assert_eq!(status, 200, "{v}");
+        v
+    }
+
+    async fn all(&self) -> Vec<(Key, torngat_store::Versioned)> {
+        self.s.e.store.export().await.unwrap()
+    }
+}
+
+/// A first code makes the emergency account of an organization in which there is nothing, once: with one
+/// passkey, which has just signed in. From then on the organization is in use.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_empty_organization_gets_its_emergency_account() {
+    let m = Emergency::new().await;
+    m.make_fresh().await;
+    let mut device = Device::es256();
+    let none = json!({"state": EmergencyState::None, "passkeys": [], "uses": 0, "changes": 0});
+    assert_eq!(m.seen("fresh").await, none);
+    let old = m.code("fresh", FIRST).await;
+    let code = m.code("fresh", FIRST).await;
+    let v = m.seen("fresh").await;
+    assert!(
+        v["state"] == "none" && v["code_expire_time"].is_string(),
+        "{v}"
+    );
+    let before = m.all().await;
+    let (status, _) = m
+        .step("fresh", "beginEnrolment", json!({"code": old}))
+        .await;
+    assert_eq!(status, 401, "the newest alone");
+    let last = m.until_confirmed("fresh", &code, &mut device).await;
+    assert_eq!(
+        m.all().await,
+        before,
+        "nothing is written before the last step"
+    );
+    let (status, v) = m.step("fresh", "confirmEnrolment", last.clone()).await;
+    assert_eq!((status, v), (200, json!({})));
+
+    let told = m.signs_in("fresh", &device).await;
+    assert_eq!(told.0, 201, "{}", told.2);
+    let who = m.get("/v1/orgs/fresh/whoami", &cookie_of(&told)).await;
+    assert_eq!(
+        (who.0.as_u16(), &who.2["provider"]),
+        (200, &json!("emergency"))
+    );
+    let v = m.seen("fresh").await;
+    assert_eq!(
+        (&v["state"], &v["changes"]),
+        (&json!("open"), &json!(1)),
+        "{v}"
+    );
+    assert_eq!(v["passkeys"][0]["name"], NAME);
+    assert!(v["passkeys"][0]["last_use_time"].is_string() && v.get("code_expire_time").is_none());
+
+    let before = m.all().await;
+    assert_eq!(m.step("fresh", "confirmEnrolment", last).await.0, 401);
+    let (status, _) = m
+        .step("fresh", "beginEnrolment", json!({"code": code}))
+        .await;
+    assert_eq!(status, 401, "used");
+    let (status, v) = m.new_code("fresh", FIRST).await;
+    assert!(
+        status == 409 && why(&v).contains("an emergency account"),
+        "{v}"
+    );
+    assert_eq!(m.all().await, before);
+    m.s.end().await;
+}
+
+/// F13: a first code is made, and used, only while there is nothing in the organization and it is not
+/// frozen, up to the last step. One that waits keeps nobody from setting the organization up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_is_asked_again_when_a_first_code_is_used() {
+    let m = Emergency::new().await;
+    m.make_fresh().await;
+    let mut device = Device::es256();
+    let code = m.code("fresh", FIRST).await;
+    let last = m.until_confirmed("fresh", &code, &mut device).await;
+    let freeze = m.s.e.freeze_to(&fresh(), "changes").await;
+    let begin = json!({"code": code});
+    for (step, body) in [("beginEnrolment", &begin), ("confirmEnrolment", &last)] {
+        let (status, v) = m.step("fresh", step, body.clone()).await;
+        assert_eq!(status, 403, "{step}: {v}");
+    }
+    assert_eq!(m.new_code("fresh", FIRST).await.0, 403);
+    m.s.e.lift(&freeze).await;
+
+    let last = m.until_confirmed("fresh", &code, &mut device).await;
+    let set_up = json!({
+        "user": {"provider": "corp", "id": "ann"},
+        "identity_provider": {"issuer": "https://corp.example", "audiences": ["torngat"]},
+    });
+    let uri = "/v1/platform/organizations/fresh:setup";
+    let (status, v) = m.operator("POST", uri, set_up).await;
+    assert_eq!(status, 200, "{v}");
+    let before = m.all().await;
+    for (step, body) in [("beginEnrolment", begin), ("confirmEnrolment", last)] {
+        let (status, v) = m.step("fresh", step, body).await;
+        assert!(
+            status == 409 && why(&v).contains("an identity provider"),
+            "{v}"
+        );
+    }
+    let (status, v) = m.new_code("fresh", FIRST).await;
+    assert!(
+        status == 409 && why(&v).contains("an identity provider"),
+        "{v}"
+    );
+    // Nobody has the account of an organization in use yet, a waiting first code or not.
+    let (status, v) = m.new_code("fresh", RECOVERY).await;
+    assert!(
+        status == 400 && why(&v).contains("no emergency account"),
+        "{v}"
+    );
+    assert_eq!(m.all().await, before);
+    m.s.end().await;
+}
+
+/// A setup and the use of a first code never both win: of the two at once, the one that is written first
+/// does, whichever it is. Each is held here when it has seen an empty organization that is not frozen.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_setup_and_a_first_code_never_both_win() {
+    let set_up = || {
+        json!({
+            "user": {"provider": "corp", "id": "ann"},
+            "identity_provider": {"issuer": "https://corp.example", "audiences": ["torngat"]},
+        })
+    };
+    let uri = "/v1/platform/organizations/fresh:setup";
+    for the_setup_waits in [true, false] {
+        let m = Emergency::new().await;
+        m.make_fresh().await;
+        let mut device = Device::es256();
+        let code = m.code("fresh", FIRST).await;
+        let last = m.until_confirmed("fresh", &code, &mut device).await;
+        let freeze = crate::tenancy::delete::freeze_key(&fresh()).unwrap();
+        let (read, go) = m.s.e.store.pause_after_next_get(freeze);
+        let setup = async || m.operator("POST", uri, set_up()).await;
+        let enrol = async || m.step("fresh", "confirmEnrolment", last.clone()).await;
+        let (lost, there, gone) = if the_setup_waits {
+            let meanwhile = async {
+                read.await.unwrap();
+                assert_eq!(enrol().await.0, 200);
+                drop(go);
+            };
+            let (lost, ()) = tokio::join!(setup(), meanwhile);
+            (lost, "an emergency account", "iam/orgs/fresh/providers/")
+        } else {
+            let meanwhile = async {
+                read.await.unwrap();
+                assert_eq!(setup().await.0, 200);
+                drop(go);
+            };
+            let (lost, ()) = tokio::join!(enrol(), meanwhile);
+            (lost, "an identity provider", "iam/orgs/fresh/local/")
+        };
+        assert!(lost.0 == 409 && why(&lost.1).contains(there), "{lost:?}");
+        let all = m.all().await.into_iter().map(|(k, _)| k.to_string());
+        let left: Vec<_> = all.filter(|k| k.starts_with(gone)).collect();
+        assert_eq!(left, Vec::<String>::new());
+        m.s.end().await;
+    }
+}
+
+/// F15, F16: from the answer to a recovery on no passkey signs in and the session is over, whoever has
+/// them, in a frozen organization too; its code lets one passkey in, and those before stay out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovery_ends_every_passkey_at_once_and_lets_one_in() {
+    let m = Emergency::new().await;
+    let cookie = m.cookie().await;
+    m.s.e.freeze_to(&org(), "stopped").await;
+    let code = m.code("acme", RECOVERY).await;
+    assert_eq!(m.get(WHOAMI, &cookie).await.0, 401);
+    assert_eq!(m.signs_in("acme", &m.device).await.0, 401);
+    assert!(m.s.e.store.get(&at(SESSION_KEY)).await.unwrap().is_none());
+    let v = m.seen("acme").await;
+    assert!(
+        v["state"] == "blocked" && v["code_expire_time"].is_string(),
+        "{v}"
+    );
+
+    let mut next = Device::es256();
+    next.id = vec![9; 32];
+    let (status, v) = m.enrol("acme", &code, &mut next).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(m.signs_in("acme", &m.device).await.0, 401);
+    let told = m.signs_in("acme", &next).await;
+    assert_eq!(told.0, 201, "{}", told.2);
+    let v = m.seen("acme").await;
+    let shown = (
+        &v["state"],
+        &v["changes"],
+        v["passkeys"].as_array().unwrap().len(),
+    );
+    assert_eq!(shown, (&json!("open"), &json!(2), 1), "{v}");
+
+    // The account's record cannot be read, or is lost: it is recovered all the same.
+    let session = cookie_of(&told);
+    for damaged in [true, false] {
+        match damaged {
+            true => m.s.e.put_raw(ACCOUNT_KEY, b"{}".to_vec()).await,
+            false => m.s.e.delete(ACCOUNT_KEY).await,
+        }
+        let code = m.code("acme", RECOVERY).await;
+        let (status, v) = m.enrol("acme", &code, &mut next).await;
+        assert_eq!(status, 200, "{damaged}: {v}");
+        assert_eq!(m.get(WHOAMI, &session).await.0, 401);
+        assert_eq!(m.signs_in("acme", &next).await.0, 201);
+    }
+    m.s.end().await;
+}
+
+/// No code is made for the platform's own organization, for one that is not there, nor for one that is
+/// being deleted, and none by a role that does not have the permission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_code_is_for_an_organization_that_can_have_the_account() {
+    let m = Emergency::new().await;
+    m.make_fresh().await;
+    let e = &m.s.e;
+    let of = uid(&e.store, &fresh()).await;
+    e.grant(&Scope::Platform, "platform.admin", "olga").await;
+    e.grant(&Scope::Platform, "platform.viewer", "vera").await;
+    let before = m.all().await;
+    for (who, act) in [("vera", FIRST), ("vera", RECOVERY), ("olga", RECOVERY)] {
+        let uri = format!("/v1/platform/organizations/fresh:{act}");
+        let told = e.call(As::operator(who), "POST", &uri, json!({})).await;
+        assert_eq!(told.0, 403, "{who} {act}: {}", told.2);
+    }
+    for act in [FIRST, RECOVERY] {
+        assert_eq!(m.new_code("system", act).await.0, 400, "{act}");
+        assert_eq!(m.new_code("none", act).await.0, 404, "{act}");
+    }
+    assert_eq!(m.all().await, before);
+    let uri = format!("/v1/platform/organizations/fresh:{FIRST}");
+    let made = e.call(As::operator("olga"), "POST", &uri, json!({})).await;
+    assert_eq!(made.0, 200, "{}", made.2);
+    change_state(&e.st, &fresh(), of, Meanwhile::DeleteBegan).await;
+    let before = m.all().await;
+    for act in [FIRST, RECOVERY] {
+        let (status, v) = m.new_code("fresh", act).await;
+        assert!(status == 400 && why(&v).contains("is being deleted"), "{v}");
+    }
+    assert_eq!(m.all().await, before);
+    m.s.end().await;
+}
+
+/// The use of a code takes the account's session away, also one that was written after the recovery.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_use_of_a_code_leaves_no_session() {
+    let m = Emergency::new().await;
+    m.cookie().await;
+    let session = m.s.e.store.get(&at(SESSION_KEY)).await.unwrap().unwrap();
+    let code = m.code("acme", RECOVERY).await;
+    m.s.e.put_raw(SESSION_KEY, session.value).await;
+    let (status, v) = m.enrol("acme", &code, &mut Device::es256()).await;
+    assert_eq!(status, 200, "{v}");
+    assert!(m.s.e.store.get(&at(SESSION_KEY)).await.unwrap().is_none());
+    m.s.end().await;
+}
+
+/// A code that is not the newest, is over, was changed or is no code is told as a sign-in that did not
+/// hold, in every organization, one that is not there too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_code_that_does_not_hold_tells_nothing() {
+    let m = Emergency::new().await;
+    m.make_fresh().await;
+    let first = m.signs_in("nobody", &m.device).await;
+    assert_eq!(first.0, 401);
+    let old = m.code("acme", RECOVERY).await;
+    let good = m.code("acme", RECOVERY).await;
+    let (head, secret) = good.rsplit_once('.').unwrap();
+    let turned: String = secret.chars().rev().collect();
+    let changed = format!("{head}.{turned}");
+    let codes = [&old, &changed, "torngate1", ""].map(str::to_owned);
+    let told = async |org: &str, code: &str| {
+        let uri = format!("/v1/orgs/{org}/emergency:beginEnrolment");
+        let told = m.s.send(page(&uri, json!({"code": code}))).await;
+        assert_eq!(told, first, "{org} {code}");
+    };
+    for code in &codes {
+        told("acme", code).await;
+    }
+    for org in ["nobody", "fresh"] {
+        told(org, &good).await;
+    }
+    let over = m.s.e.value(CODE_KEY).await.unwrap();
+    let mut over: Value = serde_json::from_slice(&over).unwrap();
+    over["expire_time"] = json!("2026-01-01T00:00:00Z");
+    m.s.e.put(CODE_KEY, over).await;
+    told("acme", &good).await;
+    m.s.end().await;
+}
+
+/// The passkey is bound to the code and to the origin of the sign-in's pages: an answer from another
+/// origin, or to a challenge that was given for another code, enrols nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_enrolment_is_bound_to_its_code_and_its_page() {
+    let m = Emergency::new().await;
+    let begin = async |code: &str| {
+        let (status, v) = m
+            .step("acme", "beginEnrolment", json!({"code": code}))
+            .await;
+        assert_eq!(status, 200, "{v}");
+        v
+    };
+    let mut device = Device::es256();
+    let old = m.code("acme", RECOVERY).await;
+    let of_old = begin(&old).await;
+    let code = m.code("acme", RECOVERY).await;
+    let before = m.all().await;
+    let (status, v) = m
+        .step("acme", "enrol", made(&mut device, &code, &of_old))
+        .await;
+    assert!(status == 400 && why(&v).contains("ask for another"), "{v}");
+
+    let challenge = begin(&code).await;
+    device.client = |text| text.replace(ORIGIN, "https://evil.example");
+    let (status, v) = m
+        .step("acme", "enrol", made(&mut device, &code, &challenge))
+        .await;
+    assert!(status == 400 && why(&v).contains("another page"), "{v}");
+    device.client = |text| text;
+    let (status, v) = m
+        .step("acme", "enrol", made(&mut device, &code, &challenge))
+        .await;
+    assert_eq!(status, 200, "{v}");
+    device.client = |text| text.replace(ORIGIN, "https://evil.example");
+    let body = confirmed(&device, &code, &v);
+    let (status, v) = m.step("acme", "confirmEnrolment", body).await;
+    assert!(status == 400 && why(&v).contains("another page"), "{v}");
+    device.client = |text| text;
+
+    // A device that does not check who holds it.
+    let v = begin(&code).await;
+    device.flags = torngat_accounts::testing::TOUCHED;
+    let (status, v) = m.step("acme", "enrol", made(&mut device, &code, &v)).await;
+    assert!(status == 400 && why(&v).contains("PIN"), "{v}");
+    assert_eq!(m.all().await, before);
+    m.s.end().await;
+}
+
+/// The last step is written only over the records it was checked against; what others change in the
+/// organization meanwhile does not stop it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_newer_code_stops_an_enrolment_under_way() {
+    let mut m = Emergency::new().await;
+    let code = m.code("acme", RECOVERY).await;
+    let mut device = Device::es256();
+    // One program all along: it takes no challenge of another.
+    let held = m.s.held_after_reading_of(CODE_KEY);
+    m.s.app = web_app_at(&m.s.e.st, &m.s.keys, ORIGIN);
+    // The code is read once by each of the steps before the last.
+    held.go.add_permits(4);
+    let mut last = Vec::new();
+    for _ in 0..2 {
+        last.push(m.until_confirmed("acme", &code, &mut device).await);
+    }
+    let at_the_state = state_key(&org()).unwrap();
+    let mut told = Vec::new();
+    for (body, key) in last.into_iter().zip([at(CODE_KEY), at_the_state]) {
+        let before = held.entered.load(Ordering::SeqCst);
+        let meanwhile = async {
+            held.until_entered(before + 1).await;
+            let value = m.s.e.store.get(&key).await.unwrap().unwrap().value;
+            let put = m.s.e.store.put(key.clone(), value, Precondition::None);
+            put.await.unwrap();
+            held.go.add_permits(2);
+        };
+        let (one, ()) = tokio::join!(m.step("acme", "confirmEnrolment", body), meanwhile);
+        told.push(one);
+    }
+    assert!(
+        told[0].0 == 400 && why(&told[0].1).contains("ask for another"),
+        "{told:?}"
+    );
+    assert_eq!(told[1].0, 200, "{told:?}");
+    m.s.end().await;
+}
+
+/// Sign-ins that take all the places of an address keep the use of a code by the same address in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sign_ins_do_not_keep_a_code_out() {
+    let mut m = Emergency::new().await;
+    let held = m.s.held_after_reading_of(ACCOUNT_KEY);
+    m.s.app = web_app_at(&m.s.e.st, &m.s.keys, ORIGIN);
+    let one = an_address();
+    let send = |req| tokio::spawn(m.s.app.clone().oneshot(sent_from(&one, req)));
+    let here = join_all((0..AT_ONCE_EACH).map(|_| m.request())).await;
+    let here: Vec<_> = here.into_iter().map(send).collect();
+    held.until_entered(AT_ONCE_EACH).await;
+    let ask = async |uri, body| m.s.send(sent_from(&one, page(uri, body))).await.0;
+    assert_eq!(ask(CHALLENGE, json!(null)).await, 503);
+    let begin = "/v1/orgs/acme/emergency:beginEnrolment";
+    // No code, so it is refused with no read.
+    assert_eq!(ask(begin, json!({"code": "torngate1"})).await, 401);
+    held.go.add_permits(1000);
+    join_all(here).await;
+    m.s.end().await;
+}
+
+/// What a deleted organization leaves has its code too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deleted_organization_leaves_no_code() {
+    let m = Emergency::new().await;
+    m.make_fresh().await;
+    let code = m.code("fresh", FIRST).await;
+    let (status, v) = m.enrol("fresh", &code, &mut Device::es256()).await;
+    assert_eq!(status, 200, "{v}");
+    let uri = "/v1/platform/organizations/fresh";
+    let (status, v) = m.operator("DELETE", uri, json!({})).await;
+    assert_eq!(status, 200, "{v}");
+    let left = m.all().await.into_iter().map(|(k, _)| k.to_string());
+    let left: Vec<_> = left
+        .filter(|k| k.starts_with("iam/") && k.contains("/fresh"))
+        .collect();
+    assert_eq!(left, Vec::<String>::new());
+    m.s.end().await;
+}
+
+/// The log says that a code was made, by whom, and that it was used: not the code. A recovery is a
+/// warning, with the word for an alert.
+#[tokio::test]
+async fn a_code_is_not_in_the_log() {
+    let m = Emergency::new().await;
+    m.make_fresh().await;
+    let (_set, lines) = crate::places::tests::logged("");
+    let mut codes = Vec::new();
+    for (org, act) in [("fresh", FIRST), ("acme", RECOVERY)] {
+        let code = m.code(org, act).await;
+        let (status, v) = m.enrol(org, &code, &mut Device::es256()).await;
+        assert_eq!(status, 200, "{v}");
+        codes.push(code);
+    }
+    let lines = lines();
+    let alerts = lines.iter().filter(|l| l.contains("operator_recovery"));
+    let alerts: Vec<_> = alerts.collect();
+    assert_eq!(alerts.len(), 1, "{alerts:?}");
+    assert!(alerts[0].contains("orgs/acme") && alerts[0].contains("by_name=test"));
+    let enrolled = lines
+        .iter()
+        .filter(|l| l.contains("a passkey was enrolled"));
+    assert_eq!(enrolled.count(), 2);
+    let all = lines.join("\n");
+    for code in &codes {
+        let secret = code.rsplit('.').next().unwrap();
+        assert!(!all.contains(secret), "{all}");
+    }
+    m.s.end().await;
+}

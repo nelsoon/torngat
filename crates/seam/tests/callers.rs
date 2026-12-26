@@ -74,6 +74,7 @@ fn the_callers_lists_known_answer() {
         "compute/orgs/system",
         "holds/ended",
         "holds/orgs",
+        "iam/emergency/orgs",
         "iam/gone/platform",
         "iam/orgs/*/bindings",
         "iam/orgs/*/providerchange",

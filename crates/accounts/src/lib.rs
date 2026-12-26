@@ -1,5 +1,5 @@
 //! Accounts that Torngat keeps itself: how one is proved with a passkey, and how a passkey is
-//! enrolled. Nothing uses the crate yet (#557).
+//! enrolled. The API server alone uses it (#557).
 //!
 //! No I/O, no clock (the time is an argument), no route, no permission: the caller reads, this crate
 //! answers, the caller writes. It is told an organization, an account and its passkeys, and does not

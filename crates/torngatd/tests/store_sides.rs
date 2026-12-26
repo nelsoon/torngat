@@ -605,7 +605,13 @@ const KEYLESS: &[(&str, &str, &str)] = &[
     (
         "crates/apiserver/src/auth/emergency.rs",
         "commit",
-        "its callers': the emergency account's session, and its record with a passkey's counter",
+        "its callers': the emergency account's session, its record with a passkey's counter, and that record \
+         as a code's use makes it, with the organization's state",
+    ),
+    (
+        "crates/apiserver/src/platform/emergency_codes.rs",
+        "make",
+        "`torngat_iam`'s paths of the emergency account and of its code, of the organization in the path",
     ),
     (
         "crates/apiserver/src/auth/proof.rs",
@@ -793,6 +799,8 @@ const SERVING_READS: &[&str] = &[
     // of them.
     "holds/ended",
     "holds/orgs",
+    // The codes of the organizations' emergency accounts (#557): of the operators' API to write.
+    "iam/emergency/orgs",
     "iam/gone/orgs",
     "iam/gone/platform",
     "iam/orgs",
@@ -1299,7 +1307,7 @@ fn functions(t: &[Tok]) -> Vec<Func> {
 /// The family of a key: its keyspace, and in `platform`, `keys` and `holds` its first segment (and its
 /// second in `platform/settings` and `platform/raft`); a prefix of fewer segments ends in `/`.
 /// `iam` is split by whose it is (an organization's or the platform's, and what is left of one
-/// deleted, under `gone`), and the platform's by its next segment, or whole when that is not read: a
+/// deleted, under `gone`; the operator's codes for emergency accounts, under `emergency`), and the platform's by its next segment, or whole when that is not read: a
 /// key of it whose first segments are not read, or are others, is the whole keyspace, which is on no
 /// list.
 fn family(ks: &str, segs: &[&str]) -> String {
@@ -1308,6 +1316,7 @@ fn family(ks: &str, segs: &[&str]) -> String {
             ["platform", s, ..] => format!("{ks}/platform/{s}"),
             [s @ ("orgs" | "platform"), ..] => format!("{ks}/{s}"),
             ["gone", s @ ("orgs" | "platform"), ..] => format!("{ks}/gone/{s}"),
+            ["emergency", "orgs", ..] => format!("{ks}/emergency/orgs"),
             _ => ks.into(),
         };
     }
@@ -3478,6 +3487,13 @@ const API_OFF_LIST: &[(&str, &str, &str, &str, &str)] = &[
         "by the function that names any scope's: only the providers of the organization in the path are read",
     ),
     (
+        "crates/apiserver/src/tenancy/empty.rs",
+        "what_is_in",
+        "Tenant",
+        "iam/platform",
+        "by the function that names any scope's: only an organization is asked about",
+    ),
+    (
         "crates/apiserver/src/tenancy/delete.rs",
         "clear",
         "Tenant",
@@ -3945,6 +3961,11 @@ fn an_iam_key_is_its_part_or_the_whole_keyspace() {
         ),
         (r#"Key::new("iam", ["platform", variable])"#, "iam/platform"),
         (r#"("iam", ["gone", "platform", x])"#, "iam/gone/platform"),
+        (
+            r#"Key::new("iam", ["emergency", "orgs", o])"#,
+            "iam/emergency/orgs",
+        ),
+        (r#"Key::new("iam", ["emergency", variable])"#, "iam"),
         (r#"Key::new("iam", [variable])"#, "iam"),
         (r#"Key::new("iam", [variable, "orgs"])"#, "iam"),
         (r#"Key::new("iam", segments)"#, "iam"),
@@ -4286,6 +4307,7 @@ const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
     ("crates/apiserver/src/handlers.rs", "get_operation"),
     ("crates/apiserver/src/identity_providers.rs", "new_provider"),
     ("crates/apiserver/src/platform/administrators.rs", "give"),
+    ("crates/apiserver/src/platform/emergency_codes.rs", "make"),
     ("crates/apiserver/src/routes.rs", "of_organization"),
     ("crates/apiserver/src/tenancy/delete.rs", "delete"),
     (
@@ -4442,6 +4464,7 @@ fn only_these_places_read_the_platform_organization_s_name() {
             ("api/src/tenancy.rs", 2),
             ("crates/apiserver/src/identity_providers.rs", 1),
             ("crates/apiserver/src/platform/administrators.rs", 1),
+            ("crates/apiserver/src/platform/emergency_codes.rs", 1),
             ("crates/apiserver/src/tenancy.rs", 1),
             ("crates/apiserver/src/tenancy/delete.rs", 1),
             ("crates/apiserver/src/tenancy/platform.rs", 1),

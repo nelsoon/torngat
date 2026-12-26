@@ -5,6 +5,7 @@ AdminKeyEntryInput
 AdminKeyList
 Arch
 AttrValue
+BeginEmergencyEnrolment
 BootCheck
 BootDisk
 BootDiskInput
@@ -44,6 +45,7 @@ ComputeState
 Condition
 ConditionTag
 ConditionTagValue
+ConfirmEmergencyEnrolment
 Consistency
 ConstraintFailed
 ConstraintViolated
@@ -85,10 +87,16 @@ DiskLimits
 DiskLimitsInput
 DiskRef
 DiskRefInput
+EmergencyAccount
 EmergencyChallenge
+EmergencyCode
+EmergencyEnrolment
+EmergencyPasskey
 EmergencySignInRequest
+EmergencyState
 Empty
 EnableIdentityProvider
+EnrolEmergencyPasskey
 ErrorBody
 ErrorDetail
 ErrorInfo
@@ -196,6 +204,7 @@ NetworkStatus
 NetworkStatusView
 NetworkView
 NetworkViewList
+NewEmergencyCode
 NewNodesSettings
 NewNodesSettingsInput
 NewRoleBindingSpec

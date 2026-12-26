@@ -44,6 +44,7 @@ impl Permission {
             | Self::IamRoleBindingsList
             | Self::IamRoleBindingsGet
             | Self::IamPolicyGet
+            | Self::IamEmergencyGet
             | Self::IamTagKeysList
             | Self::IamDenyRulesList
             | Self::IamDenyRulesGet
@@ -92,6 +93,7 @@ impl Permission {
             | Self::PlatformOrganizationsDelete
             | Self::PlatformOrganizationsSetup
             | Self::PlatformOrganizationsRecover
+            | Self::PlatformOrganizationsRecoverEmergencyAccount
             | Self::PlatformIdentityProvidersList
             | Self::PlatformIdentityProvidersCreate
             | Self::PlatformIdentityProvidersGet
@@ -225,6 +227,7 @@ iam.roleBindings.create: Refused
 iam.roleBindings.get: Stays
 iam.roleBindings.delete: Refused
 iam.policy.get: Stays
+iam.emergency.get: Stays
 iam.roles.create: Refused
 iam.roles.update: Refused
 iam.roles.delete: Refused

@@ -22,24 +22,23 @@ use torngat_api::administrator::{
 use torngat_api::iam::{Identity, Origin};
 use torngat_api::identity::IdentityProviderSpec;
 use torngat_api::{Etag, Name, Scope};
-use torngat_iam::{Principal, emergency_code_path};
-use torngat_store::{KeyError, Prefix, StoreError};
+use torngat_iam::Principal;
+use torngat_store::StoreError;
 use uuid::Uuid;
 
 use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, invalid, retry_wait};
-use crate::handlers::{body, in_own_task, name, now, store_key};
+use crate::handlers::{body, in_own_task, name, now};
 use crate::identity_providers::{Planned, Within, not_ahead, to_sign_in, usable, write_in};
-use crate::load::given_on;
 use crate::merge::Only;
 use crate::revision::etag;
 use crate::role_bindings::Administrator;
 use crate::routes::Target;
-use crate::tenancy::delete::freeze_key;
+use crate::tenancy::empty::{refuse_frozen, what_is_in};
 use crate::tenancy::{
     Body, changed, changed_nothing, path, refuse_for_the_platform_s, resolved, state_now,
 };
-use crate::{ApiError, AppState, freezes};
+use crate::{ApiError, AppState};
 
 impl From<AdministratorError> for ApiError {
     fn from(e: AdministratorError) -> Self {
@@ -52,8 +51,9 @@ pub(crate) const SETUP: &str = ":setup";
 /// The custom method that names one more: `{org}:recover`.
 pub(crate) const RECOVER: &str = ":recover";
 
-/// The field `event` of the line in the log of a recovery, for an alert on it.
-const EVENT: &str = "operator_recovery";
+/// The field `event` of the line in the log of a recovery, the emergency account's too, for an alert on
+/// it.
+pub(super) const EVENT: &str = "operator_recovery";
 
 /// What a request asks for.
 #[derive(Debug)]
@@ -250,38 +250,5 @@ impl Plan {
             identity_provider: provider.record.into(),
             role_binding: self.administrator.shown(),
         })
-    }
-}
-
-/// Something that `org` has, so that it is not empty; `None`: it is. Asked of the keys: what cannot be
-/// read is there too. Not of what lets nobody in by itself: a custom role, a deny rule, a tag, a
-/// service account.
-async fn what_is_in(st: &AppState, org: &Name) -> Result<Option<&'static str>, ApiError> {
-    let of = Scope::Organization { org: org.clone() };
-    let internal = |e: KeyError| ApiError::Internal(e.to_string());
-    // Folders too, once there are any.
-    let projects = Prefix::new("tenancy", ["orgs", org.as_str()]).map_err(internal)?;
-    let local = Prefix::new("iam", ["orgs", org.as_str(), "local"]).map_err(internal)?;
-    let (keyspace, code) = emergency_code_path(org);
-    let code = Prefix::from(&store_key(keyspace, &code)?);
-    for (what, at) in [
-        ("an identity provider", given_on(&of, "providers")?),
-        ("a role binding", given_on(&of, "bindings")?),
-        ("a project", projects),
-        ("an emergency account", local),
-        ("a code for an emergency account", code),
-    ] {
-        if !st.seam.list(&at, None, 1).await?.is_empty() {
-            return Ok(Some(what));
-        }
-    }
-    Ok(None)
-}
-
-/// Refuses while `of` is frozen, whether the freeze can be read or not.
-async fn refuse_frozen(st: &AppState, of: &Scope) -> Result<(), ApiError> {
-    match st.seam.get(&freeze_key(of)?).await? {
-        Some(v) => Err(ApiError::frozen(of, freezes::read(&v))),
-        None => Ok(()),
     }
 }

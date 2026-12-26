@@ -327,12 +327,12 @@ fn constraints_shown_fields() {
 }
 
 #[test]
-fn custom_limit_shown_fields() {
+fn emergency_account_shown_fields() {
     fn is_shown(_: &impl Shown) {}
-    let limit = samples::custom_limit();
-    is_shown(&limit);
-    let seen = paths(&to_json(&limit));
-    assert!(seen.iter().eq(samples::CUSTOM_LIMIT_SHOWN), "{seen:?}");
+    let account = samples::emergency_account();
+    is_shown(&account);
+    let seen = paths(&to_json(&account));
+    assert!(seen.iter().eq(samples::EMERGENCY_ACCOUNT_SHOWN), "{seen:?}");
 }
 
 #[test]

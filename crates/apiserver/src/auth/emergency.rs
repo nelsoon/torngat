@@ -1,5 +1,6 @@
-//! The sign-in of an organization's emergency account (#557), with a passkey: the two routes that take
-//! a request of nobody known, and the account's session. The checks of the passkey and what is stored of
+//! The sign-in of an organization's emergency account (#557), with a passkey, and the account's session.
+//! The use of a code, with which it gets that passkey, is in [`enrolment`]. Their routes are the only
+//! ones that take a request of nobody known. The checks of the passkey and what is stored of
 //! the account are `torngat-accounts`'; this reads, asks it, and writes.
 //!
 //! - What a stranger learns is one answer, whether there is no such organization, no account in it, one
@@ -24,6 +25,7 @@ use torngat_accounts::{Account, Asked, CodeRecord, Passkeys, Refused, SignInAnsw
 use torngat_api::Name;
 use torngat_api::emergency::{EmergencyChallenge, EmergencySignInRequest};
 use torngat_api::session::WEB_CLIENT;
+use torngat_api::tenancy::StateKey;
 use torngat_iam::{
     StoredSession, emergency_account_path, emergency_code_path, emergency_session_path,
     emergency_use_path,
@@ -41,6 +43,8 @@ use crate::handlers::{body, now, store_key};
 use crate::load::LOAD_WITHIN;
 use crate::tenancy::{Body, read_state, state_key};
 use crate::tokens::SignIn;
+
+pub(crate) mod enrolment;
 
 /// Requests of strangers here at once in one program, and from one address. Chosen, not measured.
 pub(crate) const AT_ONCE: usize = 32;
@@ -97,7 +101,10 @@ pub(super) async fn let_in(
         true => ApiError::BodyTooSlow,
         false => invalid("the body is too long, or was cut"),
     })?;
-    let place = by.stranger().ok_or(ApiError::SignInBusy)?;
+    let with_a_code = admitted
+        .route
+        .is_some_and(|r| enrolment::PATHS.contains(&r.path));
+    let place = by.stranger(with_a_code).ok_or(ApiError::SignInBusy)?;
     head.extensions.insert(Stranger {
         state: gate.state.clone(),
         by,
@@ -126,18 +133,50 @@ pub(crate) async fn challenge(
     Path(org): Path<Name>,
 ) -> Result<Show<EmergencyChallenge>, ApiError> {
     let asked = by.passkeys()?.begin_sign_in(bound_to(&org), now());
-    let not_made = |e: &dyn std::fmt::Debug| ApiError::Internal(format!("no challenge: {e:?}"));
-    let Asked { options, sealed } = asked.map_err(|e| not_made(&e))?;
-    let part = |name: &str| {
-        let text = options["publicKey"][name].as_str().map(str::to_owned);
-        text.ok_or_else(|| not_made(&name))
-    };
+    to_sign(asked.map_err(|e| not_made(&e))?)
+}
+
+fn not_made(why: &dyn std::fmt::Debug) -> ApiError {
+    ApiError::Internal(format!("no challenge: {why:?}"))
+}
+
+/// The text at `path` of a challenge's options.
+fn part(asked: &Asked, path: &str) -> Result<String, ApiError> {
+    let text = asked.options["publicKey"].pointer(path);
+    let text = text.and_then(|v| v.as_str()).map(str::to_owned);
+    text.ok_or_else(|| not_made(&path))
+}
+
+/// The seconds a challenge can be answered in.
+fn expires_in() -> u64 {
+    torngat_accounts::LIFETIME.whole_seconds().unsigned_abs()
+}
+
+/// What a page is told of a challenge for a sign-in.
+fn to_sign(asked: Asked) -> Result<Show<EmergencyChallenge>, ApiError> {
     Ok(Show(EmergencyChallenge {
-        challenge: part("challenge")?,
-        rp_id: part("rpId")?,
-        sealed,
-        expires_in: torngat_accounts::LIFETIME.whole_seconds().unsigned_abs(),
+        challenge: part(&asked, "/challenge")?,
+        rp_id: part(&asked, "/rpId")?,
+        sealed: asked.sealed,
+        expires_in: expires_in(),
     }))
+}
+
+/// The bytes of a part of an answer.
+fn bytes(text: &str) -> Result<Vec<u8>, ApiError> {
+    let read = URL_SAFE_NO_PAD.decode(text);
+    read.map_err(|_| invalid("a part of the answer is not base64url text"))
+}
+
+/// The answer to a sign-in's challenge.
+fn answered(asked: &EmergencySignInRequest) -> Result<SignInAnswer, ApiError> {
+    Ok(SignInAnswer {
+        credential_id: bytes(&asked.credential_id)?,
+        client_data_json: bytes(&asked.client_data_json)?,
+        authenticator_data: bytes(&asked.authenticator_data)?,
+        signature: bytes(&asked.signature)?,
+        user_handle: bytes(&asked.user_handle)?,
+    })
 }
 
 /// `POST /v1/orgs/{org}/emergency:signIn`: a session for whoever answered with a passkey of the
@@ -148,79 +187,83 @@ pub(crate) async fn login(
     asked: Body<EmergencySignInRequest>,
 ) -> Result<NewSession, ApiError> {
     let asked = body(asked)?;
-    let bytes = |text: &str| {
-        let read = URL_SAFE_NO_PAD.decode(text);
-        read.map_err(|_| invalid("a part of the answer is not base64url text"))
-    };
-    let answer = SignInAnswer {
-        credential_id: bytes(&asked.credential_id)?,
-        client_data_json: bytes(&asked.client_data_json)?,
-        authenticator_data: bytes(&asked.authenticator_data)?,
-        signature: bytes(&asked.signature)?,
-        user_handle: bytes(&asked.user_handle)?,
-    };
+    let answer = answered(&asked)?;
     // In a task of its own: whoever goes away once their challenge is used up does not stop the write.
     let made = tokio::spawn(async move { by.login(&org, &asked.sealed, &answer).await });
     made.await
         .map_err(|e| ApiError::Internal(format!("a sign-in stopped: {e}")))?
 }
 
-/// What one try read, in one view.
-struct Found {
+/// What is stored of the emergency account of an organization, in one view.
+pub(crate) struct Found {
     /// Of the organization's state, the account and its code, in this order.
     stamps: [Stamp; 3],
-    /// The uid of the organization, if it is there.
-    owner: Option<Uuid>,
-    /// Each if it is of that organization and can be read.
-    account: Option<Account>,
-    code: Option<CodeRecord>,
+    /// The organization, if it is there.
+    state: Option<StateKey>,
+    /// What is that organization's.
+    pub(crate) account: torngat_accounts::Found,
+    /// If it is that organization's and can be read.
+    pub(crate) code: Option<CodeRecord>,
 }
 
 impl Found {
     /// Whether the account and its code are those of `before`, of the same organization.
     fn is_as(&self, before: &Self) -> bool {
-        self.owner == before.owner && self.stamps[1..] == before.stamps[1..]
+        self.owner() == before.owner() && self.stamps[1..] == before.stamps[1..]
     }
+
+    /// The uid of the organization.
+    fn owner(&self) -> Option<Uuid> {
+        self.state.map(|s| s.uid)
+    }
+
+    pub(crate) fn account(&self) -> Option<&Account> {
+        match &self.account {
+            torngat_accounts::Found::Account(account) => Some(account),
+            _ => None,
+        }
+    }
+}
+
+/// Reads it for `org`.
+pub(crate) async fn read(state: &AppState, org: &Name) -> Result<Found, ApiError> {
+    let of = organization(org);
+    let ((account_in, account), (code_in, code)) =
+        (emergency_account_path(org), emergency_code_path(org));
+    let keys = [
+        state_key(&of)?,
+        store_key(account_in, &account)?,
+        store_key(code_in, &code)?,
+    ];
+    let set = ReadSet::new(keys.to_vec(), Vec::new())?;
+    let until = tokio::time::Instant::now() + LOAD_WITHIN;
+    let read = state.seam.read_set(set, until).await;
+    let mut values = read.map_err(|e| unread(org, &e))?.keys.into_iter();
+    let mut found = [None, None, None];
+    let stamps = std::array::from_fn(|n| {
+        found[n] = values.next().flatten();
+        let revision = found[n].as_ref().map(|v| v.revision);
+        let key = keys[n].clone();
+        Stamp { key, revision }
+    });
+    let [state, account, code] = found;
+    let state = state.map(|v| read_state(&of, &v)).transpose();
+    let state = state.map_err(|_| unread(org, &"its state cannot be read"))?;
+    let state = state.filter(|s| !matches!(s.state, Life::Gone(_)));
+    let uid = state.map_or(Uuid::nil(), |s| s.uid);
+    let account = account.filter(|_| state.is_some());
+    Ok(Found {
+        stamps,
+        state,
+        account: torngat_accounts::Found::decode(uid, account.as_ref().map(|v| &v.value[..])),
+        code: code.and_then(|v| CodeRecord::decode(uid, &v.value)),
+    })
 }
 
 impl Stranger {
     fn passkeys(&self) -> Result<&Passkeys, ApiError> {
         let web = self.by.web().ok_or(ApiError::Unauthenticated)?;
         Ok(web.passkeys())
-    }
-
-    async fn read(&self, org: &Name) -> Result<Found, ApiError> {
-        let of = organization(org);
-        let ((account_in, account), (code_in, code)) =
-            (emergency_account_path(org), emergency_code_path(org));
-        let keys = [
-            state_key(&of)?,
-            store_key(account_in, &account)?,
-            store_key(code_in, &code)?,
-        ];
-        let set = ReadSet::new(keys.to_vec(), Vec::new())?;
-        let until = tokio::time::Instant::now() + LOAD_WITHIN;
-        let read = self.state.seam.read_set(set, until).await;
-        let mut values = read.map_err(|e| unread(org, &e))?.keys.into_iter();
-        let mut found = [None, None, None];
-        let stamps = std::array::from_fn(|n| {
-            found[n] = values.next().flatten();
-            let revision = found[n].as_ref().map(|v| v.revision);
-            let key = keys[n].clone();
-            Stamp { key, revision }
-        });
-        let [state, account, code] = found;
-        let owner = state.map(|v| read_state(&of, &v)).transpose();
-        let owner = owner.map_err(|_| unread(org, &"its state cannot be read"))?;
-        let owner = owner.filter(|s| !matches!(s.state, Life::Gone(_)));
-        let owner = owner.map(|s| s.uid);
-        let of_owner = owner.zip(account);
-        Ok(Found {
-            stamps,
-            owner,
-            account: of_owner.and_then(|(uid, v)| Account::decode(uid, &v.value)),
-            code: (owner.zip(code)).and_then(|(uid, v)| CodeRecord::decode(uid, &v.value)),
-        })
     }
 
     async fn login(
@@ -232,10 +275,10 @@ impl Stranger {
         let (bound, passkeys) = (bound_to(org), self.passkeys()?);
         let asked = passkeys.is_asked(bound, sealed, now());
         asked.map_err(|why| self.refused(org, why))?;
-        let mut found = self.read(org).await?;
+        let mut found = read(&self.state, org).await?;
         let at = now();
         // The same work, and the same refusals, where there is nobody.
-        let account = found.account.as_ref();
+        let account = found.account();
         let uid = account.map_or(Uuid::nil(), Account::uid);
         let has = account.and_then(|a| a.passkeys(found.code.as_ref()).ok());
         let has = has.unwrap_or_default();
@@ -250,7 +293,7 @@ impl Stranger {
                 return Err(refused);
             }
         };
-        let (Some(owner), Some(account)) = (found.owner, account) else {
+        let (Some(owner), Some(account)) = (found.owner(), account) else {
             return Err(ApiError::Unauthenticated);
         };
         let nobody = |_: Refused| ApiError::Unauthenticated;
@@ -269,7 +312,7 @@ impl Stranger {
             if tried > 0 {
                 // Whoever changes what is in the organization writes its state: only that may differ.
                 retry_wait(tried).await;
-                let again = self.read(org).await?;
+                let again = read(&self.state, org).await?;
                 if !again.is_as(&found) {
                     return Err(ask_again());
                 }
@@ -293,14 +336,14 @@ impl Stranger {
             return ask_again();
         }
         let source = self.source;
-        tracing::info!(%org, ?source, ?why, "a sign-in of an emergency account was refused");
+        tracing::info!(%org, ?source, ?why, "a request for an emergency account was refused");
         ApiError::Unauthenticated
     }
 
     /// Records that a passkey's counter went back, which a copy of it does. The passkey stays: it could
     /// be the last. Once: when the account changed meanwhile, what changed it is the newer word.
     async fn counter_back(&self, org: &Name, found: &Found, id: &[u8]) -> Result<(), ApiError> {
-        let account = found.account.as_ref();
+        let account = found.account();
         if let Some((after, used)) = account.and_then(|a| a.counter_back(id, now())) {
             tracing::warn!(%org, source = ?self.source, "the counter of a passkey of an emergency \
                 account went back: there may be a copy of it");
@@ -331,7 +374,7 @@ fn recording(org: &Name, after: &Account, used: &Use) -> Result<Vec<Operation>, 
 
 /// A new challenge helps: this one is over, or of a program that has been started again.
 fn ask_again() -> ApiError {
-    ApiError::FailedPrecondition("this challenge is over: ask for another and sign in again".into())
+    ApiError::FailedPrecondition("this challenge is over: ask for another".into())
 }
 
 /// Nothing was told of the account of `org`. Logged at most once every few seconds.
@@ -344,7 +387,7 @@ fn unread(org: &Name, why: &dyn std::fmt::Display) -> ApiError {
 }
 
 /// Where the session of the emergency account of `org` is, whatever its id.
-pub(super) fn session_key(org: &Name) -> Result<Key, ApiError> {
+pub(crate) fn session_key(org: &Name) -> Result<Key, ApiError> {
     let (keyspace, path) = emergency_session_path(org);
     store_key(keyspace, &path)
 }

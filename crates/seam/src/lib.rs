@@ -315,6 +315,7 @@ pub const SERVING_WRITES: List = List {
         "compute",
         "holds/ended",
         "holds/orgs",
+        "iam/emergency/orgs",
         "iam/gone/orgs",
         "iam/gone/platform",
         "iam/orgs",
@@ -499,13 +500,15 @@ pub const PLATFORM_READS: List = List {
 /// creates' request ids, and the freezes with their notes (#552). No customer's resource, and of a
 /// project its state key alone, for a freeze: the rest it reads only. Of who may do what in an
 /// organization, its identity providers and the role bindings on the organization itself, to name an
-/// administrator (`:setup` and `:recover`, #556): no other role binding, no deny rule, no account.
+/// administrator (`:setup` and `:recover`, #556), and the codes of the emergency accounts (#557), not the
+/// accounts: no other role binding, no deny rule.
 /// All of the platform's own organization (#553), which it alone serves.
 pub const PLATFORM_WRITES: List = List {
     allowed: &[
         "compute/orgs/system",
         "holds/ended",
         "holds/orgs",
+        "iam/emergency/orgs",
         "iam/gone/platform",
         "iam/orgs/*/bindings",
         "iam/orgs/*/providerchange",
