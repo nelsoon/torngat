@@ -181,6 +181,11 @@ EOF
     fail "torngat-controller-schedule sees another interface than the loopback"
   got=$(guest "nsenter -t $pid -n ss -Hltun") || fail "cannot read the listeners of torngat-controller-schedule"
   [ -z "$got" ] || fail "something listens in torngat-controller-schedule's network namespace: $got"
+  # Its network namespace does not hold for a socket at a path: the name resolver's and the system bus.
+  for d in /run/systemd/resolve /run/dbus; do
+    as_user torngat-scheduling "ls $d" >/dev/null || fail "torngat-scheduling cannot list the host's $d (the control)"
+    ! as_pid=$pid as_user torngat-scheduling "ls $d" >/dev/null 2>&1 || fail "torngat-controller-schedule sees $d"
+  done
   # The customers' API's two listeners (the default ports) are the customers' program's and its only ones
   # (#571); on a member without the controller's services nobody has them.
   got=$(guest "ss -Hltnp") || fail "cannot read the node's listeners"

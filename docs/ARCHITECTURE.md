@@ -2518,9 +2518,9 @@ by passes only, so it is the scheduling program's alone (the spec had it shared)
 socket's. It parses what customers write, so it has nothing: no key, no store, no network, no file of the node.
 
 - *Its socket* is `/run/torngat-formulas/s`. A root step of the controller program's unit makes the directory
-  (`torngat-formulas`, group `torngat-tenant`, 2750), for the reason given for the uploads' one below. The program binds
-  nothing in a directory with another owner or mode, or in a link. Only the customers' program's user can reach it,
-  and the serving program, which serves the customers' API until that moves, cannot.
+  (`torngat-formulas`, group `torngat-tenant`, 2750): one in its own unit would fail again and again on a host image
+  without this user. The program binds nothing in a directory with another owner or mode, or in a link. Only the
+  customers' program's user can reach it.
 - *No network* takes a `/run` of its own too, empty but for that directory (`TemporaryFileSystem=/run:ro`): a socket at
   a path, such as the name resolver's, is reached from any network namespace.
 - *Its life*: only the controller program's unit starts it (`Wants=`), and it stops and restarts with it. It starts

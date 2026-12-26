@@ -627,7 +627,10 @@ is started, stopped and restarted with the other two; its log is `journalctl -u 
 is the **customers' program**, `torngat-controller-tenant.service` (`torngatd tenant`), as the user `torngat-tenant`,
 with its files in `/var/lib/torngat-controller-tenant`: it answers the customers' API, keeps the key of its certificate and the image
 uploads of projects there, and holds no connection to a node: a console goes through the serving program. It stops and
-restarts with the controller program.
+restarts with the controller program. Some platform extensions also have the **formula program**,
+`torngat-formulas.service`, as the user `torngat-formulas`, with no files and no network: nothing uses it yet. It starts
+and stops with the controller program too; do not enable or start it yourself. Its log is `journalctl -u
+torngat-formulas`.
 
 - Start a node with `systemctl start torngatd`: the agent starts the controller program when the node holds a copy of
   the store, and that starts the other three. Do not enable or start `torngat-controller`,
