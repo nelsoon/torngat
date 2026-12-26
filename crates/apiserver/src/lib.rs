@@ -147,6 +147,53 @@ pub struct AppState {
     pub loads: load::Loads,
 }
 
+/// What the program that serves the customers' side makes its state of ([`AppState::customers`]).
+#[derive(Debug)]
+pub struct Customers {
+    pub seam: torngat_seam::Seam,
+    pub ca_hash: torngat_pki::CaHash,
+    pub cluster: torngat_store::ClusterUid,
+    pub uploads: torngat_uploads::Uploads,
+    pub consoles: Consoles,
+    pub leader: torngat_members::leader::Leader,
+    pub current: torngat_members::leader::Current,
+    /// Kept by the program too, which logs what they held back ([`places::Places::log_every_minute`]).
+    pub places: places::Places,
+}
+
+impl AppState {
+    /// The state of the customers' side on a controller that runs the controller's services: the
+    /// one way a program makes it (#571). It makes no backup and shows no scheduler: those are the
+    /// operators' side's.
+    pub fn customers(of: Customers) -> Result<Self, torngat_store::KeyError> {
+        let Customers {
+            seam,
+            ca_hash,
+            cluster,
+            uploads,
+            consoles,
+            leader,
+            current,
+            places,
+        } = of;
+        Ok(Self {
+            seam,
+            admin_keys: admin_keys::KeyCache::new()?,
+            ca_hash,
+            cluster,
+            backup: Backup::none(),
+            uploads: Some(uploads),
+            consoles,
+            leader,
+            current,
+            scheduler: torngat_seam::SchedulerStatusHandle::default(),
+            runs: Runs::Services,
+            places,
+            loads: load::Loads::default(),
+        })
+    }
+}
+
 /// What kind of member serves the API.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Runs {

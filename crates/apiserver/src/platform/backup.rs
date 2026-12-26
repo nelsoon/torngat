@@ -43,6 +43,11 @@ impl Backup {
         }
     }
 
+    /// No backup, on a side that makes none: one asked for all the same is unavailable.
+    pub fn none() -> Self {
+        Self::new(|| async { Err(ApiError::Unavailable) })
+    }
+
     /// Backups made by `Backup.Make` on `seam`, the API's one handle, which carries the
     /// controller program's backup (#144 S2-5d): no second handle is made for it.
     pub fn through(seam: torngat_seam::Seam) -> Self {

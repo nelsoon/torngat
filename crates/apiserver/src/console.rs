@@ -7,8 +7,8 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::rejection::QueryRejection;
 use axum::extract::ws::rejection::WebSocketUpgradeRejection;
@@ -18,13 +18,14 @@ use axum::http::header;
 use axum::response::IntoResponse;
 use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
-use torngat_api::Name;
+use torngat_api::{Name, Scope};
+use torngat_seam::channel::consoles::{Client, Cut, Held, InstancePath, Refused};
 use uuid::Uuid;
 
 use crate::answer::{Stream, Upgrade};
-use crate::auth::Authorized;
+use crate::auth::{Authorized, due};
 use crate::crud::jitter;
-use crate::handlers::load_instance;
+use crate::handlers::{load_instance, name, resource_path};
 use crate::{ApiError, AppState};
 
 /// What is sent when the request does not say.
@@ -68,13 +69,12 @@ pub struct ConsoleNode {
     pub uid: Uuid,
 }
 
-/// Reaches instances' consoles on their nodes: reads the end of a console log
-/// `(node, instance uid, max bytes)`, and opens a session `(node, instance uid, may type)`. The
-/// node is asked by its id ([`ConsoleNode`]).
+/// Reaches instances' consoles on their nodes, one of two ways: the program that holds the links to
+/// the nodes finds the node itself ([`Consoles::new`]); the customers' program asks that one, and
+/// reads nothing of a node ([`Consoles::by_channel`], #571).
 #[derive(Clone)]
 pub struct Consoles {
-    read: Arc<Read>,
-    open: Arc<Open>,
+    way: Way,
     within: Within,
     /// For tests: told why each session ended ([`Consoles::with_ended`]).
     ended: Option<Arc<Ended>>,
@@ -82,11 +82,34 @@ pub struct Consoles {
 
 type Ended = dyn Fn(&'static str) + Send + Sync;
 
-/// The times of a session: how long its close frame and one send to its client may take, how often its
+#[derive(Clone)]
+enum Way {
+    /// Reads the end of a console log `(node, instance uid, max bytes)`, and opens a session
+    /// `(node, instance uid, may type)`. The node is asked by its id ([`ConsoleNode`]).
+    Nodes { read: Arc<Read>, open: Arc<Open> },
+    /// Names the instance to the node-facing program, which finds its node.
+    Channel(Arc<Client>),
+}
+
+/// A session that was opened.
+struct Opened {
+    session: Session,
+    /// Its node's name, where it was found here.
+    node: Option<Name>,
+    /// Whether the node-facing program was lost under it: never, where there is none between.
+    cut: Cut,
+}
+
+/// The organization, the project and the instance in a request's path.
+type Names = (String, String, String);
+
+/// The times of a session: how long it stays open without a message from its client ([`IDLE`]), how
+/// long its close frame and one send to its client may take, how often its
 /// caller is checked again ([`CHECK_EVERY`]), also after a check without an answer ([`CHECK_AGAIN`]),
 /// and how long it stays open without one ([`UNCHECKED_AT_MOST`]).
 #[derive(Clone, Copy)]
 struct Within {
+    idle: Duration,
     close: Duration,
     send: Duration,
     check: Duration,
@@ -101,6 +124,8 @@ impl std::fmt::Debug for Consoles {
 }
 
 impl Consoles {
+    /// The consoles of the nodes this program reaches: the node is found in the records, on the
+    /// request's own handle.
     pub fn new<R, O>(
         read: impl Fn(ConsoleNode, Uuid, u32) -> R + Send + Sync + 'static,
         open: impl Fn(ConsoleNode, Uuid, bool) -> O + Send + Sync + 'static,
@@ -109,10 +134,23 @@ impl Consoles {
         R: Future<Output = Result<Vec<u8>, ConsoleError>> + Send + 'static,
         O: Future<Output = Result<Session, ConsoleError>> + Send + 'static,
     {
-        Self {
+        Self::of(Way::Nodes {
             read: Arc::new(move |n, u, b| Box::pin(read(n, u, b))),
             open: Arc::new(move |n, u, w| Box::pin(open(n, u, w))),
+        })
+    }
+
+    /// The consoles that the node-facing program serves on the local channel. It is told the
+    /// instance's names and id; no record of a node is read here.
+    pub fn by_channel(client: Client) -> Self {
+        Self::of(Way::Channel(Arc::new(client)))
+    }
+
+    fn of(way: Way) -> Self {
+        Self {
+            way,
             within: Within {
+                idle: IDLE,
                 close: CLOSE_WITHIN,
                 send: SEND_WITHIN,
                 check: CHECK_EVERY,
@@ -121,6 +159,61 @@ impl Consoles {
             },
             ended: None,
         }
+    }
+
+    /// Whether they are asked for on the local channel.
+    #[cfg(any(test, feature = "test-util"))]
+    pub(crate) fn are_by_channel(&self) -> bool {
+        matches!(self.way, Way::Channel(_))
+    }
+
+    /// The end of the console log of the instance `at`, at most `bytes`.
+    async fn output(&self, st: &AppState, at: &Names, bytes: u32) -> Result<Vec<u8>, ApiError> {
+        match &self.way {
+            Way::Nodes { read, .. } => {
+                let (node, uid) = placed(st, at).await?;
+                read(node, uid, bytes).await.map_err(api_error)
+            }
+            Way::Channel(client) => {
+                let of = named(st, at).await?;
+                let output = client.output(&of, bytes).await;
+                output.map_err(|r| channel_error(r, of))
+            }
+        }
+    }
+
+    /// A session on the instance `at`.
+    async fn open(&self, st: &AppState, at: &Names, may_type: bool) -> Result<Opened, ApiError> {
+        match &self.way {
+            Way::Nodes { open, .. } => {
+                let (node, uid) = placed(st, at).await?;
+                let name = node.name.clone();
+                let session = open(node, uid, may_type).await.map_err(api_error)?;
+                Ok(Opened {
+                    session,
+                    node: Some(name),
+                    cut: Cut::default(),
+                })
+            }
+            Way::Channel(client) => {
+                let of = named(st, at).await?;
+                let held = client.open(&of, may_type).await;
+                let Held { input, output, cut } = held.map_err(|r| channel_error(r, of))?;
+                Ok(Opened {
+                    session: Session { input, output },
+                    node: None,
+                    cut,
+                })
+            }
+        }
+    }
+
+    /// For tests: how long a session stays open without a message from its client ([`IDLE`] by
+    /// default).
+    #[cfg(test)]
+    pub(crate) fn with_idle(mut self, idle: Duration) -> Self {
+        self.within.idle = idle;
+        self
     }
 
     /// For tests: how long a session's close frame may take to go ([`CLOSE_WITHIN`] by default).
@@ -184,26 +277,68 @@ fn api_error(e: ConsoleError) -> ApiError {
     }
 }
 
+/// What a client is told of a refusal on the channel to a console of `of`: what it is told where the
+/// node is found here, and nothing of the platform's programs.
+fn channel_error(r: Refused, of: InstancePath) -> ApiError {
+    match r {
+        Refused::Unreachable => api_error(ConsoleError::Unreachable),
+        Refused::Busy => {
+            static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+            if due(&LAST) {
+                tracing::warn!("no place on the local channel for one more console");
+            }
+            ApiError::Unavailable
+        }
+        Refused::Taken => api_error(ConsoleError::Taken),
+        Refused::Full => api_error(ConsoleError::Full),
+        Refused::NoConsole => api_error(ConsoleError::NoConsole),
+        // Deleted, or made again under its names, since its record was read here.
+        Refused::NotFound => {
+            let (org, project) = (of.org, of.project);
+            let scope = Scope::Project { org, project };
+            ApiError::NotFound(resource_path(&scope, "instances", &of.instance))
+        }
+        Refused::NotPlaced => not_placed(),
+        Refused::NoNode => on_no_node(),
+        Refused::Failed => api_error(ConsoleError::Failed(r.to_string())),
+    }
+}
+
+fn not_placed() -> ApiError {
+    ApiError::FailedPrecondition("the instance is not on a node yet: no console".into())
+}
+
+fn on_no_node() -> ApiError {
+    ApiError::FailedPrecondition(
+        "the instance is on no node (its node no longer exists, or it has no node id): no \
+         console"
+            .into(),
+    )
+}
+
+/// The instance `at` as the channel is asked for it: by the names of the request, which its caller
+/// was let in on, never by those its record says of itself, and by its id.
+async fn named(st: &AppState, at: &Names) -> Result<InstancePath, ApiError> {
+    let (org, project, instance) = at;
+    let inst = load_instance(st, org, project, instance).await?;
+    Ok(InstancePath {
+        org: name("organization", org)?,
+        project: name("project", project)?,
+        instance: name("instance", instance)?,
+        uid: Some(inst.metadata.uid),
+    })
+}
+
 /// The node an instance is on (its name and id), and the instance's uid: only while the node
 /// record of that name holds the instance's `node_uid` (#181). The node's link is then asked by
 /// that id, so that a console is never asked of another node of the name.
-async fn placed(
-    st: &AppState,
-    org: &str,
-    project: &str,
-    instance: &str,
-) -> Result<(ConsoleNode, Uuid), ApiError> {
+async fn placed(st: &AppState, at: &Names) -> Result<(ConsoleNode, Uuid), ApiError> {
+    let (org, project, instance) = at;
     let inst = load_instance(st, org, project, instance).await?;
-    let node = inst.status.node.ok_or_else(|| {
-        ApiError::FailedPrecondition("the instance is not on a node yet: no console".into())
-    })?;
+    let node = inst.status.node.ok_or_else(not_placed)?;
     let current = crate::handlers::node_uid(st, &node).await?;
     let Some(uid) = inst.status.node_uid.filter(|u| Some(*u) == current) else {
-        return Err(ApiError::FailedPrecondition(
-            "the instance is on no node (its node no longer exists, or it has no node id): no \
-             console"
-                .into(),
-        ));
+        return Err(on_no_node());
     };
     Ok((ConsoleNode { name: node, uid }, inst.metadata.uid))
 }
@@ -216,7 +351,7 @@ pub struct OutputQuery {
 
 pub async fn get_console_output(
     State(st): State<AppState>,
-    Path((org, project, instance)): Path<(String, String, String)>,
+    Path(at): Path<Names>,
     q: Result<Query<OutputQuery>, QueryRejection>,
 ) -> Result<Stream, ApiError> {
     let Query(q) = q.map_err(|e| ApiError::InvalidArgument(e.body_text()))?;
@@ -226,10 +361,7 @@ pub async fn get_console_output(
             "bytes must be from 1 to {MAX_BYTES}"
         )));
     }
-    let (node, uid) = placed(&st, &org, &project, &instance).await?;
-    let out = (st.consoles.read)(node, uid, bytes)
-        .await
-        .map_err(api_error)?;
+    let out = st.consoles.output(&st, &at, bytes).await?;
     let headers = [
         (header::CONTENT_TYPE, "application/octet-stream"),
         (header::CACHE_CONTROL, "no-store"),
@@ -269,20 +401,20 @@ pub struct SessionQuery {
 pub async fn console_session(
     State(st): State<AppState>,
     Extension(by): Extension<Authorized>,
-    Path((org, project, instance)): Path<(String, String, String)>,
+    Path(at): Path<Names>,
     q: Result<Query<SessionQuery>, QueryRejection>,
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Result<Upgrade, ApiError> {
     let let_in = tokio::time::Instant::now();
     let Query(q) = q.map_err(|e| ApiError::InvalidArgument(e.body_text()))?;
     let ws = ws.map_err(|e| ApiError::InvalidArgument(e.body_text()))?;
-    let (node, uid) = placed(&st, &org, &project, &instance).await?;
     // Opened before the upgrade: refusals are plain HTTP errors.
-    let session = (st.consoles.open)(node.clone(), uid, q.mode == Mode::Interactive)
-        .await
-        .map_err(api_error)?;
+    let may_type = q.mode == Mode::Interactive;
+    let Opened { session, node, cut } = st.consoles.open(&st, &at, may_type).await?;
+    let (org, project, instance) = at;
     let what = format!("orgs/{org}/projects/{project}/instances/{instance}");
-    tracing::info!(instance = %what, node = %node.name, mode = ?q.mode, "console session opened");
+    let node = node.as_ref().map(tracing::field::display);
+    tracing::info!(instance = %what, node, mode = ?q.mode, "console session opened");
     let upgraded = ws
         .max_message_size(MAX_MESSAGE)
         .max_frame_size(MAX_MESSAGE)
@@ -294,7 +426,8 @@ pub async fn console_session(
             let within = st.consoles.within;
             let refused = refused(&by, let_in, within);
             let leads = || leads(&st, since);
-            let (end, typed, shown) = relay(socket, session, q.mode, within, leads, refused).await;
+            let (end, typed, shown) =
+                relay(socket, session, cut, q.mode, within, leads, refused).await;
             // What was typed is never logged: only how much.
             tracing::info!(
                 instance = %what, mode = ?q.mode, seconds = started.elapsed().as_secs(),
@@ -342,6 +475,10 @@ pub(crate) const NOT_CHECKED: &str =
 
 /// Why a session ends when the node closed its side.
 const BY_THE_NODE: &str = "closed by the node";
+
+/// Why a session ends when what is between the API and the node ended under it (the node-facing
+/// program: [`Cut`]), sent with close code 1012 (service restart): neither the node nor its guest did.
+pub(crate) const CUT_OFF: &str = "the console was cut off: open the session again";
 
 /// Why a session ends when the client closed it, or its connection is gone.
 const BY_THE_CLIENT: &str = "closed by the client";
@@ -468,12 +605,15 @@ async fn refused(by: &Authorized, let_in: tokio::time::Instant, within: Within) 
 /// and shown. A session that ends because this controller no longer leads, or whose node closed it
 /// and this controller no longer leads within [`NODE_CLOSE_SETTLE`] (the node ends its sessions with
 /// its controller session, as at a leader change), is closed with code 1012 and
-/// [`NO_LONGER_LEADS`]: the client opens it again, at the new leader.
+/// [`NO_LONGER_LEADS`]: the client opens it again, at the new leader. So is one that was `cut`, with
+/// [`CUT_OFF`].
 async fn relay(
     socket: WebSocket,
     session: Session,
+    cut: Cut,
     mode: Mode,
     Within {
+        idle,
         close: close_within,
         send: send_within,
         ..
@@ -487,7 +627,7 @@ async fn relay(
     let from_client = async {
         let mut budget = Budget::new();
         loop {
-            let m = match tokio::time::timeout(IDLE, stream.next()).await {
+            let m = match tokio::time::timeout(idle, stream.next()).await {
                 Err(_) => return "idle",
                 Ok(Some(Ok(m))) => m,
                 Ok(_) => return BY_THE_CLIENT,
@@ -536,6 +676,7 @@ async fn relay(
         e = refused => e,
     };
     let (end, code) = match end {
+        BY_THE_NODE if cut.is_cut() => (CUT_OFF, close_code::RESTART),
         BY_THE_NODE if !lost_within(&leads, NODE_CLOSE_SETTLE).await => (end, close_code::NORMAL),
         BY_THE_NODE | NO_LONGER_LEADS => (NO_LONGER_LEADS, close_code::RESTART),
         SIGNED_OUT | NOT_ALLOWED => (end, close_code::POLICY),
@@ -588,6 +729,7 @@ mod tests {
             |_, _, _| async { Err(ConsoleError::Unreachable) },
         );
         let Within {
+            idle,
             close,
             send,
             check,
@@ -596,6 +738,7 @@ mod tests {
         } = consoles.within;
         let times = [close, send, check, again, unchecked].map(|t| t.as_millis());
         assert_eq!(times, [1_000, 30_000, 60_000, 10_000, 120_000]);
+        assert_eq!(idle.as_secs(), 30 * 60);
     }
 
     /// Each wait is of its range, and they are spread over it.

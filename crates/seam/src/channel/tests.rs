@@ -18,7 +18,7 @@ use torngat_api::Name;
 use torngat_proto::console::{CHUNK, MAX_OUTPUT, v1};
 
 use super::consoles::{
-    Answer, Client, Consoles, InstancePath, MAX_OUTPUTS, MAX_SESSIONS, Refused, Session,
+    Answer, Client, Consoles, Held, InstancePath, MAX_OUTPUTS, MAX_SESSIONS, Refused, Session,
 };
 use super::{CONSOLE_SOCKET, consoles};
 use crate::server::Socket;
@@ -144,7 +144,7 @@ fn channel(output: Option<Vec<u8>>, timing: consoles::Timing) -> Channel {
 }
 
 impl Channel {
-    async fn session(&mut self) -> (Session, NodeSide) {
+    async fn session(&mut self) -> (Held, NodeSide) {
         let session = self.client.open(&path("vm-1"), true).await.unwrap();
         (session, self.opened.recv().await.unwrap())
     }
@@ -325,6 +325,67 @@ async fn a_console_ends_on_both_sides_when_either_ends() {
     end.send(()).unwrap();
     closes(&mut node.typed, "the customers' program is gone").await;
     program.join().unwrap();
+}
+
+/// Whose end it was is known once a session is closed: not cut when the node ended it, with what it
+/// showed before; cut when the node-facing program stops, also when that ended the node's side first
+/// or when more was shown than the client has read; and cut when that program is gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_console_that_is_cut_off_says_so() {
+    let mut c = channel(None, consoles::TIMING);
+    let (mut session, node) = c.session().await;
+    node.shows.send(b"bye".to_vec()).await.unwrap();
+    drop(node);
+    assert_eq!(session.output.recv().await.unwrap(), b"bye");
+    closes(&mut session.output, "the node ended it").await;
+    assert!(!session.cut.is_cut(), "the node's own end");
+
+    let (mut stopped, _node) = c.session().await;
+    let (mut first, its_node) = c.session().await;
+    let (mut behind, busy) = c.session().await;
+    let full = Duration::from_millis(300);
+    while busy.shows.send_timeout(vec![0; CHUNK], full).await.is_ok() {}
+    assert!(!stopped.cut.is_cut(), "still open");
+    drop(its_node);
+    c.server.stop().await;
+    for (session, what) in [
+        (&mut stopped, "stopped"),
+        (&mut first, "the node's side first"),
+        (&mut behind, "not read"),
+    ] {
+        closes(&mut session.output, what).await;
+        assert!(session.cut.is_cut(), "{what}");
+    }
+
+    let dir = ChannelDir::default();
+    let socket_of = dir.config(CONSOLE_SOCKET);
+    let (opened, mut nodes) = mpsc::unbounded_channel();
+    let played = Played {
+        opened,
+        output: None,
+        asked: Arc::default(),
+    };
+    // Of one thread: once it is dropped nothing of it runs, as when a program is gone.
+    let program = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let socket = {
+        let _on = program.enter();
+        dir.bind(CONSOLE_SOCKET, None)
+    };
+    let server = consoles::Server::new(Arc::new(played));
+    let (end, ended) = oneshot::channel::<()>();
+    std::thread::spawn(move || {
+        program.spawn(server.serve(socket, std::future::pending()));
+        let _ = program.block_on(ended);
+    });
+    let client = Client::new(&socket_of);
+    let mut session = client.open(&path("vm-1"), true).await.unwrap();
+    let _node = nodes.recv().await.unwrap();
+    drop(end);
+    closes(&mut session.output, "the program is gone").await;
+    assert!(session.cut.is_cut(), "gone");
 }
 
 /// What a caller typed before it dropped its session reaches the node.

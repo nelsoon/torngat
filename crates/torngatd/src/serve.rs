@@ -50,7 +50,7 @@ use torngat_api::node::{SchedulerRunState, SchedulerStatus};
 use torngat_apiserver::load::Loads;
 use torngat_apiserver::places::Places;
 use torngat_apiserver::routes::Side;
-use torngat_apiserver::{AppState, Listener, Runs, ServeError, serve_tls_until};
+use torngat_apiserver::{AppState, Customers, Listener, Runs, ServeError, serve_tls_until};
 use torngat_controller::{CertSlot, Liveness, STOP_GRACE, Serving, Stop, local_channel};
 use torngat_members::leader::{Current, Leader, Leading};
 use torngat_pki::ServerRole;
@@ -270,23 +270,20 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
     // What the API shows of the scheduler, written by `show_scheduler` alone.
     let shown = SchedulerStatusHandle::default();
     let places = Places::default();
-    let state = AppState {
+    let state = AppState::customers(Customers {
+        seam: seam.clone(),
+        ca_hash: torngat_pki::CaHash::of(&ca_der),
+        cluster: client.cluster(),
+        uploads: uploads.clone(),
         consoles: consoles(serving.links.clone()),
         leader: serving.leader.clone(),
         current: serving.current.clone(),
-        scheduler: shown.clone(),
-        uploads: Some(uploads.clone()),
-        seam: seam.clone(),
-        admin_keys: torngat_apiserver::admin_keys::KeyCache::new()?,
-        ca_hash: torngat_pki::CaHash::of(&ca_der),
-        cluster: client.cluster(),
-        backup: torngat_apiserver::Backup::through(seam.clone()),
-        runs: Runs::Services,
         places: places.clone(),
-        loads: Loads::default(),
-    };
-    // The operators' side: the same handle, its own bounds.
+    })?;
+    // The operators' side: the same handle, its own bounds, the backup and the scheduler's state.
     let operators = AppState {
+        backup: torngat_apiserver::Backup::through(seam.clone()),
+        scheduler: shown.clone(),
         places: Places::operators(),
         loads: Loads::default(),
         ..state.clone()
