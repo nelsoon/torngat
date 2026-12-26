@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
+use tokio_stream::{StreamExt, StreamMap};
 use torngat_api::image::Checksum;
 use torngat_proto::v1::{ConsoleOpened, ConsoleOutput, NodeAnswer, node_answer, node_request};
 use torngat_seam::channel::consoles::{Client, Server};
@@ -334,7 +335,7 @@ async fn a_node_that_reads_one_image_twice_has_one_place() {
 }
 
 /// A node that takes nothing of many images holds two places of the eight: another's is read at
-/// once. Its own third image waits for its turn, and is not refused.
+/// once. Its other images wait for their turn, in no order that is promised, and none is refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn one_slow_node_leaves_places_for_the_others() {
     let data = large();
@@ -349,15 +350,25 @@ async fn one_slow_node_leaves_places_for_the_others() {
         r.next().await.unwrap().unwrap();
         held.push(r);
     }
-    let mut waiting: Vec<_> = its[NODE_READS..]
+    let mut waiting: StreamMap<_, _> = its[NODE_READS..]
         .iter()
         .map(|i| read("n1", i).unwrap())
+        .enumerate()
         .collect();
+    let mut got = vec![Vec::new(); waiting.len()];
     assert!(whole(read("n2", other).unwrap()).await.unwrap() == data);
-    let third = tokio::time::timeout(Duration::from_secs(1), waiting[0].next()).await;
+    let third = tokio::time::timeout(Duration::from_secs(1), waiting.next()).await;
     assert!(third.is_err(), "more than its turns");
     drop(held);
-    assert!(whole(waiting.swap_remove(0)).await.unwrap() == data);
+    // All are taken from at once: whichever have the turns come to their end, and leave them.
+    let soon = Duration::from_secs(10);
+    while let Some((i, d)) = tokio::time::timeout(soon, waiting.next())
+        .await
+        .expect("in time")
+    {
+        got[i].extend(d.unwrap());
+    }
+    assert!(got.iter().all(|g| *g == data));
 }
 
 /// The images of a node that wait for their turn, more than a reader reads at once, keep no other

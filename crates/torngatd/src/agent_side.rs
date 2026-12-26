@@ -2133,13 +2133,28 @@ mod tests {
         assert_eq!(clearing.reported(), report_of(4, Some("pending")));
     }
 
+    /// Makes `exe` a shell script of `text`. A program of its own writes it: were it open for
+    /// writing here, whatever another test starts at that moment would hold it open too until its
+    /// own exec, and to run the script would fail with "text file busy" (#139).
+    fn script(exe: &Path, text: &str) {
+        let made = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "printf '#!/bin/sh\\n%s\\n' \"$1\" >\"$0\" && chmod 700 \"$0\"",
+            ])
+            .arg(exe)
+            .arg(text)
+            .status()
+            .unwrap();
+        assert!(made.success(), "{made}");
+    }
+
     /// RR-2 (#240, Q50 a): a wipe that fails is reported `clearing` with the reason its exit status
     /// gives, from the child's status (the child and External forms) as from the unit's:
     /// [`crate::EXIT_NO_EVIDENCE`], [`crate::EXIT_BUSY`] and
     /// [`crate::EXIT_RECOVERY_CUT_SHORT`] each their own, any other status or none `unknown`.
     #[tokio::test]
     async fn a_wipe_that_fails_is_reported_clearing_with_its_reason() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let d = dir.path();
         let cfg = marked(None, Some(4));
@@ -2152,8 +2167,7 @@ mod tests {
             (2, "unknown"),
         ] {
             let exe = d.join(format!("wipe-{status}"));
-            std::fs::write(&exe, format!("#!/bin/sh\nexit {status}\n")).unwrap();
-            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+            script(&exe, &format!("exit {status}"));
             let supervisor = Supervisor::Child(Child::new(
                 exe,
                 d.join("c"),
@@ -2162,7 +2176,7 @@ mod tests {
             ));
             let clearing = Clearing::new(d, &cfg, true, true);
             let e = wipe(&supervisor, &clearing).await.unwrap_err();
-            assert_eq!(wipe_reason(&*e), reason, "{status}");
+            assert_eq!(wipe_reason(&*e), reason, "{status}: {e}");
             assert_eq!(clearing.reported(), report_of(4, Some(reason)), "{status}");
         }
         let none = WipeFailed {
@@ -2177,13 +2191,12 @@ mod tests {
     /// The agent's form of its programs whose executable is a script in `dir`: each command is
     /// noted in `dir/ran`, whole, and ends with the status `dir/<command>` holds (0 without).
     fn scripted_wipes(dir: &Path) -> Supervisor {
-        use std::os::unix::fs::PermissionsExt;
         let exe = dir.join("torngatd");
         let d = dir.display();
-        let script =
-            format!("#!/bin/sh\necho \"$@\" >>{d}/ran\n[ ! -e {d}/$1 ] || exit $(cat {d}/$1)\n");
-        std::fs::write(&exe, script).unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o700)).unwrap();
+        script(
+            &exe,
+            &format!("echo \"$@\" >>{d}/ran\n[ ! -e {d}/$1 ] || exit $(cat {d}/$1)"),
+        );
         let (data, socket) = (dir.join("c"), dir.join("agent.sock"));
         Supervisor::Child(Child::new(exe, data, socket, Vec::new()))
     }
