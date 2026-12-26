@@ -7,7 +7,7 @@
 //! Nothing here reads a formula as CEL: that is done in a program of its own. [`scan`] only bounds
 //! the text before any parser gets it.
 //!
-//! They are written at `/v1/orgs/{org}/constraints/custom`, and stored together, in one record
+//! They will be written at `/v1/orgs/{org}/constraints/custom`, and stored together, in one record
 //! ([`CustomLimitsRecord`]). Nothing asks them yet: no request is refused for one.
 
 use std::collections::{BTreeMap, BTreeSet};

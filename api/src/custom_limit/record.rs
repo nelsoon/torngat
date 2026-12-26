@@ -96,6 +96,9 @@ impl CustomLimitsRecord {
         self.limits.len() < before
     }
 
+    /// A record that an earlier release wrote must stay right here, or an organization's creates are
+    /// refused after an update. So a release with another view takes the older numbers too, and one
+    /// whose scan or bounds refuse more reads what is stored by those it was stored with.
     fn is_right(&self) -> bool {
         let by_name = |two: &[StoredCustomLimit]| two[0].limit.name < two[1].limit.name;
         self.v == Self::VERSION
