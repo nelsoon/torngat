@@ -1432,7 +1432,7 @@ pub(crate) mod tests {
     }
 
     /// #571: the report says that the customers' API does not run here once its program did not say for
-    /// 30 s that it serves; no restart is said, a program that ends again and again is, and it is no
+    /// 30 s that it serves; no restart is said, a program that ends within 5 s each time is, and it is no
     /// more once the program served for 5 s. A fault of the store's copy is said before it, and it
     /// is said again after that one.
     #[tokio::test(start_paused = true)]

@@ -884,23 +884,26 @@ shows it, the one that leads and the others: while the one that leads shows it, 
 another one, there will be none once it leads. The operators' API, the nodes and all instances go on, and **no other
 controller takes the lead for it**.
 
-A restart or an update of the program is shorter than that and is not shown. A program that ends again and again is.
-The state ends by itself once the program has served for 5 seconds.
+A restart or an update of the program is shorter than that and is not shown. The state ends by itself once the program
+has served for 5 seconds, so a program that ends each time within 5 seconds of serving stays shown.
 
 1. On the node, read why: `systemctl status torngat-controller-tenant` and `journalctl -u torngat-controller-tenant`.
    - It is inactive because a start condition was not met, and the log of `torngat-controller` says that the user
      `torngat-tenant` is missing: [update the host image](changes.md#updating-a-nodes-operating-system).
    - It is started again every 2 seconds: its log says why, most often a port that is taken or a damaged certificate
      file ([Troubleshooting](troubleshooting.md)).
-2. If you cannot repair it now and this controller leads, let another one lead. You need at least three controllers, all up.
+   - It was stopped by hand: it is inactive, not failed, and nothing starts it again. `systemctl restart
+     torngat-controller-tenant`, only while `torngat-controller` runs.
+2. If you cannot repair it now and this controller leads, let another one lead. You need at least three controllers, all up:
+   with fewer, stopping this one stops the store and both APIs of the whole cluster.
    First look at the others with `torngat node get`: they should not show the same reason. Then, on this node:
    `systemctl stop torngatd torngat-controller`. Another controller leads within seconds, and its customers' API
    answers. Instances on this node go on, but it gets no orders and is shown offline until you start it again with
    `systemctl start torngatd`, and until then a cluster of three controllers stands no loss of another one.
 
-What it cannot see: a program whose listeners are open and that does not answer, or a firewall in front of it. For
-that, ask the customers' API from outside. And it is the node's own word: a program that an attacker has taken over can
-say that it serves.
+What it cannot see: a program whose listeners are open and that does not answer, or a firewall in front of it; or one
+that serves for more than 5 seconds each time before it ends again. For that, ask the customers' API from outside.
+And it is the node's own word: a program that an attacker has taken over can say that it serves.
 
 ### A removal waits for its node
 

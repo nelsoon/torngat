@@ -214,7 +214,7 @@ impl Running {
 
 /// Keeps a call of `what` open, opened again after [`REOPEN`] when its connection was lost (a
 /// stall of the same run; its client's fault ends the program otherwise): why it is not, once a
-/// newer serving program's call took its place.
+/// newer call, of another process of the program, took its place.
 pub(crate) async fn kept_open<F>(what: &str, open: impl Fn() -> F) -> String
 where
     F: Future<Output = Result<Ended, StoreError>>,
@@ -222,7 +222,7 @@ where
     while !matches!(open().await, Ok(Ended::Replaced)) {
         tokio::time::sleep(REOPEN).await;
     }
-    format!("another serving program took {what}")
+    format!("another program took {what}")
 }
 
 /// Mode services: everything a controller serves, on `client`'s store. An error is why it could

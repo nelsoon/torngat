@@ -863,6 +863,34 @@ async fn the_customers_program_says_on_its_socket_that_it_serves() {
     }
 }
 
+/// The words of a `Serving.State` call are taken one every 50 ms at most, however many wait (fails
+/// first: they were taken as they came): of eleven sent at once the last is taken half a second
+/// later. The call stays open.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_state_s_words_are_taken_slowly() {
+    let s = serve(With {
+        api: Some(Caller::Tenant),
+        ..Default::default()
+    })
+    .await;
+    let mut serving = s.serving.clone();
+    let words = (0..11).map(|i| v1::ServingState { serving: i == 10 });
+    // The stream stays open after the last.
+    let sent = tokio_stream::StreamExt::chain(tokio_stream::iter(words), tokio_stream::pending());
+    let mut rpc = v1::serving_client::ServingClient::with_interceptor(
+        channel(&s.path),
+        Number(Some(number())),
+    );
+    let began = std::time::Instant::now();
+    let mut answers = rpc.state(sent).await.unwrap().into_inner();
+    let last = tokio::time::timeout(Duration::from_secs(10), serving.wait_for(|s| *s)).await;
+    assert!(last.is_ok_and(|s| s.is_ok()), "never taken");
+    assert!(began.elapsed() >= Duration::from_millis(500));
+    let ended = tokio::time::timeout(Duration::from_millis(200), answers.message()).await;
+    assert!(ended.is_err(), "not open any more: {ended:?}");
+    s.stop().await;
+}
+
 /// The scheduler's state (protocol 16) is the scheduling socket's only: the serving socket and one
 /// of each side of the API refuse it by name, before a call is taken. A scheduling
 /// server given no place to keep it answers that it takes none.

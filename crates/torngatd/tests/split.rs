@@ -2775,8 +2775,8 @@ fn three_controllers(dir: &Path) -> [Node; 3] {
 }
 
 /// #571, Q797 a, what the administrator does (docs/admin/troubleshooting.md): of three controllers
-/// the one that leads has no customers' program, and keeps the lead until its agent and its
-/// controller program are stopped. Then another leads, and its customers' API answers.
+/// the one that leads has no customers' program, says so, and keeps the lead until its agent and
+/// its controller program are stopped. Then another leads, and its customers' API answers.
 #[test]
 fn a_controller_stopped_for_its_customers_program_leaves_the_lead_to_another() {
     let dir = tempfile::tempdir().unwrap();
@@ -2814,7 +2814,10 @@ fn a_controller_stopped_for_its_customers_program_leaves_the_lead_to_another() {
     } = programs[first].take().unwrap();
     drop(tenant);
     assert!(!accept(&nodes[first].customers_apis()));
-    std::thread::sleep(Duration::from_secs(5));
+    let uri = format!("/v1/platform/nodes/n{}", first + 1);
+    eventually(&nodes[first], &uri, "not running", |r| {
+        r["status"]["member_fault"] == "customers_api_not_running"
+    });
     assert_eq!(leads(&[0, 1, 2]), first, "the lead moved");
 
     // `systemctl stop torngatd torngat-controller`.
