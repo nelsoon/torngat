@@ -172,6 +172,7 @@ fn the_operators_caller_writes_an_administrator_of_an_organization_alone() {
         "iam/orgs/acme",
         "iam/orgs/acme/accounts/ci",
         "iam/orgs/acme/bindingsx/b1",
+        "iam/orgs/acme/constraints",
         "iam/orgs/acme/denyrules/r1",
         "iam/orgs/acme/local/emergency/account",
         "iam/orgs/acme/projects/bindings/b1",

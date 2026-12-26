@@ -560,6 +560,43 @@ async fn a_recovery_enables_only_what_it_read() {
     f.end().await;
 }
 
+/// A recovery keeps the minutes of the organization's own requests: one that records a provider waits for
+/// the last create or delete of one, and one that enables a provider for its last stop. The keys that were
+/// fetched before the enable count for nothing after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovery_waits_its_minute() {
+    let f = Fresh::new().await;
+    let waits = async |body: Value| {
+        let (status, v) = f.refused(RECOVER, body).await;
+        assert_eq!(status, 429, "{v}");
+    };
+    let (method, uri, body) = new_provider("old");
+    f.ok(method, &uri, body).await;
+    waits(names("ann")).await;
+    f.a_minute_later().await;
+    let old = format!("{PROVIDERS}/old");
+    f.ok("POST", &format!("{old}:disable"), json!({})).await;
+    f.ok("DELETE", &old, json!({})).await;
+    waits(names("ann")).await;
+    f.a_minute_later().await;
+    f.ok("POST", RECOVER, names("ann")).await;
+
+    let mut asked = names_only("bob");
+    asked["identity_provider_etag"] = f.stop().await;
+    waits(asked.clone()).await;
+    f.a_minute_later().await;
+    asked["identity_provider_etag"] = json!(f.etag(CORP_KEY).await);
+    let generation = async || {
+        let record = f.e.value(CORP_KEY).await.unwrap();
+        let record: Value = serde_json::from_slice(&record).unwrap();
+        record["status"]["keys_generation"].as_u64().unwrap()
+    };
+    let before = generation().await;
+    f.ok("POST", RECOVER, asked).await;
+    assert!(generation().await > before);
+    f.end().await;
+}
+
 /// A recovery is a warning that names the key, the organization and its uid, for an alert; one that
 /// found all of it there, and a setup, are not.
 #[tokio::test]

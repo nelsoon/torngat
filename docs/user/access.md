@@ -109,6 +109,9 @@ torngat role delete acme/night-shift
   and at least one of them a person, not a group: a group that nobody is in still counts as one.
 - **This does not protect the grants of a disabled identity provider**: they count for nothing, and the last `admin` among
   them goes without a refusal. Before you take them back, give `admin` to somebody of another provider.
+- **Who gave a role is not always one of you.** The platform's operator can make somebody `admin` of your organization: the
+  first one, when it is set up, and one more when nobody administers it any more. Such a role has `metadata.origin` `setup` or
+  `recovery`, and you can take it back as any other.
 - The same role given twice to the same user or group in one place (`ALREADY_EXISTS`, with the ID of the first).
 
 ## Deny rules: what nobody may do, whatever their roles
