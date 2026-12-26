@@ -57,6 +57,9 @@ fn sign_in(organization: Uuid) -> Bound {
 ///
 /// A challenge is used up when its answer holds, before the caller has written anything: a write that
 /// then fails on a conflict means "ask again", not a second try with the same answer.
+///
+/// `now` is to be read just before each call, not when the request came in: a used challenge is
+/// remembered for one [`crate::LIFETIME`] after its end, by the times the calls are given.
 pub struct Passkeys {
     pub(crate) library: Library,
     pub(crate) seal: Seal,
