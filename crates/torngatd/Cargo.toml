@@ -12,6 +12,9 @@ publish = false
 default = ["tpm"]
 # TPM-held node keys (needs the tpm2-tss libraries).
 tpm = ["torngat-agent/tpm"]
+# Tests only: the customers' program can be told where a test's identity provider is (`tenant
+# --providers-at`). Never in a release build: `torngat-fetch/test-util` does not compile in one.
+test-util = ["torngat-oidc/test-util"]
 
 [dependencies]
 clap = { version = "4.5", features = ["derive"] }
@@ -41,6 +44,7 @@ torngat-controller = { path = "../controller" }
 torngat-keys = { path = "../keys" }
 torngat-local = { path = "../local" }
 torngat-members = { path = "../members" }
+torngat-oidc = { path = "../oidc" }
 torngat-peer = { path = "../peer" }
 torngat-pki = { path = "../pki" }
 torngat-seam = { path = "../seam" }

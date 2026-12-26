@@ -1,7 +1,7 @@
 # Signing in
 
-**Nobody can sign in yet.** The command-line client can (`torngat login`), but the platform does not make a session
-yet: the command ends with its refusal and keeps nothing. This page says how it works once the platform does.
+You sign in with your account at your organization's identity provider, and the command-line client keeps a session of the
+platform's own. What you may do then is what the [roles](access.md) given to you allow.
 
 ## Sign in
 

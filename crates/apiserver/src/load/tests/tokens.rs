@@ -1441,10 +1441,10 @@ async fn a_wrong_path_is_told_to_a_person_as_to_a_key() {
     s.end().await;
 }
 
-/// N1: no program takes a token or a session yet. The first that does is the customers' side of the API server,
-/// together with what the notes say of it (`docs/SECURITY-NOTES.md`, IAM), and without the "Not in
-/// use yet" of the two texts of the API's description (`PROVIDER_TOKEN` and `SESSION` in
-/// `api/src/describe.rs`).
+/// N1: one listener takes a token, a session or a service account's key: the customers' program's on
+/// the network. Its file is the one that makes what checks a token, in one place, and from public
+/// addresses alone but where a test says where providers are, in no release build. The listeners' own
+/// file (`serve.rs`) passes it on, and no program mounts the router itself.
 #[test]
 fn only_the_api_server_checks_tokens() {
     let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..")];
@@ -1458,12 +1458,31 @@ fn only_the_api_server_checks_tokens() {
             } else if path.extension().is_some_and(|e| e == "rs") {
                 let text = std::fs::read_to_string(&path).unwrap();
                 read += 1;
-                if text.contains("ProviderKeys") || text.contains("customers_router") {
-                    named.push(path);
+                assert!(!text.contains("customers_router("), "{path:?}");
+                if text.contains("ProviderKeys") || text.contains("serve_customers_until(") {
+                    named.push((path, text));
                 }
             }
         }
     }
     assert!(read > 100, "{read} files");
-    assert!(named.is_empty(), "{named:?}");
+    named.sort();
+    let [(first, serve), (second, tenant)] = &named[..] else {
+        unreachable!("{named:?}")
+    };
+    assert!(first.ends_with("torngatd/src/serve.rs"), "{first:?}");
+    assert!(second.ends_with("torngatd/src/tenant.rs"), "{second:?}");
+    let times = |text: &str, what: &str| text.matches(what).count();
+    assert_eq!(times(serve, "ProviderKeys::"), 0);
+    assert_eq!(times(serve, "serve_customers_until("), 1);
+    assert_eq!(times(tenant, "Serves::Customers("), 1);
+    assert_eq!(times(tenant, "open(network, Serves::Customers(keys))"), 1);
+    assert_eq!(times(tenant, "ProviderKeys::"), 2);
+    let made = "        #[cfg(feature = \"test-util\")]
+        if let Some(at) = self.providers_at {
+            return ProviderKeys::all_at(at);
+        }
+        ProviderKeys::new()
+";
+    assert_eq!(times(tenant, made), 1);
 }

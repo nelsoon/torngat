@@ -567,6 +567,10 @@ enum Cmd {
         /// Tests only: the controller program's --seam-dir, run by this program's own user.
         #[arg(long, value_name = "DIR", hide = true)]
         seam_dir: Option<PathBuf>,
+        /// Tests only: every identity provider is at this address, whatever its name.
+        #[cfg(feature = "test-util")]
+        #[arg(long, value_name = "ADDR", hide = true)]
+        providers_at: Option<SocketAddr>,
     },
     /// Empties what an ended membership left in the controller program's directory (its store,
     /// member directory and key, the keys a leader needs), once the agent says the node holds no
@@ -3651,6 +3655,8 @@ async fn main_async() -> Res<()> {
             api_tls,
             with_parent,
             seam_dir,
+            #[cfg(feature = "test-util")]
+            providers_at,
         } => {
             tenant::tenant(tenant::Args {
                 data,
@@ -3658,6 +3664,8 @@ async fn main_async() -> Res<()> {
                 api_tls,
                 with_parent,
                 seam_dir,
+                #[cfg(feature = "test-util")]
+                providers_at,
             })
             .await
         }
@@ -4869,10 +4877,14 @@ mod tests {
                 .map(|a| a.get_id().as_str())
                 .collect()
         };
-        assert_eq!(
-            flags("tenant"),
-            ["data", "api", "api_tls", "with_parent", "seam_dir"]
-        );
+        let of_a_node = ["data", "api", "api_tls", "with_parent", "seam_dir"];
+        // Only in a build for tests, which is none that is released.
+        let for_tests: &[&str] = if cfg!(feature = "test-util") {
+            &["providers_at"]
+        } else {
+            &[]
+        };
+        assert_eq!(flags("tenant"), [&of_a_node[..], for_tests].concat());
         let flags = flags("serve");
         let want = [
             "data",

@@ -1,7 +1,7 @@
 # User guide
 
-Pre-alpha: there is an API and a [command-line client](../admin/cli.md), no web interface yet, and no user accounts
-yet: every request is made with a key the platform lets in. Instances can be given networks: private networks (with NAT) and provider networks, which nodes connect.
+Pre-alpha: there is an API and a [command-line client](../admin/cli.md), no web interface yet. A
+person [signs in](sign-in.md), and a program uses the key of a service account. Instances can be given networks: private networks (with NAT) and provider networks, which nodes connect.
 
 The API is at the address your administrator gives you (port 8443 by default), over HTTPS only, with a certificate from the cluster's own
 certificate authority: get its CA certificate (`ca.pem`) from them, check its fingerprint with them, and never skip
@@ -9,11 +9,17 @@ the check. The server must present a certificate for `api.torngat` issued by tha
 issue that name. With curl: `--cacert ca.pem --connect-to api.torngat:443:<address>:<port>
 https://api.torngat/...` (the certificate is issued for the name `api.torngat`, whatever the address).
 
-Every request must come on a connection whose client proved a key the platform lets in: the client presents the
-key's certificate in the TLS handshake, from a file that holds the certificate and the private key (with curl,
-`--cert key.pem`; ask your administrator how your key is let in). The private key itself is never sent. Any other
-caller is refused with `401 UNAUTHENTICATED`, which always means that nothing was done; an `Authorization` header is not read. The command-line client does
-this from its key file ([connect](../admin/cli.md#connect)). `torngat version` shows which version the server runs.
+Every request says who makes it, in one of two ways, and the command-line client does either for you
+([connect](../admin/cli.md#connect)):
+
+- **with a key**, a service account's or an administrator's: the client presents the key's certificate in the TLS handshake,
+  from a file that holds the certificate and the private key (with curl, `--cert key.pem`). The private key itself is
+  never sent;
+- **with a person's session**, in an `Authorization: Bearer` header, on a connection that proves no key: the header is not
+  read beside one. The session's token is as good as a password until the session ends.
+
+Any other caller is refused with `401 UNAUTHENTICATED`, which always means that nothing was done. A session or a service
+account's key works in its own organization alone. `torngat version` shows which version the server runs.
 `GET /v1/orgs/{org}/whoami` answers who your request is made as (`404 NOT_FOUND` if there is no such organization).
 
 Any request can answer `503 UNAVAILABLE` when the platform cannot answer it in time, after up to 10 seconds; a create may
@@ -79,8 +85,8 @@ read that. The text of a `status.message` or of an operation's error can still n
 
 ## Signing in
 
-Your own account at your organization's identity provider will be a way in beside the key; it is not yet. See
-[Signing in](sign-in.md) for the sessions the command-line client keeps.
+Your own account at your organization's identity provider is your way in, once your organization has recorded that
+provider and given you a role: see [Signing in](sign-in.md).
 
 ## What the platform offers
 

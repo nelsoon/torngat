@@ -10,8 +10,8 @@
 //! again against the record of that moment ([`Presented::check`]).
 //!
 //! Nothing of a token is logged before its signature held, and after it only the provider's path and
-//! the reason. No program gives the API the keys it checks tokens with yet
-//! ([`crate::customers_router`]), so no listener reads one.
+//! the reason. The customers' program gives the API the keys it checks tokens with, for its
+//! listener on the network alone ([`crate::customers_router`]).
 
 use std::collections::HashMap;
 use std::fmt;

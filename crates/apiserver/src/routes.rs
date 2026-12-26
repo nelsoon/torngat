@@ -12,9 +12,9 @@
 //! administrator there ([`Place::Redirect`], [`place`]); reads served from a controller's own copy come later,
 //! group by group, from this table.
 //!
-//! The credential a route takes follows from the scope it declares ([`Route::credential`]): a project's routes
-//! will take a tenant's token too (R3); every route takes the administrator's key, and until
-//! tenant tokens exist nothing else.
+//! The credential a route takes follows from the scope it declares ([`Route::credential`]): every route takes
+//! the administrator's key; an organization's and a project's take a person's session and a service
+//! account's key too, on the customers' network listener ([`crate::customers_router`]).
 //!
 //! Each route is on a side of the API, the customers' or the operators' ([`Side`]), which its path
 //! says ([`sides_of`]); each side has a router and listeners, later a program, of its own (#571). An

@@ -2810,6 +2810,11 @@ const CUSTOMERS_PROGRAM_NAMES: &[(&str, &str, &[&str])] = &[
         &["TcpStream"],
     ),
     (
+        "crates/apiserver/src/lib.rs",
+        "serve_customers_until",
+        &["TcpStream"],
+    ),
+    (
         "crates/controller/src/tls.rs",
         "api_incoming",
         &["TcpListener", "TcpStream"],

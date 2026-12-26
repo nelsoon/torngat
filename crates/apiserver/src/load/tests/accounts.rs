@@ -1190,13 +1190,12 @@ async fn role_bindings_are_read_beside_the_most_accounts() {
     e.store.shutdown().await.unwrap();
 }
 
-/// A recorded key is no credential yet: on the router that programs serve, who presents it is refused as
-/// with one that nobody knows. Only `customers_router` takes one, which no program serves
-/// (`only_the_api_server_checks_tokens`): the first that does takes "Not in use yet" out of the API's
-/// description too
-/// (`ServiceAccountKey` and `CreateServiceAccountKeyRequest` in `api/src/iam.rs`).
+/// On the router of the listeners that take administrators' keys alone (the operators', and the
+/// customers' on loopback), a recorded key is no credential: who presents it is refused as with one that
+/// nobody knows. Only the customers' listener on the network takes one
+/// (`only_the_api_server_checks_tokens`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_recorded_account_key_opens_nothing_yet() {
+async fn a_recorded_account_key_opens_nothing_on_the_other_listeners() {
     let e = Env::new().await;
     e.new_account("app").await;
     e.new_key("app", "ci", 1).await;

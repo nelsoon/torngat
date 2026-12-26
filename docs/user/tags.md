@@ -3,8 +3,8 @@
 A **tag** says something about your organization or one of its projects: a **key** and one of the **values** that the key
 has, as `env` and `prod`. **Nothing depends on a tag yet**: they are there for rules about who may do what.
 
-**Nobody can sign in yet.** Every request is made with a key the platform lets in, and such a key can do everything. What
-this page says of roles counts from the day people can sign in: see [who may do what](access.md).
+What this page says of roles is about people who [signed in](sign-in.md) and service accounts: see
+[who may do what](access.md). Your operator's administrator key can do everything.
 
 A tag is not a label. Whoever can change an object can change its labels; tags are only for an `admin` of the
 organization. Every predefined role on the organization can read its keys and tags, and every predefined role on a project

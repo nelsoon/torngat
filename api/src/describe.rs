@@ -12,10 +12,9 @@ pub const ADMIN_KEY: &str = "The key of an administrator, proved by the client's
     the TLS handshake.";
 
 pub const PROVIDER_TOKEN: &str = "The token that an identity provider of the organization gave to a \
-    person. Not in use yet: no server takes one.";
+    person. Only the customers' API takes one, for a session.";
 pub const SESSION: &str = "The session of a person who signed in, as its token was given when it was \
-    made. For the calls of the person's own organization alone. Not in use yet: no server takes \
-    one.";
+    made. For the calls of the person's own organization alone. Only the customers' API takes one.";
 /// Of a call that asks no permission, whoever the caller is.
 pub const SIGNED_IN: &str = "Asks no permission: for every caller who is known.";
 /// Of the one that gives a session.

@@ -362,7 +362,8 @@ async fn keep_up(
     loop {
         let open = |addr| {
             let (slot, state) = (slot.clone(), state.clone());
-            crate::serve::api_listener(addr, Side::Platform, slot, state, which, stop.clone())
+            let serves = crate::serve::Serves::AdministratorKeys(Side::Platform, which);
+            crate::serve::api_listener(addr, serves, slot, state, stop.clone())
         };
         let wrong = match addr().map(|a| (a, open(a))) {
             None => "this member's record gives no address to listen on yet".to_owned(),

@@ -796,7 +796,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   unknown keys costs one read per second) and confirms a listed key with a linearizable read: a
   removed key is refused from its next request; an added one is taken at once on the controller
   that wrote it, within 1 s elsewhere. `Authorization` is taken off every
-  request, and read by no program yet (`tokens.rs`, below). A store without readable keys
+  request, and read by the customers' program alone, on its network listener (`tokens.rs`, below). A store without readable keys
   is refused by `torngatd run`.
 - Every request passes the API's gate (`auth::gate`, `crates/apiserver/src/auth.rs`) in three steps,
   before its handler and before its body is read (#554):
@@ -810,7 +810,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
      identity providers of the organization in the path. A `ServiceAccount` (#558) is a program:
      `auth/account.rs` makes one of the key that the connection proved, when it is no administrator's,
      by its record in the organization in the path. Only a gate that was given the keys to check a
-     token with does any of this (`customers_router`), and no program makes one yet. What one address can make it
+     token with does any of this (`customers_router`): that of the customers' program's listener on the network
+     (`serve_customers_until`). What one address can make it
      read for these credentials is bounded by two rules (`auth/bounds.rs`): a share of the places of such reads,
      past which it is told to come again (`503`), and a key that nobody recorded counts against the address
      once in a minute, and is held back alone after 120 refusals in it (`429`). A controller that does not lead looks at no session: `503`.
@@ -834,8 +835,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   administrator's key everything. A custom method that shares a
   path (`POST {node}:<method>`) has a permission of its own; a suffix the route lists is not part of the scope.
 
-  **Roles** are in the same crate. No program lets a person sign in yet, so in this version they decide for the
-  administrator's key alone. A role is a named list of
+  **Roles** are in the same crate. A role is a named list of
   permissions; the roles there are (`Catalogue`: `viewer`, `editor`, `admin`, `auditor` on an
   organization, a folder or a project; `platform.viewer`, `platform.admin` on the platform) are a
   value given to each decision, so that customers' own roles are more entries of it. A role
@@ -926,8 +926,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
 
   An organization's **service accounts** (`crates/apiserver/src/service_accounts.rs`, #558) are made, listed, read,
   disabled and deleted at `/v1/orgs/{org}/serviceAccounts`, and their keys added and removed under
-  `.../{account}/keys`. **A recorded key opens nothing yet**: the gate takes one, and no program serves the gate that does
-  (`customers_router`). An account can be given roles before that. A key is recorded by the fingerprint of its public half alone. Stored in `iam`, each value
+  `.../{account}/keys`. The gate of the customers' network listener takes a recorded key (`customers_router`), and no other. A key is recorded by the fingerprint of its public half alone. Stored in `iam`, each value
   with its version (`crates/iam/src/account.rs`): the account (`orgs/<org>/serviceaccounts/<name>`), each key under
   its fingerprint (`orgs/<org>/accountkeys/<fingerprint>`, its 64 hex digits in two halves:
   whose it is, by the uid of the account and of the organization (`organization_uid`), its end, and whether the
@@ -994,7 +993,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   revisions of the organization's state key, which it puts again, of the project's and of the node's tags. The key's
   record needs no condition: its writers put the organization's state key, which is read first.
 
-  A **session** (#558, being built) is what a person who signed in sends in place of their
+  A **session** (#558) is what a person who signed in sends in place of their
   provider's token, which they exchange for it once; it ends when that token would have. The gate
   takes a provider's token at the exchange alone, and a session everywhere else
   (`crates/apiserver/src/auth/session.rs`): it reads the session's record with its organization's
@@ -1002,8 +1001,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   decision then reads the provider's record, whose `metadata.generation` must be the one in the
   session, so any change of a provider's settings ends its sessions, and undoing it brings none back.
   The session's record is a condition of the request's first write.
-  `GET` and `DELETE /v1/orgs/{org}/sessions/current` show and end the caller's own. No program reads
-  either credential yet. Its token is in
+  `GET` and `DELETE /v1/orgs/{org}/sessions/current` show and end the caller's own. Its token is in
   `crates/pki/src/session.rs`, beside the join token; its record (the person, their provider and the
   generation of its record, the end; never the secret) in `crates/iam/src/session.rs`, at
   `iam/orgs/<org>/sessions/<2>/<62>/<id>`, the 64 digits being a hash that is the same for all the
@@ -1300,8 +1298,7 @@ instance's link cleared (one transaction).
   subject and groups; `torngat_api::identity::Groups` tells "not stated" from "none"). `Algorithm` is a closed table with a row per algorithm (its name, its keys' type,
   how such a key is read): ES256, RS256 and ML-DSA-44, 65 and 87. The CLI uses its form check on a renewed
   token. The API's gate makes a
-  `torngat_iam::Person` of an `Identity` (`crates/apiserver/src/tokens.rs`; no program has it do so
-  yet), and `api/src/whoami.rs` is what a caller is told of itself.
+  `torngat_iam::Person` of an `Identity` (`crates/apiserver/src/tokens.rs`), and `api/src/whoami.rs` is what a caller is told of itself.
   The providers of an organization are read once a second at most before a token's signature is checked
   (while too many others are being read, the list as last read is used, which refuses nobody);
   the exchange's own read then has the provider's record in it, and at another revision the token is
@@ -1309,7 +1306,7 @@ instance's link cleared (one transaction).
   session's write. Everywhere else the condition is the revision of the caller's session's record, and
   each decision compares the generation of the provider's record with the session's.
 - An organization's identity providers (`api/src/identity.rs`, `crates/apiserver/src/identity_providers.rs`):
-  recorded, changed and deleted at `/v1/orgs/{org}/identityProviders`; nobody signs in with one yet. In the
+  recorded, changed and deleted at `/v1/orgs/{org}/identityProviders`. In the
   keyspace `iam`:
 
   | Key | Holds |
