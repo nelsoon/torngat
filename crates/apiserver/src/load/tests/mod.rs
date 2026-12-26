@@ -647,6 +647,11 @@ async fn the_customers_side_answers_the_platform_organization_as_a_name_that_is_
         let system = keyless("system").await;
         assert_eq!(system.0, StatusCode::UNAUTHORIZED, "{r:?}");
         assert_eq!(system, keyless("nobody").await, "{r:?}");
+        // No credential is looked at: a key is told what nobody is.
+        if r.access == routes::Access::Stranger {
+            assert_eq!(ask("system", true, None).await, system, "{r:?}");
+            continue;
+        }
         // No role decides the exchange nor what is about one's own session: a key is told the same
         // of every organization, that it needs none. A person's token is another test's
         // (`a_side_reads_no_token_for_an_organization_of_the_other`).

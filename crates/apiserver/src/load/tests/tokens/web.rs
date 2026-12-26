@@ -15,7 +15,7 @@ use crate::SignIns;
 use crate::auth::MAX_REFUSALS;
 use crate::web::WebInterface;
 
-const APP: &str = "https://console.example";
+pub(super) const APP: &str = "https://console.example";
 const SIGN_IN: &str = "https://login.example";
 /// Another host of the same domain, whose requests carry the cookie too.
 const SIBLING: &str = "https://blog.example";
@@ -24,8 +24,13 @@ const NAME: &str = "__Host-torngat-session-acme";
 const OTHER: &str = "this can be asked by the web interface's own pages alone";
 
 fn web_app(st: &AppState, keys: &ProviderKeys) -> axum::Router {
+    web_app_at(st, keys, SIGN_IN)
+}
+
+/// The same, with the pages of its sign-in at `sign_in`.
+pub(super) fn web_app_at(st: &AppState, keys: &ProviderKeys, sign_in: &str) -> axum::Router {
     let state = testing::given_to(crate::routes::Side::Tenant, st.clone());
-    let web = WebInterface::new(APP.parse().unwrap(), SIGN_IN.parse().unwrap());
+    let web = WebInterface::new(APP.parse().unwrap(), sign_in.parse().unwrap());
     let with = SignIns {
         keys: keys.clone(),
         web: Some(web.unwrap()),
@@ -34,7 +39,7 @@ fn web_app(st: &AppState, keys: &ProviderKeys) -> axum::Router {
 }
 
 /// `req` with this `Origin` alone, or none.
-fn from(origin: Option<&str>, mut req: Request<Body>) -> Request<Body> {
+pub(super) fn from(origin: Option<&str>, mut req: Request<Body>) -> Request<Body> {
     req.headers_mut().remove(header::ORIGIN);
     let origin = origin.map(|o| (header::ORIGIN, HeaderValue::from_str(o).unwrap()));
     req.headers_mut().extend(origin);
@@ -42,7 +47,7 @@ fn from(origin: Option<&str>, mut req: Request<Body>) -> Request<Body> {
 }
 
 /// A request of a page of the application, with the cookies `cookie` and no `Authorization`.
-fn cooked(method: &str, uri: &str, cookie: &str, body: Value) -> Request<Body> {
+pub(super) fn cooked(method: &str, uri: &str, cookie: &str, body: Value) -> Request<Body> {
     let mut req = from(Some(APP), request(method, uri, "", body));
     req.headers_mut().remove(header::AUTHORIZATION);
     let cookie = HeaderValue::from_str(cookie).unwrap();
@@ -60,7 +65,7 @@ fn web_exchange(token: &str, origin: Option<&str>) -> Request<Body> {
     from(origin, request("POST", SESSIONS, token, asked))
 }
 
-fn sent_from(from: &Limited, mut req: Request<Body>) -> Request<Body> {
+pub(super) fn sent_from(from: &Limited, mut req: Request<Body>) -> Request<Body> {
     req.extensions_mut().insert(from.clone());
     req
 }
@@ -121,6 +126,7 @@ impl SignedIn {
             groups: torngat_api::identity::Groups::NotStated,
             groups_are_names: true,
             until: made + minutes(10),
+            emergency: false,
         };
         let sign_in = torngat_iam::SignIn {
             person: &person,

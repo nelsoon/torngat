@@ -103,6 +103,8 @@ struct SessionEmergency {
     /// The id of the code that the account had answered at the sign-in. With another one it is no
     /// longer the account that signed in.
     code: String,
+    /// The session's id. A person's is in its key; there is one key for every session of the account.
+    id: String,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +234,7 @@ impl StoredSession {
             uid,
             account,
             code: code.to_owned(),
+            id: token.id().id().to_owned(),
         });
         let times = (now, now.saturating_add(EMERGENCY_SESSION_LIFE));
         Self::new(token, Owner::Organization(uid), principal, times, client)
@@ -324,7 +327,9 @@ impl StoredSession {
             SessionPrincipal::User(user) => Holder::person(user.provider_uid, &user.subject),
             SessionPrincipal::Emergency(of) => Holder::emergency(&of.org),
         };
-        if holder != *id.holder() {
+        let is_another =
+            matches!(&record.principal, SessionPrincipal::Emergency(of) if of.id != id.id());
+        if holder != *id.holder() || is_another {
             return Err(SessionDamage::AnotherHolder);
         }
         let (create, expire) = (record.create_time, record.expire_time);

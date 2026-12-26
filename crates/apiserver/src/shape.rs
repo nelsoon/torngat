@@ -329,6 +329,7 @@ wire!(
     node::NodeSpec,
     node::WithdrawForce,
     registration::CreateNodeRegistrationRequest,
+    torngat_api::emergency::EmergencySignInRequest,
     session::CreateSessionRequest,
     settings::BootSettings,
     settings::ImageSettings,

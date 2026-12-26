@@ -1,0 +1,470 @@
+//! The sign-in of the emergency account (`crate::auth::emergency`) and its session.
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use torngat_accounts::testing::{Device, ORIGIN, opened, site};
+use torngat_accounts::{Account, Asked, CodeRecord, EnrolmentCode, Found, SignInAnswer};
+use torngat_api::session::SESSION_ENDED;
+use torngat_iam::EMERGENCY_SESSION_LIFE;
+use torngat_pki::SessionToken;
+use torngat_store::Transaction;
+
+use super::exchange::COUNT_KEY;
+use super::session::key_of;
+use super::web::{APP, cooked, from, sent_from, web_app_at};
+use super::*;
+use crate::auth::MAX_REFUSALS;
+use crate::auth::emergency::AT_ONCE_EACH;
+use crate::auth::exchange::MAX_SESSIONS;
+
+const CHALLENGE: &str = "/v1/orgs/acme/emergency:challenge";
+const SIGN_IN: &str = "/v1/orgs/acme/emergency:signIn";
+const ACCOUNT_KEY: &str = "iam/orgs/acme/local/emergency/account";
+const CODE_KEY: &str = "iam/emergency/orgs/acme";
+const SESSION_KEY: &str = "iam/orgs/acme/local/emergency/session";
+const USES: &str = "iam/orgs/acme/local/emergency/signins";
+
+/// `acme` with an emergency account that `device` opened.
+struct Emergency {
+    s: SignedIn,
+    device: Device,
+    code: CodeRecord,
+    account: Account,
+}
+
+/// A request of the sign-in's pages, with no credential.
+fn page(uri: &str, body: Value) -> Request<Body> {
+    let mut req = from(Some(ORIGIN), request("POST", uri, "", body));
+    req.headers_mut().remove(header::AUTHORIZATION);
+    req
+}
+
+fn text(bytes: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// The body that hands `answer` in.
+fn handed(sealed: &str, answer: &SignInAnswer) -> Value {
+    json!({
+        "sealed": sealed,
+        "credential_id": text(&answer.credential_id),
+        "client_data_json": text(&answer.client_data_json),
+        "authenticator_data": text(&answer.authenticator_data),
+        "signature": text(&answer.signature),
+        "user_handle": text(&answer.user_handle),
+    })
+}
+
+/// The cookie that `told` sets, as a request brings it.
+fn cookie_of(told: &Answered) -> String {
+    let set = told.1[header::SET_COOKIE].to_str().unwrap();
+    set.split(';').next().unwrap().to_owned()
+}
+
+impl Emergency {
+    async fn new() -> Self {
+        let mut s = SignedIn::new().await;
+        s.app = web_app_at(&s.e.st, &s.keys, ORIGIN);
+        let mut device = Device::es256();
+        let (code, account) = opened(&site(), &mut device, s.e.acme, now());
+        let me = Self {
+            s,
+            device,
+            code,
+            account,
+        };
+        me.put_back().await;
+        me
+    }
+
+    /// Both records as they were when the account was opened.
+    async fn put_back(&self) {
+        let (code, account) = (self.code.encode().unwrap(), self.account.encode().unwrap());
+        self.s.e.put_raw(CODE_KEY, code).await;
+        self.s.e.put_raw(ACCOUNT_KEY, account).await;
+    }
+
+    /// Makes the operators' code of a recovery the newest, `and` more in the same write.
+    async fn recover(&self, and: Vec<Operation>) {
+        let there = Found::Account(self.stored().await);
+        let lasts = EnrolmentCode::DEFAULT_TTL;
+        let made = CodeRecord::recovery(self.s.e.acme, Some(&self.code), &there, lasts, now());
+        let record = made.unwrap().1.encode().unwrap();
+        let code = Operation::Put {
+            key: at(CODE_KEY),
+            value: record,
+        };
+        let txn = Transaction::new(Vec::new(), [vec![code], and].concat());
+        self.s.e.store.transact(txn).await.unwrap();
+    }
+
+    async fn stored(&self) -> Account {
+        let value = self.s.e.store.get(&at(ACCOUNT_KEY)).await.unwrap().unwrap();
+        Account::decode(self.s.e.acme, &value.value).unwrap()
+    }
+
+    /// What `device` answers to a new challenge at `org`.
+    async fn answered_at(&self, org: &str, device: &Device) -> Value {
+        let uri = CHALLENGE.replace("acme", org);
+        let (status, _, v) = self.s.send(page(&uri, json!(null))).await;
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(
+            (&v["rp_id"], &v["expires_in"]),
+            (&json!("signin.cloud.internal"), &json!(60))
+        );
+        let asked = Asked {
+            options: json!({"publicKey": {"challenge": v["challenge"]}}),
+            sealed: v["sealed"].as_str().unwrap().to_owned(),
+        };
+        handed(&asked.sealed, &device.signed(&asked))
+    }
+
+    /// The request that signs in with a new challenge.
+    async fn request(&self) -> Request<Body> {
+        page(SIGN_IN, self.answered_at("acme", &self.device).await)
+    }
+
+    async fn sign_in(&self) -> Answered {
+        self.s.send(self.request().await).await
+    }
+
+    /// The cookie of a new session.
+    async fn cookie(&self) -> String {
+        let told = self.sign_in().await;
+        assert_eq!(told.0, 201, "{}", told.2);
+        cookie_of(&told)
+    }
+
+    async fn get(&self, uri: &str, cookie: &str) -> Answered {
+        let req = cooked("GET", uri, cookie, json!(null));
+        self.s.send(req).await
+    }
+
+    async fn rows(&self, under: &str) -> usize {
+        let (keyspace, path) = under.split_once('/').unwrap();
+        let all = torngat_store::Prefix::new(keyspace, path.split('/')).unwrap();
+        self.s.e.store.read_prefixes(&[all]).await.unwrap().0.len()
+    }
+}
+
+/// A passkey of the account signs it in: the session's text is in its cookie alone, it lasts an hour, it
+/// may do what the organization's administrator may, and it is recorded that the passkey was used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_emergency_account_signs_in_with_its_passkey() {
+    let m = Emergency::new().await;
+    let told = m.sign_in().await;
+    let (status, head, v) = &told;
+    assert_eq!(*status, 201, "{v}");
+    let cookie = cookie_of(&told);
+    let secret = cookie.rsplit('.').next().unwrap();
+    assert!(v.get("token").is_none() && !v.to_string().contains(secret));
+    assert!(
+        head[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .contains("; HttpOnly")
+    );
+    assert_eq!(head[header::CACHE_CONTROL], "no-store");
+    let left = v["session"]["expires_in"].as_i64().unwrap();
+    assert!((3590..=EMERGENCY_SESSION_LIFE.whole_seconds()).contains(&left));
+    let who = |v: &Value| (v["provider"].clone(), v["subject"].clone());
+    let itself = (json!("emergency"), json!("account"));
+    assert_eq!(who(&v["who"]), itself, "{v}");
+
+    let (status, _, v) = m.get(WHOAMI, &cookie).await;
+    assert_eq!((status.as_u16(), who(&v)), (200, itself), "{v}");
+    let new = cooked("POST", NEW_NETWORK, &cookie, network());
+    let (status, _, v) = m.s.send(new).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(m.rows(USES).await, 1);
+    m.s.end().await;
+}
+
+/// N1: a stranger is told the same, in the same form, of an organization that is not there, one without
+/// such an account, one whose account waits for a recovery's code, and another passkey or signature.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_stranger_is_told_the_same_whatever_is_there() {
+    let m = Emergency::new().await;
+    let mut other = Device::es256();
+    other.account = m.device.account.clone();
+    let told = async |org: &str, device: &Device| {
+        let uri = SIGN_IN.replace("acme", org);
+        let answer = m.answered_at(org, device).await;
+        let (status, head, v) = m.s.send(page(&uri, answer)).await;
+        assert_eq!(status, 401, "{v}");
+        (head, v)
+    };
+    let first = told("nobody", &m.device).await;
+    assert_eq!(told("nobody", &other).await, first);
+    // The same id with another's signature, and an id that the account has not.
+    assert_eq!(told("acme", &other).await, first);
+    other.id = vec![7; 32];
+    assert_eq!(told("acme", &other).await, first);
+
+    m.recover(Vec::new()).await;
+    assert_eq!(told("acme", &m.device).await, first, "blocked");
+    m.put_back().await;
+    for (key, damaged) in [(ACCOUNT_KEY, true), (ACCOUNT_KEY, false), (CODE_KEY, false)] {
+        match damaged {
+            true => m.s.e.put_raw(key, b"{}".to_vec()).await,
+            false => m.s.e.delete(key).await,
+        }
+        assert_eq!(told("acme", &m.device).await, first, "{key}");
+        m.put_back().await;
+    }
+    assert_eq!(
+        m.rows("iam/orgs/acme/local/emergency").await,
+        1,
+        "nothing written"
+    );
+    assert_eq!(m.sign_in().await.0, 201);
+    m.s.end().await;
+}
+
+/// An address gets no more challenges in a minute than it may have refusals, and refused answers count
+/// among those; another address is not held back. The challenges alone keep no credential out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_strangers_ask_is_bounded_for_each_address() {
+    let m = Emergency::new().await;
+    let cookie = m.cookie().await;
+    let one = an_address();
+    let mut two = one.clone();
+    two.source = Source::of([192, 0, 2, 2].into());
+    let ask = async |by: &Limited, req| m.s.send(sent_from(by, req)).await.0.as_u16();
+    for n in 0..MAX_REFUSALS {
+        // Whatever organization is named.
+        let uri = CHALLENGE.replace("acme", &format!("org{n}"));
+        assert_eq!(ask(&one, page(&uri, json!(null))).await, 200);
+    }
+    assert_eq!(ask(&one, page(CHALLENGE, json!(null))).await, 429);
+    assert_eq!(ask(&two, page(CHALLENGE, json!(null))).await, 200);
+    let read = || cooked("GET", WHOAMI, &cookie, json!(null));
+    assert_eq!(ask(&one, read()).await, 200);
+
+    let wrong = Device::es256();
+    for _ in 0..MAX_REFUSALS {
+        let answer = m.answered_at("acme", &wrong).await;
+        assert_eq!(ask(&one, page(SIGN_IN, answer)).await, 401);
+    }
+    assert_eq!(ask(&one, m.request().await).await, 429);
+    assert_eq!(ask(&one, read()).await, 429);
+    assert_eq!(ask(&two, m.request().await).await, 201);
+    m.s.end().await;
+}
+
+/// No more than so many requests of one address are here at once, before their bodies are read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_address_has_a_share_of_the_strangers_places() {
+    let m = Emergency::new().await;
+    let one = an_address();
+    let entered = Arc::new(tokio::sync::Semaphore::new(0));
+    let slow = |_| {
+        let entered = entered.clone();
+        let never = futures_util::stream::once(async move {
+            entered.add_permits(1);
+            std::future::pending::<Result<axum::body::Bytes, std::io::Error>>().await
+        });
+        let mut req = sent_from(&one, page(SIGN_IN, json!(null)));
+        *req.body_mut() = Body::from_stream(never);
+        tokio::spawn(m.s.app.clone().oneshot(req))
+    };
+    let waiting: Vec<_> = (0..AT_ONCE_EACH).map(slow).collect();
+    let all = entered.acquire_many(AT_ONCE_EACH as u32).await;
+    drop(all.unwrap());
+    let mut two = one.clone();
+    two.source = Source::of([192, 0, 2, 2].into());
+    for (by, status) in [(&one, 503), (&two, 400)] {
+        let req = sent_from(by, page(SIGN_IN, json!({})));
+        assert_eq!(m.s.send(req).await.0, status);
+    }
+    waiting.iter().for_each(tokio::task::JoinHandle::abort);
+    m.s.end().await;
+}
+
+/// Only the sign-in's pages ask, on the customers' listener with a web interface, for an organization of
+/// this side; and what else a request brings is not looked at.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_sign_in_s_pages_alone_ask() {
+    let m = Emergency::new().await;
+    for uri in [CHALLENGE, SIGN_IN] {
+        for origin in [None, Some(APP), Some("https://blog.example")] {
+            let (status, _, v) = m.s.send(from(origin, page(uri, json!(null)))).await;
+            assert_eq!(status, 403, "{uri} {origin:?}: {v}");
+        }
+        let system = uri.replace("acme", "system");
+        assert_eq!(m.s.send(page(&system, json!(null))).await.0, 401);
+        let mut local = page(uri, json!(null));
+        local.extensions_mut().remove::<Listener>();
+        assert_eq!(m.s.send(local).await.0, 401);
+        let bare = customers(&m.s.e.st, &m.s.keys);
+        assert_eq!(
+            bare.oneshot(page(uri, json!(null))).await.unwrap().status(),
+            401
+        );
+    }
+    let (status, _, v) =
+        m.s.send(page(&format!("{CHALLENGE}?a=b"), json!(null)))
+            .await;
+    assert_eq!(status, 400, "{v}");
+    let mut req = m.request().await;
+    let junk = HeaderValue::from_static("Bearer nothing");
+    req.headers_mut().insert(header::AUTHORIZATION, junk);
+    assert_eq!(m.s.send(req).await.0, 201);
+    m.s.end().await;
+}
+
+/// A challenge signs in once, at its own organization, and one of another program helps nobody: it is
+/// said that another is needed, which does not count as a refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_challenge_signs_in_once_and_at_its_organization() {
+    let m = Emergency::new().await;
+    let answer = m.answered_at("acme", &m.device).await;
+    let hand_in = async |v: &Value| m.s.send(page(SIGN_IN, v.clone())).await.0.as_u16();
+    assert_eq!(hand_in(&answer).await, 201);
+    assert_eq!(hand_in(&answer).await, 401);
+    let elsewhere = m.answered_at("other", &m.device).await;
+    assert_eq!(hand_in(&elsewhere).await, 401);
+
+    let foreign = site().begin_sign_in(m.s.e.acme, now()).unwrap();
+    let foreign = handed(&foreign.sealed, &m.device.signed(&foreign));
+    let address = an_address();
+    for _ in 0..=MAX_REFUSALS {
+        let req = sent_from(&address, page(SIGN_IN, foreign.clone()));
+        let (status, _, v) = m.s.send(req).await;
+        assert_eq!(status, 400, "{v}");
+        let said = v["error"]["message"].as_str().unwrap();
+        assert!(said.contains("ask for another"), "{said}");
+    }
+    let mut not_text = answer;
+    not_text["signature"] = json!("***");
+    assert_eq!(hand_in(&not_text).await, 400);
+    m.s.end().await;
+}
+
+/// N1: a recovery ends the session at once: its code's record alone for every request from then on, and,
+/// as it takes the session's record away too, for a write that was decided before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovery_ends_the_emergency_session() {
+    let m = Emergency::new().await;
+    let cookie = m.cookie().await;
+    let new = cooked("POST", NEW_NETWORK, &cookie, network());
+    assert_eq!(m.s.send(new).await.0, 200);
+    let ann = m.s.signed("ann").await;
+    let before = m.s.e.store.get(&at(CODE_KEY)).await.unwrap().unwrap().value;
+    m.recover(Vec::new()).await;
+    let (status, _, v) = m.get(WHOAMI, &cookie).await;
+    assert_eq!((status.as_u16(), reason(&v)), (401, &json!(SESSION_ENDED)));
+    assert_eq!(m.get(NETWORKS, &cookie).await.0, 401);
+    assert_eq!(m.sign_in().await.0, 401);
+    // Nobody else's.
+    assert_eq!(m.s.get(WHOAMI, &ann).await.0, 200);
+
+    m.s.e.put_raw(CODE_KEY, before).await;
+    let change = cooked("PATCH", NETWORK, &cookie, json!({"labels": {"a": "b"}}));
+    let key = at(SESSION_KEY);
+    let recovery = async || m.recover(vec![Operation::Delete { key }]).await;
+    let (status, v) = m.s.write(change, NETWORK_KEY, recovery).await;
+    assert_eq!(status, 401, "{v}");
+    m.s.end().await;
+}
+
+/// What others change in the organization while a passkey is checked does not stop the sign-in, whose
+/// challenge is used up; a change of the account or of its code does, and nothing is written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sign_in_is_written_only_over_the_records_it_was_checked_against() {
+    let mut m = Emergency::new().await;
+    let held = m.s.held_after_reading_of(CODE_KEY);
+    m.s.app = web_app_at(&m.s.e.st, &m.s.keys, ORIGIN);
+    // The answer to a sign-in with a write of `key`, as it is, between its first read and its write.
+    let during = async |key: Key| {
+        let before = held.entered.load(Ordering::SeqCst);
+        let req = m.request().await;
+        let meanwhile = async {
+            held.until_entered(before + 1).await;
+            let value = m.s.e.store.get(&key).await.unwrap().unwrap().value;
+            let put = (m.s.e.store).put(key.clone(), value, Precondition::None);
+            put.await.unwrap();
+            held.go.add_permits(2);
+        };
+        let (told, ()) = tokio::join!(m.s.send(req), meanwhile);
+        assert_eq!(held.entered.load(Ordering::SeqCst), before + 2);
+        told
+    };
+    let (status, _, v) = during(state_key(&org()).unwrap()).await;
+    assert_eq!(status, 201, "{v}");
+    m.s.e.delete(SESSION_KEY).await;
+    for key in [ACCOUNT_KEY, CODE_KEY] {
+        let (status, _, v) = during(at(key)).await;
+        assert_eq!(status, 400, "{key}: {v}");
+        assert!(m.s.e.store.get(&at(SESSION_KEY)).await.unwrap().is_none());
+    }
+    assert_eq!(m.rows(USES).await, 1);
+    m.s.end().await;
+}
+
+/// A counter that went back is recorded once, and signs nobody in; the passkey stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_counter_that_went_back_is_recorded() {
+    let mut m = Emergency::new().await;
+    m.device.counter = 5;
+    assert_eq!(m.sign_in().await.0, 201);
+    m.device.counter = 3;
+    for _ in 0..3 {
+        assert_eq!(m.sign_in().await.0, 401);
+    }
+    assert_eq!(m.rows(USES).await, 2, "the sign-in, and the counter once");
+    m.device.counter = 6;
+    assert_eq!(m.sign_in().await.0, 201);
+    m.s.end().await;
+}
+
+/// A full or frozen organization, or one without its provider, does not keep the account out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn neither_a_freeze_nor_a_full_organization_keeps_the_account_out() {
+    let m = Emergency::new().await;
+    let full = json!({"v": 1, "sessions": MAX_SESSIONS});
+    m.s.e.put(COUNT_KEY, full).await;
+    m.s.e.delete(IDP_KEY).await;
+    m.s.e.freeze_to(&org(), "stopped").await;
+    let cookie = m.cookie().await;
+    assert_eq!(m.get(NETWORKS, &cookie).await.0, 200);
+    let new = cooked("POST", NEW_NETWORK, &cookie, network());
+    assert_eq!(m.s.send(new).await.0, 403, "a freeze holds for it");
+    m.s.end().await;
+}
+
+/// N2: the log says which organization, session and address, and nothing of the secret, the challenge or
+/// the answer; nor of a refused one.
+#[tokio::test]
+async fn an_emergency_sign_in_is_logged_without_its_secrets() {
+    let m = Emergency::new().await;
+    let (_set, lines) = crate::places::tests::logged("");
+    let answer = m.answered_at("acme", &m.device).await;
+    let told = m.s.send(page(SIGN_IN, answer.clone())).await;
+    assert_eq!(told.0, 201);
+    let again = m.s.send(page(SIGN_IN, answer.clone())).await;
+    assert_eq!(again.0, 401);
+    let lines = lines();
+    let line = |what: &str| lines.iter().find(|l| l.contains(what)).cloned().unwrap();
+    let id = told.2["session"]["id"].as_str().unwrap();
+    let signed_in = line("the emergency account of an organization signed in");
+    assert!(signed_in.contains(id) && signed_in.contains("acme"));
+    assert!(line("was refused").contains("Challenge"));
+    let cookie = cookie_of(&told);
+    let (_, secret) = cookie.split_once('=').unwrap();
+    let hash = SessionToken::parse(secret).unwrap().secret_sha256();
+    let secret = secret.rsplit('.').next().unwrap();
+    let mut never = vec![secret, &hash];
+    never.extend(
+        answer
+            .as_object()
+            .unwrap()
+            .values()
+            .filter_map(Value::as_str),
+    );
+    let all = lines.join("\n");
+    for never in never {
+        assert!(!all.contains(never), "{never} in {all}");
+    }
+    m.s.end().await;
+}

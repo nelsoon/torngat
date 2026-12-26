@@ -29,3 +29,9 @@ pub fn emergency_use_path<'a>(
 pub fn emergency_code_path(org: &Name) -> (&'static str, [&str; 3]) {
     ("iam", ["emergency", "orgs", org.as_str()])
 }
+
+/// The one session of the account.
+pub fn emergency_session_path(org: &Name) -> (&'static str, [&str; 5]) {
+    let org = org.as_str();
+    ("iam", ["orgs", org, "local", "emergency", "session"])
+}

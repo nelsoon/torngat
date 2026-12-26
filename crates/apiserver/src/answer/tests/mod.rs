@@ -1150,6 +1150,14 @@ async fn no_tenant_route_shows_an_operator_field() {
             walked += 1;
             continue;
         }
+        if route.access == Access::Stranger {
+            // What it answers: `the_emergency_account_signs_in_with_its_passkey`.
+            let at = uri(route.path, &names);
+            let ask = ask(Stored::live(), "", "");
+            is_refused(&what, 401, e.send(route, &at, &ask, false).await);
+            walked += 1;
+            continue;
+        }
         if matches!(route.access, Access::Exchange | Access::Session) {
             // Its administrator is told to use the key. What a person is told:
             // `a_provider_token_is_exchanged_for_a_session`.

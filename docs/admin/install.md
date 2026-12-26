@@ -149,6 +149,8 @@ browser. The platform has no web interface yet: leave them out until it does. Wh
 - At the identity provider, the web interface needs a client of its own, apart from the command line's, with sign-in by device
   code turned off.
 - Give every controller the same two.
+- `--sign-in-origin` must have a name, not an address. The passkeys of organizations' emergency accounts, which are still to
+  come, will be bound to that name for ever: choose one that you will keep.
 
 The other listeners are the serving program's: `--platform-api-tls`, `--platform-api`,
 `--control` and `--join` go in a drop-in of `torngat-controller-serve.service`, on the line

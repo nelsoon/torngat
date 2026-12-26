@@ -469,12 +469,12 @@ impl Plan {
             plan.tags = tags.collect::<Result<_, _>>()?;
         }
         let root = plan.nodes.iter().take(1);
-        let mut of_root = root.flat_map(|(r, _)| [given_on(r, "providers"), given_on(r, "roles")]);
+        let of_root = root.flat_map(|(r, _)| [given_on(r, "providers"), given_on(r, "roles")]);
         if user {
             let bindings = plan.nodes.iter().map(|(of, _)| given_on(of, "bindings"));
             plan.prefixes = bindings.chain(of_root).collect::<Result<_, _>>()?;
         } else if plan.emergency.is_some() && asked.is_some_and(Permission::gives_a_role) {
-            plan.prefixes = of_root.nth(1).into_iter().collect::<Result<_, _>>()?;
+            plan.prefixes = of_root.skip(1).collect::<Result<_, _>>()?;
         }
         if let (Some(key), Some(providers)) = (&plan.checked, plan.prefixes.get(plan.nodes.len())) {
             let below = key.as_str().strip_prefix(providers.as_str());

@@ -202,8 +202,7 @@ impl Verb {
 /// What a route asks of its caller, once authenticated. Every route says it: there is no default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Access {
-    /// Nothing more: any authenticated caller, with no permission to hold. No route takes a caller
-    /// that is not authenticated.
+    /// Nothing more: any authenticated caller, with no permission to hold.
     AnyCaller,
     /// No permission: any caller who belongs to what the path names ([`torngat_iam::belongs`]), so
     /// that people without a role can ask what is for everyone there; `None`: any caller who is
@@ -216,6 +215,10 @@ pub enum Access {
     /// No permission: a person of the organization in the path, about the session they came with. An
     /// administrator's key has none, and is told so.
     Session,
+    /// Nobody known: the sign-in of an organization's emergency account
+    /// ([`crate::auth::emergency`]), which looks at no credential. No other route takes a caller that is
+    /// not authenticated.
+    Stranger,
     /// A permission, on the scope the path names.
     Needs(Needs),
 }
@@ -285,7 +288,8 @@ impl Access {
                 scope: Some(ScopeFrom::Organization | ScopeFrom::Project),
             }
             | Self::Exchange
-            | Self::Session => Credential::TenantOrAdministrator,
+            | Self::Session
+            | Self::Stranger => Credential::TenantOrAdministrator,
             Self::Needs(_) | Self::SignedIn { .. } | Self::AnyCaller => Credential::Administrator,
         }
     }
@@ -319,7 +323,11 @@ impl Access {
     /// route's), or a route without them. `suffix`: the method's, or empty.
     fn alone(self, suffix: &str, permission: Option<Permission>) -> Self {
         match self {
-            Self::AnyCaller | Self::SignedIn { .. } | Self::Exchange | Self::Session => self,
+            Self::AnyCaller
+            | Self::SignedIn { .. }
+            | Self::Exchange
+            | Self::Session
+            | Self::Stranger => self,
             Self::Needs(needs) => Self::Needs(Needs {
                 permission: permission.unwrap_or(needs.permission),
                 methods: &[],
@@ -336,7 +344,11 @@ impl Access {
     /// The same, for a path that `methods` share ([`Needs::methods`]).
     const fn with_methods(self, methods: &'static [(&'static str, Permission)]) -> Self {
         match self {
-            Self::AnyCaller | Self::SignedIn { .. } | Self::Exchange | Self::Session => self,
+            Self::AnyCaller
+            | Self::SignedIn { .. }
+            | Self::Exchange
+            | Self::Session
+            | Self::Stranger => self,
             Self::Needs(needs) => Self::Needs(Needs { methods, ..needs }),
         }
     }
@@ -345,7 +357,11 @@ impl Access {
     /// ([`Needs::past_a_freeze`]).
     const fn with_past_a_freeze(self, past_a_freeze: &'static [&'static str]) -> Self {
         match self {
-            Self::AnyCaller | Self::SignedIn { .. } | Self::Exchange | Self::Session => self,
+            Self::AnyCaller
+            | Self::SignedIn { .. }
+            | Self::Exchange
+            | Self::Session
+            | Self::Stranger => self,
             Self::Needs(needs) => Self::Needs(Needs {
                 past_a_freeze,
                 ..needs
@@ -777,7 +793,11 @@ impl Routes {
             refuses_others: own.refuses_others,
         };
         let listed = match access {
-            Access::AnyCaller | Access::SignedIn { .. } | Access::Exchange | Access::Session => &[],
+            Access::AnyCaller
+            | Access::SignedIn { .. }
+            | Access::Exchange
+            | Access::Session
+            | Access::Stranger => &[],
             Access::Needs(needs) => needs.methods,
         };
         let listed = |m: &Custom| listed.iter().find(|(s, _)| *s == m.suffix).map(|(_, p)| *p);
@@ -904,6 +924,8 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const WHOAMI: &str = "/v1/orgs/{org}/whoami";
     const SESSIONS: &str = "/v1/orgs/{org}/sessions";
     const OWN_SESSION: &str = "/v1/orgs/{org}/sessions/current";
+    const EMERGENCY_CHALLENGE: &str = "/v1/orgs/{org}/emergency:challenge";
+    const EMERGENCY_SIGN_IN: &str = "/v1/orgs/{org}/emergency:signIn";
     const IDENTITY_PROVIDERS: &str = "/v1/orgs/{org}/identityProviders";
     const IDENTITY_PROVIDER: &str = "/v1/orgs/{org}/identityProviders/{provider}";
     const FREEZES: &str = "/v1/platform/freezes";
@@ -1740,6 +1762,20 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         crate::auth::session::end_current,
     )
     .add(
+        Post,
+        EMERGENCY_CHALLENGE,
+        Writes,
+        Access::Stranger,
+        crate::auth::emergency::challenge,
+    )
+    .add(
+        Post,
+        EMERGENCY_SIGN_IN,
+        Writes,
+        Access::Stranger,
+        crate::auth::emergency::sign_in,
+    )
+    .add(
         Get,
         IDENTITY_PROVIDERS,
         Reads,
@@ -2393,6 +2429,7 @@ mod tests {
         let table = table();
         let (mut any_caller, mut signed_in) = (Vec::new(), Vec::new());
         let (mut exchange, mut session) = (Vec::new(), Vec::new());
+        let mut stranger = Vec::new();
         let mut used = BTreeSet::new();
         for r in table.routes() {
             let needs = match r.access {
@@ -2406,6 +2443,10 @@ mod tests {
                 }
                 Access::Session => {
                     session.push((r.verb, r.path));
+                    continue;
+                }
+                Access::Stranger => {
+                    stranger.push((r.verb, r.path));
                     continue;
                 }
                 Access::SignedIn { scope } => {
@@ -2491,6 +2532,12 @@ mod tests {
         assert_eq!(exchange, [(Verb::Post, "/v1/orgs/{org}/sessions")]);
         let own = "/v1/orgs/{org}/sessions/current";
         assert_eq!(session, [(Verb::Get, own), (Verb::Delete, own)]);
+        // The whole of what is asked by nobody known.
+        let of_the_emergency_account = [
+            (Verb::Post, "/v1/orgs/{org}/emergency:challenge"),
+            (Verb::Post, "/v1/orgs/{org}/emergency:signIn"),
+        ];
+        assert_eq!(stranger, of_the_emergency_account);
         // Asked by a handler once it has read the body (`Authorized::also`), each with a test of
         // its own.
         let after_the_body = [
@@ -2528,7 +2575,9 @@ mod tests {
                 // What every platform has: operators ask it too.
                 Access::SignedIn { scope: None } => &[Side::Tenant, Side::Platform],
                 Access::SignedIn { scope: Some(scope) } => side(scope),
-                Access::Exchange | Access::Session => side(ScopeFrom::Organization),
+                Access::Exchange | Access::Session | Access::Stranger => {
+                    side(ScopeFrom::Organization)
+                }
                 Access::Needs(needs) => {
                     let want = side(needs.scope);
                     let methods = needs.methods.iter().map(|(_, p)| *p);
@@ -2630,6 +2679,8 @@ mod tests {
 /v1/orgs/{org}/roles/{role}
 /v1/orgs/{org}/denyRules
 /v1/orgs/{org}/denyRules/{rule}
+/v1/orgs/{org}/emergency:challenge
+/v1/orgs/{org}/emergency:signIn
 /v1/orgs/{org}/tagKeys
 /v1/orgs/{org}/tagKeys/{key}
 /v1/orgs/{org}/tagKeys/{key}/values
@@ -2736,9 +2787,10 @@ mod tests {
             "DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}",
         ];
         // Of no permission, so no class says it: the gate looks for no freeze there, and each of them
-        // passes. A change that comes here is decided as one of `KNOWN`: the two that are here make a
-        // session, as a frozen customer's people still sign in and read, and end one's own.
-        const NO_PERMISSION: [&str; 9] = [
+        // passes. A change that comes here is decided as one of `KNOWN`: those that are here make a
+        // session, as a frozen customer's people still sign in and read, its emergency account too, and
+        // end one's own.
+        const NO_PERMISSION: [&str; 11] = [
             "GET /v1/version",
             "GET /v1/roles",
             "GET /v1/roles/{role}",
@@ -2746,6 +2798,8 @@ mod tests {
             "POST /v1/orgs/{org}/sessions",
             "GET /v1/orgs/{org}/sessions/current",
             "DELETE /v1/orgs/{org}/sessions/current",
+            "POST /v1/orgs/{org}/emergency:challenge",
+            "POST /v1/orgs/{org}/emergency:signIn",
             "GET /v1/orgs/{org}/roles",
             "GET /v1/orgs/{org}/roles/{role}",
         ];
@@ -2795,7 +2849,8 @@ mod tests {
                 Access::AnyCaller
                 | Access::SignedIn { .. }
                 | Access::Exchange
-                | Access::Session => &[],
+                | Access::Session
+                | Access::Stranger => &[],
             };
             let own = calls.next().unwrap();
             assert_eq!((own.verb, own.path), (r.verb, r.path));
@@ -2880,7 +2935,8 @@ mod tests {
         assert_eq!(
             named(&|c| !reads(c) && c.shape.body.is_none()),
             known(
-                "POST /v1/orgs/{org}/projects/{project}/images/{image}/upload:finish\n\
+                "POST /v1/orgs/{org}/emergency:challenge\n\
+                 POST /v1/orgs/{org}/projects/{project}/images/{image}/upload:finish\n\
                  POST /v1/platform/images/{image}/upload:finish\n\
                  POST /v1/platform/members/{node}:renew"
             )
@@ -3404,6 +3460,8 @@ GET /v1/orgs/{org}/whoami signed-in
 POST /v1/orgs/{org}/sessions exchange
 GET /v1/orgs/{org}/sessions/current own-session
 DELETE /v1/orgs/{org}/sessions/current own-session
+POST /v1/orgs/{org}/emergency:challenge nobody-known
+POST /v1/orgs/{org}/emergency:signIn nobody-known
 GET /v1/roles signed-in
 GET /v1/roles/{role} signed-in
 GET /v1/operations/{id} ops.operations.get
@@ -3490,6 +3548,7 @@ GET /v1/orgs/{org}/catalog/networks/{network} tenancy.organizations.get
                 Access::SignedIn { .. } => found.push(format!("{verb} {path} signed-in")),
                 Access::Exchange => found.push(format!("{verb} {path} exchange")),
                 Access::Session => found.push(format!("{verb} {path} own-session")),
+                Access::Stranger => found.push(format!("{verb} {path} nobody-known")),
                 Access::Needs(needs) => {
                     found.push(format!("{verb} {path} {}", needs.permission));
                     for (suffix, permission) in needs.methods {
@@ -3721,6 +3780,8 @@ GET /v1/orgs/{org}/whoami: who belongs
 POST /v1/orgs/{org}/sessions: a provider's token
 GET /v1/orgs/{org}/sessions/current: whose session it is
 DELETE /v1/orgs/{org}/sessions/current: whose session it is
+POST /v1/orgs/{org}/emergency:challenge: nobody known
+POST /v1/orgs/{org}/emergency:signIn: nobody known
 GET /v1/roles: who signed in
 GET /v1/roles/{role}: who signed in
 GET /v1/operations/{id}: the administrator's key only
@@ -3812,6 +3873,7 @@ GET /v1/orgs/{org}/catalog/networks/{network}: viewer, editor, admin, auditor
                 }
                 Access::Exchange => found.push(format!("{verb} {path}: a provider's token")),
                 Access::Session => found.push(format!("{verb} {path}: whose session it is")),
+                Access::Stranger => found.push(format!("{verb} {path}: nobody known")),
                 Access::Needs(needs) => {
                     let may = who_may(needs.scope, needs.permission);
                     found.push(format!("{verb} {path}: {may}"));

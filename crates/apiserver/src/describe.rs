@@ -533,7 +533,11 @@ fn refused(code: StatusCode, writer: &mut Writer) -> Result<Value, String> {
 fn permission(call: &Call) -> Option<Permission> {
     match call.access {
         Access::Needs(needs) => Some(needs.permission),
-        Access::AnyCaller | Access::SignedIn { .. } | Access::Exchange | Access::Session => None,
+        Access::AnyCaller
+        | Access::SignedIn { .. }
+        | Access::Exchange
+        | Access::Session
+        | Access::Stranger => None,
     }
 }
 
@@ -593,9 +597,10 @@ fn operation(table: &Table, call: &Call, writer: &mut Writer) -> Result<Value, S
             }
             .into();
         }
-        Access::Exchange | Access::Session => {
+        Access::Exchange | Access::Session | Access::Stranger => {
             let (access, text) = match call.access {
                 Access::Exchange => ("provider-token", texts::EXCHANGE),
+                Access::Stranger => ("nobody-known", texts::STRANGER),
                 _ => ("own-session", texts::OWN_SESSION),
             };
             operation["x-torngat-access"] = access.into();
@@ -626,6 +631,7 @@ fn security(call: &Call) -> Value {
     match (call.access, call.access.credential()) {
         (Access::Exchange, _) => json!([{"providerToken": []}]),
         (Access::Session, _) => json!([{"session": []}]),
+        (Access::Stranger, _) => json!([]),
         (_, Credential::TenantOrAdministrator) => json!([{"adminKey": []}, {"session": []}]),
         (_, Credential::Administrator) => json!([{"adminKey": []}]),
     }

@@ -111,6 +111,7 @@ use uuid::Uuid;
 use crate::compute::{InstancePhase, InstanceSpec, InstanceStatus};
 use crate::constraints::Constraints;
 use crate::deny::DenyRule;
+use crate::emergency::EmergencyChallenge;
 use crate::freeze::{Freeze, FreezeDeletes, FreezeLevel};
 use crate::iam::{Policy, Role, RoleBinding, ServiceAccount, ServiceAccountKey};
 use crate::identity::{IdentityProviderSpec, IdentityProviderStatus};
@@ -172,6 +173,7 @@ shown!(
     Operation,
     WhoAmI,
     CreateSessionResponse,
+    EmergencyChallenge,
     SessionInfo,
     Upload,
     UploadPart,

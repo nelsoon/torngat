@@ -54,7 +54,8 @@ pub use deny::{
     DenyRule, DenyRuleDamage, DenyRuleRecord, MAX_DENY_RULE_RECORD_LEN, StoredDenyRule,
 };
 pub use emergency::{
-    EMERGENCY_PROVIDER, emergency_account_path, emergency_code_path, emergency_use_path,
+    EMERGENCY_PROVIDER, emergency_account_path, emergency_code_path, emergency_session_path,
+    emergency_use_path,
 };
 pub use freeze::UnderFreeze;
 pub use grant::{BindingRecord, StoredBinding};

@@ -311,7 +311,8 @@ const EMERGENCY: &str = concat!(
     r#"{"v":1,"secret_sha256":"8c0cc17a04942cc4f8e0fe0b302606d3108860c126428ba2ceeb5f9ed41c2b05","#,
     r#""owner_uid":"00000000-0000-0000-0000-000000000001","principal":{"kind":"emergency","#,
     r#""org":"acme","uid":"00000000-0000-0000-0000-000000000001","#,
-    r#""account":"00000000-0000-0000-0000-000000000007","code":"0011223344556677"},"#,
+    r#""account":"00000000-0000-0000-0000-000000000007","code":"0011223344556677","#,
+    r#""id":"05050505050505050505050505050505"},"#,
     r#""create_time":"2026-12-23T10:00:05Z","expire_time":"2026-12-23T11:00:05Z","#,
     r#""client":"web","bound_key":null,"ceiling":"none","acting_for":null}"#
 );
@@ -330,10 +331,15 @@ fn the_emergency_session_known_answer() {
     let (token, made) = make(account, code).unwrap();
     let decode = |v: &str| StoredSession::decode(HOME, token.id(), v.as_bytes());
     let value = String::from_utf8(made.encode().unwrap().unwrap()).unwrap();
-    assert_eq!(
-        value.replace(&token.secret_sha256(), SECRET_SHA256),
-        EMERGENCY
-    );
+    let value = value.replace(&token.secret_sha256(), SECRET_SHA256);
+    assert_eq!(value.replace(token.id().id(), &"05".repeat(16)), EMERGENCY);
+    // Another session of the account has the same place, so the id is checked: it is what the log says.
+    assert_eq!(decode(EMERGENCY).err(), Some(SessionDamage::AnotherHolder));
+    let known = token
+        .encode()
+        .replacen(token.id().id(), &"05".repeat(16), 1);
+    let token = SessionToken::parse(&known).unwrap();
+    let decode = |v: &str| StoredSession::decode(HOME, token.id(), v.as_bytes());
     let read = decode(EMERGENCY).unwrap();
     assert_eq!(read.encode().unwrap().unwrap(), EMERGENCY.as_bytes());
 

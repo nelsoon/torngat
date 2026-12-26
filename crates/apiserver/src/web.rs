@@ -15,6 +15,7 @@ use axum::extract::{Request, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use torngat_accounts::Passkeys;
 use torngat_api::Name;
 use torngat_oidc::ProviderKeys;
 use torngat_pki::SessionToken;
@@ -84,7 +85,10 @@ pub struct WebInterface {
     /// Of the application, which calls the API with a session.
     application: Origin,
     /// Of the pages of the sign-in, which hand a provider's token in for one.
-    login: Origin,
+    sign_in: Origin,
+    /// The check of the passkeys of emergency accounts, which are used on those pages: bound to their
+    /// host's name, for ever.
+    passkeys: Arc<Passkeys>,
 }
 
 impl WebInterface {
@@ -95,7 +99,20 @@ impl WebInterface {
                 "the pages of the sign-in are on a name of their own, not on the application's",
             );
         }
-        Ok(Self { application, login })
+        let bad = "the pages of the sign-in need a domain name, not an address, for passkeys";
+        let origin = sign_in.0.to_str().map_err(|_| bad)?;
+        let host = origin.strip_prefix("https://").unwrap_or_default();
+        let host = host.split(':').next().unwrap_or_default();
+        let passkeys = Arc::new(Passkeys::new(host, origin).map_err(|_| bad)?);
+        Ok(Self {
+            application,
+            sign_in,
+            passkeys,
+        })
+    }
+
+    pub(crate) fn passkeys(&self) -> &Passkeys {
+        &self.passkeys
     }
 
     /// Whether the application's pages sent a request with these headers. One without an `Origin`, or
@@ -250,10 +267,16 @@ mod tests {
             assert!(bad.parse::<Origin>().is_err(), "{bad}");
         }
         let one: Origin = "https://a.example".parse().unwrap();
-        for same in ["https://a.example", "https://a.example:8443"] {
-            assert!(WebInterface::new(one.clone(), same.parse().unwrap()).is_err());
+        assert!(WebInterface::new(one.clone(), one.clone()).is_err());
+        for (sign_in, good) in [
+            ("https://b.example", true),
+            ("https://b.example:8443", true),
+            // Passkeys are bound to a name.
+            ("https://192.0.2.1", false),
+        ] {
+            let made = WebInterface::new(one.clone(), sign_in.parse().unwrap());
+            assert_eq!(made.is_ok(), good, "{sign_in}");
         }
-        assert!(WebInterface::new(one, "https://b.example".parse().unwrap()).is_ok());
     }
 
     /// The whole of it: a browser that has the cookie keeps what it was told.

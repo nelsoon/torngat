@@ -542,8 +542,8 @@ async fn a_missing_count_is_made_from_the_rows() {
     s.end().await;
 }
 
-/// The read of a set, done, then held until it is let go: what changes meanwhile is after it.
-struct AfterRead(Arc<Held>);
+/// The read of a set with this key, done, then held until it is let go: what changes meanwhile is after it.
+struct AfterRead(Arc<Held>, &'static str);
 
 impl ReadIndexed for AfterRead {
     fn apply_read_index(&self, _: Instant) -> Answer<'_, u64> {
@@ -553,8 +553,7 @@ impl ReadIndexed for AfterRead {
     fn read_set(&self, set: ReadSet, _: Instant) -> Answer<'_, SetRead> {
         Box::pin(async move {
             let read = self.0.store.read_set(&set).await;
-            // Only the reads that an exchange and a sign-out write on have the count among their keys.
-            if set.keys().contains(&at(COUNT_KEY)) {
+            if set.keys().contains(&at(self.1)) {
                 self.0.entered.fetch_add(1, Ordering::SeqCst);
                 self.0.go.acquire().await?.forget();
             }
@@ -583,10 +582,17 @@ impl SignedIn {
 
     /// The same API, whose exchanges and sign-outs wait once they have read.
     pub(super) fn held_after_reading(&mut self) -> Arc<Held> {
-        let held = Held::new(&self.e.store);
-        let after = Arc::new(AfterRead(held.clone()));
-        self.e.st.seam = self.e.st.seam.clone().with_read_index(after);
+        // Only the reads that an exchange and a sign-out write on have the count among their keys.
+        let held = self.held_after_reading_of(COUNT_KEY);
         self.app = customers(&self.e.st, &self.keys);
+        held
+    }
+
+    /// Has the state of an API wait once it has read `key`.
+    pub(super) fn held_after_reading_of(&mut self, key: &'static str) -> Arc<Held> {
+        let held = Held::new(&self.e.store);
+        let after = Arc::new(AfterRead(held.clone(), key));
+        self.e.st.seam = self.e.st.seam.clone().with_read_index(after);
         held
     }
 }

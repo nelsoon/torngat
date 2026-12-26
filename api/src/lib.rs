@@ -18,6 +18,7 @@ pub mod custom_limit;
 pub mod deny;
 #[cfg(feature = "schema")]
 pub mod describe;
+pub mod emergency;
 pub mod error;
 pub mod freeze;
 pub mod guest;

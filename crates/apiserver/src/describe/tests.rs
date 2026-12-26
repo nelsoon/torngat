@@ -707,6 +707,7 @@ fn an_operation_says_what_it_is_called_with() {
             json!([{"providerToken": []}]),
         ),
         ("DELETE /v1/orgs/{org}/sessions/current", json!([session])),
+        ("POST /v1/orgs/{org}/emergency:signIn", json!([])),
     ] {
         assert_eq!(told(call), want, "{call}");
     }
@@ -766,7 +767,11 @@ fn a_new_session_is_told_as_201() {
         codes.into_iter().map(move |code| format!("{call} {code}"))
     });
     let other: Vec<_> = good.filter(|told| !told.ends_with(" 200")).collect();
-    assert_eq!(other, ["POST /v1/orgs/{org}/sessions 201"]);
+    let made = [
+        "POST /v1/orgs/{org}/emergency:signIn 201",
+        "POST /v1/orgs/{org}/sessions 201",
+    ];
+    assert_eq!(other, made);
 }
 
 /// A body that may be left out is said so, and no other.
@@ -868,6 +873,8 @@ GET /v1/platform/placement/volumes platform.placement.listVolumes
 GET /v1/roles iam.predefinedRoles.list
 GET /v1/roles/{role} iam.predefinedRoles.get
 GET /v1/version version.get
+POST /v1/orgs/{org}/emergency:challenge iam.emergency.challenge
+POST /v1/orgs/{org}/emergency:signIn iam.emergency.signIn
 POST /v1/orgs/{org}/identityProviders/{provider}:disable iam.identityProviders.disable
 POST /v1/orgs/{org}/identityProviders/{provider}:enable iam.identityProviders.enable
 POST /v1/orgs/{org}/projects/{project}/images/{image}/upload:finish compute.images.finishUpload
@@ -1074,7 +1081,9 @@ fn an_operation_says_how_it_is_called() {
             let access = o["x-torngat-access"].as_str();
             let free = matches!(
                 access,
-                Some("any-caller" | "signed-in" | "provider-token" | "own-session")
+                Some(
+                    "any-caller" | "signed-in" | "provider-token" | "own-session" | "nobody-known"
+                )
             );
             assert_eq!(free, o["x-torngat-permission"].is_null(), "{call}");
             let on = o["x-torngat-scope"].as_str();
@@ -1084,6 +1093,7 @@ fn an_operation_says_how_it_is_called() {
                 (Some("signed-in"), Some("organization")) => Some(texts::BELONGS),
                 (Some("provider-token"), Some("organization")) => Some(texts::EXCHANGE),
                 (Some("own-session"), Some("organization")) => Some(texts::OWN_SESSION),
+                (Some("nobody-known"), Some("organization")) => Some(texts::STRANGER),
                 (Some("admin-key"), Some("platform")) => Some(texts::KEY_ALONE),
                 other => panic!("{call}: {other:?}"),
             };

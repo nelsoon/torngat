@@ -8,6 +8,7 @@ use torngat_store::Operation;
 mod account;
 mod bounds;
 mod console;
+mod emergency;
 mod exchange;
 mod session;
 mod web;
@@ -1406,6 +1407,8 @@ async fn a_person_without_a_role_is_denied_on_every_route_of_an_organization() {
             (crate::routes::Access::SignedIn { .. } | crate::routes::Access::Session, _) => 200,
             // It takes a provider's token, and no session.
             (crate::routes::Access::Exchange, _) => 401,
+            // It looks at no credential, and there is no web interface here.
+            (crate::routes::Access::Stranger, _) => 401,
             _ => 403,
         };
         assert_eq!(status, want, "{method} {uri}: {v}");
