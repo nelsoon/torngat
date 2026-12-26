@@ -7,7 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use clap::{ArgGroup, Args, Subcommand};
-use serde::de::{DeserializeOwned, IntoDeserializer, value::StrDeserializer};
+use serde::de::DeserializeOwned;
 use serde_json::json;
 use torngat_api::Name;
 use torngat_api::custom_limit::{
@@ -53,8 +53,7 @@ fn collection(org: &Name) -> String {
 
 /// A word of the API.
 fn word<T: DeserializeOwned>(s: &str) -> Option<T> {
-    let of: StrDeserializer<'_, serde::de::value::Error> = s.into_deserializer();
-    T::deserialize(of).ok()
+    serde_json::from_value(s.into()).ok()
 }
 
 fn parse_kind(s: &str) -> Result<LimitedKind, &'static str> {
