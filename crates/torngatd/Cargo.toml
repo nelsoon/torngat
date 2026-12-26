@@ -55,6 +55,8 @@ zeroize = { version = "1.9", features = ["serde"] }
 
 [dev-dependencies]
 rcgen = "0.14"
+# A state of the customers' API on a store of one, for the test of its listener for browsers.
+torngat-apiserver = { path = "../apiserver", features = ["test-util"] }
 torngat-store = { path = "../store", features = ["test-util"] }
 # The seam's servers over real sockets, for the serving program's liveness table.
 torngat-seam = { path = "../seam", features = ["test-util"] }

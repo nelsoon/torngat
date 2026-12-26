@@ -208,7 +208,38 @@ pub fn api_incoming(
     impl tokio_stream::Stream<Item = Result<TlsStream<TcpStream>, std::io::Error>> + Send + 'static,
     TlsError,
 > {
-    let config = torngat_pki::admin::api_server_config(cert)?;
+    api_incoming_of(Clients::Programs, listener, cert, stop)
+}
+
+/// Whose connections a listener of the API takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Clients {
+    /// Those of programs, which may prove a key.
+    Programs,
+    /// Those of browsers: no client certificate is asked for, which a browser would ask its person
+    /// about, so none is ever given.
+    Browsers,
+}
+
+/// [`api_incoming`] of these `clients`.
+pub fn api_incoming_of(
+    clients: Clients,
+    listener: TcpListener,
+    cert: Arc<CertSlot>,
+    stop: Stop,
+) -> Result<
+    impl tokio_stream::Stream<Item = Result<TlsStream<TcpStream>, std::io::Error>> + Send + 'static,
+    TlsError,
+> {
+    let config = match clients {
+        Clients::Programs => torngat_pki::admin::api_server_config(cert)?,
+        Clients::Browsers => {
+            let mut config = server_config(cert, None)?;
+            config.alpn_protocols = vec![b"http/1.1".to_vec()];
+            config.max_early_data_size = 0;
+            config
+        }
+    };
     Ok(incoming_diverted(
         listener,
         config,

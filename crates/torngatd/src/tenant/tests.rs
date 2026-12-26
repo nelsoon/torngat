@@ -429,3 +429,42 @@ fn the_unit_for_conditions_is_the_first_but_for_its_name_and_its_view() {
     let unit = lines(unit!("torngat-formulas-conditions"));
     assert_eq!(unit.collect::<Vec<_>>(), want.collect::<Vec<_>>());
 }
+
+/// The two origins of the web interface's pages come together, each as a browser writes it, with the
+/// API's: the program does not start with less. Without the operator's file there is none.
+#[test]
+fn the_web_interface_has_two_origins_or_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let args = Args {
+        data: dir.path().join("data"),
+        api: ([127, 0, 0, 1], 0).into(),
+        api_tls: ([127, 0, 0, 1], 0).into(),
+        api_browsers: ([127, 0, 0, 1], 0).into(),
+        sites: dir.path().to_owned(),
+        with_parent: false,
+        seam_dir: None,
+        #[cfg(feature = "test-util")]
+        providers_at: None,
+    };
+    assert!(args.web().unwrap().is_none());
+    let start = |names: &[&str]| {
+        let text = [&["API=https://api.example"], names].concat().join("\n");
+        std::fs::write(dir.path().join("names"), text).unwrap();
+        args.web().map(|web| web.is_some())
+    };
+    let web = "APPLICATION=https://console.example";
+    let sign_in = "SIGN_IN=https://login.example";
+    assert!(start(&[web, sign_in]).unwrap());
+    assert!(start(&[web]).is_err());
+    assert!(start(&[sign_in]).is_err());
+    assert!(start(&[web, "SIGN_IN=https://console.example:8443"]).is_err());
+    for bad in [
+        "*",
+        "null",
+        "http://console.example",
+        "https://console.example/",
+    ] {
+        let bad = format!("APPLICATION={bad}");
+        assert!(start(&[&bad, sign_in]).is_err(), "{bad}");
+    }
+}

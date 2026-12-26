@@ -38,8 +38,9 @@ pub(super) fn web_app_at(st: &AppState, keys: &ProviderKeys, sign_in: &str) -> a
     crate::customers_router(state, with)
 }
 
-/// `req` with this `Origin` alone, or none.
+/// `req` as a browser sends it, with this `Origin` alone, or none.
 pub(super) fn from(origin: Option<&str>, mut req: Request<Body>) -> Request<Body> {
+    req.extensions_mut().insert(Listener::Browsers);
     req.headers_mut().remove(header::ORIGIN);
     let origin = origin.map(|o| (header::ORIGIN, HeaderValue::from_str(o).unwrap()));
     req.headers_mut().extend(origin);
@@ -231,7 +232,8 @@ async fn a_web_session_is_no_bearer() {
 }
 
 /// The cookie is looked at last: beside a key or an `Authorization`, good or not, it is nothing. It is
-/// no credential at the exchange, on loopback, nor where there is no web interface; and nothing but a
+/// no credential at the exchange, on another listener than that for browsers, nor where there is no web
+/// interface; and nothing but a
 /// session is one in it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cookie_is_no_other_kind_s_credential() {
@@ -242,7 +244,9 @@ async fn a_cookie_is_no_other_kind_s_credential() {
     let add = |mut req: Request<Body>| {
         let cookie = HeaderValue::from_str(&cookie).unwrap();
         req.headers_mut().insert(header::COOKIE, cookie);
-        from(Some(APP), req)
+        let mut req = from(Some(APP), req);
+        req.extensions_mut().insert(Listener::Network);
+        req
     };
     let (status, _, v) = s.send(add(by(1, "GET", WHOAMI, json!(null)))).await;
     assert_eq!(
@@ -263,9 +267,13 @@ async fn a_cookie_is_no_other_kind_s_credential() {
     let asked = json!({"grant": "provider_token", "client": "web"});
     let exchange = cooked("POST", SESSIONS, &cookie, asked);
     assert_eq!(s.send(from(Some(SIGN_IN), exchange)).await.0, 401);
-    let mut local = get(WHOAMI, &cookie);
-    local.extensions_mut().insert(Listener::Loopback);
-    assert_eq!(s.send(local).await.0, 401);
+    for elsewhere in [Listener::Loopback, Listener::Network] {
+        let mut req = get(WHOAMI, &cookie);
+        req.extensions_mut().insert(elsewhere);
+        let (status, head, _) = s.send(req).await;
+        assert_eq!(status, 401, "{elsewhere:?}");
+        assert!(!head.contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN));
+    }
     let told = without.oneshot(get(WHOAMI, &cookie)).await.unwrap();
     assert_eq!(told.status(), 401);
     for value in ["", "x", &s.token("ann"), &s.web_token("ann", json!({}))] {
@@ -419,8 +427,8 @@ async fn a_refused_cookie_caller_s_body_is_not_read() {
 async fn a_web_token_is_refused_for_the_cli() {
     let s = SignedIn::with_web().await;
     let token = s.web_token("ann", json!({}));
-    for origin in [None, Some(SIGN_IN)] {
-        let (status, _, v) = s.send(from(origin, exchange(&token))).await;
+    for asked in [exchange(&token), from(Some(SIGN_IN), exchange(&token))] {
+        let (status, _, v) = s.send(asked).await;
         assert_eq!(status, 400, "{v}");
         assert_eq!(v["error"]["status"], "FAILED_PRECONDITION");
     }
@@ -657,6 +665,7 @@ async fn every_answer_to_the_application_carries_its_origin() {
         assert_eq!(head[header::ACCESS_CONTROL_ALLOW_CREDENTIALS], "true");
         assert_eq!(head[header::ACCESS_CONTROL_EXPOSE_HEADERS], "retry-after");
         assert_eq!(head[header::VARY], "origin");
+        assert_eq!(head[header::STRICT_TRANSPORT_SECURITY], "max-age=31536000");
     };
     let address = an_address();
     let mut seen = std::collections::BTreeSet::new();
@@ -729,6 +738,7 @@ async fn a_preflight_names_nothing() {
         ("access-control-allow-origin", APP),
         ("access-control-max-age", "600"),
         ("allow", "GET, POST, PUT, PATCH, DELETE"),
+        ("strict-transport-security", "max-age=31536000"),
         ("vary", "origin"),
     ];
     assert_eq!(known.1.len(), want.len(), "{:?}", known.1);
@@ -742,7 +752,7 @@ async fn a_preflight_names_nothing() {
     let other = ask(WHOAMI, SIBLING).await;
     assert_eq!(ask("/no", SIBLING).await, other);
     let (status, head, _) = other;
-    assert_eq!((status.as_u16(), head.len()), (204, 2), "{head:?}");
+    assert_eq!((status.as_u16(), head.len()), (204, 3), "{head:?}");
     // An OPTIONS that is no such question is a request as any other.
     let plain = from(Some(APP), request("OPTIONS", WHOAMI, "", json!(null)));
     assert_eq!(s.send(plain).await.0, 401);
@@ -772,5 +782,71 @@ async fn a_console_takes_no_cookie() {
     let (status, _, v) = s.send(get(console, &cookie)).await;
     assert_eq!((status.as_u16(), v), (401, nothing(&s).await));
     assert_eq!(s.send(get(WEB, &cookie)).await.0, 200);
+    s.end().await;
+}
+
+/// One door for each credential. For browsers a session's cookie, and at the exchange a provider's token
+/// from the page of the sign-in; everything else is there what no credential is, a good one too, and
+/// makes no session. On the network listener a page is told nothing that it could read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_credential_has_one_door() {
+    let mut s = SignedIn::with_app().await;
+    s.app = web_app(&s.e.st, &s.keys);
+    let nobody = nothing(&s).await;
+    let (cookie, cli) = (s.cookie("ann").await, s.signed("ann").await);
+    let at_browsers = |mut req: Request<Body>| {
+        req.extensions_mut().insert(Listener::Browsers);
+        req
+    };
+    let bearer = || request("GET", WHOAMI, &cli, json!(null));
+    let account = || by(1, "GET", WHOAMI, json!(null));
+    let administrator = || {
+        let mut req = request("GET", WHOAMI, "", json!(null));
+        req.headers_mut().remove(header::AUTHORIZATION);
+        let key = testing::proved(Some(testing::admin_key().1));
+        req.extensions_mut().insert(key);
+        req
+    };
+    for (credential, req) in [
+        ("a session", &bearer as &dyn Fn() -> Request<Body>),
+        ("a service account's key", &account),
+        ("an administrator's key", &administrator),
+    ] {
+        assert_eq!(s.send(req()).await.0, 200, "{credential}");
+        for req in [at_browsers(req()), from(Some(APP), req())] {
+            let (status, _, v) = s.send(req).await;
+            assert_eq!((status.as_u16(), &v), (401, &nobody), "{credential}");
+        }
+    }
+    assert_eq!(s.send(get(WHOAMI, &cookie)).await.0, 200);
+
+    // The exchange: of the command line's token there none, from no page and from ours neither.
+    for origin in [None, Some(APP), Some(SIGN_IN)] {
+        let told = s.send(from(origin, exchange(&s.token("bob")))).await;
+        let want = if origin == Some(SIGN_IN) { 400 } else { 403 };
+        assert_eq!(told.0, want, "{origin:?}: {}", told.2);
+    }
+    // And of a page's none on the network listener.
+    let mut page = web_exchange(&s.web_token("bob", json!({})), Some(SIGN_IN));
+    page.extensions_mut().insert(Listener::Network);
+    let (status, head, _) = s.send(page).await;
+    assert_eq!(status, 403);
+    assert!(!head.contains_key(header::SET_COOKIE));
+
+    let mut asks = from(Some(APP), request("OPTIONS", WHOAMI, "", json!(null)));
+    asks.headers_mut().remove(header::AUTHORIZATION);
+    let wants = HeaderValue::from_static("GET");
+    asks.headers_mut()
+        .insert(header::ACCESS_CONTROL_REQUEST_METHOD, wants);
+    asks.extensions_mut().insert(Listener::Network);
+    let (status, head, _) = s.send(asks).await;
+    assert_eq!(status, 401);
+    for told in [
+        header::ACCESS_CONTROL_ALLOW_ORIGIN,
+        header::STRICT_TRANSPORT_SECURITY,
+        header::VARY,
+    ] {
+        assert!(!head.contains_key(&told), "{told}");
+    }
     s.end().await;
 }

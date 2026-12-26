@@ -293,7 +293,7 @@ async fn an_address_has_a_share_of_the_strangers_places() {
     m.s.end().await;
 }
 
-/// Only the sign-in's pages ask, on the customers' listener with a web interface, for an organization of
+/// Only the sign-in's pages ask, on the customers' listener for browsers, for an organization of
 /// this side; and what else a request brings is not looked at.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_sign_in_s_pages_alone_ask() {
@@ -307,9 +307,12 @@ async fn the_sign_in_s_pages_alone_ask() {
             let uri = uri.replace("acme", other);
             assert_eq!(m.s.send(page(&uri, json!(null))).await.0, 401, "{uri}");
         }
-        let mut local = page(uri, json!(null));
-        local.extensions_mut().remove::<Listener>();
-        assert_eq!(m.s.send(local).await.0, 401);
+        for elsewhere in [None, Some(Listener::Loopback), Some(Listener::Network)] {
+            let mut req = page(uri, json!(null));
+            req.extensions_mut().remove::<Listener>();
+            elsewhere.map(|l| req.extensions_mut().insert(l));
+            assert_eq!(m.s.send(req).await.0, 401, "{elsewhere:?}");
+        }
         let bare = customers(&m.s.e.st, &m.s.keys);
         let told = bare.oneshot(page(uri, json!(null))).await.unwrap();
         assert_eq!(told.status(), 401, "no web interface");

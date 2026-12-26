@@ -141,7 +141,7 @@ What else changes:
 - With `--recover` it ends every passkey of the account at once, takes an administrator's key, and writes a warning with
   `event=operator_recovery` in the log.
 - The account can have up to four passkeys. It will add one itself on those pages; `torngat org remove-emergency-passkey` takes one away.
-- **Before the first code, be sure of the name in `--sign-in-origin`**: the passkeys are bound to it for ever.
+- **Before the first code, be sure of the name in `SIGN_IN`** ([Browsers](install.md#browsers)): the passkeys are bound to it for ever.
 
 ## The permissions on identity providers have other names (breaking)
 
@@ -545,8 +545,11 @@ of its reads, lists, creates and changes:
 ## Sessions for a web interface
 
 - The API can keep a person signed in in a browser, with a cookie, for the web interface to come. **Nothing changes until you
-  give the customers' program `--web-origin` and `--sign-in-origin`**
-  ([the options](install.md#the-api)), and there are no pages to give yet.
+  write the names of the web interface in `/etc/torngat/names`** ([Browsers](install.md#browsers)), and there are no pages yet.
+- Browsers get a listener of their own, on port 8446 (`--api-browsers`), with a certificate of yours, on the controller that leads
+  alone. Port 8443 takes no cookie and nothing from a web page.
+- `--web-origin` and `--sign-in-origin` are gone (breaking, if you set them): take them out of your drop-in of
+  `torngat-controller-tenant.service`, or it does not start, and write the names in the file.
 - An organization has a new setting, how long such a session lasts: `torngat org update ORG --web-session SECONDS`
   ([organizations](organizations.md#how-long-a-session-in-a-browser-lasts)). Update all controllers before you set it: an older
   one can remove it at the next change of the organization.

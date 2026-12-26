@@ -233,6 +233,9 @@ fn accept(apis: &Listeners<'_>) -> bool {
     apis.iter().all(|(a, _)| TcpStream::connect(a).is_ok())
 }
 
+/// The API's name for browsers, in the tests' certificate.
+const BROWSERS_NAME: &str = "api.example";
+
 /// Where the programs of node `a` listen.
 #[derive(Clone)]
 struct Node {
@@ -240,6 +243,7 @@ struct Node {
     control: String,
     api: common::Apis,
     api_tls: String,
+    browsers: String,
     platform_api_tls: String,
     join: String,
 }
@@ -251,6 +255,7 @@ impl Node {
             control: free(),
             api: common::Apis::free(),
             api_tls: free(),
+            browsers: free(),
             platform_api_tls: free(),
             join: free(),
         }
@@ -367,7 +372,10 @@ impl Node {
         Running::new(
             Command::new(env!("CARGO_BIN_EXE_torngatd"))
                 .args(["tenant", "--api", &self.api.customers])
-                .args(["--api-tls", &self.api_tls, "--seam-dir"])
+                .args(["--api-tls", &self.api_tls])
+                .args(["--api-browsers", &self.browsers, "--sites"])
+                .arg(self.sites())
+                .arg("--seam-dir")
                 .arg(self.seam())
                 .arg("--data")
                 .arg(self.tenant_dir())
@@ -382,6 +390,28 @@ impl Node {
     /// The customers' program's directory, beside the controller program's.
     fn tenant_dir(&self) -> PathBuf {
         common::tenant(&self.a)
+    }
+
+    /// What its operator gives for browsers: nothing, until [`Node::open_to_browsers`].
+    fn sites(&self) -> PathBuf {
+        self.a.with_extension("sites")
+    }
+
+    /// Puts the names of the web interface there and a certificate for the API's: that certificate.
+    fn open_to_browsers(&self) -> Vec<u8> {
+        let tls = self.sites().join("tls/api");
+        std::fs::create_dir_all(&tls).unwrap();
+        let names = "SIGN_IN=https://login.example\nAPPLICATION=https://console.example\n\
+                     API=https://api.example:8446\n";
+        std::fs::write(self.sites().join("names"), names).unwrap();
+        let key = rcgen::KeyPair::generate().unwrap();
+        let of = rcgen::CertificateParams::new(vec![BROWSERS_NAME.to_owned()]).unwrap();
+        let cert = of.self_signed(&key).unwrap().pem();
+        std::fs::write(tls.join("cert.pem"), &cert).unwrap();
+        std::fs::write(tls.join("key.pem"), key.serialize_pem()).unwrap();
+        let private = std::os::unix::fs::PermissionsExt::from_mode(0o640);
+        std::fs::set_permissions(tls.join("key.pem"), private).unwrap();
+        cert.into_bytes()
     }
 
     /// Waits for `agent`'s socket to be there.
@@ -725,9 +755,11 @@ fn a_person_and_a_service_account_are_served_by_the_customers_program() {
     n.wait_operators(&mut serving);
     let at = idp.address().to_string();
     let (web, sign_in) = ("https://console.example", "https://login.example");
-    let origins = ["--web-origin", web, "--sign-in-origin", sign_in];
-    let mut tenant = n.customers_with(&[&["--providers-at", at.as_str()], &origins[..]].concat());
+    let of_browsers = n.open_to_browsers();
+    let mut tenant = n.customers_with(&["--providers-at", at.as_str()]);
     n.wait_up(&mut tenant, &n.customers_apis());
+    let browsers = (&n.browsers, BROWSERS_NAME);
+    n.wait_up(&mut tenant, &[browsers; 2]);
 
     let done = |uri: &str, body: serde_json::Value| {
         let (status, v) = n.call("POST", uri, Some(body));
@@ -828,17 +860,22 @@ fn a_person_and_a_service_account_are_served_by_the_customers_program() {
         "exp": now + 600, "nonce": "torngatw1.abc",
     }));
     let page = |(addr, name): (&String, &'static str), line: &str, headers: &str, body: &str| {
+        let ca = if name == BROWSERS_NAME {
+            &of_browsers
+        } else {
+            &ca
+        };
         let request = format!(
             "{line} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{headers}\
              Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
             body.len()
         );
         let tcp = TcpStream::connect(addr).unwrap();
-        let got = common::over(tcp, name, &ca, None, request.as_bytes()).unwrap();
+        let got = common::over(tcp, name, ca, None, request.as_bytes()).unwrap();
         String::from_utf8(got).unwrap()
     };
     let told = page(
-        network,
+        browsers,
         &format!("POST {SESSIONS}"),
         &format!("Origin: {sign_in}\r\nAuthorization: Bearer {of_web}\r\n"),
         r#"{"grant": "provider_token", "client": "web"}"#,
@@ -848,19 +885,28 @@ fn a_person_and_a_service_account_are_served_by_the_customers_program() {
     let (cookie, _) = cookie.split_once(';').unwrap();
     let of = |origin: &str| format!("Origin: {origin}\r\nCookie: {cookie}\r\n");
     let get = format!("GET {NETWORKS}");
-    let told = page(network, &get, &of(web), "");
+    let told = page(browsers, &get, &of(web), "");
     assert!(told.starts_with("HTTP/1.1 200 "), "{told}");
     assert!(told.contains(&format!("access-control-allow-origin: {web}\r\n")));
-    let told = page(network, &get, &of("https://blog.example"), "");
+    let told = page(browsers, &get, &of("https://blog.example"), "");
     assert!(told.starts_with("HTTP/1.1 403 "), "{told}");
-    for listener in [&n.customers_apis()[..1], &n.operators_apis()].concat() {
+    for listener in [n.customers_apis(), n.operators_apis()].concat() {
         let told = page(listener, &get, &of(web), "");
         assert!(told.starts_with("HTTP/1.1 401 "), "{listener:?}: {told}");
     }
     let asks = "Access-Control-Request-Method: GET\r\n";
     let asks = format!("Origin: {web}\r\n{asks}");
-    let told = page(network, &format!("OPTIONS {NETWORKS}"), &asks, "");
+    let told = page(browsers, &format!("OPTIONS {NETWORKS}"), &asks, "");
     assert!(told.starts_with("HTTP/1.1 204 "), "{told}");
+    // No certificate is asked for there: a client's key is not even shown, and opens nothing.
+    let whoami = "/v1/orgs/acme/whoami";
+    for key in [Some(KEY.0.as_str()), app.0] {
+        assert_eq!(ask(network, (key, ""), ("GET", whoami)).0, 200);
+        let request = format!("GET {whoami} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+        let tcp = TcpStream::connect(browsers.0).unwrap();
+        let told = common::over(tcp, browsers.1, &of_browsers, key, request.as_bytes());
+        assert_eq!(answer(&told.unwrap()).0, 401);
+    }
 
     // The log says which session it was, and holds no secret of it, nor the provider's token.
     let said = plain(&tenant.stderr());
@@ -2820,6 +2866,94 @@ fn three_controllers(dir: &Path) -> [Node; 3] {
     nodes
 }
 
+/// Which of `of` leads: the one that answers. Another sends the administrator to it (307).
+fn who_leads(nodes: &[Node; 3], of: &[usize]) -> usize {
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        let ask = |i: &usize| nodes[*i].call("GET", "/v1/platform/members", None);
+        let said: Vec<_> = of.iter().map(ask).collect();
+        let itself = |(i, (status, list)): (&usize, &(u16, serde_json::Value))| {
+            *status == 200 && list["leader"] == i + 1
+        };
+        if let Some(at) = of.iter().zip(&said).position(itself) {
+            return of[at];
+        }
+        assert!(Instant::now() < end, "no leader: {said:?}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// #558: of three controllers the one that leads alone takes browsers. Its controller program hangs, so
+/// another leads: its customers' program, which runs on, closes that listener with a connection that is
+/// held open on it, and the new leader's opens.
+#[test]
+fn the_listener_for_browsers_moves_with_the_lead() {
+    let dir = tempfile::tempdir().unwrap();
+    let nodes = three_controllers(dir.path());
+    let trusted: Vec<_> = nodes.iter().map(Node::open_to_browsers).collect();
+    let mut agents: Vec<_> = nodes.iter().map(Node::agent).collect();
+    for (n, agent) in nodes.iter().zip(&mut agents) {
+        n.wait_socket(agent);
+    }
+    let mut programs: Vec<_> = nodes.iter().map(Node::program).collect();
+    for (n, program) in nodes.iter().zip(&mut programs) {
+        n.wait_api(program);
+    }
+    let first = who_leads(&nodes, &[0, 1, 2]);
+    let open = |i: usize| TcpStream::connect(&nodes[i].browsers).ok();
+    let opened = |i: usize| {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(tcp) = open(i) {
+                return tcp;
+            }
+            assert!(
+                Instant::now() < end,
+                "never open: {}",
+                programs[i].tenant.stderr()
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    };
+    let ask = b"GET /v1/orgs/acme/whoami HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    let asked = |i: usize| {
+        let got = common::over(opened(i), BROWSERS_NAME, &trusted[i], None, ask);
+        let got = String::from_utf8(got.unwrap()).unwrap();
+        got[9..12].parse::<u16>().unwrap()
+    };
+    assert_eq!(asked(first), 401);
+    let rest: Vec<_> = (0..3).filter(|i| *i != first).collect();
+    assert!(rest.iter().all(|i| open(*i).is_none()), "another is open");
+
+    let pid = i32::try_from(programs[first].controller.0.id()).unwrap();
+    let pid = rustix::process::Pid::from_raw(pid).unwrap();
+    rustix::process::kill_process(pid, rustix::process::Signal::STOP).unwrap();
+    assert_eq!(asked(who_leads(&nodes, &rest)), 401);
+    // The last connection that it took, with a request half sent, is closed well before the time that
+    // such a request has.
+    let end = Instant::now() + Duration::from_secs(30);
+    let mut held = None;
+    while let Some(tcp) = open(first) {
+        assert!(Instant::now() < end, "still open to browsers");
+        let mut tls = common::tls_over(tcp, BROWSERS_NAME, &trusted[first], None);
+        if tls.write_all(b"GET /v1").is_ok() {
+            held = Some(tls);
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let mut held = held.unwrap();
+    let limit = Some(Duration::from_secs(5));
+    held.sock.set_read_timeout(limit).unwrap();
+    let ended = held.read(&mut [0; 64]);
+    let still = |e: &std::io::Error| e.kind() == std::io::ErrorKind::WouldBlock;
+    assert!(
+        !ended.is_err_and(|e| still(&e)),
+        "a connection is still open"
+    );
+    programs[first].tenant.until_said("closed to browsers");
+    rustix::process::kill_process(pid, rustix::process::Signal::CONT).unwrap();
+}
+
 /// #571, Q797 a, what the administrator does (docs/admin/troubleshooting.md): of three controllers
 /// the one that leads has no customers' program, says so, and keeps the lead until its agent and
 /// its controller program are stopped. Then another leads, and its customers' API answers.
@@ -2835,22 +2969,7 @@ fn a_controller_stopped_for_its_customers_program_leaves_the_lead_to_another() {
     for (n, program) in nodes.iter().zip(&mut programs) {
         n.wait_api(program.as_mut().unwrap());
     }
-    // Which of `of` leads: the one that answers. Another sends the administrator to it (307).
-    let leads = |of: &[usize]| {
-        let end = Instant::now() + Duration::from_secs(60);
-        loop {
-            let ask = |i: &usize| nodes[*i].call("GET", "/v1/platform/members", None);
-            let said: Vec<_> = of.iter().map(ask).collect();
-            let itself = |(i, (status, list)): (&usize, &(u16, serde_json::Value))| {
-                *status == 200 && list["leader"] == i + 1
-            };
-            if let Some(at) = of.iter().zip(&said).position(itself) {
-                return of[at];
-            }
-            assert!(Instant::now() < end, "no leader: {said:?}");
-            std::thread::sleep(Duration::from_millis(200));
-        }
-    };
+    let leads = |of: &[usize]| who_leads(&nodes, of);
     let first = leads(&[0, 1, 2]);
     let Program {
         tenant,

@@ -603,21 +603,28 @@ impl From<Option<AdminFingerprint>> for Credential {
 /// where the gate has what it is checked with ([`Gate::tokens`]), on the network listener, for a
 /// request served here on a route that names an organization which this side serves (#553), and only
 /// when the connection proved no key: a key beside a bearer is judged alone. Every other request is
-/// one without a bearer. In the same place, but at the exchange, a key can be a service account's; and
-/// but there and at a console, which has no way for it yet, the organization's cookie is a session's. It
-/// is looked at last: with no key proved and no `Authorization` sent, good or not. A request on that
-/// listener with none of the three, or with a cookie where none is looked at, comes with nothing.
+/// one without a bearer. In the same place, but at the exchange, a key can be a service account's.
+///
+/// On the listener for browsers a provider's token is read at the exchange too, and no other bearer and
+/// no key is anything. There alone the organization's cookie is a session's, but at the exchange and at a
+/// console, which has no way for it yet. It is looked at last: with no `Authorization` sent, good or
+/// not. A request on either listener with none of the three, or with a cookie where none is looked at,
+/// comes with nothing.
 fn credential(gate: &Gate, admitted: &Admitted<'_>, req: &mut Request) -> Credential {
     let key = req.extensions_mut().remove::<ClientKey>().and_then(|k| k.0);
     let has_bearer = req.headers().contains_key(header::AUTHORIZATION);
     let token = tokens::take_token(req.headers_mut());
     let cookies = take_cookies(req.headers_mut());
-    let network = req.extensions().get::<Listener>() == Some(&Listener::Network);
+    let listener = req.extensions().get::<Listener>().copied();
+    // One door for each credential: a key and a bearer on the network listener, a cookie on the one for
+    // browsers; a provider's token at the exchange of both.
+    let network = listener == Some(Listener::Network);
+    let browsers = listener == Some(Listener::Browsers);
     let here = admitted.place == Place::Here && admitted.check == KeyCheck::Current;
     let access = admitted.route.map(|r| r.access);
     let exchange = access == Some(Access::Exchange);
     let of_sessions = exchange || access == Some(Access::Session);
-    if let (Some(tokens), true) = (&gate.tokens, network)
+    if let (Some(tokens), true) = (&gate.tokens, network || browsers)
         && admitted.route.is_some_and(takes_people)
         && let Some(org) = organization_in(req.uri().path())
         && gate
@@ -626,7 +633,7 @@ fn credential(gate: &Gate, admitted: &Admitted<'_>, req: &mut Request) -> Creden
     {
         let by = tokens.asked_from(req.extensions().get::<Limited>().map(|l| l.source));
         match (key, token) {
-            (Some(key), _) if !exchange => {
+            (Some(key), _) if network && !exchange => {
                 let address = req.extensions().get::<Peer>().map(|peer| peer.0);
                 return Credential::KeyThere(account::Sent {
                     key,
@@ -635,16 +642,23 @@ fn credential(gate: &Gate, admitted: &Admitted<'_>, req: &mut Request) -> Creden
                     address,
                 });
             }
-            (None, Some(token)) if !here && (of_sessions || token.session().is_some()) => {
+            (None, Some(token))
+                if !here && (exchange || network && (of_sessions || token.session().is_some())) =>
+            {
                 return Credential::NotHere;
             }
             (None, Some(token)) if exchange => {
                 return Credential::Token(by.presented(token, org));
             }
-            (None, Some(token)) if here => {
+            (None, Some(token)) if network && here => {
                 return Credential::Session(session::Sent::new(token.session(), false, org, by));
             }
-            (None, None) if !exchange && !has_bearer && !admitted.route.is_some_and(is_console) => {
+            (None, None)
+                if browsers
+                    && !exchange
+                    && !has_bearer
+                    && !admitted.route.is_some_and(is_console) =>
+            {
                 if let Some(web) = by.web()
                     && let Some(session) = cookies.session_at(&org)
                 {
@@ -660,9 +674,10 @@ fn credential(gate: &Gate, admitted: &Admitted<'_>, req: &mut Request) -> Creden
     }
     // A cookie that is looked at was answered above.
     let nothing = key.is_none() && !has_bearer;
-    match gate.tokens.is_some() && network && nothing {
+    match gate.tokens.is_some() && (network || browsers) && nothing {
         true => Credential::Nothing,
-        false => Credential::Key(key),
+        // No key opens anything for a browser, were one proved there.
+        false => Credential::Key(key.filter(|_| !browsers)),
     }
 }
 
@@ -1109,9 +1124,12 @@ async fn permit(
         Asked::Undecoded(answer) => Ok((caller, Some(answer))),
         Asked::Exchange => {
             let source = req.extensions().get::<Limited>().map(|l| l.source);
+            let of_browser = req.extensions().get::<Listener>() == Some(&Listener::Browsers);
             let web = gate.tokens.as_ref().and_then(|t| t.web());
-            let of_sign_in = web.is_some_and(|web| web.is_sign_in(req.headers()));
-            let exchange = Exchange::new(gate, caller.clone(), again, source, of_sign_in)?;
+            if of_browser && !web.is_some_and(|web| web.is_sign_in(req.headers())) {
+                return Err(ApiError::OtherOrigin);
+            }
+            let exchange = Exchange::new(gate, caller.clone(), again, source, of_browser)?;
             req.extensions_mut().insert(exchange);
             Ok((caller, None))
         }

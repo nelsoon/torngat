@@ -1654,8 +1654,9 @@ async fn a_wrong_path_is_told_to_a_person_as_to_a_key() {
     s.end().await;
 }
 
-/// N1: one listener takes a token, a session or a service account's key: the customers' program's on
-/// the network. Its file is the one that makes what checks a token, in one place, and from public
+/// N1: the customers' program's listeners on the network take a token, a session or a service account's
+/// key: one for programs, one for browsers, with one router. Its file is the one that makes what checks a
+/// token, in one place, and from public
 /// addresses alone but where a test says where providers are, in no release build. The listeners' own
 /// file (`serve.rs`) passes it on, and no program mounts the router itself.
 #[test]
@@ -1680,16 +1681,28 @@ fn only_the_api_server_checks_tokens() {
     }
     assert!(read > 100, "{read} files");
     named.sort();
-    let [(first, serve), (second, tenant)] = &named[..] else {
+    let [(first, serve), (third, of_tests), (second, tenant)] = &named[..] else {
         unreachable!("{named:?}")
     };
     assert!(first.ends_with("torngatd/src/serve.rs"), "{first:?}");
     assert!(second.ends_with("torngatd/src/tenant.rs"), "{second:?}");
+    // The test of the listener for browsers, which checks no token.
+    let tests = "torngatd/src/tenant/browsers/tests.rs";
+    assert!(third.ends_with(tests), "{third:?}");
     let times = |text: &str, what: &str| text.matches(what).count();
+    assert_eq!(times(of_tests, "all_at"), 0);
     assert_eq!(times(serve, "ProviderKeys::"), 0);
-    assert_eq!(times(serve, "serve_customers_until("), 1);
+    assert_eq!(times(serve, "serve_customers_until("), 2);
+    assert_eq!(times(serve, "CustomersApi::new("), 0);
+    assert_eq!(times(tenant, "CustomersApi::new("), 1);
     assert_eq!(times(tenant, "Serves::Customers("), 1);
-    assert_eq!(times(tenant, "open(network, Serves::Customers(keys))"), 1);
+    assert_eq!(
+        times(
+            tenant,
+            "open(network, Serves::Customers(customers.clone()))"
+        ),
+        1
+    );
     assert_eq!(times(tenant, "ProviderKeys::"), 2);
     let made = "        #[cfg(feature = \"test-util\")]
         if let Some(at) = self.providers_at {
