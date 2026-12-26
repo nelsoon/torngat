@@ -54,3 +54,19 @@ debian_setting() {
   esac || die "$1 in $file is not filled in or not valid: '$v'"
   echo "$v"
 }
+
+# static FILE: no program interpreter and no shared library needed.
+static() {
+  local headers
+  headers=$(LC_ALL=C readelf -ldW "$1") || return 1
+  ! grep -qE 'Requesting program interpreter|\(NEEDED\)' <<<"$headers"
+}
+
+# formula_program FILE: a static program for x86_64 Linux, as the image runs it.
+formula_program() {
+  local header
+  header=$(LC_ALL=C readelf -hW "$1") && static "$1" &&
+    grep -qE '^ *Class: +ELF64$' <<<"$header" && grep -qE '^ *Type: +EXEC ' <<<"$header" &&
+    grep -qE '^ *Machine: +Advanced Micro Devices X86-64$' <<<"$header" &&
+    grep -qE '^ *OS/ABI: +UNIX - (System V|GNU)$' <<<"$header"
+}

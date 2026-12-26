@@ -196,13 +196,19 @@ The owner does this; the workflow is `.github/workflows/release.yml`, its logic 
      The C and assembly in the CLI's dependencies (AWS-LC through `aws-lc-sys`, the crypto behind
      its TLS, and `ring`, behind its certificates) are compiled with Debian's `musl-gcc` (package
      `musl-tools`, from the same snapshot).
+   - `formulas` builds the formula program for the platform extension, in a job of its own: Go's tools
+     run neither where the other programs are built nor where anything is signed. It uses the modules in
+     `formulas/vendor/` and the exact Go of `formulas/go.mod`, with no cache, and writes the program's
+     SHA-256 to its log and hands it to the `image` job. That job stops when it does not get exactly that
+     file: there is no release without the program. To check the program yourself, run
+     `scripts/release/build-formulas.sh DIR` on the tag's commit with that Go: it gives the same SHA-256.
    - `image` waits for your approval (environment `release`). **Approving it is what releases
      signed bits**: the job signs the host image and the platform extension with the release keys
      (pinned certificates, no `--dev`, no ZFS), and uploads the extension as the run artifact
      `image`, which any signed-in GitHub user can download while it is kept (the repository is
      public: its run artifacts are readable by anyone signed in to GitHub). Artifacts are kept 1
-     day (`retention-days: 1`, the minimum), so approve within a day of the `binaries` job, or the
-     `image` job cannot fetch `torngatd`: then use "Re-run all jobs" on the run.
+     day (`retention-days: 1`, the minimum), so approve within a day of the `binaries` and `formulas` jobs, or
+     the `image` job cannot fetch their programs: then use "Re-run all jobs" on the run.
 
      The run uses the workflow file and scripts of the tagged commit, the approval screen does not
      show which commit that is, and `preflight` cannot vouch for itself (a changed workflow brings
