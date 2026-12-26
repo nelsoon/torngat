@@ -311,6 +311,46 @@ checked_first() { awk -v re="$key_check" -v p="$1" '$0 !~ re { exit } $0 ~ p' "$
 ok 'build order, release: both certificates checked against the pins first' \
   test "$(checked_first '^openssl x509 .*-outform DER')" = 2
 ok 'build order, release: goes on to the checks of the built image' grep -q '^sfdisk ' "$calls"
+# The formula program (#561) is an option, for the extension.
+ok 'extension, no formula program given: none asked for' \
+  test "$(grep '^build.sh ' "$calls" | grep -c -e --formulas)" = 0
+new; release "$d"
+order signed 'build order, release, with a formula program: as without' --formulas "$tmp/formulas"
+ok 'extension, formula program given: handed over' grep -q "^build.sh .*--formulas $tmp/formulas " "$calls"
+# The extension's own build, with a systemd-repart that lists what it is given.
+mkdir "$tmp/repart"
+cat >"$tmp/repart/systemd-repart" <<'EOF'
+#!/usr/bin/env bash
+for a; do case $a in --copy-source=*) cd "${a#*=}" && find . -type f >"$STUB_LIST" ;; esac; done
+EOF
+chmod +x "$tmp/repart/systemd-repart"
+printf 'void _start(void) { for (;;) {} }\n' >"$tmp/start.c"
+gcc -static -nostdlib -o "$tmp/static" "$tmp/start.c"
+gcc -shared -nostdlib -o "$tmp/dynamic" "$tmp/start.c"
+# extension EXPECT(pass|fail) LABEL MESSAGE [ARGS...]: $list is what is in it.
+list=$tmp/list
+extension() {
+  local want=$1 label=$2 part=$3 got=pass said
+  shift 3
+  rm -f "$list"
+  said=$(PATH=$tmp/repart:$PATH STUB_LIST=$list image/sysext/build.sh --torngatd "$tmp/static" --version 1 \
+    --key k --cert c --out "$tmp/ext" "$@" 2>&1) || got=fail
+  [[ $said == *"$part"* ]] || got="$got without the message: $said"
+  report "$want" "$got" "extension, $label"
+}
+formula_files() { grep -cE '/torngat-formulas(\.service)?$|/doc/torngat-formulas/.*/LICENSE$' "$list" || true; }
+formulas=x extension pass 'no formula program: built, and it says so' 'WITHOUT the formula program'
+ok 'extension, no formula program: neither it nor its unit nor its licences' test "$(formula_files)" = 0
+ok 'extension, no formula program: the other units are there' grep -q '/torngat-controller-tenant.service$' "$list"
+extension pass 'static formula program: built' '' --formulas "$tmp/static"
+ok 'extension, static formula program: it and its unit' \
+  test "$(grep -cE '^\./usr/(bin/torngat-formulas|lib/systemd/system/torngat-formulas\.service)$' "$list")" = 2
+ok 'extension, static formula program: a licence for each module' \
+  test "$(formula_files)" = "$((2 + $(find formulas/vendor -name LICENSE | wc -l)))"
+extension fail 'dynamic formula program: refused' 'is not a static program' --formulas "$tmp/dynamic"
+ok 'extension, dynamic formula program: nothing built' test ! -e "$list"
+extension fail 'formula program that is no program: refused' 'is not a static program' --formulas "$tmp/start.c"
+extension fail 'formula program that is not there: refused' 'is not a static program' --formulas "$tmp/none"
 new; release "$d"; : >"$pins"
 own_pins=1 order refused 'build order, release, nothing pinned: nothing run'
 new; release "$d"; pin_case; pair "$d" pcr "/CN=test release pcr" "$d/pcr.key"

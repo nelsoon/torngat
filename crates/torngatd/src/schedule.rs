@@ -220,11 +220,21 @@ mod tests {
             "-/var/lib/torngat-controller-serve",
             "-/run/torngat",
             "-/run/torngat-controller/serve",
+            // `PrivateNetwork=` does not hold for a socket at a path: those that lead to the network.
+            "-/run/systemd/resolve",
+            "-/run/systemd/netif",
+            "-/run/systemd/io.systemd.Import",
+            "-/run/systemd/machine",
+            "-/run/systemd/io.systemd.NamespaceResource",
+            "-/run/dbus",
+            "-/run/ssh-unix-local",
             "-/dev/shm",
             "-/dev/mqueue",
         ] {
             assert!(its.contains(p), "{p}");
         }
+        // With all of it hidden the unit does not start (systemd 257).
+        assert!(!its.contains("-/run/systemd"));
         // From `UMask=` on, the sandbox.
         let sandbox = |unit| -> Vec<(&str, &str)> {
             let own = [

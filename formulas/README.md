@@ -9,6 +9,8 @@ where it stands, docs/SECURITY-NOTES.md what it must hold.
 - `internal/wire`: the program's side of the protocol of `crates/formula-client`.
 - `internal/serve`: connections, turns and time.
 - `cmd/torngat-formulas`: the program.
+- `../image/sysext/tree/usr/lib/systemd/system/torngat-formulas.service`: how it runs on a node;
+  `../image/test/formulas-unit.sh` looks at it there.
 - `internal/scancheck`: compares the API's scan of a formula with CEL's own reader. A check only.
 - `licences.toml`: the licence of each module (`scripts/formulas-licences.py`).
 

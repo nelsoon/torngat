@@ -5,6 +5,7 @@
 //!
 //! `program PROGRAM TESTDATA`: the program, and `formulas/internal/formula/testdata`.
 
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::{Child, Command};
 use std::time::Duration;
@@ -105,6 +106,8 @@ async fn main() -> Result<(), Failure> {
     }
 
     let dir = tempfile::tempdir()?;
+    // As its unit's: the program refuses another.
+    std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o2750))?;
     let socket = dir.path().join("s");
     let running = Running::start(program, &socket).await?;
     let mut formulas = Formulas::new(socket.clone());

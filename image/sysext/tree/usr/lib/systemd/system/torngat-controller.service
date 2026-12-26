@@ -4,11 +4,11 @@
 Description=Torngat controller program (store, cluster keys, peer listener)
 Documentation=https://github.com/nelsoon/torngat
 After=network-online.target systemd-sysext.service
-# Its serving program (#144 S2-6), its scheduling program (S2-8) and the customers' program (#571):
-# started by this unit only,
+# Its serving program (#144 S2-6), its scheduling program (S2-8), the customers' program (#571) and the
+# formula program (#561): started by this unit only,
 # never by the agent; their units name this one under PartOf= and After= only (N11). Wants=, not
 # Requires=: one of them that cannot start does not keep the store from starting.
-Wants=torngat-controller-serve.service torngat-controller-schedule.service torngat-controller-tenant.service
+Wants=torngat-controller-serve.service torngat-controller-schedule.service torngat-controller-tenant.service torngat-formulas.service
 # Started again every 2 s after a failure (RestartSec=), never given up on: a refusal it
 # cannot get past (a recovery cut short) keeps it trying until an operator acts.
 StartLimitIntervalSec=0
@@ -36,6 +36,9 @@ ExecStartPre=-+/usr/bin/install -d -m 2750 -o torngat-controller -g torngat-tena
 # own directory, made here and not by a root step of its own unit, whose missing user would then fail
 # that step, and RestartPreventExitStatus= there does not hold for a step.
 ExecStartPre=-+/usr/bin/install -d -m 2750 -o torngat-tenant -g torngat-serving /run/torngat-controller/uploads-tenant
+# The formula program's socket directory (#561), for the customers' program's group: here for the same
+# reason. That program checks it before it binds.
+ExecStartPre=-+/usr/bin/install -d -m 2750 -o torngat-formulas -g torngat-tenant /run/torngat-formulas
 ExecStart=/usr/bin/torngatd controller
 Restart=on-failure
 RestartSec=2s

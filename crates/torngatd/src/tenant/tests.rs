@@ -241,3 +241,75 @@ fn the_customers_wipe_empties_the_directory_only_while_no_one_holds_it() {
     crate::serve_wipe::wipe_tenant(&data).unwrap();
     assert_eq!(std::fs::read_dir(&data).unwrap().count(), 0);
 }
+
+/// #561: the formula program's unit runs what customers write as a user of its own that has nothing:
+/// no capability, no network, no file of the node, no place to write in but its socket's directory,
+/// and the kernel's limit on its memory. Its sandbox is the customers' program's, line by line, but for
+/// those that are narrower. It has no root step. It comes back whenever it ends, but not without its
+/// user.
+#[test]
+fn the_formula_program_s_unit_gives_it_nothing_but_its_socket() {
+    let unit = unit!("torngat-formulas");
+    // What is not the customers' unit's, or is not there at all.
+    let own = [
+        ("PrivateNetwork", "yes"),
+        ("RestrictAddressFamilies", "AF_UNIX"),
+        ("ReadWritePaths", "-/run/torngat-formulas"),
+        // Every socket at a path is in `/run`, the name resolver's too: none is there but its own.
+        ("TemporaryFileSystem", "/run:ro"),
+        ("BindPaths", "-/run/torngat-formulas"),
+        ("ProcSubset", "pid"),
+        (
+            "SystemCallFilter",
+            "@default @basic-io @io-event @file-system @network-io @signal clone madvise prctl tgkill",
+        ),
+        (
+            "InaccessiblePaths",
+            "-/var -/etc -/efi -/boot -/dev/shm -/dev/mqueue",
+        ),
+    ];
+    for (key, want) in own.into_iter().chain([
+        ("User", "torngat-formulas"),
+        ("Group", "torngat-formulas"),
+        (
+            "ExecStart",
+            "/usr/bin/torngat-formulas /run/torngat-formulas/s",
+        ),
+        ("Restart", "always"),
+        ("RestartPreventExitStatus", "217"),
+        ("RestartSec", "200ms"),
+        ("StartLimitIntervalSec", "0"),
+        ("MemoryMax", "256M"),
+        ("MemorySwapMax", "0"),
+        ("TasksMax", "64"),
+        // `TestItsThreadsStayUnderItsLimit` of `formulas/` runs it with this.
+        ("Environment", "GOMAXPROCS=8"),
+        ("CPUWeight", "50"),
+        ("LimitNOFILE", "256"),
+        ("LimitCORE", "0"),
+        ("OOMScoreAdjust", "300"),
+    ]) {
+        assert_eq!(values(unit, key), [want], "{key}");
+    }
+    let sandbox = |unit| -> Vec<(&str, &str)> {
+        let from = settings(unit)
+            .into_iter()
+            .skip_while(|(k, _)| *k != "UMask");
+        from.filter(|(k, _)| *k != "ReadOnlyPaths" && own.iter().all(|(o, _)| o != k))
+            .collect()
+    };
+    assert!(sandbox(unit).len() > 20);
+    assert_eq!(sandbox(unit), sandbox(UNIT));
+    // Beside `TemporaryFileSystem=/run` it would be the one that systemd keeps.
+    assert!(values(unit, "ReadOnlyPaths").is_empty());
+    for (key, _) in settings(unit) {
+        let other = key.starts_with("Exec") && key != "ExecStart";
+        let widens = [
+            "BindReadOnlyPaths",
+            "SupplementaryGroups",
+            "EnvironmentFile",
+            "StateDirectory",
+        ];
+        assert!(!other && !widens.contains(&key), "{key}");
+    }
+}

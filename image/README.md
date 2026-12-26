@@ -63,6 +63,9 @@ cargo build --release -p torngatd --locked
 sudo image/build.sh --dev --torngatd target/release/torngatd --authorized-keys ~/.ssh/id_ed25519.pub
 ```
 
+The formula program ([formulas/README.md](../formulas/README.md)) is a second program of the extension: build it with
+the Go of `formulas/go.mod` and add `--formulas PATH`. Without it the extension has none, and the build says so.
+
 This is a lab image (`--dev`, with development keys it creates); a release build, without `--dev`,
 needs the release keys (see [Signing keys](#signing-keys)). It writes
 `image/out/torngat_<version>.raw` (the disk image) and `image/out/torngat-platform_<version>.raw` (the extension, also preinstalled in the image),
