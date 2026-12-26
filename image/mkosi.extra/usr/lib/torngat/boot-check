@@ -72,12 +72,11 @@ waiting_for() {
     # program (#144 S2-6), its scheduling program (S2-8) and the customers' program (#571; without
     # the services both wait for them, active), started again without a limit too. The last is
     # asked for only where the platform extension has it: this image is installed first, and
-    # torngatd of the extension before it goes on without that program. The formula program (#561)
-    # likewise, as an extension can be without it. It is active as soon as it was started, also one that
-    # fails at each start: so its socket is asked for too, which it makes once it is ready to serve.
+    # torngatd of the extension before it goes on without that program. The formula program (#561) and
+    # its second unit, for conditions (#559), likewise, as an extension can be without them.
     if grep -q '^  "member": {' /var/lib/torngat/node.json 2>/dev/null; then
-      for u in torngat-controller torngat-controller-serve torngat-controller-schedule torngat-controller-tenant torngat-formulas; do
-        [[ $u != @(torngat-controller-tenant|torngat-formulas) ]] ||
+      for u in torngat-controller torngat-controller-serve torngat-controller-schedule torngat-controller-tenant torngat-formulas torngat-formulas-conditions; do
+        [[ $u != @(torngat-controller-tenant|torngat-formulas*) ]] ||
           [ "$(systemctl show -P LoadState "$u.service")" != not-found ] || continue
         systemctl -q is-active "$u.service" && { [ "$u" != torngat-formulas ] || [ -S /run/torngat-formulas/s ]; } ||
           { echo "$u to be active"; return; }
@@ -90,7 +89,7 @@ waiting_for() {
 
 # The runs of the five simple services, which are active as soon as they started, even if they
 # fail right after: a restart of any gives another InvocationID (empty while not running). Not the
-# formula program's: a customer's formula can end it, and none may keep an image from being marked good.
+# formula program's two: a customer's formula can end them, and none may keep an image from being marked good.
 runs() {
   systemctl show -P InvocationID torngatd.service torngat-controller.service torngat-controller-serve.service \
     torngat-controller-schedule.service torngat-controller-tenant.service |
@@ -99,9 +98,9 @@ runs() {
 uptime_s() { cut -d. -f1 /proc/uptime; }
 pause() { sleep 5; }
 
-# Everything must hold for 30 seconds in a row, no service restarting. The formula program alone may be
-# between two runs at a look: that neither starts the 30 seconds nor starts them over, and the last look
-# finds it active (Q803 b).
+# Everything must hold for 30 seconds in a row, no service restarting. The formula program's two
+# units alone may be between two runs at a look: that neither starts the 30 seconds nor starts them over,
+# and the last look finds both active (Q803 b).
 healthy_for_30s() {
   local since= run= last= what now id
   while :; do
@@ -110,7 +109,7 @@ healthy_for_30s() {
     id=$(runs)
     if [ -n "$what" ]; then
       [ "$what" = "$last" ] || say "waiting for $what"
-      [ "$what" = "torngat-formulas to be active" ] || since=
+      [[ $what == torngat-formulas*" to be active" ]] || since=
     elif [ -z "$since" ] || [ "$id" != "$run" ]; then
       since=$now run=$id
     elif ((now - since >= 30)); then

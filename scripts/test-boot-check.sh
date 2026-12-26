@@ -42,10 +42,10 @@ eval "$moved"
 # FORMULAS (active, restarting: active with another run at each sample, inactive: no run;
 # TENANT=missing, FORMULAS=missing: no such unit; FORMULAS=activating: between two runs at each sample,
 # seldom: at one in five, last: at the one 30 s after the first, ended: at each but the first;
-# CTL=again: another run from 20 s on); is-failed:
-# only torngat-controller, when FAILED=yes.
-formulas_runs() {
-  case ${FORMULAS:-active} in
+# CTL=again: another run from 20 s on), and torngat-formulas-conditions as CONDITIONS, with the same
+# words; is-failed: only torngat-controller, when FAILED=yes.
+formulas_runs() { # FORMULAS or CONDITIONS
+  case $1 in
     inactive | missing | activating) return 1 ;;
     seldom) ((CLOCK % 25 != 20)) ;;
     last) ((CLOCK != 30)) ;;
@@ -61,7 +61,8 @@ systemctl() {
         torngat-controller-serve.service) [ "${SERVE:-active}" != inactive ] ;;
         torngat-controller-schedule.service) [ "${SCHEDULE:-active}" != inactive ] ;;
         torngat-controller-tenant.service) [[ ${TENANT:-active} != @(inactive|missing) ]] ;;
-        torngat-formulas.service) formulas_runs ;;
+        torngat-formulas.service) formulas_runs "${FORMULAS:-active}" ;;
+        torngat-formulas-conditions.service) formulas_runs "${CONDITIONS:-active}" ;;
         *) [ "${ACTIVE:-yes}" = yes ] ;;
       esac ;;
     "show -P")
@@ -72,6 +73,10 @@ systemctl() {
       fi
       if [ "$3 $4" = "LoadState torngat-formulas.service" ]; then
         if [ "${FORMULAS:-active}" = missing ]; then echo not-found; else echo loaded; fi
+        return
+      fi
+      if [ "$3 $4" = "LoadState torngat-formulas-conditions.service" ]; then
+        if [ "${CONDITIONS:-active}" = missing ]; then echo not-found; else echo loaded; fi
         return
       fi
       local u state
@@ -333,10 +338,31 @@ CTL=active
 FORMULAS=missing
 report 0 "$(waits)" "member, an extension without the formula program: healthy"
 FORMULAS=active
+# Its unit for conditions (#559): by the same rules, and each of the two for itself.
+CONDITIONS=inactive
+report "torngat-formulas-conditions to be active" "$(waiting_for)" "member, the unit for conditions not active: not healthy"
+report 3 "$(waits)" "member, the unit for conditions not active: never healthy"
+CONDITIONS=restarting
+report 0 "$(waits)" "member, the unit for conditions active but ended again and again by a formula: healthy"
+CONDITIONS=activating
+report 3 "$(waits)" "member, the unit for conditions started again at every sample: never healthy"
+CONDITIONS=seldom
+report 30 "$(healthy_at)" "member, the unit for conditions between two runs at one sample in five: no later than without"
+CONDITIONS=last
+report 35 "$(healthy_at)" "member, the unit for conditions between two runs at the last look: waits"
+FORMULAS=seldom CONDITIONS=last
+report 35 "$(healthy_at)" "member, each of the two between two runs at another look: waits for the last look alone"
+FORMULAS=active CONDITIONS=ended
+report 3 "$(waits)" "member, the unit for conditions active at the first sample only: never healthy"
+CONDITIONS=seldom CTL=again
+report 55 "$(healthy_at)" "member, controller program restarted while the unit for conditions was not active: 30 s anew"
+CTL=active CONDITIONS=missing
+report 0 "$(waits)" "member, an extension from before the unit for conditions: healthy"
+CONDITIONS=active
 ACTIVE=no
 report 3 "$(waits)" "member, services down: never healthy"
 # A node without a section: no program of the four runs.
-reset; touch "$T/var/lib/torngat/node.json" "$T/run/torngat/ready"; CTL=inactive SERVE=inactive SCHEDULE=inactive TENANT=inactive FORMULAS=inactive
+reset; touch "$T/var/lib/torngat/node.json" "$T/run/torngat/ready"; CTL=inactive SERVE=inactive SCHEDULE=inactive TENANT=inactive FORMULAS=inactive CONDITIONS=inactive
 report "" "$(waiting_for)" "no section, controller program inactive: healthy"
 report 0 "$(waits)" "no section, controller program inactive for 30 s: healthy"
 

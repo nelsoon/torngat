@@ -378,8 +378,31 @@ func TestTheEngineKeepsSoManyFormulas(t *testing.T) {
 
 // As many as are kept, each of the form that takes the most of those that the bounds let through.
 func TestTheLargestFormulasThatAreKeptFitInMemory(t *testing.T) {
-	e := NewEngine(views(t))
-	v := e.Views["limit/instance/1"]
+	keptFit(t, views(t)["limit/instance/1"], strings.Repeat("resource.spec.disks.exists(d,d.volume=='a')||", 13)+"%04d==1")
+}
+
+// The same of conditions, which are kept by a program of their own.
+func TestTheLargestConditionsThatAreKeptFitInMemory(t *testing.T) {
+	var keys, values []string
+	for i := range 160 {
+		keys = append(keys, fmt.Sprintf("'%c%c'in resource.tags", 'a'+i/26, 'a'+i%26))
+		values = append(values, fmt.Sprintf("'%c%c'", 'a'+i/26, 'a'+i%26))
+	}
+	for name, text := range map[string]string{
+		"times":  strings.Repeat("request.time!=timestamp('2027-03-01T05:30:00.123456788+05:30')&&", 15),
+		"tags":   strings.Repeat("resource.tags.a!='c'&&", 42),
+		"keys":   strings.Join(keys[:38], "||") + "||",
+		"values": "resource.tags.a in[" + strings.Join(values, ",") + "]||",
+	} {
+		t.Run(name, func(t *testing.T) { keptFit(t, conditions(t), text+"%04d==1") })
+	}
+}
+
+// keptFit keeps as many formulas on v as are kept, each with its number in `format` and as long as one
+// can be, and looks at what they take.
+func keptFit(t *testing.T, v *View, format string) {
+	t.Helper()
+	e := NewEngine(nil)
 	heap := func() int {
 		runtime.GC()
 		var m runtime.MemStats
@@ -388,7 +411,7 @@ func TestTheLargestFormulasThatAreKeptFitInMemory(t *testing.T) {
 	}
 	before := heap()
 	for i := range maxKept {
-		text := strings.Repeat("resource.spec.disks.exists(d,d.volume=='a')||", 13) + fmt.Sprintf("%04d==1", i)
+		text := fmt.Sprintf(format, i)
 		text += strings.Repeat(" ", MaxBytes-len(text))
 		if _, f := e.get(v, text); f != nil {
 			t.Fatalf("%+v", f)

@@ -5,7 +5,7 @@
 #
 #   sysext/build.sh --torngatd PATH [--formulas PATH] --version V --key KEY --cert CERT [--out DIR]
 #
-# Without --formulas the extension has neither the formula program nor its unit, and says so here: a
+# Without --formulas the extension has neither the formula program nor its two units, and says so here: a
 # node with it runs as before.
 #
 # Output: DIR/torngat-platform_V.raw, an erofs image with dm-verity whose root hash is signed with
@@ -46,8 +46,8 @@ if [ -n "$formulas" ]; then
   (cd "$here/../../formulas/vendor" && find . -type f \( -name LICENSE -o -name NOTICE -o -name PATENTS \) \
     -exec cp --parents -t "$tree/usr/share/doc/torngat-formulas" {} +)
 else
-  rm "$tree/usr/lib/systemd/system/torngat-formulas.service"
-  echo "sysext/build.sh: WITHOUT the formula program (no --formulas): no custom limit can be checked on a node with this extension" >&2
+  rm "$tree"/usr/lib/systemd/system/torngat-formulas{,-conditions}.service
+  echo "sysext/build.sh: WITHOUT the formula program (no --formulas): no custom limit and no condition can be checked on a node with this extension" >&2
 fi
 mkdir -p "$tree/usr/lib/extension-release.d"
 # Built against Debian 13's libraries: only merge on a Debian 13 host.

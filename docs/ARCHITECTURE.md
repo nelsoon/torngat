@@ -935,8 +935,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   (`has(resource.tags.env)`, `'env' in resource.tags`, `==`, `!=` and `in ['a', 'b']`; `resource.tags['cost-center']` for a
   key with a hyphen), and the check answers which keys and values those are. A time is compared with another, or with one
   that is written (`timestamp('2027-03-01T00:00:00Z')`); there are no durations. The API gives the time: the program never
-  reads a clock for it. In the client that is `Formulas::for_conditions`, `check_conditions` (32 formulas at most, as its answer repeats the values) and `evaluate_conditions`. No
-  unit starts it for conditions yet, and nothing asks it.
+  reads a clock for it. In the client that is `Formulas::for_conditions`, `check_conditions` (32 formulas at most, as its answer repeats the values) and `evaluate_conditions`. It
+  has a unit of its own on a node ([the formula program](#the-formula-program)); nothing asks it yet.
 
   `GET /v1/roles` and `GET /v1/roles/{role}` (`crates/apiserver/src/roles.rs`) answer the predefined roles from
   the catalogue, the same for every caller; nothing is read.
@@ -2569,8 +2569,16 @@ by passes only, so it is the scheduling program's alone (the spec had it shared)
 
 `torngat-formulas` (`formulas/`, #561), unit `torngat-formulas.service`, user `torngat-formulas`, no directory but its
 socket's. It parses what customers write, so it has nothing: no key, no store, no network, no file of the node.
+This unit serves the custom limits. A second one, `torngat-formulas-conditions.service`, serves the conditions of access
+(#559) with the same program.
 
-- *Its socket* is `/run/torngat-formulas/s`. A root step of the controller program's unit makes the directory
+- *Two units*, so that formulas in custom limits neither hold up nor end the answers that access rests on. Beside a
+  program of limits that was kept busy, a condition took 13 ms in the same process and 0.3 ms in one of its own. Each has
+  its own user, socket, memory, four requests at once and 2,048 kept formulas, and each refuses the other's view. The second unit is
+  the first line by line, but for its name, user and directory (`torngat-formulas-conditions` for all three) and the word
+  `conditions` after its socket; a test compares them. What follows holds for both.
+
+- *Its socket* is `/run/torngat-formulas/s` (`/run/torngat-formulas-conditions/s`). A root step of the controller program's unit makes the directory
   (`torngat-formulas`, group `torngat-tenant`, 2750): one in its own unit would fail again and again on a host image
   without this user. The program binds nothing in a directory with another owner or mode, or in a link. Only the
   customers' program's user can reach it.
@@ -2582,14 +2590,13 @@ socket's. It parses what customers write, so it has nothing: no key, no store, n
 - *Its limits*: 256 MiB of memory from the kernel, no swap, 64 tasks, a `CPUWeight=` of 50, and killed as early as the
   customers' program when memory is short. `GOMAXPROCS=8` is in the unit: Go starts threads by the number of
   processors before the program's first line, so a number that the program set would come too late.
-- *The boot check* asks that it is active on a member, where the extension has it. Its restarts do not count, unlike those
+- *The boot check* asks that both are active on a member, where the extension has them. Its restarts do not count, unlike those
   of the four programs: a customer's formula can end it, and none may keep a good image from being marked good.
-  A look between two runs does not start the 30 seconds over, but the last look must find it active. Its socket must be
-  there too: a program that ends at each start is active for its unit, and makes none.
+  A look between two runs does not start the 30 seconds over, but the last look must find both active.
 - *An extension without it*: `image/build.sh --formulas PATH` puts it there with the licences of its modules, and the
-  build takes a static program only. Without the option there is neither program nor unit, and the build says so. A
+  build takes a static program only. Without the option there is neither program nor units, and the build says so. A
   release always has it: its workflow builds the program in a job of its own and stops without it (docs/RELEASING.md).
-- *What looks at it*: `image/test/formulas-unit.sh` runs it under its unit as root, in CI (workflow `formulas`), and
+- *What looks at it*: `image/test/formulas-unit.sh` runs it under each unit as root, in CI (workflow `formulas`), and for conditions prints how long the largest requests take;
   `image/test/hardening.sh` looks at it on a node.
 
 #### The customers' program
