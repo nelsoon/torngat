@@ -1226,6 +1226,40 @@ async fn an_organization_is_set_up_and_recovered() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The code goes to a new file of its owner alone and nowhere else, and a recovery is confirmed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_code_for_the_emergency_account_goes_to_a_file() {
+    let e = Env::new().await;
+    e.ok(&["org", "create", "acme"]).await;
+    let state = async || e.ok(&["org", "emergency", "acme"]).await.json()["state"].clone();
+    assert_eq!(state().await, "none");
+    let dir = tempfile::TempDir::new().unwrap();
+    let out = dir.path().join("code");
+    let file = out.to_str().unwrap();
+    let new = ["org", "emergency-code", "acme", "--out", file];
+    let o = e.ok(&new).await;
+    let code = std::fs::read_to_string(&out).unwrap();
+    assert!(code.starts_with("torngate1."), "{code}");
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = std::fs::metadata(&out).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600);
+    assert!(!format!("{}{}", o.stdout, o.stderr).contains(code.trim()));
+    // The file stays as it is.
+    assert_eq!(e.run(&new).await.code, 1);
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), code);
+
+    let out = dir.path().join("recovery");
+    let recover = ["org", "emergency-code", "acme", "--recover", "--out"];
+    let recover = [&recover[..], &[out.to_str().unwrap()]].concat();
+    let o = e.run(&recover).await;
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    assert!(o.stderr.contains("--confirm acme"), "{}", o.stderr);
+    let o = e.run(&[&recover[..], &["--confirm=acme"]].concat()).await;
+    assert!(o.stderr.contains("no emergency account"), "{}", o.stderr);
+    assert!(!out.exists(), "no code, no file");
+    e.store.shutdown().await.unwrap();
+}
+
 /// Roles are given, listed and taken back on an organization and on a project; what is wrong on the
 /// command line is not sent.
 #[tokio::test(flavor = "multi_thread")]

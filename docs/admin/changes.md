@@ -130,6 +130,15 @@ What else changes:
   key and writes a warning with `event=operator_recovery` in the log: a good line to be alerted on.
 - `torngat provider disable` warns when the organization has no administrator left, or one.
 
+## An organization can have an emergency account
+
+- `torngat org emergency-code` makes the code with which somebody of an empty organization enrols a passkey, and
+  `torngat org emergency` shows the account: see [its emergency account](organizations.md#its-emergency-account). The pages that use
+  a code come with the web interface, later.
+- With `--recover` it ends every passkey of the account at once, takes an administrator's key, and writes a warning with
+  `event=operator_recovery` in the log.
+- **Before the first code, be sure of the name in `--sign-in-origin`**: the passkeys are bound to it for ever.
+
 ## The permissions on identity providers have other names (breaking)
 
 `iam.providers.list`, `get`, `create`, `update` and `delete` are now `iam.identityProviders.list`, `get`, `create`,

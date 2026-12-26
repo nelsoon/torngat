@@ -323,6 +323,25 @@ pub(crate) async fn renewal_token(
     out: &std::path::Path,
     ttl_seconds: Option<u64>,
 ) -> Result<(), String> {
+    let path = format!("{}:renewalToken", NODE.item_path(None, name)?);
+    let expire_time = made_secret(c, &path, "token", out, ttl_seconds).await?;
+    println!(
+        "Renewal token for {name} written to the file given to --out (single use, expires \
+         {expire_time})."
+    );
+    println!("Copy it to {name} for root only, then run there: torngatd renew --token-file <file>");
+    Ok(())
+}
+
+/// Has the API make a one-time secret at `path`, and writes the text it answers in `field` to the new
+/// file `out`, which only its owner reads. When it ends.
+pub(crate) async fn made_secret(
+    c: &Client,
+    path: &str,
+    field: &str,
+    out: &std::path::Path,
+    ttl_seconds: Option<u64>,
+) -> Result<String, String> {
     use std::os::unix::fs::OpenOptionsExt;
     // A path the user gave is never printed: named by its option.
     let fail = |e: std::io::Error| format!("cannot write the file given to --out: {e}");
@@ -336,30 +355,23 @@ pub(crate) async fn renewal_token(
         Some(t) => json!({ "ttl_seconds": t }),
         None => json!({}),
     };
-    let path = format!("{}:renewalToken", NODE.item_path(None, name)?);
     let made = async {
         let answer = parse(
-            &c.request("POST", &path, Some(body.to_string().into_bytes()))
+            &c.request("POST", path, Some(body.to_string().into_bytes()))
                 .await?,
         )?;
-        let token = answer["token"]
+        let secret = answer[field]
             .as_str()
-            .ok_or("the answer holds no token")?;
-        file.write_all(format!("{token}\n").as_bytes())
+            .ok_or_else(|| format!("the answer holds no {field}"))?;
+        file.write_all(format!("{secret}\n").as_bytes())
             .and_then(|()| file.sync_all())
             .map_err(fail)?;
         Ok::<_, String>(answer["expire_time"].as_str().unwrap_or("?").to_owned())
     }
     .await;
-    let expire_time = made.inspect_err(|_| {
+    made.inspect_err(|_| {
         let _ = std::fs::remove_file(out);
-    })?;
-    println!(
-        "Renewal token for {name} written to the file given to --out (single use, expires \
-         {expire_time})."
-    );
-    println!("Copy it to {name} for root only, then run there: torngatd renew --token-file <file>");
-    Ok(())
+    })
 }
 
 #[cfg(test)]
