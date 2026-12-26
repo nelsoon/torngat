@@ -455,6 +455,9 @@ pub async fn gate(
                 drain(req.into_body());
                 return Err(e);
             }
+            if admitted.route.is_some_and(is_logged) {
+                log_let_through(&caller, req.method(), req.uri().path());
+            }
             req.extensions_mut().insert(caller.principal);
             req.extensions_mut().insert(gate.only);
             if held.is_none() {
@@ -486,6 +489,36 @@ pub async fn gate(
             Err(ApiError::NoLeader)
         }
     }
+}
+
+/// Whether the log says of each request to `route` who made it: one that may change something, or that
+/// opens a console.
+fn is_logged(route: &routes::Route) -> bool {
+    route.verb != routes::Verb::Get || route.path.ends_with("/console")
+}
+
+/// Says in the log, once for a request, that it goes to its handler, and by whom: an administrator
+/// key's name, a service account with its uid and its key's name, or a person with the id of their
+/// session. Not that it changed anything: the handler may still refuse it.
+fn log_let_through(caller: &Caller, method: &Method, path: &str) {
+    let session = caller.session.as_ref().map(|open| &open.id);
+    let (account_uid, key) = account_of(&caller.principal);
+    tracing::info!(caller = %caller.principal.name(), account_uid, key, session, %method,
+        path = %path_for_the_log(path), "a request was allowed");
+}
+
+/// Longer than any name in a path, or a key's fingerprint, with a custom method after it.
+const MAX_SEGMENT: usize = 96;
+
+/// `path` with `?` for each part that is not written as a name: the caller chose the text, which can
+/// be long, meant to look like another line, or a token put there by mistake (each has a `.`).
+fn path_for_the_log(path: &str) -> String {
+    let named = |c: u8| c.is_ascii_alphanumeric() || b"-_:".contains(&c);
+    let shown = |part: &str| part.len() <= MAX_SEGMENT && part.bytes().all(named);
+    let parts = path
+        .split('/')
+        .map(|part| if shown(part) { part } else { "?" });
+    parts.collect::<Vec<_>>().join("/")
 }
 
 /// What a request comes with to say who calls.

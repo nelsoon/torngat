@@ -718,6 +718,10 @@ async fn the_log_has_an_account_s_uid_and_the_name_of_its_key() {
     let name = "serviceAccount:orgs/acme/serviceAccounts/app";
     for (what, fields) in [
         ("allowed", format!("account_uid={uid} key=\"ci\"")),
+        (
+            "a request was allowed",
+            format!("account_uid={uid} key=\"ci\" method=PATCH path={PROVIDER}"),
+        ),
         ("changed", format!("by_account={uid} by_key=\"ci\"")),
     ] {
         let line = by_app.iter().find(|l| l.contains(what) && l.contains(name));

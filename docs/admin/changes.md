@@ -562,6 +562,19 @@ of its reads, lists, creates and changes:
 - Under a [freeze](organizations.md#freeze-a-customer), a key can still be removed, and nothing else of an account changed.
 - One that cannot be read is in the list with `unreadable`. None of its keys works; delete it and make it again.
 
+## The log says who asked for each change
+
+- Each request that may change something, and each that opens a console, now has one line in the log: `a request was
+  allowed`, with `caller=`, `method=` and `path=`. For a person who signed in it has the id of their session
+  (`session=`), for a service account its uid and the name of its key (`account_uid=`, `key=`).
+- **It says that the request was allowed, not that it changed anything**: the request can still have failed, for example
+  because the object was not there.
+- Read them on the controller that led at the time: `journalctl -u torngat-controller-tenant` for customers' requests,
+  `journalctl -u torngat-controller-serve` for operators'.
+- The log grows by one line of about 300 bytes for each such request. One that only reads adds none. An image
+  that is uploaded adds one line for each of its parts, 10,000 at most.
+- A `?` in `path=` stands for text that is not a name.
+
 ## The log names the administrator key that changed a node
 
 - These log lines of the API say which administrator key made the change, `by_name=`, the key's name in

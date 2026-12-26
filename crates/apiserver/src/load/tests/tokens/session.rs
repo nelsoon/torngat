@@ -310,6 +310,74 @@ async fn a_session_s_secret_is_not_in_the_log_of_its_use() {
     s.end().await;
 }
 
+/// The log, at its normal level, has one line for a request that may change something and was let through,
+/// however often it was decided: who, by which session or key, and what was asked. One that reads has
+/// none, nor one that was refused. What is not written as a name in the path is not repeated.
+#[tokio::test]
+async fn the_log_says_once_who_made_a_request_that_may_change_something() {
+    let s = SignedIn::new().await;
+    s.e.grant(&org(), "admin", "ann").await;
+    let (ann, bob) = (s.signed("ann").await, s.signed("bob").await);
+    let id = SessionToken::parse(&ann).unwrap().id().id().to_owned();
+    let give = super::super::grants::give("viewer", "user", "bob");
+    let by_ann = "caller=user:orgs/acme/idp/\"ann\"";
+    let by_session =
+        |method: &str, path: &str| format!("{by_ann} session=\"{id}\" method={method} path={path}");
+    let n1 = format!("{NETWORKS}/n1");
+    let odd = format!("{NETWORKS}/n1%0Aa%20request");
+    let (long, secret) = (
+        format!("{NETWORKS}/{}", "a".repeat(97)),
+        format!("{NETWORKS}/{bob}"),
+    );
+    let hidden = by_session("DELETE", &format!("{NETWORKS}/?"));
+    let given = by_session("POST", super::super::grants::WEB);
+    for (method, uri, text, body, status, want) in [
+        ("GET", NETWORKS, &ann, json!(null), 200, None),
+        ("GET", CURRENT, &ann, json!(null), 200, None),
+        ("DELETE", &n1, &bob, json!({}), 403, None),
+        (
+            "POST",
+            super::super::grants::WEB,
+            &ann,
+            give,
+            200,
+            Some(given),
+        ),
+        (
+            "DELETE",
+            &n1,
+            &ann,
+            json!({}),
+            404,
+            Some(by_session("DELETE", &n1)),
+        ),
+        ("DELETE", &odd, &ann, json!({}), 400, Some(hidden.clone())),
+        ("DELETE", &long, &ann, json!({}), 400, Some(hidden.clone())),
+        ("DELETE", &secret, &ann, json!({}), 400, Some(hidden)),
+        (
+            "DELETE",
+            CURRENT,
+            &ann,
+            json!(null),
+            200,
+            Some(by_session("DELETE", CURRENT)),
+        ),
+    ] {
+        let (_set, lines) = crate::places::tests::logged("a request was allowed");
+        let (got, _, v) = s.send(request(method, uri, text, body)).await;
+        assert_eq!(got, status, "{method} {uri}: {v}");
+        let lines = lines();
+        assert_eq!(lines.len(), usize::from(want.is_some()), "{lines:?}");
+        assert!(want.is_none_or(|w| lines[0].ends_with(&w)), "{lines:?}");
+    }
+    let (_set, lines) = crate::places::tests::logged("a request was allowed");
+    let labels = json!({"labels": {"by": "key"}});
+    s.e.done("PATCH", PROVIDER, labels).await;
+    let by_key = format!("caller=test method=PATCH path={PROVIDER}");
+    assert!(lines()[0].ends_with(&by_key), "{:?}", lines());
+    s.end().await;
+}
+
 /// The caller's own session as it is shown, without anything secret; a key has none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_session_is_shown_to_its_holder_alone() {
