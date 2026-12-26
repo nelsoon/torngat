@@ -34,8 +34,10 @@ PY
 for j in approvals-reset test-integrity risk-gate; do block "$j" >"$tmp/$j.sh"; done
 
 # A stub gh: labels from $tmp/labels (one per line), label events from $tmp/events ("label actor",
-# oldest first), DELETE calls logged to $tmp/deleted.
+# oldest first), the branch that the PR is on from $tmp/below (no file: the call fails), DELETE calls
+# logged to $tmp/deleted.
 mkdir -p "$tmp/bin"
+echo main >"$tmp/below"
 cat >"$tmp/bin/gh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -47,6 +49,7 @@ case $args in
   *"/events?per_page=100"*)
     l=$(sed -n 's/.*\.label\.name == "\([^"]*\)".*/\1/p' <<<"$args")
     awk -v l="$l" '$1 == l { print $2 }' "$STUB/events" ;;
+  "api repos/o/r/pulls/1 --jq .base.ref") cat "$STUB/below" ;;
   *) echo "stub gh: unexpected call: $args" >&2; exit 3 ;;
 esac
 SH
@@ -186,6 +189,58 @@ done
 pr "rename out of keys" 'mkdir -p crates/moved && git mv crates/keys/src/lib.rs crates/moved/lib.rs'
 check "risk-gate: a file moved out of crates/keys" fail "$(gate risk-gate risk:low "")"
 
+# --- A stack: what comes from the PR below is said, and changes no result -----------------------
+# stacked NAME BELOW OWN: a PR with OWN on the branch `below`, itself a PR from main with BELOW.
+stacked() {
+  pr "$1, below" "$2"
+  g update-ref refs/remotes/origin/below HEAD
+  (cd "$repo" && eval "$3")
+  g add -A && g commit -qm "$1" --allow-empty
+}
+# said JOB [LABELS EVENTS]: the job's result, and what it says of the PR's own changes.
+said() {
+  local got; got=$(gate "$1" "${2:-risk:low}" "${3:-}")
+  grep -q "own changes pass" "$tmp/out" && got+=" own-pass"
+  grep -q "own changes fail" "$tmp/out" && got+=" own-fail"
+  grep -q "own changes touch: none of these$" "$tmp/out" && got+=" own-none"
+  grep -q "own changes touch: CLAUDE.md$" "$tmp/out" && got+=" own-some"
+  echo "$got"
+}
+weaken='printf "#[ignore]\n" >>crates/x/src/lib.rs' high='echo b >>CLAUDE.md' plain='echo b >>docs/x.md'
+echo below >"$tmp/below"
+stacked "weakened below" "$weaken" "$plain"
+check "stack: weakened below, clean itself: fails, and says so" "fail own-pass" "$(said test-integrity)"
+check "stack: weakened below, the owner approved" pass \
+  "$(said test-integrity tests-change-approved "tests-change-approved owner")"
+check "stack: weakened below, approval by someone else" "fail own-pass" \
+  "$(said test-integrity tests-change-approved "tests-change-approved claude[bot]")"
+echo main >"$tmp/below"
+check "stack: not in one, nothing is said of it" fail "$(said test-integrity)"
+echo gone >"$tmp/below"
+check "stack: no branch of the PR below" fail "$(said test-integrity)"
+rm "$tmp/below"
+check "stack: the PR below cannot be read" fail "$(said test-integrity)"
+echo below >"$tmp/below"
+stacked "weakened itself" "$plain" "$weaken"
+check "stack: weakened itself" "fail own-fail" "$(said test-integrity)"
+stacked "weakened in both" "$weaken" "$weaken"
+check "stack: weakened in both" "fail own-fail" "$(said test-integrity)"
+stacked "clean" "$plain" "$plain"
+check "stack: clean in both" pass "$(said test-integrity)"
+check "stack: clean in both, tests-weakened" fail "$(said test-integrity tests-weakened "tests-weakened claude[bot]")"
+check "stack: ordinary paths in both" pass "$(said risk-gate)"
+check "stack: ordinary paths in both, risk:high" fail "$(said risk-gate risk:high)"
+stacked "high below" "$high" "$plain"
+check "stack: a High path below only: fails, and says so" "fail own-none" "$(said risk-gate)"
+echo gone >"$tmp/below"
+check "stack: a High path, no branch of the PR below" fail "$(said risk-gate)"
+rm "$tmp/below"
+check "stack: a High path, the PR below cannot be read" fail "$(said risk-gate)"
+echo below >"$tmp/below"
+stacked "high itself" "$plain" "$high"
+check "stack: a High path of its own" "fail own-some" "$(said risk-gate)"
+echo main >"$tmp/below"
+
 # --- claude-review.yml: the risk job fails without exactly one risk label ------------------------
 wf=.github/workflows/claude-review.yml block risk-review >"$tmp/risk-label.sh"
 check "risk label check: no label" fail "$(gate risk-label "" "")"
@@ -216,8 +271,12 @@ ok("test-integrity.yml: workflow permissions are contents: read", w["permissions
 j = w["jobs"]
 reset = j["approvals-reset"]
 ok("approvals-reset: only pull-requests: write", reset["permissions"] == {"pull-requests": "write"})
-ok("approvals-reset: runs on synchronize, first attempt only",
-   reset["if"] == "github.event.action == 'synchronize' && github.run_attempt == 1")
+ok("approvals-reset: runs on synchronize and on a changed base, not on another edit, first attempt only",
+   reset["if"] == "(github.event.action == 'synchronize' || github.event.changes.base.ref.from != '')"
+                  " && github.run_attempt == 1")
+# PyYAML reads the key `on` as true.
+ok("test-integrity.yml: a changed base starts a run",
+   w[True] == {"pull_request": {"types": ["opened", "synchronize", "reopened", "labeled", "unlabeled", "edited"]}})
 for name in ("test-integrity", "risk-gate"):
     env = next(s["env"] for s in j[name]["steps"] if "run" in s)
     ok(f"{name}: gets the result of approvals-reset", env.get("RESET") == "${{ needs.approvals-reset.result }}")
