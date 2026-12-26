@@ -318,18 +318,23 @@ fn administrators(bindings: &[Value]) -> Option<usize> {
 
 /// Says when an organization can lose its last administrator with one sign-in. Never a refusal, and
 /// nothing is said to who may not list its roles.
-async fn warn_of_few(c: &Client, on: &On, roles: &str) {
-    if on.org.is_none() {
+pub(crate) async fn warn_of_few(c: &Client, org: &Name) {
+    let Ok(bindings) = list_all(c, &format!("/v1/orgs/{org}/roleBindings")).await else {
         return;
+    };
+    match administrators(&bindings) {
+        Some(0) => warn("no administrator who signs in: only"),
+        Some(1) => warn_of_one(),
+        _ => {}
     }
-    let Ok(bindings) = list_all(c, roles).await else {
-        return;
-    };
-    let has = match administrators(&bindings) {
-        Some(0) => "no administrator who signs in: only",
-        Some(1) => "one administrator; if that sign-in is lost, only",
-        _ => return,
-    };
+}
+
+/// [`warn_of_few`] where it is known that there is one.
+pub(crate) fn warn_of_one() {
+    warn("one administrator; if that sign-in is lost, only");
+}
+
+fn warn(has: &str) {
     eprintln!("warning: this organization has {has} the platform's operator can restore access");
 }
 
@@ -443,7 +448,9 @@ pub(crate) async fn access(c: &Client, cli: &Cli, cmd: &AccessCmd) -> Result<(),
             }
             let body = body.to_string().into_bytes();
             answer(&c.request("POST", &roles, Some(body)).await?);
-            warn_of_few(c, on, &roles).await;
+            if let Some(org) = &on.org {
+                warn_of_few(c, org).await;
+            }
             Ok(())
         }
         AccessCmd::Revoke { id, on } => {
@@ -453,7 +460,9 @@ pub(crate) async fn access(c: &Client, cli: &Cli, cmd: &AccessCmd) -> Result<(),
                 say_of_variable("deleting", &path);
             }
             answer(&c.request("DELETE", &path, None).await?);
-            warn_of_few(c, on, &roles).await;
+            if let Some(org) = &on.org {
+                warn_of_few(c, org).await;
+            }
             Ok(())
         }
     }

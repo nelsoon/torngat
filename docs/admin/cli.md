@@ -504,6 +504,8 @@ torngat org create acme --display-name "Acme Inc." [--description TEXT] [--reque
 torngat org list
 torngat org show acme
 torngat org update acme --display-name "Acme Group" [--description TEXT] [--web-session SECONDS|unset]
+torngat org setup acme --admin user:corp/00u1ab2cd --issuer URL --client-id ID [--confirm acme]
+torngat org recover acme --admin user:corp/00u1ab2cd [--issuer URL --client-id ID] [--confirm corp]
 torngat org delete acme [--confirm acme]
 torngat org constraints show acme
 torngat org constraints set acme [--max-vcpus N] [--max-memory-mib N] [--max-volume-gib N]
@@ -523,6 +525,12 @@ torngat project delete acme/web [--uid UID]
   name now; give it in a script that may send the delete again.
 - `org delete` asks you to type the organization's name before it sends anything, because that name can never be used
   again. `--confirm <name>` gives the same name; without a terminal it is needed. With another name nothing is sent.
+- `org setup` records the first identity provider of an empty organization and makes one person of it
+  [its administrator](organizations.md#its-first-administrator). It takes the options of `provider create` too. It shows what
+  it will record, and asks for the organization's name at a terminal only.
+- `org recover` makes one person administrator of an organization
+  [that nobody administers any more](organizations.md#when-nobody-administers-it-any-more), with an administrator's key only. For
+  a provider that is disabled it asks for the provider's name, or takes it from `--confirm`, and enables it.
 - `--request-id` takes a UUID that you make: the same command sent again with it makes nothing twice, and prints the
   organization the first one made. With another name or other texts, the same id is refused.
 - `update` changes the texts given and keeps the other. An empty text (`--description ""`) clears it.

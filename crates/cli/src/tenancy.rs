@@ -1,16 +1,20 @@
 use std::fmt::Write as _;
+use std::io::IsTerminal as _;
 
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use torngat_api::Name;
+use torngat_api::iam::{Identity, Principal};
 
 use crate::Cli;
+use crate::access::{parse_principal, warn_of_few, warn_of_one};
 use crate::common::{
     NameArg, answer, org_and_project, parse, parse_name, patch_spec, print_json, show_list,
 };
 use crate::http::Client;
 use crate::members::confirm;
 use crate::output;
+use crate::provider::{MayBeNew, NewProvider, collection};
 
 const ORGS_PATH: &str = "/v1/platform/organizations";
 
@@ -210,6 +214,33 @@ pub(crate) enum OrgCmd {
         #[arg(long, value_name = "SECONDS", value_parser = parse_web_session)]
         web_session: Option<Value>,
     },
+    /// Record the first identity provider of an organization in which there is nothing yet, and make
+    /// one person of it the organization's administrator. Shows both and, at a terminal, asks: a wrong
+    /// address or person is put right with an administrator's key alone. Sent again, it changes nothing
+    Setup {
+        #[arg(value_parser = parse_name)]
+        name: Name,
+        #[command(flatten)]
+        admin: Administrator,
+        #[command(flatten)]
+        new: NewProvider,
+        /// Confirm at a terminal too: the organization's name again
+        #[arg(long, value_parser = parse_name)]
+        confirm: Option<Name>,
+    },
+    /// Make one person administrator of an organization that nobody administers any more, whatever is
+    /// in it: with an administrator's key only. Be sure who asks you for it
+    Recover {
+        #[arg(value_parser = parse_name)]
+        name: Name,
+        #[command(flatten)]
+        admin: Administrator,
+        #[command(flatten)]
+        new: MayBeNew,
+        /// Enable the provider if it is disabled, without a terminal: the provider's name again
+        #[arg(long, value_parser = parse_name)]
+        confirm: Option<Name>,
+    },
     /// Limits on what may be made in all the projects of an organization
     #[command(subcommand)]
     Constraints(ConstraintsCmd),
@@ -222,6 +253,91 @@ pub(crate) enum OrgCmd {
         #[arg(long, value_parser = parse_name)]
         confirm: Option<Name>,
     },
+}
+
+/// Who administers an organization, and with which of its providers they sign in.
+#[derive(Args, Debug)]
+pub(crate) struct Administrator {
+    /// The person: `user:PROVIDER/ID`, with the name of the organization's identity provider and the
+    /// identifier that its tokens name them by: the value of `sub`, or of `oid` for Microsoft Entra
+    /// ID. Not an e-mail address, and not a group
+    #[arg(long = "admin", value_name = "WHO", value_parser = parse_user)]
+    user: Identity,
+}
+
+fn parse_user(s: &str) -> Result<Identity, &'static str> {
+    match parse_principal(s) {
+        Ok(Principal::User(who)) => Ok(who),
+        _ => Err("user:PROVIDER/ID: the first administrator is a person"),
+    }
+}
+
+impl Administrator {
+    fn body(&self) -> Value {
+        json!({"user": self.user})
+    }
+}
+
+/// `:setup` with `body`, once it was shown and, at a terminal, confirmed.
+async fn set_up(
+    c: &Client,
+    name: &Name,
+    body: Value,
+    confirmed: Option<&Name>,
+) -> Result<(), String> {
+    // A certificate is long, and the file it came from was named on the command line.
+    let mut shown = body.clone();
+    if let Some(ca) = shown["identity_provider"].get_mut("ca") {
+        *ca = json!("(the certificate given)");
+    }
+    eprintln!("This is recorded for the organization {name}, and its user made its administrator:");
+    eprintln!("{shown:#}");
+    if confirmed.is_some() || std::io::stdin().is_terminal() {
+        confirm(("organization", name), confirmed)?;
+    }
+    let path = format!("{ORGS_PATH}/{name}:setup");
+    answer(
+        &c.request("POST", &path, Some(body.to_string().into()))
+            .await?,
+    );
+    // Nobody else is one yet, and an operator may not list the organization's roles.
+    warn_of_one();
+    Ok(())
+}
+
+/// `:recover` with `body`. A provider that is disabled is enabled as it was read, once that is
+/// confirmed: whoever stopped it may have had a reason.
+async fn recover(
+    c: &Client,
+    name: &Name,
+    provider: &Name,
+    mut body: Value,
+    confirmed: Option<&Name>,
+) -> Result<(), String> {
+    let one = format!("{}/{provider}", collection(name));
+    match c.request("GET", &one, None).await {
+        Ok(read) => {
+            let read = parse(&read)?;
+            if read["spec"]["disabled"] == true {
+                eprintln!(
+                    "The provider {provider} is disabled: it is enabled, and everybody who has a \
+                     role by it can sign in again."
+                );
+                confirm(("provider", provider), confirmed)?;
+                body["identity_provider_etag"] = read["metadata"]["etag"].clone();
+            }
+        }
+        // Not there, or not readable: the API says what to do.
+        Err(e) if !e.is_unknown() && e.status < 500 => {}
+        Err(e) => return Err(e.into()),
+    }
+    let path = format!("{ORGS_PATH}/{name}:recover");
+    answer(
+        &c.request("POST", &path, Some(body.to_string().into()))
+            .await?,
+    );
+    warn_of_few(c, name).await;
+    Ok(())
 }
 
 /// `ORG/PROJECT`.
@@ -316,6 +432,28 @@ pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), Strin
             let mut spec = texts.spec();
             spec["web_session_seconds"] = lasts.clone();
             patch_spec(c, &path, spec).await.map(drop)
+        }
+        OrgCmd::Setup {
+            name,
+            admin,
+            new,
+            confirm: confirmed,
+        } => {
+            let mut body = admin.body();
+            body["identity_provider"] = new.spec()?;
+            set_up(c, name, body, confirmed.as_ref()).await
+        }
+        OrgCmd::Recover {
+            name,
+            admin,
+            new,
+            confirm: confirmed,
+        } => {
+            let mut body = admin.body();
+            if let Some(new) = new.spec()? {
+                body["identity_provider"] = new;
+            }
+            recover(c, name, &admin.user.provider, body, confirmed.as_ref()).await
         }
         OrgCmd::Constraints(cmd) => {
             let path = |name: &Name| format!("/v1/orgs/{name}/constraints");

@@ -8,8 +8,8 @@ from a program such as a billing system.
 
 - **There are no folders** to group projects in. Every project is directly under its organization.
 - **There are no accounts for tenants here.** Their people sign in with the organization's own
-  [identity provider](identity-providers.md) and need a [role](cli.md#roles-and-access). You record the provider and give the
-  first role, with an administrator's key.
+  [identity provider](identity-providers.md) and need a [role](cli.md#roles-and-access). You [set up both for the first
+  of them](#its-first-administrator).
 
 ## Names
 
@@ -52,6 +52,67 @@ torngat project update acme/web --description "public site"
 ```
 
 `status.phase` is `active`, or `deleting` while the object is being deleted.
+
+## Its first administrator
+
+A new organization has nobody in it. Record the identity provider of its people and make one of them its administrator,
+in one step:
+
+```sh
+torngat org setup acme --admin user:corp/00u1ab2cd --issuer https://login.example.com/realms/acme \
+  --client-id torngat-acme
+```
+
+- `--admin user:PROVIDER/ID` says who: the name that the provider gets in the organization (`corp`), and the person as its
+  tokens name them, the value of `sub`, or of `oid` with `--subject-claim oid`. That is not an e-mail address. It is a person,
+  never a group.
+- The other options are those of [`torngat provider create`](identity-providers.md#record-it), and the provider needs
+  [the same](identity-providers.md#before-you-record-one).
+- The command shows what it will record and, at a terminal, asks for the organization's name. **Read it: a wrong issuer,
+  client id or person makes an organization that nobody can sign in to.** You cannot set it up again; put it right
+  [with an administrator's key](#when-nobody-administers-it-any-more).
+- Only an **empty** organization is set up: without an identity provider, a role given on it, a project or an emergency account,
+  damaged ones too. The same command sent again changes nothing. It is refused while the organization is
+  [frozen](#freeze-a-customer).
+
+After that the administrator does the rest. Tell them to give the role `admin` to a second person: if the only one can no
+longer sign in, you alone can restore access.
+
+## When nobody administers it any more
+
+The only administrator left, the provider was shut down, or the first setup was wrong. With an **administrator's key**,
+you make somebody administrator, whatever is in the organization:
+
+```sh
+torngat org recover acme --admin user:corp/00u9xy8zw
+torngat org recover acme --admin user:next/00u9xy8zw --issuer https://login.example.net --client-id torngat-acme
+```
+
+The first is for a provider that the organization has; the second records a new one too. **Be sure who asks you for it**: the
+platform cannot tell whether that person speaks for the customer, and whoever you name can do everything there. Each one writes
+a warning with `event=operator_recovery` in the log of the controller that leads.
+
+If somebody hostile is in the organization, keep them out before you let anybody in:
+
+1. [Freeze the organization](#freeze-a-customer). From then on nobody changes anything in it. You can still disable a
+   provider and recover.
+2. Disable the provider that they come from: `torngat provider disable acme/corp`.
+3. Recover with another provider. One can be recorded a minute after the last was recorded or deleted.
+4. Lift the freeze. Then the new administrator removes the roles that they do not know (`torngat access list --org acme`), the
+   roles on projects and the service accounts too.
+
+| It says | Do |
+|---|---|
+| "is disabled" | somebody stopped this provider, maybe as its keys were stolen. If it is safe to use, `torngat org recover` enables it once you confirm; every role that its people have counts again. A program sends its `metadata.etag` as `identity_provider_etag` |
+| "is there and is not as identity_provider says" | leave out `--issuer` and what goes with it, to use the provider that is there, or give another name |
+| "has 4 identity providers" | use one of them, or disable one, take back its roles and delete it |
+| "the record of ... cannot be read: delete it first" | a damaged provider keeps every person out. `torngat provider delete acme/corp` says how; its name cannot be used again |
+| "has 256 role bindings" | `torngat access revoke` one that is not needed |
+| "retry in 60 s" | a provider is recorded a minute after the last was recorded or deleted, and enabled a minute after its keys were last thrown away, as a stop does. If somebody hostile causes it again and again, freeze first |
+| "changed: read it again" | something in the organization changes all the time. Freeze it first |
+
+**A deny rule holds the new administrator too.** One about everybody can leave them only the list and the delete of the deny
+rules, with which they begin: `torngat deny-rule list --org acme`.
 
 ## How long a session in a browser lasts
 
@@ -329,6 +390,20 @@ organization: it answers the one the first request made, as it is now.
 | `409 ALREADY_EXISTS`, "belonged to a deleted organization" | the name was a deleted organization's, maybe the one that this request id made. It is never given again |
 | `404 NOT_FOUND` | the organization this request id made was deleted a moment ago |
 | `503 UNAVAILABLE` | not known: send the same request again |
+
+Then [set it up](#its-first-administrator), so that its first person can sign in:
+
+```
+POST /v1/platform/organizations/acme:setup
+{"user": {"provider": "corp", "id": "00u1ab2cd"},
+ "identity_provider": {"issuer": "https://login.example.com/realms/acme", "audiences": ["torngat-acme"]}}
+```
+
+It answers the provider and the role binding that were made. Without an answer, or after a `503`, send the same again. `409
+ALREADY_EXISTS`, "is not empty": it was set up otherwise, or somebody made something in it; look at it, as only an administrator's
+key changes it now (`:recover`, [above](#when-nobody-administers-it-any-more), with the same body).
+
+For the create:
 
 - Send the same content each time: the request id stands for the whole request (name, display name, description, labels).
   A field left out is the same as an empty one. It is compared with the first request, not with the organization as it is
