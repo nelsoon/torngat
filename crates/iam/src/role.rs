@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use torngat_api::iam::{NodeKind, RoleName, RoleOwner};
+use torngat_api::iam::{ACCOUNT_KEY_ROLE, NodeKind, RoleName, RoleOwner};
 
 use crate::custom::{Custom, DamagedRole, IMPLIES, Implies, StoredRoles, imply};
 use crate::{Class, Permission, Scope};
@@ -187,7 +187,7 @@ impl Catalogue {
 /// The predefined roles. What each holds is written out, so that a new permission is in no role
 /// until someone puts it there (`every_permission_is_in_a_role_or_named_key_only`). A description
 /// says what the role holds now: it grows with the permissions.
-fn predefined_roles() -> [Role; 6] {
+fn predefined_roles() -> [Role; 7] {
     use Permission as P;
     // What there is, its settings and the tags there are, for each tenant role.
     let structure = [
@@ -264,6 +264,14 @@ fn predefined_roles() -> [Role; 6] {
         P::IamServiceAccountsCreate,
         P::IamServiceAccountsUpdate,
         P::IamServiceAccountsDelete,
+        P::IamServiceAccountKeysCreate,
+        P::IamServiceAccountKeysDelete,
+    ];
+    // These four and no other (owner's decision Q733 b): an account's keys are read with it. Not to
+    // change an account, which says where its keys work.
+    let account_keys = [
+        P::IamServiceAccountsList,
+        P::IamServiceAccountsGet,
         P::IamServiceAccountKeysCreate,
         P::IamServiceAccountKeysDelete,
     ];
@@ -383,6 +391,12 @@ fn predefined_roles() -> [Role; 6] {
             "Auditor",
             "Reads the organization, its projects, their settings, its identity providers, its deny rules and who has which role. No resource, no console.",
             &[&structure, &auditor_adds],
+        ),
+        role(
+            ACCOUNT_KEY_ROLE,
+            "Service account key administrator",
+            "Reads the service accounts, and makes and deletes their keys. Who makes a key of an account can act as it, whatever it may do.",
+            &[&account_keys],
         ),
         role(
             "platform.viewer",

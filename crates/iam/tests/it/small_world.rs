@@ -44,7 +44,9 @@
 
 use time::OffsetDateTime;
 use torngat_api::deny::{DenyPrincipal, NewDenyRuleSpec, PermissionSet};
-use torngat_api::iam::{AccountOwner, AccountRef, Identity, Node, Origin, Principal, RoleOwner};
+use torngat_api::iam::{
+    ACCOUNT_KEY_ROLE, AccountOwner, AccountRef, Identity, Node, Origin, Principal, RoleOwner,
+};
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
@@ -492,7 +494,7 @@ impl Case {
     /// Whether this grant gives the caller the permission, its condition aside.
     fn counts(&self, g: &Grant) -> bool {
         let holds = match g.gives {
-            Gives::Predefined(role) => means(role, self.permission.name(), g.on == Platform),
+            Gives::Predefined(role) => means(role, self.permission.name(), g.on.node().kind()),
             Gives::Ops => self.permission == WRITES[usize::from(g.on == Platform)],
             _ => false,
         };
@@ -778,11 +780,12 @@ fn catalogue(on: Place, permissions: &[Permission]) -> Catalogue {
 }
 
 /// The predefined roles that a refusal names, in the order they are listed.
-const PREDEFINED: [&str; 6] = [
+const PREDEFINED: [&str; 7] = [
     "viewer",
     "editor",
     "admin",
     "auditor",
+    ACCOUNT_KEY_ROLE,
     "platform.viewer",
     "platform.admin",
 ];
@@ -955,7 +958,7 @@ impl Size {
         let catalogue = catalogue(asked, &[WRITES[on_platform]]);
         let node = asked.node();
         let known = permissions.iter().map(|p| {
-            let holds = |r: &&str| means(r, p.name(), asked == Platform);
+            let holds = |r: &&str| means(r, p.name(), node.kind());
             PREDEFINED.into_iter().filter(holds).collect::<Vec<_>>()
         });
         let known: Vec<_> = known.collect();
@@ -1509,7 +1512,7 @@ fn a_role_is_not_given_by_who_holds_it_under_a_condition() {
         let cases = cases.map(|g| Case::new(asked, vec![g]));
         ask_giving(asked, ONE.callers, cases, &mut compared);
     }
-    compared.end(539_448, 25_797);
+    compared.end(629_356, 25_797);
 }
 
 /// Q759 a: the condition of a rule counts as it is, where the role is given: one that is false takes
@@ -1530,7 +1533,7 @@ fn a_role_is_given_as_the_condition_of_a_rule_says() {
         });
         ask_giving(asked, RULED.callers, cases, &mut compared);
     }
-    compared.end(25_872, 5_915);
+    compared.end(30_184, 6_528);
 }
 
 /// Asks in each of these cases, about `asked`, of each caller whether they may give each role there.
@@ -1544,7 +1547,7 @@ fn ask_giving(
     let catalogue = catalogue(asked, &[WRITES[usize::from(on_platform)]]);
     let node = asked.node();
     let roles = PREDEFINED.map(|r| {
-        let of_it = |p: &&Permission| means(r, p.name(), on_platform);
+        let of_it = |p: &&Permission| means(r, p.name(), node.kind());
         let of_it = Permission::ALL.iter().filter(of_it).copied();
         (r, of_it.collect::<Vec<_>>())
     });
@@ -1595,7 +1598,7 @@ fn a_role_is_given_by_who_holds_all_of_it() {
         let one = one.map(|g| Case::new(asked, vec![g]));
         ask_giving(asked, ONE.callers, one, &mut compared);
     }
-    compared.end(134_862, 6_531);
+    compared.end(157_339, 6_531);
 }
 
 /// The same of what is held by two grants together, as `editor` and `auditor`: each has what the other
@@ -1619,7 +1622,7 @@ fn a_role_is_given_by_who_holds_all_of_it_by_two_grants() {
         let cases = twos(&grants).map(|g| Case::new(asked, g));
         ask_giving(asked, of.callers, cases, &mut compared);
     }
-    compared.end(75_000, 10_610);
+    compared.end(87_500, 10_706);
 }
 
 /// I10 with I15: what a rule refuses someone, they do not give to another.
@@ -1633,7 +1636,7 @@ fn a_role_is_not_given_by_who_a_rule_refuses_some_of_it() {
     });
     let mut compared = Compared::default();
     ask_giving(Web, RULED.callers, cases, &mut compared);
-    compared.end(7_986, 1_866);
+    compared.end(9_317, 1_866);
 }
 
 /// I12: a node has at most 256 grants. One more on any node of the chain, not only on the last, and

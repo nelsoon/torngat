@@ -841,7 +841,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
 
   **Roles** are in the same crate. A role is a named list of
   permissions; the roles there are (`Catalogue`: `viewer`, `editor`, `admin`, `auditor` on an
-  organization, a folder or a project; `platform.viewer`, `platform.admin` on the platform) are a
+  organization, a folder or a project; `service-account-key-admin` on an organization, for people alone
+  (`RoleName::check_on`, `check_to`); `platform.viewer`, `platform.admin` on the platform) are a
   value given to each decision, so that customers' own roles are more entries of it. A role
   binding (`api/src/iam.rs`; people say *grant*) gives one role to one user, group or service account on one node,
   and reaches everything below that node. As stored (`iam/<the node's path>/bindings/<id>`, `BindingRecord` in

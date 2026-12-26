@@ -1,6 +1,7 @@
 //! The exchange of a provider's token for a session (`crate::auth::exchange`).
 
 use tokio::sync::Semaphore;
+use torngat_api::iam::ACCOUNT_KEY_ROLE;
 use torngat_api::session::ORGANIZATION_SESSIONS_FULL;
 use torngat_api::tenancy::{State as Life, StateKey};
 use torngat_iam::{PersonOwner, SessionCount, StoredSession, Subject};
@@ -474,7 +475,8 @@ async fn a_ninth_session_takes_no_place_and_a_sign_in_is_no_refusal() {
     s.end().await;
 }
 
-/// Every predefined role on an organization reads it, which is what the exchange takes for a role there.
+/// Every predefined role on an organization reads it, which is what the exchange takes for a role there,
+/// but the one for service accounts' keys: who has it alone ends no session.
 #[test]
 fn every_role_on_an_organization_reads_it() {
     let catalogue = torngat_iam::Catalogue::predefined();
@@ -483,7 +485,8 @@ fn every_role_on_an_organization_reads_it() {
     assert!(roles.len() >= 3);
     for role in roles {
         let reads = Permission::TenancyOrganizationsGet;
-        assert!(role.permissions.contains(&reads), "{role:?}");
+        let reads = role.permissions.contains(&reads);
+        assert_eq!(reads, role.name.as_str() != ACCOUNT_KEY_ROLE, "{role:?}");
     }
 }
 

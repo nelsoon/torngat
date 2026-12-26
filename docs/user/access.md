@@ -13,8 +13,12 @@ administrator key can do everything, whatever the roles.
 | `editor` | all of that, and create projects; create, change and delete what is in them; use consoles |
 | `admin` | all that an editor can do, and change and delete projects, manage the identity providers and the [tag](tags.md) keys, attach tags and take them off, set the [limits](projects.md#limits-of-the-organization) of the organization, give and take back roles, and make and delete deny rules. An `admin` of one project alone can neither make tag keys nor attach tags |
 | `auditor` | read the projects' settings, the identity providers, who has which role and the deny rules; not what is in the projects |
+| `service-account-key-admin` | read the [service accounts](service-accounts.md), and make and delete their keys; nothing else |
 
-Every one of these roles, on the organization, also reads its tag keys and their descriptions; on a project, the tags that
+**Whoever has `service-account-key-admin` can act as any service account of the organization**, one that is `admin` too: they
+make a key of it and use it. It is given on the organization only, to a user or a group, not to a service account.
+
+Every other of these roles, on the organization, also reads its tag keys and their descriptions; on a project, the tags that
 count there.
 
 Each of these is a fixed list of permissions, the same in every organization. `torngat role list --org acme` lists the
@@ -57,7 +61,7 @@ torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --project acme/web
 
 ## Roles of your own
 
-When none of the four roles fits, make one with exactly the permissions it needs. An `admin` of the organization can, and
+When none of these roles fits, make one with exactly the permissions it needs. An `admin` of the organization can, and
 whoever has the permissions `iam.roles.create`, `iam.roles.update` and `iam.roles.delete`.
 
 ```sh

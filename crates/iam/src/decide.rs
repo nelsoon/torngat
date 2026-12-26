@@ -469,8 +469,9 @@ pub fn standing(
         return Some(NotApplied::RoleReplaced);
     }
     if let Grantee::ServiceAccount(account) = &binding.principal {
-        let refused = account.owner.check_on(&on.node).is_err();
-        return refused.then_some(NotApplied::MisplacedAccount);
+        let granted = (account.owner.check_on(&on.node))
+            .and_then(|()| (binding.role).check_to(binding.role_owner, &binding.principal));
+        return granted.is_err().then_some(NotApplied::MisplacedAccount);
     }
     match is_disabled(providers, principal_uid) {
         None => Some(NotApplied::ProviderGone),

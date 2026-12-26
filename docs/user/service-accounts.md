@@ -71,6 +71,18 @@ An account can have two keys, ended ones among them:
 2. Give the program the new file.
 3. When it works, remove the old key: `torngat service-account key delete acme/deploy ci`.
 
+## Let somebody replace keys, and nothing else
+
+```sh
+torngat access grant service-account-key-admin user:corp/00u1ab2cd --org acme
+```
+
+- They see the service accounts, and make and delete keys. They give no role, and make, change and delete no account.
+- **They can act as any service account of the organization**: whoever makes a key can use it. So give no service account `admin`
+  on the organization, or this role is a way to become an administrator.
+- They can also stop any program, by deleting its keys.
+- It cannot be given to a service account: a program that replaces keys by itself is not possible yet.
+
 ## If a key is stolen
 
 ```sh

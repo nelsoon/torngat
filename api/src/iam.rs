@@ -38,6 +38,10 @@ pub const MAX_ROLE_BINDINGS_PER_NODE: usize = 256;
 pub const MAX_ROLE_BINDING_RECORD_LEN: usize = 1536;
 /// What the name of a role of the platform starts with, and of no other role.
 pub const PLATFORM_ROLE_PREFIX: &str = "platform.";
+/// The predefined role that makes and removes the keys of service accounts, and nothing else. It is
+/// granted on an organization, whose accounts are all there are yet, and to people: a program gets it
+/// only when it can be limited to accounts that are named.
+pub const ACCOUNT_KEY_ROLE: &str = "service-account-key-admin";
 /// Most custom roles of one owner: an organization, or the platform.
 pub const MAX_CUSTOM_ROLES_PER_OWNER: usize = 64;
 /// Most permissions in a custom role, which has at least one.
@@ -91,6 +95,12 @@ pub enum RoleBindingError {
         "a service account is granted roles only in its own organization, one of the platform only on the platform"
     )]
     ForeignAccount,
+    #[error(
+        "{ACCOUNT_KEY_ROLE} is granted on an organization: a project has no service accounts of its own yet"
+    )]
+    AccountKeyRolePlace,
+    #[error("{ACCOUNT_KEY_ROLE} is granted to a user or a group, not to a service account")]
+    AccountKeyRoleHolder,
 }
 
 /// A role's name: a [`Name`], or `platform.` and a [`Name`] for a role of the platform.
@@ -115,12 +125,30 @@ impl RoleName {
         self.0.starts_with(PLATFORM_ROLE_PREFIX)
     }
 
-    /// Whether a role of this name can be granted on a node of this kind, if there is one.
+    /// Whether the predefined role of this name can be granted on a node of this kind, if there is
+    /// one.
     pub fn check_on(&self, kind: NodeKind) -> Result<(), RoleBindingError> {
-        match (self.is_platform(), kind == NodeKind::Platform) {
-            (true, false) => Err(RoleBindingError::PlatformRole),
-            (false, true) => Err(RoleBindingError::TenantRole),
-            (true, true) | (false, false) => Ok(()),
+        match (self.is_platform(), kind) {
+            (true, NodeKind::Platform) | (false, NodeKind::Organization) => Ok(()),
+            (true, _) => Err(RoleBindingError::PlatformRole),
+            (false, NodeKind::Platform) => Err(RoleBindingError::TenantRole),
+            (false, _) if self.0 == ACCOUNT_KEY_ROLE => Err(RoleBindingError::AccountKeyRolePlace),
+            (false, _) => Ok(()),
+        }
+    }
+
+    /// Whether the role of this name and owner can be granted to `to`, if there is one: the one
+    /// place that says so, for a request and for a decision alike.
+    pub fn check_to(
+        &self,
+        owner: Option<RoleOwner>,
+        to: &Principal,
+    ) -> Result<(), RoleBindingError> {
+        match to {
+            Principal::ServiceAccount(_) if owner.is_none() && self.0 == ACCOUNT_KEY_ROLE => {
+                Err(RoleBindingError::AccountKeyRoleHolder)
+            }
+            _ => Ok(()),
         }
     }
 }
@@ -450,6 +478,7 @@ impl CreateRoleBindingRequest {
             None => role.check_on(on)?,
             Some(owner) => owner.check_on(role, on)?,
         }
+        role.check_to(*role_owner, principal)?;
         let (principal_uid, id) = match principal {
             Principal::User(who) | Principal::Group(who) => (who.provider_uid, Some(&who.id)),
             Principal::ServiceAccount(account) => (account.account_uid, None),
@@ -1008,6 +1037,28 @@ mod tests {
                     "{kind:?}"
                 );
             }
+        }
+    }
+
+    /// The role for service accounts' keys: on an organization, to a person or a group. A custom role
+    /// of that name is another role.
+    #[test]
+    fn the_key_role_is_for_people_on_an_organization() {
+        let owner = json!({"kind": "organization", "org": "acme"});
+        let app = json!({"kind": "service_account", "owner": owner, "account": "app"});
+        for kind in KINDS {
+            let mut asked = request(ACCOUNT_KEY_ROLE, "u");
+            let want = match kind {
+                NodeKind::Platform => Err(RoleBindingError::TenantRole),
+                NodeKind::Organization => Ok(()),
+                _ => Err(RoleBindingError::AccountKeyRolePlace),
+            };
+            assert_eq!(asked.validate(kind), want, "{kind:?}");
+            asked.spec.principal = serde_json::from_value(app.clone()).unwrap();
+            let to_app = want.and(Err(RoleBindingError::AccountKeyRoleHolder));
+            assert_eq!(asked.validate(kind), to_app, "{kind:?}");
+            asked.spec.role_owner = Some(RoleOwner::Organization);
+            assert_eq!(asked.validate(kind).is_ok(), kind != NodeKind::Platform);
         }
     }
 

@@ -5,9 +5,9 @@ use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use torngat_api::iam::{
-    AccountOwner, MAX_ACCOUNT_KEYS_PER_ORGANIZATION, MAX_ACCOUNTS_PER_ORGANIZATION,
-    MAX_CUSTOM_ROLES_PER_OWNER, MAX_PRINCIPAL_ID_LEN, MAX_ROLE_BINDING_RECORD_LEN,
-    MAX_ROLE_RECORD_LEN, RoleName,
+    ACCOUNT_KEY_ROLE, AccountOwner, MAX_ACCOUNT_KEYS_PER_ORGANIZATION,
+    MAX_ACCOUNTS_PER_ORGANIZATION, MAX_CUSTOM_ROLES_PER_OWNER, MAX_PRINCIPAL_ID_LEN,
+    MAX_ROLE_BINDING_RECORD_LEN, MAX_ROLE_RECORD_LEN, RoleName,
 };
 use torngat_api::identity::{
     MAX_AUDIENCES, MAX_CA_LEN, MAX_PROVIDER_TEXT_LEN, MAX_PROVIDERS_PER_ORGANIZATION,
@@ -522,6 +522,72 @@ async fn the_accounts_are_the_organization_s_administrators() {
             assert_eq!(status, want, "{id}: {method} {uri}: {v}");
         }
     }
+    e.store.shutdown().await.unwrap();
+}
+
+/// S-R26, U12 (Q738 a, a stated limit): who has the key role makes and removes a key of any account,
+/// one that is `admin` too, and so can act as it. S-R25, S-R28: of the rest of an account they read, and
+/// nothing else; they make, change and delete none, and give no role.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_key_role_makes_a_key_for_any_account_of_its_node() {
+    let e = Env::new().await;
+    e.grant(&org(), ACCOUNT_KEY_ROLE, "kim").await;
+    e.new_account("app").await;
+    e.done("POST", ACME, acme_s("admin", "app")).await;
+    let app = format!("{ALL}/app");
+    let ask = async |method: &str, uri: &str, body: Value| {
+        let (status, _, v) = e.call(e.user("kim"), method, uri, body).await;
+        (status, v)
+    };
+    let more = format!("{ALL}?service_account_id=more");
+    let keys = format!("{app}/keys");
+    let one = format!("{keys}/ci");
+    for (method, uri, body, may) in [
+        ("GET", ALL, json!(null), true),
+        ("GET", &app, json!(null), true),
+        ("POST", &keys, key("ci", 1), true),
+        ("DELETE", &one, json!(null), true),
+        ("POST", &more, json!({}), false),
+        ("PATCH", &app, is_disabled(true), false),
+        ("DELETE", &app, json!(null), false),
+        ("GET", ACME, json!(null), false),
+        ("POST", ACME, acme_s("viewer", "app"), false),
+        ("GET", NETWORKS, json!(null), false),
+    ] {
+        let (status, v) = ask(method, uri, body).await;
+        let want = match may {
+            true => StatusCode::OK,
+            false => StatusCode::FORBIDDEN,
+        };
+        assert_eq!(status, want, "{method} {uri}: {v}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// S-R25: the key role is given on the organization alone, by who is `admin` there, and to no service
+/// account.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_key_role_is_given_to_people_on_the_organization() {
+    let e = Env::new().await;
+    e.grant(&org(), "admin", "ada").await;
+    e.new_account("app").await;
+    let to_kim = json!({"kind": "user", "provider": "idp", "id": "kim"});
+    let to_kim = json!({"spec": {"role": ACCOUNT_KEY_ROLE, "principal": to_kim}});
+    for (uri, give, refused) in [
+        (
+            ACME,
+            acme_s(ACCOUNT_KEY_ROLE, "app"),
+            "not to a service account",
+        ),
+        (WEB, to_kim.clone(), "on an organization"),
+        (WEB, acme_s(ACCOUNT_KEY_ROLE, "app"), "on an organization"),
+    ] {
+        let (status, _, v) = e.call(e.user("ada"), "POST", uri, give).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+        assert!(v.contains(refused), "{v}");
+    }
+    let (status, _, v) = e.call(e.user("ada"), "POST", ACME, to_kim).await;
+    assert_eq!(status, StatusCode::OK, "{v}");
     e.store.shutdown().await.unwrap();
 }
 

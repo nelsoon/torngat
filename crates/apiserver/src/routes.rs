@@ -3738,13 +3738,13 @@ GET /v1/orgs/{org}/projects/{project}/roleBindings: admin, auditor
 POST /v1/orgs/{org}/projects/{project}/roleBindings: admin
 GET /v1/orgs/{org}/projects/{project}/roleBindings/{binding}: admin, auditor
 DELETE /v1/orgs/{org}/projects/{project}/roleBindings/{binding}: admin
-GET /v1/orgs/{org}/serviceAccounts: admin, auditor
+GET /v1/orgs/{org}/serviceAccounts: admin, auditor, service-account-key-admin
 POST /v1/orgs/{org}/serviceAccounts: admin
-GET /v1/orgs/{org}/serviceAccounts/{account}: admin, auditor
+GET /v1/orgs/{org}/serviceAccounts/{account}: admin, auditor, service-account-key-admin
 PATCH /v1/orgs/{org}/serviceAccounts/{account}: admin
 DELETE /v1/orgs/{org}/serviceAccounts/{account}: admin
-POST /v1/orgs/{org}/serviceAccounts/{account}/keys: admin
-DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}: admin
+POST /v1/orgs/{org}/serviceAccounts/{account}/keys: admin, service-account-key-admin
+DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}: admin, service-account-key-admin
 GET /v1/orgs/{org}/projects: viewer, editor, admin, auditor
 POST /v1/orgs/{org}/projects: editor, admin
 GET /v1/orgs/{org}/projects/{project}: viewer, editor, admin, auditor

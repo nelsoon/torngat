@@ -1,7 +1,7 @@
 //! The routes of the roles that an organization makes for itself ([`crate::custom_roles`]), called
 //! as the users whom they are for.
 
-use torngat_api::iam::MAX_ROLE_PERMISSIONS;
+use torngat_api::iam::{ACCOUNT_KEY_ROLE, MAX_ROLE_PERMISSIONS};
 use torngat_store::Operation;
 
 use super::custom::{READS, give_own};
@@ -587,12 +587,12 @@ async fn an_organization_s_roles_are_listed_with_the_predefined_ones() {
         .map(|r| (r["name"].as_str().unwrap(), &r["owner"])))
     .collect();
     let (none, own) = (json!(null), json!("organization"));
-    let mut predefined = who[..4].to_vec();
+    let mut predefined = who[..5].to_vec();
     predefined.sort_by_key(|(name, _)| *name);
-    let tenant = ["admin", "auditor", "editor", "viewer"].map(|n| (n, &none));
+    let tenant = ["admin", "auditor", "editor", ACCOUNT_KEY_ROLE, "viewer"].map(|n| (n, &none));
     assert_eq!(predefined, tenant);
-    assert_eq!(who[4..], [("ops", &own), ("viewer", &own)]);
-    for size in 1..=7 {
+    assert_eq!(who[5..], [("ops", &own), ("viewer", &own)]);
+    for size in 1..=8 {
         let (mut paged, mut token) = (Vec::new(), String::new());
         loop {
             let (status, page) = get(&format!("{ROLES}?page_size={size}{token}")).await;

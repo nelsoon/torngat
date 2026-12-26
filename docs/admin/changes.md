@@ -546,7 +546,8 @@ of its reads, lists, creates and changes:
 
 - The API gives a user or a group of an organization's identity provider a role, on the organization or on one project:
   `POST` to `/v1/orgs/{org}/roleBindings` or `/v1/orgs/{org}/projects/{project}/roleBindings`. `GET` lists what was given,
-  `DELETE` with the id takes it away, from the next request on. The roles are `viewer`, `editor`, `auditor` and `admin`.
+  `DELETE` with the id takes it away, from the next request on. The roles are `viewer`, `editor`, `auditor` and `admin`,
+  and on an organization `service-account-key-admin`, for the keys of its service accounts alone.
 - `torngat access grant`, `list` and `revoke` do the same ([Roles and access](cli.md#roles-and-access)). `torngat role list`
   and `GET /v1/roles` list the roles, and `GET /v1/roles/{role}` all that one allows, to every caller that is let in. The two `platform.` roles there are for
   those who run the platform, and cannot be given yet.
