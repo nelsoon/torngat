@@ -102,6 +102,9 @@ torngat access grant service-account-key-admin user:corp/00u1ab2cd --org acme
 - They can also stop any program, by deleting its keys.
 - They cannot change the [addresses](#let-its-keys-work-from-your-addresses-only) that an account's keys work from. So with
   addresses set, a key that they make is of no use to them elsewhere.
+- **When you take the role away, the keys that they made stay**, until each one's end, up to 366 days. Look at the keys of every account
+  (`torngat service-account list --org acme`, then `get`: `created_by` says who made a key), and delete theirs. A deny rule
+  about the person does not help there: with such a key they are the account, not themselves.
 - It cannot be given to a service account: a program that replaces keys by itself is not possible yet.
 
 ## If a key is stolen

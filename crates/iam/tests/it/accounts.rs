@@ -496,6 +496,29 @@ fn a_key_role_grant_to_an_account_gives_nothing() {
     assert_eq!(give(&person("ada")), Give::Yes);
 }
 
+/// An account that is refused is told of no role that it can never hold; a person is told of it.
+#[test]
+fn a_refused_account_is_not_told_of_the_key_role() {
+    let (w, acme) = (world(), org("acme"));
+    let app = who(&account(&acme, 50));
+    let told = |who: &Who, p| match w.ask(who, p, &acme) {
+        Ok(Outcome::Deny { held_by, .. }) => held_by,
+        other => panic!("{other:?}"),
+    };
+    let key_role = role(ACCOUNT_KEY_ROLE);
+    for p in [
+        Permission::IamServiceAccountsList,
+        Permission::IamServiceAccountsGet,
+        Permission::IamServiceAccountKeysDelete,
+    ] {
+        let mut to_ann = told(&ann(), p);
+        assert!(to_ann.contains(&key_role), "{p}: {to_ann:?}");
+        to_ann.retain(|r| *r != key_role);
+        assert_eq!(told(&app, p), to_ann, "{p}");
+        assert!(to_ann.contains(&role("admin")), "{p}");
+    }
+}
+
 /// A refusal is the same for each account of a name, for a person and whatever is granted, and
 /// names custom roles to a person of the organization only.
 #[test]

@@ -149,11 +149,16 @@ impl RoleName {
         to: &Principal,
     ) -> Result<(), RoleBindingError> {
         match to {
-            Principal::ServiceAccount(_) if owner.is_none() && self.0 == ACCOUNT_KEY_ROLE => {
+            Principal::ServiceAccount(_) if !self.is_for_accounts(owner) => {
                 Err(RoleBindingError::AccountKeyRoleHolder)
             }
             _ => Ok(()),
         }
+    }
+
+    /// Whether a service account can hold the role of this name and owner, if there is one.
+    pub fn is_for_accounts(&self, owner: Option<RoleOwner>) -> bool {
+        owner.is_some() || self.0 != ACCOUNT_KEY_ROLE
     }
 }
 

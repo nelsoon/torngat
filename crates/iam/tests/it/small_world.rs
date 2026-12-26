@@ -1095,6 +1095,11 @@ impl Case {
             Ok(Outcome::Deny { held_by, rules }) => {
                 let told = held_by.iter().map(|r| r.as_str());
                 let known = if self.is_withheld() { &[] } else { known };
+                // S-R25: an account is not told of the role that it can never hold.
+                let is_app = matches!(self.caller, Caller::App(..));
+                let known: Vec<_> = (known.iter().copied())
+                    .filter(|r| !(is_app && *r == ACCOUNT_KEY_ROLE))
+                    .collect();
                 let refusing = self.refusing().into_iter();
                 let refusing: Vec<_> = refusing.map(|n| name(&format!("r{n}"))).collect();
                 !expected
@@ -1103,7 +1108,7 @@ impl Case {
                     && if self.granted() {
                         held_by.is_empty() && *rules == refusing
                     } else {
-                        rules.is_empty() && told.eq(known.iter().copied())
+                        rules.is_empty() && told.eq(known)
                     }
             }
             // Nothing is frozen here.

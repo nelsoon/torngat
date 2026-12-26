@@ -751,9 +751,14 @@ impl Question<'_> {
 
     fn deny(&self) -> Outcome {
         let kind = kind(self.scope).filter(|_| !self.is_withheld());
-        let held_by = kind.map(|k| self.catalogue.holding(self.permission, k));
+        let mut held_by = kind
+            .map(|k| self.catalogue.holding(self.permission, k))
+            .unwrap_or_default();
+        if matches!(self.who, Who::Account(_)) {
+            held_by.retain(|role| role.is_for_accounts(None));
+        }
         Outcome::Deny {
-            held_by: held_by.unwrap_or_default(),
+            held_by,
             rules: Vec::new(),
         }
     }

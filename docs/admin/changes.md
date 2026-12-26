@@ -558,7 +558,7 @@ of its reads, lists, creates and changes:
   `description` and a list of `permissions`; `GET` lists them, and `GET`, `PATCH` and `DELETE` on
   `/v1/orgs/{org}/roles/{role}` read, change and delete one. Whoever makes one, or adds to one, holds each of its
   permissions on the organization. Some permissions are only in the roles above: the answer names the one that is.
-  Everyone of the organization can read them; the list has the four roles above too, with no `owner`. `admin` holds the
+  Everyone of the organization can read them; the list has the five roles above too, with no `owner`. `admin` holds the
   permissions for this: `iam.roles.create`, `iam.roles.update` and `iam.roles.delete`. To give one, send
   `"role_owner": "organization"` beside `role` in the `spec` of the role binding.
 - `torngat role create`, `update` and `delete` do the same, `torngat role list --org` lists them, and `torngat access grant`
@@ -619,9 +619,14 @@ of its reads, lists, creates and changes:
   connection.** With a balancer, a proxy or address translation before port 8443 that puts its own address in place of the
   caller's, every caller has that one address, and customers cannot tell their programs apart by it: have it pass connections on
   with the caller's address, or tell your customers. `X-Forwarded-For` and the PROXY protocol are not read.
-- **Update every controller before an account is given addresses**: one of an earlier release refuses each key of such an
-  account.
-- One that cannot be read is in the list with `unreadable`. None of its keys works; delete it and make it again.
+- **Update every controller, and every `torngat` client, before an account is given addresses.** One of an earlier release does not know
+  them:
+  - while an earlier controller leads, it shows such an account as `unreadable`. None of its keys works, the account cannot be
+    disabled there, and none of its keys can be removed. **Do not delete the account for that**: it is whole again once an
+    updated controller leads;
+  - an earlier client cannot read such an account: `list`, `get`, `enable` and `key delete` fail.
+- Once every controller is updated, one that cannot be read is in the list with `unreadable`. None of its keys works; delete it
+  and make it again.
 - `torngat service-account` makes, lists, stops and deletes them, and adds and removes their keys. `key create --out FILE` makes the key on
   the machine it runs on ([Service accounts](../user/service-accounts.md)).
 
