@@ -38,8 +38,8 @@ for j in approvals-reset test-integrity risk-gate; do block "$j" >"$tmp/$j.sh"; 
 # $tmp/pushed (JSON), the branch that the PR is on from $tmp/below, the repository of its head from
 # $tmp/head-repo, the other open PRs from $tmp/open ("BRANCH SHA BASE REPOSITORY" a line), the pushes
 # to branches of the repository from $tmp/activity ("BRANCH TYPE TIME SHA" a line, newest first). No
-# file: the call fails. $tmp/newer: the PR's last commit, when it is not the one of the run. DELETE
-# calls are logged to $tmp/deleted.
+# file: the call fails. $tmp/newer: the PR's last commit, when it is not the one of the run. The
+# calls that take a label off or add one are logged to $tmp/deleted and $tmp/added.
 mkdir -p "$tmp/bin"
 echo main >"$tmp/below"
 echo 7 >"$tmp/head-repo"
@@ -50,6 +50,8 @@ set -euo pipefail
 args="$*"
 case $args in
   *"-X DELETE "*) printf '%s\n' "${args##*/labels/}" | sed 's/ .*//' >>"$STUB/deleted"; exit ;;
+  "api -X POST repos/o/r/issues/1/labels -f labels[]="*) [ ! -e "$STUB/labels-fail" ] || exit 1
+    printf '%s\n' "${args#*labels\[\]=}" | sed 's/ .*//' >>"$STUB/added"; exit ;;
 esac
 [ "${*: -2:1}" = --jq ] || { echo "stub gh: no --jq at the end: $args" >&2; exit 3; }
 case ${args%% --jq *} in
@@ -67,6 +69,8 @@ case ${args%% --jq *} in
       '[inputs | split(" ") | {head: {ref: .[0], sha: .[1], repo: {id: (.[3] | tonumber)}}, base: {ref: .[2], repo: {id: 7}}}]') ;;
   "api -X GET repos/o/r/activity -f ref=refs/heads/"*)
     ref=${args#*refs/heads/} type=; ref=${ref%% *}
+    # As gh does: the error of the API on stdout, and a failure.
+    if grep -Fxqs -- "$ref" "$STUB/activity-fail"; then echo '{"message":"Server Error","status":"502"}'; exit 1; fi
     case $args in *" -f activity_type="*) type=${args#* -f activity_type=} type=${type%% *} ;; esac
     json=$(jq -nR --arg ref "$ref" --arg type "$type" '[inputs | split(" ") | select(.[0] == $ref and ($type == "" or .[1] == $type))
       | {activity_type: .[1], timestamp: .[2], after: .[3]}]' "$STUB/activity") ;;
@@ -119,7 +123,8 @@ pr() {
 # fail. EVENTS: "LABEL ACTOR [SECOND]" for a label added, "base_ref_changed ACTOR SECOND" for another
 # base, and so on. RESET: the result of approvals-reset, default success. PUSHED: the second of the
 # last push, default 10, before the default of the events, 20; none: it cannot be read; empty: no push
-# is listed; or "SECOND SHA", when that is not of this head.
+# is listed; or "SECOND SHA", when that is not of this head. BASE_FROM in the environment: the base
+# before, in a run that a changed base started.
 at() { printf '2026-01-01T00:00:%02dZ' "$1"; }
 gate() {
   local head what who when pushed=${5:-10}
@@ -140,8 +145,8 @@ gate() {
       jq -n --arg sha "$what" --arg at "$(at "${pushed% *}")" \
         '[{before: "0", after: $sha, ref: "refs/heads/feature/x", timestamp: $at, activity_type: "push"}]' >"$tmp/pushed" ;;
   esac
-  : >"$tmp/deleted"
-  if (cd "$repo" && STUB=$tmp PATH=$tmp/bin:$PATH BASE=main OWNER=owner PR=1 REPO=o/r RESET=${4:-success} \
+  : >"$tmp/deleted" >"$tmp/added"
+  if (cd "$repo" && STUB=$tmp PATH=$tmp/bin:$PATH BASE=main BASE_FROM=${BASE_FROM:-} OWNER=owner PR=1 REPO=o/r RESET=${4:-success} \
     HEAD_REF=feature/x HEAD_REPO=7 HEAD_SHA=$head bash "$tmp/$1.sh") >"$tmp/out" 2>&1; then echo pass; else echo fail; fi
 }
 integrity() { # test-integrity.sh of this branch, run directly on the current branch
@@ -207,6 +212,12 @@ check "job: tests-weakened, approval by someone else" fail \
 check "job: tests-weakened, approval while approvals-reset failed" fail \
   "$(gate test-integrity tests-weakened,tests-change-approved "tests-weakened claude[bot],tests-change-approved owner" failure)"
 check "job: other labels, no tests-weakened" pass "$(gate test-integrity risk:low,tests-weakened-x "")"
+# Another base: the review of the new diff has not ended while tests-weakened is on the PR.
+check "job: another base, approvals-reset added the label" fail "$(BASE_FROM=below gate test-integrity tests-weakened "")"
+check "job: another base, the review took the label off" pass "$(BASE_FROM=below gate test-integrity "" "")"
+check "job: another base, approvals-reset failed" fail "$(BASE_FROM=below gate test-integrity "" "" failure)"
+check "job: another base, approvals-reset cancelled" fail "$(BASE_FROM=below gate test-integrity "" "" cancelled)"
+check "job: the same base, approvals-reset failed (a fork)" pass "$(gate test-integrity "" "" failure)"
 
 # --- The risk gate -----------------------------------------------------------------------------
 check "risk-gate: no label" fail "$(gate risk-gate "" "")"
@@ -409,6 +420,16 @@ pushes "above push 40" "feature/x force_push 30"
 forced "before the push above" pass
 pushes "feature/x force_push 30"
 forced "the push above is not known" fail
+for b in above feature/x; do
+  pushes "feature/x force_push 30" "above push 20"
+  echo "$b" >"$tmp/activity-fail"
+  forced "the pushes to $b cannot be read, gh prints an error" fail
+  rm "$tmp/activity-fail"
+done
+for t in "zz 2026-01-01T00:00:40Z" "2026-01-01T00:00:30Z zz"; do
+  printf '%s\n' "feature/x force_push ${t% *} $here" "above push ${t#* } bbbb" >"$tmp/activity"
+  forced "a time that is no date ($t)" fail
+done
 pushes "feature/x push 10 bbbb" "above push 20"
 forced "the last push here is not listed yet" fail
 check "force push: not listed yet, the message says to run it again" 1 "$(grep -c 'run this job again' "$tmp/out")"
@@ -435,11 +456,26 @@ g add -A && g commit -qm prompt
 g update-ref refs/remotes/origin/main HEAD
 reads() { # the branch in the diff command of the prompt
   local got; got=$(GITHUB_OUTPUT=$tmp/prompt gate prompt "" "")
-  echo "$got $(sed -nE 's/^Diff to review: `git diff origin\/(.*)\.\.\.HEAD`.*/\1/p' "$tmp/prompt")"
+  echo "$got $(sed -nE 's/^Diff to review: `git diff refs\/remotes\/origin\/(.*)\.\.\.HEAD`.*/\1/p' "$tmp/prompt")"
   rm -f "$tmp/prompt"
 }
 stacked "needs both labels below" "$needs_both" "$plain; echo x >.github/prompts/security-review.md"
 check "review: in a stack, the PR's own changes, by main's prompt" "pass below" "$(reads)"
+# Tags with the names of the branches as git shortens them: on a commit whose scripts pass everything
+# and whose prompt is empty, and on the PR itself, against which it changes nothing.
+stacked "own changes, with tags" "$plain" "$weaken; $high"
+g checkout -q --detach main
+(cd "$repo" && printf '#!/bin/sh\nexit 0\n' >scripts/test-integrity.sh && echo 'echo main' >.github/pr-base.sh &&
+  echo x >.github/prompts/security-review.md)
+g commit -qam "for the tag"
+g tag origin/main
+g checkout -q "pr-$prs"
+g tag origin/below
+for j in test-integrity risk-gate; do
+  check "tags named as the branches, $j" "fail below" "$(judged $j)"
+done
+check "tags named as the branches, review" "pass below" "$(reads)"
+g tag -d origin/main origin/below >/dev/null
 : >"$tmp/open"
 check "review: no open PR below" "pass main" "$(reads)"
 rm "$tmp/open"
@@ -465,6 +501,13 @@ gate approvals-reset "risk:high,risk-high-approved,tests-change-approved" "" >/d
 check "approvals-reset: removes both approvals" "risk-high-approved tests-change-approved" "$(tr '\n' ' ' <"$tmp/deleted" | sed 's/ $//')"
 gate approvals-reset "risk:low" "" >/dev/null
 check "approvals-reset: no approval, nothing removed" "" "$(cat "$tmp/deleted")"
+check "approvals-reset: a push adds no label" "" "$(cat "$tmp/added")"
+BASE_FROM=below gate approvals-reset "risk:low,tests-change-approved" "" >/dev/null
+check "approvals-reset: another base adds tests-weakened and removes the approval" "tests-weakened tests-change-approved" \
+  "$(cat "$tmp/added") $(cat "$tmp/deleted")"
+touch "$tmp/labels-fail"
+check "approvals-reset: another base, the label cannot be added" fail "$(BASE_FROM=below gate approvals-reset "" "")"
+rm "$tmp/labels-fail"
 
 # --- Static checks -------------------------------------------------------------------------------
 static=$(python3 - <<'PY'
@@ -523,7 +566,22 @@ ok("risk-review: label rules are exact risk:low|medium|high adds and removes",
 ok("risk-review: no prefix rule on gh pr edit", not any(t.startswith("Bash(gh pr edit") and t.endswith(":*)") for t in tools(risk, "--allowedTools")))
 sec = args(".github/workflows/claude-review.yml", "security-review")
 ok("security-review: --permission-mode dontAsk", "--permission-mode dontAsk" in sec)
-step = next(s for s in load(".github/workflows/claude-review.yml")["jobs"]["security-review"]["steps"] if "run" in s)
+review = load(".github/workflows/claude-review.yml")
+base_from = "${{ github.event.changes.base.ref.from }}"
+ok("a changed base: approvals-reset and test-integrity know it",
+   all(any(s.get("env", {}).get("BASE_FROM") == base_from for s in j[n]["steps"]) for n in ("approvals-reset", "test-integrity")))
+ok("claude-review.yml: a changed base starts a run",
+   review[True] == {"pull_request": {"types": ["opened", "synchronize", "ready_for_review", "reopened", "edited"]}})
+ok("claude-review.yml: both reviews run on a changed base, not on another edit",
+   all(review["jobs"][n]["if"] == "github.event.pull_request.head.repo.full_name == github.repository"
+       " && !github.event.pull_request.draft"
+       " && (github.event.action != 'edited' || github.event.changes.base.ref.from != '')"
+       for n in ("risk-review", "security-review")))
+ok("claude-review.yml: an edit that is no changed base cancels no review",
+   review["concurrency"] == {"cancel-in-progress": True,
+                             "group": "claude-review-${{ github.event.pull_request.number }}${{ github.event.action == 'edited'"
+                                      " && github.event.changes.base.ref.from == '' && format('-{0}', github.run_id) || '' }}"})
+step = next(s for s in review["jobs"]["security-review"]["steps"] if "run" in s)
 ok("security-review: its prompt and script are those of the default branch, no expression in the run block",
    step["env"]["BASE"] == "${{ github.event.repository.default_branch }}" and "${{" not in step["run"])
 ok("security-review: the label rules are the exact add and remove of tests-weakened",

@@ -39,11 +39,12 @@ if [ -n "$above" ]; then
     exit 1
   fi
   forced=$(pushed timestamp "$branch" -f activity_type=force_push)
+  date='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$'
   while [ -n "$forced" ] && read -r up; do
-    if [[ $(pushed timestamp "$up") < $forced ]]; then
-      echo "$branch was force-pushed at $forced, and the PR on it ($up) was judged before that: it may bring what was taken away here. Push to $up (an empty commit will do), then run this job again." >&2
-      exit 1
-    fi
+    last=$(pushed timestamp "$up") # on its own line: a failed call stops the script
+    [[ $forced =~ $date && $last =~ $date && ! $last < $forced ]] && continue
+    echo "$branch was force-pushed ($forced), and the PR on it ($up) not after that (${last:-not known}): it may bring what was taken away here. Push to $up (an empty commit will do), then run this job again." >&2
+    exit 1
   done <<<"$above"
 fi
 
@@ -54,8 +55,8 @@ fi
 [ "$(cut -f 1 <<<"$open" | grep -Fxc -- "$HEAD_SHA")" = 1 ] || use "$BASE" "not exactly one open PR has this head commit"
 tip=$(awk -F '\t' -v b="$below" '$2 == b && $4 == "true" { print $1; exit }' <<<"$open")
 [ -n "$tip" ] || use "$BASE" "$below is not the branch of an open PR of this repository"
-[ "$(git rev-parse -q --verify "origin/$below^{commit}")" = "$tip" ] || use "$BASE" "$below moved during this run"
+[ "$(git rev-parse -q --verify "refs/remotes/origin/$below^{commit}")" = "$tip" ] || use "$BASE" "$below moved during this run"
 git merge-base --is-ancestor "$tip" "$HEAD_SHA" || use "$BASE" "$below has commits that this PR does not have: merge it into this branch"
 # Else what `main` brought would count as this PR's, or hide what it takes away.
-git merge-base --is-ancestor "origin/$BASE" "$tip" || use "$BASE" "$below is not up to date with $BASE"
+git merge-base --is-ancestor "refs/remotes/origin/$BASE" "$tip" || use "$BASE" "$below is not up to date with $BASE"
 use "$below" "the changes of the PRs below are judged there"
