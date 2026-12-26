@@ -812,8 +812,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
      by its record in the organization in the path. Only a gate that was given the keys to check a
      token with does any of this (`customers_router`), and no program makes one yet. What one address can make it
      read for these credentials is bounded by two rules (`auth/bounds.rs`): a share of the places of such reads,
-     past which it is told to come again (`503`), and a refused credential that comes back is not counted
-     again, and is held back alone after 120 refusals in a minute (`429`). A controller that does not lead looks at no session: `503`.
+     past which it is told to come again (`503`), and a key that nobody recorded counts against the address
+     once in a minute, and is held back alone after 120 refusals in it (`429`). A controller that does not lead looks at no session: `503`.
      Handlers read the principal; the raw key and the bearer are taken off the request.
   3. *Authorization* (`authorize`): what the route asks of its caller, declared with it in the
      table (`routes::Access`, an argument of `Routes::add`): a permission and where its scope is

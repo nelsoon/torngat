@@ -4,16 +4,15 @@
 //! 1. A share: one address holds at most [`READS_EACH`] of the places of the reads of sessions, as
 //!    many of those of account keys, and [`PROVIDER_READS_EACH`] of those of provider lists
 //!    ([`ReadPlaces`]). Past it the answer is `503` to come again, which counts nothing.
-//! 2. A refused credential that comes back: once refused, it is remembered for [`REFUSAL_WINDOW`],
-//!    is not counted against its address again, and after [`MAX_ASKS`] refusals is answered `429`,
-//!    it alone, before anything is read for it ([`Remembered`]). One that ended, or is of a disabled
-//!    account, was somebody's and is not counted the first time either.
+//! 2. A key that nobody recorded counts against its address once in [`REFUSAL_WINDOW`], and after
+//!    [`MAX_ASKS`] refusals in it is answered `429`, it alone, before anything is read for it
+//!    ([`UnknownKeys`]).
 //!
-//! An address is what refusals are counted by ([`Source`]).
+//! A credential that ended, or is of a disabled account, was somebody's: it never counts, and has the
+//! share as its bound, as a good one does. An address is what refusals are counted by ([`Source`]).
 
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use torngat_api::Name;
-use torngat_pki::SessionId;
 
 use super::*;
 
@@ -22,11 +21,11 @@ use super::*;
 pub const READS_EACH: usize = 8;
 /// The same of the places for the reads of provider lists.
 pub const PROVIDER_READS_EACH: usize = 4;
-/// How often a credential is refused for one address in [`REFUSAL_WINDOW`] before it is not looked at.
+/// How often an unknown key is refused for one address in [`REFUSAL_WINDOW`] before it is not looked
+/// at.
 pub const MAX_ASKS: u32 = 120;
-/// Refused credentials remembered for one address at once. Past it nothing is forgotten to make
-/// room: one more that nobody knows counts at each refusal, and one that ended has only the share as
-/// its bound, as many people behind one address have sessions that end in the same minute.
+/// Unknown keys remembered for one address at once. One more counts at each refusal; only keys whose
+/// checks ran at once can be so many, as [`MAX_REFUSALS`] hold their address back.
 pub const MAX_REMEMBERED: usize = 16;
 
 /// Places for one kind of read, in all and for each address; shared by its clones.
@@ -55,17 +54,18 @@ impl ReadPlaces {
         }
     }
 
-    /// `None`: all are taken, or the address `from` has its share. Without an address, as where no
-    /// refusal is counted, only the first.
+    /// `None`: the address `from` has its share, or all are taken. The share is looked at first, so what
+    /// comes past it takes no place from others, not for a moment. Without an address, as where no
+    /// refusal is counted, there is no share.
     pub(crate) fn take(&self, from: Option<Source>) -> Option<ReadPlace> {
+        let mut held = self.lock();
+        let its = from.and_then(|source| held.get(&source).copied());
+        if its.is_some_and(|its| its >= self.each) {
+            return None;
+        }
         let one = self.all.clone().try_acquire_owned().ok()?;
         if let Some(source) = from {
-            let mut held = self.lock();
-            let its = held.entry(source).or_default();
-            if *its >= self.each {
-                return None;
-            }
-            *its += 1;
+            *held.entry(source).or_default() += 1;
         }
         Some(ReadPlace {
             of: self.clone(),
@@ -97,59 +97,52 @@ impl Drop for ReadPlace {
     }
 }
 
-/// A credential that can come back after a refusal, by what is no secret of it, and the organization
-/// it was sent to: the same one is another elsewhere.
+/// A key that nobody recorded in the organization it was sent to: in another it is another guess.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum Named {
-    Key(AdminFingerprint, Name),
-    /// Remembered only once the session's secret held.
-    Session(SessionId, Name),
+pub(super) struct UnknownKey {
+    pub(super) key: AdminFingerprint,
+    pub(super) org: Name,
 }
 
-/// The refused credentials that are remembered for one address, each for its own
-/// [`REFUSAL_WINDOW`] from its first refusal.
+/// The unknown keys that one address sent in its window, each with how often it was refused.
 #[derive(Debug, Default)]
-pub(super) struct Remembered(Vec<Refused>);
+pub(super) struct UnknownKeys(Vec<(UnknownKey, u32)>);
 
-#[derive(Debug)]
-struct Refused {
-    what: Named,
-    since: Instant,
-    times: u32,
-}
-
-impl Refused {
-    fn open(&self, now: Instant) -> bool {
-        now.saturating_duration_since(self.since) < REFUSAL_WINDOW
-    }
-}
-
-impl Remembered {
-    pub(super) fn holds(&self, now: Instant) -> bool {
-        self.0.iter().any(|r| r.open(now))
+impl UnknownKeys {
+    /// Whether `key` had its [`MAX_ASKS`].
+    pub(super) fn spent(&self, key: &UnknownKey) -> bool {
+        let mut all = self.0.iter();
+        all.any(|(k, times)| k == key && *times >= MAX_ASKS)
     }
 
-    /// Whether `what` had its [`MAX_ASKS`].
-    pub(super) fn spent(&self, what: &Named, now: Instant) -> bool {
-        let is_it = |r: &Refused| r.times >= MAX_ASKS && r.open(now) && r.what == *what;
-        self.0.iter().any(is_it)
-    }
-
-    /// `what` is refused. Whether that counts against its address: only for a `guess`, the first
-    /// time, and each time when there is no room to remember it.
-    pub(super) fn refused(&mut self, what: Named, guess: bool, now: Instant) -> bool {
-        self.0.retain(|r| r.open(now));
-        if let Some(r) = self.0.iter_mut().find(|r| r.what == what) {
-            r.times = r.times.saturating_add(1);
+    /// `key` is refused. Whether that counts against its address: not when it is remembered.
+    pub(super) fn refused(&mut self, key: UnknownKey) -> bool {
+        if let Some((_, times)) = self.0.iter_mut().find(|(k, _)| *k == key) {
+            *times = times.saturating_add(1);
             return false;
         }
         if self.0.len() < MAX_REMEMBERED {
-            self.0.push(Refused {
-                what,
-                since: now,
-                times: 1,
-            });
+            self.0.push((key, 1));
         }
-        guess
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Of one address 16 keys are remembered: the 17th counts each time.
+    #[test]
+    fn the_unknown_keys_remembered_are_bounded() {
+        let mut keys = UnknownKeys::default();
+        let mut refused = |n: u8| {
+            let org = Name::new("acme").unwrap_or_else(|_| unreachable!());
+            let key = AdminFingerprint([n; 32]);
+            keys.refused(UnknownKey { key, org })
+        };
+        assert!((0..=16).all(&mut refused));
+        assert!(!(0..16).any(&mut refused));
+        assert!(refused(16));
     }
 }

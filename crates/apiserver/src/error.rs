@@ -66,7 +66,7 @@ pub enum ApiError {
     #[error("{0}")]
     TokenRefused(torngat_oidc::Refusal),
     /// Too many refused requests from the caller's address ([`crate::auth::RefusalLimit`]), or from it
-    /// with this one credential ([`crate::auth::bounds`]).
+    /// with this one key ([`crate::auth::bounds`]).
     #[error("too many failed authentications from this address: wait a minute")]
     TooManyRefusals,
     /// Too many requests from the caller's address are having their key checked at once

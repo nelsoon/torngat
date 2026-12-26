@@ -31,8 +31,12 @@ pub(super) struct Sent {
 }
 
 impl Sent {
-    pub(super) fn named(&self) -> Named {
-        Named::Key(self.key, self.org.clone())
+    /// It, as it is remembered when it turns out to be nobody's.
+    pub(super) fn unknown(&self) -> UnknownKey {
+        UnknownKey {
+            key: self.key,
+            org: self.org.clone(),
+        }
     }
 
     /// Whose key it is, as the store has it now: `401` without a reason when it is nobody's there;

@@ -138,14 +138,13 @@ async fn an_address_has_a_share_of_the_reads_of_providers() {
     s.end().await;
 }
 
-/// A program that goes on with a removed key, one that ended or one of a disabled account, and a person
-/// with an ended session, are refused 120 times in a minute and then not looked at, with nothing read:
-/// they alone. The others at their address go on, and they are looked at from another address.
+/// A program that goes on with a removed key is refused 120 times in a minute and then not looked at, with
+/// nothing read: it alone, and at that address alone. The others there go on, with good credentials and
+/// with ones that ended or are of a disabled account, as often as they like.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_refused_credential_that_comes_back_is_held_back_alone() {
+async fn an_unknown_key_that_comes_back_is_held_back_alone() {
     let mut s = SignedIn::with_app().await;
     let ann = s.signed("ann").await;
-    let old = s.signed("bob").await;
     let hour = Duration::from_secs(3600);
     let (ended, stored) = s.made_with_token("bob", hour, Duration::from_secs(600));
     let ended = ended.encode();
@@ -162,31 +161,28 @@ async fn a_refused_credential_that_comes_back_is_held_back_alone() {
     let whoami = |text: &str| request("GET", WHOAMI, text, json!(null));
     let with = |n: u8| by(n, "GET", WHOAMI, json!(null));
     let from = an_address();
-    let bad: [&dyn Fn() -> Request<Body>; 4] =
-        [&|| with(2), &|| with(3), &|| with(4), &|| whoami(&ended)];
-    for req in bad {
-        let before = held.entered.load(Ordering::SeqCst);
-        for n in 0..MAX_ASKS {
-            assert_eq!(s.told(&from, req()).await, (401, false), "{n}");
-        }
-        let reads = held.entered.load(Ordering::SeqCst) - before;
-        assert_eq!(reads, MAX_ASKS as usize);
-        for _ in 0..2 * MAX_REFUSALS {
-            assert_eq!(s.told(&from, req()).await, (429, false));
-        }
-        assert_eq!(held.entered.load(Ordering::SeqCst), before + reads);
-        assert_eq!(s.told(&another_address(), req()).await.0, 401);
+    for n in 0..MAX_ASKS {
+        assert_eq!(s.told(&from, with(2)).await, (401, false), "{n}");
     }
-    // A good credential is asked for as often as it likes.
-    for _ in 0..=MAX_ASKS {
-        for good in [with(1), whoami(&ann), whoami(&old)] {
-            assert_eq!(s.told(&from, good).await.0, 200);
+    let reads = held.entered.load(Ordering::SeqCst);
+    assert_eq!(reads, MAX_ASKS as usize);
+    for _ in 0..2 * MAX_REFUSALS {
+        assert_eq!(s.told(&from, with(2)).await, (429, false));
+    }
+    assert_eq!(held.entered.load(Ordering::SeqCst), reads);
+    assert_eq!(s.told(&another_address(), with(2)).await.0, 401);
+    for n in 0..=MAX_ASKS {
+        for ended in [with(3), with(4), whoami(&ended)] {
+            assert_eq!(s.told(&from, ended).await, (401, false), "{n}");
+        }
+        for good in [with(1), whoami(&ann)] {
+            assert_eq!(s.told(&from, good).await.0, 200, "{n}");
         }
     }
     s.end().await;
 }
 
-/// The sessions of an office end in one minute, more than are remembered: whoever sends one is told that it
+/// The sessions of an office end in one minute: whoever sends one is told that it
 /// ended, each time, and the good ones behind that address go on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn many_sessions_that_ended_hold_nobody_back() {

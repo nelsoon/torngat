@@ -58,7 +58,7 @@ pub mod exchange;
 pub(crate) mod proof;
 pub(crate) mod session;
 
-use bounds::{Named, Remembered};
+use bounds::{UnknownKey, UnknownKeys};
 use exchange::Exchange;
 use proof::{Again, Proof};
 
@@ -144,13 +144,14 @@ impl Counts {
 }
 
 /// A source's counts: its refusals in the window that started at `start`, and its key checks in
-/// flight and the credentials remembered, which belong to no window.
+/// flight, which belong to no window.
 #[derive(Debug)]
 struct Window {
     start: Instant,
     refused: u32,
     in_flight: u32,
-    remembered: Remembered,
+    /// In that window. Each counted when it came first.
+    unknown: UnknownKeys,
 }
 
 impl Window {
@@ -159,7 +160,7 @@ impl Window {
             start: now,
             refused: 0,
             in_flight: 0,
-            remembered: Remembered::default(),
+            unknown: UnknownKeys::default(),
         }
     }
 
@@ -171,10 +172,10 @@ impl Window {
         self.open(now) && self.refused >= MAX_REFUSALS
     }
 
-    /// Whether the counts hold anything worth keeping at `now`: a check in flight, a refusal
-    /// in a window that runs, or a credential remembered.
+    /// Whether the counts hold anything worth keeping at `now`: a check in flight, or a refusal
+    /// in a window that runs.
     fn holds(&self, now: Instant) -> bool {
-        self.in_flight > 0 || (self.open(now) && self.refused > 0) || self.remembered.holds(now)
+        self.in_flight > 0 || (self.open(now) && self.refused > 0)
     }
 }
 
@@ -194,8 +195,8 @@ pub(crate) struct Check {
 #[derive(Debug)]
 struct Refusal {
     at: Instant,
-    /// What was refused, if that can be remembered, and whether it may be a guess.
-    of: Option<(Named, bool)>,
+    /// The key that nobody recorded, if it is that.
+    of: Option<UnknownKey>,
 }
 
 impl Check {
@@ -205,21 +206,20 @@ impl Check {
         self.refused = Some(Refusal { at: now, of: None });
     }
 
-    /// The same of a credential that can come back, which counts less often
-    /// ([`Remembered::refused`]). `guess`: nobody knows it.
-    fn refused_of(mut self, what: Named, guess: bool, now: Instant) {
-        let of = Some((what, guess));
+    /// The same of a key that nobody recorded, which counts once ([`UnknownKeys::refused`]).
+    fn refused_unknown(mut self, key: UnknownKey, now: Instant) {
+        let of = Some(key);
         self.refused = Some(Refusal { at: now, of });
     }
 
-    /// Whether `what` was refused so often that it is not looked at now ([`bounds::MAX_ASKS`]).
-    fn spent(&self, what: &Named, now: Instant) -> bool {
+    /// Whether `key` was refused so often that it is not looked at now ([`bounds::MAX_ASKS`]).
+    fn spent(&self, key: &UnknownKey, now: Instant) -> bool {
         let c = self.limit.lock();
         let window = match self.bucket {
             Bucket::Own(s) => c.sources.get(&s),
             Bucket::Overflow => Some(&c.overflow),
         };
-        window.is_some_and(|w| w.remembered.spent(what, now))
+        window.is_some_and(|w| w.open(now) && w.unknown.spent(key))
     }
 }
 
@@ -302,17 +302,16 @@ impl RefusalLimit {
         let Some(w) = window else { return };
         w.in_flight = w.in_flight.saturating_sub(1);
         let now = refused.as_ref().map_or_else(Instant::now, |r| r.at);
-        let counts = refused.is_some_and(|r| match r.of {
-            Some((what, guess)) => w.remembered.refused(what, guess, now),
-            None => true,
-        });
-        if counts {
+        if let Some(refusal) = refused {
             // The window opens at the first refusal, not when the counts were made (#157).
             if !w.open(now) || w.refused == 0 {
                 w.start = now;
                 w.refused = 0;
+                w.unknown = UnknownKeys::default();
             }
-            w.refused = w.refused.saturating_add(1);
+            if refusal.of.is_none_or(|key| w.unknown.refused(key)) {
+                w.refused = w.refused.saturating_add(1);
+            }
         }
         if let Bucket::Own(s) = bucket
             && !w.holds(now)
@@ -506,17 +505,6 @@ enum Credential {
     NotHere,
 }
 
-impl Credential {
-    /// It, if it can be remembered once it was refused.
-    fn named(&self) -> Option<Named> {
-        match self {
-            Self::KeyThere(sent) => Some(sent.named()),
-            Self::Session(sent) => sent.named(),
-            Self::Key(_) | Self::Token(_) | Self::NotHere => None,
-        }
-    }
-}
-
 impl From<Option<AdminFingerprint>> for Credential {
     fn from(key: Option<AdminFingerprint>) -> Self {
         Self::Key(key)
@@ -701,17 +689,20 @@ async fn admit<'g>(
 }
 
 /// The gate's second step ([`gate`]): who calls, from what the request came with. A refusal is
-/// counted as the check (`in_check`) ends: a token's as a key's, for now (#557), and by
-/// [`Remembered`] that of a credential which can come back.
+/// counted as the check (`in_check`) ends: a token's as a key's, for now (#557), and
+/// that of an account's key which nobody recorded once ([`UnknownKeys`]).
 async fn identify(
     state: &AppState,
     presented: &Credential,
     check: KeyCheck,
     in_check: Option<Check>,
 ) -> Result<Caller, ApiError> {
-    let named = presented.named();
-    if let (Some(c), Some(what)) = (&in_check, &named)
-        && c.spent(what, Instant::now())
+    let key = match presented {
+        Credential::KeyThere(sent) => Some(sent.unknown()),
+        _ => None,
+    };
+    if let (Some(c), Some(key)) = (&in_check, &key)
+        && c.spent(key, Instant::now())
     {
         return Err(ApiError::TooManyRefusals);
     }
@@ -726,19 +717,16 @@ async fn identify(
         return caller;
     };
     let now = Instant::now();
-    match (e, named) {
-        // It was somebody's, so it is no guess.
-        (ApiError::SessionEnded | ApiError::KeyExpired | ApiError::AccountDisabled, Some(what)) => {
-            c.refused_of(what, false, now)
-        }
-        (ApiError::Unauthenticated, Some(what @ Named::Key(..))) => c.refused_of(what, true, now),
-        // A session that is not there, or whose secret did not hold: each time.
+    // Not one that ended ([`ApiError::SessionEnded`], [`ApiError::KeyExpired`]) or is of a disabled
+    // account: it was somebody's, so it is no guess.
+    match (e, key) {
+        (ApiError::Unauthenticated, Some(key)) => c.refused_unknown(key, now),
         (
             ApiError::Unauthenticated | ApiError::TokenRefused(_) | ApiError::SignInRefusedForNow,
             _,
         ) => c.refused(now),
         // As in [`authenticate`].
-        (ApiError::Internal(_), Some(Named::Key(..))) => c.refused(now),
+        (ApiError::Internal(_), Some(_)) => c.refused(now),
         _ => {}
     }
     caller
@@ -2526,84 +2514,33 @@ mod tests {
         assert_eq!((bounds::MAX_ASKS, bounds::MAX_REMEMBERED), (120, 16));
     }
 
-    fn named(n: usize) -> Named {
-        let org = torngat_api::Name::new("acme").unwrap_or_else(|_| unreachable!());
-        Named::Key(AdminFingerprint([u8::try_from(n).unwrap_or(0); 32]), org)
-    }
-
-    /// A refusal of `named(key)`, a guess or not, from `source` at `now`.
-    fn refuse_named(l: &RefusalLimit, source: Source, (key, guess): (usize, bool), now: Instant) {
-        let check = l.admit(source, now).unwrap_or_else(|e| unreachable!("{e}"));
-        check.refused_of(named(key), guess, now);
-    }
-
-    fn is_spent(l: &RefusalLimit, source: Source, key: usize, now: Instant) -> bool {
-        let check = l.admit(source, now).unwrap_or_else(|e| unreachable!("{e}"));
-        check.spent(&named(key), now)
-    }
-
-    /// A credential refused 120 times is looked at again a minute after its first refusal at the
-    /// latest: it may be good by then. One that nobody knows counts once in that time, and again after.
+    /// A key refused 120 times is looked at again when its address's minute ends: it may be recorded by
+    /// then. One that nobody knows counts once in that time, and again after.
     #[test]
-    fn a_credential_that_is_good_again_waits_a_minute_at_most() {
+    fn a_key_that_is_good_again_waits_a_minute_at_most() {
         let t0 = Instant::now();
         let l = RefusalLimit::at(t0);
+        let key = |n| UnknownKey {
+            key: AdminFingerprint([n; 32]),
+            org: torngat_api::Name::new("acme").unwrap_or_else(|_| unreachable!()),
+        };
+        let admit = |source, now| l.admit(source, now).unwrap_or_else(|e| unreachable!("{e}"));
         let (a, late) = (ip("192.0.2.1"), t0 + REFUSAL_WINDOW - SWEEP_EVERY);
         for n in 0..bounds::MAX_ASKS {
-            assert!(!is_spent(&l, a, 1, late), "{n}");
-            refuse_named(&l, a, (1, true), if n == 0 { t0 } else { late });
+            assert!(!admit(a, late).spent(&key(1), late), "{n}");
+            let now = if n == 0 { t0 } else { late };
+            admit(a, now).refused_unknown(key(1), now);
         }
-        assert!(is_spent(&l, a, 1, late));
-        assert!(!is_spent(&l, a, 2, late));
-        assert!(!is_spent(&l, ip("192.0.2.2"), 1, late));
-        let over = t0 + REFUSAL_WINDOW;
-        assert!(!is_spent(&l, a, 1, over));
-        for n in 0..MAX_REFUSALS {
-            assert!(!l.full(a, over), "{n}");
-            let now = over + REFUSAL_WINDOW * n;
-            refuse_named(&l, a, (1, true), now);
-            refuse_named(&l, a, (1, true), now);
+        assert!(admit(a, late).spent(&key(1), late));
+        assert!(!admit(a, late).spent(&key(2), late));
+        assert!(!admit(ip("192.0.2.2"), late).spent(&key(1), late));
+        for n in 1..=MAX_REFUSALS {
+            let now = t0 + REFUSAL_WINDOW * n;
+            assert!(!admit(a, now).spent(&key(1), now));
+            admit(a, now).refused_unknown(key(1), now);
+            admit(a, now).refused_unknown(key(1), now);
             assert_eq!(l.lock().of(a).map(|w| w.refused), Some(1));
         }
-    }
-
-    /// Of one address 16 refused credentials are remembered, and none is forgotten for another. A 17th
-    /// that nobody knows counts each time it is refused; one that ended never does.
-    #[test]
-    fn past_the_credentials_remembered_only_guesses_count() {
-        let t0 = Instant::now();
-        for guess in [true, false] {
-            let l = RefusalLimit::at(t0);
-            let a = ip("192.0.2.1");
-            for _ in 0..bounds::MAX_ASKS {
-                for key in 0..bounds::MAX_REMEMBERED {
-                    refuse_named(&l, a, (key, false), t0);
-                }
-            }
-            for n in 0..MAX_REFUSALS {
-                assert!(!l.full(a, t0), "{n}");
-                assert!((0..bounds::MAX_REMEMBERED).all(|key| is_spent(&l, a, key, t0)));
-                refuse_named(&l, a, (bounds::MAX_REMEMBERED, guess), t0);
-            }
-            assert_eq!(l.full(a, t0), guess);
-        }
-    }
-
-    /// What is remembered goes with its minute: the addresses that hold nothing else make room for
-    /// others, which share one count until then.
-    #[test]
-    fn remembered_credentials_make_room_after_a_minute() {
-        let t0 = Instant::now();
-        let l = RefusalLimit::at(t0);
-        for i in 0..MAX_SOURCES {
-            refuse_named(&l, v4(i), (1, false), t0);
-        }
-        assert_eq!(len(&l), MAX_SOURCES);
-        let newcomer = |now| l.admit(v4(MAX_SOURCES), now).map(|c| c.bucket);
-        assert!(matches!(newcomer(t0 + SWEEP_EVERY), Ok(Bucket::Overflow)));
-        let later = t0 + REFUSAL_WINDOW + SWEEP_EVERY;
-        assert!(matches!(newcomer(later), Ok(Bucket::Own(_))));
-        assert!(len(&l) <= 1);
     }
 
     #[test]

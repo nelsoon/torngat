@@ -89,11 +89,6 @@ impl Sent {
         Self { token, org, by }
     }
 
-    pub(super) fn named(&self) -> Option<Named> {
-        let id = self.token.as_ref()?.id().clone();
-        Some(Named::Session(id, self.org.clone()))
-    }
-
     /// Whose session it is, as the store has it now. `401` without a reason unless its secret held;
     /// `503` while that cannot be told.
     pub(super) async fn check(&self, state: &AppState) -> Result<Caller, ApiError> {
