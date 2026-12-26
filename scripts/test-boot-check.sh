@@ -124,6 +124,11 @@ waits() { (CLOCK=0; healthy_for_30s); echo $?; }
 healthy_at() { (CLOCK=0; healthy_for_30s && echo "$CLOCK"); }
 
 mkdir -p "$T/run/torngat" "$T/var/lib/torngat" "$T/usr/lib/extension-release.d"
+# The formula program's socket, as a run of it that got to serve left it.
+socket=$T/run/torngat-formulas/s
+served() { python3 -I -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$socket"; }
+mkdir "$T/run/torngat-formulas"
+served
 touch "$T/usr/lib/extension-release.d/extension-release.torngat-platform"
 # The node's hardening as a hardened kernel shows it (#144 step 1).
 mkdir -p "$T/proc/sys/kernel/yama" "$T/sys/kernel/security"
@@ -306,6 +311,17 @@ FORMULAS=last
 report 35 "$(healthy_at)" "member, formula program between two runs at the last look: waits"
 FORMULAS=ended
 report 3 "$(waits)" "member, formula program active at the first sample only: never healthy"
+# One that ends at each start is active at every sample, and never makes its socket.
+rm "$socket"
+for FORMULAS in active restarting; do
+  report "torngat-formulas to be active" "$(waiting_for)" "member, formula program $FORMULAS without its socket: not healthy"
+  report 3 "$(waits)" "member, formula program $FORMULAS and never a socket: never healthy"
+done
+touch "$socket"
+report 3 "$(waits)" "member, a file in the place of the formula program's socket: never healthy"
+rm "$socket"
+served
+report 0 "$(waits)" "member, formula program restarting, its socket made: healthy"
 # The other programs' runs count on beside it, also one that began while it was not active.
 FORMULAS=seldom CTL=again
 report 55 "$(healthy_at)" "member, controller program restarted while the formula program was not active: 30 s anew"
