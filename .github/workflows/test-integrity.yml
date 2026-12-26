@@ -7,9 +7,10 @@ permissions:
 # The approval labels (risk-high-approved, tests-change-approved) count only while they are on the
 # PR and only if the repository owner made the latest `labeled` event for them (issue events API).
 # Labels and events are read live, so re-running a job after a label change sees the change.
-# That event must also be later than the last push to the PR's branch and the last change of its base,
-# or the owner approved another diff: approvals-reset fails on a fork PR, and a run that is no push
-# (an edited title, a re-open, a label) skips it, or can come before it has ended. The times are those
+# That event must also be later than the last push to the PR's branch and the last change of its base
+# (also when it was put in a stack or taken out: the gates then compare with another branch), or the
+# owner approved another diff: approvals-reset fails on a fork PR, and a run that is no push (an
+# edited title, a re-open, a label) skips it, or can come before it has ended. The times are those
 # that GitHub records, of the push in the activity of the head's repository: a commit's own dates are
 # written by its author. An answer that is missing, or is not about this head, means not approved.
 # The label tests-weakened (added or removed by the security review at each run) fails
@@ -97,10 +98,15 @@ jobs:
               return 1
             fi
             push=$(gh api -X GET "repositories/$HEAD_REPO/activity" -f ref="refs/heads/$HEAD_REF" -F per_page=1 \
-              --jq '.[0] | "\(.after) \(.timestamp)"') || return 1
-            based=$(awk -F '\t' '$1 ~ /^(base_ref_changed|automatic_base_change_succeeded)$/ { v = $4 } END { print v }' <<<"$events")
-            [[ ${push% *} == "$HEAD_SHA" && $at > ${push#* } && $at > $based ]] && return 0
-            echo "$1 was added at $at, not after the last push (${push:-not known}) and the last change of the base (${based:-none}): it does not count. The owner removes it and adds it again." >&2
+              --jq '.[0] | "\(.after) \(.timestamp)"') || push="not known"
+            if [ "${push% *}" != "$HEAD_SHA" ]; then
+              echo "$1 does not count in this run: the last push that GitHub lists ($push) is not of this commit ($HEAD_SHA). The list may only be late: run this job again. Only if that does not help, the owner removes the label and adds it again." >&2
+              return 1
+            fi
+            # Another base, or in or out of a stack, whose PRs are compared with `main`.
+            based=$(awk -F '\t' '$1 ~ /^(base_ref_changed|automatic_base_change_succeeded|added_to_stack|removed_from_stack)$/ { v = $4 } END { print v }' <<<"$events")
+            [[ $at > ${push#* } && $at > $based ]] && return 0
+            echo "$1 was added at $at, not after the last push (${push#* }) and the last change of the base or the stack (${based:-none}): it does not count. The owner removes it and adds it again." >&2
             return 1
           }
           if approved tests-change-approved; then
@@ -183,10 +189,15 @@ jobs:
               return 1
             fi
             push=$(gh api -X GET "repositories/$HEAD_REPO/activity" -f ref="refs/heads/$HEAD_REF" -F per_page=1 \
-              --jq '.[0] | "\(.after) \(.timestamp)"') || return 1
-            based=$(awk -F '\t' '$1 ~ /^(base_ref_changed|automatic_base_change_succeeded)$/ { v = $4 } END { print v }' <<<"$events")
-            [[ ${push% *} == "$HEAD_SHA" && $at > ${push#* } && $at > $based ]] && return 0
-            echo "$1 was added at $at, not after the last push (${push:-not known}) and the last change of the base (${based:-none}): it does not count. The owner removes it and adds it again." >&2
+              --jq '.[0] | "\(.after) \(.timestamp)"') || push="not known"
+            if [ "${push% *}" != "$HEAD_SHA" ]; then
+              echo "$1 does not count in this run: the last push that GitHub lists ($push) is not of this commit ($HEAD_SHA). The list may only be late: run this job again. Only if that does not help, the owner removes the label and adds it again." >&2
+              return 1
+            fi
+            # Another base, or in or out of a stack, whose PRs are compared with `main`.
+            based=$(awk -F '\t' '$1 ~ /^(base_ref_changed|automatic_base_change_succeeded|added_to_stack|removed_from_stack)$/ { v = $4 } END { print v }' <<<"$events")
+            [[ $at > ${push#* } && $at > $based ]] && return 0
+            echo "$1 was added at $at, not after the last push (${push#* }) and the last change of the base or the stack (${based:-none}): it does not count. The owner removes it and adds it again." >&2
             return 1
           }
           labels=$(gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name')

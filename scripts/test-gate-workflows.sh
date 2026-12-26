@@ -4,7 +4,7 @@
 # label check of claude-review.yml, run as they are in a scratch git repository with a stub `gh`
 # (labels and label events from the test, no network), and static checks of the permissions and
 # Claude tool rules in the workflows.
-# Needs python3 with PyYAML (python3-yaml) and git. Usage: scripts/test-gate-workflows.sh [-v]
+# Needs python3 with PyYAML (python3-yaml), jq and git. Usage: scripts/test-gate-workflows.sh [-v]
 set -euo pipefail
 export LC_ALL=C
 cd "$(dirname "$0")/.."
@@ -33,10 +33,10 @@ PY
 }
 for j in approvals-reset test-integrity risk-gate; do block "$j" >"$tmp/$j.sh"; done
 
-# A stub gh: labels from $tmp/labels (one per line), events from $tmp/events (event, label, actor and
-# time, as the block asks for them, oldest first), the last push from $tmp/pushed (its head and time;
-# no file: the call fails), the branch that the PR is on from $tmp/below (no file: the call fails), DELETE calls
-# logged to $tmp/deleted.
+# A stub gh, which answers in the API's JSON and runs the caller's --jq on it, as gh does: labels from
+# $tmp/labels (one per line), events from $tmp/events (JSON, oldest first), the last push from
+# $tmp/pushed (JSON), the branch that the PR is on from $tmp/below. No file: the call fails. DELETE
+# calls are logged to $tmp/deleted.
 mkdir -p "$tmp/bin"
 echo main >"$tmp/below"
 cat >"$tmp/bin/gh" <<'SH'
@@ -44,16 +44,20 @@ cat >"$tmp/bin/gh" <<'SH'
 set -euo pipefail
 args="$*"
 case $args in
-  *"-X DELETE "*) printf '%s\n' "${args##*/labels/}" | sed 's/ .*//' >>"$STUB/deleted" ;;
-  *"/labels --jq"*) if [ -e "$STUB/labels-fail" ]; then echo "stub gh: labels call failed" >&2; exit 1; fi
-    cat "$STUB/labels" ;;
-  "api --paginate repos/o/r/issues/1/events?per_page=100 --jq "*)
+  *"-X DELETE "*) printf '%s\n' "${args##*/labels/}" | sed 's/ .*//' >>"$STUB/deleted"; exit ;;
+esac
+[ "${*: -2:1}" = --jq ] || { echo "stub gh: no --jq at the end: $args" >&2; exit 3; }
+case ${args%% --jq *} in
+  "api repos/o/r/issues/1/labels") if [ -e "$STUB/labels-fail" ]; then echo "stub gh: labels call failed" >&2; exit 1; fi
+    json=$(jq -nR '[inputs | select(. != "") | {name: ., color: "cf222e"}]' "$STUB/labels") ;;
+  "api --paginate repos/o/r/issues/1/events?per_page=100")
     if [ -e "$STUB/events-fail" ]; then echo "stub gh: events call failed" >&2; exit 1; fi
-    cat "$STUB/events" ;;
-  "api -X GET repositories/7/activity -f ref=refs/heads/feature/x -F per_page=1 --jq "*) cat "$STUB/pushed" ;;
-  "api repos/o/r/pulls/1 --jq .base.ref") cat "$STUB/below" ;;
+    json=$(cat "$STUB/events") ;;
+  "api -X GET repositories/7/activity -f ref=refs/heads/feature/x -F per_page=1") json=$(cat "$STUB/pushed") ;;
+  "api repos/o/r/pulls/1") json=$(jq -nR '{number: 1, base: {ref: input}}' "$STUB/below") ;;
   *) echo "stub gh: unexpected call: $args" >&2; exit 3 ;;
 esac
+jq -r "${*: -1}" <<<"$json"
 SH
 chmod +x "$tmp/bin/gh"
 
@@ -97,24 +101,27 @@ pr() {
 # gate JOB LABELS EVENTS [RESET] [PUSHED]: run the job's block on the current branch; prints pass or
 # fail. EVENTS: "LABEL ACTOR [SECOND]" for a label added, "base_ref_changed ACTOR SECOND" for another
 # base, and so on. RESET: the result of approvals-reset, default success. PUSHED: the second of the
-# last push, default 10, before the default of the events, 20; none: it cannot be read; or
-# "SECOND SHA", when that is not of this head.
+# last push, default 10, before the default of the events, 20; none: it cannot be read; empty: no push
+# is listed; or "SECOND SHA", when that is not of this head.
 at() { printf '2026-01-01T00:00:%02dZ' "$1"; }
 gate() {
   local head what who when pushed=${5:-10}
   head=$(g rev-parse HEAD)
   printf '%s' "$2" | tr ',' '\n' >"$tmp/labels"
-  : >"$tmp/events"
+  # As the API writes them: only the event of a label has one, and an account that is gone is null.
   while read -r what who when; do
     [ -n "$what" ] || continue
-    case $what in *base*) printf '%s\t-\t' "$what" ;; *) printf 'labeled\t%s\t' "$what" ;; esac
-    printf '%s\t%s\n' "$who" "$(at "${when:-20}")"
-  done <<<"${3//,/$'\n'}" >>"$tmp/events"
-  rm -f "$tmp/pushed"
+    jq -n --arg e "$what" --arg who "$who" --arg at "$(at "${when:-20}")" '
+      (if $who == "gone" then null else {login: $who, type: "User"} end) as $actor
+      | if $e | test("base|stack") then {event: $e} else {event: "labeled", label: {name: $e, color: "cf222e"}} end
+      | . + {actor: $actor, created_at: $at, commit_id: null}'
+  done <<<"${3//,/$'\n'}" | jq -s . >"$tmp/events"
   case $pushed in
-    none) ;;
-    *" "*) echo "${pushed#* } $(at "${pushed% *}")" >"$tmp/pushed" ;;
-    *) echo "$head $(at "$pushed")" >"$tmp/pushed" ;;
+    none) rm -f "$tmp/pushed" ;;
+    empty) echo '[]' >"$tmp/pushed" ;;
+    *) case $pushed in *" "*) what=${pushed#* } ;; *) what=$head ;; esac
+      jq -n --arg sha "$what" --arg at "$(at "${pushed% *}")" \
+        '[{before: "0", after: $sha, ref: "refs/heads/feature/x", timestamp: $at, activity_type: "push"}]' >"$tmp/pushed" ;;
   esac
   : >"$tmp/deleted"
   if (cd "$repo" && STUB=$tmp PATH=$tmp/bin:$PATH BASE=main OWNER=owner PR=1 REPO=o/r RESET=${4:-success} \
@@ -230,15 +237,24 @@ fresh "label, push, label again by someone else" fail "LABEL owner 20,LABEL clau
 fresh "label in the second of the push" fail "LABEL owner 20" skipped 20
 fresh "label, another base, then an edited title" fail "LABEL owner 20,base_ref_changed owner 30"
 fresh "label, a base that GitHub moved, then an edited title" fail "LABEL owner 20,automatic_base_change_succeeded owner 30"
-fresh "another base, then the label" pass "base_ref_changed owner 15,LABEL owner 20"
-fresh "the last push cannot be read" fail "LABEL owner 20" skipped none
+fresh "label, then put in a stack" fail "LABEL owner 20,added_to_stack owner 30"
+fresh "label, then taken out of a stack" fail "added_to_stack owner 15,LABEL owner 20,removed_from_stack owner 30"
+fresh "another base and a stack, then the label" pass "base_ref_changed owner 14,added_to_stack owner 15,LABEL owner 20"
+fresh "label by an account that is gone" fail "LABEL gone 20"
+# When the push is not known, or of another commit, the list may be late: the log says to run it again.
+again() { grep -q "run this job again" "$tmp/out" && echo "$1, run again" || echo "$1"; }
+one=("risk:low,risk-high-approved" "risk-high-approved owner 20" skipped)
+check "risk-gate: the last push cannot be read" "fail, run again" "$(again "$(gate risk-gate "${one[@]}" none)")"
+check "risk-gate: no push is listed" "fail, run again" "$(again "$(gate risk-gate "${one[@]}" empty)")"
+check "risk-gate: the push is not listed yet" "fail, run again" "$(again "$(gate risk-gate "${one[@]}" "10 aaaa")")"
+check "risk-gate: a later push" fail "$(again "$(gate risk-gate "${one[@]}" 30)")"
 touch "$tmp/events-fail"
 fresh "the events cannot be read" fail "LABEL owner 20"
 rm "$tmp/events-fail"
 # Each label for itself: the one given again does not bring the other.
-again="risk-high-approved owner 20,tests-change-approved owner 20,risk-high-approved owner 40"
-check "risk-gate: its label given again after a push" pass "$(gate risk-gate "$both" "$again" skipped 30)"
-check "test-integrity: only the other label given again after a push" fail "$(gate test-integrity "$both" "$again" skipped 30)"
+one_again="risk-high-approved owner 20,tests-change-approved owner 20,risk-high-approved owner 40"
+check "risk-gate: its label given again after a push" pass "$(gate risk-gate "$both" "$one_again" skipped 30)"
+check "test-integrity: only the other label given again after a push" fail "$(gate test-integrity "$both" "$one_again" skipped 30)"
 
 # --- A stack: what comes from the PR below is said, and changes no result -----------------------
 # stacked NAME BELOW OWN: a PR with OWN on the branch `below`, itself a PR from main with BELOW.
