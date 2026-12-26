@@ -1436,9 +1436,10 @@ async fn progress_requests_past_the_queue_end_the_watch() {
 /// mark or to get it: the server puts a mark on the watch's answer stream before it reads the next
 /// request, and that stream keeps its order and loses nothing unless it ends, which ends the watch.
 /// So the client counts the request as answered, and may ask as many again. Here one request far
-/// ahead stays unanswered, a write makes a mark, a full count of requests asks for that mark again,
-/// and then come as many far ahead as the bound still leaves. No waiting: the server reads requests
-/// in order, so how it refuses the one after them, which no watch may send, says that it took all.
+/// ahead stays unanswered, a write makes a mark, a full count of requests asks for that mark or for
+/// the entry before it, and then come as many far ahead as the bound still leaves. No waiting: the
+/// server reads requests in order, so how it refuses the one after them, which no watch may send,
+/// says that it took all.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_progress_request_a_sent_mark_covers_is_not_held() {
     const FULL: usize = crate::bounds::WATCH_QUEUE;
@@ -1468,8 +1469,8 @@ async fn a_progress_request_a_sent_mark_covers_is_not_held() {
             other => panic!("{other:?}"),
         }
     };
-    for _ in 0..FULL {
-        ask(marked).await;
+    for n in 0..FULL as u64 {
+        ask(marked - n % 2).await;
     }
     for _ in 1..FULL {
         ask(FAR).await;
