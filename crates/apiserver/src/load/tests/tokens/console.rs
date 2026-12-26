@@ -248,11 +248,16 @@ impl Served {
 
     /// The console, opened with the key number `n` of a service account.
     async fn console_by_key(&self, n: u8) -> Open {
+        let open = self.asked_by_key(n).await;
+        open.unwrap_or_else(|s| panic!("{s}"))
+    }
+
+    /// The same, or the status that refused it.
+    async fn asked_by_key(&self, n: u8) -> Result<Open, StatusCode> {
         let key = testing::proved(Some(torngat_pki::admin::AdminFingerprint([n; 32])));
         let app = self.s.app.clone().layer(axum::Extension(key));
         let at = serve(app, &self.from).await;
-        let open = self.asked_at(at, None).await;
-        open.unwrap_or_else(|s| panic!("{s}"))
+        self.asked_at(at, None).await
     }
 
     async fn asked_at(
@@ -495,6 +500,36 @@ async fn a_console_by_the_channel_ends_with_what_let_it_in() {
     a.s.end().await;
 }
 
+/// #571: so does the console of a service account's key over the channel: nothing is asked of the channel
+/// for an account without a role; one with it types on the guest, until its key is removed or it is
+/// disabled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_console_by_the_channel_ends_with_a_service_account_s_key() {
+    let a = Served::by_channel(LONG).await;
+    with_app(&a).await;
+    a.s.e.new_key("app", "cd", 2).await;
+    a.s.e.new_account("other").await;
+    a.s.e.new_key("other", "ci", 3).await;
+    let refused = a.asked_by_key(3).await.map(drop);
+    assert_eq!(refused.unwrap_err(), StatusCode::FORBIDDEN);
+    let none = a.opened.lock().await.try_recv();
+    assert!(none.is_err(), "the channel was asked");
+
+    let app = format!("{ALL}/app");
+    for (key, method, uri, body) in [
+        (1, "DELETE", format!("{app}/keys/ci"), json!({})),
+        (2, "PATCH", app, is_disabled(true)),
+    ] {
+        let mut open = a.console_by_key(key).await;
+        open.ws.send(Message::binary("typed")).await.unwrap();
+        assert_eq!(open.typed.recv().await.unwrap(), b"typed");
+        open.stays_open(SOON * 4).await;
+        a.s.e.done(method, &uri, body).await;
+        assert_eq!(open.end().await, (1008, SIGNED_OUT.to_owned()), "{method}");
+    }
+    a.s.end().await;
+}
+
 /// #571: a console that its node or its guest ended is closed for good (1000); one that the channel
 /// ended with an error, or whose node-facing program stops or is gone, says to open it again (1012),
 /// as neither of them ended it.
@@ -613,16 +648,19 @@ async fn an_open_console_ends_with_its_key() {
     a.s.end().await;
 }
 
+/// Makes the service account `app` with the key number 1 and the role `editor` on the project. The path
+/// of that role is returned.
+async fn with_app(a: &Served) -> String {
+    a.s.e.new_account("app").await;
+    a.s.e.new_key("app", "ci", 1).await;
+    let made = a.s.e.done("POST", WEB, acme_s("editor", "app")).await;
+    format!("{WEB}/{}", made["metadata"]["uid"].as_str().unwrap())
+}
+
 /// E18: so does the console of a service account's key: when the key is removed, when its account is
 /// disabled, with the role it was given, and at the key's own end, not at the check after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_open_console_ends_with_a_service_account_s_key() {
-    let with_app = async |a: &Served| {
-        a.s.e.new_account("app").await;
-        a.s.e.new_key("app", "ci", 1).await;
-        let made = a.s.e.done("POST", WEB, acme_s("editor", "app")).await;
-        format!("{WEB}/{}", made["metadata"]["uid"].as_str().unwrap())
-    };
     let app = format!("{ALL}/app");
     let ci = format!("{app}/keys/ci");
     for (method, uri, body, why) in [

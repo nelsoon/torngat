@@ -621,8 +621,30 @@ fn the_serving_program_opens_no_customers_listener() {
     assert!(said.contains("another program has its own"), "{said}");
 }
 
+/// The files under `dir`, by their paths from `top` in order, that are a private key: by the name, or by
+/// what is in them.
+fn private_keys(top: &Path, dir: &Path) -> Vec<String> {
+    let mut keys = Vec::new();
+    for f in std::fs::read_dir(dir).unwrap() {
+        let path = f.unwrap().path();
+        let text = || std::fs::read(&path).unwrap_or_default();
+        let is_key = || {
+            path.extension().is_some_and(|e| e == "key")
+                || text().windows(11).any(|w| w == b"PRIVATE KEY")
+        };
+        if path.is_dir() {
+            keys.extend(private_keys(top, &path));
+        } else if is_key() {
+            keys.push(path.strip_prefix(top).unwrap().display().to_string());
+        }
+    }
+    keys.sort();
+    keys
+}
+
 /// #571: the customers' program answers on both of the customers' listeners, under `api.torngat`,
 /// with a key and a certificate that it asked for itself; so it does without the serving program.
+/// It has that key alone, and neither of the two programs beside it has it.
 #[test]
 fn the_customers_program_serves_the_customers_listeners() {
     let dir = tempfile::tempdir().unwrap();
@@ -648,6 +670,18 @@ fn the_customers_program_serves_the_customers_listeners() {
     for f in ["tls/api.key", "tls/api.pem"] {
         assert!(n.tenant_dir().join(f).exists(), "{f}");
     }
+    // Each program's keys lie in its own directory, and no other's.
+    let keys = |dir: PathBuf| private_keys(&dir, &dir);
+    let ctl = keys(common::ctl(&n.a));
+    let ctl: Vec<_> = ctl.iter().map(String::as_str).collect();
+    assert!(
+        matches!(ctl[..], [platform, member, "pki/ca.key"]
+            if platform == "keys/platform.key" && member.starts_with("member/peer-")),
+        "{ctl:?}"
+    );
+    let serve_s = ["tls/controller.key", "tls/platform-api.key"];
+    assert_eq!(keys(common::serving(&n.a)), serve_s);
+    assert_eq!(keys(n.tenant_dir()), ["tls/api.key"]);
     serving.kill();
     answers();
     assert!(tenant.running(), "{}", tenant.stderr());
@@ -1961,9 +1995,9 @@ fn a_scheduling_program_ends_once_another_took_its_liveness_call() {
     assert!(second.running(), "{}", second.stderr());
 }
 
-/// E12, S8-N3 (#144 S2-8c): on a leader that led and heard its nodes for more than a minute, the
-/// serving program killed (its table is then empty), then the scheduling program: no node is
-/// written `offline` because of either, and placements come back.
+/// E12, S8-N3 (#144 S2-8c): the customers' program killed (#571), and, once the leader led and heard
+/// its nodes for more than a minute after it, the serving program (its table is then empty), then the
+/// scheduling program: no node is written `offline` because of one, and placements come back.
 #[test]
 fn neither_client_program_killed_shows_a_node_offline() {
     let dir = tempfile::tempdir().unwrap();
@@ -1978,7 +2012,7 @@ fn neither_client_program_killed_shows_a_node_offline() {
     let none_offline = |while_: Duration| {
         let end = Instant::now() + while_;
         while Instant::now() < end {
-            if n.api_up() {
+            if n.operators_up() {
                 for node in ["n1", "w1"] {
                     let (s, r) = n.call("GET", &format!("/v1/platform/nodes/{node}"), None);
                     let state = r["status"]["reachability"]["state"].as_str();
@@ -1988,7 +2022,14 @@ fn neither_client_program_killed_shows_a_node_offline() {
             std::thread::sleep(Duration::from_millis(300));
         }
     };
+    // The customers' program (#571), before the minute: nothing that hears or places waits for it.
+    let others = |p: &Program| (p.controller.0.id(), p.serving.pid(), p.scheduling.pid());
+    let (before, pid) = (others(&program), program.tenant.pid());
+    program.tenant.kill();
+    another(&program.tenant, pid);
+    n.wait_api(&mut program);
     none_offline(torngat_controller::REACHABILITY_OFFLINE_AFTER + Duration::from_secs(6));
+    assert_eq!(others(&program), before, "one ended with it");
     // The serving program first: the scheduling program has led for the minute then, so only the
     // stream's later opening keeps from `offline` a node that is not heard again for a while.
     worker.stop();
@@ -2223,21 +2264,14 @@ fn the_customers_and_the_serving_program_serve_each_other_s_socket() {
     assert!(!theirs.path.exists() && !ours.path.exists(), "left");
 }
 
-/// #571: an image of a customer's project, uploaded through the customers' API, is imported by a node:
-/// the bytes lie with the customers' program, in its directory alone, and the node, which reaches
-/// only the serving program, reads them through both. They go once the image is ready.
-#[test]
-fn a_project_s_upload_is_read_by_a_node_through_the_customers_program() {
+/// The image that [`upload`] makes.
+const UP: &str = "/v1/orgs/acme/projects/web/images/up";
+
+/// Makes the image `up` in a project, on a pool of `worker`, and sends its bytes, all in one part, not
+/// finished yet. How many they are.
+fn upload(n: &Node, worker: &Worker) -> usize {
     const GIB: u64 = 1 << 30;
-    let dir = tempfile::tempdir().unwrap();
-    let rt = tokio::runtime::Runtime::new().unwrap();
-    let n = Node::new(init_with(dir.path(), &["--roles", "controller"]));
-    let mut agent = n.agent();
-    n.wait_socket(&mut agent);
-    let mut program = n.program();
-    n.wait_api(&mut program);
-    let worker = Worker::join(&rt, dir.path(), &n, "w1");
-    ask_for(&n, 0..0);
+    ask_for(n, 0..0);
     std::fs::create_dir_all(worker.root.join("pools/data")).unwrap();
     let make = |uri: &str, spec: serde_json::Value| {
         let (s, v) = n.call("POST", uri, Some(serde_json::json!({"spec": spec})));
@@ -2251,7 +2285,7 @@ fn a_project_s_upload_is_read_by_a_node_through_the_customers_program() {
         "/v1/platform/volumeTypes?volume_type_id=fast",
         serde_json::json!({"pools": ["data"]}),
     );
-    let pool = eventually(&n, "/v1/platform/storagePools/data", "ready", |p| {
+    let pool = eventually(n, "/v1/platform/storagePools/data", "ready", |p| {
         p["status"]["ready"] == true
     });
     assert!(
@@ -2261,7 +2295,6 @@ fn a_project_s_upload_is_read_by_a_node_through_the_customers_program() {
 
     let disk: Vec<u8> = (0..3u32 << 20).map(|i| (i % 251) as u8).collect();
     let sha = torngat_pki::hex_sha256(&disk);
-    const UP: &str = "/v1/orgs/acme/projects/web/images/up";
     make(
         "/v1/orgs/acme/projects/web/images?image_id=up",
         serde_json::json!({"source": {"checksum": {"sha256": sha}}, "volume_type": "fast"}),
@@ -2276,14 +2309,36 @@ fn a_project_s_upload_is_read_by_a_node_through_the_customers_program() {
     let got = n.api.exchange(&ca, Some(&KEY.0), &put);
     let got = String::from_utf8_lossy(&got).into_owned();
     assert!(got.starts_with("HTTP/1.1 200 OK"), "{got}");
+    disk.len()
+}
+
+/// All of the bytes of [`upload`] are there: the image is to be imported.
+fn finish_upload(n: &Node) {
+    let (s, v) = n.call("POST", &format!("{UP}/upload:finish"), None);
+    assert_eq!(s, 200, "{v}");
+}
+
+/// #571: an image of a customer's project, uploaded through the customers' API, is imported by a node:
+/// the bytes lie with the customers' program, in its directory alone, and the node, which reaches
+/// only the serving program, reads them through both. They go once the image is ready.
+#[test]
+fn a_project_s_upload_is_read_by_a_node_through_the_customers_program() {
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let n = Node::new(init_with(dir.path(), &["--roles", "controller"]));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let mut program = n.program();
+    n.wait_api(&mut program);
+    let worker = Worker::join(&rt, dir.path(), &n, "w1");
+    let size = upload(&n, &worker);
     let kept = |of: &Path| std::fs::read_dir(of.join("uploads")).unwrap().count();
     let (theirs, ours) = (n.tenant_dir(), common::serving(&n.a));
     assert_eq!((kept(&theirs), kept(&ours)), (1, 0));
-    let (s, v) = n.call("POST", &format!("{UP}/upload:finish"), None);
-    assert_eq!(s, 200, "{v}");
+    finish_upload(&n);
 
     let image = eventually(&n, UP, "imported", |i| i["status"]["phase"] == "ready");
-    assert_eq!(image["status"]["size_bytes"], disk.len(), "{image}");
+    assert_eq!(image["status"]["size_bytes"], size, "{image}");
     let end = Instant::now() + Duration::from_secs(90);
     while kept(&theirs) != 0 {
         assert!(Instant::now() < end, "the upload is kept");
@@ -2292,9 +2347,158 @@ fn a_project_s_upload_is_read_by_a_node_through_the_customers_program() {
     assert_eq!(kept(&ours), 0);
 }
 
+/// S8, S9 (#571): the customers' program killed with a finished upload in its directory, and a node
+/// that begins to read it meanwhile (the serving program asks on that program's socket, on which
+/// nobody answers): once the program runs again the same read is answered, and the image is ready.
+#[test]
+fn a_read_begun_before_the_customers_program_started_ends_with_a_ready_image() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let n = Node::new(init_with(dir.path(), &["--roles", "controller"]));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let _controller = n.controller();
+    let (mut serving, _scheduling) = (n.serve(), n.schedule());
+    let tenant = n.customers();
+    n.wait_api(&mut serving);
+    let mut worker = Worker::join(&rt, dir.path(), &n, "w1");
+    let size = upload(&n, &worker);
+    worker.stop();
+    finish_upload(&n);
+    tenant.kill();
+
+    // The test in the killed program's place: who connects is the serving program, for the node.
+    let name = torngat_seam::channel::UPLOADS_SOCKET;
+    let socket = n.seam().join("uploads-tenant").join(name);
+    std::fs::remove_file(&socket).unwrap();
+    let in_its_place = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o660)).unwrap();
+    in_its_place.set_nonblocking(true).unwrap();
+    worker.start(&rt);
+    let end = Instant::now() + Duration::from_secs(60);
+    while let Err(e) = in_its_place.accept() {
+        assert!(Instant::now() < end, "never asked: {e}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    drop(in_its_place);
+
+    let mut tenant = n.customers();
+    n.wait_api(&mut tenant);
+    let image = eventually(&n, UP, "imported", |i| i["status"]["phase"] == "ready");
+    assert_eq!(image["status"]["size_bytes"], size, "{image}");
+    assert!(serving.running(), "{}", serving.stderr());
+    let given_up = serving.stderr().contains("an upload could not be read");
+    assert!(!given_up, "another read: {}", serving.stderr());
+}
+
+/// A console session of `vm-0`, as a customer has it: a WebSocket.
+struct Console {
+    ws: rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
+    /// What came after the answer's head: the frames of the server, which have no mask.
+    shown: Vec<u8>,
+}
+
+impl Console {
+    /// The session, or why there is none: the answer, or how the connection ended.
+    fn open(n: &Node, ca: &[u8], mode: &str) -> Result<Self, String> {
+        let tcp = TcpStream::connect(&n.api.customers).map_err(|e| e.to_string())?;
+        tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+        let mut ws = common::tls_over(tcp, torngat_pki::API_NAME, ca, Some(&KEY.0));
+        let ask = format!(
+            "GET {INSTANCES}/vm-0/console?mode={mode} HTTP/1.1\r\nHost: x\r\n\
+             Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+        );
+        ws.write_all(ask.as_bytes()).map_err(|e| e.to_string())?;
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            ws.read_exact(&mut byte).map_err(|e| e.to_string())?;
+            head.extend(byte);
+        }
+        let head = String::from_utf8_lossy(&head).into_owned();
+        let shown = Vec::new();
+        (head.starts_with("HTTP/1.1 101 "))
+            .then_some(Self { ws, shown })
+            .ok_or(head)
+    }
+
+    /// A session that may type, once it can be: within half a minute.
+    fn opened(n: &Node, ca: &[u8]) -> Self {
+        let end = Instant::now() + Duration::from_secs(30);
+        loop {
+            match Self::open(n, ca, "interactive") {
+                Ok(console) => return console,
+                Err(e) => assert!(Instant::now() < end, "no console: {e}"),
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+
+    /// Reads on: `false` at the end of the connection, however it ended.
+    fn read(&mut self) -> bool {
+        use std::io::ErrorKind::{TimedOut, WouldBlock};
+        let mut buf = [0; 1024];
+        match self.ws.read(&mut buf) {
+            Ok(read) => {
+                self.shown.extend(&buf[..read]);
+                read != 0
+            }
+            Err(e) if matches!(e.kind(), TimedOut | WouldBlock) => {
+                panic!("{e}: {}", String::from_utf8_lossy(&self.shown))
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn until_shown(&mut self, what: &str) {
+        let has = |shown: &[u8]| shown.windows(what.len()).any(|w| w == what.as_bytes());
+        while !has(&self.shown) {
+            let open = self.read();
+            let shown = String::from_utf8_lossy(&self.shown);
+            assert!(open || has(&self.shown), "closed without {what}: {shown}");
+        }
+    }
+
+    /// `text` in one binary message of a client, its mask zero.
+    fn types(&mut self, text: &str) {
+        let head = [0x82, 0x80 | u8::try_from(text.len()).unwrap(), 0, 0, 0, 0];
+        self.ws
+            .write_all(&[&head[..], text.as_bytes()].concat())
+            .unwrap();
+    }
+
+    /// The client's close, without a code.
+    fn closes(&mut self) {
+        self.ws.write_all(&[0x88, 0x80, 0, 0, 0, 0]).unwrap();
+    }
+
+    /// Reads to the end of the connection: the code and the text of the close, if one came.
+    fn end(mut self) -> Option<(u16, String)> {
+        while self.read() {}
+        let mut frames = &self.shown[..];
+        while let [kind, len, rest @ ..] = frames {
+            assert!(*len < 126, "a long frame");
+            let (body, next) = rest.split_at_checked(usize::from(*len))?;
+            if *kind == 0x88 {
+                let (code, why) = body.split_first_chunk()?;
+                let why = String::from_utf8_lossy(why).into_owned();
+                return Some((u16::from_be_bytes(*code), why));
+            }
+            frames = next;
+        }
+        None
+    }
+}
+
 /// #571: a console asked of the customers' program is served by the node through the serving
 /// program, which alone has a link to it: the output, and a session, both ways. With the serving
-/// program away the instance's console cannot be reached; customers are answered all the same.
+/// program away the instance's console cannot be reached; customers are answered all the same. A
+/// console ends when either program does: killed, the serving program has it closed with "open it
+/// again" (1012), and it can be, for typing, once that program is back; so it can after the end of the
+/// customers' program, as the node gave the one place for typing back each time. What a client typed
+/// last before it left arrives.
 #[test]
 fn a_console_crosses_the_two_programs() {
     let dir = tempfile::tempdir().unwrap();
@@ -2304,7 +2508,8 @@ fn a_console_crosses_the_two_programs() {
     n.wait_socket(&mut agent);
     let mut controller = n.controller();
     let mut serving = n.serve();
-    let _others = (n.schedule(), n.customers());
+    let _scheduling = n.schedule();
+    let mut tenant = n.customers();
     n.wait_api(&mut serving);
     let _worker = Worker::join(&rt, dir.path(), &n, "w1");
     ask_for(&n, 0..1);
@@ -2330,38 +2535,45 @@ fn a_console_crosses_the_two_programs() {
         "{got}"
     );
 
-    let tcp = TcpStream::connect(&n.api.customers).unwrap();
-    tcp.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
-    let mut ws = common::tls_over(tcp, torngat_pki::API_NAME, &ca, Some(&KEY.0));
-    let ask = format!(
-        "GET {} HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
-         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
-        vm("/console?mode=interactive")
-    );
-    ws.write_all(ask.as_bytes()).unwrap();
-    let mut shown = String::new();
-    let mut until_shown = |ws: &mut dyn Read, what: &str| {
-        while !shown.contains(what) {
-            let mut buf = [0; 1024];
-            let read = ws.read(&mut buf);
-            let read = read.unwrap_or_else(|e| panic!("no {what}: {e}: {shown}"));
-            assert_ne!(read, 0, "closed without {what}: {shown}");
-            shown.push_str(&String::from_utf8_lossy(&buf[..read]));
-        }
+    let at_work = |mut console: Console| {
+        console.types("uname\r");
+        console.until_shown("uname");
+        console
     };
-    until_shown(&mut ws, "HTTP/1.1 101 ");
-    until_shown(&mut ws, &says);
-    // A binary message of a client, its mask zero.
-    let typed = b"uname\r";
-    let head = [0x82, 0x80 | typed.len() as u8, 0, 0, 0, 0];
-    ws.write_all(&[&head[..], typed].concat()).unwrap();
-    until_shown(&mut ws, "uname");
+    let mut console = Console::opened(&n, &ca);
+    console.until_shown(&says);
+    let mut console = at_work(console);
+    let second = Console::open(&n, &ca, "interactive").map(drop).unwrap_err();
+    assert!(second.starts_with("HTTP/1.1 409 "), "{second}");
+    // What was typed last, right before the client left, reaches the guest: a watcher sees it.
+    let mut watcher = Console::open(&n, &ca, "watch").unwrap_or_else(|e| panic!("{e}"));
+    console.types("last\r");
+    console.closes();
+    console.end();
+    watcher.until_shown("last");
+    let console = at_work(Console::opened(&n, &ca));
 
     serving.kill();
     let got = output();
     assert!(got.starts_with("HTTP/1.1 503 "), "{got}");
     let (s, v) = n.call("GET", &vm(""), None);
     assert_eq!(s, 200, "{v}");
+    let cut_off = "the console was cut off: open the session again";
+    assert_eq!(console.end(), Some((1012, cut_off.to_owned())));
+
+    let _serving = n.serve();
+    let console = at_work(Console::opened(&n, &ca));
+    assert!(tenant.running(), "{}", tenant.stderr());
+    tenant.kill();
+    assert_eq!(console.end(), None, "a killed program says nothing");
+    let mut tenant = n.customers();
+    let console = at_work(Console::opened(&n, &ca));
+    tenant.term();
+    console.end();
+    let status = tenant.exit_within(Duration::from_secs(8));
+    assert!(status.success(), "{status}: {}", tenant.stderr());
+    let cut = tenant.stderr().contains("the stop took too long");
+    assert!(!cut, "the console held the stop: {}", tenant.stderr());
     assert!(controller.running(), "{}", controller.stderr());
 }
 
