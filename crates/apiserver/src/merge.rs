@@ -264,6 +264,13 @@ impl<S> Update<S> {
         Ok(())
     }
 
+    /// Whether `spec` is all that it asks to change. Not looked at: the etag, and what was sent of the
+    /// metadata and the status, which changes nothing ([`Update::compare`]).
+    pub(crate) fn only_asks(&self, spec: &Value) -> bool {
+        let sent = &self.sent;
+        sent.spec.as_ref() == Some(spec) && sent.labels.is_none() && sent.uid.is_none()
+    }
+
     /// Changes `labels` as asked, by key; whether it was asked.
     pub(crate) fn relabel(&self, labels: &mut BTreeMap<String, String>) -> bool {
         match &self.sent.labels {

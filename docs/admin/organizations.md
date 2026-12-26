@@ -205,7 +205,7 @@ torngat freeze lift acme/web --reason "paid"
 That holds for everyone, also for you with an administrator key on the customer's own routes. No role is
 given or taken away there either, and the
 limits of a frozen organization are not changed. Someone who must lose access at once is stopped at the customer's identity provider, or
-by disabling the provider.
+by disabling the provider. A service account of the organization can still be turned off, and a key of it removed.
 
 **The level `changes`.** The instances run as without a freeze: one whose process ended is started again, within about 10
 seconds, less often while it keeps ending; one that waits for a node is placed; one that was asked for just before the freeze

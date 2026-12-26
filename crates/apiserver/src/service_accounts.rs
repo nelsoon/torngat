@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 
 use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
+use serde_json::json;
 use time::UtcOffset;
 use torngat_api::iam::{
     AccountOwner, AccountRef, CreateServiceAccountKeyRequest, CreateServiceAccountRequest,
@@ -656,8 +657,14 @@ pub async fn update_service_account(
     Path((org, account)): Path<(String, String)>,
     b: Body<Update<ServiceAccountSpec>>,
 ) -> Result<Show<ServiceAccount>, ApiError> {
+    let sent = body(b);
+    // The gate lets the route through under a freeze, for this one change (Q754).
+    let turns_off = |sent: &Update<_>| sent.only_asks(&json!({"disabled": true}));
+    if !sent.as_ref().is_ok_and(turns_off) {
+        by.unless_frozen().await?;
+    }
     let a = AccountName::parse(&org, &account)?;
-    let sent = body(b)?;
+    let sent = sent?;
     if sent.relabel(&mut BTreeMap::new()) {
         return Err(invalid("a service account has no labels"));
     }

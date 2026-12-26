@@ -635,6 +635,57 @@ async fn a_service_account_with_admin_adds_no_key() {
     s.end().await;
 }
 
+/// An account's key under a freeze, at each level: it is still the account, reads what it may, and
+/// changes nothing, also with `admin` and by a request that was let in before the freeze. What takes
+/// access away passes for it too (Q754): it turns accounts off, its own among them, and none on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_s_key_changes_nothing_under_a_freeze() {
+    for level in LEVELS {
+        let s = SignedIn::with_app().await;
+        s.give_app(ACME, "admin").await;
+        assert_eq!(s.asks(1, "POST", NEW_NETWORK, network()).await.0, 200);
+        s.e.new_account("other").await;
+        s.e.new_key("other", "ci", 2).await;
+        let stored = async || s.e.store.get(&at(NETWORK_KEY)).await.unwrap();
+        let was = stored().await;
+        let frozen = async || drop(s.e.freeze_to(&org(), level).await);
+        let let_in = s.app_writes(frozen).await;
+        let label = json!({"labels": {"by": "app"}});
+        for (status, v) in [let_in, s.asks(1, "PATCH", NETWORK, label.clone()).await] {
+            assert_eq!(
+                (status, reason(&v)),
+                (403, &json!("FROZEN")),
+                "{level}: {v}"
+            );
+        }
+        assert_eq!(stored().await, was, "{level}");
+        for uri in [WHOAMI, NETWORK, "/v1/orgs/acme/freezes"] {
+            assert_eq!(s.reads(1, uri).await.0, 200, "{level} {uri}");
+        }
+        // Who has no role is told so, and not of the freeze.
+        let (status, v) = s.asks(2, "PATCH", NETWORK, label).await;
+        assert_eq!(status, 403, "{level}: {v}");
+        assert_ne!(reason(&v), "FROZEN", "{level}: {v}");
+
+        let [app, other] = ["app", "other"].map(|a| format!("{ALL}/{a}"));
+        let (status, v) = s.asks(1, "PATCH", &other, is_disabled(true)).await;
+        assert_eq!(status, 200, "{level}: {v}");
+        let on = json!({"etag": v["metadata"]["etag"], "spec": {"disabled": false}});
+        let (status, v) = s.asks(1, "PATCH", &other, on).await;
+        assert_eq!(
+            (status, reason(&v)),
+            (403, &json!("FROZEN")),
+            "{level}: {v}"
+        );
+        assert_eq!(s.asks(1, "PATCH", &app, is_disabled(true)).await.0, 200);
+        for n in [1, 2] {
+            let (status, v) = s.reads(n, WHOAMI).await;
+            assert_eq!((status, reason(&v)), (401, &json!(ACCOUNT_DISABLED)));
+        }
+        s.end().await;
+    }
+}
+
 /// Q743 b: an account with `admin` on the organization makes, changes, stops and deletes identity
 /// providers. One with less does not, nor one that a deny rule holds back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
