@@ -685,11 +685,15 @@ torngat custom-limit create acme/size --kind instance|volume|image|network [--on
 torngat custom-limit list --org acme
 torngat custom-limit show acme/size
 torngat custom-limit update acme/size [--on create,update] [--expression FORMULA | --expression-file FILE] [--message TEXT]
+torngat custom-limit test --org acme --kind instance|volume|image|network --expression FORMULA | --expression-file FILE
+                          --object-file FILE --in-project NAME [--tag KEY=VALUE ...] | --existing PROJECT/NAME [--object-file FILE]
 torngat custom-limit delete acme/size
 torngat custom-limit delete-all acme [--confirm acme]
 ```
 
 - A limit is written `ORG/LIMIT` and is for all the projects of the organization: `--project` is refused.
+- `test` tries a formula on an object in a file, or on one that exists, and stores nothing
+  ([an example](../user/projects.md#try-a-formula)). It succeeds whatever the formula says: look at `result`.
 - `--on` says when the limit counts; without it, `create` and `update` both. `update` replaces what is given in one step and
   keeps the rest.
 - Everybody with a role on the organization can read a formula and its message. A file that holds a private key is not sent.

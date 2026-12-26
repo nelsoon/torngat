@@ -1950,10 +1950,75 @@ async fn custom_limits_are_made_changed_and_deleted() {
     );
     ok(&vm).await;
 
+    // Tried on one that is there, on one in a file, and as a change of the one to the other.
+    let object = json!({"name": "vm", "spec": {"vcpus": 3, "memory_mib": 64}});
+    std::fs::write(e.dir.path().join("vm.json"), object.to_string()).unwrap();
+    let trial =
+        |rest: &[&'static str]| limit(&[&["test", "--org=acme", "--kind=instance"], rest].concat());
+    let there = "--existing=web/vm";
+    let file = "--object-file=vm.json";
+    let given = [file, "--in-project=shop", "--tag=env=prod"];
+    for (on, project, cpus) in [
+        (&[there][..], "web", [0, 9]),
+        (&given, "shop", [0, 3]),
+        (&[there, file], "web", [9, 3]),
+    ] {
+        let formula = "--expression-file=team.cel";
+        let said = ok(&trial(&[&[formula], on].concat())).await.json();
+        assert_eq!(said["result"], "no_answer", "{on:?}: {said}");
+        assert!(said["reason"].is_string(), "{on:?}: {said}");
+        let input = &program.asked().pop().unwrap()["input"];
+        let of = |object: &str| input[object]["spec"]["vcpus"].clone();
+        assert_eq!([of("old"), of("resource")], cpus.map(|n| json!(n)));
+        assert_eq!(input["project"]["name"], project);
+        let tags = json!({"env": "prod"});
+        assert_eq!(input["project"]["tags"] == tags, project == "shop");
+    }
+    let small = ok(&trial(&[there, "--expression", small])).await.json();
+    assert_eq!(small, json!({"result": "false"}));
+    let yes = ok(&trial(&[there, "--expression=true"])).await.json();
+    assert_eq!(yes, json!({"result": "true"}));
+    refused(
+        &trial(&["--existing=web/none", "--expression=true"]),
+        1,
+        "NOT_FOUND",
+    )
+    .await;
+
     // Not sent.
     let asked = program.asked().len();
     let key_file = std::fs::read_to_string(e.dir.path().join("key")).unwrap();
     std::fs::write(e.dir.path().join("pasted"), key_file).unwrap();
+    let no_file = "--object-file=team.cel";
+    for (args, code, why) in [
+        (trial(&[there]), 2, "--expression"),
+        (trial(&["--expression=true"]), 2, "--object-file"),
+        (trial(&["--expression=true", file]), 2, "--in-project"),
+        (
+            trial(&["--expression=true", there, "--in-project=web"]),
+            2,
+            "cannot be used with",
+        ),
+        (
+            trial(&["--expression=true", there, "--tag=env=prod"]),
+            2,
+            "cannot be used with",
+        ),
+        (trial(&["--expression=(", there]), 1, "a bracket"),
+        (
+            trial(&["--expression=true", there, no_file]),
+            1,
+            "the file given to --object-file is not JSON",
+        ),
+        (
+            trial(&["--expression=true", there, "--object-file=pasted"]),
+            1,
+            "holds a private key",
+        ),
+    ] {
+        let said = refused(&args, code, why).await;
+        assert!(!said.contains("labels"), "{said}");
+    }
     let new = |rest: &[&'static str]| {
         let new = ["create", "acme/x", "--kind=volume", "--message=x"];
         limit(&[&new[..], rest].concat())
@@ -2000,8 +2065,13 @@ async fn custom_limits_are_made_changed_and_deleted() {
 
     // Without the program: nothing is stored, and a delete goes on.
     drop(program);
-    let said = refused(&new(&["--expression=true"]), 1, "cannot be checked now").await;
-    assert!(!said.contains("may have been made"), "{said}");
+    for args in [
+        new(&["--expression=true"]),
+        trial(&["--expression=true", there]),
+    ] {
+        let said = refused(&args, 1, "cannot be checked now").await;
+        assert!(!said.contains("may have been made"), "{said}");
+    }
     let gone = ok(&limit(&["delete", "acme/team"])).await;
     assert_eq!(gone.json(), json!({}));
     refused(&limit(&["show", "acme/team"]), 1, "NOT_FOUND").await;

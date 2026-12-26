@@ -2969,6 +2969,28 @@
         "description": "Changes on every write: an update carrying a stale etag is rejected (AIP-154). Opaque: send it back as it was read, quotes included, and never build, parse or compare one.",
         "type": "string"
       },
+      "ExistingObject": {
+        "additionalProperties": false,
+        "description": "Which object.",
+        "properties": {
+          "kind": {
+            "$ref": "#/components/schemas/LimitedKindInput"
+          },
+          "name": {
+            "$ref": "#/components/schemas/Name"
+          },
+          "project": {
+            "$ref": "#/components/schemas/Name",
+            "description": "A project of the organization."
+          }
+        },
+        "required": [
+          "kind",
+          "project",
+          "name"
+        ],
+        "type": "object"
+      },
       "Failure": {
         "properties": {
           "constraint": {
@@ -3064,6 +3086,10 @@
           "member"
         ],
         "type": "object"
+      },
+      "FormulaResult": {
+        "description": "A request passes a limit only when its formula is `true`. Known values: `true`, `false`, `no_answer`. A later release may add others.",
+        "type": "string"
       },
       "Freeze": {
         "description": "A freeze, as the operator reads it.",
@@ -4815,6 +4841,29 @@
         },
         "type": "object"
       },
+      "ImageSpecSample": {
+        "additionalProperties": false,
+        "description": "What is sent to make an object, and its name.",
+        "properties": {
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "name": {
+            "$ref": "#/components/schemas/Name"
+          },
+          "spec": {
+            "$ref": "#/components/schemas/ImageSpecInput"
+          }
+        },
+        "required": [
+          "name",
+          "spec"
+        ],
+        "type": "object"
+      },
       "ImageStatus": {
         "properties": {
           "download_bytes": {
@@ -5279,6 +5328,29 @@
             "type": "integer"
           }
         },
+        "type": "object"
+      },
+      "InstanceSpecSample": {
+        "additionalProperties": false,
+        "description": "What is sent to make an object, and its name.",
+        "properties": {
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "name": {
+            "$ref": "#/components/schemas/Name"
+          },
+          "spec": {
+            "$ref": "#/components/schemas/InstanceSpecInput"
+          }
+        },
+        "required": [
+          "name",
+          "spec"
+        ],
         "type": "object"
       },
       "InstanceStatusView": {
@@ -6291,6 +6363,29 @@
           }
         ],
         "description": "A project's network."
+      },
+      "NetworkSpecSample": {
+        "additionalProperties": false,
+        "description": "What is sent to make an object, and its name.",
+        "properties": {
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "name": {
+            "$ref": "#/components/schemas/Name"
+          },
+          "spec": {
+            "$ref": "#/components/schemas/NetworkSpecInput"
+          }
+        },
+        "required": [
+          "name",
+          "spec"
+        ],
+        "type": "object"
       },
       "NetworkStatus": {
         "properties": {
@@ -9401,6 +9496,79 @@
         "description": "Known values: `qemu`, `cloud_hypervisor`. A later release may add others.",
         "type": "string"
       },
+      "SampleObject": {
+        "description": "An object, by its kind.",
+        "oneOf": [
+          {
+            "additionalProperties": false,
+            "properties": {
+              "instance": {
+                "$ref": "#/components/schemas/InstanceSpecSample"
+              }
+            },
+            "required": [
+              "instance"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "volume": {
+                "$ref": "#/components/schemas/VolumeSpecSample"
+              }
+            },
+            "required": [
+              "volume"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "image": {
+                "$ref": "#/components/schemas/ImageSpecSample"
+              }
+            },
+            "required": [
+              "image"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "properties": {
+              "network": {
+                "$ref": "#/components/schemas/NetworkSpecSample"
+              }
+            },
+            "required": [
+              "network"
+            ],
+            "type": "object"
+          }
+        ]
+      },
+      "SampleProject": {
+        "additionalProperties": false,
+        "description": "A project that need not exist.",
+        "properties": {
+          "name": {
+            "$ref": "#/components/schemas/Name"
+          },
+          "tags": {
+            "additionalProperties": {
+              "$ref": "#/components/schemas/Name"
+            },
+            "description": "Its tags and those it would have from the organization: the value's name by the key's.",
+            "type": "object"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
       "ScanKind": {
         "description": "Known values: `scrub`, `resilver`. A later release may add others.",
         "type": "string"
@@ -10320,6 +10488,72 @@
         "description": "Known values: `active`, `deleting`. A later release may add others.",
         "type": "string"
       },
+      "TestCustomLimitRequest": {
+        "additionalProperties": false,
+        "description": "The body that tries a formula: on `object` in `project`, as if it were made; on `existing`, as if it were made as it is now; or on both, as if `existing` were changed to `object`. Whether such an object could be made or changed otherwise is not looked at, nor is any limit.",
+        "properties": {
+          "existing": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ExistingObject"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "An object that exists. It takes the permission to read it, and its project's tags."
+          },
+          "expression": {
+            "description": "The formula, in CEL.",
+            "type": "string"
+          },
+          "object": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SampleObject"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The whole object, as it would be."
+          },
+          "project": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SampleProject"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The project that `object` would be in. Not with `existing`, whose own counts."
+          }
+        },
+        "required": [
+          "expression"
+        ],
+        "type": "object"
+      },
+      "TestCustomLimitResult": {
+        "description": "What the formula says of the object.",
+        "properties": {
+          "reason": {
+            "description": "Why there is no answer, and where in the formula. Only with `no_answer`.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "result": {
+            "$ref": "#/components/schemas/FormulaResult"
+          }
+        },
+        "required": [
+          "result"
+        ],
+        "type": "object"
+      },
       "Time": {
         "description": "A time as RFC 3339 has it.",
         "format": "date-time",
@@ -10710,6 +10944,29 @@
             "$ref": "#/components/schemas/Name"
           }
         },
+        "type": "object"
+      },
+      "VolumeSpecSample": {
+        "additionalProperties": false,
+        "description": "What is sent to make an object, and its name.",
+        "properties": {
+          "labels": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "type": "object"
+          },
+          "name": {
+            "$ref": "#/components/schemas/Name"
+          },
+          "spec": {
+            "$ref": "#/components/schemas/VolumeSpecInput"
+          }
+        },
+        "required": [
+          "name",
+          "spec"
+        ],
         "type": "object"
       },
       "VolumeStatusView": {
@@ -13094,6 +13351,90 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/CustomLimitView"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "tenancy.constraints.update",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/constraints/custom:test": {
+      "post": {
+        "operationId": "tenancy.customLimits.test",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TestCustomLimitRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TestCustomLimitResult"
                 }
               }
             },

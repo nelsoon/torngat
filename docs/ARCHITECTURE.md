@@ -925,6 +925,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   changed formula is checked by the program first, outside the write's retries: without its answer nothing is stored
   (`503`). A change replaces the limit in one write. Deleting asks nothing of the program. A record that cannot be read
   answers `503` to all of it, and is deleted whole at the collection's own `DELETE`.
+  `POST /v1/orgs/{org}/constraints/custom:test` tries a formula on one object, given or existing, and stores nothing
+  (`crates/apiserver/src/custom_limits/trial.rs`).
   Each create and change of an instance, a volume, an image or a network asks them where it asks the fixed limits
   (`constraints::held`), of the object as it would be stored (`crates/apiserver/src/custom_limits/judge.rs`). Only a
   clear `true` passes: a formula that is false is `400 CONSTRAINT_VIOLATED`, told with the fixed limits that the request

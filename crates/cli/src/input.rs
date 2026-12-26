@@ -629,6 +629,7 @@ mod tests {
         "client-secret-file",
         "file",
         "expression-file",
+        "object-file",
     ];
 
     /// Every option that takes a value: the subcommands that lead to it, and its long name.

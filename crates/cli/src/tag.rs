@@ -39,7 +39,7 @@ fn parse_key(s: &str) -> Result<KeyName, &'static str> {
 }
 
 /// `KEY=VALUE`.
-fn parse_tag(s: &str) -> Result<(Name, Name), &'static str> {
+pub(crate) fn parse_tag(s: &str) -> Result<(Name, Name), &'static str> {
     let names = |(key, value)| Some((Name::new(key).ok()?, Name::new(value).ok()?));
     let tag = s.split_once('=').and_then(names);
     tag.ok_or("KEY=VALUE, with valid names")

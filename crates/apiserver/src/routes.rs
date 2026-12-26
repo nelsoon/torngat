@@ -1930,6 +1930,13 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         custom_limits::delete_custom_limits,
     )
     .add(
+        Post,
+        "/v1/orgs/{org}/constraints/custom:test",
+        Writes,
+        organization(TenancyConstraintsUpdate),
+        custom_limits::test_custom_limit,
+    )
+    .add(
         Get,
         CUSTOM_LIMIT,
         Reads,
@@ -2764,6 +2771,7 @@ mod tests {
 /v1/orgs/{org}/constraints
 /v1/orgs/{org}/constraints/custom
 /v1/orgs/{org}/constraints/custom/{limit}
+/v1/orgs/{org}/constraints/custom:test
 /v1/orgs/{org}/freezes
 /v1/orgs/{org}/identityProviders
 /v1/orgs/{org}/identityProviders/{provider}
@@ -3573,6 +3581,7 @@ PUT /v1/orgs/{org}/constraints tenancy.constraints.update
 GET /v1/orgs/{org}/constraints/custom tenancy.constraints.get
 POST /v1/orgs/{org}/constraints/custom tenancy.constraints.update
 DELETE /v1/orgs/{org}/constraints/custom tenancy.constraints.update
+POST /v1/orgs/{org}/constraints/custom:test tenancy.constraints.update
 GET /v1/orgs/{org}/constraints/custom/{limit} tenancy.constraints.get
 PATCH /v1/orgs/{org}/constraints/custom/{limit} tenancy.constraints.update
 DELETE /v1/orgs/{org}/constraints/custom/{limit} tenancy.constraints.update
@@ -3886,6 +3895,7 @@ PUT /v1/orgs/{org}/constraints: admin
 GET /v1/orgs/{org}/constraints/custom: viewer, editor, admin, auditor
 POST /v1/orgs/{org}/constraints/custom: admin
 DELETE /v1/orgs/{org}/constraints/custom: admin
+POST /v1/orgs/{org}/constraints/custom:test: admin
 GET /v1/orgs/{org}/constraints/custom/{limit}: viewer, editor, admin, auditor
 PATCH /v1/orgs/{org}/constraints/custom/{limit}: admin
 DELETE /v1/orgs/{org}/constraints/custom/{limit}: admin

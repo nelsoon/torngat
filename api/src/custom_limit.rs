@@ -22,9 +22,14 @@ use crate::iam::present;
 use crate::{Etag, Name};
 
 mod record;
+mod trial;
 pub mod views;
 
 pub use record::{CustomLimitsRecord, LANGUAGE, MAX_RECORD_LEN, StoredCustomLimit, Unwritable};
+pub use trial::{
+    ExistingObject, FormulaResult, Sample, SampleObject, SampleProject, TestCustomLimitRequest,
+    TestCustomLimitResult, TrialError,
+};
 
 /// Longest formula, in bytes.
 pub const MAX_EXPRESSION_LEN: usize = 1024;

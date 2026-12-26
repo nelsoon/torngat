@@ -230,6 +230,29 @@ async fn main() -> Result<(), Failure> {
         api.expect(ask, body, want).await?;
     }
 
+    // Tried on an object, given and existing: one answer of each sort.
+    let project = json!({"name": "web", "tags": {"env": "prod"}});
+    for (formula, want) in [
+        ("resource.spec.size_gib <= 100", "true"),
+        ("project.tags['env'] != 'prod'", "false"),
+        ("resource.labels['none'] == ''", "no_answer"),
+    ] {
+        let given =
+            json!({"volume": {"name": "one", "spec": {"volume_type": "fast", "size_gib": 9}}});
+        let existing = json!({"kind": "volume", "project": "web", "name": "one"});
+        for on in [
+            json!({"expression": formula, "object": given, "project": project}),
+            json!({"expression": formula, "existing": existing}),
+        ] {
+            let ask = format!("POST {LIMITS}:test");
+            api.expect(&ask, on.clone(), "200").await?;
+            let (_, said) = api.send(&ask, &on).await?;
+            if said["result"] != want {
+                return Err(format!("{on}: {said}, and not {want}").into());
+            }
+        }
+    }
+
     // Checked by another program before: this one checks them again, and takes them.
     let record = key("iam/orgs/acme/customlimits")?;
     let stored = api.store.get(&record).await?.ok_or("no record")?.value;

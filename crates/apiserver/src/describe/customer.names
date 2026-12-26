@@ -74,8 +74,10 @@ ErrorBody
 ErrorDetail
 ErrorInfo
 Etag
+ExistingObject
 Failure
 FillView
+FormulaResult
 FreezeDeletes
 FreezeLevel
 FreezeView
@@ -101,6 +103,7 @@ ImageSourceInput
 ImageSpec
 ImageSpecInput
 ImageSpecPatch
+ImageSpecSample
 ImageStatusView
 ImageView
 ImageViewList
@@ -108,6 +111,7 @@ InstancePhase
 InstanceSpec
 InstanceSpecInput
 InstanceSpecPatch
+InstanceSpecSample
 InstanceStatusView
 InstanceView
 InstanceViewList
@@ -128,6 +132,7 @@ NetworkConstraintsInput
 NetworkSpec
 NetworkSpecInput
 NetworkSpecPatch
+NetworkSpecSample
 NetworkStatusView
 NetworkView
 NetworkViewList
@@ -165,6 +170,8 @@ RoleBindingSpec
 RoleBindingStatus
 RoleName
 RoleOwner
+SampleObject
+SampleProject
 Scope
 ServiceAccount
 ServiceAccountKey
@@ -186,6 +193,8 @@ TagKey
 TagKeyList
 TagValue
 TenancyPhase
+TestCustomLimitRequest
+TestCustomLimitResult
 Time
 TokenAlgorithm
 TokenAlgorithmInput
@@ -201,6 +210,7 @@ VolumePhase
 VolumeSpec
 VolumeSpecInput
 VolumeSpecPatch
+VolumeSpecSample
 VolumeStatusView
 VolumeView
 VolumeViewList

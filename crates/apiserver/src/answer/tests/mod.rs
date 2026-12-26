@@ -912,6 +912,16 @@ fn row(route: &Route) -> Option<Row> {
         });
     }
 
+    if route.path == "/v1/orgs/{org}/constraints/custom:test" {
+        let spec = json!({"volume_type": "fast", "size_gib": 1});
+        let sent = json!({
+            "expression": "true", "project": {"name": "web"},
+            "object": {"volume": {"name": "new", "spec": spec}},
+        });
+        let row = Row::new(&[&["result"]], ask(live(), "", sent));
+        return Some(row.refuses(400, ask(live(), "", json!({"expression": "true"}))));
+    }
+
     if route.path.starts_with("/v1/orgs/{org}/constraints/custom") {
         let row = |ok| Row::new(&[samples::CUSTOM_LIMIT_SHOWN], ok);
         let sent = json!({

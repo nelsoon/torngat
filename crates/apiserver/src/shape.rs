@@ -311,6 +311,7 @@ wire!(
     compute::InstanceSpec,
     constraints::PutConstraintsRequest,
     custom_limit::CreateCustomLimitRequest,
+    custom_limit::TestCustomLimitRequest,
     custom_limit::UpdateCustomLimitRequest,
     deny::CreateDenyRuleRequest,
     freeze::ChangeFreeze,
