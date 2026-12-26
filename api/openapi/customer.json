@@ -777,7 +777,7 @@
             ]
           },
           "name": {
-            "description": "What the passkey is called: where it is kept, not whose it is. 1 to 64 characters, and not the name of another of the account's.",
+            "description": "What the passkey is called: where it is kept, not whose it is. 1 to 64 characters, no space first or last, and not the name of another of the account's.",
             "type": "string"
           }
         },

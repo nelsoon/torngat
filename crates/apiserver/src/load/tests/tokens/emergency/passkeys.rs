@@ -87,7 +87,7 @@ async fn the_account_adds_passkeys_and_an_administrator_removes_one() {
     }
     let (status, v) = m.begins(&m.device).await;
     assert!(
-        status == 400 && why(&v).contains("as many as it can"),
+        status == 400 && why(&v).contains("as many passkeys as it can"),
         "{v}"
     );
 
@@ -216,7 +216,12 @@ async fn a_frozen_organization_s_account_gets_no_passkey() {
     let mut second = device(2);
     assert_eq!(m.adds(&m.device, &mut second, "safe").await.0, 200);
     let last = m.until_added(&m.device, &mut device(3), "office").await;
+    let (status, begun) = m.begins(&m.device).await;
+    assert_eq!(status, 200, "{begun}");
+    let enrol = without_a_code(made(&mut device(4), "", &begun));
     m.s.e.freeze_to(&org(), "changes").await;
+    let (status, v) = m.step("acme", "enrol", enrol).await;
+    assert_eq!(status, 403, "{v}");
     let (status, v) = m.step("acme", "confirmEnrolment", last).await;
     assert_eq!(status, 403, "{v}");
     let (status, v) = m.begins(&m.device).await;
@@ -224,5 +229,67 @@ async fn a_frozen_organization_s_account_gets_no_passkey() {
     let (status, v) = m.removes("safe").await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(m.names().await, [FIRST]);
+    m.s.end().await;
+}
+
+/// Of two removals at once that would leave none, one passkey stays. A sign-in that comes between what a
+/// removal reads and its write, with the passkey that goes or with another, leaves no session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_removal_holds_against_what_comes_between() {
+    let mut m = Emergency::new().await;
+    let mut second = device(2);
+    assert_eq!(m.adds(&m.device, &mut second, "safe").await.0, 200);
+    // The operator's requests wait after this read; those of the pages do not.
+    let held = m.s.held_after_reading_of(CODE_KEY);
+    let both = async {
+        held.until_entered(2).await;
+        // And one more for the read of whichever comes second.
+        held.go.add_permits(3);
+    };
+    let (one, other, ()) = tokio::join!(m.removes(FIRST), m.removes("safe"), both);
+    let mut told = [one.0, other.0];
+    told.sort_unstable();
+    assert_eq!(told, [200, 409], "{one:?} {other:?}");
+    let left = m.names().await;
+    let left = if left == [FIRST] { &m.device } else { &second };
+    assert_eq!(m.names().await.len(), 1);
+
+    for with_the_one_that_goes in [true, false] {
+        let mut goes = device(3);
+        assert_eq!(m.adds(left, &mut goes, "office").await.0, 200);
+        let signs = if with_the_one_that_goes { &goes } else { left };
+        let before = held.entered.load(Ordering::SeqCst);
+        let meanwhile = async {
+            held.until_entered(before + 1).await;
+            let told = m.s.send(page(SIGN_IN, m.answered_at("acme", signs).await));
+            let told = told.await;
+            assert_eq!(told.0, 201, "{}", told.2);
+            held.go.add_permits(2);
+            cookie_of(&told)
+        };
+        let ((status, v), cookie) = tokio::join!(m.removes("office"), meanwhile);
+        assert_eq!(status, 200, "{v}");
+        assert_eq!(held.entered.load(Ordering::SeqCst), before + 2);
+        assert!(m.s.e.store.get(&at(SESSION_KEY)).await.unwrap().is_none());
+        assert_eq!(m.get(WHOAMI, &cookie).await.0, 401);
+        assert_eq!(m.names().await.len(), 1);
+    }
+    m.s.end().await;
+}
+
+/// That a passkey was shown for another to be added is in the log and among the uses, apart from the
+/// sign-ins, also when no passkey comes of it.
+#[tokio::test]
+async fn an_adding_that_was_begun_is_recorded() {
+    let m = Emergency::new().await;
+    let (_set, lines) = crate::places::tests::logged("");
+    assert_eq!(m.begins(&m.device).await.0, 200);
+    let said = "a passkey of the emergency account of an organization was used to add another";
+    let lines = lines();
+    let line = lines.iter().find(|l| l.contains(said)).unwrap();
+    assert!(line.contains("acme"), "{line}");
+    let first = m.s.e.store.get(&at(&format!("{USES}/000"))).await;
+    let first = torngat_accounts::Use::decode(&first.unwrap().unwrap().value).unwrap();
+    assert_eq!(first.what(), torngat_accounts::What::Proved);
     m.s.end().await;
 }

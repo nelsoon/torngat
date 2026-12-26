@@ -72,7 +72,7 @@ pub struct Account {
     /// [`EnrolmentCode::answer`] of the code it was last enrolled with.
     answer: String,
     passkeys: Vec<Held>,
-    /// How many there ever were, those refused for their counter too.
+    /// How many there ever were, those refused for their counter and the proofs too.
     sign_ins: u64,
     /// How often its passkeys changed.
     changes: u64,
@@ -121,6 +121,8 @@ pub struct Use {
 #[serde(rename_all = "snake_case")]
 pub enum What {
     SignIn,
+    /// A passkey was shown for another one to be enrolled, which may not have come.
+    Proved,
     /// The signature held and the counter had not risen.
     CounterBack,
     /// The account was made, with its first passkey.
@@ -335,7 +337,7 @@ impl Account {
         held.map(|h| (h.label.as_str(), h.enrol_time, h.last_use_time))
     }
 
-    /// How many sign-ins there ever were, those refused for their counter too.
+    /// How many sign-ins there ever were, those refused for their counter and the proofs too.
     pub fn uses(&self) -> u64 {
         self.sign_ins
     }
@@ -367,12 +369,26 @@ impl Account {
 
     /// The account after a sign-in that held, with `passkey` as [`crate::Passkeys::finish_sign_in`] gave it.
     pub fn signed_in(&self, passkey: Passkey, now: OffsetDateTime) -> Result<(Self, Use), Refused> {
+        self.used(passkey, What::SignIn, now)
+    }
+
+    /// The same of a proof ([`crate::Passkeys::finish_proof`]), which is counted among the sign-ins.
+    pub fn proved(&self, passkey: Passkey, now: OffsetDateTime) -> Result<(Self, Use), Refused> {
+        self.used(passkey, What::Proved, now)
+    }
+
+    fn used(
+        &self,
+        passkey: Passkey,
+        what: What,
+        now: OffsetDateTime,
+    ) -> Result<(Self, Use), Refused> {
         let mut after = self.clone();
         let id = passkey.credential_id();
         let mut held = after.passkeys.iter_mut();
         let held = held.find(|h| h.passkey.credential_id() == id);
         let held = held.ok_or(Refused::NotTheAccounts)?;
-        let used = Use::new(self.sign_ins, What::SignIn, &held.label, now);
+        let used = Use::new(self.sign_ins, what, &held.label, now);
         (held.passkey, held.last_use_time) = (passkey, Some(now));
         after.sign_ins = self.sign_ins.saturating_add(1);
         Ok((after, used))
@@ -495,7 +511,7 @@ impl Use {
     /// looked for.
     pub fn place(&self) -> (&'static str, String) {
         let (of, kept) = match self.what {
-            What::SignIn | What::CounterBack => ("signins", SIGN_INS_KEPT),
+            What::SignIn | What::Proved | What::CounterBack => ("signins", SIGN_INS_KEPT),
             What::Made | What::Recovered | What::Added | What::Removed => ("changes", CHANGES_KEPT),
         };
         (of, format!("{:03}", self.number % kept))

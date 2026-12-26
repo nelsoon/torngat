@@ -7,9 +7,10 @@
 //!   whoever asks has it.
 //! - The passkey is bound to the code and the page: each challenge is sealed for the organization, the
 //!   account and the code, and an answer from another origin than `--sign-in-origin` is refused.
-//! - Nothing is written before the last request, in which the new passkey signed in once. That write is
-//!   on the records of the account and of the organization's state as they were read, puts that state
-//!   again, and takes the account's session away, always.
+//! - With a code nothing is written before the last request, in which the new passkey signed in once.
+//!   Without one, the first records that a passkey was shown for this. The last write is on the records of
+//!   the account and of the organization's state as they were read. With a code it puts that state again,
+//!   and takes the account's session away, always.
 //! - A first code makes somebody administrator with no word of anybody in the organization, so that the
 //!   organization is empty and not frozen is asked again each time. A recovery's is not held by either.
 //!
@@ -141,12 +142,14 @@ impl Stranger {
         let found = read(&self.state, org).await?;
         let who = found.account();
         let who = who.and_then(|a| a.adds(found.code.as_ref()).ok());
-        Ok(Taken {
+        let taken = Taken {
             code: None,
             // Another organization's, or the account changed: told as one that is over.
             who: who.ok_or_else(ask_again)?,
             found,
-        })
+        };
+        self.is_fit(org, &taken.found, taken.needs()).await?;
+        Ok(taken)
     }
 
     async fn by_code(&self, org: &Name, code: &str) -> Result<Taken, ApiError> {
@@ -172,7 +175,8 @@ impl Stranger {
         asked: &EmergencySignInRequest,
     ) -> Result<(Enrolling, Vec<Passkey>), ApiError> {
         let (sealed, answer) = (&asked.sealed, answered(asked)?);
-        let shown = self.shown(org, sealed, &answer, Passkeys::finish_proof);
+        let how: (Check, After) = (Passkeys::finish_proof, Account::proved);
+        let shown = self.shown(org, sealed, &answer, how);
         let Shown {
             found, after, used, ..
         } = shown.await?;
@@ -184,6 +188,8 @@ impl Stranger {
         self.is_fit(org, &found, Needs::NotFrozen).await?;
         self.write(org, found, recording(org, &after, &used)?, None)
             .await?;
+        tracing::warn!(%org, source = ?self.source,
+            "a passkey of the emergency account of an organization was used to add another");
         after.has_room().map_err(|why| not_taken(org, why))?;
         Ok(who)
     }
@@ -216,7 +222,6 @@ impl Stranger {
                 writes
             }
             (None, Some(account)) => {
-                self.is_fit(org, &found, needs).await?;
                 let (account, used) = account
                     .added(passkey, name, at)
                     .map_err(|why| not_taken(org, why))?;
@@ -236,10 +241,14 @@ fn not_taken(org: &Name, why: Refused) -> ApiError {
     tracing::info!(%org, ?why, "a passkey for an emergency account was not taken");
     let why = match why {
         Refused::AskAgain | Refused::Challenge => return ask_again(),
+        Refused::Full => {
+            return ApiError::FailedPrecondition(
+                "the account has as many passkeys as it can: have one removed first".into(),
+            );
+        }
         Refused::NotVerified => "the device did not check who holds it: give it a PIN",
         Refused::NotAsked => "it is of a kind that is not accepted",
         Refused::Origin | Refused::Framed => "it was made on another page than the sign-in's",
-        Refused::Full => "the account has as many as it can: have one removed first",
         Refused::NameTaken => "another of the account's has that name: begin again with another",
         _ => "its answer does not hold",
     };

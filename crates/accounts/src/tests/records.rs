@@ -300,6 +300,10 @@ fn a_code_leads_to_a_sign_in() {
     let (account, used) = account.signed_in(done.unwrap(), after(5)).unwrap();
     assert_eq!((used.what(), used.number()), (What::SignIn, 0));
     let stored = serde_json::to_value(&account).unwrap();
+    let its = account.passkeys(Some(&record)).unwrap().remove(0);
+    let (_, proof) = account.proved(its, now()).unwrap();
+    assert_eq!((proof.what(), proof.number()), (What::Proved, 1));
+    assert_eq!(proof.place().0, "signins");
     assert_eq!(stored["passkeys"][0]["passkey"]["counter"], 5);
     assert_eq!(
         stored["passkeys"][0]["last_use_time"],
@@ -386,6 +390,10 @@ fn the_records_known_answers() {
     assert_eq!(read.encode().unwrap(), account.as_bytes());
     assert_eq!(used.encode().unwrap(), USE.as_bytes());
     assert_eq!(used.place(), ("signins", "001".to_owned()));
+    let proof = USE.replace("sign_in", "proved");
+    let read_proof = Use::decode(proof.as_bytes()).unwrap();
+    assert_eq!(read_proof.what(), What::Proved);
+    assert_eq!(read_proof.encode().unwrap(), proof.as_bytes());
     assert_eq!(read.passkeys(Some(&code)).unwrap().len(), 1);
 }
 

@@ -297,6 +297,9 @@ type Check = fn(
     time::OffsetDateTime,
 ) -> Result<Passkey, Refused>;
 
+/// The account after an answer that held: of a sign-in, or of a proof.
+type After = fn(&Account, Passkey, time::OffsetDateTime) -> Result<(Account, Use), Refused>;
+
 /// What must be so of an organization that is there, for a write to its emergency account.
 #[derive(Clone, Copy)]
 enum Needs {
@@ -318,7 +321,7 @@ impl Stranger {
         org: &Name,
         sealed: &str,
         answer: &SignInAnswer,
-        check: Check,
+        (check, after): (Check, After),
     ) -> Result<Shown, ApiError> {
         let (bound, passkeys) = (bound_to(org), self.passkeys()?);
         let asked = passkeys.is_asked(bound, sealed, now());
@@ -341,7 +344,7 @@ impl Stranger {
                 return Err(refused);
             }
         };
-        let after = account.and_then(|a| a.signed_in(passkey, at).ok());
+        let after = account.and_then(|a| after(a, passkey, at).ok());
         let (after, used) = after.ok_or(ApiError::Unauthenticated)?;
         Ok(Shown {
             found,
@@ -357,7 +360,8 @@ impl Stranger {
         sealed: &str,
         answer: &SignInAnswer,
     ) -> Result<NewSession, ApiError> {
-        let shown = self.shown(org, sealed, answer, Passkeys::finish_sign_in);
+        let how: (Check, After) = (Passkeys::finish_sign_in, Account::signed_in);
+        let shown = self.shown(org, sealed, answer, how);
         let Shown {
             found,
             after,

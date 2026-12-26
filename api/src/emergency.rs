@@ -14,8 +14,8 @@
 //! The account itself enrols another passkey on the same pages by the same three requests, without a code:
 //! the first hands in the answer of a passkey that it has to a challenge asked for with
 //! `?purpose=enrolment`, and the others go on by what is sealed. The passkey is then one more, and not the
-//! only one. An administrator of the organization removes one
-//! (`POST /v1/orgs/{org}/emergency:removePasskey`).
+//! only one; that a passkey was shown is recorded at the first request. An administrator of the
+//! organization removes one (`POST /v1/orgs/{org}/emergency:removePasskey`).
 //!
 //! Bytes are base64url text without padding, as a browser writes them.
 
@@ -187,8 +187,8 @@ pub struct ConfirmEmergencyEnrolment {
     /// If it was begun with one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
-    /// What the passkey is called: where it is kept, not whose it is. 1 to 64 characters, and not the
-    /// name of another of the account's.
+    /// What the passkey is called: where it is kept, not whose it is. 1 to 64 characters, no space first
+    /// or last, and not the name of another of the account's.
     pub name: String,
     /// The answer to the challenge of `emergency:enrol`.
     pub answer: EmergencySignInRequest,
@@ -199,6 +199,7 @@ impl ConfirmEmergencyEnrolment {
         let count = self.name.chars().count();
         let shown = (1..=MAX_PASSKEY_NAME).contains(&count);
         let shown = shown && !self.name.chars().any(crate::is_hidden);
+        let shown = shown && self.name.trim() == self.name;
         shown.then_some(()).ok_or(EmergencyError::PasskeyName)
     }
 }
@@ -274,7 +275,8 @@ pub enum EmergencyError {
     #[error("ttl_seconds must be between {MIN_CODE_TTL_SECONDS} and {MAX_CODE_TTL_SECONDS}")]
     Ttl,
     #[error(
-        "name must be 1 to {MAX_PASSKEY_NAME} characters, none of them a control or hidden one"
+        "name must be 1 to {MAX_PASSKEY_NAME} characters, none of them a control or hidden one, and no \
+         space first or last"
     )]
     PasskeyName,
     #[error("send either code or answer")]
@@ -469,7 +471,14 @@ mod tests {
             confirm.name = name;
             assert_eq!(confirm.validate().is_ok(), good);
         }
-        for hidden in ["a\nb", "a\u{202e}b"] {
+        for hidden in [
+            "a\nb",
+            "a\u{202e}b",
+            "blue key ",
+            " blue key",
+            " ",
+            "safe\u{a0}",
+        ] {
             confirm.name = s(hidden);
             assert_eq!(confirm.validate(), Err(EmergencyError::PasskeyName));
         }
