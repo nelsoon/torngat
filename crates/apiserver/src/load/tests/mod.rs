@@ -1612,6 +1612,7 @@ fn no_decision_is_kept_between_requests() {
 mod accounts;
 mod constraints;
 mod custom;
+mod custom_limits;
 mod custom_routes;
 mod emergency;
 mod freeze;

@@ -838,6 +838,8 @@ fn the_operation_ids_known_answer() {
     // Every other operation's id is its permission's name, which
     // `the_routes_permissions_known_answer` pins.
     let known = "\
+DELETE /v1/orgs/{org}/constraints/custom tenancy.customLimits.deleteUnreadable
+DELETE /v1/orgs/{org}/constraints/custom/{limit} tenancy.customLimits.delete
 DELETE /v1/orgs/{org}/projects/{project}/roleBindings/{binding} iam.projectRoleBindings.delete
 DELETE /v1/orgs/{org}/projects/{project}/tagBindings iam.projectTagBindings.deleteMany
 DELETE /v1/orgs/{org}/projects/{project}/tagBindings/{key} iam.projectTagBindings.delete
@@ -852,6 +854,8 @@ GET /v1/orgs/{org}/catalog/networks catalog.networks.list
 GET /v1/orgs/{org}/catalog/networks/{network} catalog.networks.get
 GET /v1/orgs/{org}/catalog/volumeTypes catalog.volumeTypes.list
 GET /v1/orgs/{org}/catalog/volumeTypes/{type} catalog.volumeTypes.get
+GET /v1/orgs/{org}/constraints/custom tenancy.customLimits.list
+GET /v1/orgs/{org}/constraints/custom/{limit} tenancy.customLimits.get
 GET /v1/orgs/{org}/policy iam.organizationPolicy.get
 GET /v1/orgs/{org}/projects/{project}/images/{image}/upload compute.images.getUpload
 GET /v1/orgs/{org}/projects/{project}/policy iam.projectPolicy.get
@@ -873,6 +877,8 @@ GET /v1/platform/placement/volumes platform.placement.listVolumes
 GET /v1/roles iam.predefinedRoles.list
 GET /v1/roles/{role} iam.predefinedRoles.get
 GET /v1/version version.get
+PATCH /v1/orgs/{org}/constraints/custom/{limit} tenancy.customLimits.update
+POST /v1/orgs/{org}/constraints/custom tenancy.customLimits.create
 POST /v1/orgs/{org}/emergency:challenge iam.emergency.challenge
 POST /v1/orgs/{org}/emergency:signIn iam.emergency.signIn
 POST /v1/orgs/{org}/identityProviders/{provider}:disable iam.identityProviders.disable

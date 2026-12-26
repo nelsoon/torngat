@@ -913,9 +913,16 @@ Only the API writes a type's record; the controller's passes read it, whether it
   of a formula before any parser, and `api/src/custom_limit/views.rs` the fields that a formula reads, a numbered view
   for each kind (`limit/instance/1`). The program that will run the formulas knows the fields and their types from
   `formulas/views/*.json`, which a test of `api/` makes from the types and compares.
-  An organization's are one record (`api/src/custom_limit/record.rs`, version 1): the text of each formula, and what its
-  check found. No route takes a custom limit yet, and nothing stores one.
-  `crates/formula-client` is how the API will ask that program: over a local socket, version 1 of a protocol of ours
+  An organization's are one record, `iam/orgs/<org>/customlimits` (`api/src/custom_limit/record.rs`, version 1): the
+  text of each formula, and what its check found. `/v1/orgs/{org}/constraints/custom` makes, changes and deletes them one
+  by one (`crates/apiserver/src/custom_limits.rs`), each write on the condition that the record is as read. A new or
+  changed formula is checked by the program first, outside the write's retries: without its answer nothing is stored
+  (`503`). A change replaces the limit in one write. Deleting asks nothing of the program. A record that cannot be read
+  answers `503` to all of it, and is deleted whole at the collection's own `DELETE`. No create or change of an
+  instance, a volume, an image or a network is held to a custom limit yet.
+  `crates/apiserver/src/formulas.rs` is what the API holds of the program: one organization has at most two requests
+  with it at once. The customers' program alone can reach it, so the platform's own organization has no custom limits.
+  `crates/formula-client` is how the API asks that program: over a local socket, version 1 of a protocol of ours
   (four bytes of length, a JSON body of at most 192 KiB), at most four requests at once and 250 ms for each. One that
   was sent is followed to its end also when its caller is gone. Whatever is not an answer in the protocol fails every
   formula of the request, and only a clear `true` passes.
@@ -925,7 +932,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   own bounds, a walk that refuses what is not in our part of the language (`internal/formula/language.go`), the check
   of types against the view, a look at the types it gave, and the making of the program to run, which it keeps by view
   and text (2,048 of them). A run has a cost limit and 50 ms, a request 200 ms, and four requests run at once. It
-  runs on a controller and a standby controller ([the formula program](#the-formula-program)); nothing asks it yet.
+  runs on a controller and a standby controller ([the formula program](#the-formula-program)); the check of a custom limit asks it.
   `formulas/README.md` has the rules for its tests and for another version of the library.
 
   The same program judges the **conditions** of role bindings and deny rules (below) when it is started with the word

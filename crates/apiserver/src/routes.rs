@@ -874,9 +874,9 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         pools, provider_networks, registrations, removals, renewal_tokens, settings, volume_types,
     };
     use crate::{
-        catalog, console, constraints, custom_roles, deny_rules, freezes, identity_providers,
-        images, networks, role_bindings, roles, service_accounts, storage, tag_bindings, tags,
-        tenancy, tokens,
+        catalog, console, constraints, custom_limits, custom_roles, deny_rules, freezes,
+        identity_providers, images, networks, role_bindings, roles, service_accounts, storage,
+        tag_bindings, tags, tenancy, tokens,
     };
     use Group::*;
     use Verb::*;
@@ -935,6 +935,8 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const PROJECT_BINDINGS: &str = "/v1/orgs/{org}/projects/{project}/roleBindings";
     const PROJECT_BINDING: &str = "/v1/orgs/{org}/projects/{project}/roleBindings/{binding}";
     const CONSTRAINTS: &str = "/v1/orgs/{org}/constraints";
+    const CUSTOM_LIMITS: &str = "/v1/orgs/{org}/constraints/custom";
+    const CUSTOM_LIMIT: &str = "/v1/orgs/{org}/constraints/custom/{limit}";
     const CUSTOM_ROLES: &str = "/v1/orgs/{org}/roles";
     const CUSTOM_ROLE: &str = "/v1/orgs/{org}/roles/{role}";
     const DENY_RULES: &str = "/v1/orgs/{org}/denyRules";
@@ -1845,6 +1847,48 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
+        CUSTOM_LIMITS,
+        Reads,
+        organization(TenancyConstraintsGet),
+        custom_limits::list_custom_limits,
+    )
+    .add(
+        Post,
+        CUSTOM_LIMITS,
+        Writes,
+        organization(TenancyConstraintsUpdate),
+        custom_limits::create_custom_limit,
+    )
+    .add(
+        Delete,
+        CUSTOM_LIMITS,
+        Writes,
+        organization(TenancyConstraintsUpdate),
+        custom_limits::delete_custom_limits,
+    )
+    .add(
+        Get,
+        CUSTOM_LIMIT,
+        Reads,
+        organization(TenancyConstraintsGet),
+        custom_limits::get_custom_limit,
+    )
+    .add(
+        Patch,
+        CUSTOM_LIMIT,
+        Writes,
+        organization(TenancyConstraintsUpdate),
+        custom_limits::update_custom_limit,
+    )
+    .add(
+        Delete,
+        CUSTOM_LIMIT,
+        Writes,
+        organization(TenancyConstraintsUpdate),
+        custom_limits::delete_custom_limit,
+    )
+    .add(
+        Get,
         CUSTOM_ROLES,
         Reads,
         signed_in_to_it,
@@ -2472,6 +2516,7 @@ mod tests {
                 || r.path == "/v1/orgs/{org}/identityProviders"
                 || r.path == "/v1/orgs/{org}/identityProviders/{provider}"
                 || r.path == "/v1/orgs/{org}/constraints"
+                || r.path.starts_with("/v1/orgs/{org}/constraints/custom")
                 || r.path == "/v1/orgs/{org}/policy"
                 || r.path == "/v1/orgs/{org}/roleBindings"
                 || r.path == "/v1/orgs/{org}/roleBindings/{binding}"
@@ -2648,6 +2693,8 @@ mod tests {
 /v1/orgs/{org}/catalog/volumeTypes
 /v1/orgs/{org}/catalog/volumeTypes/{type}
 /v1/orgs/{org}/constraints
+/v1/orgs/{org}/constraints/custom
+/v1/orgs/{org}/constraints/custom/{limit}
 /v1/orgs/{org}/freezes
 /v1/orgs/{org}/identityProviders
 /v1/orgs/{org}/identityProviders/{provider}
@@ -2912,14 +2959,16 @@ mod tests {
                  PUT /v1/platform/images/{image}/upload/parts/{part}"
             )
         );
-        // A change is a merge patch, but a custom role's and a freeze's, whose body is flat.
+        // A change is a merge patch, but a custom limit's, a custom role's and a freeze's, whose body
+        // is flat.
         let merged = |c: &Call| c.shape.media == Some(crate::shape::MERGE_PATCH);
         let patches = |c: &Call| c.verb == Verb::Patch;
         assert!(table.calls().iter().any(merged));
         assert_eq!(
             named(&|c| patches(c) != merged(c)),
             known(
-                "PATCH /v1/orgs/{org}/roles/{role}\n\
+                "PATCH /v1/orgs/{org}/constraints/custom/{limit}\n\
+                 PATCH /v1/orgs/{org}/roles/{role}\n\
                  PATCH /v1/platform/freezes/{id}"
             )
         );
@@ -3410,6 +3459,12 @@ POST /v1/orgs/{org}/identityProviders/{provider}:enable iam.identityProviders.up
 DELETE /v1/orgs/{org}/identityProviders/{provider} iam.identityProviders.delete
 GET /v1/orgs/{org}/constraints tenancy.constraints.get
 PUT /v1/orgs/{org}/constraints tenancy.constraints.update
+GET /v1/orgs/{org}/constraints/custom tenancy.constraints.get
+POST /v1/orgs/{org}/constraints/custom tenancy.constraints.update
+DELETE /v1/orgs/{org}/constraints/custom tenancy.constraints.update
+GET /v1/orgs/{org}/constraints/custom/{limit} tenancy.constraints.get
+PATCH /v1/orgs/{org}/constraints/custom/{limit} tenancy.constraints.update
+DELETE /v1/orgs/{org}/constraints/custom/{limit} tenancy.constraints.update
 GET /v1/orgs/{org}/policy iam.policy.get
 GET /v1/orgs/{org}/projects/{project}/policy iam.policy.get
 GET /v1/orgs/{org}/roles signed-in
@@ -3705,6 +3760,12 @@ POST /v1/orgs/{org}/identityProviders/{provider}:enable: admin
 DELETE /v1/orgs/{org}/identityProviders/{provider}: admin
 GET /v1/orgs/{org}/constraints: viewer, editor, admin, auditor
 PUT /v1/orgs/{org}/constraints: admin
+GET /v1/orgs/{org}/constraints/custom: viewer, editor, admin, auditor
+POST /v1/orgs/{org}/constraints/custom: admin
+DELETE /v1/orgs/{org}/constraints/custom: admin
+GET /v1/orgs/{org}/constraints/custom/{limit}: viewer, editor, admin, auditor
+PATCH /v1/orgs/{org}/constraints/custom/{limit}: admin
+DELETE /v1/orgs/{org}/constraints/custom/{limit}: admin
 GET /v1/orgs/{org}/policy: admin, auditor
 GET /v1/orgs/{org}/projects/{project}/policy: admin, auditor
 GET /v1/orgs/{org}/roles: who belongs

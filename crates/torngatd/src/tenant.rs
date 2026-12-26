@@ -30,7 +30,7 @@ use tokio::task::JoinSet;
 use torngat_apiserver::places::Places;
 use torngat_apiserver::routes::Side;
 use torngat_apiserver::web::{Origin, WebInterface};
-use torngat_apiserver::{AppState, Consoles, Customers, Listener, SignIns};
+use torngat_apiserver::{AppState, Consoles, Customers, Formulas, Listener, SignIns};
 use torngat_controller::uploads::{UPLOADS_EVERY, run_for_projects};
 use torngat_controller::{CertSlot, Stop};
 use torngat_members::leader::{
@@ -55,6 +55,10 @@ pub(crate) const DATA: &str = "/var/lib/torngat-controller-tenant";
 /// The refusal of a second program (or its wipe) on a directory held.
 pub(crate) const BUSY: &str = "a customers' program is running on this state directory (stop it \
                     first: `systemctl stop torngat-controller-tenant`)";
+
+/// The formula program's socket on a node (`torngat-formulas.service`), in a directory that only this
+/// program's user can enter.
+const FORMULAS: &str = "/run/torngat-formulas/s";
 
 /// The flags of its listeners.
 pub(crate) const FLAGS: [&str; 2] = ["--api", "--api-tls"];
@@ -92,6 +96,13 @@ impl Args {
             return ProviderKeys::all_at(at);
         }
         ProviderKeys::new()
+    }
+
+    /// The formula program's socket: in the child form, where a test can put one. It need not be
+    /// there: what asks it is then refused.
+    fn formulas(&self) -> PathBuf {
+        let child = self.seam_dir.as_ref().map(|dir| dir.join("formulas"));
+        child.unwrap_or_else(|| FORMULAS.into())
     }
 
     /// The web interface, if this installation has one.
@@ -171,6 +182,7 @@ async fn services(a: &Args, web: Option<WebInterface>, client: Client) -> Res<Ru
         leader: Leader::new(client.clone(), client.records()),
         current: current.clone(),
         places: places.clone(),
+        formulas: Formulas::at(a.formulas()),
     })?;
     let (stop, stopped) = Stop::new();
     let keys = a.provider_keys();

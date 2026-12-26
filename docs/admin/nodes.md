@@ -628,11 +628,10 @@ is the **customers' program**, `torngat-controller-tenant.service` (`torngatd te
 with its files in `/var/lib/torngat-controller-tenant`: it answers the customers' API, keeps the key of its certificate and the image
 uploads of projects there, and holds no connection to a node: a console goes through the serving program. It stops and
 restarts with the controller program. The extension of a release also has the **formula program**,
-which runs twice: `torngat-formulas.service`, as the user `torngat-formulas`, for custom limits, and
-`torngat-formulas-conditions.service`, as the user `torngat-formulas-conditions`, for the conditions of roles and deny
-rules. Neither has files or a network, and nothing uses them yet. They start and stop with the controller program too; do not
-enable or start them yourself. Their logs are `journalctl -u torngat-formulas` and `journalctl -u
-torngat-formulas-conditions`.
+`torngat-formulas.service`, as the user `torngat-formulas`, with no files and no network: it checks the formulas of
+customers' custom limits. It starts
+and stops with the controller program too; do not enable or start it yourself. Its log is `journalctl -u
+torngat-formulas`.
 
 - Start a node with `systemctl start torngatd`: the agent starts the controller program when the node holds a copy of
   the store, and that starts the other three. Do not enable or start `torngat-controller`,

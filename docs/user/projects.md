@@ -89,6 +89,16 @@ torngat org constraints set acme --max-vcpus none
   changed, and sending the request again does not help. An
   `admin` of the organization sets all the limits again, with `--replace`.
 
+### Limits with a formula (being built)
+
+An `admin` of the organization can already store limits of its own at `/v1/orgs/{org}/constraints/custom`, each with a
+formula in CEL. **They hold nothing back yet**: no request is checked against them. Until a later release does so, rely on
+the limits above alone.
+
+- `503` "a formula cannot be checked now": nothing was stored. Send the request again.
+- `503` "the custom limits of orgs/acme cannot be read" (reason `CUSTOM_LIMITS_UNREADABLE`): what is stored is damaged. An
+  `admin` deletes all of them, with `DELETE /v1/orgs/{org}/constraints/custom`, and makes them again.
+
 ## When the operator froze it
 
 The platform's operator can **freeze** a project, or your whole organization: nothing in it can be changed until the operator

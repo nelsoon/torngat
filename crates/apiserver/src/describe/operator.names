@@ -50,6 +50,7 @@ Constraints
 ConstraintsSpec
 ConstraintsSpecInput
 ControllerKeys
+CreateCustomLimitRequest
 CreateDenyRuleRequest
 CreateFreezeRequest
 CreateJoinTokenRequest
@@ -64,6 +65,8 @@ CreateSessionResponse
 CreateTagBindingRequest
 CreateTagKeyRequest
 CreateTagValueRequest
+CustomLimitView
+CustomLimitViewList
 Deleted
 DenyPrincipal
 DenyPrincipalInput
@@ -168,6 +171,10 @@ LiftUnreadableFreezeRequest
 Lifted
 Limit
 LimitInput
+LimitedKind
+LimitedKindInput
+LimitedMethod
+LimitedMethodInput
 MaxInstance
 MaxInstanceInput
 MemberHealth

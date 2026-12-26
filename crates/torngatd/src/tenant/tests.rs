@@ -376,6 +376,11 @@ fn the_formula_program_s_unit_gives_it_nothing_but_its_socket() {
     ]) {
         assert_eq!(values(unit, key), [want], "{key}");
     }
+    // The customers' program asks it there.
+    assert_eq!(
+        values(unit, "ExecStart"),
+        [format!("/usr/bin/torngat-formulas {FORMULAS}")]
+    );
     let sandbox = |unit| -> Vec<(&str, &str)> {
         let from = settings(unit)
             .into_iter()

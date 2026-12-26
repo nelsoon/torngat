@@ -44,8 +44,8 @@ use axum::extract::{Extension, Path, Query, State};
 use serde::de::DeserializeOwned;
 use torngat_api::view::{Deleted, Empty, List, Upload, UploadPart};
 use torngat_api::{
-    admin, compute, constraints, deny, freeze, iam, identity, image, join, network, node,
-    placement, registration, session, settings, storage, tag, tenancy, version,
+    admin, compute, constraints, custom_limit, deny, freeze, iam, identity, image, join, network,
+    node, placement, registration, session, settings, storage, tag, tenancy, version,
 };
 
 use crate::answer::{Answer, Answered};
@@ -53,8 +53,8 @@ use crate::handlers::OrEmpty;
 use crate::merge::{Flat, Input, Only, Tagged, Update};
 use crate::query::Takes;
 use crate::{
-    console, custom_roles, handlers, identity_providers, images, networks, platform, role_bindings,
-    service_accounts,
+    console, custom_limits, custom_roles, handlers, identity_providers, images, networks, platform,
+    role_bindings, service_accounts,
 };
 
 /// The media type of a body or an answer that is not JSON.
@@ -274,6 +274,7 @@ wire!(
     admin::RemoveAdminKey,
     console::OutputQuery,
     console::SessionQuery,
+    custom_limits::CreateCustomLimitQuery,
     custom_roles::CreateRoleQuery,
     custom_roles::RolesQuery,
     crate::deny_rules::CreateDenyRuleQuery,
@@ -305,6 +306,8 @@ wire!(
     admin::AdminKeyEntry,
     compute::InstanceSpec,
     constraints::PutConstraintsRequest,
+    custom_limit::CreateCustomLimitRequest,
+    custom_limit::UpdateCustomLimitRequest,
     deny::CreateDenyRuleRequest,
     freeze::ChangeFreeze,
     freeze::LiftFreeze,

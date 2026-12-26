@@ -43,6 +43,7 @@ uuid.workspace = true
 zeroize = "1.9"
 torngat-accounts = { path = "../accounts" }
 torngat-api = { path = "../../api" }
+torngat-formula-client = { path = "../formula-client" }
 torngat-hostupdate = { path = "../hostupdate" }
 torngat-iam = { path = "../iam" }
 torngat-members = { path = "../members" }

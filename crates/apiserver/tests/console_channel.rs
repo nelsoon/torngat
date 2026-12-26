@@ -131,6 +131,7 @@ impl Env {
             leader: state.leader,
             current: state.current,
             places: state.places,
+            formulas: state.formulas,
         })
         .unwrap()
     }

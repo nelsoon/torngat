@@ -312,7 +312,7 @@ fn every_create_and_resize_is_checked() {
         "platform/nodes.rs update_node: update_object",
         "tenancy.rs update: update_object",
     ];
-    const DIRECT: [&str; 62] = [
+    const DIRECT: [&str; 64] = [
         // What the ways above write with.
         "auth/proof.rs transact: .transact",
         "auth/proof.rs write_one: .transact",
@@ -331,6 +331,8 @@ fn every_create_and_resize_is_checked() {
         // The limits themselves, the organizations, the projects, their providers, role bindings, custom
         // roles, deny rules and tags.
         "constraints.rs put_constraints: transact_within",
+        "custom_limits.rs change: transact_within",
+        "custom_limits.rs delete_custom_limits: transact_within",
         "custom_roles.rs write: write_on",
         "deny_rules.rs create_in: write_on",
         "deny_rules.rs delete_in: write_on",
