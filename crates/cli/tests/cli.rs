@@ -1211,8 +1211,18 @@ async fn an_organization_is_set_up_and_recovered() {
     let (now, was) = (o.json(), made["identity_provider"].clone());
     assert_eq!(now["identity_provider"]["spec"], was["spec"]);
     assert_eq!(now["role_binding"]["spec"]["principal"]["id"], "bob");
-    // Two now.
+    // Two now, also when the setup is sent again.
     assert!(!o.stderr.contains("warning"), "{}", o.stderr);
+    let o = e.ok(&setup).await;
+    assert!(!o.stderr.contains("warning"), "{}", o.stderr);
+
+    // A provider that cannot be read: the recovery is sent, and its refusal says what to do.
+    let key = Key::new("iam", ["orgs", "acme", "providers", "corp"]).unwrap();
+    let damaged = e.store.put(key, b"{".to_vec(), Precondition::None);
+    damaged.await.unwrap();
+    let o = e.run(&of("recover", "user:corp/bob", &[])).await;
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    assert!(o.stderr.contains("delete it first"), "{}", o.stderr);
     e.store.shutdown().await.unwrap();
 }
 

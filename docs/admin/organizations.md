@@ -94,12 +94,13 @@ a warning with `event=operator_recovery` in the log of the controller that leads
 
 If somebody hostile is in the organization, keep them out before you let anybody in:
 
-1. [Freeze the organization](#freeze-a-customer). From then on nobody changes anything in it. You can still disable a
-   provider and recover.
-2. Disable the provider that they come from: `torngat provider disable acme/corp`.
-3. Recover with another provider. One can be recorded a minute after the last was recorded or deleted.
-4. Lift the freeze. Then the new administrator removes the roles that they do not know (`torngat access list --org acme`), the
-   roles on projects and the service accounts too.
+1. [Freeze the organization](#freeze-a-customer). From then on nobody there makes or gives anything. **A freeze does not stop
+   everything**: whoever may do it can still disable a provider or a service account, which can hold your recovery back.
+2. With the administrator's key, disable every provider that you do not trust (`torngat provider disable acme/corp`) and every
+   service account that you do not know (`torngat service-account disable acme/deploy`). Now nobody hostile can sign in.
+3. Recover, with a provider that you trust or a new one. One can be recorded a minute after the last was recorded or deleted.
+4. Lift the freeze. Then the new administrator removes the rest: the roles that they do not know (`torngat access list --org acme`),
+   those on projects too, the service accounts and the providers.
 
 | It says | Do |
 |---|---|
@@ -108,8 +109,9 @@ If somebody hostile is in the organization, keep them out before you let anybody
 | "has 4 identity providers" | use one of them, or disable one, take back its roles and delete it |
 | "the record of ... cannot be read: delete it first" | a damaged provider keeps every person out. `torngat provider delete acme/corp` says how; its name cannot be used again |
 | "has 256 role bindings" | `torngat access revoke` one that is not needed |
-| "retry in 60 s" | a provider is recorded a minute after the last was recorded or deleted, and enabled a minute after its keys were last thrown away, as a stop does. If somebody hostile causes it again and again, freeze first |
-| "changed: read it again" | something in the organization changes all the time. Freeze it first |
+| "retry in 60 s" | a provider is recorded a minute after the last was recorded or deleted, and enabled a minute after its keys were last thrown away, as a stop does. If somebody hostile causes it again and again, do steps 1 and 2 first |
+| "changed: read it again" | something in the organization changes all the time. Do steps 1 and 2 first |
+| "has this issuer already" | another provider of the organization has the same issuer: name the person by that one, or delete it first |
 
 **A deny rule holds the new administrator too.** One about everybody can leave them only the list and the delete of the deny
 rules, with which they begin: `torngat deny-rule list --org acme`.

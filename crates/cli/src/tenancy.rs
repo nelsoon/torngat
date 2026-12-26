@@ -7,7 +7,7 @@ use torngat_api::Name;
 use torngat_api::iam::{Identity, Principal};
 
 use crate::Cli;
-use crate::access::{parse_principal, warn_of_few, warn_of_one};
+use crate::access::{parse_principal, warn_after_setup, warn_of_few};
 use crate::common::{
     NameArg, answer, org_and_project, parse, parse_name, patch_spec, print_json, show_list,
 };
@@ -300,8 +300,7 @@ async fn set_up(
         &c.request("POST", &path, Some(body.to_string().into()))
             .await?,
     );
-    // Nobody else is one yet, and an operator may not list the organization's roles.
-    warn_of_one();
+    warn_after_setup(c, name).await;
     Ok(())
 }
 
@@ -327,9 +326,11 @@ async fn recover(
                 body["identity_provider_etag"] = read["metadata"]["etag"].clone();
             }
         }
-        // Not there, or not readable: the API says what to do.
-        Err(e) if !e.is_unknown() && e.status < 500 => {}
-        Err(e) => return Err(e.into()),
+        // Nobody answered: nor will they below.
+        Err(e) if e.status == 0 => return Err(e.into()),
+        // Not there, or its record cannot be read (`503`): the API says below what to do, and enables
+        // nothing without the etag.
+        Err(_) => {}
     }
     let path = format!("{ORGS_PATH}/{name}:recover");
     answer(
