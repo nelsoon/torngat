@@ -8,8 +8,8 @@ use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
     Account, Catalogue, Custom, CustomOwner, Facts, Frozen, Give, KEY_ONLY, Outcome, Owner,
-    Permission, Provider, Role, Undecided, UnderFreeze, User, Who, custom_roles_for, damaged,
-    decide, is_last_administrator, may_give, standing,
+    Permission, Provider, Role, Undecided, UnderFreeze, User, Who, belongs, custom_roles_for,
+    damaged, decide, is_last_administrator, may_give, standing,
 };
 use uuid::Uuid;
 
@@ -107,6 +107,40 @@ fn most(on: &Node) -> &'static str {
         Node::Platform {} => "platform.admin",
         _ => "admin",
     }
+}
+
+/// An account belongs where it can act, without any role: not in another organization, nor in one made
+/// again under the name of its own, or gone.
+#[test]
+fn an_account_belongs_where_its_owner_is() {
+    let is = |w: &World, a: &Account, on: &Node| belongs(&w.facts(on), &who(a), scope(on)).unwrap();
+    let mut w = world();
+    let (acme, dev) = (org("acme"), project("acme", "dev"));
+    let cases: [(Node, &[Node]); 3] = [
+        (Node::Platform {}, &[Node::Platform {}]),
+        (
+            acme.clone(),
+            &[acme.clone(), dev.clone(), project("acme", "prod")],
+        ),
+        (dev.clone(), std::slice::from_ref(&dev)),
+    ];
+    for (owner, at) in cases {
+        let app = account(&owner, 30);
+        for on in everywhere()
+            .iter()
+            .filter(|n| !matches!(n, Node::Folder { .. }))
+        {
+            assert_eq!(is(&w, &app, on), at.contains(on), "{owner} on {on}");
+        }
+    }
+    let app = account(&acme, 30);
+    w.nodes[0].2 = active(9);
+    assert!(!is(&w, &app, &acme) && !is(&w, &app, &dev), "made again");
+    w.nodes[0].2 = Some(StateKey {
+        uid: uid(1),
+        state: State::Gone(OffsetDateTime::UNIX_EPOCH),
+    });
+    assert!(!is(&w, &app, &acme) && !is(&w, &app, &dev), "gone");
 }
 
 /// S-R7, S-R22: with every account granted the most on every node, each acts where its owner

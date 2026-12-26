@@ -267,8 +267,8 @@ ended, or you may no longer use the console.
   closes above use 1000. A session cut off by a restart of the platform's
   own service closes with 1012 too, "the console was cut off: open the session again". A session the guest or node ends now closes up to 1 s later than before. Open it again: the request may be redirected (above), and for a few seconds just after
   it may answer `503`: try again. What the guest wrote in between is in the console output.
-- A session closes with code 1008 when you may no longer use it: "your session has ended, or your key was removed: sign
-  in again", or "you may no longer use this console: open it again to see why" (the answer to the new request says it).
+- A session closes with code 1008 when you may no longer use it: "your session or your key has ended, or your key was
+  removed or disabled: sign in again", or "you may no longer use this console: open it again to see why" (the answer to the new request says it).
   It closes with code 1013 when that could not be checked for 2 minutes: open it again later.
 - `409 ABORTED`: another session types, or too many sessions are open (8 on the instance or of the
   project on its node, or too many on that node): try again later. `400 FAILED_PRECONDITION`: the instance is not on a

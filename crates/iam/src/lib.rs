@@ -3,10 +3,10 @@
 //! is made from.
 //!
 //! The gate's evaluator is [`Roles`]: the roles there are ([`Catalogue`]) and what decides with them
-//! ([`decide`]). In this version one kind of principal reaches it, the administrator's key: no key of
-//! a service account ([`Account`]) and no session ([`StoredSession`]) is checked yet, and a person's
-//! token ([`Person`]) only where the program gives the gate the keys to check it with. No program
-//! does so yet.
+//! ([`decide`]). In this version one kind of principal reaches it, the administrator's key: a key of a
+//! service account ([`Account`]), a session ([`StoredSession`]) and a person's token ([`Person`]) are
+//! checked only where the program gives the gate the keys to check a token with. No program does so
+//! yet.
 
 #![forbid(unsafe_code)]
 

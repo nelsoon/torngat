@@ -19,7 +19,7 @@ pub(super) fn key_of(text: &str) -> String {
 }
 
 /// The answer to a request without a credential.
-async fn nothing(s: &SignedIn) -> Value {
+pub(super) async fn nothing(s: &SignedIn) -> Value {
     let mut without = request("GET", WHOAMI, "", json!(null));
     without.headers_mut().remove(header::AUTHORIZATION);
     s.send(without).await.2
@@ -380,7 +380,7 @@ async fn a_session_that_does_not_hold_is_told_nothing() {
 
 impl SignedIn {
     /// The same API, every read of a set counted and held until it is let go.
-    fn held(&mut self) -> Arc<Held> {
+    pub(super) fn held(&mut self) -> Arc<Held> {
         let held = Held::new(&self.e.store);
         self.e.st.seam = self.e.st.seam.clone().with_read_index(held.clone());
         self.app = customers(&self.e.st, &self.keys);

@@ -9,7 +9,8 @@
 //!   TLS handshake must be one of the administrator keys the store keeps ([`admin_keys`]). A person's
 //!   session is a credential too ([`auth`]), which they have for the token of their organization's
 //!   identity provider ([`tokens`]), where the program gives the API the keys to check that with
-//!   ([`customers_router`]): none does yet;
+//!   ([`customers_router`]): none does yet. There a service account's key is one too, in the place of
+//!   an administrator's;
 //! - every route names the permission it needs and the scope it is asked on, or says that any
 //!   authenticated caller may call it ([`routes::Access`]), checked before its handler runs and
 //!   before the body is read ([`auth::gate`]);
@@ -226,7 +227,8 @@ pub(crate) fn router_with(state: AppState, evaluator: Arc<dyn Evaluator>) -> Rou
 
 /// The customers' side of [`router`], which takes the sessions of the people that organizations'
 /// identity providers sign in, on the network listener; and at the exchange, which gives them one,
-/// their provider's token ([`tokens`]), checked with `keys`.
+/// their provider's token ([`tokens`]), checked with `keys`. It takes the keys of organizations'
+/// service accounts there too.
 pub fn customers_router(state: AppState, keys: torngat_oidc::ProviderKeys) -> Router {
     let tokens = tokens::SignIn::new(keys);
     let roles = Arc::new(Roles::default());
@@ -277,7 +279,7 @@ pub struct Gate {
     state: AppState,
     table: Arc<routes::Table>,
     evaluator: Arc<dyn Evaluator>,
-    /// `None`: no token is a credential.
+    /// `None`: no token is a credential, and no key but an administrator's.
     tokens: Option<tokens::SignIn>,
     /// The side it is the gate of (`None`: of both, in tests), whose organizations alone it lets in.
     only: Option<routes::Side>,

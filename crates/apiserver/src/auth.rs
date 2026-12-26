@@ -2,6 +2,9 @@
 //! ([`ClientKey`]) must be one of the administrator keys the store keeps ([`crate::admin_keys`]):
 //! refused from a list at most a second old, taken only after a read of the store.
 //!
+//! Where the API takes the credentials of an organization ([`crate::customers_router`]), a key that is
+//! none of those can be a service account's there (`account`), and a person has a session.
+//!
 //! Every request passes [`gate`], in three steps: limits and placement, authentication, which gives
 //! the caller as a [`Principal`], and authorization, by the permission its route names and the roles
 //! the store keeps ([`crate::load`]); between the last two, one served here takes its place among
@@ -17,6 +20,7 @@
 
 use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -25,7 +29,7 @@ use axum::extract::{MatchedPath, Path, Request, State};
 use axum::http::{Extensions, HeaderValue, Method, StatusCode, Uri, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use torngat_api::iam::{RoleName, RoleOwner};
+use torngat_api::iam::{AccountOwner, RoleName, RoleOwner};
 use torngat_api::tenancy::State as Life;
 use torngat_api::{Name, Scope};
 use torngat_iam::{
@@ -34,6 +38,8 @@ use torngat_iam::{
 };
 use torngat_members::leader::{Follow, Leading};
 use torngat_pki::admin::AdminFingerprint;
+use tracing::field::{DisplayValue, display};
+use uuid::Uuid;
 
 use crate::admin_keys::admin_keys_key;
 use crate::error::WouldDo;
@@ -45,6 +51,7 @@ use crate::tenancy::path;
 use crate::tokens::{self, Presented, Vouched};
 use crate::{ApiError, AppState, Gate, Listener, body_time, places, query};
 
+pub(crate) mod account;
 pub mod exchange;
 pub(crate) mod proof;
 pub(crate) mod session;
@@ -365,7 +372,18 @@ pub async fn gate(
     let place = admitted.place;
     // The raw key goes no further than this, nor does a token: a handler reads the principal.
     let presented = credential(&gate, &admitted, &mut req);
-    let caller = identify(state, &presented, admitted.check, admitted.in_check).await?;
+    let caller = match identify(state, &presented, admitted.check, admitted.in_check).await {
+        Ok(caller) => caller,
+        Err(e) => {
+            if matches!(
+                e,
+                ApiError::SessionEnded | ApiError::AccountDisabled | ApiError::KeyExpired
+            ) {
+                drain(req.into_body());
+            }
+            return Err(e);
+        }
+    };
     let held = if place == Place::Here && routes::takes_a_place(admitted.route) {
         // One that names no listener has no part in what is kept for the loopback one.
         let from = req.extensions().get::<Listener>().copied();
@@ -445,6 +463,9 @@ enum Credential {
     Key(Option<AdminFingerprint>),
     /// The token of a provider, for a session ([`exchange`]).
     Token(Presented),
+    /// The key that its connection proved, an administrator's or a service account's of the
+    /// organization in its path.
+    KeyThere(account::Sent),
     /// The session of a person of the organization in its path, or a bearer that is none.
     Session(session::Sent),
     /// A bearer sent to a route about sessions on a controller that does not lead, not looked at: it
@@ -463,7 +484,7 @@ impl From<Option<AdminFingerprint>> for Credential {
 /// where the gate has what it is checked with ([`Gate::tokens`]), on the network listener, for a
 /// request served here on a route that names an organization which this side serves (#553), and only
 /// when the connection proved no key: a key beside a bearer is judged alone. Every other request is
-/// one without a bearer.
+/// one without a bearer. In the same place, but at the exchange, a key can be a service account's.
 fn credential(gate: &Gate, admitted: &Admitted<'_>, req: &mut Request) -> Credential {
     let key = req.extensions_mut().remove::<ClientKey>().and_then(|k| k.0);
     let token = tokens::take_token(req.headers_mut());
@@ -472,27 +493,33 @@ fn credential(gate: &Gate, admitted: &Admitted<'_>, req: &mut Request) -> Creden
     let access = admitted.route.map(|r| r.access);
     let exchange = access == Some(Access::Exchange);
     let of_sessions = exchange || access == Some(Access::Session);
-    if let (None, Some(token), Some(tokens), true) = (key, token, &gate.tokens, network)
+    if let (Some(tokens), true) = (&gate.tokens, network)
         && admitted.route.is_some_and(takes_people)
-        && (here || of_sessions)
         && let Some(org) = organization_in(req.uri().path())
         && gate
             .only
             .is_none_or(|side| side == Side::of_organization(org.as_str()))
     {
-        return if !here {
-            Credential::NotHere
-        } else if exchange {
-            Credential::Token(tokens.presented(token, org))
-        } else {
-            let reads = tokens.sessions().clone();
-            Credential::Session(session::Sent::new(token.session(), org, reads))
-        };
+        match (key, token) {
+            (Some(key), _) if !exchange => {
+                let reads = tokens.account_keys().clone();
+                return Credential::KeyThere(account::Sent { key, org, reads });
+            }
+            (None, Some(_)) if of_sessions && !here => return Credential::NotHere,
+            (None, Some(token)) if exchange => {
+                return Credential::Token(tokens.presented(token, org));
+            }
+            (None, Some(token)) if here => {
+                let reads = tokens.sessions().clone();
+                return Credential::Session(session::Sent::new(token.session(), org, reads));
+            }
+            _ => {}
+        }
     }
     Credential::Key(key)
 }
 
-/// Whether a person may call `route`.
+/// Whether a person may call `route`, or a service account.
 fn takes_people(route: &routes::Route) -> bool {
     route.credential() == routes::Credential::TenantOrAdministrator
 }
@@ -509,20 +536,64 @@ fn organization_in(path: &str) -> Option<torngat_api::Name> {
 struct Caller {
     principal: Principal,
     /// What the check rested on, as it was read then: the write that the request makes must find
-    /// it so ([`proof`]). For an administrator's key the list of the keys; for a person their
-    /// session's record, and at the exchange their provider's. `None`: this member's own copy, with
-    /// which nothing is served that writes.
+    /// it so ([`proof`]). For an administrator's key the list of the keys; for a service account's
+    /// its record; for a person their session's, and at the exchange their provider's. `None`: this
+    /// member's own copy, with which nothing is served that writes.
     checked: Option<Stamp>,
     /// Of a person: what their provider vouched for them with.
     vouched: Option<Vouched>,
     /// Of a person who came with a session.
     session: Option<Arc<session::Open>>,
+    /// Of a service account: when the key that it came with ends.
+    key_ends: Option<time::OffsetDateTime>,
 }
 
 impl Caller {
-    /// Whether the time of what they signed in with is over.
+    /// When what they came with ends by itself: never, for an administrator's key.
+    fn ends(&self) -> Option<time::OffsetDateTime> {
+        match &self.principal {
+            Principal::User(person) => Some(person.until),
+            Principal::AdminKey { .. } | Principal::ServiceAccount { .. } => self.key_ends,
+        }
+    }
+
+    /// Whether that time is over.
     fn is_over(&self) -> bool {
-        matches!(&self.principal, Principal::User(p) if p.until <= crate::handlers::now())
+        self.ends().is_some_and(|end| end <= crate::handlers::now())
+    }
+
+    /// `now`, found by another check of what they came with. `401`: it is somebody else's now.
+    fn same(&self, now: Caller) -> Result<Caller, ApiError> {
+        if is_same(&self.principal, &now.principal) {
+            return Ok(now);
+        }
+        Err(ApiError::Unauthenticated)
+    }
+}
+
+/// Whether two checks of one credential found the same caller: never by a name, which another can
+/// have later. An administrator is their key; a service account is its uid, whatever the key is
+/// called by then; a person is who a provider of this uid says they are.
+fn is_same(was: &Principal, now: &Principal) -> bool {
+    match (was, now) {
+        (
+            Principal::AdminKey {
+                fingerprint: was, ..
+            },
+            Principal::AdminKey {
+                fingerprint: now, ..
+            },
+        ) => was == now,
+        (
+            Principal::ServiceAccount { account: was, .. },
+            Principal::ServiceAccount { account: now, .. },
+        ) => was.uid == now.uid,
+        (Principal::User(was), Principal::User(now)) => {
+            (was.provider_uid, &was.subject) == (now.provider_uid, &now.subject)
+        }
+        (Principal::AdminKey { .. } | Principal::ServiceAccount { .. } | Principal::User(_), _) => {
+            false
+        }
     }
 }
 
@@ -592,21 +663,74 @@ async fn identify(
     check: KeyCheck,
     in_check: Option<Check>,
 ) -> Result<Caller, ApiError> {
-    let person = match presented {
+    let caller = match presented {
         Credential::Key(key) => return authenticate(state, *key, check, in_check).await,
+        Credential::KeyThere(sent) => key_there(state, sent, check).await,
         Credential::Token(token) => signed_in(state, token, false).await,
         Credential::Session(sent) => sent.check(state).await,
         Credential::NotHere => return Err(ApiError::SignInUnchecked),
     };
-    // Not one that ended ([`ApiError::SessionEnded`]): its secret held, so it is no guess.
-    let refused = matches!(
-        person,
-        Err(ApiError::Unauthenticated | ApiError::TokenRefused(_) | ApiError::SignInRefusedForNow)
-    );
+    // Not one that ended ([`ApiError::SessionEnded`], [`ApiError::KeyExpired`]) or is of a disabled
+    // account: it was somebody's, so it is no guess.
+    let refused = match &caller {
+        Err(
+            ApiError::Unauthenticated | ApiError::TokenRefused(_) | ApiError::SignInRefusedForNow,
+        ) => true,
+        // As in [`authenticate`].
+        Err(ApiError::Internal(_)) => matches!(presented, Credential::KeyThere(_)),
+        _ => false,
+    };
     if let (true, Some(c)) = (refused, in_check) {
         c.refused(Instant::now());
     }
-    person
+    caller
+}
+
+/// Who the key `sent` is of: an administrator's before anything else, and then, only once it is
+/// known to be none of theirs, a service account's of the organization in the path. Off the leader
+/// that is not looked for: the key is neither good nor refused.
+async fn key_there(
+    state: &AppState,
+    sent: &account::Sent,
+    check: KeyCheck,
+) -> Result<Caller, ApiError> {
+    match administrator(state, &sent.key, check).await? {
+        Some(caller) => Ok(caller),
+        None if check == KeyCheck::ThisCopy => Err(ApiError::KeyUnchecked),
+        None => sent.check(state).await,
+    }
+}
+
+/// The administrator whose key `fingerprint` is, checked as `check` says; `None`: it is none of
+/// theirs.
+async fn administrator(
+    state: &AppState,
+    fingerprint: &AdminFingerprint,
+    check: KeyCheck,
+) -> Result<Option<Caller>, ApiError> {
+    let (seam, keys) = (&state.seam, &state.admin_keys);
+    let named = match check {
+        KeyCheck::Current => {
+            let named = keys.name_of(seam, fingerprint).await;
+            named.map(|n| n.map(|(name, revision)| (name, Some(revision))))
+        }
+        KeyCheck::ThisCopy => {
+            let named = keys.held_here(seam, fingerprint).await;
+            named.map(|n| n.map(|name| (name, None)))
+        }
+    };
+    let Some((name, revision)) = named.map_err(unchecked)? else {
+        return Ok(None);
+    };
+    let key = admin_keys_key().map_err(|e| ApiError::Internal(e.to_string()))?;
+    let fingerprint = *fingerprint;
+    Ok(Some(Caller {
+        principal: Principal::AdminKey { name, fingerprint },
+        checked: revision.is_some().then_some(Stamp { key, revision }),
+        vouched: None,
+        session: None,
+        key_ends: None,
+    }))
 }
 
 /// Who `token` names; `again`: by the providers' records as they are now ([`Presented::check`]).
@@ -617,6 +741,7 @@ async fn signed_in(state: &AppState, token: &Presented, again: bool) -> Result<C
         checked: Some(by.record),
         vouched: Some(by.vouched),
         session: None,
+        key_ends: None,
     })
 }
 
@@ -636,33 +761,12 @@ async fn authenticate(
     // failure counts, as a refusal does. A request cancelled meanwhile counts nothing (#157).
     let refusal = match presented {
         None => ApiError::Unauthenticated,
-        Some(fingerprint) => {
-            let (seam, keys) = (&state.seam, &state.admin_keys);
-            let named = match check {
-                KeyCheck::Current => {
-                    let named = keys.name_of(seam, &fingerprint).await;
-                    named.map(|n| n.map(|(name, revision)| (name, Some(revision))))
-                }
-                KeyCheck::ThisCopy => {
-                    let named = keys.held_here(seam, &fingerprint).await;
-                    named.map(|n| n.map(|name| (name, None)))
-                }
-            };
-            match named.map_err(unchecked) {
-                Ok(Some((name, revision))) => {
-                    let key = admin_keys_key().map_err(|e| ApiError::Internal(e.to_string()))?;
-                    return Ok(Caller {
-                        principal: Principal::AdminKey { name, fingerprint },
-                        checked: revision.is_some().then_some(Stamp { key, revision }),
-                        vouched: None,
-                        session: None,
-                    });
-                }
-                Err(e @ (ApiError::KeyUnchecked | ApiError::NotCaughtUp)) => return Err(e),
-                Ok(None) => ApiError::Unauthenticated,
-                Err(e) => e,
-            }
-        }
+        Some(fingerprint) => match administrator(state, &fingerprint, check).await {
+            Ok(Some(caller)) => return Ok(caller),
+            Err(e @ (ApiError::KeyUnchecked | ApiError::NotCaughtUp)) => return Err(e),
+            Ok(None) => ApiError::Unauthenticated,
+            Err(e) => e,
+        },
     };
     if let Some(c) = in_check {
         c.refused(Instant::now());
@@ -809,10 +913,12 @@ async fn permit(
     again: Again,
     req: &mut Request,
 ) -> Result<(Caller, Option<Response>), ApiError> {
-    // A token says who somebody is in one organization. So a person calls the routes that take one
-    // ([`routes::Credential`]) and nothing else: not the version, the roles nor an unknown path
-    // (`404`, `405`), which ask for nothing more, and never a route of the platform.
-    if matches!(caller.principal, Principal::User(_)) && !route.is_some_and(takes_people) {
+    // A token says who somebody is in one organization, and so does a service account's key. So they
+    // call the routes that take one ([`routes::Credential`]) and nothing else: not the version, the
+    // roles nor an unknown path (`404`, `405`), which ask for nothing more, and never a route of the
+    // platform.
+    let by_admin_key = matches!(caller.principal, Principal::AdminKey { .. });
+    if !by_admin_key && !route.is_some_and(takes_people) {
         return Err(ApiError::Unauthenticated);
     }
     if gate.only == Some(Side::Platform) && is_a_customer_s(req).await {
@@ -835,9 +941,9 @@ async fn permit(
             Ok((caller, None))
         }
         Asked::Session(on) => {
-            if matches!(caller.principal, Principal::AdminKey { .. }) {
+            if !matches!(caller.principal, Principal::User(_)) {
                 return Err(ApiError::FailedPrecondition(
-                    "an administrator key has no session: it was not signed in with".into(),
+                    "a key has no session: it was not signed in with".into(),
                 ));
             }
             let on = on.asked_of(gate.only);
@@ -904,10 +1010,16 @@ where
             return Ok(decided);
         }
         if checks < CALLER_CHECKS {
-            caller = again().await?;
+            caller = caller.same(again().await?)?;
         }
     }
     Err(ApiError::PermissionUnchecked)
+}
+
+/// Whether `who` is a service account of a project or of the platform. None is recorded, and what a
+/// decision about one needs is not read (#558): it is refused, not told to try again.
+fn is_of_no_organization(who: &Who) -> bool {
+    matches!(who, Who::Account(a) if !matches!(a.owner, AccountOwner::Organization { .. }))
 }
 
 /// Whether `caller` belongs where `on` is ([`torngat_iam::belongs`]), from what the store says now.
@@ -931,8 +1043,8 @@ async fn belongs(
             return Err(ApiError::Internal("nobody belongs to an operation".into()));
         }
     };
-    // As in [`decide`] (#558).
-    if matches!(who, Who::Account(_)) {
+    // As in [`decide`].
+    if is_of_no_organization(&who) {
         return Err(refused());
     }
     let checked = caller.checked.as_ref();
@@ -980,9 +1092,7 @@ async fn decide(
             roles,
         }
     };
-    // What a decision about a service account needs is not read yet (#558): it is refused, not told
-    // to try again.
-    if matches!(who, Who::Account(_)) {
+    if is_of_no_organization(&who) {
         return Err(denied(WouldDo::default()));
     }
     if matches!((&who, on), (Who::Key, On::Elsewhere(_))) {
@@ -1119,7 +1229,9 @@ async fn decide(
                 }
             }
             let session = caller.session.as_ref().map(|open| &open.id);
-            tracing::debug!(caller = %caller.principal.name(), session, %permission, ?scope,
+            let (account_uid, key) = account_of(&caller.principal);
+            tracing::debug!(caller = %caller.principal.name(), account_uid, key, session,
+                %permission, ?scope,
                 by = allowed_by(&by, &read.facts), "allowed");
             Ok(Some(Decided {
                 caller: caller.clone(),
@@ -1147,6 +1259,17 @@ fn with_custom(
     state.loads.log_damaged_roles(&stored);
     let with = evaluator.with_stored(stored)?;
     Ok(with.unwrap_or_else(|| evaluator.clone()))
+}
+
+/// For the log, of a service account: its uid, as its name can have been another one's, and the name
+/// of the key that it came with.
+pub(crate) fn account_of(by: &Principal) -> (Option<DisplayValue<Uuid>>, Option<&str>) {
+    match by {
+        Principal::ServiceAccount { account, key } => {
+            (Some(display(account.uid)), Some(key.as_str()))
+        }
+        Principal::AdminKey { .. } | Principal::User(_) => (None, None),
+    }
 }
 
 /// What allowed a request, for the log.
@@ -1328,8 +1451,9 @@ pub const DRAIN_TIME: Duration = Duration::from_secs(30);
 /// body was read, and a client that is still sending it would otherwise have its connection reset
 /// under it (the unread bytes make the close a reset), and lose the answer with it. Bounded: [`DRAIN_MAX`] bytes, a pause of
 /// [`DRAIN_IDLE`], [`DRAIN_TIME`] in all; past any bound the connection is closed as before.
-/// Only for a caller whose key matched when the request came: one refused by that first check gets
-/// its connection closed at once. A key removed between it and the decision is refused `401` by the
+/// Only for a caller whose key matched when the request came, or whose key or session was good
+/// before, who must learn that it ended: any other refused by that first check gets its connection
+/// closed at once. A key removed between it and the decision is refused `401` by the
 /// second check, and the body is dropped here all the same.
 fn drain(body: axum::body::Body) {
     use futures_util::StreamExt;
@@ -2656,6 +2780,7 @@ mod tests {
                 checked: None,
                 vouched: None,
                 session: None,
+                key_ends: None,
             };
             let again = proof::Again::answering(|| Err(ApiError::KeyUnchecked));
             let mut req = request(Method::GET, path, Body::empty());
@@ -2700,6 +2825,7 @@ mod tests {
                     checked: None,
                     vouched: None,
                     session: None,
+                    key_ends: None,
                 };
                 let gate = gate.clone();
                 let again = proof::Again::answering(|| Err(ApiError::KeyUnchecked));
@@ -2776,6 +2902,7 @@ mod tests {
                     checked: None,
                     vouched: None,
                     session: None,
+                    key_ends: None,
                 };
                 let on = On::Node(Scope::Organization {
                     org: torngat_api::Name::new(org).unwrap(),
@@ -2844,6 +2971,7 @@ mod tests {
                     checked: None,
                     vouched: None,
                     session: None,
+                    key_ends: None,
                 };
                 let on = On::Node(Scope::Organization {
                     org: torngat_api::Name::new(org).unwrap(),
@@ -2902,6 +3030,7 @@ mod tests {
                 checked,
                 vouched: None,
                 session: None,
+                key_ends: None,
             };
             let (read, on) = (Permission::TenancyOrganizationsGet, On::Node(acme()));
             let decided = authorize(&gate, caller, again, Some(read), &on, None).await?;
@@ -2924,6 +3053,7 @@ mod tests {
                 }),
                 vouched: None,
                 session: None,
+                key_ends: None,
             };
             let checks = std::cell::Cell::new(1);
             let again = || {

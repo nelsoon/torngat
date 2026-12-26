@@ -14,6 +14,8 @@ use torngat_seam::channel::consoles::{self, InstancePath, Refused};
 use torngat_seam::testing::ChannelDir;
 use torngat_store::{Leadership, NodeId, Unconfirmed};
 
+use super::super::accounts::{ALL, acme_s, is_disabled};
+use super::super::grants::WEB;
 use super::session::key_of;
 use super::*;
 use crate::console::{
@@ -119,6 +121,17 @@ struct Open {
     guest: mpsc::Sender<Vec<u8>>,
 }
 
+/// Where `app` is served from now on, to connections from `from`.
+pub(super) async fn serve(app: axum::Router, from: &Limited) -> std::net::SocketAddr {
+    let app = app
+        .layer(axum::Extension(Listener::Network))
+        .layer(axum::Extension(from.clone()));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let at = listener.local_addr().unwrap();
+    tokio::spawn(axum::serve(listener, app).into_future());
+    at
+}
+
 impl Served {
     /// Callers are checked again every `check`, with an answer or without.
     async fn new(check: Duration, unchecked: Duration) -> Self {
@@ -207,13 +220,7 @@ impl Served {
         let from = an_address();
         let mut at = Vec::new();
         for key in [testing::proved(None), testing::admin()] {
-            let app = (s.app.clone())
-                .layer(axum::Extension(Listener::Network))
-                .layer(axum::Extension(from.clone()))
-                .layer(axum::Extension(key));
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            at.push(listener.local_addr().unwrap());
-            tokio::spawn(axum::serve(listener, app).into_future());
+            at.push(serve(s.app.clone().layer(axum::Extension(key)), &from).await);
         }
         Self {
             s,
@@ -236,6 +243,23 @@ impl Served {
     /// The same, or the status that refused it.
     async fn asked(&self, text: Option<&str>) -> Result<Open, StatusCode> {
         let at = self.at[usize::from(text.is_none())];
+        self.asked_at(at, text).await
+    }
+
+    /// The console, opened with the key number `n` of a service account.
+    async fn console_by_key(&self, n: u8) -> Open {
+        let key = testing::proved(Some(torngat_pki::admin::AdminFingerprint([n; 32])));
+        let app = self.s.app.clone().layer(axum::Extension(key));
+        let at = serve(app, &self.from).await;
+        let open = self.asked_at(at, None).await;
+        open.unwrap_or_else(|s| panic!("{s}"))
+    }
+
+    async fn asked_at(
+        &self,
+        at: std::net::SocketAddr,
+        text: Option<&str>,
+    ) -> Result<Open, StatusCode> {
         let mut req = format!("ws://{at}{CONSOLE}").into_client_request().unwrap();
         if let Some(text) = text {
             let bearer = format!("Bearer {text}").parse().unwrap();
@@ -565,6 +589,58 @@ async fn an_open_console_ends_with_its_key() {
     open.stays_open(SOON * 4).await;
     a.key_replaced().await;
     assert_eq!(open.end().await, (1008, SIGNED_OUT.to_owned()));
+    a.s.end().await;
+}
+
+/// E18: so does the console of a service account's key: when the key is removed, when its account is
+/// disabled, with the role it was given, and at the key's own end, not at the check after it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_console_ends_with_a_service_account_s_key() {
+    let with_app = async |a: &Served| {
+        a.s.e.new_account("app").await;
+        a.s.e.new_key("app", "ci", 1).await;
+        let made = a.s.e.done("POST", WEB, acme_s("editor", "app")).await;
+        format!("{WEB}/{}", made["metadata"]["uid"].as_str().unwrap())
+    };
+    let app = format!("{ALL}/app");
+    let ci = format!("{app}/keys/ci");
+    for (method, uri, body, why) in [
+        ("DELETE", Some(ci), json!({}), SIGNED_OUT),
+        ("PATCH", Some(app), is_disabled(true), SIGNED_OUT),
+        ("DELETE", None, json!({}), NOT_ALLOWED),
+    ] {
+        let a = Served::new(SOON, LONG).await;
+        let role = with_app(&a).await;
+        let mut open = a.console_by_key(1).await;
+        open.stays_open(SOON * 4).await;
+        let uri = uri.unwrap_or(role);
+        a.s.e.done(method, &uri, body).await;
+        assert_eq!(open.end().await, (1008, why.to_owned()), "{method} {uri}");
+        a.s.end().await;
+    }
+    // Nor does it go on for another account, whose the key is at the next look: one with the role too.
+    let a = Served::new(SOON, LONG).await;
+    with_app(&a).await;
+    a.s.e.new_account("other").await;
+    a.s.e.done("POST", WEB, acme_s("editor", "other")).await;
+    let mut open = a.console_by_key(1).await;
+    open.stays_open(SOON * 4).await;
+    let other = a.s.e.uid_of_account("other").await;
+    a.s.change_key(1, |r| {
+        (r["account"], r["account_uid"]) = (json!("other"), json!(other));
+    })
+    .await;
+    assert_eq!(open.end().await, (1008, SIGNED_OUT.to_owned()));
+    a.s.end().await;
+
+    let a = Served::new(LONG, LONG).await;
+    with_app(&a).await;
+    let ends = now() + Duration::from_secs(6);
+    a.s.key_ends(1, ends).await;
+    let mut open = a.console_by_key(1).await;
+    assert_eq!(open.end().await, (1008, SIGNED_OUT.to_owned()));
+    let late = (now() - ends).whole_seconds();
+    assert!(now() >= ends && late <= 2, "{late}");
     a.s.end().await;
 }
 

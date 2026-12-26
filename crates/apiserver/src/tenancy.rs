@@ -32,8 +32,8 @@ use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Transaction, 
 use uuid::Uuid;
 
 use crate::answer::Show;
-use crate::auth::Authorized;
 use crate::auth::proof::{answered, one_failed};
+use crate::auth::{Authorized, account_of};
 use crate::crud::{Change, Input, Kind, Params, invalid, new_object, update_object};
 use crate::handlers::{
     DEFAULT_PAGE, ListQuery, ListResponse, body, decode, in_own_task, last_segment, name, page,
@@ -456,10 +456,11 @@ pub(crate) fn log_change<T>(
     done: &Result<T, StoreError>,
 ) {
     let by_name = by.name();
+    let (by_account, by_key) = account_of(by);
     match done {
-        Ok(_) => tracing::info!(%object, %uid, %by_name, "{kind} {change}"),
+        Ok(_) => tracing::info!(%object, %uid, %by_name, by_account, by_key, "{kind} {change}"),
         Err(e) if changed_nothing(e) => {}
-        Err(_) => tracing::warn!(%object, %uid, %by_name,
+        Err(_) => tracing::warn!(%object, %uid, %by_name, by_account, by_key,
             "{kind} not known to be {change}"),
     }
 }

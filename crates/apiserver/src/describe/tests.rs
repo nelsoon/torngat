@@ -729,8 +729,9 @@ fn a_sign_in_that_no_program_serves_is_said_so() {
     }
 }
 
-/// No gate knows a key of a service account (`a_recorded_account_key_opens_nothing_yet`), and the
-/// description says so where one is made and where one is shown, until the first that does.
+/// No gate that a program serves knows a key of a service account
+/// (`a_recorded_account_key_opens_nothing_yet`), and the description says so where one is made and
+/// where one is shown, until the first that does.
 #[test]
 fn a_key_of_a_service_account_is_said_to_open_nothing() {
     let customer = of(Side::Tenant);

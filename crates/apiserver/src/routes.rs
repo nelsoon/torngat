@@ -121,7 +121,8 @@ pub enum Credential {
     /// The administrator's key only.
     Administrator,
     /// The administrator's key, and a person of the organization the path names: with their session,
-    /// and at the exchange with their provider's token ([`crate::tokens`]).
+    /// and at the exchange with their provider's token ([`crate::tokens`]); but at the exchange, a
+    /// service account of that organization too.
     TenantOrAdministrator,
 }
 

@@ -11,7 +11,8 @@
 //! and what one was decided from (how many there are, whose a fingerprint is) still holds when it is
 //! made.
 //!
-//! In this version a recorded key opens nothing: the gate does not look for one yet.
+//! In this version a recorded key opens nothing: the gate takes one ([`crate::auth`]) only where a
+//! program serves [`crate::customers_router`], and none does yet.
 
 use std::collections::BTreeMap;
 
@@ -132,7 +133,7 @@ pub(crate) async fn nameable(
 }
 
 /// The digits are in two halves, as one part of a key holds 63 at most.
-fn fingerprint_key(org: &Name, fingerprint: &AdminFingerprint) -> Result<Key, ApiError> {
+pub(crate) fn fingerprint_key(org: &Name, fingerprint: &AdminFingerprint) -> Result<Key, ApiError> {
     let hex = fingerprint.hex();
     let (first, last) = hex.split_at(32);
     store_key("iam", &["orgs", org.as_str(), "accountkeys", first, last])

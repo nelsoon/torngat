@@ -48,6 +48,11 @@ pub const MAX_ROLE_TITLE_LEN: usize = 64;
 pub const MAX_ROLE_DESCRIPTION_LEN: usize = 256;
 /// Longest custom role as the server stores it, in bytes.
 pub const MAX_ROLE_RECORD_LEN: usize = 8 * 1024;
+/// The reason in a `401`: the service account whose key the request came with is disabled.
+pub const ACCOUNT_DISABLED: &str = "ACCOUNT_DISABLED";
+/// The reason in a `401`: the service account's key that the request came with is past its
+/// `expire_time`.
+pub const KEY_EXPIRED: &str = "KEY_EXPIRED";
 /// Most keys of a service account: two, so that one can take the other's place.
 pub const MAX_ACCOUNT_KEYS: usize = 2;
 /// Most service accounts of an organization's own.
@@ -1108,6 +1113,13 @@ mod tests {
             let node: Node = serde_json::from_value(node).unwrap();
             assert_eq!((node.to_string().as_str(), node.kind()), (path, kind));
         }
+    }
+
+    /// The reasons that a service account's key is refused with, as clients read them.
+    #[test]
+    fn an_account_key_s_reasons_known_answer() {
+        let reasons = [ACCOUNT_DISABLED, KEY_EXPIRED];
+        assert_eq!(reasons, ["ACCOUNT_DISABLED", "KEY_EXPIRED"]);
     }
 
     /// The details of a refusal, as clients parse them.

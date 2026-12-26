@@ -41,7 +41,7 @@ use crate::ApiError;
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::auth::exchange::Exchanges;
-use crate::auth::session;
+use crate::auth::{account, session};
 use crate::handlers::{last_segment, now};
 use crate::identity_providers::whole_record;
 use crate::load::{LOAD_WITHIN, Stamp, given_on};
@@ -91,7 +91,7 @@ fn bearer(value: &[u8]) -> Option<Token> {
         .then(|| Token(Arc::new(Zeroizing::new(token.to_vec()))))
 }
 
-/// What tokens are checked with, shared by its clones.
+/// What tokens and service accounts' keys are checked with, shared by its clones.
 #[derive(Debug, Clone)]
 pub(crate) struct SignIn(Arc<Inner>);
 
@@ -103,6 +103,7 @@ struct Inner {
     reads: Arc<Semaphore>,
     exchanges: Exchanges,
     sessions: Arc<Semaphore>,
+    account_keys: Arc<Semaphore>,
 }
 
 /// The providers of one organization, locked while they are read: the others who ask wait for it.
@@ -306,7 +307,13 @@ impl SignIn {
             reads: Arc::new(Semaphore::new(READS)),
             exchanges: Exchanges::default(),
             sessions: Arc::new(Semaphore::new(session::READS)),
+            account_keys: Arc::new(Semaphore::new(account::READS)),
         }))
+    }
+
+    /// The places of the reads of service accounts' keys at once.
+    pub(crate) fn account_keys(&self) -> &Arc<Semaphore> {
+        &self.0.account_keys
     }
 
     /// The places of the reads of sessions at once.

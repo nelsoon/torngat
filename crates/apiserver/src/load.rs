@@ -374,8 +374,10 @@ fn unreadable(on: &Scope, why: impl std::fmt::Display) -> ApiError {
 
 /// What a decision reads.
 struct Plan {
-    /// Whose provider vouched for the caller, and its uid; `None` for the administrator's key.
-    user_of: Option<(Owner, Uuid)>,
+    /// Whose the caller is, and for a person the uid of the provider that vouched for them; `None` for
+    /// the administrator's key. What is read for a person is read for a service account too: it is
+    /// one of the users here.
+    user_of: Option<(Owner, Option<Uuid>)>,
     /// The nodes from the root down, each with its state key.
     nodes: Vec<(Scope, Key)>,
     /// For a user in a project: its record, which says the folder it is in.
@@ -404,9 +406,13 @@ impl Plan {
         asked: Option<Permission>,
     ) -> Result<Self, ApiError> {
         let user_of = match who {
-            // Without a grant in the facts, an account has nothing: the gate refuses it before this.
-            Who::Key | Who::Account(_) => None,
-            Who::User(user) => Some((user.owner, user.provider_uid)),
+            Who::Key => None,
+            Who::User(user) => Some((user.owner, Some(user.provider_uid))),
+            // The platform's have no uid of an owner: the gate refuses them before this.
+            Who::Account(account) => {
+                let uid = account.owner_uid;
+                uid.map(|uid| (Owner::Organization(uid), None))
+            }
         };
         let user = user_of.is_some();
         let mut plan = Self {
@@ -477,7 +483,7 @@ impl Plan {
         let mut found = Loaded::default();
         let on_platform = matches!(self.nodes.first(), Some((Scope::Platform, _)));
         let owner = self.user_of.map(|(owner, _)| owner);
-        let provider = self.user_of.map(|(_, uid)| uid);
+        let provider = self.user_of.and_then(|(_, uid)| uid);
         let mut stranger = owner.is_some_and(|o| (o == Owner::Platform) != on_platform);
         // Every state first: when one cannot be read, nothing else is looked at.
         for (of, key) in self.nodes {

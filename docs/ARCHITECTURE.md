@@ -807,18 +807,20 @@ Only the API writes a type's record; the controller's passes read it, whether it
      `User` is a person who signed in (`Person`, #557: of an organization or of the platform, by whose
      provider vouched for them): `auth/session.rs` makes one of the session in `Authorization`, and at
      the exchange `tokens.rs` one of a provider's token, checked with `crates/oidc` against the
-     identity providers of the organization in the path. Only a gate that was given the keys to check with does (`customers_router`), and no
-     program makes one yet. A `ServiceAccount` (#558) is there too, and nothing authenticates it.
+     identity providers of the organization in the path. A `ServiceAccount` (#558) is a program:
+     `auth/account.rs` makes one of the key that the connection proved, when it is no administrator's,
+     by its record in the organization in the path. Only a gate that was given the keys to check a
+     token with does any of this (`customers_router`), and no program makes one yet.
      Handlers read the principal; the raw key and the bearer are taken off the request.
   3. *Authorization* (`authorize`): what the route asks of its caller, declared with it in the
      table (`routes::Access`, an argument of `Routes::add`): a permission and where its scope is
      in the path, or any authenticated caller (`GET /v1/version`), or whoever is signed in
      (`SignedIn`; for reads alone): at all (`GET /v1/roles`), or to the organization in the path
-     (`torngat_iam::belongs`: its own users through a provider that is not disabled, and the
-     administrator's key; `GET /v1/orgs/{org}/whoami`, and its custom roles), or a person with a
+     (`torngat_iam::belongs`: its own users through a provider that is not disabled, its
+     service accounts, and the administrator's key; `GET /v1/orgs/{org}/whoami`, and its custom roles), or a person with a
      provider's token, for a session (`Exchange`: `POST /v1/orgs/{org}/sessions`), or a person about
      the session they came with (`Session`: `GET` and `DELETE /v1/orgs/{org}/sessions/current`). A
-     person calls the routes of an organization and of what is in it, and no other, so not `GET /v1/roles`. The gate
+     person, or a service account, calls the routes of an organization and of what is in it, and no other, so not `GET /v1/roles`. The gate
      reads what the decision needs (`load.rs`, below) and the evaluator (`torngat_iam::Evaluator`) decides; only
      an allow goes on, a denial is `403`, a read or an evaluation that fails `503`. Then the request is served here or sent to the leader. (A path that does
      not decode gives no scope and no decision: `400` where it is served, else sent on.)
@@ -921,8 +923,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
 
   An organization's **service accounts** (`crates/apiserver/src/service_accounts.rs`, #558) are made, listed, read,
   disabled and deleted at `/v1/orgs/{org}/serviceAccounts`, and their keys added and removed under
-  `.../{account}/keys`. **A recorded key opens nothing yet**: the gate does not look for one. An account can be given
-  roles before that. A key is recorded by the fingerprint of its public half alone. Stored in `iam`, each value
+  `.../{account}/keys`. **A recorded key opens nothing yet**: the gate takes one, and no program serves the gate that does
+  (`customers_router`). An account can be given roles before that. A key is recorded by the fingerprint of its public half alone. Stored in `iam`, each value
   with its version (`crates/iam/src/account.rs`): the account (`orgs/<org>/serviceaccounts/<name>`), each key under
   its fingerprint (`orgs/<org>/accountkeys/<fingerprint>`, its 64 hex digits in two halves:
   whose it is, by the uid of the account and of the organization (`organization_uid`), its end, and whether the

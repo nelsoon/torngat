@@ -379,8 +379,9 @@ impl Exchange {
         let stored = Stored::new(&self.gate.state, by.org);
         let (found, own_rows) = stored.read(&by.record.key, vec![own.clone()]).await?;
         if !found.is_of(by.org, by.uid) || !found.has(by.record) {
-            // Who the token names, by the records as they are: refused when it is nobody now.
-            *caller = self.again.check().await?;
+            // Who the token names, by the records as they are: refused when it is nobody now, or a
+            // person of another provider.
+            *caller = self.caller.same(self.again.check().await?)?;
             return Ok(None);
         }
         let Some(count) = found.sessions() else {
