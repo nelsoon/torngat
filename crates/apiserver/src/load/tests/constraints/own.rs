@@ -415,11 +415,12 @@ async fn a_change_racing_an_own_limit_or_a_tag_is_refused() {
         let body = Ok(axum::Json(from(json!({"spec": volume(2)}))));
         let st = State(e.st.clone());
         let done = crate::storage::update_volume(st, Extension(by), path, body).await;
-        match done {
-            Ok(_) => assert_eq!(status, 200, "{what}"),
-            Err(ApiError::ConstraintViolated(_)) => assert_eq!(status, 400, "{what}"),
-            Err(e) => panic!("{what}: {e:?}"),
-        }
+        let refused = done.err();
+        let as_wanted = match status {
+            200 => refused.is_none(),
+            _ => matches!(refused, Some(ApiError::ConstraintViolated(_))),
+        };
+        assert!(as_wanted, "{what}, {status}: {refused:?}");
     }
     // Without the tag its limit has no answer.
     e.own(&[("x", "volume", BOTH, by_tag)]).await;
