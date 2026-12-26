@@ -398,3 +398,29 @@ fn the_formula_program_s_unit_gives_it_nothing_but_its_socket() {
         assert!(!other && !widens.contains(&key), "{key}");
     }
 }
+
+/// #559: the unit that judges the conditions of access is the first one, line by line, so all that
+/// `the_formula_program_s_unit_gives_it_nothing_but_its_socket` says holds for it. Only its name, its
+/// user, its socket's directory and the word that has it serve conditions alone are others.
+#[test]
+fn the_unit_for_conditions_is_the_first_but_for_its_name_and_its_view() {
+    let lines = |unit: &'static str| {
+        let all = unit.lines().map(str::trim);
+        all.filter(|l| !l.is_empty() && !l.starts_with('#'))
+    };
+    let want = lines(unit!("torngat-formulas")).map(|line| match line {
+        "Description=Torngat formula program" => format!("{line}, for conditions"),
+        "User=torngat-formulas" | "Group=torngat-formulas" => format!("{line}-conditions"),
+        _ => {
+            let line = line.replace("/run/torngat-formulas", "/run/torngat-formulas-conditions");
+            let word = if line.starts_with("ExecStart=") {
+                " conditions"
+            } else {
+                ""
+            };
+            line + word
+        }
+    });
+    let unit = lines(unit!("torngat-formulas-conditions"));
+    assert_eq!(unit.collect::<Vec<_>>(), want.collect::<Vec<_>>());
+}
