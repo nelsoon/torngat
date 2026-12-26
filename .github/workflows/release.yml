@@ -47,6 +47,8 @@ jobs:
       contents: read
     container:
       image: ${{ needs.preflight.outputs.container }}
+    outputs:
+      files: ${{ steps.build.outputs.files }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -57,7 +59,8 @@ jobs:
         with:
           toolchain: "1.98"
           targets: x86_64-unknown-linux-musl
-      - run: scripts/release/build-binaries.sh dist/binaries
+      - id: build
+        run: scripts/release/build-binaries.sh dist/binaries
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binaries
@@ -66,7 +69,8 @@ jobs:
           retention-days: 1
 
   # The formula program (#561), in a job of its own: Go's tools run in no job that builds the other
-  # programs or signs. It hands on the finished file and, as an output, its digest.
+  # programs or signs. Its token may still replace the artifact of another job: so every job that builds
+  # gives the digests of its files as its output, and every job that takes files checks them.
   formulas:
     needs: preflight
     runs-on: ubuntu-latest
@@ -74,7 +78,7 @@ jobs:
     permissions:
       contents: read
     outputs:
-      sha256: ${{ steps.build.outputs.sha256 }}
+      files: ${{ steps.build.outputs.files }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -106,6 +110,8 @@ jobs:
     permissions:
       contents: read
       actions: read
+    outputs:
+      files: ${{ steps.build.outputs.files }}
     container:
       image: ${{ needs.preflight.outputs.container }}
       options: --privileged
@@ -120,9 +126,13 @@ jobs:
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name binaries --dir dist/binaries
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name formulas --dir dist/formulas
       - env:
-          FORMULAS_SHA256: ${{ needs.formulas.outputs.sha256 }}
-        run: scripts/release/take-formulas.sh dist/formulas
+          BINARIES: ${{ needs.binaries.outputs.files }}
+          FORMULAS: ${{ needs.formulas.outputs.files }}
+        run: |
+          scripts/release/take-files.sh dist/binaries "$BINARIES"
+          scripts/release/take-files.sh dist/formulas "$FORMULAS"
       - name: Build and sign with the release keys
+        id: build
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
           RELEASE_PCR_KEY: ${{ secrets.RELEASE_PCR_KEY }}
@@ -157,8 +167,11 @@ jobs:
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name binaries --dir dist/binaries
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name formulas --dir dist/formulas
       - env:
-          FORMULAS_SHA256: ${{ needs.formulas.outputs.sha256 }}
-        run: scripts/release/take-formulas.sh dist/formulas
+          BINARIES: ${{ needs.binaries.outputs.files }}
+          FORMULAS: ${{ needs.formulas.outputs.files }}
+        run: |
+          scripts/release/take-files.sh dist/binaries "$BINARIES"
+          scripts/release/take-files.sh dist/formulas "$FORMULAS"
       - run: scripts/release/build-image.sh --torngatd dist/binaries/torngatd --formulas dist/formulas/torngat-formulas --out dist/image --dev
 
   publish:
@@ -186,6 +199,12 @@ jobs:
         run: |
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name binaries --dir dist/binaries
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name image --dir dist/image
+      - env:
+          BINARIES: ${{ needs.binaries.outputs.files }}
+          IMAGE: ${{ needs.image.outputs.files }}
+        run: |
+          scripts/release/take-files.sh dist/binaries "$BINARIES"
+          scripts/release/take-files.sh dist/image "$IMAGE"
       - env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}

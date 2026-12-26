@@ -123,7 +123,7 @@ check(not any(k == "continue-on-error" for _, k, _ in walk(w)), "no continue-on-
 # expressions ignore case, so the word checks below do too.
 EXPRESSIONS = {
     "steps.preflight.outputs.container", "needs.preflight.outputs.container",
-    "steps.build.outputs.sha256", "needs.formulas.outputs.sha256",
+    "steps.build.outputs.files", "needs.binaries.outputs.files", "needs.formulas.outputs.files", "needs.image.outputs.files",
     "github.token", "github.repository", "github.ref",
     "secrets.RELEASE_SIGNING_KEY", "secrets.RELEASE_PCR_KEY",
 }
@@ -243,15 +243,26 @@ def upload(name):
     return {"uses": UPLOAD, "with": {"name": name, "path": f"dist/{name}/", "if-no-files-found": "error", "retention-days": 1}}
 
 
-IMAGE_STEPS = [checkout(), {"run": IMAGE_TOOLS}, {"env": TOKEN, "run": download("binaries", "formulas") + "\n"},
-               {"env": {"FORMULAS_SHA256": "${{ needs.formulas.outputs.sha256 }}"}, "run": "scripts/release/take-formulas.sh dist/formulas"}]
+def take(*names):
+    """The step that checks downloaded artifacts, each against the output of the job that made it."""
+    return {"env": {n.upper(): "${{ needs.%s.outputs.files }}" % n for n in names},
+            "run": "".join(f'scripts/release/take-files.sh dist/{n} "${n.upper()}"\n' for n in names)}
+
+
+# Any job's token may be able to replace another job's artifact, so nothing downloaded is used unchecked.
+for j in steps:
+    for i, s in enumerate(steps[j]):
+        got = re.findall(r"gh run download .* --name (\S+)", s.get("run", ""))
+        if got:
+            check(steps[j][i + 1:i + 2] == [take(*got)], f"{j}: the step after the download checks each artifact against its own job's output")
+IMAGE_STEPS = [checkout(), {"run": IMAGE_TOOLS}, {"env": TOKEN, "run": download("binaries", "formulas") + "\n"}, take("binaries", "formulas")]
 EXPECTED_STEPS = {
     "preflight": [checkout(**{"fetch-depth": 0}), {"id": "preflight", "run": "scripts/release/check.sh"}],
     "binaries": [
         checkout(),
         {"run": "scripts/release/debian-setup.sh ca-certificates curl gcc libc6-dev pkg-config libtss2-dev binutils musl-tools"},
         {"uses": TOOLCHAIN, "with": {"toolchain": "1.98", "targets": "x86_64-unknown-linux-musl"}},
-        {"run": "scripts/release/build-binaries.sh dist/binaries"},
+        {"id": "build", "run": "scripts/release/build-binaries.sh dist/binaries"},
         upload("binaries"),
     ],
     "formulas": [
@@ -261,7 +272,7 @@ EXPECTED_STEPS = {
         upload("formulas"),
     ],
     "image": IMAGE_STEPS + [
-        {"name": "Build and sign with the release keys",
+        {"name": "Build and sign with the release keys", "id": "build",
          "env": {"RELEASE_SIGNING_KEY": "${{ secrets.RELEASE_SIGNING_KEY }}", "RELEASE_PCR_KEY": "${{ secrets.RELEASE_PCR_KEY }}"},
          "run": BUILD_IMAGE},
         upload("image"),
@@ -270,6 +281,7 @@ EXPECTED_STEPS = {
     "publish": [
         checkout(),
         {"env": TOKEN, "run": download("binaries", "image") + "\n"},
+        take("binaries", "image"),
         {"env": dict(TOKEN, GH_REPO="${{ github.repository }}"), "run": "scripts/release/publish.sh dist"},
         {"uses": ATTEST, "with": {"subject-path": SUBJECTS}},
     ],
@@ -281,9 +293,9 @@ EXPECTED_NEEDS = {"preflight": [], "binaries": ["preflight"], "formulas": ["pref
 JOB_KEYS = {"runs-on", "timeout-minutes", "permissions", "steps"}
 EXPECTED_JOB_KEYS = {
     "preflight": JOB_KEYS | {"outputs"},
-    "binaries": JOB_KEYS | {"needs", "container"},
+    "binaries": JOB_KEYS | {"needs", "container", "outputs"},
     "formulas": JOB_KEYS | {"needs", "outputs"},
-    "image": JOB_KEYS | {"needs", "if", "environment", "container"},
+    "image": JOB_KEYS | {"needs", "if", "environment", "container", "outputs"},
     "image-dry-run": JOB_KEYS | {"needs", "if", "container"},
     "publish": JOB_KEYS | {"needs", "if", "concurrency"},
 }
@@ -291,8 +303,8 @@ CONTAINER = "${{ needs.preflight.outputs.container }}"
 EXPECTED_CONTAINER = {"binaries": {"image": CONTAINER},
                       "image": {"image": CONTAINER, "options": "--privileged"},
                       "image-dry-run": {"image": CONTAINER, "options": "--privileged"}}
-check(jobs.get("formulas", {}).get("outputs") == {"sha256": "${{ steps.build.outputs.sha256 }}"},
-      "formulas: hands on the digest of its program, nothing else")
+for j in ("binaries", "formulas", "image"):
+    check(jobs.get(j, {}).get("outputs") == {"files": "${{ steps.build.outputs.files }}"}, f"{j}: its output is the digests of its files, nothing else")
 EXPECTED_TIMEOUT = {"preflight": 10, "binaries": 60, "formulas": 15, "image": 120, "image-dry-run": 120, "publish": 30}
 # One publish at a time per tag, never cancelled.
 check(jobs.get("publish", {}).get("concurrency") == {"group": "release-publish-${{ github.ref }}", "cancel-in-progress": False},
@@ -358,9 +370,9 @@ mutant() {
   report pass "$got" "release.yml mutant caught: $1"
 
 }
-bin_run='      - run: scripts/release/build-binaries.sh dist/binaries'
-with_env() { # STEP-LINE ENV-LINE: a sed script giving that step that env entry
-  printf 's|^%s$|%s|' "$1" "${1/- run:/- env:\\n          $2\\n        run:}"
+bin_run='        run: scripts/release/build-binaries.sh dist/binaries'
+with_env() { # RUN-LINE ENV-LINE: a sed script giving that step that env entry
+  printf 's|^%s$|&\\n        env:\\n          %s|' "$1" "$2"
 }
 mutant 'toJSON(secrets) in the binaries job' "$(with_env "$bin_run" 'X: ${{ toJSON(secrets) }}')"
 mutant "secrets['RELEASE_PCR_KEY'] in the binaries job" "$(with_env "$bin_run" "X: \${{ secrets['RELEASE_PCR_KEY'] }}")"
@@ -393,17 +405,27 @@ mutant 'setup-go without a cache setting (it caches by default)' "/$off/d" '' 's
 mutant 'setup-go with a cache path beside cache: false' "s|$off|&\n          cache-dependency-path: formulas/go.sum|" '' "$keys"
 go_step='      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5\n        with:\n          go-version-file: formulas/go.mod\n          cache: false'
 once='setup-go: once, in the job formulas'
-mutant "Go's tools in the binaries job" "s|^$bin_run\$|$go_step\n&|" '' "$once"
+mutant "Go's tools in the binaries job" "0,/^      - id: build\$/s||$go_step\n&|" '' "$once"
 mutant "Go's tools in the image job" "s|^      - name: Build and sign with the release keys\$|$go_step\n&|" '' "$once"
 mutant 'the newest Go instead of the one in go.mod' 's|^          go-version-file: formulas/go.mod$|          go-version: stable|'
 mutant 'actions write on the formulas job' '/^  formulas:$/,/^    steps:$/s|^      contents: read$|&\n      actions: write|'
 mutant 'environment release on the formulas job' 's|^  formulas:$|&\n    environment: release|'
 mutant 'a release key in the formulas job' \
-  's|^        run: scripts/release/build-formulas.sh dist/formulas$|&\n        env:\n          X: ${{ secrets.RELEASE_PCR_KEY }}|'
+  "$(with_env '        run: scripts/release/build-formulas.sh dist/formulas' 'X: ${{ secrets.RELEASE_PCR_KEY }}')"
 mutant 'formulas removed from the needs of the image jobs' 's|^    needs: \[preflight, binaries, formulas\]$|    needs: [preflight, binaries]|'
-mutant 'the image jobs without the check of the formula program' \
-  's|      - env:\n          FORMULAS_SHA256: [^\n]*\n        run: scripts/release/take-formulas.sh dist/formulas\n||g' -z
-mutant 'a digest written by hand' 's|^          FORMULAS_SHA256: .*|          FORMULAS_SHA256: 0000|'
+for j in image image-dry-run publish; do
+  taken="$j: the step after the download checks each artifact against its own job's output"
+  in_job="/^  $j:\$/,/^      - .*\\(build-image\\|Build and sign\\|attest@\\)/"
+  mutant "$j without the check of binaries" "$in_job{/take-files.sh dist.binaries/d}" '' "$taken"
+  mutant "$j: an output of formulas used for binaries" "${in_job}s/needs.binaries.outputs/needs.formulas.outputs/" '' "$taken"
+  mutant "$j: a list written by hand for binaries" "${in_job}s/^          BINARIES: .*/          BINARIES: torngatd=0/" '' "$taken"
+done
+mutant 'image without the check of formulas' '/take-files.sh dist.formulas/d' '' "image: the step after the download checks each artifact against its own job's output"
+mutant 'publish without the check of image' '/take-files.sh dist.image/d' '' "$taken"
+mutant 'publish: the digests of binaries used for image' 's/needs.image.outputs/needs.binaries.outputs/' '' "$taken"
+mutant 'publish: the check after publish.sh' \
+  's|\(      - env:\n          BINARIES:[^\n]*\n          IMAGE:[^\n]*\n        run: .\n[^\n]*\n[^\n]*\n\)\(      - env:\n[^-]*publish.sh dist\n\)|\2\1|' -z "$taken"
+mutant 'binaries without its digests as output' '0,/^      files: /{/^      files: /d}' '' 'binaries: its output is the digests of its files, nothing else'
 mutant 'an image build without the formula program' 's| --formulas dist/formulas/torngat-formulas||'
 mutant 'a wider permission on publish' '/^  publish:$/,/^    steps:$/s|^      actions: read$|      actions: write|'
 mutant 'image job on every event' '0,/^    if: github.event_name == .push. && github.ref_type == .tag.$/s//    if: always()/'
@@ -697,7 +719,7 @@ img() {
   n=$((n + 1)); l=$tmp/log$n; mkdir "$l"
   rm -rf "$t/dist" "$t/image/out"/*
   run "$want" "build-image: $label" "$part" env -u RELEASE_SIGNING_KEY -u RELEASE_PCR_KEY \
-    PATH="$bin:$PATH" REAL_PATH="$PATH" STUB_LOG="$l" ATTACH_HOST_IMAGE=no "${e[@]}" \
+    PATH="$bin:$PATH" REAL_PATH="$PATH" STUB_LOG="$l" ATTACH_HOST_IMAGE=no GITHUB_OUTPUT="$l/output" "${e[@]}" \
     "$t/scripts/release/build-image.sh" --torngatd /x/torngatd --formulas /x/torngat-formulas --out "$t/dist" "$@"
   # The output never has a key (checked for every case at the end).
   [[ $out != *"$sk"* && $out != *"$pk"* ]] || echo "$label" >>"$tmp/leaks"
@@ -731,6 +753,8 @@ ok 'build-image: release: the extension is handed on' test -f "$t/dist/torngat-p
 ok 'build-image: release: the host image is not (ATTACH_HOST_IMAGE=no)' test ! -e "$t/dist/torngat_$version.raw"
 img pass 'release, ATTACH_HOST_IMAGE=yes' '' RELEASE_SIGNING_KEY="$sk" RELEASE_PCR_KEY="$pk" ATTACH_HOST_IMAGE=yes --
 ok 'build-image: ATTACH_HOST_IMAGE=yes: the host image is handed on' test -f "$t/dist/torngat_$version.raw"
+ok 'build-image: the digest of each file handed on as the output' test "$(cat "$l/output")" = \
+  "files=torngat-platform_$version.raw=$(sum "$t/dist/torngat-platform_$version.raw") torngat_$version.raw=$(sum "$t/dist/torngat_$version.raw")"
 img fail 'ATTACH_HOST_IMAGE neither yes nor no: refused, nothing run' 'must be yes or no' \
   RELEASE_SIGNING_KEY="$sk" RELEASE_PCR_KEY="$pk" ATTACH_HOST_IMAGE=true --
 ok 'build-image: bad ATTACH_HOST_IMAGE: image/build.sh not run' eval '! ran'
@@ -908,7 +932,7 @@ bins() { # WANT LABEL MESSAGE-PART CLI
   # A system AWS-LC asked for in the environment, plain and per target: the script must override it.
   run "$1" "binaries: $2" "$3" env -u CC_x86_64_unknown_linux_musl AWS_LC_SYS_USE_SYSTEM=1 \
     AWS_LC_SYS_USE_SYSTEM_x86_64_unknown_linux_gnu=1 AWS_LC_SYS_USE_SYSTEM_x86_64_unknown_linux_musl=1 \
-    PATH="$bin:$PATH" STUB_LOG="$l" STUB_DAEMON="$(command -v bash)" STUB_CLI="$4" \
+    PATH="$bin:$PATH" STUB_LOG="$l" STUB_DAEMON="$(command -v bash)" STUB_CLI="$4" GITHUB_OUTPUT="$l/output" \
     "$t/scripts/release/build-binaries.sh" "$t/out"
 }
 bins pass 'static CLI' '' "$tmp/static"
@@ -924,11 +948,13 @@ ok 'binaries: AWS-LC from source in both builds (AWS_LC_SYS_USE_SYSTEM=0, per-ta
 ok 'binaries: the CLI by its release name, and torngatd' \
   test "$(cd "$t/out" && ls)" = "torngat_${version}_x86_64-linux-musl
 torngatd"
+ok 'binaries: the digest of each as the output' \
+  test "$(cat "$l/output")" = "files=torngat_${version}_x86_64-linux-musl=$(sum "$tmp/static") torngatd=$(sum "$(command -v bash)")"
 bins fail 'dynamically linked CLI' 'not a static executable' "$(command -v bash)"
 bins fail 'CLI that is not an executable' 'not a static executable' "$t/Cargo.toml"
 ok 'binaries: refused CLI: nothing handed on' test ! -e "$t/out"
 
-# --- build-formulas.sh, take-formulas.sh ----------------------------------------------------------
+# --- build-formulas.sh, take-files.sh -------------------------------------------------------------
 # A stub go of version $STUB_GO that "builds" by copying $STUB_PROGRAM.
 tree formulas
 mkdir "$t/formulas"
@@ -957,33 +983,52 @@ fbuild pass 'static program' '' "$tmp/static"
 ok 'formulas: vendored modules only, nothing fetched, no other Go, no C, for x86_64 Linux, whatever the environment asks' \
   test "$(cat "$l/goenv")" = 'off off local off -mod=vendor 0 linux amd64 v1'
 ok 'formulas: one file, and its digest as the output' \
-  test "$(ls -A "$t/out") $(cat "$l/output")" = "torngat-formulas sha256=$digest"
+  test "$(ls -A "$t/out") $(cat "$l/output")" = "torngat-formulas files=torngat-formulas=$digest"
 fbuild fail 'another Go than go.mod names' 'this is go1.26.9, not the go1.26.8' "$tmp/static" go1.26.9
 fbuild fail 'dynamically linked program' 'not a static x86_64 Linux program' "$(command -v bash)"
 ok 'formulas: refused program: no digest given' test ! -e "$l/output"
-taken=$t/taken
-take() { # WANT LABEL MESSAGE-PART DIGEST: take-formulas.sh on $taken
-  run "$1" "take-formulas: $2" "$3" env FORMULAS_SHA256="$4" "$t/scripts/release/take-formulas.sh" "$taken"
+take() { # WANT LABEL MESSAGE-PART JOB LIST [VAR=VALUE]: take-files.sh on $t/dist/JOB
+  run "$1" "take-files: $2" "$3" env ATTACH_HOST_IMAGE=no ${6:+"$6"} "$t/scripts/release/take-files.sh" "$t/dist/$4" "$5"
 }
-put() { rm -rf "$taken"; mkdir "$taken"; cp "$1" "$taken/${2:-torngat-formulas}"; }
-put "$tmp/static"
-take pass 'the file that was built' '' "$digest"
-take fail 'no digest from the job formulas' 'is not the digest of the job formulas' ''
-take fail 'another digest' 'is not what the job formulas made' "$(sum "$tmp/arm")"
-cp "$tmp/static" "$taken/.more"
-take fail 'a second file' 'must hold the one file' "$digest"
-put "$tmp/static" other
-take fail 'another name' 'must hold the one file' "$digest"
-rm -rf "$taken"; mkdir "$taken"
-take fail 'no file' 'must hold the one file' "$digest"
-ln -s "$tmp/static" "$taken/torngat-formulas"
-take fail 'a link' 'must hold the one file' "$digest"
-rm -rf "$taken"
-take fail 'no directory' 'must hold the one file' "$digest"
-put "$tmp/arm"
-take fail 'a program for another processor' 'not a static x86_64 Linux program' "$(sum "$tmp/arm")"
-put "$(command -v bash)"
-take fail 'a dynamically linked program' 'not a static x86_64 Linux program' "$(sum "$(command -v bash)")"
+put() { # JOB FILE NAME [FILE NAME]: $t/dist/JOB with exactly these files
+  local d=$t/dist/$1
+  rm -rf "$d"; mkdir -p "$d"; cp "$2" "$d/$3"
+  [ $# = 3 ] || cp "$4" "$d/$5"
+}
+f=torngat-formulas good=torngat-formulas=$digest
+put formulas "$tmp/static" $f
+take pass 'the program that was built' '' formulas "$good"
+take fail 'no list from the job' 'is not what the job formulas made' formulas ''
+take fail 'another digest' 'is not what the job formulas made' formulas "$f=$(sum "$tmp/arm")"
+cp "$tmp/static" "$t/dist/formulas/.more"
+take fail 'a file more' 'must hold only: torngat-formulas' formulas "$good"
+put formulas "$tmp/static" other
+take fail 'another name' 'must hold the file torngat-formulas' formulas "$good"
+rm "$t/dist/formulas/other"
+take fail 'no file' 'must hold the file torngat-formulas' formulas "$good"
+ln -s "$tmp/static" "$t/dist/formulas/$f"
+take fail 'a link' 'must hold the file torngat-formulas' formulas "$good"
+rm -rf "$t/dist/formulas"
+take fail 'no directory' 'must hold the file torngat-formulas' formulas "$good"
+put formulas "$tmp/arm" $f
+take fail 'a program for another processor' 'not a static x86_64 Linux program' formulas "$f=$(sum "$tmp/arm")"
+put formulas "$(command -v bash)" $f
+take fail 'a dynamically linked program' 'not a static x86_64 Linux program' formulas "$f=$(sum "$(command -v bash)")"
+cli=torngat_${version}_x86_64-linux-musl both="torngat_${version}_x86_64-linux-musl=$digest torngatd=$(sum "$tmp/arm")"
+put binaries "$tmp/static" "$cli" "$tmp/arm" torngatd
+take pass 'the binaries that were built' '' binaries "$both"
+take fail 'the list of the job formulas for the binaries' 'is not what the job binaries made' binaries "$good"
+put binaries "$tmp/static" "$cli" "$tmp/static" torngatd
+take fail 'torngatd replaced' 'is not what the job binaries made' binaries "$both"
+put binaries "$tmp/arm" "$cli" "$tmp/arm" torngatd
+take fail 'the CLI replaced' 'is not what the job binaries made' binaries "$both"
+ext=torngat-platform_$version.raw host=torngat_$version.raw
+put image "$tmp/static" "$ext"
+take pass 'the extension that was signed' '' image "$ext=$digest"
+take fail 'the extension replaced' 'is not what the job image made' image "$ext=$(sum "$tmp/arm")"
+put image "$tmp/static" "$ext" "$tmp/arm" "$host"
+take fail 'a host image with ATTACH_HOST_IMAGE=no' "must hold only: $ext" image "$ext=$digest"
+take pass 'the host image with ATTACH_HOST_IMAGE=yes' '' image "$ext=$digest $host=$(sum "$tmp/arm")" ATTACH_HOST_IMAGE=yes
 
 # --- docs/SECURITY-NOTES.md -----------------------------------------------------------------------
 # Each test name its release workflow entries cite (in backquotes after "Tests:") is one reported above.

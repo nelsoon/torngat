@@ -82,3 +82,4 @@ if [ "$attach" = yes ]; then
 else
   echo "build-image.sh: the host image is built and signed, and not attached (ATTACH_HOST_IMAGE=no)" >&2
 fi
+give_files image "$out"

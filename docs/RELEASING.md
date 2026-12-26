@@ -198,10 +198,14 @@ The owner does this; the workflow is `.github/workflows/release.yml`, its logic 
      `musl-tools`, from the same snapshot).
    - `formulas` builds the formula program for the platform extension, in a job of its own: Go's tools
      run neither where the other programs are built nor where anything is signed. It uses the modules in
-     `formulas/vendor/` and the exact Go of `formulas/go.mod`, with no cache, and writes the program's
-     SHA-256 to its log and hands it to the `image` job. That job stops when it does not get exactly that
-     file: there is no release without the program. To check the program yourself, run
-     `scripts/release/build-formulas.sh DIR` on the tag's commit with that Go: it gives the same SHA-256.
+     `formulas/vendor/` and the exact Go of `formulas/go.mod`, with no cache. There is no release without
+     the program. A bad Go tool could still give a bad formula program, or make the release fail. To check
+     the program yourself, run `scripts/release/build-formulas.sh DIR` on the tag's commit with that Go: it
+     gives the SHA-256 that is in the job's log.
+   - `binaries`, `formulas` and `image` each hand on the SHA-256 of their files apart from the files. The
+     jobs that take the files check them first, and stop when a file is missing, changed or added: a job of
+     the run may be able to replace what another one uploaded ("is not what the job … made" in the log: do
+     not release, find out which job did it).
    - `image` waits for your approval (environment `release`). **Approving it is what releases
      signed bits**: the job signs the host image and the platform extension with the release keys
      (pinned certificates, no `--dev`, no ZFS), and uploads the extension as the run artifact
