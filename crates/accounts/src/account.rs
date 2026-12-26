@@ -160,7 +160,7 @@ impl CodeRecord {
     ///
     /// One of the two records is enough to know the account, `newest` first, which is not written by
     /// whoever serves the sign-ins. Where neither can be read, the account gets another uid. Refused
-    /// where there is none to recover: no `newest` that can be read, and nothing at the account's place.
+    /// where no `newest` can be read and nothing is at the account's place: that takes a first code.
     pub fn recovery(
         organization: Uuid,
         newest: Option<&Self>,
@@ -216,8 +216,8 @@ impl CodeRecord {
     }
 
     /// Who enrols with `code`, for both steps ([`crate::Passkeys::enrol`]): if it is the newest, not past
-    /// its end and not used. An account that cannot be read is replaced by a recovery, whose code can then not
-    /// be told to be used: it is taken until its end.
+    /// its end and not used. Only the account tells that it was used: any code where there is no account, and
+    /// a recovery's over one that cannot be read, is taken until its end.
     pub fn takes(
         &self,
         code: &EnrolmentCode,
