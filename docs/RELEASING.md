@@ -206,6 +206,12 @@ The owner does this; the workflow is `.github/workflows/release.yml`, its logic 
      jobs that take the files check them first, and stop when a file is missing, changed or added: a job of
      the run may be able to replace what another one uploaded ("is not what the job … made" in the log: do
      not release, find out which job did it).
+
+     After "Re-run all jobs" that refusal can have a harmless cause: the job may have taken the first
+     attempt's artifact of the same name (not tried). A tag gets no second run, as `v*` tags cannot be moved
+     or deleted, so stay in this run: delete `binaries`, `formulas` and `image` under "Artifacts" on
+     the run's page, then use "Re-run all jobs" again. If the first attempt was refused too, or it is
+     refused again with the old artifacts gone, this is not the cause: do not release.
    - `image` waits for your approval (environment `release`). **Approving it is what releases
      signed bits**: the job signs the host image and the platform extension with the release keys
      (pinned certificates, no `--dev`, no ZFS), and uploads the extension as the run artifact
