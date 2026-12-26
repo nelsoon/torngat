@@ -149,7 +149,18 @@ torngat org emergency acme
 - The code is made with the role `platform.admin` or an administrator's key. The account is not shown to `platform.admin`: only
   to an administrator's key, and to those of the organization.
 
-**When the passkey is lost, or somebody hostile has it**, make another code with an **administrator's key**:
+**Up to four passkeys.** Whoever has one of them adds another on the sign-in's page, where they use the one they have first; it
+needs nothing of you, and is refused while the organization is frozen. An `admin` of the organization takes one away, or you do,
+in a frozen organization too:
+
+```sh
+torngat org remove-emergency-passkey acme "safe, head office"
+```
+
+The account's session ends with it. The last passkey is not taken away. **A thief who has one passkey can add another**: when one
+is stolen, look at the whole list, or recover the account, which ends them all.
+
+**When every passkey is lost, or somebody hostile has one**, make another code with an **administrator's key**:
 
 ```sh
 torngat org emergency-code acme --recover --out acme-code

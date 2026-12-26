@@ -1279,6 +1279,22 @@ async fn a_code_for_the_emergency_account_goes_to_a_file() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A passkey of the emergency account is removed by its name, in any words.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_passkey_of_the_emergency_account_is_removed_by_its_name() {
+    let e = Env::new().await;
+    e.ok(&["org", "create", "acme"]).await;
+    let remove = ["org", "remove-emergency-passkey", "acme", "safe, office"];
+    let o = e.run(&remove).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("the passkey"), "{}", o.stderr);
+    let (api, sent) = changing_provider(&e, Vec::new(), 0, 200).await;
+    let o = e.exec(&remove, "key", &api).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(*sent.lock().unwrap(), [json!({"name": "safe, office"})]);
+    e.store.shutdown().await.unwrap();
+}
+
 /// Roles are given, listed and taken back on an organization and on a project; what is wrong on the
 /// command line is not sent.
 #[tokio::test(flavor = "multi_thread")]

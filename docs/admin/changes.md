@@ -137,6 +137,7 @@ What else changes:
   a code come with the web interface, later.
 - With `--recover` it ends every passkey of the account at once, takes an administrator's key, and writes a warning with
   `event=operator_recovery` in the log.
+- The account can have up to four passkeys. It adds one itself; `torngat org remove-emergency-passkey` takes one away.
 - **Before the first code, be sure of the name in `--sign-in-origin`**: the passkeys are bound to it for ever.
 
 ## The permissions on identity providers have other names (breaking)

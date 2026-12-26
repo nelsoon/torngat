@@ -508,6 +508,7 @@ torngat org setup acme --admin user:corp/00u1ab2cd --issuer URL --client-id ID [
 torngat org recover acme --admin user:corp/00u1ab2cd [--issuer URL --client-id ID] [--confirm corp]
 torngat org emergency acme
 torngat org emergency-code acme --out FILE [--ttl-seconds N] [--recover [--confirm acme]]
+torngat org remove-emergency-passkey acme "safe, head office"
 torngat org delete acme [--confirm acme]
 torngat org constraints show acme
 torngat org constraints set acme [--max-vcpus N] [--max-memory-mib N] [--max-volume-gib N]
@@ -535,7 +536,8 @@ torngat project delete acme/web [--uid UID]
   a provider that is disabled it asks for the provider's name, or takes it from `--confirm`, and enables it.
 - `org emergency-code` writes a code for the [emergency account](organizations.md#its-emergency-account) of an organization to a new
   file, with mode `0600`, and never to the terminal. With `--recover` every passkey the account has stops at once: it asks for the
-  organization's name, or takes it from `--confirm`, and needs an administrator's key. `org emergency` shows the account.
+  organization's name, or takes it from `--confirm`, and needs an administrator's key. `org emergency` shows the account, and
+  `org remove-emergency-passkey` takes away one of its passkeys, by name, but not the last.
 - `--request-id` takes a UUID that you make: the same command sent again with it makes nothing twice, and prints the
   organization the first one made. With another name or other texts, the same id is refused.
 - `update` changes the texts given and keeps the other. An empty text (`--description ""`) clears it.
