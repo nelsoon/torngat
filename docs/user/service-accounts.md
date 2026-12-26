@@ -29,8 +29,8 @@ torngat service-account key create acme/deploy server --fingerprint torngatk1-sh
 ## Give it a role
 
 **A new account has no role, and is refused everything.** Give it what its program needs and no more, on one project where that is
-enough: see [who may do what](access.md#the-roles). Whoever may give that
-role sends it so:
+enough: see [who may do what](access.md#the-roles). Whoever may give that role
+sends it so:
 
 ```sh
 echo '{"spec": {"role": "editor", "principal": {"kind": "service_account",
@@ -94,8 +94,8 @@ torngat service-account enable acme/deploy
   not known to be recorded, the file stays: go on as above.
 - **The file is there already.** The command stops. If an earlier run made the file, the error gives the command that finishes it.
 - **`401` with a key that should work.** The key ended or was removed, or its account is disabled: `torngat service-account get`
-  shows which. A program that goes on with a
-  removed key is told `429` after a while: give it the new one, or stop it.
+  shows which. A program that goes on with a removed
+  key is told `429` after a while: give it the new one, or stop it.
 - **`403`.** The account has no role that allows it there.
 - **An account is `unreadable`.** The platform cannot read what it has stored of it, and none of its keys works. Delete it and make it
   again.
