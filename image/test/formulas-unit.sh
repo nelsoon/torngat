@@ -72,11 +72,10 @@ def talk(m):
     return json.loads(f.read(struct.unpack(">I", size)[0])) if size else None
 talk({"protocol": 1, "views": [], "implementation": "check"})
 side = {"name": "a", "labels": {}, "spec": {"cidr": "", "kind": "", "provider_network": ""}}
-on = {"limits": ("limit/network/1", {"resource": side, "old": side, "project": {"name": "p", "tags": {}}, "request": {"method": "create"}}),
-      "conditions": ("condition/1", {"resource": {"tags": {"a": "zz"}}, "request": {"time": "2027-03-01T00:00:00.123456789Z"}})}
-def evaluate(serves, formulas):
-    env, given = on[serves]
-    return talk({"id": 1, "op": "evaluate", "env": env, "input": given, "formulas": formulas})
+a = talk({"id": 1, "op": "evaluate", "env": "limit/network/1", "keep": True,
+          "input": {"resource": side, "old": side, "project": {"name": "p", "tags": {}}, "request": {"method": "create"}},
+          "formulas": ["project.name == 'p'", "project.name == 'q'", "1 / 0 == 1"]})
+sys.exit([r.get("value", r.get("failed")) for r in a["results"]] != [True, False, "arithmetic"] and str(a))
 PY
 cat "$tmp/talk.py" - >"$tmp/ask.py" <<'PY'
 serves = sys.argv[2]

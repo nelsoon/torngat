@@ -304,8 +304,11 @@ async fn a_trial_takes_a_turn_of_its_organization() {
         e.ask("POST", TEST, body).await
     };
     let third = async {
-        // The check of one, the check and the run of the other.
-        while program.asked().len() < 3 {
+        // The check of one, the check and the run of the other: 3, looked at below.
+        for _ in 0..4000 {
+            if program.asked().len() == 3 {
+                break;
+            }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         let refused = try_one("false").await;
