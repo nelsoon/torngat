@@ -140,6 +140,17 @@ async fn instances_are_units_of_their_own() {
             let seen = std::fs::read_dir(format!("{root}{hidden}"));
             assert!(seen.map_or(true, |d| d.count() == 0), "QEMU sees {hidden}");
         }
+        // No socket of the host's at a path, which its own network namespace would not close: the
+        // name resolver's first.
+        let resolver = "/run/systemd/resolve/io.systemd.Resolve";
+        assert!(std::path::Path::new(resolver).exists(), "no resolver here");
+        assert!(!std::path::Path::new(&format!("{root}{resolver}")).exists());
+        let sockets = Command::new("find")
+            .args([&format!("{root}/run"), "-type", "s"])
+            .output()
+            .unwrap();
+        assert!(sockets.status.success());
+        assert_eq!(String::from_utf8_lossy(&sockets.stdout), "");
         let mounts = std::fs::read_to_string(format!("/proc/{pid}/mountinfo")).unwrap();
         // Its /tmp and /var/tmp are in its memory, not on the node's disk.
         for t in ["/tmp", "/var/tmp"] {

@@ -146,6 +146,16 @@ organization take a `request_id`.
 Every request may still have `consistency` and `min_revision`; the list of role removals and the removal of an administrator
 key refused them, and take them now.
 
+## Image imports see none of the node's sockets in `/run`
+
+`qemu-img`, which reads the images that customers bring, has no network, but the socket of the node's
+name resolver, in `/run`, was still in its reach: an image that took it over could have sent data out. Its unit now has an
+empty `/run`.
+
+There is nothing to do. An import or a copy that runs during the update keeps its old unit until it ends. The units of
+instances had an empty `/run` already and are not changed: no instance needs a restart for this. In general an instance that
+runs keeps the unit it was started with until its next start.
+
 ## An organization of your own
 
 Every cluster has the organization `system`, for the operators' own machines. A cluster that exists gets it, empty, a few

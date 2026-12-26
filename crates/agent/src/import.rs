@@ -992,6 +992,8 @@ impl QemuImg {
             format!("RuntimeMaxSec={}", self.runtime_max.as_secs()),
             "RestrictSUIDSGID=yes".into(),
             "SystemCallFilter=@system-service".into(),
+            // No socket of the host's, as for QEMU (see [`crate::qemu::confined`]).
+            "TemporaryFileSystem=/run:ro".into(),
         ];
         p.extend(crate::qemu::confined());
         if let Some(w) = write {
@@ -2229,6 +2231,14 @@ mod tests {
         ] {
             assert!(p.iter().any(|x| x == want), "{want}");
         }
+        // No network does not close a socket at a path, and those of the host are in /run (the
+        // name resolver's): it has an empty one. Nothing else is said of /run but what is hidden:
+        // systemd drops the empty one beside a `ReadOnlyPaths=/run`.
+        let run: Vec<&String> = p
+            .iter()
+            .filter(|x| x.contains("/run") && !x.starts_with("InaccessiblePaths="))
+            .collect();
+        assert_eq!(run, ["TemporaryFileSystem=/run:ro"]);
         let ro = QemuImg::default().properties(Path::new("/dev/dm-1"), None);
         assert!(
             !ro.iter()

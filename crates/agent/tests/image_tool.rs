@@ -73,6 +73,25 @@ fn qcow2(dir: &Path, raw: &[u8], opts: &[&str]) -> Vec<u8> {
     std::fs::read(&q).unwrap()
 }
 
+/// No socket of the host's at a path is in the sandbox: its own network namespace would not close
+/// the name resolver's.
+#[test]
+#[ignore = "needs root and systemd"]
+fn its_sandbox_has_no_socket_of_the_host() {
+    let resolver = Path::new("/run/systemd/resolve/io.systemd.Resolve");
+    assert!(resolver.exists(), "no resolver here");
+    let src = Loop::new(MIB);
+    let mut args = vec!["--quiet", "--wait", "--pipe", "--collect"];
+    let props = QemuImg::default().properties(&src.0, None);
+    args.extend(props.iter().flat_map(|p| ["-p", p]));
+    // `find` fails on a directory it may not list, so none is passed over but the one systemd puts
+    // in each such unit, which only root opens.
+    args.extend(["--", "/usr/bin/find", "/run"]);
+    args.extend(["-path", "/run/systemd/incoming", "-prune"]);
+    args.extend(["-o", "-type", "s", "-print"]);
+    assert_eq!(run("systemd-run", &args), "");
+}
+
 #[tokio::test]
 #[ignore = "needs root, systemd and qemu-img"]
 async fn converts_in_its_sandbox() {

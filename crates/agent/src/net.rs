@@ -1383,6 +1383,18 @@ mod tests {
 
     use super::*;
 
+    /// They see the host's /run, so a Unix socket would reach the ones there (the name resolver's).
+    #[test]
+    fn the_dhcp_and_metadata_units_make_no_unix_socket() {
+        for p in [dhcp_confinement(), metadata::confinement()] {
+            let families: Vec<&String> = p
+                .iter()
+                .filter(|x| x.starts_with("RestrictAddressFamilies="))
+                .collect();
+            assert_eq!(families, ["RestrictAddressFamilies=AF_INET"]);
+        }
+    }
+
     #[test]
     fn names() {
         let u: Uuid = "0190a1b2-c3d4-7e5f-8a6b-1c2d3e4f5a6b".parse().unwrap();
