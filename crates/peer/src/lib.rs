@@ -345,6 +345,12 @@ pub const HAND_OVER_WAIT: Duration = Duration::from_millis(150);
 /// How long a dialer waits for a TCP connection to a member (design §2.8), its TLS handshake not
 /// counted ([`HANDSHAKE_TIMEOUT`]).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
+/// Calls queued on a dialer's connection (tonic's default is 1,024). While the connection is made
+/// nothing takes a call given up out of the queue, so its message stays in memory: these and the
+/// one waiting for the connection, 3 in all, whatever the handshake takes. Another call waits for
+/// a place, holding its own message, until its own limit. Once the connection is up the queue is
+/// emptied as it fills, those given up unsent, so a place is never waited for as long as an answer.
+pub const MAX_CALLS_QUEUED: usize = 2;
 /// HTTP/2 keepalive of a connection between members, the same as the seam's
 /// (`torngat_proto::http2`): a dead member is noticed well within an election timeout.
 pub use torngat_proto::http2::{KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT};

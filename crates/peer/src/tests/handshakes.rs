@@ -7,6 +7,7 @@ use std::time::Instant;
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tokio_rustls::client::TlsStream;
+use torngat_proto::peer::v1::snapshot_client::SnapshotClient;
 
 use super::cluster::form_three;
 use super::places::voter_solo;
@@ -162,6 +163,35 @@ async fn a_silent_member_is_given_up() {
     r.expect("never given up").unwrap_err();
 }
 
+/// Calls given up while a connection is made do not pile up in memory (fails first: they were kept
+/// until the handshake's end, #139), and a call made behind them is answered once it is up.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn calls_given_up_during_a_handshake_are_not_kept() {
+    let mut c = solo(NEVER).await;
+    let ch = c.dialer(2).channel(1).unwrap();
+    let held = c.slow.hold();
+    let message = Arc::new(());
+    for _ in 0..20 {
+        let kept = message.clone();
+        let chunks = std::iter::from_fn(move || {
+            let _ = &kept;
+            None
+        });
+        let mut client = SnapshotClient::new(ch.clone());
+        let call = client.install_snapshot(tokio_stream::iter(chunks));
+        let r = tokio::time::timeout(Duration::from_millis(20), call).await;
+        assert!(r.is_err(), "answered");
+    }
+    until("its signature asleep", || c.slow.signing() == 1).await;
+    let kept = Arc::strong_count(&message) - 1;
+    assert!(kept <= crate::MAX_CALLS_QUEUED + 1, "{kept} kept");
+    let asked = tokio::spawn(ask_read_index(ch, envelope(&c.uid, 2, 1)));
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(held);
+    authorized(asked.await.unwrap());
+    until("none kept", || Arc::strong_count(&message) == 1).await;
+}
+
 /// One voter of three takes connections and says nothing. While the leader's connection to it
 /// waits, the two others elect one of them and take a write, and the silent one is taken out: no
 /// call of Raft waits for that connection.
@@ -190,11 +220,9 @@ async fn a_silent_voter_holds_back_no_election_and_no_change() {
     c.store(next).confirm_leader().await.unwrap();
     let raft = c.store(next).raft();
     raft.change_membership([leader, next], false).await.unwrap();
-    assert!(
-        since.elapsed() < crate::HANDSHAKE_TIMEOUT / 2,
-        "{:?}",
-        since.elapsed()
-    );
+    // A call that waited for the connection would need about `HANDSHAKE_TIMEOUT` (10 s).
+    let took = since.elapsed();
+    assert!(took < Duration::from_secs(8), "{took:?}");
     drop((waits, silent));
     c.stop_all().await;
 }

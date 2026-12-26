@@ -25,7 +25,7 @@ use crate::members::{Member, Records, Roster};
 use crate::trust::HandOvers;
 use crate::{
     CONNECT_TIMEOUT, DIAL_CONNECTION_AGE, HANDSHAKE_TIMEOUT, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT,
-    Limits, LogLimit, Protocol, RENEW_RETRY, Who,
+    Limits, LogLimit, MAX_CALLS_QUEUED, Protocol, RENEW_RETRY, Who,
 };
 
 /// Why a call to a member was not made or not answered. Its text names no secret, and nothing a
@@ -469,6 +469,7 @@ impl Dialer {
         });
         // No `connect_timeout`: tonic's bounds the whole connector, the TLS handshake too.
         let endpoint = Endpoint::from_static("http://peer.invalid")
+            .buffer_size(MAX_CALLS_QUEUED)
             .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
             .keep_alive_timeout(KEEPALIVE_TIMEOUT)
             .keep_alive_while_idle(true);
