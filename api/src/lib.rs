@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 pub mod admin;
+pub mod administrator;
 pub mod compute;
 pub mod condition;
 pub mod constraints;

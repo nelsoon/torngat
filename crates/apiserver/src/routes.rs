@@ -869,7 +869,7 @@ impl Routes {
 pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     use crate::handlers::*;
     use crate::platform::{
-        self, admin_keys, backup, freezes as platform_freezes, host_networks,
+        self, admin_keys, administrators, backup, freezes as platform_freezes, host_networks,
         identity_providers as operators, join_tokens, members, nodes, organizations, placement,
         pools, provider_networks, registrations, removals, renewal_tokens, settings, volume_types,
     };
@@ -1622,6 +1622,20 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Writes,
         platform(PlatformOrganizationsDelete),
         organizations::delete_organization,
+    )
+    .add_methods(
+        Post,
+        PLATFORM_ORGANIZATION,
+        Security,
+        platform(PlatformOrganizationsSetup).with_methods(&[
+            (administrators::SETUP, PlatformOrganizationsSetup),
+            (administrators::RECOVER, PlatformOrganizationsRecover),
+        ]),
+        custom(administrators::SETUP, administrators::set_up_organization),
+        vec![custom(
+            administrators::RECOVER,
+            administrators::recover_organization,
+        )],
     )
     .add(
         Get,
@@ -3032,6 +3046,18 @@ mod tests {
             (":renew", "renew", "-", "MemberStatus"),
             (":forget", "forget", "ForgetMember", "RoleRemoval"),
             (
+                ":setup",
+                "set_up_organization",
+                "SetUpOrganization",
+                "OrganizationAdministrator",
+            ),
+            (
+                ":recover",
+                "recover_organization",
+                "RecoverOrganization",
+                "OrganizationAdministrator",
+            ),
+            (
                 ":disable",
                 "disable_platform_identity_provider",
                 "DisableIdentityProvider",
@@ -3431,6 +3457,9 @@ GET /v1/platform/organizations platform.organizations.list
 POST /v1/platform/organizations platform.organizations.create
 GET /v1/platform/organizations/{org} platform.organizations.get
 DELETE /v1/platform/organizations/{org} platform.organizations.delete
+POST /v1/platform/organizations/{org} platform.organizations.setup
+POST /v1/platform/organizations/{org}:setup platform.organizations.setup
+POST /v1/platform/organizations/{org}:recover platform.organizations.recover
 GET /v1/platform/identityProviders platform.identityProviders.list
 POST /v1/platform/identityProviders platform.identityProviders.create
 GET /v1/platform/identityProviders/{provider} platform.identityProviders.get
@@ -3732,6 +3761,9 @@ GET /v1/platform/organizations: platform.viewer, platform.admin
 POST /v1/platform/organizations: platform.admin
 GET /v1/platform/organizations/{org}: platform.viewer, platform.admin
 DELETE /v1/platform/organizations/{org}: platform.admin
+POST /v1/platform/organizations/{org}: platform.admin
+POST /v1/platform/organizations/{org}:setup: platform.admin
+POST /v1/platform/organizations/{org}:recover: the administrator's key only
 GET /v1/platform/identityProviders: platform.viewer, platform.admin
 POST /v1/platform/identityProviders: platform.admin
 GET /v1/platform/identityProviders/{provider}: platform.viewer, platform.admin

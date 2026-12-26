@@ -120,7 +120,8 @@ fn the_customers_caller_writes_nothing_in_the_platform_organization() {
     }
     assert_eq!(left_out, tenant.writes().but.iter().collect());
     // Of any other organization the operators' caller writes these alone, wherever the customers' does
-    // and in its freezes (#552), and deletes only what a deleted one left.
+    // and in its freezes (#552), and deletes only what a deleted one left. In `iam/orgs` it writes what
+    // `the_operators_caller_writes_an_administrator_of_an_organization_alone` says.
     let places = || std::iter::once(&"holds/orgs").chain(tenant.writes().allowed);
     let of_acme = |list: &List| -> Vec<_> {
         let keys = places().flat_map(|place| of(place, "acme"));
@@ -152,6 +153,51 @@ fn the_customers_caller_writes_nothing_in_the_platform_organization() {
             "ops/volumerequests/orgs/acme/x/y",
         ]
     );
+}
+
+/// Of who may do what in an organization, the operators' caller writes its identity providers and the
+/// role bindings on the organization itself (`:setup` and `:recover`, #556), and nothing beside them.
+#[test]
+fn the_operators_caller_writes_an_administrator_of_an_organization_alone() {
+    let writes = Caller::Platform.writes();
+    for k in [
+        "iam/orgs/acme/bindings/b1",
+        "iam/orgs/acme/providerchange",
+        "iam/orgs/acme/providers/corp",
+    ] {
+        assert!(writes.holds_key(k), "{k}");
+    }
+    for k in [
+        "iam/orgs",
+        "iam/orgs/acme",
+        "iam/orgs/acme/accounts/ci",
+        "iam/orgs/acme/bindingsx/b1",
+        "iam/orgs/acme/denyrules/r1",
+        "iam/orgs/acme/local/emergency/account",
+        "iam/orgs/acme/projects/bindings/b1",
+        "iam/orgs/acme/projects/web/bindings/b1",
+        "iam/orgs/acme/projects/web/providers/corp",
+        "iam/orgs/acme/roles/ops",
+        "iam/emergency/orgs/acme",
+        "iam/gone/orgs/acme/providers/corp",
+    ] {
+        assert!(!writes.holds_key(k), "{k}");
+    }
+    // The customers' caller has no such rule: each of its places is an organization's whole.
+    let tenant = Caller::Tenant;
+    for list in [tenant.reads(), tenant.writes(), tenant.deletes_only()] {
+        assert!(list.allowed.iter().all(|a| !a.contains('*')), "{list:?}");
+    }
+    for caller in [
+        Caller::Serving,
+        Caller::Scheduling,
+        Caller::Tenant,
+        Caller::Platform,
+    ] {
+        for list in [caller.reads(), caller.writes(), caller.deletes_only()] {
+            assert!(list.but.iter().all(|b| !b.contains('*')), "{list:?}");
+        }
+    }
 }
 
 /// The customers' caller asks one operation that changes something, beside its own server certificate

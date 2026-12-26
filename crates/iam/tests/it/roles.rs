@@ -101,6 +101,8 @@ platform.organizations.list: platform.viewer, platform.admin
 platform.organizations.create: platform.admin
 platform.organizations.get: platform.viewer, platform.admin
 platform.organizations.delete: platform.admin
+platform.organizations.setup: platform.admin
+platform.organizations.recover: the administrator's key only
 platform.identityProviders.list: platform.viewer, platform.admin
 platform.identityProviders.create: platform.admin
 platform.identityProviders.get: platform.viewer, platform.admin

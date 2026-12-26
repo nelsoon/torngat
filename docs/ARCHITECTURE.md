@@ -895,6 +895,12 @@ Only the API writes a type's record; the controller's passes read it, whether it
   same, and that of removing the last `admin` of an organization hold when requests come at once. One is removed while its project is `deleting`
   too, and the delete goes on after it.
 
+  The **first administrator of an organization**, and one more for an organization that lost its own
+  (`crates/apiserver/src/platform/administrators.rs`, #556), are named by the operators' API: `POST
+  /v1/platform/organizations/{org}:setup` for an empty organization, and `:recover`, with an administrator's key,
+  for any. Each writes an identity provider and the role binding of a user of it in one transaction, by the same
+  rules as the organization's own routes, on the revision of its state key that was read before them.
+
   `GET .../policy` answers all that counts on an organization or a project in one list: its own role bindings
   and, for who may list those of the organization, the organization's, each with the node it is on.
   Otherwise `inherited_hidden` is `true`. Its etag is of the node's state key, so it changes with the node's

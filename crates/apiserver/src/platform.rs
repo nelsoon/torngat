@@ -2,6 +2,7 @@
 //! object. What both sides use is in the customers' files and the crate's others.
 
 pub(crate) mod admin_keys;
+pub(crate) mod administrators;
 pub(crate) mod backup;
 pub(crate) mod freezes;
 pub(crate) mod host_networks;

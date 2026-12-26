@@ -828,7 +828,8 @@ async fn every_write_of_a_role_puts_the_state_key_again() {
 }
 
 /// X22: the code decides by permissions. The one role that it asks for by its name is the predefined
-/// `admin`, for who must stay, and never a custom one of the name.
+/// `admin`, for who must stay and to give it to whom the platform's operator names, and never a custom
+/// one of the name.
 #[test]
 fn no_code_asks_for_a_custom_role_by_name() {
     let mut found = Vec::new();
@@ -843,7 +844,8 @@ fn no_code_asks_for_a_custom_role_by_name() {
         }
     }
     let admin = ["b.role.as_str() == \"admin\"", "&& b.role_owner.is_none()"];
-    assert_eq!(found, [admin]);
+    let given = ["role: RoleName::new(\"admin\")?,", "role_owner: None,"];
+    assert_eq!(found, [admin, given]);
 }
 
 /// The grants of a role are asked for by its name and its owner: with no owner they are those of the

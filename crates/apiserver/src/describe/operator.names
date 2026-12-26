@@ -126,6 +126,7 @@ HostStatus
 HostUpdate
 IamRole
 IamRoleList
+Identity
 IdentityProviderSpec
 IdentityProviderSpecInput
 IdentityProviderSpecPatch
@@ -219,6 +220,7 @@ ObjectMeta
 Operation
 OperationError
 Organization
+OrganizationAdministrator
 OrganizationList
 OrganizationSpec
 OrganizationSpecInput
@@ -267,6 +269,7 @@ ProviderNetworkSpecPatch
 RaftRole
 Reachability
 ReachabilityState
+RecoverOrganization
 RemovalHolder
 RemovalState
 RenewalTokenInfo
@@ -296,6 +299,7 @@ ServiceAccountSpecInput
 ServiceAccountSpecPatch
 ServiceAccountStatus
 SessionInfo
+SetUpOrganization
 SlotContents
 SlotName
 SocketAddress
