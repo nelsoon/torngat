@@ -930,7 +930,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   `conditions`: it then serves one view, `condition/1` (`formulas/conditions/views/`, made from
   `crates/formula-client/src/condition.rs`), takes 96 formulas in a request instead of 8, and answers no limit. The view
   has `resource.tags` and `request.time`. `resource` is the organization or the project that is asked about, and its tags
-  are its own and those that it inherits; anything else later is another view. Its part of the language is a list of its own
+  are its own and those that it inherits; another meaning of either is another view. Its part of the language is a list of its own
   (`ofConditions`), shorter than that of the limits: no arithmetic, no function on texts or lists, no loop. A tag is asked for by its exact key and compared with exact values only
   (`has(resource.tags.env)`, `'env' in resource.tags`, `==`, `!=` and `in ['a', 'b']`; `resource.tags['cost-center']` for a
   key with a hyphen), and the check answers which keys and values those are. A time is compared with another, or with one
