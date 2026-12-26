@@ -11,8 +11,8 @@
 //! and what one was decided from (how many there are, whose a fingerprint is) still holds when it is
 //! made.
 //!
-//! In this version a recorded key opens nothing: the gate takes one ([`crate::auth`]) only where a
-//! program serves [`crate::customers_router`], and none does yet.
+//! The gate takes a recorded key ([`crate::auth`]) only on [`crate::customers_router`], the customers'
+//! listener on the network.
 
 use std::collections::BTreeMap;
 

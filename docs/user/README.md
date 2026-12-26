@@ -79,8 +79,8 @@ read that. The text of a `status.message` or of an operation's error can still n
 
 ## Signing in
 
-Your own account at your organization's identity provider will be a way in beside the key; it is not yet. See
-[Signing in](sign-in.md) for the sessions the command-line client keeps.
+Your own account at your organization's identity provider is your way in, once your organization has recorded that
+provider and given you a role: see [Signing in](sign-in.md).
 
 ## What the platform offers
 

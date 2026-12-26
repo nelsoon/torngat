@@ -240,8 +240,7 @@ pub(crate) enum ProviderCmd {
     Disable {
         #[command(flatten)]
         one: One,
-        /// Disable it even if that locks you out. Nobody signs in through a provider yet, so
-        /// nothing asks for it yet
+        /// Disable it even if that locks you out. Nothing asks for it yet
         #[arg(long)]
         acknowledge_lock_out: bool,
     },

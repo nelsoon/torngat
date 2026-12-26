@@ -7,9 +7,9 @@ from a program such as a billing system.
 ## What does not work yet
 
 - **There are no folders** to group projects in. Every project is directly under its organization.
-- **There are no accounts for tenants.** Only an administrator's key can use the API, for these objects too. An
-  organization's [identity provider](identity-providers.md) can be recorded already, and [roles](cli.md#roles-and-access)
-  given to its users and groups: they count once people can sign in.
+- **There are no accounts for tenants here.** Their people sign in with the organization's own
+  [identity provider](identity-providers.md) and need a [role](cli.md#roles-and-access). You record the provider and give the
+  first role, with an administrator's key.
 
 ## Names
 

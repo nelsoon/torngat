@@ -1361,7 +1361,7 @@ fn the_scan_leaves_out_test_modules_only() {
 }
 
 /// A source check: the router is served over TLS streams alone. In the code of every crate it is
-/// mounted only by the API crate's two serving functions, which take nothing but TLS streams, and
+/// mounted only by the API crate's three serving functions, which take nothing but TLS streams, and
 /// HTTP is served by three lines: theirs, and two that are not the API's: the node's metadata
 /// service, and the CLI's `torngat login`, which takes one answer of a browser on this machine's
 /// loopback (RFC 8252, 7.3; its own limits: `the_listener_is_on_loopback_alone_and_closes_after_its_one_answer`).
@@ -1409,9 +1409,11 @@ fn the_api_is_served_only_over_tls() {
     assert_eq!(
         mounts,
         [
+            // The customers' listener's on the network.
+            "apiserver/src/lib.rs: let app = customers_router(state, keys);",
             // Of both sides, for tests alone (`cfg`).
             "apiserver/src/lib.rs: router_for(None, state, evaluator)",
-            // A listener's: one side.
+            // Any other listener's: one side.
             "apiserver/src/lib.rs: router_for(Some(side), state, Arc::new(Roles::default()))",
             "apiserver/src/lib.rs: router_with(state, Arc::new(Roles::default()))",
             // For tests alone: the module is built only with the `test-util` feature.
@@ -1428,7 +1430,8 @@ fn the_api_is_served_only_over_tls() {
         ]
     );
     let lib = std::fs::read_to_string(crates.join("apiserver/src/lib.rs")).unwrap();
-    // The two serving functions mount one side, and no build but a test's has both on one router.
+    // Two of the serving functions mount the side they are told, the third the customers', and no
+    // build but a test's has both on one router.
     assert_eq!(
         lib.matches("serve_app(incoming, side_of(side, state), ")
             .count(),
@@ -1438,7 +1441,14 @@ fn the_api_is_served_only_over_tls() {
         let gated = format!("#[cfg(any(test, feature = \"test-util\"))]\n{f}");
         assert!(lib.contains(&gated), "{f}");
     }
-    for f in ["serve_tls", "serve_tls_until", "serve_app"] {
+    let network = "serve_app(incoming, app, Listener::Network, ";
+    assert_eq!(lib.matches(network).count(), 1);
+    for f in [
+        "serve_tls",
+        "serve_tls_until",
+        "serve_customers_until",
+        "serve_app",
+    ] {
         let from = lib.find(&format!("async fn {f}<S>(")).expect(f);
         let head = &lib[from..from + lib[from..].find("\n{").unwrap()];
         let takes = "S: Stream<Item = std::io::Result<tokio_rustls::server::TlsStream<TcpStream>>>";

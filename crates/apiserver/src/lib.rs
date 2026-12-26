@@ -9,7 +9,7 @@
 //!   TLS handshake must be one of the administrator keys the store keeps ([`admin_keys`]). A person's
 //!   session is a credential too ([`auth`]), which they have for the token of their organization's
 //!   identity provider ([`tokens`]), where the program gives the API the keys to check that with
-//!   ([`customers_router`]): none does yet. There a service account's key is one too, in the place of
+//!   ([`customers_router`]): the customers' listener on the network. There a service account's key is one too, in the place of
 //!   an administrator's;
 //! - every route names the permission it needs and the scope it is asked on, or says that any
 //!   authenticated caller may call it ([`routes::Access`]), checked before its handler runs and
@@ -354,6 +354,22 @@ where
     S: Stream<Item = std::io::Result<tokio_rustls::server::TlsStream<TcpStream>>>,
 {
     serve_app(incoming, side_of(side, state), listener, (stop, grace)).await
+}
+
+/// [`serve_tls_until`] on the customers' listener on the network, whose gate takes the credentials of
+/// organizations too ([`customers_router`]), what a provider signed being checked with `keys`.
+pub async fn serve_customers_until<S>(
+    incoming: S,
+    state: AppState,
+    keys: torngat_oidc::ProviderKeys,
+    stop: impl Future<Output = ()>,
+    grace: Duration,
+) -> Result<(), ServeError>
+where
+    S: Stream<Item = std::io::Result<tokio_rustls::server::TlsStream<TcpStream>>>,
+{
+    let app = customers_router(state, keys);
+    serve_app(incoming, app, Listener::Network, (stop, grace)).await
 }
 
 /// The router a listener of `side` serves.

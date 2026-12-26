@@ -2,8 +2,8 @@
 
 In your organization, a person can do what the **roles** given to them allow, and nothing else.
 
-**Nobody can sign in yet.** Every request is made with a key the platform lets in (see [the user guide](README.md)), and
-such a key can do everything. Roles can be given already: they count from the day people can sign in.
+A person comes with their [sign-in](sign-in.md), a program with the key of a service account. Your operator's
+administrator key can do everything, whatever the roles.
 
 ## The roles
 

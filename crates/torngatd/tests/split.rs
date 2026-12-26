@@ -359,6 +359,11 @@ impl Node {
 
     /// One process of the customers' program.
     fn customers(&self) -> Running {
+        self.customers_with(&[])
+    }
+
+    /// The same, with `extra` arguments.
+    fn customers_with(&self, extra: &[&str]) -> Running {
         Running::new(
             Command::new(env!("CARGO_BIN_EXE_torngatd"))
                 .args(["tenant", "--api", &self.api.customers])
@@ -366,6 +371,7 @@ impl Node {
                 .arg(self.seam())
                 .arg("--data")
                 .arg(self.tenant_dir())
+                .args(extra)
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
                 .spawn()
@@ -645,6 +651,142 @@ fn the_customers_program_serves_the_customers_listeners() {
     serving.kill();
     answers();
     assert!(tenant.running(), "{}", tenant.stderr());
+}
+
+/// The status and the body of `got`, a whole answer.
+#[cfg(feature = "test-util")]
+fn answer(got: &[u8]) -> (u16, serde_json::Value) {
+    let end = got.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+    let head = String::from_utf8_lossy(&got[..end]);
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (
+        status,
+        serde_json::from_slice(&got[end..]).unwrap_or_default(),
+    )
+}
+
+/// N1, with the real programs: on the customers' network listener a person exchanges their provider's
+/// token for a session and has what is granted to them, and a service account's key opens what the
+/// account may do; on loopback, and on the operators' listeners, neither is a credential. The program
+/// fetches the provider's keys itself, from the test's own provider: the one thing that is not as on a
+/// node is where names lead (`--providers-at`), an argument that no release build has.
+#[cfg(feature = "test-util")]
+#[test]
+fn a_person_and_a_service_account_are_served_by_the_customers_program() {
+    use serde_json::json;
+    let dir = tempfile::tempdir().unwrap();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let idp = rt.block_on(torngat_oidc::testing::Double::start());
+    let n = Node::new(init(dir.path()));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let _controller = n.controller();
+    let mut serving = n.serve();
+    n.wait_operators(&mut serving);
+    let mut tenant = n.customers_with(&["--providers-at", &idp.address().to_string()]);
+    n.wait_up(&mut tenant, &n.customers_apis());
+
+    let done = |uri: &str, body: serde_json::Value| {
+        let (status, v) = n.call("POST", uri, Some(body));
+        assert_eq!(status, 200, "{uri}: {v}");
+    };
+    ask_for(&n, 0..0);
+    done(
+        "/v1/orgs/acme/identityProviders?identity_provider_id=idp",
+        json!({"spec": {"issuer": torngat_oidc::testing::ISSUER, "audiences": ["torngat"],
+                        "ca": idp.ca()}}),
+    );
+    done(
+        "/v1/orgs/acme/serviceAccounts?service_account_id=app",
+        json!({}),
+    );
+    let (app, fingerprint) = torngat_pki::admin::new_admin_key("app").unwrap();
+    done(
+        "/v1/orgs/acme/serviceAccounts/app/keys",
+        json!({"name": "ci", "fingerprint": fingerprint.to_string()}),
+    );
+
+    let ca = std::fs::read(n.a.join("identity/ca.pem")).unwrap();
+    let ask = |listener: (&String, &'static str), who: (Option<&str>, &str), what: (&str, &str)| {
+        let ((addr, name), (key, bearer), (method, uri)) = (listener, who, what);
+        let body = match method {
+            "POST" => r#"{"grant": "provider_token", "client": "cli"}"#,
+            _ => "",
+        };
+        let bearer = match bearer {
+            "" => String::new(),
+            text => format!("Authorization: Bearer {text}\r\n"),
+        };
+        let request = format!(
+            "{method} {uri} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{bearer}\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let tcp = TcpStream::connect(addr).unwrap();
+        answer(&common::over(tcp, name, &ca, key, request.as_bytes()).unwrap())
+    };
+    let network = n.customers_apis()[1];
+    const SESSIONS: &str = "/v1/orgs/acme/sessions";
+    const CURRENT: &str = "/v1/orgs/acme/sessions/current";
+    const NETWORKS: &str = "/v1/orgs/acme/projects/web/networks";
+    let now = time::OffsetDateTime::now_utc().unix_timestamp();
+    let signed = idp.token(&json!({
+        "iss": torngat_oidc::testing::ISSUER, "aud": "torngat", "sub": "ann", "iat": now,
+        "exp": now + 600,
+    }));
+    // The provider's keys are fetched for the first token: the exchange asks to come again.
+    let end = Instant::now() + Duration::from_secs(30);
+    let made = loop {
+        let (status, v) = ask(network, (None, &signed), ("POST", SESSIONS));
+        if status == 201 {
+            break v;
+        }
+        assert_eq!(status, 503, "{v}");
+        assert!(Instant::now() < end, "{v}: {}", tenant.stderr());
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    assert!(!idp.requests().is_empty());
+    let session = made["token"].as_str().unwrap();
+    let ann = (None, session);
+    let app = (Some(app.as_str()), "");
+
+    // Each has what is granted to them, and no more.
+    for who in [ann, app] {
+        let (status, v) = ask(network, who, ("GET", NETWORKS));
+        assert_eq!(status, 403, "{v}");
+    }
+    for principal in [
+        json!({"kind": "user", "provider": "idp", "id": "ann"}),
+        json!({"kind": "service_account", "owner": {"kind": "organization", "org": "acme"},
+               "account": "app"}),
+    ] {
+        let role = json!({"spec": {"role": "viewer", "principal": principal}});
+        done("/v1/orgs/acme/projects/web/roleBindings", role);
+    }
+    for who in [ann, app] {
+        let (status, v) = ask(network, who, ("GET", NETWORKS));
+        assert_eq!(status, 200, "{v}");
+        let (status, _) = ask(network, who, ("DELETE", &format!("{NETWORKS}/n1")));
+        assert_eq!(status, 403);
+        // Nowhere but on that listener.
+        let elsewhere = [&n.customers_apis()[..1], &n.operators_apis()].concat();
+        for listener in elsewhere {
+            let (status, v) = ask(listener, who, ("GET", NETWORKS));
+            assert_eq!(status, 401, "{listener:?}: {v}");
+        }
+    }
+    let (status, v) = ask(network, ann, ("DELETE", CURRENT));
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(ask(network, ann, ("GET", NETWORKS)).0, 401);
+
+    // The log says which session it was, and holds no secret of it, nor the provider's token.
+    let said = plain(&tenant.stderr());
+    let id = made["session"]["id"].as_str().unwrap();
+    let line = format!("session=\"{id}\" method=DELETE path={CURRENT}");
+    assert!(said.contains(&line), "{said}");
+    for secret in [session.rsplit('.').next().unwrap(), &signed] {
+        assert!(!said.contains(secret));
+    }
 }
 
 /// The term of the store of `n`, once `program` is stopped as systemd stops the four units.

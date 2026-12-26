@@ -1436,7 +1436,7 @@
       },
       "CreateServiceAccountKeyRequest": {
         "additionalProperties": false,
-        "description": "The body that adds a key to a service account. The key is made where it is used: no certificate and no private key is ever sent. Not in use yet: no server takes such a key.",
+        "description": "The body that adds a key to a service account. The key is made where it is used: no certificate and no private key is ever sent. Only the customers' API takes such a key.",
         "properties": {
           "expire_time": {
             "anyOf": [
@@ -8818,7 +8818,7 @@
         "type": "object"
       },
       "ServiceAccountKey": {
-        "description": "A key of a service account: its holder is the account. Torngat has the fingerprint of the public key and nothing else of it. Not in use yet: no server takes such a key.",
+        "description": "A key of a service account: its holder is the account. Torngat has the fingerprint of the public key and nothing else of it. Only the customers' API takes such a key.",
         "properties": {
           "create_time": {
             "$ref": "#/components/schemas/Time"
@@ -10571,12 +10571,12 @@
         "type": "mutualTLS"
       },
       "providerToken": {
-        "description": "The token that an identity provider of the organization gave to a person. Not in use yet: no server takes one.",
+        "description": "The token that an identity provider of the organization gave to a person. Only the customers' API takes one, for a session.",
         "scheme": "bearer",
         "type": "http"
       },
       "session": {
-        "description": "The session of a person who signed in, as its token was given when it was made. For the calls of the person's own organization alone. Not in use yet: no server takes one.",
+        "description": "The session of a person who signed in, as its token was given when it was made. For the calls of the person's own organization alone. Only the customers' API takes one.",
         "scheme": "bearer",
         "type": "http"
       }

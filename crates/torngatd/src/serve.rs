@@ -52,7 +52,9 @@ use torngat_api::node::{SchedulerRunState, SchedulerStatus};
 use torngat_apiserver::load::Loads;
 use torngat_apiserver::places::Places;
 use torngat_apiserver::routes::Side;
-use torngat_apiserver::{AppState, Listener, Runs, ServeError, serve_tls_until};
+use torngat_apiserver::{
+    AppState, Listener, Runs, ServeError, serve_customers_until, serve_tls_until,
+};
 use torngat_controller::{CertSlot, Liveness, STOP_GRACE, Serving, Stop, local_channel};
 use torngat_members::leader::{Current, Leader, Leading};
 use torngat_pki::ServerRole;
@@ -785,14 +787,22 @@ impl Members {
     }
 }
 
+/// What a listener of the API serves, and whom it lets in.
+pub(crate) enum Serves {
+    /// This side, to the holders of administrators' keys.
+    AdministratorKeys(Side, Listener),
+    /// The customers' side on the network, to people and service accounts of organizations too; what
+    /// a person's provider signed is checked with these keys.
+    Customers(torngat_oidc::ProviderKeys),
+}
+
 /// One listener of a side of the API: each with handshakes and connections of its own, so that a
 /// flood on the network one does not hold back the loopback one, nor one side the other.
 pub(crate) fn api_listener(
     addr: SocketAddr,
-    side: Side,
+    serves: Serves,
     slot: Arc<CertSlot>,
     state: AppState,
-    which: Listener,
     stop: Stop,
 ) -> Res<impl Future<Output = Result<(), String>> + Send + 'static> {
     let l = torngat_controller::tls::listen(addr, torngat_controller::tls::API_BACKLOG)
@@ -800,7 +810,16 @@ pub(crate) fn api_listener(
     let conns = torngat_controller::tls::api_incoming(l, slot, stop.clone())?;
     Ok(async move {
         let over = stop.clone().handshakes_over();
-        let served = serve_tls_until(conns, side, state, which, over, STOP_GRACE);
+        let served = async {
+            match serves {
+                Serves::AdministratorKeys(side, which) => {
+                    serve_tls_until(conns, side, state, which, over, STOP_GRACE).await
+                }
+                Serves::Customers(keys) => {
+                    serve_customers_until(conns, state, keys, over, STOP_GRACE).await
+                }
+            }
+        };
         match stop.clone().bound(served).await {
             // Its connections end with the stop, once its last handshake did.
             Err(ServeError::Stopped) if stop.is_requested() => Ok(()),

@@ -4,8 +4,13 @@ An **identity provider** is the service where an organization's people already h
 Entra ID, Google, Okta, Zitadel, Kanidm. An organization can record its own (OpenID Connect), so that its people sign in
 to Torngat with that account.
 
-**Nobody can sign in this way yet.** A provider can be recorded, changed and deleted, and `torngat login` can ask it for
-a sign-in, which the API does not take yet; an administrator's key is still the only way in, for these commands too.
+Once one is recorded and a person has a [role](cli.md#roles-and-access), they sign in with
+[`torngat login`](../user/sign-in.md). Sign-ins are taken on the customers' address for the network (port 8443), not on the
+controller's own `127.0.0.1:8080`, which stays for administrators' keys.
+
+**Somebody whom you remove at the provider keeps the session they have until it ends**, 1 hour after they signed in unless
+you chose another `--max-token-age`, 24 hours at most. To end it at once, take their roles away, or
+[make everybody sign in again](#when-something-is-wrong).
 
 ## Before you record one
 
@@ -173,8 +178,8 @@ fetched again as long as the provider lists it.
   **Before you enable a provider again, check its record** as in step 3 above.
 - When another administrator changes the provider at the same moment, or disables it once more, `enable` does not try
   again: look at the provider first, as it can have been changed for a reason.
-- `disable --acknowledge-lock-out` says that you know you may lock yourself out. Nothing asks for it yet, as nobody can
-  sign in through a provider yet.
+- `disable --acknowledge-lock-out` says that you know you may lock yourself out. Nothing asks for it yet:
+  an `admin` who signed in with that provider is out until an administrator's key enables it again.
 - **A damaged record.** When a provider's record cannot be read, reading it and listing the organization's providers
   answer `UNAVAILABLE`, and recording another one is refused with a message that names it. `torngat provider delete
   acme/corp` then refuses too, and gives an etag: give it back with `--etag` to delete the record all the same. The name

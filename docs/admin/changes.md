@@ -93,6 +93,21 @@ What else changes:
 - To go back to the previous version, move the two options back to `torngat-controller-serve.service`. Uploads that are not
   `ready` are lost again.
 
+## People and service accounts can use the customers' API
+
+- People of an organization can [sign in](../user/sign-in.md) with their own account, once you have recorded their
+  [identity provider](identity-providers.md) and given somebody a [role](cli.md#roles-and-access). A program can use the
+  key of a service account on its connection, as an administrator does with theirs. Each may do what the roles given to
+  them allow.
+- **Roles, service accounts and keys that were recorded before count from this version on.** Before you update, look at
+  what you gave: `torngat access list --org ORG` for each organization.
+- **Only on the customers' address for the network, port 8443.** On `127.0.0.1:8080`, and for the operators' API, an
+  administrator's key is still the only way in.
+- **The controllers must reach the identity providers**, at port 443 of public addresses, and resolve their names: a
+  controller fetches a provider's signing keys itself. Where it cannot, a sign-in is answered `503`. A firewall in front of
+  the controllers must let that out; nothing new comes in.
+- Update every controller before you tell people: one of an earlier release refuses a sign-in with `401`.
+
 ## The operators' API has its own port, name and certificate (breaking)
 
 **Update all controllers together, and `torngat` on every machine that uses it, at the same time.** Do not update one
@@ -448,7 +463,7 @@ of its reads, lists, creates and changes:
 
 - `torngat provider` records the OpenID Connect providers of an organization ([Identity providers](identity-providers.md)),
   and so does the API, at `/v1/orgs/{org}/identityProviders`.
-  **Nobody can sign in with one yet**: the administrator's key is still the only way in.
+  Its people then [sign in](#people-and-service-accounts-can-use-the-customers-api).
 - An answer `429 RESOURCE_EXHAUSTED` with `Retry-After` can now also mean that a change was made too soon after the last
   one: an organization records or deletes one provider a minute, and a provider's keys are thrown away at most once a minute, except by a change that leaves the provider disabled.
 - `tokens_not_before`, which signs everybody out, can be set to at most 120 seconds after the controller's time: a later
@@ -461,12 +476,11 @@ of its reads, lists, creates and changes:
   provider is disabled. Update all controllers before you use the new `torngat`: it cannot stop a provider on an older
   controller.
 - The platform can have identity providers of its own, for operators: `torngat provider` with `--platform`, and
-  `/v1/platform/identityProviders`. Nobody can sign in with those yet either. A cluster that is
+  `/v1/platform/identityProviders`. Nobody can sign in with those yet. A cluster that is
   updated has nothing to do for them.
 - `GET /v1/orgs/{org}/whoami` is new: it answers the name of the administrator key that a request is made with.
-- `POST /v1/orgs/{org}/sessions` is new: it will give people who sign in a session, and
-  `GET` and `DELETE /v1/orgs/{org}/sessions/current` will show and end it. **They take nobody's sign-in yet**, and
-  refuse an administrator key (`400`), which has no session and needs none.
+- `POST /v1/orgs/{org}/sessions` is new: it gives people who sign in a session, and
+  `GET` and `DELETE /v1/orgs/{org}/sessions/current` show and end it. They refuse an administrator key (`400`), which has no session and needs none.
 - **An open console session now ends, within about a minute, when the administrator key it was opened with is removed**
   (`torngat admin-key`). Before, it ran on until it closed. The close code is 1008, and the text says why.
 
@@ -474,7 +488,7 @@ of its reads, lists, creates and changes:
 
 - `torngat --session NAME`, `torngat whoami` and `torngat logout` use a sign-in kept in `~/.config/torngat/sessions`
   ([Signing in](../user/sign-in.md)). `torngat login` signs a person in, in a browser, at their
-  organization's identity provider. **The API takes no sign-in yet**, so that `torngat login` ends with its refusal.
+  organization's identity provider.
   The client hands the provider's token in once, for a session of the platform's own, and `torngat logout` ends that session.
 - `torngat provider login-file` writes a file that people sign in with (`torngat login --file`), in place of typing the
   addresses ([For the command-line client](identity-providers.md#for-the-command-line-client)).
@@ -494,7 +508,6 @@ of its reads, lists, creates and changes:
 - The API gives a user or a group of an organization's identity provider a role, on the organization or on one project:
   `POST` to `/v1/orgs/{org}/roleBindings` or `/v1/orgs/{org}/projects/{project}/roleBindings`. `GET` lists what was given,
   `DELETE` with the id takes it away, from the next request on. The roles are `viewer`, `editor`, `auditor` and `admin`.
-  **Nobody can sign in yet**, so in this version a role is only recorded.
 - `torngat access grant`, `list` and `revoke` do the same ([Roles and access](cli.md#roles-and-access)). `torngat role list`
   and `GET /v1/roles` list the roles, and `GET /v1/roles/{role}` all that one allows, to every caller that is let in. The two `platform.` roles there are for
   those who run the platform, and cannot be given yet.
@@ -546,7 +559,7 @@ of its reads, lists, creates and changes:
 ## Service accounts can be recorded
 
 - The API records service accounts, identities for programs, of an organization: at `/v1/orgs/{org}/serviceAccounts`, and
-  their keys at `/v1/orgs/{org}/serviceAccounts/{account}/keys`. **Nothing can use one yet**: a recorded key opens nothing.
+  their keys at `/v1/orgs/{org}/serviceAccounts/{account}/keys`.
 - An account can be given a role on its organization or on a project of it, as a person can:
   `"principal": {"kind": "service_account", "owner": {"kind": "organization", "org": "acme"}, "account": "app"}`. The role
   bindings of a deleted account stay, and give nothing, with the reason `account_gone`; remove them. An account made

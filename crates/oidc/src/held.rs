@@ -419,6 +419,11 @@ impl ProviderKeys {
         Self::with(Fetcher::new(Reach::Loopback, names))
     }
 
+    /// Tests only: every name leads to `address`, for a program that a test starts.
+    pub fn all_at(address: std::net::SocketAddr) -> Self {
+        Self::for_tests(Names::Fake(Arc::new(move |_, _| Ok(vec![address]))))
+    }
+
     /// Tests only: waits until no fetch runs.
     pub async fn settled(&self) {
         let running = || {

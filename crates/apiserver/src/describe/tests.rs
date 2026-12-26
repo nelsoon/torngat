@@ -717,27 +717,32 @@ fn an_operation_says_what_it_is_called_with() {
     }
 }
 
-/// No program takes what a person signs in with (`only_the_api_server_checks_tokens`), and the
-/// description says so, until the first that does.
+/// The customers' API alone takes what a person signs in with (`only_the_api_server_checks_tokens`), and
+/// the description of each API says so.
 #[test]
-fn a_sign_in_that_no_program_serves_is_said_so() {
+fn who_takes_a_sign_in_is_said() {
     for document in both() {
         for scheme in ["providerToken", "session"] {
             let told = &document["components"]["securitySchemes"][scheme]["description"];
-            assert!(told.as_str().unwrap().contains("Not in use yet"), "{told}");
+            let told = told.as_str().unwrap();
+            assert!(told.contains("Only the customers' API takes one"), "{told}");
         }
     }
 }
 
-/// No gate that a program serves knows a key of a service account
-/// (`a_recorded_account_key_opens_nothing_yet`), and the description says so where one is made and
-/// where one is shown, until the first that does.
+/// So it is with a key of a service account
+/// (`a_recorded_account_key_opens_nothing_on_the_other_listeners`), and the description says so where
+/// one is made and where one is shown.
 #[test]
-fn a_key_of_a_service_account_is_said_to_open_nothing() {
+fn who_takes_a_key_of_a_service_account_is_said() {
     let customer = of(Side::Tenant);
     for name in ["CreateServiceAccountKeyRequest", "ServiceAccountKey"] {
         let told = &customer["components"]["schemas"][name]["description"];
-        assert!(told.as_str().unwrap().contains("Not in use yet"), "{name}");
+        let told = told.as_str().unwrap();
+        assert!(
+            told.contains("Only the customers' API takes such a key"),
+            "{told}"
+        );
     }
 }
 

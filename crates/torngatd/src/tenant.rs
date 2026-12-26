@@ -1,6 +1,6 @@
 //! The customers' program (#571): `torngatd tenant`, run by `torngat-controller-tenant.service` as
 //! the user `torngat-tenant`, never as root. It is the customers' API: what reads customers' requests
-//! and, later, tokens holds no link to a node, no operation of an administrator and no key but its own
+//! and tokens holds no link to a node, no operation of an administrator and no key but its own
 //! server's.
 //!
 //! On a controller it has the customers' two listeners, under `api.torngat`; its own handle at the
@@ -9,6 +9,11 @@
 //! ([`torngat_seam::channel::uploads`], [`bind_uploads`]), which nodes read them through. A console
 //! it asks of the serving program, which holds the nodes' links ([`Consoles::by_channel`]). Its wipe
 //! is [`crate::serve_wipe::wipe_tenant`].
+//!
+//! Its network listener alone takes the credentials of organizations: people's sessions, a provider's
+//! token for one, and service accounts' keys. It fetches the keys of organizations' identity providers
+//! itself, from public addresses alone ([`ProviderKeys`]). The one on loopback takes administrators'
+//! keys, as the operators' do.
 //!
 //! It lives as long as one run of its controller program, as the serving program does: until that
 //! one answered its first `Describe` it opens nothing else, and it waits for good on a member without
@@ -31,6 +36,7 @@ use torngat_members::leader::{
     CONFIRM_APPLY, CONFIRM_EVERY, CONFIRM_QUORUM, Current, FOLLOW_EVERY, Leader, confirm_lead,
     follow_leader,
 };
+use torngat_oidc::ProviderKeys;
 use torngat_pki::ServerRole;
 use torngat_seam::channel::{CONSOLE_SOCKET, consoles, uploads::Server};
 use torngat_seam::client::Client;
@@ -39,7 +45,7 @@ use torngat_seam::{Caller, Seam};
 use crate::seam_sockets::{
     CONSOLES, Reach, SERVING_USER, TENANT, TENANT_USER, bind_uploads, channel, fault,
 };
-use crate::serve::{Running, TLS_DIR, api_listener, live, log_places};
+use crate::serve::{Running, Serves, TLS_DIR, api_listener, live, log_places};
 use crate::{Res, certs};
 
 /// Its state directory on a node.
@@ -69,6 +75,20 @@ pub(crate) struct Args {
     /// Child form: the directory its controller program binds its sockets in (`--seam-dir`), run
     /// by its own user. `None`: a node.
     pub seam_dir: Option<PathBuf>,
+    /// Tests only: where every identity provider is, whatever its name.
+    #[cfg(feature = "test-util")]
+    pub providers_at: Option<SocketAddr>,
+}
+
+impl Args {
+    /// What fetches the keys of organizations' identity providers: from public addresses alone.
+    fn provider_keys(&self) -> ProviderKeys {
+        #[cfg(feature = "test-util")]
+        if let Some(at) = self.providers_at {
+            return ProviderKeys::all_at(at);
+        }
+        ProviderKeys::new()
+    }
 }
 
 /// Makes the process not dumpable, then refuses root, as the other programs do.
@@ -137,7 +157,13 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
         places: places.clone(),
     })?;
     let (stop, stopped) = Stop::new();
-    let api = api_listeners((a.api, a.api_tls), &slot, &state, &stopped)?;
+    let api = api_listeners(
+        (a.api, a.api_tls),
+        a.provider_keys(),
+        &slot,
+        &state,
+        &stopped,
+    )?;
 
     let mut listeners = JoinSet::new();
     let mut tasks = JoinSet::new();
@@ -184,16 +210,15 @@ async fn follow(client: Client, current: Current) -> String {
 /// them ends, `Ok` after `stop`, once the requests under way are answered or `STOP_GRACE` later.
 fn api_listeners(
     (loopback, network): (SocketAddr, SocketAddr),
+    keys: ProviderKeys,
     slot: &Arc<CertSlot>,
     state: &AppState,
     stop: &Stop,
 ) -> Res<impl Future<Output = Result<(), String>> + Send + 'static> {
-    let open = |addr, which| {
-        let (slot, state) = (slot.clone(), state.clone());
-        api_listener(addr, Side::Tenant, slot, state, which, stop.clone())
-    };
-    let local = open(loopback, Listener::Loopback)?;
-    let network = open(network, Listener::Network)?;
+    let open = |addr, serves| api_listener(addr, serves, slot.clone(), state.clone(), stop.clone());
+    let by_admin_key = Serves::AdministratorKeys(Side::Tenant, Listener::Loopback);
+    let local = open(loopback, by_admin_key)?;
+    let network = open(network, Serves::Customers(keys))?;
     Ok(async move { tokio::try_join!(local, network).map(drop) })
 }
 

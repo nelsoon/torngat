@@ -250,8 +250,6 @@ impl IdentityProviderSpec {
 #[serde(deny_unknown_fields)]
 pub struct DisableIdentityProvider {
     /// The caller knows that they may lock themselves out. The server does not ask for it yet.
-    ///
-    /// Nobody signs in through a provider yet.
     #[serde(default)]
     pub acknowledge_lock_out: bool,
 }
