@@ -20,11 +20,11 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::{LimitedKind, LimitedMethod};
-use crate::compute::{BootDisk, Capability, DiskRef, ImageRef, Instance, InstanceSpec, PowerState};
-use crate::image::{Image, ImageSource, ImageSpec, host};
-use crate::network::{InterfaceRef, Network, NetworkSpec};
-use crate::storage::{Volume, VolumeSpec};
-use crate::{Name, ObjectMeta};
+use crate::compute::{BootDisk, Capability, DiskRef, ImageRef, InstanceSpec, PowerState};
+use crate::image::{ImageSource, ImageSpec, host};
+use crate::network::{InterfaceRef, NetworkSpec};
+use crate::storage::VolumeSpec;
+use crate::{Name, Object, ObjectMeta};
 
 /// The type of a field, as `formulas/views/` says it: `"int"`, `"bool"`, `"string"`, or one of
 /// `{"list": type}`, `{"map": type}` (its keys are text) and `{"object": {field: type}}`.
@@ -260,8 +260,8 @@ impl<S> Seen<S> {
     }
 }
 
-impl From<&Instance> for Seen<InstanceView> {
-    fn from(i: &Instance) -> Self {
+impl<So> From<&Object<InstanceSpec, So>> for Seen<InstanceView> {
+    fn from(i: &Object<InstanceSpec, So>) -> Self {
         let InstanceSpec {
             vcpus,
             memory_mib,
@@ -316,8 +316,8 @@ impl From<&BootDisk> for BootDiskView {
     }
 }
 
-impl From<&Volume> for Seen<VolumeView> {
-    fn from(v: &Volume) -> Self {
+impl<So> From<&Object<VolumeSpec, So>> for Seen<VolumeView> {
+    fn from(v: &Object<VolumeSpec, So>) -> Self {
         let VolumeSpec {
             volume_type,
             size_gib,
@@ -334,8 +334,8 @@ impl From<&Volume> for Seen<VolumeView> {
     }
 }
 
-impl From<&Image> for Seen<ImageView> {
-    fn from(i: &Image) -> Self {
+impl<So> From<&Object<ImageSpec, So>> for Seen<ImageView> {
+    fn from(i: &Object<ImageSpec, So>) -> Self {
         let ImageSpec {
             source: ImageSource { url, checksum: _ },
             volume_type,
@@ -355,8 +355,8 @@ impl From<&Image> for Seen<ImageView> {
     }
 }
 
-impl From<&Network> for Seen<NetworkView> {
-    fn from(n: &Network) -> Self {
+impl<So> From<&Object<NetworkSpec, So>> for Seen<NetworkView> {
+    fn from(n: &Object<NetworkSpec, So>) -> Self {
         let (kind, cidr, provider_network) = match &n.spec {
             NetworkSpec::Private { cidr } => ("private", cidr.to_string(), String::new()),
             NetworkSpec::Provider { network } => ("provider", String::new(), network.to_string()),

@@ -3,10 +3,10 @@
 # AppArmor profiles, and the formula program (formulas/, #561). Needs systemd-repart, readelf (binutils)
 # and apparmor_parser (Debian's apparmor package).
 #
-#   sysext/build.sh --torngatd PATH [--formulas PATH] --version V --key KEY --cert CERT [--out DIR]
+#   sysext/build.sh --torngatd PATH --formulas PATH --version V --key KEY --cert CERT [--out DIR]
 #
-# Without --formulas the extension has neither the formula program nor its two units, and says so here: a
-# node with it runs as before.
+# Refused without the formula program: a controller with this extension would refuse every create and
+# change that a customer's custom limit is about.
 #
 # Output: DIR/torngat-platform_V.raw, an erofs image with dm-verity whose root hash is signed with
 # KEY. Hosts merge it only if CERT is in their /usr/lib/verity.d. Install it on a host as
@@ -14,7 +14,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=$here/../out
-formulas=
+formulas= # Not from the environment.
 while [ $# -gt 0 ]; do
   case $1 in
     --torngatd) bin=$2; shift 2 ;;
@@ -26,7 +26,8 @@ while [ $# -gt 0 ]; do
     *) echo "sysext/build.sh: unknown argument $1" >&2; exit 2 ;;
   esac
 done
-: "${bin:?--torngatd is required}" "${version:?--version is required}"
+: "${bin:?--torngatd is required}" "${formulas:?--formulas is required (formulas/README.md)}"
+: "${version:?--version is required}"
 : "${key:?--key is required}" "${cert:?--cert is required}"
 case $version in
   *[!A-Za-z0-9.~^+-]* | '') echo "sysext/build.sh: bad version $version" >&2; exit 2 ;;
@@ -36,19 +37,14 @@ tree=$(mktemp -d)
 trap 'rm -rf "$tree"' EXIT
 cp -a "$here/tree/." "$tree/"
 install -D -s -m 0755 "$bin" "$tree/usr/bin/torngatd"
-if [ -n "$formulas" ]; then
-  # Static, or it is not the program that scripts/formulas-check.sh checks.
-  headers=$(LC_ALL=C readelf -lW "$formulas") && ! grep -qE 'INTERP|DYNAMIC' <<<"$headers" ||
-    { echo "sysext/build.sh: $formulas is not a static program" >&2; exit 1; }
-  install -D -m 0755 "$formulas" "$tree/usr/bin/torngat-formulas"
-  # The licences of what it is built from go with it. Go's own library has that of golang.org/x/exp.
-  mkdir -p "$tree/usr/share/doc/torngat-formulas"
-  (cd "$here/../../formulas/vendor" && find . -type f \( -name LICENSE -o -name NOTICE -o -name PATENTS \) \
-    -exec cp --parents -t "$tree/usr/share/doc/torngat-formulas" {} +)
-else
-  rm "$tree"/usr/lib/systemd/system/torngat-formulas{,-conditions}.service
-  echo "sysext/build.sh: WITHOUT the formula program (no --formulas): no custom limit and no condition can be checked on a node with this extension" >&2
-fi
+# Static, or it is not the program that scripts/formulas-check.sh checks.
+headers=$(LC_ALL=C readelf -lW "$formulas") && ! grep -qE 'INTERP|DYNAMIC' <<<"$headers" ||
+  { echo "sysext/build.sh: $formulas is not a static program" >&2; exit 1; }
+install -D -m 0755 "$formulas" "$tree/usr/bin/torngat-formulas"
+# The licences of what it is built from go with it. Go's own library has that of golang.org/x/exp.
+mkdir -p "$tree/usr/share/doc/torngat-formulas"
+(cd "$here/../../formulas/vendor" && find . -type f \( -name LICENSE -o -name NOTICE -o -name PATENTS \) \
+  -exec cp --parents -t "$tree/usr/share/doc/torngat-formulas" {} +)
 mkdir -p "$tree/usr/lib/extension-release.d"
 # Built against Debian 13's libraries: only merge on a Debian 13 host.
 cat > "$tree/usr/lib/extension-release.d/extension-release.torngat-platform" <<EOR

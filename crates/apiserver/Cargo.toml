@@ -19,6 +19,10 @@ describe = ["dep:schemars", "torngat-api/schema"]
 name = "describe"
 required-features = ["describe"]
 
+[[example]]
+name = "limits"
+required-features = ["test-util"]
+
 [dependencies]
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "matched-path", "query", "tokio", "ws"] }
 base64 = "0.23"

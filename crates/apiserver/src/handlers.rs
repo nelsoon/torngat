@@ -267,7 +267,7 @@ pub(crate) async fn create(
             let claim = request.as_ref().map(|(r, asked)| r.claim(asked));
             let claim = claim.transpose()?;
             let (object, operation) = (object.clone(), Some(operation.clone()));
-            match create_in(st, within, object, operation, claim, &obj.spec).await? {
+            match create_in(st, within, object, operation, claim, &obj).await? {
                 Ok(_) => {
                     uid.used();
                     return Ok(op.clone());
@@ -518,7 +518,7 @@ async fn update_then(
     let by = by.changing()?;
     let check =
         async |old: Instance, new: InstanceSpec| Ok(old.spec.validate_update(&old.status, &new)?);
-    let write = async |change: Change<InstanceSpec>| {
+    let write = async |change: Change<Instance>| {
         between().await;
         put_held(st, &by, scope, change).await
     };

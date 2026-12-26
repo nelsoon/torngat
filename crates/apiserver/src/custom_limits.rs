@@ -1,9 +1,9 @@
 //! An organization's custom limits (#561): their routes and their writes.
 //!
 //! In the keyspace `iam`, `orgs/<org>/customlimits`: all of them in one record
-//! ([`CustomLimitsRecord`]), so that a request will be checked against all as they were at one
-//! moment. As for the fixed limits ([`crate::constraints`]), a change of them moves nothing that
-//! says who may do what: what goes by them will be written on the condition that they are as read.
+//! ([`CustomLimitsRecord`]), so that a request is judged by all as they were at one moment
+//! ([`judge`]). As for the fixed limits ([`crate::constraints`]), a change of them moves nothing that
+//! says who may do what: what goes by them is written on the condition that they are as read.
 //!
 //! A formula is stored only once the formula program has checked it ([`checked`]): without its
 //! answer nothing is stored. It is asked before the write, never within its retries. Its words are
@@ -43,6 +43,10 @@ use crate::revision::{check_etag, etag};
 use crate::tag_bindings::as_read;
 use crate::tenancy::{Body, Resolved, log_change, transact_within};
 use crate::{ApiError, AppState};
+
+mod judge;
+
+pub(crate) use judge::judged;
 
 impl From<CustomLimitError> for ApiError {
     fn from(e: CustomLimitError) -> Self {

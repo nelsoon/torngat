@@ -14,7 +14,7 @@
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use torngat_api::Scope;
+use torngat_api::{Object, Scope};
 use torngat_iam::Principal;
 use torngat_seam::NewUid;
 use torngat_store::{Condition, Key, Operation as Write, StoreError};
@@ -102,34 +102,34 @@ fn no_uid(e: StoreError) -> ApiError {
 
 /// Makes `object` (its key and value) in the project `within`, with its `operation` and the
 /// `claim` of its request id ([`RequestId::claim`]), in one transaction, on the volume type that
-/// `spec`, its spec, names and the limits it goes by. The revision it was made at. Every create in a
+/// `new`, the object itself, names and the limits it goes by. The revision it was made at. Every create in a
 /// project goes through here.
-pub(crate) async fn create_in(
+pub(crate) async fn create_in<S: Asks, So>(
     st: &AppState,
     within: &Resolved,
     object: (Key, Vec<u8>),
     operation: Option<Write>,
     claim: Option<Claim<'_>>,
-    spec: &impl Asks,
+    new: &Object<S, So>,
 ) -> Result<Result<u64, NotMade>, ApiError> {
     let write = |conditions, writes| transact_within(within, conditions, writes);
-    let asked = (&within.of, spec);
+    let asked = (&within.of, new);
     make(st, object, operation, claim, asked, write).await
 }
 
-/// Makes `object`, of the spec and in the scope `asked`, as [`create_in`] does, by `write`, which
+/// Makes `object`, which is the one in the scope `asked`, as [`create_in`] does, by `write`, which
 /// writes all of it in one transaction and answers what the store answered. The volume type it names
 /// and the limits it goes by are read here and are conditions of the write: a type that is not
 /// there, or is being deleted, and a limit it goes over refuse the create, unless its request id was
 /// used ([`NotMade::IdUsed`]). When only these records changed since, they are read and checked
 /// again, at most [`CAS_RETRIES`] times; a type made again under the name is then the one the object
 /// names, and nothing of the earlier one is kept.
-pub(crate) async fn make<F>(
+pub(crate) async fn make<S: Asks, So, F>(
     st: &AppState,
     object: (Key, Vec<u8>),
     operation: Option<Write>,
     claim: Option<Claim<'_>>,
-    (scope, spec): (&Scope, &impl Asks),
+    (scope, new): (&Scope, &Object<S, So>),
     write: impl Fn(Vec<Condition>, Vec<Write>) -> F,
 ) -> Result<Result<u64, NotMade>, ApiError>
 where
@@ -137,10 +137,10 @@ where
 {
     let read = async || {
         let mut read = Vec::new();
-        if let Some(t) = spec.volume_type() {
+        if let Some(t) = new.spec.volume_type() {
             read.push(type_as_read(st, t).await?);
         }
-        read.extend(held(st, scope, &spec.asks(None)).await?);
+        read.extend(held(st, scope, None, new).await?);
         Ok(read)
     };
     for failed in 0..CAS_RETRIES {
@@ -317,7 +317,7 @@ pub(crate) mod tests {
     use serde_json::json;
     use torngat_api::Name;
     use torngat_api::image::ImageSpec;
-    use torngat_api::network::NetworkSpec;
+    use torngat_api::network::{Network, NetworkSpec};
     use torngat_api::storage::VolumeSpec;
     use torngat_store::{MAX_CONDITIONS, MAX_OPERATIONS, Precondition, Prefix, Store};
 
@@ -328,9 +328,10 @@ pub(crate) mod tests {
     use crate::tenancy::resolve;
 
     /// What `parts` makes of the largest create, with an operation, a request id, a volume type and
-    /// limits (an instance's; their conditions are the third, #623, and the fourth, #561), leaves
-    /// two conditions and two writes of a transaction free, the seven at most of the proof of its
-    /// request counted (`crate::auth::proof` adds them): room for a quota.
+    /// limits (an instance's; their conditions are the third, #623, and the fourth and the fifth,
+    /// #561), leaves two conditions and two writes of a transaction free, the seven at most of the
+    /// proof of its request counted (`crate::auth::proof` adds them): room for a quota. A custom limit
+    /// that reads the project's tags goes by the organization's state key, which is one of the seven.
     #[test]
     fn the_largest_create_leaves_room_for_a_quota() {
         let key = |n: &str| Key::new("ops", [n]).unwrap();
@@ -339,14 +340,14 @@ pub(crate) mod tests {
             value: Vec::new(),
         };
         let claim = (Condition::Absent { key: key("c") }, put("c"));
-        let read = ["d", "e"].map(|k| Condition::Exists { key: key(k) });
+        let read = ["d", "e", "f"].map(|k| Condition::Exists { key: key(k) });
         let (conditions, writes) = parts(
             (key("a"), Vec::new()),
             Some(put("b")),
             Some(claim),
             read.into(),
         );
-        assert_eq!((conditions.len(), writes.len()), (4, 3));
+        assert_eq!((conditions.len(), writes.len()), (5, 3));
         assert!(conditions.len() + 7 + 2 <= MAX_CONDITIONS);
         assert!(writes.len() + 2 <= MAX_OPERATIONS);
     }
@@ -592,8 +593,10 @@ pub(crate) mod tests {
         let object = || (Key::new("iam", ["orgs", "x"]).unwrap(), Vec::new());
         let make = async |r: &RequestId, made: &str| {
             let claim = Some(r.claim(&json!({"made": made})).unwrap());
-            let cidr = torngat_api::network::Cidr::parse("10.0.0.0/24").unwrap();
-            let asks_nothing = NetworkSpec::Private { cidr };
+            let meta = json!({"name": "new", "scope": e.web, "uid": Uuid::now_v7()});
+            let spec = json!({"private": {"cidr": "10.0.0.0/24"}});
+            let new = json!({"metadata": meta, "spec": spec, "status": {}});
+            let asks_nothing: Network = serde_json::from_value(new).unwrap();
             create_in(&e.st, &within, object(), None, claim, &asks_nothing).await
         };
         for old in [

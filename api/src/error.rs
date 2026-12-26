@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::constraints::ConstraintViolated;
+use crate::custom_limit::ConstraintFailed;
 use crate::iam::PermissionDenied;
 
 /// `{"error": {...}}`.
@@ -50,6 +51,9 @@ pub enum Status {
     WouldLockOut,
     /// A `400`: the request goes over limits of its organization.
     ConstraintViolated,
+    /// A `400`: a custom limit of the organization has no answer for the request, which is refused for
+    /// it.
+    ConstraintFailed,
     /// One of a later version. Never sent.
     #[serde(other, skip_serializing)]
     #[cfg_attr(feature = "schema", schemars(skip))]
@@ -73,6 +77,7 @@ impl Status {
             Self::Internal => "INTERNAL",
             Self::WouldLockOut => "WOULD_LOCK_OUT",
             Self::ConstraintViolated => "CONSTRAINT_VIOLATED",
+            Self::ConstraintFailed => "CONSTRAINT_FAILED",
             Self::Other => "OTHER",
         }
     }
@@ -94,6 +99,8 @@ pub enum ErrorDetail {
     PermissionDenied(PermissionDenied),
     #[serde(rename = "api.torngat/ConstraintViolated")]
     ConstraintViolated(ConstraintViolated),
+    #[serde(rename = "api.torngat/ConstraintFailed")]
+    ConstraintFailed(ConstraintFailed),
     /// One of a later version. Never sent.
     #[serde(other, skip_serializing)]
     #[cfg_attr(feature = "schema", schemars(skip))]
@@ -172,6 +179,7 @@ mod tests {
             Internal,
             WouldLockOut,
             Status::ConstraintViolated,
+            Status::ConstraintFailed,
         ] {
             assert_eq!(serde_json::to_value(s).unwrap(), s.name());
         }

@@ -79,13 +79,13 @@
 # Making the images (one build per version, the same tree, the same keys; about 15 minutes each):
 #
 #   for v in 2026.1.0 2026.1.1 2026.1.2; do
-#     sudo image/build.sh --dev --keys KEYS --torngatd PATH --authorized-keys KEY.pub --version $v
+#     sudo image/build.sh --dev --keys KEYS --torngatd PATH --formulas PATH --authorized-keys KEY.pub --version $v
 #     mkdir -p BUNDLES/$v && sudo cp image/out/torngat_$v.efi image/out/torngat_$v.usr-x86-64*.raw \
 #       BUNDLES/$v/
 #   done
 #   # W again, signed with other keys (an empty directory: --dev makes development ones there):
-#   sudo image/build.sh --dev --keys OTHER-KEYS --torngatd PATH --authorized-keys KEY.pub \
-#     --version 2026.1.2   # then copy its files to BUNDLES/other-W
+#   sudo image/build.sh --dev --keys OTHER-KEYS --torngatd PATH --formulas PATH \
+#     --authorized-keys KEY.pub --version 2026.1.2   # then copy its files to BUNDLES/other-W
 #
 # Write torngat_R.raw (the first build) to the machine's disk and join it to the cluster: that is
 # the starting state, saved as a snapshot if the lab can (the scenarios change the disk).

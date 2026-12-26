@@ -89,11 +89,10 @@ torngat org constraints set acme --max-vcpus none
   changed, and sending the request again does not help. An
   `admin` of the organization sets all the limits again, with `--replace`.
 
-### Limits with a formula (being built)
+### Limits with a formula
 
-An `admin` of the organization can already store limits of its own, each with a formula in
-[CEL](https://cel.dev). **They hold nothing back yet**: no request is checked against them. Until a later release does so,
-rely on the limits above alone.
+An `admin` of the organization can add limits of its own, each with a formula in [CEL](https://cel.dev). They hold for
+everybody in all its projects, beside the limits above.
 
 ```
 POST /v1/orgs/acme/constraints/custom?custom_limit_id=prod-size
@@ -106,7 +105,11 @@ POST /v1/orgs/acme/constraints/custom?custom_limit_id=prod-size
 ```
 
 - `kind` is `instance`, `volume`, `image` or `network`, and `on` says when the limit counts: `create`, `update` or both. The
-  request will pass when the formula is true; else whoever sent it reads `message`.
+  request passes when the formula is true; else whoever sent it reads `message`.
+- **What exists stays as it is** when a limit is made. A change of it is checked by the limits on `update` that read a field
+  it changes: with the limit above, an instance of 16 vCPUs can get another label or less memory. A limit that reads nothing of the
+  object, only the project, is checked at every change. To make smaller what is over a limit, compare with `old`, as above.
+- A stop, a delete and a read are never checked. A start is a change of `power_state`.
 - A formula reads `resource`, the object as it would be stored (`name`, `labels`, `spec`), `old`, the same before an update,
   `project` (`name`, `tags`) and `request.method`. The fields in `spec` have the names they have in the API, and are always there:
   `0`, `false`, empty text or an empty list when they are not set, so `old.spec.vcpus` is `0` at a create. An image has
@@ -123,6 +126,17 @@ POST /v1/orgs/acme/constraints/custom?custom_limit_id=prod-size
   stays.
 - There is one `etag` for all the limits of the organization: a change of one makes the `etag` of the others old, and a request
   with an old one is refused (`409`). Leave it out when you change several at once.
+
+A create or a change of what a limit is on can be refused with:
+
+| Refused with | Why, and what to do |
+|---|---|
+| `400 CONSTRAINT_VIOLATED` | a formula is false. `error.details` lists every limit that the request is over, those above too; one of these is `custom/` and its name, with its `message`. Ask for something else, or ask an `admin` to change the limit |
+| `400 CONSTRAINT_FAILED` | a formula has no answer for this request: it reads a label or a tag that is not there, divides by zero, or takes too long. Sending it again does not help. `error.details` lists these limits: an `admin` corrects or deletes them |
+| `503` "a formula cannot be checked now" | nothing was made or changed. Send the request again |
+| `503` "the custom limits of orgs/acme cannot be read" | see the table below: nothing of these four kinds is made or changed until an `admin` deals with it |
+
+And saving a limit with:
 
 | Refused with | Why, and what to do |
 |---|---|
