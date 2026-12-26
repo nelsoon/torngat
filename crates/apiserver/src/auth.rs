@@ -2537,9 +2537,10 @@ mod tests {
         for n in 1..=MAX_REFUSALS {
             let now = t0 + REFUSAL_WINDOW * n;
             assert!(!admit(a, now).spent(&key(1), now));
-            admit(a, now).refused_unknown(key(1), now);
-            admit(a, now).refused_unknown(key(1), now);
-            assert_eq!(l.lock().of(a).map(|w| w.refused), Some(1));
+            for _ in 0..2 {
+                admit(a, now).refused_unknown(key(1), now);
+                assert_eq!(l.lock().of(a).map(|w| w.refused), Some(1));
+            }
         }
     }
 
