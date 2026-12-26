@@ -39,8 +39,8 @@ impl Permission {
             | Self::TenancyProjectsList
             | Self::TenancyProjectsGet
             | Self::TenancyFreezesList
-            | Self::IamProvidersList
-            | Self::IamProvidersGet
+            | Self::IamIdentityProvidersList
+            | Self::IamIdentityProvidersGet
             | Self::IamRoleBindingsList
             | Self::IamRoleBindingsGet
             | Self::IamPolicyGet
@@ -62,9 +62,9 @@ impl Permission {
             | Self::TenancyConstraintsUpdate
             | Self::TenancyProjectsCreate
             | Self::TenancyProjectsUpdate
-            | Self::IamProvidersCreate
-            | Self::IamProvidersUpdate
-            | Self::IamProvidersDelete
+            | Self::IamIdentityProvidersCreate
+            | Self::IamIdentityProvidersUpdate
+            | Self::IamIdentityProvidersDelete
             | Self::IamRoleBindingsCreate
             | Self::IamRoleBindingsDelete
             | Self::IamRolesCreate
@@ -213,11 +213,11 @@ tenancy.projects.delete: RefusedUnlessDeletes
 tenancy.constraints.get: Stays
 tenancy.constraints.update: Refused
 tenancy.freezes.list: Stays
-iam.providers.list: Stays
-iam.providers.create: Refused
-iam.providers.get: Stays
-iam.providers.update: Refused
-iam.providers.delete: Refused
+iam.identityProviders.list: Stays
+iam.identityProviders.create: Refused
+iam.identityProviders.get: Stays
+iam.identityProviders.update: Refused
+iam.identityProviders.delete: Refused
 iam.roleBindings.list: Stays
 iam.roleBindings.create: Refused
 iam.roleBindings.get: Stays

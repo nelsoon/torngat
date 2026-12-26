@@ -496,6 +496,20 @@ fn damaged() -> Vec<(Option<Vec<StoredDenyRule>>, Undecided)> {
     ]
 }
 
+/// A rule stored with an earlier name of a permission on an organization's identity providers
+/// (`iam.providers.*`) is one that cannot be read: it is not passed over, so what it kept from people
+/// is not let through. What such a rule does is in the test below.
+#[test]
+fn a_rule_with_an_earlier_name_of_the_providers_is_not_passed_over() {
+    for verb in ["list", "create", "get", "update", "delete"] {
+        let mut named = known();
+        named["spec"]["permissions"] = json!([format!("iam.providers.{verb}")]);
+        assert_eq!(read(&named), Err(DenyRuleDamage::Permission), "{verb}");
+        named["spec"]["permissions"] = json!([format!("iam.identityProviders.{verb}")]);
+        assert_eq!(read(&named), Ok(()), "{verb}");
+    }
+}
+
 /// I12: a rule that cannot be read, that names a permission not known here, or one too many, stops
 /// everyone of the organization, whomever and whatever it is about. The administrator's key still
 /// decides, so that the rule can be deleted. Whoever does not belong there is refused as ever, and a

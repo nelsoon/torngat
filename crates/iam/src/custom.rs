@@ -26,8 +26,15 @@ pub(crate) type Implies = &'static [(Permission, &'static [Permission])];
 pub(crate) const IMPLIES: Implies = &[];
 
 /// The names of permissions there were. None is ever used again: a role stored with one loses that
-/// permission and nothing else.
-pub(crate) const RETIRED: &[&str] = &[];
+/// permission and nothing else. (A stored deny rule with one cannot be read: `deny.rs`.)
+pub(crate) const RETIRED: &[&str] = &[
+    // `iam.identityProviders.*` since (#557).
+    "iam.providers.list",
+    "iam.providers.create",
+    "iam.providers.get",
+    "iam.providers.update",
+    "iam.providers.delete",
+];
 
 /// Adds what `permissions` imply.
 pub(crate) fn imply(permissions: &mut BTreeSet<Permission>, implies: Implies) {
@@ -266,7 +273,8 @@ fn decode_with<'a>(
     read
 }
 
-/// What tables of splits and of retired names do, with some of a test: the real ones are empty.
+/// What tables of splits and of retired names do, with some of a test: the real table of splits is
+/// empty.
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

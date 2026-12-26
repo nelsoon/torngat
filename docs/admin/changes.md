@@ -93,24 +93,21 @@ What else changes:
 - To go back to the previous version, move the two options back to `torngat-controller-serve.service`. Uploads that are not
   `ready` are lost again.
 
-## People and service accounts can use the customers' API
+## The permissions on identity providers have other names (breaking)
 
-- People of an organization can [sign in](../user/sign-in.md) with their own account, once you have recorded their
-  [identity provider](identity-providers.md) and given somebody a [role](cli.md#roles-and-access). A program can use the
-  key of a service account on its connection, as an administrator does with theirs. Each may do what the roles given to
-  them allow.
-- **Roles, service accounts and keys that were recorded before count from this version on.** Before you update, look at
-  what is there, and remove what you do not know:
-  - the roles: `torngat access list --org ORG` for each organization, and `torngat access list --project ORG/PROJECT` for
-    each project of it;
-  - the service accounts: `torngat api GET /v1/orgs/ORG/serviceAccounts`, and the keys of each:
-    `torngat api GET /v1/orgs/ORG/serviceAccounts/ACCOUNT/keys`.
-- **Only on the customers' address for the network, port 8443.** On `127.0.0.1:8080`, and for the operators' API, an
-  administrator's key is still the only way in.
-- **The controllers must reach the identity providers**, at port 443 of public addresses, and resolve their names: a
-  controller fetches a provider's signing keys itself. Where it cannot, a sign-in is answered `503`. A firewall in front of
-  the controllers must let that out; nothing new comes in.
-- Update every controller before you tell people: one of an earlier release refuses a sign-in with `401`.
+`iam.providers.list`, `get`, `create`, `update` and `delete` are now `iam.identityProviders.list`, `get`, `create`,
+`update` and `delete`, as the path says. An earlier name is refused in a request, and nothing that is stored is changed.
+
+- **Before the update, look for deny rules with an earlier name**, in every organization: `torngat deny-rule list --org ORG`,
+  then `torngat deny-rule show ORG/NAME`. After the update such a rule cannot be read, and **nobody in that organization can
+  do anything until it is deleted** (`503`, `DENY_RULES_UNREADABLE`), but list and delete rules. To keep what it says without a
+  gap: before the update, make a second rule with `--changes` in place of the name (it keeps more from people), delete the first,
+  and make the rule with the new name after all controllers are updated. A rule that has only `--changes` is not affected.
+- **An organization's own role with an earlier name** goes on without that permission: only `iam.providers.list` and
+  `iam.providers.get` could be in one. The role no longer shows it. After the update, add the new name to it:
+  `torngat role update ORG/ROLE --add iam.identityProviders.list,iam.identityProviders.get`.
+- The predefined roles hold the new names, so nothing changes for who has them.
+- In the API's description the `operationId` of these calls has the new name too. A client made from it is made again.
 
 ## The operators' API has its own port, name and certificate (breaking)
 

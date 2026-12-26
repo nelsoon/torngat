@@ -3402,12 +3402,12 @@ mod tests {
                 (
                     Method::POST,
                     "/v1/orgs/a/identityProviders/p:disable".into(),
-                    "iam.providers.update orgs/a",
+                    "iam.identityProviders.update orgs/a",
                 ),
                 (
                     Method::POST,
                     "/v1/orgs/a/identityProviders/p:enable".into(),
-                    "iam.providers.update orgs/a",
+                    "iam.identityProviders.update orgs/a",
                 ),
                 (Method::GET, "/v1/version".into(), ""),
                 (Method::GET, "/v1/nothing".into(), ""),

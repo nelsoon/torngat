@@ -6939,7 +6939,7 @@
     },
     "/v1/orgs/{org}/identityProviders": {
       "get": {
-        "operationId": "iam.providers.list",
+        "operationId": "iam.identityProviders.list",
         "parameters": [
           {
             "description": "The organization's name.",
@@ -7046,11 +7046,11 @@
           }
         ],
         "x-torngat-paged": true,
-        "x-torngat-permission": "iam.providers.list",
+        "x-torngat-permission": "iam.identityProviders.list",
         "x-torngat-scope": "organization"
       },
       "post": {
-        "operationId": "iam.providers.create",
+        "operationId": "iam.identityProviders.create",
         "parameters": [
           {
             "description": "The organization's name.",
@@ -7152,13 +7152,13 @@
             "session": []
           }
         ],
-        "x-torngat-permission": "iam.providers.create",
+        "x-torngat-permission": "iam.identityProviders.create",
         "x-torngat-scope": "organization"
       }
     },
     "/v1/orgs/{org}/identityProviders/{provider}": {
       "delete": {
-        "operationId": "iam.providers.delete",
+        "operationId": "iam.identityProviders.delete",
         "parameters": [
           {
             "description": "The organization's name.",
@@ -7244,11 +7244,11 @@
             "session": []
           }
         ],
-        "x-torngat-permission": "iam.providers.delete",
+        "x-torngat-permission": "iam.identityProviders.delete",
         "x-torngat-scope": "organization"
       },
       "get": {
-        "operationId": "iam.providers.get",
+        "operationId": "iam.identityProviders.get",
         "parameters": [
           {
             "description": "The organization's name.",
@@ -7343,11 +7343,11 @@
             "session": []
           }
         ],
-        "x-torngat-permission": "iam.providers.get",
+        "x-torngat-permission": "iam.identityProviders.get",
         "x-torngat-scope": "organization"
       },
       "patch": {
-        "operationId": "iam.providers.update",
+        "operationId": "iam.identityProviders.update",
         "parameters": [
           {
             "description": "The organization's name.",
@@ -7474,13 +7474,13 @@
             "session": []
           }
         ],
-        "x-torngat-permission": "iam.providers.update",
+        "x-torngat-permission": "iam.identityProviders.update",
         "x-torngat-scope": "organization"
       }
     },
     "/v1/orgs/{org}/identityProviders/{provider}:disable": {
       "post": {
-        "operationId": "iam.providers.disable",
+        "operationId": "iam.identityProviders.disable",
         "parameters": [
           {
             "description": "The organization's name.",
@@ -7567,13 +7567,13 @@
             "session": []
           }
         ],
-        "x-torngat-permission": "iam.providers.update",
+        "x-torngat-permission": "iam.identityProviders.update",
         "x-torngat-scope": "organization"
       }
     },
     "/v1/orgs/{org}/identityProviders/{provider}:enable": {
       "post": {
-        "operationId": "iam.providers.enable",
+        "operationId": "iam.identityProviders.enable",
         "parameters": [
           {
             "description": "The organization's name.",
@@ -7660,7 +7660,7 @@
             "session": []
           }
         ],
-        "x-torngat-permission": "iam.providers.update",
+        "x-torngat-permission": "iam.identityProviders.update",
         "x-torngat-scope": "organization"
       }
     },

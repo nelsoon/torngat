@@ -232,8 +232,8 @@ fn predefined_roles() -> [Role; 6] {
     ];
     // Who can sign in, and who may do what, for an auditor too.
     let auditor_adds = [
-        P::IamProvidersList,
-        P::IamProvidersGet,
+        P::IamIdentityProvidersList,
+        P::IamIdentityProvidersGet,
         P::IamRoleBindingsList,
         P::IamRoleBindingsGet,
         P::IamPolicyGet,
@@ -247,9 +247,9 @@ fn predefined_roles() -> [Role; 6] {
         P::TenancyProjectsUpdate,
         P::TenancyProjectsDelete,
         P::TenancyConstraintsUpdate,
-        P::IamProvidersCreate,
-        P::IamProvidersUpdate,
-        P::IamProvidersDelete,
+        P::IamIdentityProvidersCreate,
+        P::IamIdentityProvidersUpdate,
+        P::IamIdentityProvidersDelete,
         P::IamRoleBindingsCreate,
         P::IamRoleBindingsDelete,
         P::IamRolesCreate,
