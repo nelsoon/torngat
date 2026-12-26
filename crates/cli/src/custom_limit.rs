@@ -1,0 +1,221 @@
+//! `torngat custom-limit`: an organization's own limits, each with a formula, on what is made and
+//! changed in all its projects.
+//!
+//! A limit is always named with its organization, `ORG/LIMIT`. The API checks the formula; here is
+//! only what can be said without reading it as CEL.
+
+use std::path::{Path, PathBuf};
+
+use clap::{ArgGroup, Args, Subcommand};
+use serde::de::{DeserializeOwned, IntoDeserializer, value::StrDeserializer};
+use serde_json::json;
+use torngat_api::Name;
+use torngat_api::custom_limit::{
+    CreateCustomLimitRequest, LimitedKind, LimitedMethod, UpdateCustomLimitRequest,
+};
+
+use crate::Cli;
+use crate::common::{answer, org_and_project, parse, parse_name, patch, print_json, show_list};
+use crate::http::Client;
+use crate::input::{holds_private_key, path_arg};
+use crate::members::confirm;
+use crate::output::{self, FileArg};
+
+/// `ORG/LIMIT`.
+#[derive(Debug, Clone)]
+pub(crate) struct LimitName {
+    org: Name,
+    limit: Name,
+}
+
+fn parse_limit(s: &str) -> Result<LimitName, &'static str> {
+    // Two names, as ORG/PROJECT is.
+    let (org, limit) = org_and_project(s).ok_or("ORG/LIMIT, with valid names")?;
+    Ok(LimitName { org, limit })
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct One {
+    /// ORG/LIMIT
+    #[arg(value_parser = parse_limit)]
+    name: LimitName,
+}
+
+impl One {
+    fn path(&self) -> String {
+        format!("{}/{}", collection(&self.name.org), self.name.limit)
+    }
+}
+
+fn collection(org: &Name) -> String {
+    format!("/v1/orgs/{org}/constraints/custom")
+}
+
+/// A word of the API.
+fn word<T: DeserializeOwned>(s: &str) -> Option<T> {
+    let of: StrDeserializer<'_, serde::de::value::Error> = s.into_deserializer();
+    T::deserialize(of).ok()
+}
+
+fn parse_kind(s: &str) -> Result<LimitedKind, &'static str> {
+    word(s).ok_or("instance, volume, image or network")
+}
+
+fn parse_method(s: &str) -> Result<LimitedMethod, &'static str> {
+    word(s).ok_or("create or update")
+}
+
+/// The formula, given in one of two ways.
+#[derive(Args, Debug)]
+pub(crate) struct Formula {
+    /// The formula, in CEL: a request passes when it is true. In quotes, as 'resource.spec.vcpus <= 8'
+    #[arg(long, value_name = "FORMULA", conflicts_with = "expression_file")]
+    expression: Option<String>,
+    /// A file with the formula. Blank space before and after it is not sent
+    #[arg(long, value_name = "FILE", value_parser = path_arg())]
+    expression_file: Option<PathBuf>,
+}
+
+impl Formula {
+    fn text(&self) -> Result<Option<String>, String> {
+        match &self.expression_file {
+            Some(file) => read(file).map(Some),
+            None => Ok(self.expression.clone()),
+        }
+    }
+}
+
+fn read(path: &Path) -> Result<String, String> {
+    let file = FileArg::given(path.to_path_buf(), "--expression-file");
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {file}: {e}"))?;
+    // Everybody of the organization reads a formula.
+    if holds_private_key(text.as_bytes()) {
+        return Err(format!("{file} holds a private key: nothing was sent"));
+    }
+    Ok(text.trim().to_owned())
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum CustomLimitCmd {
+    /// The limits with a formula of an organization
+    List {
+        #[arg(long, value_parser = parse_name)]
+        org: Name,
+    },
+    #[command(visible_alias = "show")]
+    Get(One),
+    /// Make a limit, in all the projects of the organization. It counts from the next request on, for
+    /// `admin` too; what exists stays as it is. At most 8 on one kind
+    #[command(group = ArgGroup::new("formula").required(true).args(["expression", "expression_file"]))]
+    Create {
+        #[command(flatten)]
+        one: One,
+        /// What it is on: instance, volume, image or network
+        #[arg(long, value_parser = parse_kind)]
+        kind: LimitedKind,
+        /// When it counts: create, update or both, with a comma
+        #[arg(long, value_delimiter = ',', value_parser = parse_method, default_value = "create,update")]
+        on: Vec<LimitedMethod>,
+        #[command(flatten)]
+        formula: Formula,
+        /// What the person whose request is refused reads
+        #[arg(long)]
+        message: String,
+    },
+    /// Change what is given of a limit, in one step: there is no moment without it. Its kind stays
+    #[command(group = ArgGroup::new("change").required(true).multiple(true)
+        .args(["on", "expression", "expression_file", "message"]))]
+    Update {
+        #[command(flatten)]
+        one: One,
+        /// When it counts from now on: create, update or both, with a comma
+        #[arg(long, value_delimiter = ',', value_parser = parse_method)]
+        on: Option<Vec<LimitedMethod>>,
+        #[command(flatten)]
+        formula: Formula,
+        /// What the person whose request is refused reads
+        #[arg(long)]
+        message: Option<String>,
+    },
+    /// Delete a limit: what it refused can be made again from the next request on
+    Delete(One),
+    /// Delete all the limits with a formula of an organization, only when they cannot be read. After an
+    /// update of the platform ask its operator first: they may be read again later. Asks you to type
+    /// the organization's name
+    DeleteAll {
+        #[arg(value_parser = parse_name)]
+        org: Name,
+        /// Confirm without a terminal: the organization's name again
+        #[arg(long, value_parser = parse_name)]
+        confirm: Option<Name>,
+    },
+}
+
+pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &CustomLimitCmd) -> Result<(), String> {
+    if cli.project_typed {
+        return Err(
+            "a limit with a formula is for all the projects of its organization: --project is not \
+             for it, and nothing was done. A formula can read project.name"
+                .into(),
+        );
+    }
+    match cmd {
+        CustomLimitCmd::List { org } => {
+            return show_list(c, cli, &collection(org), &output::CUSTOM_LIMITS).await;
+        }
+        CustomLimitCmd::Get(one) => {
+            print_json(&parse(&c.request("GET", &one.path(), None).await?)?);
+        }
+        CustomLimitCmd::Create {
+            one,
+            kind,
+            on,
+            formula,
+            message,
+        } => {
+            let LimitName { org, limit } = &one.name;
+            let asked = CreateCustomLimitRequest {
+                kind: *kind,
+                on: on.iter().copied().collect(),
+                expression: formula.text()?.unwrap_or_default(),
+                message: message.clone(),
+            };
+            let body = json!(asked).to_string().into_bytes();
+            let checked = asked.named(limit.clone()).validate();
+            checked.map_err(|e| e.to_string())?;
+            let path = format!("{}?custom_limit_id={limit}", collection(org));
+            answer(&c.request("POST", &path, Some(body)).await?);
+            eprintln!("to take it back: torngat custom-limit delete {org}/{limit}");
+        }
+        CustomLimitCmd::Update {
+            one,
+            on,
+            formula,
+            message,
+        } => {
+            let asked = UpdateCustomLimitRequest {
+                on: on.as_ref().map(|on| on.iter().copied().collect()),
+                expression: formula.text()?,
+                message: message.clone(),
+                etag: None,
+            };
+            asked.validate().map_err(|e| e.to_string())?;
+            patch(c, &one.path(), &json!(asked)).await?;
+        }
+        CustomLimitCmd::Delete(one) => {
+            answer(&c.request("DELETE", &one.path(), None).await?);
+        }
+        CustomLimitCmd::DeleteAll {
+            org,
+            confirm: confirmed,
+        } => {
+            eprintln!(
+                "Deleting all the limits with a formula of {org} cannot be undone: nothing is held \
+                 to them any more."
+            );
+            confirm(("organization", org), confirmed.as_ref())?;
+            answer(&c.request("DELETE", &collection(org), None).await?);
+        }
+    }
+    Ok(())
+}

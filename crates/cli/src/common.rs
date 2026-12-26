@@ -269,7 +269,7 @@ pub(crate) fn answer(body: &[u8]) {
 
 /// Sends a change of the object at `path`, and prints the answer. `change` holds only what changes:
 /// the server keeps the rest as it is.
-async fn patch(c: &Client, path: &str, change: &Value) -> Result<Vec<u8>, ApiError> {
+pub(crate) async fn patch(c: &Client, path: &str, change: &Value) -> Result<Vec<u8>, ApiError> {
     let body = change.to_string().into_bytes();
     let out = c.request("PATCH", path, Some(body)).await?;
     answer(&out);

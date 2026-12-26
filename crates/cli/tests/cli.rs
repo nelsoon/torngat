@@ -1695,6 +1695,186 @@ async fn deny_rules_are_made_listed_and_deleted() {
     e.store.shutdown().await.unwrap();
 }
 
+/// #561: limits with a formula are made, listed, changed and deleted, with the formula from the
+/// command line or a file; a request that one refuses, or that has no answer, says which and how to
+/// see it; and when they cannot be read, that nothing was made and how all are deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn custom_limits_are_made_changed_and_deleted() {
+    let e = Env::new().await;
+    // The stand-in knows no CEL: a formula is false, has no answer or is true by a word in it.
+    let program = testing::FormulaProgram::start(e.dir.path().join("formulas"), |asked| {
+        if asked["op"] == "check" {
+            return testing::FormulaProgram::takes_all(asked);
+        }
+        let said = asked["formulas"].as_array().unwrap().iter();
+        let said = said.map(|f| match f.as_str().unwrap() {
+            f if f.contains("vcpus") => json!({"value": false}),
+            f if f.contains("labels") => json!({"failed": "missing_key"}),
+            _ => json!({"value": true}),
+        });
+        Some(said.collect())
+    });
+    let mut state = testing::state(&e.store, e.dir.path());
+    state.formulas = program.formulas();
+    let (chain, key) = (e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes());
+    let api = serve_api(state, Listener::Loopback, chain, key).await;
+    let run = async |args: &[&str]| e.exec(args, "key", &api).await;
+    let ok = async |args: &[&str]| {
+        let o = run(args).await;
+        assert_eq!(o.code, 0, "{args:?}: {}", o.stderr);
+        o
+    };
+    let refused = async |args: &[&str], code: i32, why: &str| {
+        let o = run(args).await;
+        assert_eq!(o.code, code, "{args:?}: {}", o.stderr);
+        assert!(o.stderr.contains(why), "{args:?}: {}", o.stderr);
+        o.stderr
+    };
+    let limit = |rest: &[&'static str]| [&["custom-limit"], rest].concat();
+    ok(&["org", "create", "acme"]).await;
+    ok(&["project", "create", "acme/web"]).await;
+
+    let small = "resource.spec.vcpus <= 8";
+    let made = limit(&[
+        "create",
+        "acme/size",
+        "--kind",
+        "instance",
+        "--expression",
+        small,
+        "--message",
+        "At most 8 vCPUs.",
+    ]);
+    let o = ok(&made).await;
+    let take_back = "to take it back: torngat custom-limit delete acme/size\n";
+    assert_eq!(o.stderr, take_back);
+    let shown = o.json();
+    assert_eq!(shown["on"], json!(["create", "update"]), "both by default");
+    assert_eq!(shown["expression"], small);
+    assert_eq!(ok(&limit(&["show", "acme/size"])).await.json(), shown);
+    refused(&made, 1, "ALREADY_EXISTS").await;
+
+    // From a file, without the space around it, and on several lines.
+    let file = e.dir.path().join("team.cel");
+    std::fs::write(&file, "\nresource.labels['team']\n  != ''\n\n").unwrap();
+    let from_file = ["--expression-file", "team.cel", "--message", "A team."];
+    let team = limit(&["create", "acme/team", "--kind=volume", "--on=create"]);
+    let team = ok(&[&team[..], &from_file].concat()).await.json();
+    assert_eq!(team["expression"], "resource.labels['team']\n  != ''");
+    assert_eq!(team["on"], json!(["create"]));
+    let listed = ok(&limit(&["list", "--org", "acme"])).await.stdout;
+    let rows = listed.lines();
+    let rows: Vec<_> = rows
+        .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            "NAME KIND ON FORMULA MESSAGE",
+            "size instance create,update resource.spec.vcpus <= 8 At most 8 vCPUs.",
+            "team volume create resource.labels['team'] != '' A team.",
+        ]
+    );
+
+    // Refused: with the message, the limit's name and the command that shows it.
+    let vm = "--project acme/web instance create vm --vcpus 9 --memory-mib 64";
+    let vm: Vec<_> = vm.split(' ').collect();
+    let said = refused(&vm, 1, "CONSTRAINT_VIOLATED: At most 8 vCPUs.").await;
+    let see = "torngat custom-limit show acme/size\n";
+    assert!(said.contains(see), "{said}");
+    let label = "resource.labels['team'] == 'a'";
+    let change = limit(&["update", "acme/size", "--expression", label]);
+    let changed = ok(&change).await.json();
+    assert_eq!(changed["expression"], label);
+    for kept in ["on", "message", "kind", "create_time"] {
+        assert_eq!(changed[kept], shown[kept], "{kept}");
+    }
+    let said = refused(&vm, 1, "CONSTRAINT_FAILED: custom/size of orgs/acme").await;
+    assert!(said.contains(see), "{said}");
+    assert!(said.contains("again does not help"), "{said}");
+    assert!(!said.contains("may have been made"), "{said}");
+    let change = limit(&["update", "acme/size", "--on=update", "--message=No."]);
+    let changed = ok(&change).await.json();
+    assert_eq!(
+        (&changed["on"], &changed["message"], &changed["expression"]),
+        (&json!(["update"]), &json!("No."), &json!(label))
+    );
+    ok(&vm).await;
+
+    // Not sent.
+    let asked = program.asked().len();
+    let key_file = std::fs::read_to_string(e.dir.path().join("key")).unwrap();
+    std::fs::write(e.dir.path().join("pasted"), key_file).unwrap();
+    let new = |rest: &[&'static str]| {
+        let new = ["create", "acme/x", "--kind=volume", "--message=x"];
+        limit(&[&new[..], rest].concat())
+    };
+    for (args, code, why) in [
+        (new(&[]), 2, "--expression"),
+        (
+            new(&["--expression=true", "--expression-file=team.cel"]),
+            2,
+            "cannot be used with",
+        ),
+        (
+            new(&["--expression=true", "--on=delete"]),
+            2,
+            "create or update",
+        ),
+        (
+            new(&["--expression=a = b"]),
+            1,
+            "character that is not allowed",
+        ),
+        (new(&["--expression="]), 1, "between 1 and 1024 bytes"),
+        (
+            new(&["--expression-file=none"]),
+            1,
+            "cannot read the file given to --expression-file",
+        ),
+        (new(&["--expression-file=pasted"]), 1, "holds a private key"),
+        (limit(&["update", "acme/size"]), 2, "--expression"),
+        (limit(&["delete", "size"]), 2, "ORG/LIMIT"),
+        (limit(&["list"]), 2, "--org"),
+        (
+            limit(&["list", "--org=acme", "--project=acme/web"]),
+            1,
+            "for all the projects",
+        ),
+        (limit(&["delete-all", "acme"]), 1, "--confirm acme"),
+    ] {
+        refused(&args, code, why).await;
+    }
+    assert_eq!(program.asked().len(), asked);
+    let all = limit(&["delete-all", "acme", "--confirm", "acme"]);
+    refused(&all, 1, "delete each by its name").await;
+
+    // Without the program: nothing is stored, and a delete goes on.
+    drop(program);
+    let said = refused(&new(&["--expression=true"]), 1, "cannot be checked now").await;
+    assert!(!said.contains("may have been made"), "{said}");
+    let gone = ok(&limit(&["delete", "acme/team"])).await;
+    assert_eq!(gone.json(), json!({}));
+    refused(&limit(&["show", "acme/team"]), 1, "NOT_FOUND").await;
+
+    // They cannot be read: nothing was made, and it is not said that it may have been.
+    let at = Key::new("iam", ["orgs", "acme", "customlimits"]).unwrap();
+    let damaged = e.store.put(at, b"{}".to_vec(), Precondition::None);
+    damaged.await.unwrap();
+    let mut other = vm.clone();
+    other[4] = "vm2";
+    for args in [other, limit(&["list", "--org", "acme"])] {
+        let said = refused(&args, 1, "the custom limits of orgs/acme cannot be read").await;
+        assert!(said.contains("torngat custom-limit delete-all"), "{said}");
+        assert!(said.contains("operator"), "{said}");
+        assert!(!said.contains("may have been made"), "{said}");
+    }
+    assert_eq!(ok(&all).await.json(), json!({}));
+    let none = ok(&limit(&["list", "--org=acme", "-o", "json"])).await;
+    assert_eq!(none.json(), json!([]));
+    e.store.shutdown().await.unwrap();
+}
+
 /// Tag keys are made with their values, attached to an organization and a project, listed and taken
 /// off. All the tags of a place go only once that is confirmed, and what is wrong on the command line
 /// is not sent.
@@ -4573,7 +4753,11 @@ async fn pasted_key_text_is_never_printed() {
     // write last (a file named after a line is made there: the stated gap). `@` is the text; an
     // empty argument list stands for `node list` with the text in TORNGAT_KEY_FILE, and a first
     // element `TORNGAT_…=@` for the rest with the text in that variable.
-    let reads: [(&[&str], &str); 8] = [
+    let reads: [(&[&str], &str); 9] = [
+        (
+            &["custom-limit", "update", "acme/x", "--expression-file=@"],
+            "--expression-file",
+        ),
         (&["--key-file=@", "node", "list"], "--key-file"),
         (&[], "--key-file"),
         (&["admin-key", "fingerprint", "--key-file=@"], "--key-file"),
@@ -4834,6 +5018,10 @@ async fn key_armour_is_refused_in_every_free_text_input() {
             "--for=all",
             "--permission=@",
         ],
+        vec!["custom-limit", "update", "acme/x", "--expression=@"],
+        vec!["custom-limit", "update", "acme/x", "--message=@"],
+        vec!["custom-limit", "update", "acme/x", "--expression-file=@"],
+        vec!["custom-limit", "delete", "@"],
         vec!["tag", "key", "create", "acme/env", "--description=@"],
         vec!["tag", "value", "create", "acme/env", "@"],
         vec!["tag", "attach", "@", "--org=acme"],
