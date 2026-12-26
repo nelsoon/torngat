@@ -145,8 +145,8 @@ jobs:
   risk-gate:
     # Fails while no risk:* label is set (unless the owner approved), and while the change counts as
     # High until the owner adds risk-high-approved. High is the label risk:high or a fixed path rule
-    # on the diff: keys, PKI, attestation, sign-in (oidc), IAM, outside fetches, the API and protocol
-    # contracts, the harness, CLAUDE.md and
+    # on the diff: keys, PKI, attestation, sign-in (oidc), local accounts, IAM, outside fetches,
+    # the API and protocol contracts, the harness, CLAUDE.md and
     # docs/SECURITY-NOTES.md. The risk:* label is set by the claude-review job or by the owner.
     needs: approvals-reset
     if: ${{ !cancelled() }}
@@ -210,7 +210,7 @@ jobs:
           base=$(git merge-base "origin/$BASE" HEAD)
           # -z and quotepath off: a name with non-ASCII bytes is listed as it is, not quoted.
           paths=$(git -c core.quotepath=off diff -z --no-renames --name-only "$base" HEAD |
-            grep -zE '^(crates/(keys|pki|attest|proto|oidc|iam|fetch|formula-client)/|formulas/|api/|proto/|\.github/|\.claude/|\.config/|CLAUDE\.md$|docs/SECURITY-NOTES\.md$)' |
+            grep -zE '^(crates/(keys|pki|attest|proto|oidc|iam|fetch|accounts|formula-client)/|formulas/|api/|proto/|\.github/|\.claude/|\.config/|CLAUDE\.md$|docs/SECURITY-NOTES\.md$)' |
             tr '\0' '\n' || true)
           high=0
           if grep -Fxq risk:high <<<"$labels"; then high=1; fi

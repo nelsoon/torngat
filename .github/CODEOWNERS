@@ -16,6 +16,7 @@
 /crates/oidc/           @nelsoon
 /crates/iam/            @nelsoon
 /crates/fetch/          @nelsoon
+/crates/accounts/       @nelsoon
 /crates/formula-client/ @nelsoon
 /formulas/              @nelsoon
 /crates/*/tests/        @nelsoon

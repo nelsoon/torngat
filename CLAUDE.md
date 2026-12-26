@@ -17,7 +17,7 @@ recovery. The harness itself is described in [docs/adlc-harness.md](docs/adlc-ha
   protocol · `store` replicated KV on openraft · `torngatd` node daemon (init, join, run) ·
   `oidc` checks of sign-in tokens and a provider's keys, their fetch · `fetch` which outside
   addresses may be reached, one request to a checked one · `formula-client` how the API asks the
-  formula program.
+  formula program · `accounts` checks of a sign-in and an enrolment with a passkey (no I/O).
 - `web/` web interface, TypeScript, only a client of the public API (`scripts/web-check.sh`; web/README.md).
 - `formulas/` the program that runs customers' formulas, Go, its modules vendored
   (`scripts/formulas-check.sh`; formulas/README.md).
@@ -40,7 +40,7 @@ recovery. The harness itself is described in [docs/adlc-harness.md](docs/adlc-ha
   stop and say why.
 - Bug fixes: add a test that fails before the fix and passes after; say so in the PR.
 - Security-sensitive areas (`crates/keys`, `crates/pki`, `crates/attest`, `crates/oidc`,
-  `crates/iam`, `crates/fetch`, recovery codes,
+  `crates/iam`, `crates/fetch`, `crates/accounts`, recovery codes,
   backup/restore, join tokens, `api/` contracts): no new crypto primitives or parameters without
   a cited reason; never log key material, codes or tokens; check `docs/SECURITY-NOTES.md`.
 - Harness files (`CLAUDE.md`, `.claude/`, `.github/`) change agent behaviour: treat edits to
@@ -69,7 +69,7 @@ to the owner. The work itself goes to a subagent on a lower model, defined in `.
 
 - `senior` instead of `implementer` when the code is hard to get right, not merely long:
   security-sensitive areas (`crates/keys`, `crates/pki`, `crates/attest`, `crates/oidc`,
-  `crates/iam`, `crates/fetch`, recovery, the QEMU
+  `crates/iam`, `crates/fetch`, `crates/accounts`, recovery, the QEMU
   sandbox, `api/` and `proto/` contracts); concurrency, state machines and crash recovery
   (`crates/store`, the agent's reconcile loops); a change across several crates; a bug whose
   cause is not known yet. Also when an `implementer` result failed review once: the redo goes
@@ -152,7 +152,7 @@ summary (it is our change record, SOC 2 CC8.1). The template is in
    A diff that touches any path below is High, whatever the table gives: the risk gate fails it
    without `risk-high-approved` (`.github/workflows/test-integrity.yml`; a script checks the lists match).
    Gate paths: `crates/keys/`, `crates/pki/`, `crates/attest/`, `crates/proto/`,
-   `crates/oidc/`, `crates/iam/`, `crates/fetch/`, `crates/formula-client/`, `formulas/`,
+   `crates/oidc/`, `crates/iam/`, `crates/fetch/`, `crates/accounts/`, `crates/formula-client/`, `formulas/`,
    `api/`, `proto/`,
    `.github/`, `.claude/`, `.config/`, `CLAUDE.md`, `docs/SECURITY-NOTES.md`.
 

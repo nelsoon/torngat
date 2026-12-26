@@ -1,0 +1,36 @@
+[package]
+name = "torngat-accounts"
+description = "Torngat's local accounts: the check of a passkey, the sealed challenge, the enrolment in two steps, the enrolment code. No I/O."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+# The seal of a challenge (HMAC-SHA-256). The library below checks a passkey's signature.
+aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "alloc"] }
+base64 = "0.23"
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+# Only for `Dispatch::none`: the library logs what a stranger sends, and is kept from it.
+tracing = "0.1"
+uuid.workspace = true
+zeroize = "1.9"
+torngat-pki = { path = "../pki" }
+
+# The passkey check, named in src/passkey.rs alone (owner's decision, Q790 b). Pinned: the form of
+# its ceremony state is not a promised API. `conditional-ui`: a challenge that lists no credential.
+# The two `danger-` features: a passkey stored in our own form, and the state sealed by us and
+# carried by the client. `serde_cbor_2` is the library's own reader, for what it does not refuse.
+serde_cbor_2 = "=0.13.0"
+webauthn-rs = { version = "=0.6.3", default-features = false, features = ["conditional-ui", "danger-allow-state-serialisation", "danger-credential-internals"] }
+webauthn-rs-core = "=0.6.3"
+
+[dev-dependencies]
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+
+[lints]
+workspace = true

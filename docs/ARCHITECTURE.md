@@ -1306,6 +1306,11 @@ instance's link cleared (one transaction).
   checked again against the record of that moment. The record's revision is a condition of the
   session's write. Everywhere else the condition is the revision of the caller's session's record, and
   each decision compares the generation of the provider's record with the session's.
+- Accounts that Torngat keeps itself (#557, being built; nothing uses it yet): `crates/accounts` checks a
+  sign-in and an enrolment with a passkey, with no I/O and the time as an argument. `Passkeys` gives out a
+  challenge as a sealed text that comes back with the answer, so the server keeps nothing for it; an
+  enrolment is two steps, and counts after one sign-in with the new passkey. `Passkey` is what is stored, in
+  a form of our own. The library that does the check (`webauthn-rs`) is named in `src/passkey.rs` alone.
 - An organization's identity providers (`api/src/identity.rs`, `crates/apiserver/src/identity_providers.rs`):
   recorded, changed and deleted at `/v1/orgs/{org}/identityProviders`. In the
   keyspace `iam`:
