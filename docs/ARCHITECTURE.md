@@ -1121,7 +1121,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   credential and then the permission (`Authorized::still`): the session ends with 1008 when they may
   not use it any more. A check that the store does not answer, or that finds no place, is made again
   after 5 to 10 s, and the session ends with 1013 after 2 minutes without a good one. The session's
-  channels to the node are dropped before the close frame, which is given 1 s.
+  channels to the node are dropped before the close frame, which is given 1 s; a client that closes
+  is answered with its own code, within the same time.
 - A member that does not run the controller's services (a standby, a controller member before it
   holds the keys; #144 8c, `crates/torngatd/src/standby_api.rs`) serves the operators' API alone
   (#571) on the same two listeners as a voter, with `AppState.runs` = `Runs::NoServices`: `routes::place_on` takes
