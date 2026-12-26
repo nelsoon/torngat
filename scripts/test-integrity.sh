@@ -14,8 +14,8 @@
 # In formulas/ (*_test.go, not vendor/): a test that is gone, a new skip, testing.Short, TestMain or
 # build constraint, fewer reported failures, or a line of scripts/formulas-check.sh changed or removed.
 # Usage: scripts/test-integrity.sh [base-ref]  (default origin/main)
-# CI runs the base branch's copy of this script (.github/workflows/test-integrity.yml), so a PR
-# cannot weaken the checker that checks it; a change here takes effect for the PRs after it.
+# CI runs main's copy of this script (.github/workflows/test-integrity.yml), so a PR cannot weaken
+# the checker that checks it; a change here takes effect for the PRs after it.
 set -euo pipefail
 export LC_ALL=C # sort and comm must agree on the order
 cd "$(dirname "$0")/.."

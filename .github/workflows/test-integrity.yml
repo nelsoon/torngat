@@ -8,11 +8,11 @@ permissions:
 # PR and only if the repository owner made the latest `labeled` event for them (issue events API).
 # Labels and events are read live, so re-running a job after a label change sees the change.
 # That event must also be later than the last push to the PR's branch and the last change of its base
-# (also when it was put in a stack or taken out: the gates then compare with another branch), or the
-# owner approved another diff: approvals-reset fails on a fork PR, and a run that is no push (an
-# edited title, a re-open, a label) skips it, or can come before it has ended. The times are those
-# that GitHub records, of the push in the activity of the head's repository: a commit's own dates are
-# written by its author. An answer that is missing, or is not about this head, means not approved.
+# (also when it was put in a stack or taken out), or the owner may have approved another diff:
+# approvals-reset fails on a fork PR, and a run that is no push (an edited title, a re-open, a label)
+# skips it, or can come before it has ended. The times are those that GitHub records, of the push in
+# the activity of the head's repository: a commit's own dates are written by its author. An answer
+# that is missing, or is not about this head, means not approved.
 # The label tests-weakened (added or removed by the security review at each run) fails
 # test-integrity unless the owner adds tests-change-approved. Its `labeled` and `unlabeled` events
 # start a new run, also after an earlier one passed: the review uses the Claude app's token, which
@@ -20,8 +20,12 @@ permissions:
 # `edited` is there for a changed base: the gates compare with the base, so it is judged anew. It also
 # comes with a changed title or description. The gates then run too, in full: a job left out counts as
 # a passed check on the same commit, so an `if` that leaves them out would pass what had failed.
-# In a stack the gates compare with `main`, so a PR answers for those below it too. When one fails, it
-# says whether the PR's own changes, against the PR below, are the reason. That changes no result.
+# In a stack each PR is judged by its own changes, against the PR below, and the lowest one against
+# `main`: .github/pr-base.sh says which, and why no change is left out. It is main's copy that runs,
+# before any approval is looked at: it also fails a PR that was force-pushed under another one. While
+# main has no copy, every PR is judged against `main`.
+# BASE is the default branch, not github.base_ref: that is the branch below until a PR is linked in a
+# stack, and linking starts no run.
 # The run blocks take every value from env (no expression inside the script): they are run as they
 # are by scripts/test-gate-workflows.sh. The intended repository rule runs these required checks
 # from main's copy of this file (docs/adlc-harness.md, "What the settings enforce today").
@@ -66,11 +70,11 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      # The checker is the base branch's copy, so a PR cannot weaken the script that checks it.
-      # It sits in scripts/ because the script finds the repository from its own location. While
-      # the base has no copy yet, the PR's own runs.
+      # The checker is main's copy, so neither a PR nor one below it can weaken the script that checks
+      # it. It sits in scripts/ because the script finds the repository from its own location. While
+      # main has no copy yet, the PR's own runs.
       - env:
-          BASE: ${{ github.base_ref }}
+          BASE: ${{ github.event.repository.default_branch }}
           GH_TOKEN: ${{ github.token }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.id }}
@@ -103,12 +107,14 @@ jobs:
               echo "$1 does not count in this run: the last push that GitHub lists ($push) is not of this commit ($HEAD_SHA). The list may only be late: run this job again. Only if that does not help, the owner removes the label and adds it again." >&2
               return 1
             fi
-            # Another base, or in or out of a stack, whose PRs are compared with `main`.
+            # Another base, or in or out of a stack: the owner may have seen another diff.
             based=$(awk -F '\t' '$1 ~ /^(base_ref_changed|automatic_base_change_succeeded|added_to_stack|removed_from_stack)$/ { v = $4 } END { print v }' <<<"$events")
             [[ $at > ${push#* } && $at > $based ]] && return 0
             echo "$1 was added at $at, not after the last push (${push#* }) and the last change of the base or the stack (${based:-none}): it does not count. The owner removes it and adds it again." >&2
             return 1
           }
+          script=$(git show "origin/$BASE:.github/pr-base.sh" 2>/dev/null) || script='echo "$BASE"'
+          against=$(bash -c "$script")
           if approved tests-change-approved; then
             echo "test-integrity: skipped, the owner approved the test change (tests-change-approved)"
             exit 0
@@ -129,18 +135,7 @@ jobs:
             checker=scripts/.test-integrity-base.sh
             chmod +x "$checker"
           fi
-          if ! "$checker" "origin/$BASE"; then
-            # Only said, for the owner who reads it: the job has failed.
-            below=$(gh api "repos/$REPO/pulls/$PR" --jq .base.ref) || below=$BASE
-            if [ "$below" != "$BASE" ] && git rev-parse -q --verify "origin/$below^{commit}" >/dev/null; then
-              if "$checker" "origin/$below" >/dev/null 2>&1; then
-                echo "This PR's own changes pass, against the PR below ($below): the above comes from the PRs below. The label is needed here all the same, as the merge brings them too." >&2
-              else
-                echo "This PR's own changes fail too, against the PR below ($below)." >&2
-              fi
-            fi
-            exit 1
-          fi
+          "$checker" "origin/$against"
           if (( weakened )); then exit 1; fi
   risk-gate:
     # Fails while no risk:* label is set (unless the owner approved), and while the change counts as
@@ -161,7 +156,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - env:
-          BASE: ${{ github.base_ref }}
+          BASE: ${{ github.event.repository.default_branch }}
           GH_TOKEN: ${{ github.token }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
           HEAD_REPO: ${{ github.event.pull_request.head.repo.id }}
@@ -194,12 +189,14 @@ jobs:
               echo "$1 does not count in this run: the last push that GitHub lists ($push) is not of this commit ($HEAD_SHA). The list may only be late: run this job again. Only if that does not help, the owner removes the label and adds it again." >&2
               return 1
             fi
-            # Another base, or in or out of a stack, whose PRs are compared with `main`.
+            # Another base, or in or out of a stack: the owner may have seen another diff.
             based=$(awk -F '\t' '$1 ~ /^(base_ref_changed|automatic_base_change_succeeded|added_to_stack|removed_from_stack)$/ { v = $4 } END { print v }' <<<"$events")
             [[ $at > ${push#* } && $at > $based ]] && return 0
             echo "$1 was added at $at, not after the last push (${push#* }) and the last change of the base or the stack (${based:-none}): it does not count. The owner removes it and adds it again." >&2
             return 1
           }
+          script=$(git show "origin/$BASE:.github/pr-base.sh" 2>/dev/null) || script='echo "$BASE"'
+          against=$(bash -c "$script")
           labels=$(gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name')
           ok=0
           if approved risk-high-approved; then ok=1; fi
@@ -207,7 +204,7 @@ jobs:
             echo "No risk:low, risk:medium or risk:high label is set. The risk review sets it; the owner can set it by hand." >&2
             exit 1
           fi
-          base=$(git merge-base "origin/$BASE" HEAD)
+          base=$(git merge-base "origin/$against" HEAD)
           # -z and quotepath off: a name with non-ASCII bytes is listed as it is, not quoted.
           paths=$(git -c core.quotepath=off diff -z --no-renames --name-only "$base" HEAD |
             grep -zE '^(crates/(keys|pki|attest|proto|oidc|iam|fetch|accounts|formula-client)/|formulas/|api/|proto/|\.github/|\.claude/|\.config/|CLAUDE\.md$|docs/SECURITY-NOTES\.md$)' |
@@ -221,13 +218,6 @@ jobs:
           fi
           if (( high && !ok )); then
             echo "High risk: the owner must review and add the risk-high-approved label." >&2
-            # Only said, as in test-integrity: which of the paths are this PR's own.
-            below=$(gh api "repos/$REPO/pulls/$PR" --jq .base.ref) || below=$BASE
-            if [ -n "$paths" ] && [ "$below" != "$BASE" ] &&
-              own=$(git -c core.quotepath=off diff -z --no-renames --name-only "origin/$below...HEAD" | tr '\0' '\n'); then
-              own=$(grep -Fxf <(printf '%s\n' "$paths") <<<"$own" | paste -sd ' ' || true)
-              echo "Against the PR below ($below), this PR's own changes touch: ${own:-none of these}" >&2
-            fi
             exit 1
           fi
           echo "risk-gate: ok"

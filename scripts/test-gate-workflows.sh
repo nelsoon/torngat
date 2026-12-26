@@ -35,10 +35,15 @@ for j in approvals-reset test-integrity risk-gate; do block "$j" >"$tmp/$j.sh"; 
 
 # A stub gh, which answers in the API's JSON and runs the caller's --jq on it, as gh does: labels from
 # $tmp/labels (one per line), events from $tmp/events (JSON, oldest first), the last push from
-# $tmp/pushed (JSON), the branch that the PR is on from $tmp/below. No file: the call fails. DELETE
+# $tmp/pushed (JSON), the branch that the PR is on from $tmp/below, the repository of its head from
+# $tmp/head-repo, the other open PRs from $tmp/open ("BRANCH SHA BASE REPOSITORY" a line), the pushes
+# to branches of the repository from $tmp/activity ("BRANCH TYPE TIME SHA" a line, newest first). No
+# file: the call fails. $tmp/newer: the PR's last commit, when it is not the one of the run. DELETE
 # calls are logged to $tmp/deleted.
 mkdir -p "$tmp/bin"
 echo main >"$tmp/below"
+echo 7 >"$tmp/head-repo"
+: >"$tmp/open" >"$tmp/activity"
 cat >"$tmp/bin/gh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -54,20 +59,32 @@ case ${args%% --jq *} in
     if [ -e "$STUB/events-fail" ]; then echo "stub gh: events call failed" >&2; exit 1; fi
     json=$(cat "$STUB/events") ;;
   "api -X GET repositories/7/activity -f ref=refs/heads/feature/x -F per_page=1") json=$(cat "$STUB/pushed") ;;
-  "api repos/o/r/pulls/1") json=$(jq -nR '{number: 1, base: {ref: input}}' "$STUB/below") ;;
+  "api repos/o/r/pulls/1") json=$(jq -n --arg sha "$(cat "$STUB/newer" 2>/dev/null || echo "$HEAD_SHA")" \
+    --rawfile base "$STUB/below" --slurpfile repo "$STUB/head-repo" \
+    '{number: 1, head: {sha: $sha, ref: "feature/x", repo: {id: $repo[0]}}, base: {ref: ($base | rtrimstr("\n")), repo: {id: 7}}}') ;;
+  "api --paginate repos/o/r/pulls?state=open&per_page=100")
+    json=$(printf 'feature/x %s %s %s\n' "$HEAD_SHA" "$(cat "$STUB/below")" "$(cat "$STUB/head-repo")" | cat - "$STUB/open" | jq -nR \
+      '[inputs | split(" ") | {head: {ref: .[0], sha: .[1], repo: {id: (.[3] | tonumber)}}, base: {ref: .[2], repo: {id: 7}}}]') ;;
+  "api -X GET repos/o/r/activity -f ref=refs/heads/"*)
+    ref=${args#*refs/heads/} type=; ref=${ref%% *}
+    case $args in *" -f activity_type="*) type=${args#* -f activity_type=} type=${type%% *} ;; esac
+    json=$(jq -nR --arg ref "$ref" --arg type "$type" '[inputs | split(" ") | select(.[0] == $ref and ($type == "" or .[1] == $type))
+      | {activity_type: .[1], timestamp: .[2], after: .[3]}]' "$STUB/activity") ;;
   *) echo "stub gh: unexpected call: $args" >&2; exit 3 ;;
 esac
 jq -r "${*: -1}" <<<"$json"
 SH
 chmod +x "$tmp/bin/gh"
 
-# A scratch repository: origin/main holds this branch's scripts/test-integrity.sh and a few files.
+# A scratch repository: origin/main holds this branch's scripts/test-integrity.sh and
+# .github/pr-base.sh, and a few files.
 repo=$tmp/repo
 git init -q -b main "$repo"
 g() { git -C "$repo" -c user.name=t -c user.email=t@t -c commit.gpgsign=false "$@"; }
 mkdir -p "$repo/scripts" "$repo/crates/keys/src" "$repo/crates/agent/tests" "$repo/crates/h/tests/vectors-add-only" \
-  "$repo/crates/b/tests/fixtures" "$repo/crates/x/src" "$repo/docs"
+  "$repo/crates/b/tests/fixtures" "$repo/crates/x/src" "$repo/docs" "$repo/.github"
 cp "$src/scripts/test-integrity.sh" "$repo/scripts/"
+cp "$src/.github/pr-base.sh" "$repo/.github/"
 cat >"$repo/crates/x/src/lib.rs" <<'RS'
 #[test]
 fn one() {
@@ -256,57 +273,180 @@ one_again="risk-high-approved owner 20,tests-change-approved owner 20,risk-high-
 check "risk-gate: its label given again after a push" pass "$(gate risk-gate "$both" "$one_again" skipped 30)"
 check "test-integrity: only the other label given again after a push" fail "$(gate test-integrity "$both" "$one_again" skipped 30)"
 
-# --- A stack: what comes from the PR below is said, and changes no result -----------------------
-# stacked NAME BELOW OWN: a PR with OWN on the branch `below`, itself a PR from main with BELOW.
+# --- A stack: each PR is judged by its own changes, against the PR below (.github/pr-base.sh) ----
+# stacked NAME BELOW OWN: a PR with OWN on the branch `below`, itself an open PR from main with BELOW.
 stacked() {
   pr "$1, below" "$2"
   g update-ref refs/remotes/origin/below HEAD
   (cd "$repo" && eval "$3")
   g add -A && g commit -qm "$1" --allow-empty
+  tip=$(g rev-parse origin/below)
+  echo below >"$tmp/below"
+  echo "below $tip main 7" >"$tmp/open"
 }
-# said JOB [LABELS EVENTS]: the job's result, and what it says of the PR's own changes.
-said() {
+# judged JOB [LABELS EVENTS]: the job's result, and what the PR was judged against.
+judged() {
   local got; got=$(gate "$1" "${2:-risk:low}" "${3:-}")
-  grep -q "own changes pass" "$tmp/out" && got+=" own-pass"
-  grep -q "own changes fail" "$tmp/out" && got+=" own-fail"
-  grep -q "own changes touch: none of these$" "$tmp/out" && got+=" own-none"
-  grep -q "own changes touch: CLAUDE.md$" "$tmp/out" && got+=" own-some"
-  echo "$got"
+  echo "$got $(sed -nE 's/^Judged against ([^ :]*[^ :.]).*/\1/p' "$tmp/out")"
 }
 weaken='printf "#[ignore]\n" >>crates/x/src/lib.rs' high='echo b >>CLAUDE.md' plain='echo b >>docs/x.md'
-echo below >"$tmp/below"
-stacked "weakened below" "$weaken" "$plain"
-check "stack: weakened below, clean itself: fails, and says so" "fail own-pass" "$(said test-integrity)"
-check "stack: weakened below, the owner approved" pass \
-  "$(said test-integrity tests-change-approved "tests-change-approved owner")"
-check "stack: weakened below, approval by someone else" "fail own-pass" \
-  "$(said test-integrity tests-change-approved "tests-change-approved claude[bot]")"
-echo main >"$tmp/below"
-check "stack: not in one, nothing is said of it" fail "$(said test-integrity)"
-echo gone >"$tmp/below"
-check "stack: no branch of the PR below" fail "$(said test-integrity)"
-rm "$tmp/below"
-check "stack: the PR below cannot be read" fail "$(said test-integrity)"
-echo below >"$tmp/below"
 stacked "weakened itself" "$plain" "$weaken"
-check "stack: weakened itself" "fail own-fail" "$(said test-integrity)"
+check "stack: weakened itself" "fail below" "$(judged test-integrity)"
+check "stack: weakened itself, the owner approved" "pass below" \
+  "$(judged test-integrity tests-change-approved "tests-change-approved owner")"
+check "stack: weakened itself, approval by someone else" "fail below" \
+  "$(judged test-integrity tests-change-approved "tests-change-approved claude[bot]")"
 stacked "weakened in both" "$weaken" "$weaken"
-check "stack: weakened in both" "fail own-fail" "$(said test-integrity)"
+check "stack: weakened in both" "fail below" "$(judged test-integrity)"
 stacked "clean" "$plain" "$plain"
-check "stack: clean in both" pass "$(said test-integrity)"
-check "stack: clean in both, tests-weakened" fail "$(said test-integrity tests-weakened "tests-weakened claude[bot]")"
-check "stack: ordinary paths in both" pass "$(said risk-gate)"
-check "stack: ordinary paths in both, risk:high" fail "$(said risk-gate risk:high)"
-stacked "high below" "$high" "$plain"
-check "stack: a High path below only: fails, and says so" "fail own-none" "$(said risk-gate)"
-echo gone >"$tmp/below"
-check "stack: a High path, no branch of the PR below" fail "$(said risk-gate)"
-rm "$tmp/below"
-check "stack: a High path, the PR below cannot be read" fail "$(said risk-gate)"
-echo below >"$tmp/below"
+check "stack: clean in both" "pass below" "$(judged test-integrity)"
+check "stack: clean in both, tests-weakened" "fail below" "$(judged test-integrity tests-weakened "tests-weakened claude[bot]")"
+check "stack: ordinary paths in both" "pass below" "$(judged risk-gate)"
+check "stack: ordinary paths in both, risk:high" "fail below" "$(judged risk-gate risk:high)"
 stacked "high itself" "$plain" "$high"
-check "stack: a High path of its own" "fail own-some" "$(said risk-gate)"
+check "stack: a High path of its own" "fail below" "$(judged risk-gate)"
+stacked "own changes, with both scripts emptied below and here" \
+  'printf "#!/bin/sh\nexit 0\n" | tee scripts/test-integrity.sh >.github/pr-base.sh' \
+  "$weaken; $high; echo 'echo HEAD' >.github/pr-base.sh"
+check "stack: main's scripts judge the tests, not those of the PR or below" "fail below" "$(judged test-integrity)"
+check "stack: main's script finds the PR below, not that of the PR or below" "fail below" "$(judged risk-gate)"
+
+# From here the PR itself is clean, and what is below needs both labels: a gate passes only when it
+# compares with the PR below. against NAME WANT: the same for both gates.
+needs_both="$weaken; $high"
+against() {
+  local job
+  for job in test-integrity risk-gate; do check "stack, $job: $1" "$2" "$(judged $job)"; done
+}
+stacked "needs both labels below" "$needs_both" "$plain"
+against "what is below is judged there" "pass below"
+echo aaaa >"$tmp/newer"
+against "a run for an older commit" "fail main"
+rm "$tmp/newer"
 echo main >"$tmp/below"
+against "taken out of the stack, or the lowest" "fail main"
+echo below >"$tmp/below"
+: >"$tmp/open"
+against "the branch below has no open PR (none, closed or merged)" "fail main"
+echo "below $tip main 8" >"$tmp/open"
+against "the branch below is only the head of a fork's PR" "fail main"
+echo "below $tip main 7" >"$tmp/open"
+echo 8 >"$tmp/head-repo"
+against "a PR from a fork" "fail main"
+echo 7 >"$tmp/head-repo"
+echo "other $(g rev-parse HEAD) main 7" >>"$tmp/open"
+against "a second open PR with the same head commit" "fail main"
+printf '%s\n' "below $tip main 7" "other $(g rev-parse HEAD) main 8" >"$tmp/open"
+against "a fork's PR with the same head commit" "fail main"
+echo "below $(g rev-parse main) main 7" >"$tmp/open"
+against "the branch below moved during the run" "fail main"
+printf '%s\n' "below $tip main 7" "above $tip feature/x 7" >"$tmp/open"
+printf '%s\n' "feature/x push 2026-01-01T00:00:10Z $(g rev-parse HEAD)" >"$tmp/activity"
+against "in the middle of a stack" "pass below"
+g update-ref refs/remotes/origin/a\;b "$tip"
+echo 'a;b' >"$tmp/below"
+echo "a;b $tip main 7" >"$tmp/open"
+against "a branch name that is no plain text" "fail main"
+stacked "needs both labels below" "$needs_both" "$plain"
+g checkout -q --detach origin/below
+g commit -qm "new below" --allow-empty
+g update-ref refs/remotes/origin/below HEAD
+echo "below $(g rev-parse HEAD) main 7" >"$tmp/open"
+g checkout -q "pr-$prs"
+against "a new commit below that this PR does not have" "fail main"
+stacked "needs both labels below" "$needs_both" "$plain"
+g checkout -q main
+g commit -qm "main moves" --allow-empty
+g update-ref refs/remotes/origin/main HEAD
+g checkout -q "pr-$prs"
+against "the PR below is not up to date with main" "fail main"
+g merge -q --no-edit main
+against "nor is it when only this PR is" "fail main"
+rm "$tmp/below"
+against "the PR cannot be read" "fail "
+stacked "needs both labels below" "$needs_both" "$plain"
+against "both up to date again" "pass below"
+rm "$tmp/open"
+against "the open PRs cannot be read" "fail "
+stacked "needs both labels below" "$needs_both" "$plain"
+g checkout -q main
+g rm -q .github/pr-base.sh && g commit -qm "no script"
+g update-ref refs/remotes/origin/main HEAD
+stacked "needs both labels below" "$needs_both" "$plain; mkdir .github; echo 'echo below' >.github/pr-base.sh"
+check "stack: main has no script, the PR's own is not used" "fail " "$(judged test-integrity)"
+g checkout -q main
+g revert --no-edit HEAD >/dev/null
+g update-ref refs/remotes/origin/main HEAD
+
+# Commits taken away below: the PR above still has them, and its result says that they are judged
+# here. So this PR, the one that was force-pushed, fails until the one above was pushed again.
+pr "a clean PR with another on it" "$plain"
+here=$(g rev-parse HEAD)
+echo main >"$tmp/below"
+echo "above aaaa feature/x 7" >"$tmp/open"
+# pushes LINE…: "BRANCH TYPE SECOND [SHA]", newest first.
+pushes() {
+  local ref type sec sha
+  while read -r ref type sec sha; do echo "$ref $type $(at "$sec") ${sha:-$here}"; done < <(printf '%s\n' "$@") >"$tmp/activity"
+}
+# forced NAME WANT: both gates, also with the owner's approvals.
+forced() {
+  local job l
+  for job in test-integrity risk-gate; do
+    l=tests-change-approved; [ $job = test-integrity ] || l=risk-high-approved
+    check "force push, $job: $1" "$2" "$(gate $job risk:low "")"
+    check "force push, $job: $1, approved" "$2" "$(gate $job "risk:low,$l" "$l owner")"
+  done
+}
+pushes "feature/x push 30" "above push 20"
+forced "none" pass
+pushes "feature/x force_push 30" "above push 20"
+forced "after the push above" fail
+check "force push: the message names the branch to push" 1 "$(grep -c 'Push to above' "$tmp/out")"
+pushes "feature/x push 40" "feature/x force_push 30" "above push 20"
+forced "after the push above, then a push here" fail
+pushes "above push 40" "feature/x force_push 30"
+forced "before the push above" pass
+pushes "feature/x force_push 30"
+forced "the push above is not known" fail
+pushes "feature/x push 10 bbbb" "above push 20"
+forced "the last push here is not listed yet" fail
+check "force push: not listed yet, the message says to run it again" 1 "$(grep -c 'run this job again' "$tmp/out")"
+pushes "feature/x force_push 30" "above push 40" "next push 20"
+echo "next bbbb feature/x 7" >>"$tmp/open"
+forced "two PRs on this one, one pushed again" fail
+pushes "feature/x force_push 30" "above push 20"
+echo "above aaaa feature/x 8" >"$tmp/open"
+forced "only a fork's PR on it" pass
+echo "above aaaa feature/x 7" >"$tmp/open"
+echo 8 >"$tmp/head-repo"
+forced "of our branch with the name of this fork's" pass
+echo 7 >"$tmp/head-repo"
+: >"$tmp/open"
+forced "no PR on it" pass
+: >"$tmp/activity"
+
+# The security review reads the same changes: its prompt names the branch that the gates compare with.
+wf=.github/workflows/claude-review.yml block security-review >"$tmp/prompt.sh"
+mkdir -p "$repo/.github/prompts"
+cp "$src/.github/prompts/security-review.md" "$repo/.github/prompts/"
+g checkout -q main
+g add -A && g commit -qm prompt
+g update-ref refs/remotes/origin/main HEAD
+reads() { # the branch in the diff command of the prompt
+  local got; got=$(GITHUB_OUTPUT=$tmp/prompt gate prompt "" "")
+  echo "$got $(sed -nE 's/^Diff to review: `git diff origin\/(.*)\.\.\.HEAD`.*/\1/p' "$tmp/prompt")"
+  rm -f "$tmp/prompt"
+}
+stacked "needs both labels below" "$needs_both" "$plain; echo x >.github/prompts/security-review.md"
+check "review: in a stack, the PR's own changes, by main's prompt" "pass below" "$(reads)"
+: >"$tmp/open"
+check "review: no open PR below" "pass main" "$(reads)"
+rm "$tmp/open"
+check "review: the open PRs cannot be read" "pass main" "$(reads)"
+: >"$tmp/open"
+echo main >"$tmp/below"
+check "review: no stack" "pass main" "$(reads)"
 
 # --- claude-review.yml: the risk job fails without exactly one risk label ------------------------
 wf=.github/workflows/claude-review.yml block risk-review >"$tmp/risk-label.sh"
@@ -347,6 +487,10 @@ ok("test-integrity.yml: a changed base starts a run",
 for name in ("test-integrity", "risk-gate"):
     env = next(s["env"] for s in j[name]["steps"] if "run" in s)
     ok(f"{name}: gets the result of approvals-reset", env.get("RESET") == "${{ needs.approvals-reset.result }}")
+    # Not github.base_ref: for a PR that is not linked in a stack yet it is the branch below, and
+    # the scripts that judge it would be that branch's.
+    ok(f"{name}: its scripts are those of the default branch",
+       env.get("BASE") == "${{ github.event.repository.default_branch }}")
     ok(f"{name}: gets the head of the pull request",
        all(env.get(n) == f"${{{{ github.event.pull_request.head.{f} }}}}"
            for n, f in (("HEAD_REF", "ref"), ("HEAD_REPO", "repo.id"), ("HEAD_SHA", "sha"))))
@@ -379,6 +523,9 @@ ok("risk-review: label rules are exact risk:low|medium|high adds and removes",
 ok("risk-review: no prefix rule on gh pr edit", not any(t.startswith("Bash(gh pr edit") and t.endswith(":*)") for t in tools(risk, "--allowedTools")))
 sec = args(".github/workflows/claude-review.yml", "security-review")
 ok("security-review: --permission-mode dontAsk", "--permission-mode dontAsk" in sec)
+step = next(s for s in load(".github/workflows/claude-review.yml")["jobs"]["security-review"]["steps"] if "run" in s)
+ok("security-review: its prompt and script are those of the default branch, no expression in the run block",
+   step["env"]["BASE"] == "${{ github.event.repository.default_branch }}" and "${{" not in step["run"])
 ok("security-review: the label rules are the exact add and remove of tests-weakened",
    [t for t in tools(sec, "--allowedTools") if "-label" in t or t.startswith("Bash(gh pr edit")] ==
    [f"Bash(gh pr edit ${{{{ github.event.pull_request.number }}}} --{a}-label tests-weakened)" for a in ("add", "remove")])

@@ -2,7 +2,8 @@
 Adapted from anthropics/claude-code-security-review (.claude/commands/security-review.md and
 claudecode/findings_filter.py at 0c6a49f), MIT License, Copyright (c) 2025 Anthropic.
 Changes: torngat threat model and categories, tenant resource exhaustion kept in scope,
-output as inline PR comments. The workflow reads this file from the PR's base branch.
+output as inline PR comments. The workflow reads this file from main, and puts for BASE the branch
+that the PR's own changes are judged against: main, or in a stack the branch of the PR below.
 -->
 You are a senior security engineer reviewing pull request #{PR} of {REPO}, a multi-tenant cloud
 platform written in Rust (control plane, node agent, TPM attestation, key hierarchy, VM sandbox).

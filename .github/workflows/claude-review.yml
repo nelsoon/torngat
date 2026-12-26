@@ -96,8 +96,8 @@ jobs:
           fi
   security-review:
     # Prompt adapted from anthropics/claude-code-security-review (MIT); runs on the subscription
-    # token via claude-code-action. The prompt is read from the base branch so a PR cannot weaken
-    # its own review (falls back to the PR's copy only while the base has none).
+    # token via claude-code-action. The prompt is read from main so a PR cannot weaken
+    # its own review (falls back to the PR's copy only while main has none).
     if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -106,15 +106,22 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # In a stack the review reads the PR's own changes, as the gates do (test-integrity.yml): else
+      # it would set tests-weakened on every PR above one that weakens a test. Where the gates fail
+      # (.github/pr-base.sh), it reads the whole diff against main.
       - id: prompt
         env:
-          BASE: ${{ github.base_ref }}
+          BASE: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
         run: |
           f=.github/prompts/security-review.md
           body=$(git show "origin/$BASE:$f" 2>/dev/null || cat "$f")
-          body=${body//\{PR\}/$PR}; body=${body//\{REPO\}/$REPO}; body=${body//\{BASE\}/$BASE}
+          script=$(git show "origin/$BASE:.github/pr-base.sh" 2>/dev/null) || script='echo "$BASE"'
+          against=$(bash -c "$script") || against=$BASE
+          body=${body//\{PR\}/$PR}; body=${body//\{REPO\}/$REPO}; body=${body//\{BASE\}/$against}
           { echo "prompt<<__PROMPT_EOF__"; echo "$body"; echo "__PROMPT_EOF__"; } >> "$GITHUB_OUTPUT"
       - uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1
         with:
