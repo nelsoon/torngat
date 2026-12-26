@@ -4,7 +4,7 @@
 use torngat_api::identity::MAX_PROVIDERS_PER_ORGANIZATION;
 
 use super::freeze::LEVELS;
-use super::grants::parsed;
+use super::grants::{conditions, parsed};
 use super::*;
 use crate::tenancy::race_tests::{Meanwhile, change_state};
 
@@ -205,6 +205,42 @@ async fn an_empty_organization_is_set_up_once() {
         .await;
     assert_eq!(f.refused(SETUP, names("ann")).await.0, 409);
     assert!(!f.administers(ann).await);
+    f.end().await;
+}
+
+/// `admin` under a condition is not the administrator that either names: a setup sent again does not
+/// find its own, and a recovery writes one without a condition beside it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_administrator_under_a_condition_does_not_count() {
+    let f = Fresh::new().await;
+    for (uri, body) in [(SETUP, names("ann")), (RECOVER, names_only("ann"))] {
+        let made = f.ok("POST", uri, body.clone()).await;
+        assert_eq!(f.ok("POST", uri, body).await, made, "{uri}");
+        let id = &made["role_binding"]["metadata"]["uid"];
+        let key = format!("iam/orgs/fresh/bindings/{}", id.as_str().unwrap());
+        let mut record: Value = serde_json::from_slice(&f.e.value(&key).await.unwrap()).unwrap();
+        record["condition"] = conditions("In production").0;
+        f.e.put(&key, record.clone()).await;
+
+        let (status, v) = f.refused(SETUP, names("ann")).await;
+        assert_eq!(status, 409, "{uri}: {v}");
+        let again = f.ok("POST", RECOVER, names_only("ann")).await;
+        let other = &again["role_binding"];
+        assert_ne!(other["metadata"]["uid"], *id, "{uri}");
+        assert_eq!(other["spec"].get("condition"), None, "{uri}: {other}");
+        assert!(f.administers(f.named(&again)).await, "{uri}");
+        let kept = f.e.value(&key).await.unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&kept).unwrap(), record);
+        f.ok(
+            "DELETE",
+            &format!("{BINDINGS}/{}", id.as_str().unwrap()),
+            json!({}),
+        )
+        .await;
+        let other = other["metadata"]["uid"].as_str().unwrap();
+        f.e.delete(&format!("iam/orgs/fresh/bindings/{other}"))
+            .await;
+    }
     f.end().await;
 }
 
