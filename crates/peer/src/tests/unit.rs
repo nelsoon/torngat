@@ -93,6 +93,7 @@ fn the_bounds_are_pinned() {
     assert_eq!(MAX_CONNECTIONS, 64);
     assert_eq!(MAX_STREAMS_PER_CONNECTION, 8);
     assert_eq!(CONNECT_TIMEOUT, Duration::from_secs(1));
+    assert_eq!(MAX_CALLS_QUEUED, 2);
     assert_eq!(KEEPALIVE_INTERVAL, Duration::from_secs(1));
     assert_eq!(KEEPALIVE_TIMEOUT, Duration::from_secs(3));
     assert_eq!(crate::append::MAX_MEMBERSHIP_NODES, 64);
