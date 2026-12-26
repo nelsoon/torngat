@@ -35,7 +35,7 @@ pub struct Origin(HeaderValue);
 
 impl Origin {
     /// Its name, without the port.
-    fn host(&self) -> Option<&[u8]> {
+    fn name(&self) -> Option<&[u8]> {
         self.0.as_bytes().split(|c| *c == b':').nth(1)
     }
 }
@@ -90,7 +90,7 @@ pub struct WebInterface {
 impl WebInterface {
     pub fn new(application: Origin, login: Origin) -> Result<Self, &'static str> {
         // Nor another port of it: a browser does not keep the cookies of two ports apart.
-        if application.host() == login.host() {
+        if application.name() == login.name() {
             return Err(
                 "the pages of the sign-in are on a name of their own, not on the application's",
             );
