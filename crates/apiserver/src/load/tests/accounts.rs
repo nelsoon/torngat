@@ -792,6 +792,75 @@ async fn a_frozen_customer_can_still_remove_an_account_s_key() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The ranges are the same in the account's record and in each of its keys', also of a key made after.
+/// A change of them needs the etag, one that takes nothing away too: an older copy, sent late, would
+/// undo a newer one. The same again changes nothing, and what a range cannot be is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_addresses_of_an_account_are_those_of_each_of_its_keys() {
+    const APP: &str = "/v1/orgs/acme/serviceAccounts/app";
+    let from = |ranges: Value| json!({"usable_from": {"addresses": ranges}});
+    let (one, two) = (json!(["203.0.113.0/24"]), json!(["2001:db8:12::/48"]));
+    let e = Env::new().await;
+    let new = format!("{ALL}?service_account_id=app");
+    let made = json!({"spec": from(one.clone())});
+    let account = e.done("POST", &new, made).await;
+    assert_eq!(account["spec"]["usable_from"]["addresses"], one);
+    e.new_key("app", "ci", 1).await;
+    let stored = async || {
+        e.keys_follow_their_accounts().await;
+        let keys = e.under("accountkeys").await.into_values();
+        let ranges = |v: Vec<u8>| {
+            let record: Value = serde_json::from_slice(&v).unwrap();
+            record["usable_from"]["addresses"].clone()
+        };
+        keys.map(ranges).collect::<Vec<_>>()
+    };
+    assert_eq!(stored().await, std::slice::from_ref(&one));
+    e.new_key("app", "next", 2).await;
+    assert_eq!(stored().await, [one.clone(), one.clone()]);
+
+    let etag = async || e.done("GET", APP, json!({})).await["metadata"]["etag"].clone();
+    let stale = etag().await;
+    for spec in [from(two.clone()), json!({"usable_from": null})] {
+        let asked = ("PATCH", APP, json!({"spec": spec}));
+        let said = e
+            .refused(asked, StatusCode::BAD_REQUEST, "FAILED_PRECONDITION")
+            .await;
+        assert!(said.contains("needs the etag"), "{said}");
+    }
+    let change = json!({"etag": stale, "spec": from(two.clone())});
+    e.done("PATCH", APP, change.clone()).await;
+    assert_eq!(stored().await, [two.clone(), two.clone()]);
+    e.refused(("PATCH", APP, change), StatusCode::CONFLICT, "ABORTED")
+        .await;
+    let before = e.store.export().await.unwrap();
+    for same in [json!({}), from(two.clone()), json!({"disabled": false})] {
+        e.done("PATCH", APP, json!({"spec": same})).await;
+    }
+    for bad in [
+        json!([]),
+        json!(["0.0.0.0/0"]),
+        json!(["203.0.113.7/24"]),
+        json!(vec!["203.0.113.0/24"; 17]),
+    ] {
+        let change = json!({"etag": etag().await, "spec": from(bad.clone())});
+        let made = json!({"spec": from(bad)});
+        let more = format!("{ALL}?service_account_id=more");
+        for asked in [("PATCH", APP, change), ("POST", &more, made)] {
+            e.refused(asked, StatusCode::BAD_REQUEST, "INVALID_ARGUMENT")
+                .await;
+        }
+    }
+    assert_eq!(e.store.export().await.unwrap(), before);
+    // Turned off without the etag, as ever, and the ranges stay.
+    e.done("PATCH", APP, is_disabled(true)).await;
+    assert_eq!(stored().await, [two.clone(), two]);
+    let all = json!({"etag": etag().await, "spec": {"usable_from": null}});
+    e.done("PATCH", APP, all).await;
+    assert_eq!(stored().await, [json!(null), json!(null)]);
+    e.store.shutdown().await.unwrap();
+}
+
 /// Q754: under a freeze an account is turned off, at each level and by whoever may, also by a request
 /// let in before the freeze and with the account sent back as it was read. It is not turned on again,
 /// also not by a request let in before, and what turns it off and asks for anything else is refused
@@ -845,6 +914,8 @@ async fn a_frozen_customer_can_still_turn_an_account_off() {
             json!({"spec": {"disabled": null}}),
             json!({"spec": {"disabled": "true"}}),
             json!({"spec": {"disabled": true, "roles": []}}),
+            json!({"spec": {"disabled": true, "usable_from": null}}),
+            json!({"spec": {"disabled": true, "usable_from": {"addresses": ["192.0.2.0/24"]}}}),
             json!({"spec": {"disabled": true}, "labels": {"a": "1"}}),
             json!({"spec": {"disabled": true}, "labels": null}),
             json!({"spec": {"disabled": true}, "uid": Uuid::nil()}),

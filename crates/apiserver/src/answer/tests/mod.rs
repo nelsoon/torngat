@@ -421,6 +421,7 @@ impl Stored {
             spec,
             status,
         } = samples::service_account();
+        let spec = spec.unwrap();
         let account = AccountRecord {
             v: Format,
             uid: metadata.uid.unwrap(),
@@ -429,7 +430,8 @@ impl Stored {
             },
             owner_uid: self.organization.metadata.uid,
             name: metadata.name,
-            disabled: spec.unwrap().disabled,
+            disabled: spec.disabled,
+            usable_from: spec.usable_from,
             // Stored as it is shown.
             keys: serde_json::from_slice(&json_of(&status.keys)).unwrap(),
             create_time: metadata.create_time.unwrap(),

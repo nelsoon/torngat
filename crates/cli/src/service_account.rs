@@ -9,7 +9,11 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use torngat_api::Name;
-use torngat_api::iam::{CreateServiceAccountKeyRequest, ServiceAccount, ServiceAccountKey};
+use torngat_api::iam::{
+    CreateServiceAccountKeyRequest, ServiceAccount, ServiceAccountKey, ServiceAccountSpec,
+    UsableFrom,
+};
+use torngat_api::network::IpRange;
 use torngat_pki::admin::AdminFingerprint;
 
 use crate::Cli;
@@ -79,6 +83,27 @@ pub(crate) enum ServiceAccountCmd {
         /// None of its keys works until it is enabled
         #[arg(long)]
         disabled: bool,
+        /// Its keys work only from these addresses: `203.0.113.0/24`, `2001:db8:12::/48`. Give it once
+        /// for each range, at most 16 times
+        #[arg(long, value_name = "RANGE", value_parser = IpRange::parse)]
+        usable_from: Vec<IpRange>,
+    },
+    /// Set the addresses that the keys of a service account work from, in place of those set before.
+    /// From any other they are refused, without a reason
+    UsableFrom {
+        #[command(flatten)]
+        one: One,
+        /// Each `203.0.113.0/24` or `2001:db8:12::/48`, at most 16
+        #[arg(
+            value_name = "RANGE",
+            value_parser = IpRange::parse,
+            required_unless_present = "anywhere",
+            conflicts_with = "anywhere"
+        )]
+        ranges: Vec<IpRange>,
+        /// From every address again
+        #[arg(long)]
+        anywhere: bool,
     },
     /// Stop every key of a service account from now on
     Disable(One),
@@ -149,10 +174,31 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ServiceAccountCmd) -> Resul
             print_json(&parse(&c.request("GET", &one.path(), None).await?)?);
             Ok(())
         }
-        ServiceAccountCmd::Create { one, disabled } => {
+        ServiceAccountCmd::Create {
+            one,
+            disabled,
+            usable_from,
+        } => {
             let AccountName { org, account } = &one.name;
             let path = format!("{}?service_account_id={account}", collection(org));
-            send(c, "POST", &path, &json!({"spec": {"disabled": disabled}})).await
+            let spec = ServiceAccountSpec {
+                disabled: *disabled,
+                usable_from: only_from(usable_from),
+            };
+            send(c, "POST", &path, &json!({"spec": spec})).await
+        }
+        // `null`, for everywhere, is not what is left out.
+        ServiceAccountCmd::UsableFrom { one, ranges, .. } => {
+            let etag = one.read(c).await?.metadata.etag;
+            let body = json!({"etag": etag, "spec": {"usable_from": only_from(ranges)}});
+            send(c, "PATCH", &one.path(), &body).await?;
+            if !ranges.is_empty() {
+                eprintln!(
+                    "From any other address the keys of {} are refused with 401, without a reason.",
+                    one.name
+                );
+            }
+            Ok(())
         }
         // Without an etag, so that no other change is in its way.
         ServiceAccountCmd::Disable(one) => {
@@ -187,6 +233,12 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ServiceAccountCmd) -> Resul
         ServiceAccountCmd::Key(KeyCmd::Create(new)) => create_key(c, new).await,
         ServiceAccountCmd::Key(KeyCmd::Delete { one, key }) => delete_key(c, one, key).await,
     }
+}
+
+/// `ranges` alone; everywhere when there is none.
+fn only_from(ranges: &[IpRange]) -> Option<UsableFrom> {
+    let addresses = ranges.to_vec();
+    (!addresses.is_empty()).then_some(UsableFrom { addresses })
 }
 
 async fn send(c: &Client, method: &str, path: &str, body: &Value) -> Result<(), String> {

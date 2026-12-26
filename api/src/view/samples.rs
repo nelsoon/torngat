@@ -34,7 +34,7 @@ use crate::iam::{
     AccountOwner, AccountRef, Identity, Node, NodeKind, NotApplied, Origin, Policy, Principal,
     Role, RoleBinding, RoleBindingMeta, RoleBindingSpec, RoleBindingStatus, RoleName, RoleOwner,
     ServiceAccount, ServiceAccountKey, ServiceAccountMeta, ServiceAccountSpec,
-    ServiceAccountStatus,
+    ServiceAccountStatus, UsableFrom,
 };
 use crate::identity::{
     IdentityProvider, IdentityProviderSpec, IdentityProviderStatus, SubjectClaim, TokenAlgorithm,
@@ -42,8 +42,8 @@ use crate::identity::{
 use crate::image::{Checksum, Image, ImageFormat, ImagePhase, ImageSource, ImageSpec, ImageStatus};
 use crate::meta::Cell;
 use crate::network::{
-    Cidr, InterfaceRef, InterfaceStatus, IpPool, Network, NetworkSpec, NetworkStatus, PoolScope,
-    ProviderNetwork, ProviderNetworkSpec,
+    Cidr, InterfaceRef, InterfaceStatus, IpPool, IpRange, Network, NetworkSpec, NetworkStatus,
+    PoolScope, ProviderNetwork, ProviderNetworkSpec,
 };
 use crate::storage::{
     Burst, DiskLimits, Fill, Limit, PoolRef, Volume, VolumeOwner, VolumePhase, VolumeSpec,
@@ -370,6 +370,7 @@ pub const SERVICE_ACCOUNT_SHOWN: &[&str] = &[
     "metadata.owner_uid",
     "metadata.uid",
     "spec.disabled",
+    "spec.usable_from.addresses[]",
     "status.keys[].create_time",
     "status.keys[].created_by",
     "status.keys[].expire_time",
@@ -1188,7 +1189,14 @@ pub fn service_account() -> ServiceAccount {
             create_time: Some(time(1)),
             created_by: Some("platform".to_owned()),
         },
-        spec: Some(ServiceAccountSpec { disabled: true }),
+        spec: Some(ServiceAccountSpec {
+            disabled: true,
+            usable_from: Some(UsableFrom {
+                addresses: vec![
+                    IpRange::parse("203.0.113.0/24").unwrap_or_else(|e| unreachable!("{e}")),
+                ],
+            }),
+        }),
         status: ServiceAccountStatus {
             keys: vec![key],
             unreadable: true,

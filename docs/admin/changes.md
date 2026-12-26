@@ -614,6 +614,13 @@ of its reads, lists, creates and changes:
   new one in the old one's place, then remove the old one.
 - Under a [freeze](organizations.md#freeze-a-customer), an account can still be turned off and a key removed. Nothing else of
   an account is changed, and none is turned on, before the lift.
+- An account can have the addresses that its keys work from (`usable_from`): see
+  [service accounts](../user/service-accounts.md#let-its-keys-work-from-your-addresses-only). **The API compares the address of the
+  connection.** With a balancer, a proxy or address translation before port 8443 that puts its own address in place of the
+  caller's, every caller has that one address, and customers cannot tell their programs apart by it: have it pass connections on
+  with the caller's address, or tell your customers. `X-Forwarded-For` and the PROXY protocol are not read.
+- **Update every controller before an account is given addresses**: one of an earlier release refuses each key of such an
+  account.
 - One that cannot be read is in the list with `unreadable`. None of its keys works; delete it and make it again.
 - `torngat service-account` makes, lists, stops and deletes them, and adds and removes their keys. `key create --out FILE` makes the key on
   the machine it runs on ([Service accounts](../user/service-accounts.md)).

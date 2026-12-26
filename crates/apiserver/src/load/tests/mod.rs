@@ -10,9 +10,10 @@ use axum::http::{Request, StatusCode, header};
 use serde_json::{Value, json};
 use torngat_api::Name;
 use torngat_api::iam::{
-    AccountOwner, MAX_CUSTOM_ROLES_PER_OWNER, MAX_PRINCIPAL_ID_LEN, MAX_ROLE_BINDING_RECORD_LEN,
-    MAX_ROLE_BINDINGS_PER_NODE, MAX_ROLE_RECORD_LEN,
+    AccountOwner, MAX_ACCOUNT_ADDRESSES, MAX_CUSTOM_ROLES_PER_OWNER, MAX_PRINCIPAL_ID_LEN,
+    MAX_ROLE_BINDING_RECORD_LEN, MAX_ROLE_BINDINGS_PER_NODE, MAX_ROLE_RECORD_LEN, UsableFrom,
 };
+use torngat_api::network::IpRange;
 use torngat_api::tenancy::MAX_FOLDER_DEPTH;
 use torngat_iam::{
     CatalogueError, Evaluator, MAX_CONDITION_BYTES_PER_NODE, MAX_CONDITIONS_PER_NODE,
@@ -1122,6 +1123,12 @@ fn the_load_s_worst_case_fits_its_bound() {
         key: named(),
         expire_time: time::OffsetDateTime::UNIX_EPOCH + Duration::from_nanos(123_456_789),
         disabled: false,
+        usable_from: Some(UsableFrom {
+            addresses: vec![
+                IpRange::parse("ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff/128").unwrap();
+                MAX_ACCOUNT_ADDRESSES
+            ],
+        }),
     };
     let its = its_key.key.as_str().len() + serde_json::to_vec(&record).unwrap().len();
     assert!(its <= session, "{its}");
@@ -1134,11 +1141,12 @@ fn the_load_s_worst_case_fits_its_bound() {
     let formulas = nodes * MAX_CONDITIONS_PER_NODE + MAX_DENY_RULES_PER_ORGANIZATION;
     assert_eq!(formulas, MAX_FORMULAS_ASKED);
     // A role binding made for an account (#558) is read with one node's role bindings and the account,
-    // whose record has three authors and little else: less than the other node's role bindings.
+    // whose record has three authors, its ranges of addresses and little else: less than the other
+    // node's role bindings.
     let author = testing::person(1, &"\"".repeat(MAX_PRINCIPAL_ID_LEN)).author();
     let account = 3
         * (serde_json::to_string(&author).unwrap().len() + 4 * torngat_api::name::MAX_NAME_LEN)
-        + 1024;
+        + 2048;
     let made = rows * row + MAX_CONDITION_BYTES_PER_NODE + providers + roles + account;
     assert!(made <= worst && worst <= MAX_SET_BYTES, "{made}");
 }

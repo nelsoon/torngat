@@ -7,8 +7,9 @@
 //! ([`super::bounds`]).
 //!
 //! Its record says whose key it is, and everything that ends the key changes that record: the key's
-//! removal, the account's delete and its stop. The caller's check rests on it, so whatever was let in
-//! with the key before writes nothing after ([`super::proof`]).
+//! removal, the account's delete and its stop, and a change of the addresses that it works from. The
+//! caller's check rests on it, so whatever was let in with the key before writes nothing after
+//! ([`super::proof`]).
 
 use torngat_api::Name;
 use torngat_iam::{Account, AccountKeyRecord};
@@ -28,6 +29,9 @@ pub(super) struct Sent {
     pub(super) key: AdminFingerprint,
     pub(super) org: Name,
     pub(super) by: SignIn,
+    /// The caller's address, as the connection has it: nothing in the request is asked. `None` where
+    /// it is not known, which is in no range.
+    pub(super) address: Option<IpAddr>,
 }
 
 impl Sent {
@@ -65,6 +69,12 @@ impl Sent {
         // One of an earlier organization of the name is nobody's.
         let record = record.filter(|r| r.organization_uid == owner);
         let record = record.ok_or(ApiError::Unauthenticated)?;
+        // Before anything else is told of the key: elsewhere it is nobody's.
+        let its = record.usable_from.as_ref();
+        if !its.is_none_or(|from| self.address.is_some_and(|a| from.has(a))) {
+            self.elsewhere(&record);
+            return Err(ApiError::Unauthenticated);
+        }
         if record.disabled {
             return Err(ApiError::AccountDisabled);
         }
@@ -97,6 +107,17 @@ impl Sent {
         if due(&LAST) {
             tracing::error!(org = %self.org, error = why,
                 "a service account's key was not read: refused for now");
+        }
+    }
+
+    /// A good key sent from an address that it does not work from: a wrong range, or a key that was
+    /// taken. Its holder is told nothing.
+    fn elsewhere(&self, record: &AccountKeyRecord) {
+        static LAST: Mutex<Option<Instant>> = Mutex::new(None);
+        if due(&LAST) {
+            tracing::warn!(org = %self.org, account = %record.account_uid, key = %record.key,
+                address = ?self.address,
+                "a service account's key was sent from an address that it does not work from");
         }
     }
 

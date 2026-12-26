@@ -461,8 +461,8 @@ impl Connections {
     }
 
     /// Serves HTTP/1.1 on `io` from `peer` in a task of its own, or closes it if too many are open.
-    /// Requests carry `key`, the listener they came to, and with a limit, it and the peer's
-    /// address, for [`auth`].
+    /// Requests carry `key`, the listener they came to, the peer's address and, with a limit, it and
+    /// where they are counted, for [`auth`].
     fn serve<IO>(&self, io: IO, peer: SocketAddr, key: ClientKey)
     where
         IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -475,7 +475,7 @@ impl Connections {
             limit,
             source: auth::Source::of(peer.ip()),
         });
-        let listener = self.listener;
+        let (listener, from) = (self.listener, auth::Peer::of(peer.ip()));
         // Told at each request: one is enough for the stop below.
         let asked = Arc::new(tokio::sync::Notify::new());
         let asks = asked.clone();
@@ -487,6 +487,7 @@ impl Connections {
                 }
                 req.extensions_mut().insert(key);
                 req.extensions_mut().insert(listener);
+                req.extensions_mut().insert(from);
                 req
             },
         );

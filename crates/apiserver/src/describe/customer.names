@@ -98,6 +98,7 @@ InstanceViewList
 InterfaceRef
 InterfaceRefInput
 InterfaceStatusView
+IpRange
 Limit
 MaxInstance
 MaxInstanceInput
@@ -169,6 +170,8 @@ TokenAlgorithm
 TokenAlgorithmInput
 Upload
 UploadPart
+UsableFrom
+UsableFromInput
 VersionInfo
 ViewMeta
 Violation

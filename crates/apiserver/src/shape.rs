@@ -121,6 +121,7 @@ pub trait Extracted: Takes {
 impl<S> Extracted for State<S> {}
 impl<P> Extracted for Path<P> {}
 impl<E> Extracted for Extension<E> {}
+impl<E> Extracted for Option<Extension<E>> {}
 /// The answer's form says it ([`Form::Upgrade`]).
 impl Extracted for Result<WebSocketUpgrade, WebSocketUpgradeRejection> {}
 

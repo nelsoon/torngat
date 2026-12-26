@@ -54,6 +54,7 @@ const NO_PARAMETER: &str = "-";
 
 impl<T> Takes for State<T> {}
 impl<T> Takes for Extension<T> {}
+impl<T> Takes for Option<Extension<T>> {}
 impl<T> Takes for Path<T> {}
 impl<T> Takes for Result<Json<T>, JsonRejection> {}
 impl<T> Takes for OrEmpty<T> {}

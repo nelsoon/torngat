@@ -1,5 +1,7 @@
 //! Who a request is made as: the answer to a caller that asks who it is.
 
+use std::net::IpAddr;
+
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -42,6 +44,10 @@ pub enum WhoAmI {
         /// Its full name, its owner in it: `orgs/acme/projects/dev/serviceAccounts/app`.
         name: String,
         uid: Uuid,
+        /// The address that the API sees the caller at: what `usable_from` of the account is compared
+        /// with.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source: Option<IpAddr>,
     },
 }
 
@@ -77,21 +83,24 @@ mod tests {
         let key = WhoAmI::AdminKey {
             name: name("laptop"),
         };
-        let account = WhoAmI::ServiceAccount {
+        let account = |source| WhoAmI::ServiceAccount {
             name: "orgs/acme/serviceAccounts/app".into(),
             uid: Uuid::from_u128(8),
+            source,
         };
         let known_account = concat!(
             r#"{"kind":"service_account","name":"orgs/acme/serviceAccounts/app","#,
             r#""uid":"00000000-0000-0000-0000-000000000008"}"#
         );
+        let seen = known_account.replace('}', r#","source":"192.0.2.1"}"#);
         let stated = Groups::Stated(vec!["dev".into(), "ops".into()]);
         for (answer, known) in [
             (key, r#"{"kind":"admin_key","name":"laptop"}"#.to_owned()),
             (user(stated), known_user(r#"["dev","ops"]"#)),
             (user(Groups::Stated(Vec::new())), known_user("[]")),
             (user(Groups::NotStated), known_user("null")),
-            (account, known_account.to_owned()),
+            (account(None), known_account.to_owned()),
+            (account(Some([192, 0, 2, 1].into())), seen),
         ] {
             assert_eq!(serde_json::to_string(&answer).unwrap(), known);
             assert_eq!(serde_json::from_str::<WhoAmI>(&known).unwrap(), answer);

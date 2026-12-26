@@ -333,6 +333,18 @@ impl RefusalLimit {
     }
 }
 
+/// The address that a request's connection comes from, put on it by every listener: of the peer, or of
+/// what stands before the API and makes its own connection. No header is asked.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Peer(pub IpAddr);
+
+impl Peer {
+    /// An IPv4 client of a dual-stack socket is known by its IPv4 address.
+    pub(crate) fn of(ip: IpAddr) -> Self {
+        Self(ip.to_canonical())
+    }
+}
+
 /// Put on a request by a listener that limits refusals: the limit and where the request comes from.
 #[derive(Debug, Clone)]
 pub(crate) struct Limited {
@@ -615,7 +627,13 @@ fn credential(gate: &Gate, admitted: &Admitted<'_>, req: &mut Request) -> Creden
         let by = tokens.asked_from(req.extensions().get::<Limited>().map(|l| l.source));
         match (key, token) {
             (Some(key), _) if !exchange => {
-                return Credential::KeyThere(account::Sent { key, org, by });
+                let address = req.extensions().get::<Peer>().map(|peer| peer.0);
+                return Credential::KeyThere(account::Sent {
+                    key,
+                    org,
+                    by,
+                    address,
+                });
             }
             (None, Some(token)) if !here && (of_sessions || token.session().is_some()) => {
                 return Credential::NotHere;

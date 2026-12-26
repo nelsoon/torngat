@@ -6,6 +6,7 @@ use torngat_oidc::{ProviderKeys, Record, Unverified};
 use torngat_store::Operation;
 
 mod account;
+mod addresses;
 mod bounds;
 mod console;
 mod emergency;

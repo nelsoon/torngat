@@ -154,6 +154,7 @@ InterfaceStatusView
 Inventory
 IpPool
 IpPoolInput
+IpRange
 JoinTokenInfo
 JoinTokenInfoList
 LastHealth
@@ -317,6 +318,8 @@ TrafficRole
 TrafficRoleInput
 Upload
 UploadPart
+UsableFrom
+UsableFromInput
 VersionInfo
 ViewMeta
 Violation

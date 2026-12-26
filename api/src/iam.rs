@@ -19,11 +19,13 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::net::IpAddr;
 
 use serde::{Deserialize, Deserializer, Serialize};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
+use crate::network::IpRange;
 use crate::{Etag, Name};
 
 /// Longest identifier of a user or a group, in bytes.
@@ -59,6 +61,8 @@ pub const ACCOUNT_DISABLED: &str = "ACCOUNT_DISABLED";
 pub const KEY_EXPIRED: &str = "KEY_EXPIRED";
 /// Most keys of a service account: two, so that one can take the other's place.
 pub const MAX_ACCOUNT_KEYS: usize = 2;
+/// Most ranges of addresses that one service account's keys work from.
+pub const MAX_ACCOUNT_ADDRESSES: usize = 16;
 /// Most service accounts of an organization's own.
 pub const MAX_ACCOUNTS_PER_ORGANIZATION: usize = 256;
 /// Most keys that the service accounts in an organization have in all.
@@ -863,6 +867,37 @@ pub struct ServiceAccountMeta {
     pub created_by: Option<String>,
 }
 
+/// Where the keys of a service account work. Elsewhere they are refused as keys that nobody has.
+///
+/// A field of a later release is refused, not left out: it would say that they work in fewer places.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct UsableFrom {
+    /// The ranges that the caller's address is in one of, 1 to 16: the address that the API sees, which
+    /// is a balancer's when one stands before it and puts its own in place.
+    pub addresses: Vec<IpRange>,
+}
+
+/// The number of ranges of addresses is not one that a service account can have.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "usable_from.addresses has 1 to {MAX_ACCOUNT_ADDRESSES} ranges: leave usable_from out for every address"
+)]
+pub struct UsableFromError;
+
+impl UsableFrom {
+    pub fn validate(&self) -> Result<(), UsableFromError> {
+        let some = (1..=MAX_ACCOUNT_ADDRESSES).contains(&self.addresses.len());
+        some.then_some(()).ok_or(UsableFromError)
+    }
+
+    /// Whether they work for a caller at `address`.
+    pub fn has(&self, address: IpAddr) -> bool {
+        self.addresses.iter().any(|r| r.contains(address))
+    }
+}
+
 /// What a client says of a service account.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -871,6 +906,18 @@ pub struct ServiceAccountSpec {
     /// While it is set, its keys do not work.
     #[serde(default)]
     pub disabled: bool,
+    /// Where its keys work; everywhere if absent. A change of it needs the account's etag, and an
+    /// account cannot change its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usable_from: Option<UsableFrom>,
+}
+
+impl ServiceAccountSpec {
+    pub fn validate(&self) -> Result<(), UsableFromError> {
+        self.usable_from
+            .as_ref()
+            .map_or(Ok(()), UsableFrom::validate)
+    }
 }
 
 /// A key of a service account: its holder is the account. Torngat has the fingerprint of the public
@@ -1607,6 +1654,73 @@ mod tests {
         assert!(serde_json::from_value::<ServiceAccountSpec>(more).is_err());
         let empty: CreateServiceAccountRequest = serde_json::from_value(json!({})).unwrap();
         assert!(!empty.spec.disabled);
+    }
+
+    /// U6: 1 to 16 ranges, each with the bits after its number zero, and never every address there is.
+    /// An IPv4 address that a caller has as an IPv6 one is that IPv4 address (U5).
+    #[test]
+    fn usable_from_takes_only_proper_ranges() {
+        let read = |range: &str| {
+            let spec = json!({"usable_from": {"addresses": [range]}});
+            serde_json::from_value::<ServiceAccountSpec>(spec)
+        };
+        for ok in [
+            "203.0.113.0/24",
+            "203.0.113.7/32",
+            "128.0.0.0/1",
+            "2001:db8:12::/48",
+            "2001:db8::7/128",
+            "8000::/1",
+        ] {
+            let spec = read(ok).unwrap();
+            assert_eq!(spec.validate(), Ok(()), "{ok}");
+            assert_eq!(spec.usable_from.unwrap().addresses[0].to_string(), ok);
+        }
+        for bad in [
+            "0.0.0.0/0",
+            "::/0",
+            "203.0.113.7/24",
+            "2001:db8::1/64",
+            "203.0.113.0/33",
+            "2001:db8::/129",
+            "203.0.113.0",
+            "203.0.113.0/",
+            "203.0.113.0/024",
+            "203.0.113.0/+24",
+            "203.0.113.0/255.255.255.0",
+            "::ffff:203.0.113.0/120",
+            "fe80::%eth0/64",
+            "app.example/24",
+            "",
+        ] {
+            assert!(read(bad).is_err(), "{bad}");
+        }
+        let range = IpRange::parse("203.0.113.0/24").unwrap();
+        for (many, ok) in [(0, false), (1, true), (16, true), (17, false)] {
+            let addresses = vec![range; many];
+            let from = UsableFrom { addresses };
+            assert_eq!(from.validate().is_ok(), ok, "{many}");
+        }
+        let addresses = ["203.0.113.0/24", "2001:db8:12::/48"];
+        let addresses = addresses.map(|r| IpRange::parse(r).unwrap()).to_vec();
+        let from = UsableFrom { addresses };
+        for (address, has) in [
+            ("203.0.113.0", true),
+            ("203.0.113.255", true),
+            ("203.0.112.255", false),
+            ("203.0.114.0", false),
+            ("::ffff:203.0.113.9", true),
+            ("::ffff:203.0.114.9", false),
+            ("2001:db8:12:ffff::1", true),
+            ("2001:db8:13::", false),
+            // The bits of 203.0.113.0, as an IPv6 address.
+            ("cb00:7100::", false),
+        ] {
+            assert_eq!(from.has(address.parse().unwrap()), has, "{address}");
+        }
+        for not_all in [json!({}), json!({"addresses": [], "networks": []})] {
+            assert!(serde_json::from_value::<UsableFrom>(not_all).is_err());
+        }
     }
 
     /// Q672 a: every key ends, after 90 days when nothing is said, and at most 366.
