@@ -41,6 +41,8 @@ torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --project acme/web
 - `corp` is the name of an identity provider of your organization: the service where its people have their accounts. After the first `/`
   comes the **identifier** of the user or the group, exactly as the provider gives it. For a user it is never an e-mail
   address or a display name. Nothing can check it: with a mistake in it, the role is given to nobody.
+- A [service account](service-accounts.md) of your organization is written with its full name:
+  `torngat access grant editor orgs/acme/serviceAccounts/deploy --project acme/web`.
 - Give roles to groups when you can. An organization or a project can have 256 of these grants.
 - Some providers name a group by a name, not by an id. A group deleted and made again under that name then gets the
   access of the first one. When the provider is marked so, `grant` says it and asks you to type the provider's name (in a
@@ -49,8 +51,8 @@ torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --project acme/web
 - `list` shows an ID for each: `revoke` takes it. `--inherited` adds those given on the organization, if you may list them
   there; if not, it says that they are not shown.
 - **COUNTS** is `no` with a reason when a grant gives nothing: `provider_disabled` or `provider_gone` for its identity
-  provider, `unreadable` when what is stored is damaged. Revoke a damaged one, and give the role again. `unknown` means
-  that it cannot be told now.
+  provider, `account_gone` for a service account that was deleted, `unreadable` when what is stored is
+  damaged. Revoke a damaged one, and give the role again. `unknown` means that it cannot be told now.
 - What you take back is gone from the next request on.
 
 ## Roles of your own
@@ -131,8 +133,8 @@ torngat deny-rule delete acme/no-prod-deletes
   the two is needed: the project is never taken from `TORNGAT_PROJECT`. Nothing in a project lifts a rule.
   To hold the [tags](tags.md) of a project, put the rule on the organization: tags are changed with a permission there, so a rule on the
   project does not hold them.
-- **Who** (`--for`, 1 to 4 times): `all`, `users`, `service_accounts`, or one `user:PROVIDER/ID` or `group:PROVIDER/ID`, written as in a role.
-  `--except` lets up to 4 of them through.
+- **Who** (`--for`, 1 to 4 times): `all`, `users`, `service_accounts`, or one `user:PROVIDER/ID`, `group:PROVIDER/ID` or
+  `orgs/ORG/serviceAccounts/ACCOUNT` (a service account of your organization), written as in a role. `--except` lets up to 4 of them through.
 - **What**: `--permission`, up to 16 by name, or `--changes`: everything that is more than reading, consoles too.
 - **An administrator's key passes every rule**: `all` is everybody of your organization, people and service accounts, not the platform's
   operator. Do not try a rule with such a key: the disk is deleted.
@@ -152,9 +154,9 @@ torngat deny-rule delete acme/no-prod-deletes
   group does not let them through.
 - A rule names a person as one identity provider knows them. The same person signed in through another provider is not named by it, nor is a
   service account that they can use.
-- A rule can also be about one service account of the organization, or let one through, in the API alone for now:
-  `{"kind": "service_account", "owner": {"kind": "organization", "org": "acme"}, "account": "app"}`. An account that a rule is about cannot be deleted:
-  delete the rule first. An exception for an account that was deleted since lets nobody through.
+- A service account that a rule is about cannot be deleted: delete the rule first. An exception for an account that was deleted
+  since lets nobody through. In the API an account is
+  `{"kind": "service_account", "owner": {"kind": "organization", "org": "acme"}, "account": "app"}`.
 - An exception for somebody of an identity provider that was deleted since lets nobody through. The rule still says `active`.
 - **A rule can hold back the emergency stop of an identity provider**, when it denies you every change or `iam.identityProviders.update`.
   Delete the rule first, or ask the platform's operator, whose key no rule holds back.

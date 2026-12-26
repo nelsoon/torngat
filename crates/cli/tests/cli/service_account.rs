@@ -203,6 +203,105 @@ async fn a_service_account_is_made_stopped_and_deleted() {
     }
 }
 
+/// By the name that the list shows. One of another owner is refused with the reason, and gets nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_account_is_given_a_role_and_loses_it() {
+    let a = Accounts::new().await;
+    a.e.ok(&["project", "create", "acme/web"]).await;
+    a.e.ok(&["org", "create", "other"]).await;
+    a.ok(&["create", "other/app"]).await;
+    let (app, web) = ("orgs/acme/serviceAccounts/app", "--project=acme/web");
+    let grant = |who, on| ["access", "grant", "editor", who, on];
+    let made = a.e.ok(&grant(app, web)).await.json();
+    let principal = &made["spec"]["principal"];
+    assert_eq!(principal["kind"], "service_account");
+    let owner = json!({"kind": "organization", "org": "acme"});
+    assert_eq!(
+        (&principal["owner"], &principal["account"]),
+        (&owner, &json!("app"))
+    );
+
+    let list = ["access", "list", web];
+    let listed = a.e.ok(&list).await.stdout;
+    let id = made["metadata"]["uid"].as_str().unwrap();
+    let row = listed.lines().find(|l| l.starts_with(id)).unwrap();
+    assert!(row.split_whitespace().any(|cell| cell == app), "{listed}");
+    a.e.ok(&["access", "revoke", id, web]).await;
+
+    let (other, of_web) = (
+        "orgs/other/serviceAccounts/app",
+        "orgs/acme/projects/web/serviceAccounts/app",
+    );
+    let (away, none) = (
+        "only in its own organization",
+        "there is no service account",
+    );
+    for (who, on, why) in [
+        (other, web, away),
+        (other, "--org=acme", away),
+        ("platform/serviceAccounts/app", web, away),
+        (of_web, "--org=acme", "only in its own project"),
+        (of_web, web, none),
+        ("orgs/acme/serviceAccounts/ghost", web, none),
+    ] {
+        let o = a.e.exec(&grant(who, on), "key", &a.api).await;
+        assert_eq!(o.code, 1, "{who}: {}", o.stdout);
+        assert!(o.stderr.contains(why), "{who} {on}: {}", o.stderr);
+    }
+    assert!(!a.e.ok(&list).await.stdout.contains("serviceAccounts"));
+}
+
+/// A deny rule is about one account, or lets one through, by the same name; one of another
+/// organization is refused, and an account that a rule is about is not deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deny_rule_names_a_service_account() {
+    let a = Accounts::new().await;
+    a.ok(&["create", "acme/backup"]).await;
+    a.e.ok(&["org", "create", "other"]).await;
+    a.ok(&["create", "other/app"]).await;
+    let (app, backup) = (
+        "orgs/acme/serviceAccounts/app",
+        "orgs/acme/serviceAccounts/backup",
+    );
+    let create = |name, who| {
+        let rule = ["deny-rule", "create", name, "--whole-org", "--changes"];
+        [&rule[..], &["--for", who]].concat()
+    };
+    let one = create("acme/one", app);
+    let made = a.e.ok(&one).await.json();
+    let named = |v: &Value| {
+        let v = &v[0];
+        assert_eq!(v["kind"], "service_account");
+        assert_eq!(v["owner"], json!({"kind": "organization", "org": "acme"}));
+        v["account"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(named(&made["spec"]["principals"]), "app");
+    let others = [&create("acme/others", "all")[..], &["--except", backup]].concat();
+    let made = a.e.ok(&others).await.json();
+    assert_eq!(named(&made["spec"]["except"]), "backup");
+
+    let listed = a.e.ok(&["deny-rule", "list", "--org", "acme"]).await.stdout;
+    assert!(listed.contains(app) && listed.contains(backup), "{listed}");
+    let o = a.run(&["delete", "acme/app", "--confirm", "app"]).await;
+    assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("deny rules name"), "{}", o.stderr);
+
+    for (who, why) in [
+        (
+            "orgs/other/serviceAccounts/app",
+            "its own organization only",
+        ),
+        (
+            "orgs/acme/serviceAccounts/ghost",
+            "there is no service account",
+        ),
+    ] {
+        let o = a.e.exec(&create("acme/x", who), "key", &a.api).await;
+        assert_eq!(o.code, 1, "{who}: {}", o.stdout);
+        assert!(o.stderr.contains(why), "{who}: {}", o.stderr);
+    }
+}
+
 /// One made again under the name meanwhile is another account: it stays.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_service_account_delete_removes_the_account_it_saw_and_no_other() {

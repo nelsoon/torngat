@@ -4,7 +4,7 @@
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use torngat_api::Name;
-use torngat_api::iam::{Identity, Principal, RoleBindingError, RoleName};
+use torngat_api::iam::{AccountOwner, AccountRef, Identity, Principal, RoleBindingError, RoleName};
 
 use crate::Cli;
 use crate::common::{
@@ -56,10 +56,35 @@ impl On {
     }
 }
 
-/// `user:PROVIDER/ID` or `group:PROVIDER/ID`. The identifier is all that follows the first `/`: it
-/// can hold anything.
+/// The service account of the full name `s`, as [`AccountOwner::full_name`] writes it. One of another
+/// owner is read too: the server says why it is given no role there.
+fn account_named(s: &str) -> Option<AccountRef> {
+    let (owner, account) = s.split_once("/serviceAccounts/")?;
+    let name = |s: &str| Name::new(s).ok();
+    let platform = AccountOwner::Platform {};
+    let owner = match owner.split('/').collect::<Vec<_>>()[..] {
+        [_] if owner == platform.node().to_string() => platform,
+        ["orgs", org] => AccountOwner::Organization { org: name(org)? },
+        ["orgs", org, "projects", project] => AccountOwner::Project {
+            org: name(org)?,
+            project: name(project)?,
+        },
+        _ => return None,
+    };
+    Some(AccountRef {
+        owner,
+        account: name(account)?,
+        account_uid: None,
+    })
+}
+
+/// `user:PROVIDER/ID`, `group:PROVIDER/ID`, or a service account by its full name. The identifier is
+/// all that follows the first `/`: it can hold anything.
 pub(crate) fn parse_principal(s: &str) -> Result<Principal, &'static str> {
-    const FORM: &str = "user:PROVIDER/ID or group:PROVIDER/ID";
+    const FORM: &str = "user:PROVIDER/ID, group:PROVIDER/ID or orgs/ORG/serviceAccounts/ACCOUNT";
+    if let Some(account) = account_named(s) {
+        return Ok(Principal::ServiceAccount(account));
+    }
     let (kind, who) = s.split_once(':').ok_or(FORM)?;
     let (provider, id) = who.split_once('/').ok_or(FORM)?;
     if id.is_empty() {
@@ -181,7 +206,8 @@ pub(crate) enum AccessCmd {
         #[arg(long, value_parser = ["organization"], requires = "role")]
         role_owner: Option<String>,
     },
-    /// Give a role to a user or a group. You can only give a role of which you hold everything
+    /// Give a role to a user, a group or a service account. You can only give a role of which you
+    /// hold everything
     Grant {
         /// A role, as `torngat role list` names it
         #[arg(value_parser = parse_role)]
@@ -191,7 +217,8 @@ pub(crate) enum AccessCmd {
         #[arg(long, value_parser = ["organization"])]
         role_owner: Option<String>,
         /// user:PROVIDER/ID or group:PROVIDER/ID, with the identifier exactly as the identity
-        /// provider gives it: never an e-mail address or a display name for a user
+        /// provider gives it: never an e-mail address or a display name for a user. A service account of
+        /// the organization: orgs/ORG/serviceAccounts/ACCOUNT, as `torngat access list` shows it
         #[arg(value_parser = parse_principal)]
         principal: Principal,
         #[command(flatten)]
@@ -569,6 +596,36 @@ mod tests {
         ] {
             assert!(parse_principal(bad).is_err(), "{bad}");
         }
+    }
+
+    /// An account is written as it is shown everywhere, its owner in the name.
+    #[test]
+    fn an_account_is_given_a_role_by_its_full_name() {
+        for name in [
+            "platform/serviceAccounts/app",
+            "orgs/acme/serviceAccounts/app",
+            "orgs/acme/projects/dev/serviceAccounts/app",
+        ] {
+            let Ok(Principal::ServiceAccount(read)) = parse_principal(name) else {
+                unreachable!("{name}")
+            };
+            assert_eq!(read.owner.full_name(&read.account), name);
+            assert_eq!(read.account_uid, None);
+        }
+        for bad in [
+            "acme/app",
+            "acme/serviceAccounts/app",
+            "/v1/orgs/acme/serviceAccounts/app",
+            "orgs/acme/serviceAccounts/",
+            "orgs/acme/serviceAccounts/app/keys",
+            "orgs/Acme/serviceAccounts/app",
+            "orgs/acme/projects/serviceAccounts/app",
+        ] {
+            assert!(parse_principal(bad).is_err(), "{bad}");
+        }
+        // A person's identifier can hold the same words.
+        let ann = parse_principal("user:corp/x/serviceAccounts/app").unwrap();
+        assert!(matches!(ann, Principal::User(who) if who.id == "x/serviceAccounts/app"));
     }
 
     /// What is added and taken out is of what the role holds; a mistyped name to take out is told, and
