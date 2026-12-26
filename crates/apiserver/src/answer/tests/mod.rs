@@ -11,6 +11,7 @@ use axum::http::{HeaderMap, Request, header};
 use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use torngat_accounts::testing as passkeys;
 use torngat_api::compute::Instance;
 use torngat_api::condition::{Condition, ConditionTag, ConditionTagValue};
 use torngat_api::constraints::{Constraints, ConstraintsRecord, ConstraintsSpec};
@@ -121,8 +122,8 @@ struct Stored {
     bindings: bool,
     /// The limits of the organization, if some are set.
     limits: Option<ConstraintsSpec>,
-    /// Whether its custom limit, which is always there, can be read.
-    custom_limits_read: bool,
+    /// Whether the organization has an emergency account, with two passkeys.
+    emergency: bool,
 }
 
 /// The record of the condition `shown`.
@@ -218,7 +219,7 @@ impl Stored {
             freeze: None,
             bindings: true,
             limits: None,
-            custom_limits_read: true,
+            emergency: false,
         }
     }
 
@@ -293,6 +294,20 @@ impl Stored {
                 &[&["state"], record].concat(),
                 state.encode().unwrap(),
             );
+        }
+        if self.emergency {
+            let (site, mut first) = (passkeys::site(), passkeys::Device::es256());
+            let (at, uid) = (crate::handlers::now(), self.organization.metadata.uid);
+            let (code, account) = passkeys::opened(&site, &mut first, uid, at);
+            let mut second = passkeys::Device::es256();
+            second.id = vec![2; 32];
+            let second = passkeys::passkey(&site, &second);
+            let (account, _) = account.added(second, "safe", at).unwrap();
+            let acme = Name::new("acme").unwrap();
+            let (keyspace, path) = torngat_iam::emergency_code_path(&acme);
+            put(keyspace, &path, code.encode().unwrap());
+            let (keyspace, path) = torngat_iam::emergency_account_path(&acme);
+            put(keyspace, &path, account.encode().unwrap());
         }
         for (keyspace, kind, objects) in [
             ("compute", "instances", each(&self.instances)),
@@ -930,6 +945,13 @@ fn row(route: &Route) -> Option<Row> {
         let mut row = Row::new(&shown, ask(live(), "", ""));
         row.all = Some(set(&["changes", "passkeys", "state", "uses"]));
         return (route.verb == Verb::Get).then_some(row);
+    }
+
+    if route.path == crate::emergency_account::REMOVE {
+        let stored = || with(|s| s.emergency = true);
+        let of = |name: &str| ask(stored(), "", json!({"name": name}));
+        let row = nothing(of("safe")).refuses(404, of("cellar"));
+        return Some(row.refuses(400, ask(stored(), "", "{}")));
     }
 
     if route.path.ends_with("/policy") {

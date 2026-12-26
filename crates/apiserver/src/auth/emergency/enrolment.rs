@@ -200,7 +200,6 @@ impl Stranger {
         let passkey = self.passkeys()?.confirm(&taken.who, sealed, &answer, at);
         let passkey = passkey.map_err(|why| not_taken(org, why))?;
         let needs = taken.needs();
-        let uid = self.is_fit(org, &taken.found, needs).await?;
         let Taken { code, found, .. } = taken;
         let with = code.as_ref().map(|(_, record)| record.kind());
         let writes = match (&code, found.account()) {
@@ -208,13 +207,16 @@ impl Stranger {
                 let made = record.enrolled(code, &found.account, passkey, name, at);
                 let (account, used) = made.map_err(|why| self.refused(org, why))?;
                 let mut writes = recording(org, &account, &used)?;
-                writes.push(state_as(&organization(org), uid, Life::Active)?);
+                let of = organization(org);
+                let uid = resolved(&of, found.state)?;
+                writes.push(state_as(&of, uid, Life::Active)?);
                 writes.push(Operation::Delete {
                     key: session_key(org)?,
                 });
                 writes
             }
             (None, Some(account)) => {
+                self.is_fit(org, &found, needs).await?;
                 let (account, used) = account
                     .added(passkey, name, at)
                     .map_err(|why| not_taken(org, why))?;

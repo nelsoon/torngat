@@ -23,7 +23,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
 use torngat_accounts::{Account, Asked, CodeRecord, Passkey, Passkeys, Refused, SignInAnswer, Use};
 use torngat_api::Name;
-use torngat_api::emergency::{EmergencyChallenge, EmergencySignInRequest};
+use torngat_api::emergency::{ChallengePurpose, EmergencyChallenge, EmergencySignInRequest};
 use torngat_api::session::WEB_CLIENT;
 use torngat_api::tenancy::StateKey;
 use torngat_iam::{
@@ -132,17 +132,6 @@ fn bound_to(org: &Name) -> Uuid {
 pub struct ChallengeQuery {
     #[serde(default)]
     purpose: ChallengePurpose,
-}
-
-/// What the answer to a challenge is for. It does for nothing else.
-#[derive(Debug, Default, Clone, Copy, serde::Deserialize)]
-#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
-#[serde(rename_all = "snake_case")]
-enum ChallengePurpose {
-    #[default]
-    SignIn,
-    /// To begin the enrolment of another passkey.
-    Enrolment,
 }
 
 /// `POST /v1/orgs/{org}/emergency:challenge`: a challenge for a passkey of the account. Nothing is read,
@@ -423,17 +412,17 @@ impl Stranger {
         Err(ApiError::SignInBusy)
     }
 
-    /// Refuses an organization that is not there, or not as `needs` says, as it was `found`. Its uid.
-    async fn is_fit(&self, org: &Name, found: &Found, needs: Needs) -> Result<Uuid, ApiError> {
+    /// Refuses an organization that is not there, or not as `needs` says, as it was `found`.
+    async fn is_fit(&self, org: &Name, found: &Found, needs: Needs) -> Result<(), ApiError> {
         let of = organization(org);
-        let uid = resolved(&of, found.state)?;
+        resolved(&of, found.state)?;
         if matches!(needs, Needs::Empty) {
             refuse_in_use(&self.state, org).await?;
         }
         if !matches!(needs, Needs::Nothing) {
             refuse_frozen(&self.state, &of).await?;
         }
-        Ok(uid)
+        Ok(())
     }
 
     /// What is told of an answer that did not hold. That its challenge is over says nothing of the account:

@@ -141,6 +141,11 @@ pub const PARAMETERS: &[(&str, &str)] = &[
         "The name of the new provider network.",
     ),
     (
+        "purpose",
+        "What the answer to the challenge is for: `sign_in`, also if absent; `enrolment`, to begin the \
+         enrolment of another passkey.",
+    ),
+    (
         "request_id",
         "A UUID of the client's own for this create: sent again with the same one, the create is \
          not done twice.",

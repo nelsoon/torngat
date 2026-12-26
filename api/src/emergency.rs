@@ -34,6 +34,18 @@ pub const MAX_CODE_TTL_SECONDS: u64 = 7 * 24 * 60 * 60;
 /// And at least.
 pub const MIN_CODE_TTL_SECONDS: u64 = 60;
 
+/// The `purpose` of `POST /v1/orgs/{org}/emergency:challenge`. The answer does for nothing else.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ChallengePurpose {
+    /// To sign in.
+    #[default]
+    SignIn,
+    /// To begin the enrolment of another passkey.
+    Enrolment,
+}
+
 /// The answer to `POST /v1/orgs/{org}/emergency:challenge`: what a page gives to
 /// `navigator.credentials.get()`. It lists no passkey, and is the same whether there is such an
 /// organization or account.
@@ -378,6 +390,8 @@ mod tests {
         };
         known(&confirm, &format!(r#"{{"name":"vault","answer":{sent}}}"#));
         known(&RemoveEmergencyPasskey { name }, r#"{"name":"vault"}"#);
+        known(&ChallengePurpose::default(), r#""sign_in""#);
+        known(&ChallengePurpose::Enrolment, r#""enrolment""#);
     }
 
     #[test]

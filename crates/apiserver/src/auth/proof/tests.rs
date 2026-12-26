@@ -314,7 +314,7 @@ fn every_create_and_resize_is_checked() {
         "platform/nodes.rs update_node: update_object",
         "tenancy.rs update: update_object",
     ];
-    const DIRECT: [&str; 69] = [
+    const DIRECT: [&str; 68] = [
         // What the ways above write with.
         "auth/proof.rs transact: .transact",
         "auth/proof.rs write_one: .transact",
@@ -370,6 +370,8 @@ fn every_create_and_resize_is_checked() {
         "auth/exchange.rs commit: .transact",
         // The emergency account's one session, which is no resource either, and its own record.
         "auth/emergency.rs commit: .transact",
+        // It takes a passkey away from that account.
+        "emergency_account.rs remove_emergency_passkey: transact_within",
         // An organization's service accounts and their keys: their numbers are bounded where they are
         // made, and none of the organization's limits is on them.
         "service_accounts.rs write: write_in",
