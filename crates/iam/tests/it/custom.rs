@@ -62,6 +62,7 @@ fn user(owner: Owner, provider: u128, id: &str) -> Who {
         provider_uid: uid(provider),
         id: id.to_owned(),
         groups: Groups::NotStated,
+        emergency: false,
     })
 }
 

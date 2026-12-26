@@ -64,6 +64,7 @@ pub fn person_of(owner: PersonOwner, provider: u128, subject: &str, groups: Grou
         groups,
         groups_are_names: false,
         until: OffsetDateTime::UNIX_EPOCH,
+        emergency: false,
     })
 }
 

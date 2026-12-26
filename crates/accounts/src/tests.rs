@@ -3,3 +3,4 @@
 mod checks;
 mod device;
 mod forms;
+mod records;

@@ -90,6 +90,7 @@ fn person_of(
         groups: torngat_api::identity::Groups::NotStated,
         groups_are_names: false,
         until: time::OffsetDateTime::UNIX_EPOCH,
+        emergency: false,
     })
 }
 

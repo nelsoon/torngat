@@ -2,7 +2,12 @@
 //!
 //! Text form: `torngate1.<id>.<secret>`
 //! - `id`: 8 random bytes (16 hex), the lookup key; not secret.
-//! - `secret`: 32 random bytes (64 hex). Only its SHA-256 is stored.
+//! - `secret`: 32 random bytes (64 hex), stored nowhere.
+//!
+//! What is stored is a chain of two hashes (Lamport, CACM 24(11), 1981; as in RFC 2289): the *answer*
+//! is the SHA-256 of the secret, the *lock* the SHA-256 of the answer. The lock is stored when the code
+//! is made, the answer once it was used: it shows whoever has the lock that the code was there, and
+//! gives the code to nobody.
 
 use torngat_pki::{PkiError, digest_eq, hex, hex_sha256, random, unhex};
 use zeroize::Zeroizing;
@@ -17,7 +22,21 @@ pub struct EnrolmentCode {
 
 shows_nothing!(EnrolmentCode);
 
+/// The hash of an answer, of its text.
+fn lock_of(answer: &str) -> String {
+    hex_sha256(answer.as_bytes())
+}
+
+/// Whether `answer` is the one that `lock` waits for. In constant time.
+pub(crate) fn answers(answer: &str, lock: &str) -> bool {
+    digest_eq(&lock_of(answer), lock)
+}
+
 impl EnrolmentCode {
+    /// Default and longest time a code can be used.
+    pub const DEFAULT_TTL: time::Duration = time::Duration::hours(24);
+    pub const MAX_TTL: time::Duration = time::Duration::days(7);
+
     pub fn generate() -> Result<Self, PkiError> {
         Ok(Self {
             id: hex(&random::<8>()?),
@@ -49,13 +68,18 @@ impl EnrolmentCode {
         })
     }
 
-    /// What is stored of the secret.
-    pub fn hash(&self) -> String {
+    /// What is stored once the code was used.
+    pub(crate) fn answer(&self) -> String {
         hex_sha256(&*self.secret)
     }
 
-    /// Whether this is the code whose hash was stored. In constant time.
-    pub fn matches(&self, stored_hash: &str) -> bool {
-        digest_eq(&self.hash(), stored_hash)
+    /// What is stored when the code is made.
+    pub(crate) fn lock(&self) -> String {
+        lock_of(&self.answer())
+    }
+
+    /// Whether this is the code whose lock was stored. In constant time.
+    pub(crate) fn matches(&self, lock: &str) -> bool {
+        answers(&self.answer(), lock)
     }
 }

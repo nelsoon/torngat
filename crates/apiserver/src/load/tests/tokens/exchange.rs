@@ -83,6 +83,7 @@ impl SignedIn {
             groups: torngat_api::identity::Groups::NotStated,
             groups_are_names: true,
             until: from + lasts,
+            emergency: false,
         };
         let sign_in = torngat_iam::SignIn {
             person: &person,

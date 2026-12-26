@@ -48,6 +48,7 @@ impl As {
                 provider_uid: IDP,
                 id: id.into(),
                 groups: torngat_api::identity::Groups::NotStated,
+                emergency: false,
             },
             Roles::default(),
         )
@@ -61,6 +62,7 @@ impl As {
                 provider_uid: PLATFORM_IDP,
                 id: id.into(),
                 groups: torngat_api::identity::Groups::NotStated,
+                emergency: false,
             },
             Roles::default(),
         )
