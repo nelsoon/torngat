@@ -1199,9 +1199,8 @@ pub fn error_text(http_status: u16, body: &[u8]) -> String {
 /// show them, and what helps when there is no answer or they cannot be read.
 fn of_custom_limits(detail: &Value) -> String {
     if detail["reason"] == CUSTOM_LIMITS_UNREADABLE {
-        return ". If the platform was just updated or put back, ask its operator first. Else an \
-                administrator of the organization deletes them all: torngat custom-limit \
-                delete-all ORG"
+        return ". The command for it is torngat custom-limit delete-all ORG; if the platform was \
+                just updated or put back, ask its operator first"
             .into();
     }
     let failures = detail["failures"].as_array();
