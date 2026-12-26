@@ -214,7 +214,8 @@ impl NewKey {
             let earlier = there.then(|| KeyFile::read(file).and_then(|key| key.fingerprint()));
             match earlier {
                 Some(Ok(earlier)) => format!(
-                    "{e}. It holds a key: if an earlier run of this command made it, finish with: {}",
+                    "{e}. It holds a key, which may not be yours: whoever has it would be the account. \
+                     Only if you made this file, by an earlier run of this command, finish with: {}",
                     self.finishing(&earlier)
                 ),
                 _ => e,

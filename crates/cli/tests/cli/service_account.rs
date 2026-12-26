@@ -246,9 +246,12 @@ async fn a_service_account_s_key_is_made_here_and_never_sent() {
         assert!(text.lines().all(|line| !sent.contains(line)), "{sent}");
     }
 
-    // Never over a file. The one there may be of a run that was cut: how to go on is said.
+    // Never over a file. The one there may be of a run that was cut: how to go on is said, and that it
+    // may be a key that somebody else put there.
     let o = a.run(&create).await;
     assert_eq!(o.code, 1);
+    assert!(o.stderr.contains("may not be yours"), "{}", o.stderr);
+    assert!(o.stderr.contains("Only if you made"), "{}", o.stderr);
     assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
     a.ok(&finishing(&o)).await;
     std::fs::write(a.file("notes"), "mine").unwrap();

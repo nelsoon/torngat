@@ -44,14 +44,22 @@ echo '{"spec": {"role": "editor", "principal": {"kind": "service_account",
 
 ## Use it
 
-The program gives the key file to the client by its path, and no `--session`:
+The program gives the client the address of each controller, the cluster's CA certificate (`ca.pem`, from your administrator,
+[checked](sign-in.md#sign-in) as at a sign-in) and the key file by its path, and no `--session`:
 
 ```sh
-torngat --key-file ./deploy-ci.pem whoami --organization acme
-torngat --key-file ./deploy-ci.pem --project acme/web instance list
+torngat --api https://192.0.2.11:8443,https://192.0.2.12:8443 --ca-file ./ca.pem --key-file ./deploy-ci.pem whoami --organization acme
 ```
 
-- `TORNGAT_KEY_FILE=FILE` says the same. Never put the key itself in an argument or a variable.
+Or once for all its commands:
+
+```sh
+export TORNGAT_API=https://192.0.2.11:8443,https://192.0.2.12:8443 TORNGAT_CA_FILE=./ca.pem TORNGAT_KEY_FILE=./deploy-ci.pem
+torngat --project acme/web instance list
+```
+
+- **With a key file the client takes nothing from a session**: without an address it asks its own machine.
+- These variables hold paths. Never put the key itself in an argument or a variable.
 - Any other HTTPS client can present the file as its client certificate: see [the user guide](README.md).
 - The key works in your organization alone, at the address where people sign in too.
 
@@ -67,11 +75,15 @@ An account can have two keys, ended ones among them:
 
 ```sh
 torngat service-account disable acme/deploy     # stops every key of the account
+torngat service-account get acme/deploy         # shows its keys
 torngat service-account key delete acme/deploy ci
 torngat service-account enable acme/deploy
 ```
 
-`key delete` alone is enough when you know which key it is.
+- **Delete the stolen key before `enable`, or both keys when you are not sure which one it is**: `enable` makes every key that is
+  still there work again. Then make new keys.
+- While your organization is [frozen](projects.md), you can disable the account and delete its keys. `enable` and new keys are
+  refused until the freeze is lifted.
 
 ## All commands
 
@@ -89,13 +101,16 @@ torngat service-account enable acme/deploy
 
 - **`key create` ends without an answer.** The key is in your file, and it is not known whether the platform recorded it. The error
   gives the command that finishes the work, with `--fingerprint`. You can run it as often as you like. If you gave `--api`,
-  `--ca-file` or `--key-file` to the first command, give them to this one too.
+  `--ca-file`, `--key-file` or `--session` to the first command, give them to this one too.
 - **`key create` is refused.** Nothing was recorded, and the file that it had just made is removed. If the error says that the key is
   not known to be recorded, the file stays: go on as above.
-- **The file is there already.** The command stops. If an earlier run made the file, the error gives the command that finishes it.
+- **The file is there already.** The command stops. When the file holds a key, the error gives the command that records it: run
+  that **only if you made the file**. In a folder that others can write to it can be somebody else's key, who would then be the
+  service account. Else give another `--out`.
 - **`401` with a key that should work.** The key ended or was removed, or its account is disabled: `torngat service-account get`
-  shows which. A program that goes on with a removed
-  key is told `429` after a while: give it the new one, or stop it.
+  shows which. Or the address is wrong: a service account's key is taken at port 8443 of the controllers only, not at
+  `127.0.0.1:8080`, where the client goes when it is given no address. A program that goes on with a removed key is told
+  `429` after a while: give it the new one, or stop it.
 - **`403`.** The account has no role that allows it there.
 - **An account is `unreadable`.** The platform cannot read what it has stored of it, and none of its keys works. Delete it and make it
   again.

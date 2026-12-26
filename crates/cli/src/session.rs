@@ -956,7 +956,7 @@ pub(crate) async fn whoami(c: &Client, organization: Option<&Name>) -> Result<()
     let path = match (organization, c.session()) {
         (Some(organization), _) => whoami_path(organization),
         (None, Some(session)) => whoami_path(&session.read()?.organization),
-        (None, None) => return Err("with the administrator's key, give --organization".into()),
+        (None, None) => return Err("with a key file, give --organization".into()),
     };
     print_json(&parse(&c.request("GET", &path, None).await?)?);
     Ok(())
