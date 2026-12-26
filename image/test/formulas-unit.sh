@@ -15,8 +15,8 @@ unit=$(realpath "${1:?UNIT}") program=$(realpath "${2:?PROGRAM}")
 # The unit's name is that of its user and of its directory in /run too.
 real=$(basename "$unit" .service)
 case $real in
-  torngat-formulas) serves=limits word= ;;
-  torngat-formulas-conditions) serves=conditions word=" conditions" ;;
+  torngat-formulas) serves=limits word= other=torngat-formulas-conditions ;;
+  torngat-formulas-conditions) serves=conditions word=" conditions" other=torngat-formulas ;;
   *) echo "formulas-unit: $real is no unit of the formula program" >&2; exit 1 ;;
 esac
 name=$real-check
@@ -174,6 +174,13 @@ PY
     python3 -I -c "$(cat "$reached")" <<<"$known
 $sock") || fail "cannot look for the sockets that it reaches"
   [ "$got" = "$sock" ] || fail "it reaches these sockets, not its own alone: $(xargs <<<"$got")"
+  # Its socket is out of reach of the other unit's user. That its caller reaches it is the control.
+  reaches() {
+    setpriv --reuid "$(id -u "$1")" --regid "$(id -g "$1")" --clear-groups python3 -I -c "$(cat "$reached")" <<<"$sock"
+  }
+  [ "$(reaches torngat-tenant)" = "$sock" ] || fail "torngat-tenant does not reach its socket"
+  got=$(reaches "$other") || fail "cannot look for the socket as $other"
+  [ -z "$got" ] || fail "$other reaches its socket"
   # The namespace of the running service, and a connection out of it to a listener that the host
   # itself reaches.
   [ "$(readlink "/proc/$pid/ns/net")" != "$(readlink /proc/1/ns/net)" ] || fail "it is in the host's network"

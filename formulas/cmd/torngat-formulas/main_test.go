@@ -341,9 +341,10 @@ func TestAProgramServesLimitsOrConditions(t *testing.T) {
 	}
 }
 
-// What customers write in limits does not hold up the conditions that access rests on: these are
-// judged by a program of their own. With four callers keeping the limits' program at its most costly
-// requests, a lone condition is answered within the 250 ms that the API waits. The log has the times.
+// A smoke test: with four callers keeping the limits' program at its most costly requests, half of the
+// lone conditions asked of a program of their own are answered within the 250 ms that the API waits.
+// The log has the times. What holds the two apart is that each serves its own view alone
+// (TestAProgramServesLimitsOrConditions) and has a unit of its own (crates/torngatd).
 func TestAConditionIsAnsweredWhileTheLimitsAreBusy(t *testing.T) {
 	limits, conditions := run(t), run(t, "conditions")
 	const one = `{"id":1,"op":"evaluate","env":"condition/1","formulas":["resource.tags.env == 'prod'"],` +
