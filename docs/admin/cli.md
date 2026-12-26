@@ -648,6 +648,8 @@ torngat deny-rule delete acme/no-changes
 - A rule is written `ORG/RULE`, one on a project too. `list` shows them all, in **ON** where each counts.
 - `create` needs one of `--project ORG/PROJECT` and `--whole-org`, the organization with all of its projects. `TORNGAT_PROJECT` is never
   used here.
+- `--for` and `--except` take `all` (`--for` only), `users`, `service_accounts`, or one of them written as for `access grant`: a user, a
+  group or a service account.
 - The rule `no-changes` stops everybody of the organization, whoever made it too: they can still delete it. `create` prints the command that takes
   the rule back.
 - `create` warns when an exception is a group of a provider marked with `--groups-are-names true`.

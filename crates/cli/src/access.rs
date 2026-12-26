@@ -61,8 +61,9 @@ impl On {
 fn account_named(s: &str) -> Option<AccountRef> {
     let (owner, account) = s.split_once("/serviceAccounts/")?;
     let name = |s: &str| Name::new(s).ok();
+    let platform = AccountOwner::Platform {};
     let owner = match owner.split('/').collect::<Vec<_>>()[..] {
-        ["platform"] => AccountOwner::Platform {},
+        [_] if owner == platform.node().to_string() => platform,
         ["orgs", org] => AccountOwner::Organization { org: name(org)? },
         ["orgs", org, "projects", project] => AccountOwner::Project {
             org: name(org)?,

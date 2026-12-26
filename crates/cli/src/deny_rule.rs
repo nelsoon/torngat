@@ -61,7 +61,8 @@ fn collection(org: &Name) -> String {
 }
 
 fn parse_who(s: &str) -> Result<DenyPrincipal, &'static str> {
-    const FORM: &str = "all, users, service_accounts, user:PROVIDER/ID or group:PROVIDER/ID";
+    const FORM: &str = "all, users, service_accounts, user:PROVIDER/ID, group:PROVIDER/ID or \
+                        orgs/ORG/serviceAccounts/ACCOUNT";
     Ok(match s {
         "all" => DenyPrincipal::All {},
         "users" => DenyPrincipal::Users {},
@@ -69,7 +70,7 @@ fn parse_who(s: &str) -> Result<DenyPrincipal, &'static str> {
         _ => match parse_principal(s).map_err(|_| FORM)? {
             Principal::User(who) => DenyPrincipal::User(who),
             Principal::Group(who) => DenyPrincipal::Group(who),
-            Principal::ServiceAccount(_) => return Err(FORM),
+            Principal::ServiceAccount(account) => DenyPrincipal::ServiceAccount(account),
         },
     })
 }
@@ -92,8 +93,8 @@ pub(crate) enum DenyRuleCmd {
         /// The rule is for the organization itself and all of its projects
         #[arg(long)]
         whole_org: bool,
-        /// Who it is about: all, users, service_accounts, user:PROVIDER/ID or group:PROVIDER/ID.
-        /// Several (at most 4): the option again
+        /// Who it is about: all, users, service_accounts, user:PROVIDER/ID, group:PROVIDER/ID or
+        /// orgs/ORG/serviceAccounts/ACCOUNT. Several (at most 4): the option again
         #[arg(long = "for", value_name = "WHO", value_parser = parse_who, required = true)]
         principals: Vec<DenyPrincipal>,
         /// Whom of them it lets through, written the same way. Several (at most 4): the option again
@@ -252,9 +253,20 @@ mod tests {
             json!(parse_who("group:corp//ops").unwrap()),
             json!({"kind": "group", "provider": "corp", "id": "/ops"})
         );
-        // One service account: in the API alone.
-        let account = "orgs/acme/serviceAccounts/app";
-        for bad in ["", "All", "all:", "user", "user:corp", "corp/ann", account] {
+        let owner = json!({"kind": "organization", "org": "acme"});
+        assert_eq!(
+            json!(parse_who("orgs/acme/serviceAccounts/app").unwrap()),
+            json!({"kind": "service_account", "owner": owner, "account": "app"})
+        );
+        for bad in [
+            "",
+            "All",
+            "all:",
+            "user",
+            "user:corp",
+            "corp/ann",
+            "acme/app",
+        ] {
             assert!(parse_who(bad).is_err(), "{bad}");
         }
     }
