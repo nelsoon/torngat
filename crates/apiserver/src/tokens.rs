@@ -4,7 +4,7 @@
 //!
 //! The organization that the path names says whose providers count, so a person is somebody in that
 //! organization alone. Its providers are read once a second at most, and at most [`READS`] such reads
-//! run at once ([`SignIn::providers_of`]): a token that nobody signed names any organization and
+//! run at once, 4 of them for one address ([`SignIn::providers_of`]): a token that nobody signed names any organization and
 //! costs no more. What was found then only refuses, or is checked again: the exchange's own read
 //! finds the provider's record as it is, and when it is another one by then, the token is checked
 //! again against the record of that moment ([`Presented::check`]).
@@ -21,7 +21,6 @@ use std::time::Duration;
 use axum::Extension;
 use axum::http::{HeaderMap, header};
 use time::OffsetDateTime;
-use tokio::sync::Semaphore;
 use tokio::time::Instant;
 use torngat_api::identity::{IdentityProvider, SubjectClaim, TokenAlgorithm};
 use torngat_api::tenancy::State as Life;
@@ -40,8 +39,9 @@ use zeroize::Zeroizing;
 use crate::ApiError;
 use crate::answer::Show;
 use crate::auth::Authorized;
+use crate::auth::bounds::{PROVIDER_READS_EACH, READS_EACH, ReadPlace, ReadPlaces};
 use crate::auth::exchange::Exchanges;
-use crate::auth::{account, session};
+use crate::auth::{Source, account, session};
 use crate::handlers::{last_segment, now};
 use crate::identity_providers::whole_record;
 use crate::load::{LOAD_WITHIN, Stamp, given_on};
@@ -91,19 +91,20 @@ fn bearer(value: &[u8]) -> Option<Token> {
         .then(|| Token(Arc::new(Zeroizing::new(token.to_vec()))))
 }
 
-/// What tokens and service accounts' keys are checked with, shared by its clones.
+/// What tokens and service accounts' keys are checked with, shared by its clones, and the address that
+/// asks, if its refusals are counted.
 #[derive(Debug, Clone)]
-pub(crate) struct SignIn(Arc<Inner>);
+pub(crate) struct SignIn(Arc<Inner>, Option<Source>);
 
 #[derive(Debug)]
 struct Inner {
     keys: ProviderKeys,
     /// By the organization's name.
     kept: Mutex<HashMap<Name, Arc<Slot>>>,
-    reads: Arc<Semaphore>,
+    reads: ReadPlaces,
     exchanges: Exchanges,
-    sessions: Arc<Semaphore>,
-    account_keys: Arc<Semaphore>,
+    sessions: ReadPlaces,
+    account_keys: ReadPlaces,
 }
 
 /// The providers of one organization, locked while they are read: the others who ask wait for it.
@@ -301,24 +302,30 @@ pub(crate) fn verified<'a>(
 
 impl SignIn {
     pub(crate) fn new(keys: ProviderKeys) -> Self {
-        Self(Arc::new(Inner {
+        let inner = Inner {
             keys,
             kept: Mutex::default(),
-            reads: Arc::new(Semaphore::new(READS)),
+            reads: ReadPlaces::new(READS, PROVIDER_READS_EACH),
             exchanges: Exchanges::default(),
-            sessions: Arc::new(Semaphore::new(session::READS)),
-            account_keys: Arc::new(Semaphore::new(account::READS)),
-        }))
+            sessions: ReadPlaces::new(session::READS, READS_EACH),
+            account_keys: ReadPlaces::new(account::READS, READS_EACH),
+        };
+        Self(Arc::new(inner), None)
     }
 
-    /// The places of the reads of service accounts' keys at once.
-    pub(crate) fn account_keys(&self) -> &Arc<Semaphore> {
-        &self.0.account_keys
+    /// The same, for a request from `source`: its reads are among those of that address.
+    pub(crate) fn asked_from(&self, source: Option<Source>) -> Self {
+        Self(self.0.clone(), source)
     }
 
-    /// The places of the reads of sessions at once.
-    pub(crate) fn sessions(&self) -> &Arc<Semaphore> {
-        &self.0.sessions
+    /// A place for the read of a service account's key; `None`: there is none now.
+    pub(crate) fn account_key_read(&self) -> Option<ReadPlace> {
+        self.0.account_keys.take(self.1)
+    }
+
+    /// A place for the read of a session; `None`: there is none now.
+    pub(crate) fn session_read(&self) -> Option<ReadPlace> {
+        self.0.sessions.take(self.1)
     }
 
     /// The places of the exchanges at once.
@@ -335,7 +342,7 @@ impl SignIn {
     }
 
     /// The providers of `org` as they were [`KEPT`] ago at most; while [`READS`] others are being
-    /// read, as they were when last read, however long ago. `503` when they never were, and when the
+    /// read, or the address's share of them, as they were when last read, however long ago. `503` when they never were, and when the
     /// read of the last [`KEPT`] was not answered.
     pub(crate) async fn providers_of(&self, seam: &Seam, org: &Name) -> Result<Known, ApiError> {
         let slot = self.slot(org)?;
@@ -351,7 +358,7 @@ impl SignIn {
                 _ => Err(ApiError::SignInUnchecked),
             };
         }
-        let Ok(place) = self.0.reads.clone().try_acquire_owned() else {
+        let Some(place) = self.0.reads.take(self.1) else {
             return last(&kept, true);
         };
         // In a task of its own, with its place and the organization's: a caller that goes away ends
@@ -376,8 +383,8 @@ impl SignIn {
     }
 
     #[cfg(all(test, feature = "test-util"))]
-    pub(crate) fn reads(&self) -> &Semaphore {
-        &self.0.reads
+    pub(crate) fn reads(&self) -> &tokio::sync::Semaphore {
+        self.0.reads.all()
     }
 
     #[cfg(all(test, feature = "test-util"))]

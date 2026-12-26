@@ -3,14 +3,14 @@
 //!
 //! It is looked up under the organization in the path, by one read of its record and of that
 //! organization's state, before anything is read for a decision: so nobody without a session's secret
-//! takes one of the places of the decisions' reads. At most [`READS`] are made at once.
+//! takes one of the places of the decisions' reads. At most [`READS`] are made at once, a share of them
+//! for one address ([`super::bounds`]).
 //!
 //! The record is what the caller's check rests on: when it is gone, whatever was let in with it writes
 //! nothing more ([`super::proof`]). A change of the provider's settings, its stop among them, is
 //! found by the decision, whose read has the provider's record too ([`still_vouched`]).
 
 use axum::extract::Extension;
-use tokio::sync::Semaphore;
 use torngat_api::Name;
 use torngat_api::session::SessionInfo;
 use torngat_api::view::Empty;
@@ -18,6 +18,7 @@ use torngat_iam::{Owner, StoredSession, session_path};
 use torngat_pki::SessionToken;
 use torngat_store::{Key, ReadSet, Versioned};
 
+use super::bounds::ReadPlace;
 use super::exchange::{Stored, TRIES, organization, session_info};
 use super::*;
 use crate::answer::Show;
@@ -25,6 +26,7 @@ use crate::crud::retry_wait;
 use crate::handlers::{now, store_key};
 use crate::load::{LOAD_WITHIN, Loaded};
 use crate::tenancy::{read_state, state_key};
+use crate::tokens::SignIn;
 
 /// Reads of sessions at once in one program: past them, `503` to come again. Chosen, not measured.
 pub const READS: usize = 64;
@@ -35,7 +37,7 @@ pub(super) struct Sent {
     /// `None`: it is no session, so nobody's.
     token: Option<Arc<SessionToken>>,
     org: Name,
-    reads: Arc<Semaphore>,
+    by: SignIn,
 }
 
 /// The session that a caller came with.
@@ -57,16 +59,15 @@ pub(super) enum Unread {
 }
 
 /// The uid of the organization `org`, if it is there, and what `key` holds, a credential's record in
-/// it: as the store has both now, in one view. One of `reads` is held until the read ends.
+/// it: as the store has both now, in one view. `place` is held until the read ends; `None`: there was none.
 pub(super) async fn read(
     state: &AppState,
     org: &Name,
     key: Key,
-    reads: &Arc<Semaphore>,
+    place: Option<ReadPlace>,
 ) -> Result<(Option<Uuid>, Option<Versioned>), Unread> {
     let not_now = |e: &dyn std::fmt::Display| Unread::NotNow(e.to_string());
-    let place = reads.clone().try_acquire_owned();
-    let place = place.map_err(|_| Unread::Busy)?;
+    let place = place.ok_or(Unread::Busy)?;
     let of = organization(org);
     let its_state = state_key(&of).map_err(|e| not_now(&e))?;
     let set = ReadSet::new(vec![its_state, key], Vec::new()).map_err(|e| not_now(&e))?;
@@ -83,9 +84,9 @@ pub(super) async fn read(
 }
 
 impl Sent {
-    pub(super) fn new(token: Option<SessionToken>, org: Name, reads: Arc<Semaphore>) -> Self {
+    pub(super) fn new(token: Option<SessionToken>, org: Name, by: SignIn) -> Self {
         let token = token.map(Arc::new);
-        Self { token, org, reads }
+        Self { token, org, by }
     }
 
     /// Whose session it is, as the store has it now. `401` without a reason unless its secret held;
@@ -94,7 +95,7 @@ impl Sent {
         let token = self.token.as_ref().ok_or(ApiError::Unauthenticated)?;
         let (keyspace, path) = session_path(&self.org, token.id());
         let key = store_key(keyspace, &path)?;
-        let read = read(state, &self.org, key.clone(), &self.reads).await;
+        let read = read(state, &self.org, key.clone(), self.by.session_read()).await;
         let (owner, found) = read.map_err(|e| match e {
             Unread::Busy => ApiError::SignInUnchecked,
             Unread::NotNow(why) => self.unread(why),

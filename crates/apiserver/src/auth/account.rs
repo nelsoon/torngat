@@ -3,19 +3,20 @@
 //!
 //! It is looked up under the organization in the path, by one read of its record and of that
 //! organization's state ([`session::read`]), before anything is read for a decision. At most
-//! [`READS`] are made at once, apart from those of sessions.
+//! [`READS`] are made at once, apart from those of sessions, a share of them for one address
+//! ([`super::bounds`]).
 //!
 //! Its record says whose key it is, and everything that ends the key changes that record: the key's
 //! removal, the account's delete and its stop. The caller's check rests on it, so whatever was let in
 //! with the key before writes nothing after ([`super::proof`]).
 
-use tokio::sync::Semaphore;
 use torngat_api::Name;
 use torngat_iam::{Account, AccountKeyRecord};
 
 use super::*;
 use crate::handlers::now;
 use crate::service_accounts::fingerprint_key;
+use crate::tokens::SignIn;
 
 /// Reads of the records of keys at once in one program: past them, `503` to come again. Chosen, not
 /// measured.
@@ -26,15 +27,23 @@ pub const READS: usize = 64;
 pub(super) struct Sent {
     pub(super) key: AdminFingerprint,
     pub(super) org: Name,
-    pub(super) reads: Arc<Semaphore>,
+    pub(super) by: SignIn,
 }
 
 impl Sent {
+    /// It, as it is remembered when it turns out to be nobody's.
+    pub(super) fn unknown(&self) -> UnknownKey {
+        UnknownKey {
+            key: self.key,
+            org: self.org.clone(),
+        }
+    }
+
     /// Whose key it is, as the store has it now: `401` without a reason when it is nobody's there;
     /// `503` while that cannot be told.
     pub(super) async fn check(&self, state: &AppState) -> Result<Caller, ApiError> {
         let key = fingerprint_key(&self.org, &self.key)?;
-        let read = session::read(state, &self.org, key.clone(), &self.reads).await;
+        let read = session::read(state, &self.org, key.clone(), self.by.account_key_read()).await;
         let (owner, found) = read.map_err(|e| match e {
             session::Unread::Busy => ApiError::KeyUnchecked,
             session::Unread::NotNow(why) => {

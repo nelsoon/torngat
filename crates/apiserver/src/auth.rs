@@ -3,7 +3,8 @@
 //! refused from a list at most a second old, taken only after a read of the store.
 //!
 //! Where the API takes the credentials of an organization ([`crate::customers_router`]), a key that is
-//! none of those can be a service account's there (`account`), and a person has a session.
+//! none of those can be a service account's there (`account`), and a person has a session. What one
+//! address can make it read for these is bounded besides (`bounds`).
 //!
 //! Every request passes [`gate`], in three steps: limits and placement, authentication, which gives
 //! the caller as a [`Principal`], and authorization, by the permission its route names and the roles
@@ -52,10 +53,12 @@ use crate::tokens::{self, Presented, Vouched};
 use crate::{ApiError, AppState, Gate, Listener, body_time, places, query};
 
 pub(crate) mod account;
+pub(crate) mod bounds;
 pub mod exchange;
 pub(crate) mod proof;
 pub(crate) mod session;
 
+use bounds::{UnknownKey, UnknownKeys};
 use exchange::Exchange;
 use proof::{Again, Proof};
 
@@ -142,11 +145,13 @@ impl Counts {
 
 /// A source's counts: its refusals in the window that started at `start`, and its key checks in
 /// flight, which belong to no window.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 struct Window {
     start: Instant,
     refused: u32,
     in_flight: u32,
+    /// In that window. Each counted when it came first.
+    unknown: UnknownKeys,
 }
 
 impl Window {
@@ -155,6 +160,7 @@ impl Window {
             start: now,
             refused: 0,
             in_flight: 0,
+            unknown: UnknownKeys::default(),
         }
     }
 
@@ -182,21 +188,44 @@ impl Window {
 pub(crate) struct Check {
     limit: RefusalLimit,
     bucket: Bucket,
-    /// When the request was refused, if it was.
-    refused: Option<Instant>,
+    /// The refusal of the request, if it was refused.
+    refused: Option<Refusal>,
+}
+
+#[derive(Debug)]
+struct Refusal {
+    at: Instant,
+    /// The key that nobody recorded, if it is that.
+    of: Option<UnknownKey>,
 }
 
 impl Check {
     /// The request is refused: one more in its source's count at `now` (a new window if the one
     /// it would count in has passed), in the step that ends its check.
     pub(crate) fn refused(mut self, now: Instant) {
-        self.refused = Some(now);
+        self.refused = Some(Refusal { at: now, of: None });
+    }
+
+    /// The same of a key that nobody recorded, which counts once ([`UnknownKeys::refused`]).
+    fn refused_unknown(mut self, key: UnknownKey, now: Instant) {
+        let of = Some(key);
+        self.refused = Some(Refusal { at: now, of });
+    }
+
+    /// Whether `key` was refused so often that it is not looked at now ([`bounds::MAX_ASKS`]).
+    fn spent(&self, key: &UnknownKey, now: Instant) -> bool {
+        let c = self.limit.lock();
+        let window = match self.bucket {
+            Bucket::Own(s) => c.sources.get(&s),
+            Bucket::Overflow => Some(&c.overflow),
+        };
+        window.is_some_and(|w| w.open(now) && w.unknown.spent(key))
     }
 }
 
 impl Drop for Check {
     fn drop(&mut self) {
-        self.limit.end(self.bucket, self.refused);
+        self.limit.end(self.bucket, self.refused.take());
     }
 }
 
@@ -261,10 +290,10 @@ impl RefusalLimit {
         self.lock().of(source).is_some_and(|w| w.full(now))
     }
 
-    /// Ends a check counted in `bucket`, with a refusal at `refused` if there is one. A source
+    /// Ends a check counted in `bucket`, with the refusal `refused` if there is one. A source
     /// whose counts then hold nothing is dropped; one that is gone is left so (the sweep keeps
     /// sources with checks in flight, so it does not happen).
-    fn end(&self, bucket: Bucket, refused: Option<Instant>) {
+    fn end(&self, bucket: Bucket, refused: Option<Refusal>) {
         let mut c = self.lock();
         let window = match bucket {
             Bucket::Own(s) => c.sources.get_mut(&s),
@@ -272,15 +301,18 @@ impl RefusalLimit {
         };
         let Some(w) = window else { return };
         w.in_flight = w.in_flight.saturating_sub(1);
-        if let Some(now) = refused {
+        let now = refused.as_ref().map_or_else(Instant::now, |r| r.at);
+        if let Some(refusal) = refused {
             // The window opens at the first refusal, not when the counts were made (#157).
             if !w.open(now) || w.refused == 0 {
                 w.start = now;
                 w.refused = 0;
+                w.unknown = UnknownKeys::default();
             }
-            w.refused = w.refused.saturating_add(1);
+            if refusal.of.is_none_or(|key| w.unknown.refused(key)) {
+                w.refused = w.refused.saturating_add(1);
+            }
         }
-        let now = refused.unwrap_or_else(Instant::now);
         if let Bucket::Own(s) = bucket
             && !w.holds(now)
         {
@@ -468,8 +500,8 @@ enum Credential {
     KeyThere(account::Sent),
     /// The session of a person of the organization in its path, or a bearer that is none.
     Session(session::Sent),
-    /// A bearer sent to a route about sessions on a controller that does not lead, not looked at: it
-    /// cannot be judged here, so it is neither good nor refused.
+    /// On a controller that does not lead, a bearer with the form of a session, or any sent to a route
+    /// about sessions: it cannot be judged here, so it is neither good nor refused.
     NotHere,
 }
 
@@ -500,18 +532,19 @@ fn credential(gate: &Gate, admitted: &Admitted<'_>, req: &mut Request) -> Creden
             .only
             .is_none_or(|side| side == Side::of_organization(org.as_str()))
     {
+        let by = tokens.asked_from(req.extensions().get::<Limited>().map(|l| l.source));
         match (key, token) {
             (Some(key), _) if !exchange => {
-                let reads = tokens.account_keys().clone();
-                return Credential::KeyThere(account::Sent { key, org, reads });
+                return Credential::KeyThere(account::Sent { key, org, by });
             }
-            (None, Some(_)) if of_sessions && !here => return Credential::NotHere,
+            (None, Some(token)) if !here && (of_sessions || token.session().is_some()) => {
+                return Credential::NotHere;
+            }
             (None, Some(token)) if exchange => {
-                return Credential::Token(tokens.presented(token, org));
+                return Credential::Token(by.presented(token, org));
             }
             (None, Some(token)) if here => {
-                let reads = tokens.sessions().clone();
-                return Credential::Session(session::Sent::new(token.session(), org, reads));
+                return Credential::Session(session::Sent::new(token.session(), org, by));
             }
             _ => {}
         }
@@ -656,13 +689,23 @@ async fn admit<'g>(
 }
 
 /// The gate's second step ([`gate`]): who calls, from what the request came with. A refusal is
-/// counted as the check (`in_check`) ends: a token's as a key's, for now (#557).
+/// counted as the check (`in_check`) ends: a token's as a key's, for now (#557), and
+/// that of an account's key which nobody recorded once ([`UnknownKeys`]).
 async fn identify(
     state: &AppState,
     presented: &Credential,
     check: KeyCheck,
     in_check: Option<Check>,
 ) -> Result<Caller, ApiError> {
+    let key = match presented {
+        Credential::KeyThere(sent) => Some(sent.unknown()),
+        _ => None,
+    };
+    if let (Some(c), Some(key)) = (&in_check, &key)
+        && c.spent(key, Instant::now())
+    {
+        return Err(ApiError::TooManyRefusals);
+    }
     let caller = match presented {
         Credential::Key(key) => return authenticate(state, *key, check, in_check).await,
         Credential::KeyThere(sent) => key_there(state, sent, check).await,
@@ -670,18 +713,21 @@ async fn identify(
         Credential::Session(sent) => sent.check(state).await,
         Credential::NotHere => return Err(ApiError::SignInUnchecked),
     };
+    let (Some(c), Err(e)) = (in_check, &caller) else {
+        return caller;
+    };
+    let now = Instant::now();
     // Not one that ended ([`ApiError::SessionEnded`], [`ApiError::KeyExpired`]) or is of a disabled
     // account: it was somebody's, so it is no guess.
-    let refused = match &caller {
-        Err(
+    match (e, key) {
+        (ApiError::Unauthenticated, Some(key)) => c.refused_unknown(key, now),
+        (
             ApiError::Unauthenticated | ApiError::TokenRefused(_) | ApiError::SignInRefusedForNow,
-        ) => true,
+            _,
+        ) => c.refused(now),
         // As in [`authenticate`].
-        Err(ApiError::Internal(_)) => matches!(presented, Credential::KeyThere(_)),
-        _ => false,
-    };
-    if let (true, Some(c)) = (refused, in_check) {
-        c.refused(Instant::now());
+        (ApiError::Internal(_), Some(_)) => c.refused(now),
+        _ => {}
     }
     caller
 }
@@ -2464,6 +2510,38 @@ mod tests {
         assert_eq!(MAX_CHECKS_IN_FLIGHT, 128);
         assert_eq!(MAX_SOURCES, 4096);
         assert_eq!(SWEEP_EVERY, Duration::from_secs(1));
+        assert_eq!((bounds::READS_EACH, bounds::PROVIDER_READS_EACH), (8, 4));
+        assert_eq!((bounds::MAX_ASKS, bounds::MAX_REMEMBERED), (120, 16));
+    }
+
+    /// A key refused 120 times is looked at again when its address's minute ends: it may be recorded by
+    /// then. One that nobody knows counts once in that time, and again after.
+    #[test]
+    fn a_key_that_is_good_again_waits_a_minute_at_most() {
+        let t0 = Instant::now();
+        let l = RefusalLimit::at(t0);
+        let key = |n| UnknownKey {
+            key: AdminFingerprint([n; 32]),
+            org: torngat_api::Name::new("acme").unwrap_or_else(|_| unreachable!()),
+        };
+        let admit = |source, now| l.admit(source, now).unwrap_or_else(|e| unreachable!("{e}"));
+        let (a, late) = (ip("192.0.2.1"), t0 + REFUSAL_WINDOW - SWEEP_EVERY);
+        for n in 0..bounds::MAX_ASKS {
+            assert!(!admit(a, late).spent(&key(1), late), "{n}");
+            let now = if n == 0 { t0 } else { late };
+            admit(a, now).refused_unknown(key(1), now);
+        }
+        assert!(admit(a, late).spent(&key(1), late));
+        assert!(!admit(a, late).spent(&key(2), late));
+        assert!(!admit(ip("192.0.2.2"), late).spent(&key(1), late));
+        for n in 1..=MAX_REFUSALS {
+            let now = t0 + REFUSAL_WINDOW * n;
+            assert!(!admit(a, now).spent(&key(1), now));
+            for _ in 0..2 {
+                admit(a, now).refused_unknown(key(1), now);
+                assert_eq!(l.lock().of(a).map(|w| w.refused), Some(1));
+            }
+        }
     }
 
     #[test]

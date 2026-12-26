@@ -12,7 +12,7 @@ use super::*;
 use crate::auth::{MAX_REFUSALS, account, session};
 
 /// The request of a connection that proved the key number `n`.
-fn by(n: u8, method: &str, uri: &str, body: Value) -> Request<Body> {
+pub(super) fn by(n: u8, method: &str, uri: &str, body: Value) -> Request<Body> {
     let mut req = request(method, uri, "", body);
     req.headers_mut().remove(header::AUTHORIZATION);
     let proved = testing::proved(Some(AdminFingerprint([n; 32])));
@@ -35,7 +35,7 @@ impl Env {
 
 impl SignedIn {
     /// With the account `app` of `acme`, whose key `ci` has the number 1.
-    async fn with_app() -> Self {
+    pub(super) async fn with_app() -> Self {
         let s = Self::new().await;
         s.e.new_account("app").await;
         s.e.new_key("app", "ci", 1).await;
@@ -491,8 +491,8 @@ async fn unknown_account_keys_cost_a_bounded_number_of_reads() {
     s.end().await;
 }
 
-/// S-R4: a key that nobody recorded counts against its address, as a wrong one always did: past ten, the
-/// address is held back, and nothing more is read for it. A good key never counts.
+/// S-R4: a key that nobody recorded counts against its address, once however often it comes: past ten such
+/// keys the address is held back, and nothing more is read for it. A good key never counts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unknown_account_key_costs_its_address_a_refusal() {
     let mut s = SignedIn::with_app().await;
@@ -508,14 +508,18 @@ async fn an_unknown_account_key_costs_its_address_a_refusal() {
         assert_eq!(whoami(1).await, 200);
     }
     let before = held.entered.load(Ordering::SeqCst);
-    for _ in 0..MAX_REFUSALS {
+    for _ in 0..2 * MAX_REFUSALS {
         assert_eq!(whoami(2).await, 401);
+    }
+    assert_eq!(whoami(1).await, 200);
+    for n in 3..=11 {
+        assert_eq!(whoami(n).await, 401);
     }
     for n in [1, 2] {
         assert_eq!(whoami(n).await, 429);
     }
     let reads = held.entered.load(Ordering::SeqCst) - before;
-    assert_eq!(reads, MAX_REFUSALS as usize);
+    assert_eq!(reads, 3 * MAX_REFUSALS as usize + 1);
     s.end().await;
 }
 
