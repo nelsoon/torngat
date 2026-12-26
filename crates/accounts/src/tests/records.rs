@@ -6,8 +6,8 @@ use uuid::Uuid;
 
 use super::device::*;
 use crate::{
-    Account, CodeKind, CodeRecord, EnrolmentCode, LIFETIME, MAX_LABEL, MAX_PASSKEYS, Passkey,
-    Refused, Use, What,
+    Account, CodeKind, CodeRecord, EnrolmentCode, Found, LIFETIME, MAX_LABEL, MAX_PASSKEYS,
+    Passkey, Refused, Use, What,
 };
 
 const DAY: Duration = EnrolmentCode::DEFAULT_TTL;
@@ -41,15 +41,20 @@ impl Stored {
         (code, stored)
     }
 
+    fn found(&self) -> Found {
+        self.account.clone().map_or(Found::Nothing, Found::Account)
+    }
+
     fn recover(&mut self) -> EnrolmentCode {
-        let (code, record) = self.code.recovery(DAY, now()).unwrap();
+        let made = CodeRecord::recovery(ORG, Some(&self.code), &self.found(), DAY, now());
+        let (code, record) = made.unwrap();
         self.code = record;
         code
     }
 
     fn enrol(&mut self, code: &EnrolmentCode, p: &Passkey) -> Result<What, Refused> {
-        let account = self.account.as_ref();
-        let new = (self.code).enrolled(code, account, p.clone(), "blue key", now());
+        let account = self.found();
+        let new = (self.code).enrolled(code, &account, p.clone(), "blue key", now());
         let (account, used) = new?;
         self.account = Some(account);
         Ok(used.what())
@@ -74,7 +79,12 @@ fn a_code_is_used_once_and_opens_the_account() {
     let (code, stored) = Stored::new();
     let secret = "00".repeat(32);
     let guessed = EnrolmentCode::parse(&format!("torngate1.{}.{secret}", code.id())).unwrap();
-    let takes = |code, seconds| stored.code.takes(code, None, after(seconds)).err();
+    let takes = |code, seconds| {
+        stored
+            .code
+            .takes(code, &Found::Nothing, after(seconds))
+            .err()
+    };
     assert_eq!(takes(&other, 0), Some(Refused::Code));
     assert_eq!(takes(&guessed, 0), Some(Refused::Code));
     assert_eq!(takes(&code, DAY.whole_seconds()), Some(Refused::Code));
@@ -114,6 +124,55 @@ fn a_recovery_blocks_at_once_until_its_code_is_used() {
     assert_eq!(stored.account.unwrap().uid(), uid);
 }
 
+/// Either record may be damaged or gone: a recovery is still made and used, and nothing opens before.
+#[test]
+fn a_recovery_needs_one_record_at_most() {
+    let (code, mut stored) = Stored::new();
+    let key = device(1).1;
+    stored.enrol(&code, &key).unwrap();
+    let uid = stored.account.as_ref().unwrap().uid();
+    let account = stored.account.as_ref().unwrap().encode().unwrap();
+    let newest = stored.code.encode().unwrap();
+    let damaged = &b"{}"[..];
+    let places = [None, Some(damaged)];
+    for (record, at) in places
+        .map(|r| (r, Some(&account[..])))
+        .into_iter()
+        .chain(places.map(|a| (Some(&newest[..]), a)))
+        .chain([(None, Some(damaged)), (Some(damaged), Some(damaged))])
+    {
+        let known = record.and_then(|r| CodeRecord::decode(ORG, r));
+        let found = || Found::decode(ORG, at);
+        if let Found::Account(a) = found() {
+            assert_eq!(a.passkeys(known.as_ref()).err(), Some(Refused::Blocked));
+        }
+        let made = CodeRecord::recovery(ORG, known.as_ref(), &found(), DAY, now());
+        let (code, record) = made.unwrap();
+        let new = record.enrolled(&code, &found(), key.clone(), "blue key", now());
+        let (new, used) = new.unwrap();
+        assert_eq!(used.what(), What::Recovered);
+        assert!(new.passkeys(Some(&record)).is_ok());
+        assert_eq!(new.uid() == uid, known.is_some() || at == Some(&account));
+    }
+    let made = CodeRecord::recovery(ORG, None, &Found::Nothing, DAY, now());
+    assert_eq!(made.err(), Some(Refused::NotTheAccounts));
+}
+
+/// What cannot be read is not nothing: a first code does not go over it. A recovery's does, and as
+/// nothing says then that it was used, again until its end.
+#[test]
+fn a_first_code_is_refused_over_an_account_that_cannot_be_read() {
+    let (first, stored) = Stored::new();
+    let found = Found::decode(ORG, Some(b"{}"));
+    let refused = stored.code.takes(&first, &found, now());
+    assert_eq!(refused.err(), Some(Refused::Code));
+    let made = CodeRecord::recovery(ORG, Some(&stored.code), &found, DAY, now());
+    let (code, record) = made.unwrap();
+    assert!(record.takes(&code, &found, now()).is_ok());
+    let end = after(DAY.whole_seconds());
+    assert_eq!(record.takes(&code, &found, end).err(), Some(Refused::Code));
+}
+
 /// Q799 b: whoever can write the account, and read all, opens it by nothing they have. Only the use of
 /// the code shows them its answer.
 #[test]
@@ -133,7 +192,7 @@ fn who_writes_the_account_alone_cannot_lift_a_block() {
         assert_eq!(stored.passkeys().err(), Some(Refused::Blocked), "{answer}");
     }
     let mut forged = account;
-    forged["answer"] = json!(code.answer());
+    forged["answer"] = json!(*code.answer());
     stored.account = Some(serde_json::from_value(forged).unwrap());
     assert!(stored.passkeys().is_ok(), "the code's answer opens it");
 }
@@ -164,7 +223,7 @@ fn an_account_is_open_by_its_own_code_record_alone() {
     assert!(Account::decode(ORG, &account.encode().unwrap()).unwrap() == *account);
     // A first code does not go over an account that is there.
     let (code, record) = CodeRecord::first(ORG, DAY, now()).unwrap();
-    let takes = record.takes(&code, Some(account), now());
+    let takes = record.takes(&code, &stored.found(), now());
     assert_eq!(takes.err(), Some(Refused::Code));
 }
 
@@ -173,7 +232,7 @@ fn an_account_is_open_by_its_own_code_record_alone() {
 fn a_code_leads_to_a_sign_in() {
     let s = site();
     let (code, record) = CodeRecord::first(ORG, DAY, now()).unwrap();
-    let who = record.takes(&code, None, now()).unwrap();
+    let who = record.takes(&code, &Found::Nothing, now()).unwrap();
     let mut d = Device::es256();
     d.account = who.account.as_bytes().to_vec();
     let asked = s.begin_enrolment(&who, "ann", &[], now()).unwrap();
@@ -181,7 +240,7 @@ fn a_code_leads_to_a_sign_in() {
     let asked = asked.unwrap();
     let new = s.confirm(&who, &asked.sealed, &d.signed(&asked), now());
     let (account, _) = record
-        .enrolled(&code, None, new.unwrap(), "blue key", now())
+        .enrolled(&code, &Found::Nothing, new.unwrap(), "blue key", now())
         .unwrap();
     d.counter = 5;
     let (asked, has) = (s.begin_sign_in(ORG, now()), account.passkeys(Some(&record)));
@@ -217,9 +276,9 @@ fn sign_ins_do_not_wash_a_key_change_away() {
     };
     sign_in(&mut stored);
     let code = stored.recover();
-    let account = stored.account.as_ref();
+    let account = stored.found();
     let (account, change) = (stored.code)
-        .enrolled(&code, account, key.clone(), "blue key", now())
+        .enrolled(&code, &account, key.clone(), "blue key", now())
         .unwrap();
     stored.account = Some(account);
     sign_in(&mut stored);
@@ -252,6 +311,11 @@ fn a_counter_that_went_back_is_recorded_once_in_a_while() {
         account.counter_back(&d.id, after(end)).unwrap().1.number(),
         1
     );
+    // Whatever time is stored.
+    let mut last = serde_json::to_value(&account).unwrap();
+    last["counter_back_time"] = json!("9999-12-31T23:59:59Z");
+    let last: Account = serde_json::from_value(last).unwrap();
+    assert!(last.counter_back(&d.id, now()).is_none());
     // The passkey stays.
     assert!(account.passkeys(Some(&stored.code)) == Ok(vec![key]));
 }
@@ -310,7 +374,7 @@ fn a_record_that_does_not_hold_together_is_none() {
     for label in ["", "a\nb", &"a".repeat(MAX_LABEL + 1)] {
         assert!(!with("/passkeys/0/label", json!(label)));
         let (code, stored) = Stored::new();
-        let new = (stored.code).enrolled(&code, None, device(1).1, label, now());
+        let new = (stored.code).enrolled(&code, &Found::Nothing, device(1).1, label, now());
         assert_eq!(new.err(), Some(Refused::Malformed));
     }
 }

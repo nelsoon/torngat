@@ -38,7 +38,7 @@ mod stored;
 mod tests;
 
 pub use account::{
-    Account, CHANGES_KEPT, CodeKind, CodeRecord, MAX_LABEL, MAX_PASSKEYS, MAX_RECORD_LEN,
+    Account, CHANGES_KEPT, CodeKind, CodeRecord, Found, MAX_LABEL, MAX_PASSKEYS, MAX_RECORD_LEN,
     SIGN_INS_KEPT, Use, What,
 };
 pub use answer::{EnrolmentAnswer, SignInAnswer};

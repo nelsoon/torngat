@@ -81,6 +81,14 @@ pub struct Account {
     counter_back_time: Option<OffsetDateTime>,
 }
 
+/// What there is at an account's place.
+pub enum Found {
+    Nothing,
+    /// Something, and not an account of this organization that can be read.
+    Unreadable,
+    Account(Account),
+}
+
 /// A passkey with what its person and we know of it.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -99,7 +107,8 @@ struct Held {
 pub struct Use {
     #[serde(deserialize_with = "version")]
     version: u32,
-    /// The first of its kind is 0.
+    /// The first of its kind is 0, and again the first after an account that was lost or could not be
+    /// read: what is kept is to be ordered by `time`.
     number: u64,
     #[serde(with = "rfc3339")]
     time: OffsetDateTime,
@@ -120,7 +129,7 @@ pub enum What {
     Recovered,
 }
 
-shows_nothing!(CodeRecord, Account, Use);
+shows_nothing!(CodeRecord, Account, Found, Use);
 
 /// What is stored for `record`.
 fn encode(record: &impl Serialize) -> Result<Vec<u8>, Refused> {
@@ -146,15 +155,26 @@ impl CodeRecord {
         Self::make(organization, Uuid::new_v4(), CodeKind::First, lasts, now)
     }
 
-    /// A code to recover the account of this record. From when what is stored of it is written, over this
-    /// record, no passkey signs in.
+    /// A code to recover the account of `organization`. From when what is stored of it is written, over
+    /// `newest`, no passkey signs in.
+    ///
+    /// One of the two records is enough to know the account, `newest` first, which is not written by
+    /// whoever serves the sign-ins. Where neither can be read, the account gets another uid. Refused
+    /// where there is none to recover: no `newest` that can be read, and nothing at the account's place.
     pub fn recovery(
-        &self,
+        organization: Uuid,
+        newest: Option<&Self>,
+        account: &Found,
         lasts: Duration,
         now: OffsetDateTime,
     ) -> Result<(EnrolmentCode, Self), Refused> {
-        let kind = CodeKind::Recovery;
-        Self::make(self.organization, self.account, kind, lasts, now)
+        let uid = match (newest, account) {
+            (Some(code), _) => code.account,
+            (None, Found::Account(account)) => account.uid,
+            (None, Found::Unreadable) => Uuid::new_v4(),
+            (None, Found::Nothing) => return Err(Refused::NotTheAccounts),
+        };
+        Self::make(organization, uid, CodeKind::Recovery, lasts, now)
     }
 
     fn make(
@@ -196,18 +216,19 @@ impl CodeRecord {
     }
 
     /// Who enrols with `code`, for both steps ([`crate::Passkeys::enrol`]): if it is the newest, not past
-    /// its end and not used. `account` is what is stored at the account's place; one that cannot be read
-    /// is as none, so that a recovery can replace it.
+    /// its end and not used. An account that cannot be read is replaced by a recovery, whose code can then not
+    /// be told to be used: it is taken until its end.
     pub fn takes(
         &self,
         code: &EnrolmentCode,
-        account: Option<&Account>,
+        account: &Found,
         now: OffsetDateTime,
     ) -> Result<Enrolling, Refused> {
-        let in_the_way = account.is_some_and(|a| match self.kind {
-            CodeKind::First => true,
-            CodeKind::Recovery => answers(&a.answer, &self.lock),
-        });
+        let in_the_way = match (self.kind, account) {
+            (_, Found::Nothing) | (CodeKind::Recovery, Found::Unreadable) => false,
+            (CodeKind::First, _) => true,
+            (CodeKind::Recovery, Found::Account(a)) => answers(&a.answer, &self.lock),
+        };
         if !code.matches(&self.lock) || in_the_way || now >= self.expire_time {
             return Err(Refused::Code);
         }
@@ -223,7 +244,7 @@ impl CodeRecord {
     pub fn enrolled(
         &self,
         code: &EnrolmentCode,
-        account: Option<&Account>,
+        account: &Found,
         passkey: Passkey,
         label: &str,
         now: OffsetDateTime,
@@ -232,19 +253,22 @@ impl CodeRecord {
         if !is_label(label) {
             return Err(Refused::Malformed);
         }
-        let changes = account.map_or(0, |a| a.changes);
+        let (sign_ins, changes) = match account {
+            Found::Account(a) => (a.sign_ins, a.changes),
+            Found::Nothing | Found::Unreadable => (0, 0),
+        };
         let new = Account {
             version: VERSION,
             organization: self.organization,
             uid: self.account,
-            answer: code.answer(),
+            answer: code.answer().to_string(),
             passkeys: vec![Held {
                 label: label.to_owned(),
                 enrol_time: now,
                 last_use_time: None,
                 passkey,
             }],
-            sign_ins: account.map_or(0, |a| a.sign_ins),
+            sign_ins,
             changes: changes.saturating_add(1),
             counter_back_time: None,
         };
@@ -253,6 +277,16 @@ impl CodeRecord {
             CodeKind::Recovery => What::Recovered,
         };
         Ok((new, Use::new(changes, what, label, now)))
+    }
+}
+
+impl Found {
+    /// `stored` is the value at the account's place in `organization`, if there is one.
+    pub fn decode(organization: Uuid, stored: Option<&[u8]>) -> Self {
+        let Some(value) = stored else {
+            return Self::Nothing;
+        };
+        Account::decode(organization, value).map_or(Self::Unreadable, Self::Account)
     }
 }
 
@@ -313,7 +347,7 @@ impl Account {
     /// could be the last. `None` when one was recorded less than a [`LIFETIME`] ago: the same answer can
     /// be sent again for that long.
     pub fn counter_back(&self, credential_id: &[u8], now: OffsetDateTime) -> Option<(Self, Use)> {
-        if self.counter_back_time.is_some_and(|t| now < t + LIFETIME) {
+        if self.counter_back_time.is_some_and(|t| now - t < LIFETIME) {
             return None;
         }
         let mut held = self.passkeys.iter();

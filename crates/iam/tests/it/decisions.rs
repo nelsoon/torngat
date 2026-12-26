@@ -667,8 +667,6 @@ fn a_read_over_its_bound_refuses() {
     assert_eq!(got, Err(Undecided::TooManyBindings(web)));
 }
 
-/// I12: nodes that are not the whole chain of the one asked about decide nothing, whoever holds a
-/// role on them.
 /// What can lock everybody else out: more role bindings than are read, rules that were not read, no
 /// provider at all. A freeze holds it as it holds everybody, and a broken chain is an error.
 #[test]
@@ -705,6 +703,8 @@ fn nothing_locks_the_emergency_account_out() {
     assert_eq!(ask(&facts, &who(true), READ), broken);
 }
 
+/// I12: nodes that are not the whole chain of the one asked about decide nothing, whoever holds a
+/// role on them.
 #[test]
 fn a_chain_that_does_not_hold_together_refuses() {
     let web = project("acme", "web");

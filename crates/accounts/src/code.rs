@@ -68,9 +68,9 @@ impl EnrolmentCode {
         })
     }
 
-    /// What is stored once the code was used.
-    pub(crate) fn answer(&self) -> String {
-        hex_sha256(&*self.secret)
+    /// What is stored once the code was used. Before that it is as good as the code.
+    pub(crate) fn answer(&self) -> Zeroizing<String> {
+        Zeroizing::new(hex_sha256(&*self.secret))
     }
 
     /// What is stored when the code is made.
