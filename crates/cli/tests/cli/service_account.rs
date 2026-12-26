@@ -104,7 +104,7 @@ impl Accounts {
             async move {
                 for args in commands.iter().filter(|_| first) {
                     let args = [&["service-account"], *args].concat();
-                    let o = exec_in(&dir, &args, "key", &real, Some(&dir.join(CA))).await;
+                    let o = exec_in(&dir, &args, "key", [&real, &real], Some(&dir.join(CA))).await;
                     assert_eq!(o.code, 0, "{}", o.stderr);
                 }
                 next.run(req).await
