@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::{self, Message};
 use torngat_members::leader::Leader;
 use torngat_seam::channel::CONSOLE_SOCKET;
@@ -844,6 +845,52 @@ async fn an_open_console_that_is_not_read_ends_with_what_let_it_in() {
     let why = async { a.ended.lock().await.recv().await };
     let why = tokio::time::timeout(Duration::from_secs(10), why).await;
     assert_eq!(why, Ok(Some(SIGNED_OUT)));
+    a.s.end().await;
+}
+
+/// A client that closes its console is answered with its own close, code and text or neither, and then
+/// the connection ends: with the node's side here, and over the local channel.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_closes_its_console_is_answered() {
+    let leaves = CloseFrame {
+        code: 1001.into(),
+        reason: "leaving".into(),
+    };
+    for a in [
+        Served::new(SOON, LONG).await,
+        Served::by_channel(LONG).await,
+    ] {
+        for close in [Some(leaves.clone()), None] {
+            let mut open = a.console(None).await;
+            open.ws.send(Message::Close(close.clone())).await.unwrap();
+            let rest = async { [open.ws.next().await, open.ws.next().await] };
+            let rest = tokio::time::timeout(Duration::from_secs(10), rest).await;
+            let Ok([Some(Ok(Message::Close(answer))), None]) = rest else {
+                panic!("no answer to {close:?}: {rest:?}");
+            };
+            assert_eq!(answer, close);
+            open.released().await;
+        }
+        a.s.end().await;
+    }
+}
+
+/// A client that closes its console and reads nothing does not hold it: it ends once the time for the
+/// answer is over, not that for a send (30 s).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_closes_and_does_not_read_holds_nothing() {
+    let a = Served::new(SOON, LONG).await;
+    let mut open = a.console(None).await;
+    // Until the sockets, and the way to them, are full.
+    let full = Duration::from_secs(1);
+    let piece = || vec![b'x'; 64 << 10];
+    while open.guest.send_timeout(piece(), full).await.is_ok() {}
+    assert!(!open.guest.is_closed(), "it ended before");
+    open.ws.send(Message::Close(None)).await.unwrap();
+    open.released().await;
+    let why = async { a.ended.lock().await.recv().await };
+    let why = tokio::time::timeout(Duration::from_secs(10), why).await;
+    assert_eq!(why, Ok(Some("closed by the client")));
     a.s.end().await;
 }
 

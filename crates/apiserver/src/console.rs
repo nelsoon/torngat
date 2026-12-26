@@ -614,7 +614,7 @@ async fn refused(by: &Authorized, let_in: tokio::time::Instant, within: Within) 
 /// and this controller no longer leads within [`NODE_CLOSE_SETTLE`] (the node ends its sessions with
 /// its controller session, as at a leader change), is closed with code 1012 and
 /// [`NO_LONGER_LEADS`]: the client opens it again, at the new leader. So is one that was `cut`, with
-/// [`CUT_OFF`].
+/// [`CUT_OFF`]. A client that closed is answered with its own code, within [`CLOSE_WITHIN`] too.
 async fn relay(
     socket: WebSocket,
     session: Session,
@@ -697,7 +697,14 @@ async fn relay(
         code,
         reason: end.into(),
     }));
-    let _ = tokio::time::timeout(close_within, sink.send(close)).await;
+    let closing = async {
+        // Refused once the client closed: the answer to its close, with its own code, was made as that
+        // was read, and goes with a flush.
+        if sink.send(close).await.is_err() && end == BY_THE_CLIENT {
+            let _ = sink.flush().await;
+        }
+    };
+    let _ = tokio::time::timeout(close_within, closing).await;
     (end, typed, shown)
 }
 
