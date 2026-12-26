@@ -13,6 +13,9 @@
 //! anything is there, whether that can be read or not, and while the organization is frozen, as it
 //! gives access. The recovery is the administrator's key's alone, whatever the organization has, and
 //! goes through a freeze: the operator can stop everybody first, and then name somebody.
+//!
+//! A code for the organization's emergency account that waits when it is set up goes in the same write:
+//! whoever has it could else become administrator later, should the organization be empty again.
 
 use axum::extract::State;
 use axum::{Extension, Json};
@@ -22,13 +25,13 @@ use torngat_api::administrator::{
 use torngat_api::iam::{Identity, Origin};
 use torngat_api::identity::IdentityProviderSpec;
 use torngat_api::{Etag, Name, Scope};
-use torngat_iam::Principal;
-use torngat_store::StoreError;
+use torngat_iam::{Principal, emergency_code_path};
+use torngat_store::{Operation, StoreError};
 use uuid::Uuid;
 
 use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, invalid, retry_wait};
-use crate::handlers::{body, in_own_task, name, now};
+use crate::handlers::{body, in_own_task, name, now, store_key};
 use crate::identity_providers::{Planned, Within, not_ahead, to_sign_in, usable, write_in};
 use crate::merge::Only;
 use crate::revision::etag;
@@ -227,6 +230,11 @@ impl Plan {
         }
         if operations.is_empty() {
             return Ok(None);
+        }
+        if let (Act::SetUp, Scope::Organization { org }) = (act, &self.of) {
+            let (keyspace, code) = emergency_code_path(org);
+            let key = store_key(keyspace, &code)?;
+            operations.push(Operation::Delete { key });
         }
         let done = write_in(&self.within, conditions, operations).await?;
         self.provider.log(by, &done);

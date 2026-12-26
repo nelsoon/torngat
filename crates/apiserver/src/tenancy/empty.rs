@@ -16,8 +16,8 @@ use crate::{ApiError, AppState, freezes};
 
 /// Something that `org` has, so that it is not empty; `None`: it is. Asked of the keys: what cannot be
 /// read is there too. Not of what lets nobody in by itself: a custom role, a deny rule, a tag, a
-/// service account. Nor of a code for its emergency account that was not used: a first one is refused
-/// once something is there.
+/// service account. Nor of a code for its emergency account that was not used: `:setup` takes it
+/// away, and a first one is refused once something is there.
 pub(crate) async fn what_is_in(
     st: &AppState,
     org: &Name,

@@ -17,6 +17,15 @@ fn fresh() -> Scope {
     }
 }
 
+const SETUP: &str = "/v1/platform/organizations/fresh:setup";
+
+fn set_up() -> Value {
+    json!({
+        "user": {"provider": "corp", "id": "ann"},
+        "identity_provider": {"issuer": "https://corp.example", "audiences": ["torngat"]},
+    })
+}
+
 fn why(v: &Value) -> &str {
     v["error"]["message"].as_str().unwrap()
 }
@@ -179,7 +188,7 @@ async fn an_empty_organization_gets_its_emergency_account() {
 }
 
 /// F13: a first code is made, and used, only while there is nothing in the organization and it is not
-/// frozen, up to the last step. One that waits keeps nobody from setting the organization up.
+/// frozen, up to the last step.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn empty_is_asked_again_when_a_first_code_is_used() {
     let m = Emergency::new().await;
@@ -197,12 +206,9 @@ async fn empty_is_asked_again_when_a_first_code_is_used() {
     m.s.e.lift(&freeze).await;
 
     let last = m.until_confirmed("fresh", &code, &mut device).await;
-    let set_up = json!({
-        "user": {"provider": "corp", "id": "ann"},
-        "identity_provider": {"issuer": "https://corp.example", "audiences": ["torngat"]},
-    });
-    let uri = "/v1/platform/organizations/fresh:setup";
-    let (status, v) = m.operator("POST", uri, set_up).await;
+    let provider = json!({"spec": set_up()["identity_provider"]});
+    let uri = "/v1/orgs/fresh/identityProviders?identity_provider_id=corp";
+    let (status, v) = m.operator("POST", uri, provider).await;
     assert_eq!(status, 200, "{v}");
     let before = m.all().await;
     for (step, body) in [("beginEnrolment", begin), ("confirmEnrolment", last)] {
@@ -227,17 +233,90 @@ async fn empty_is_asked_again_when_a_first_code_is_used() {
     m.s.end().await;
 }
 
+/// A first code that waits keeps nobody from setting the organization up, and is gone with that: it lets
+/// nobody in once the organization is empty again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_setup_takes_a_waiting_first_code_away() {
+    let m = Emergency::new().await;
+    m.make_fresh().await;
+    let code = m.code("fresh", FIRST).await;
+    let (status, v) = m.operator("POST", SETUP, set_up()).await;
+    assert_eq!(status, 200, "{v}");
+    let refused = async || {
+        let begin = json!({"code": code});
+        let told = m.step("fresh", "beginEnrolment", begin).await;
+        assert_eq!(told.0, 401, "{}", told.1);
+        assert!(m.seen("fresh").await.get("code_expire_time").is_none());
+    };
+    refused().await;
+    for (key, _) in m.all().await {
+        let key = key.to_string();
+        if key.starts_with("iam/orgs/fresh/") {
+            m.s.e.delete(&key).await;
+        }
+    }
+    refused().await;
+    let code = m.code("fresh", FIRST).await;
+    let (status, v) = m.enrol("fresh", &code, &mut Device::es256()).await;
+    assert_eq!(status, 200, "{v}");
+    m.s.end().await;
+}
+
+/// Of two codes made at once both are answered, and only the one that was written last is one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn of_two_codes_made_at_once_one_is_good() {
+    let m = Emergency::new().await;
+    m.make_fresh().await;
+    for (org, of, act) in [("fresh", fresh(), FIRST), ("acme", self::org(), RECOVERY)] {
+        let state = state_key(&of).unwrap();
+        let (read, go) = m.s.e.store.pause_after_next_get(state);
+        let meanwhile = async {
+            read.await.unwrap();
+            let code = m.code(org, act).await;
+            drop(go);
+            code
+        };
+        let (last, first) = tokio::join!(m.code(org, act), meanwhile);
+        for (code, status) in [(first, 401), (last, 200)] {
+            let told = m.step(org, "beginEnrolment", json!({"code": code})).await;
+            assert_eq!(told.0, status, "{act}: {}", told.1);
+        }
+    }
+    m.s.end().await;
+}
+
+/// A recovery that was held when it had read the account blocks also the passkey that another code let in
+/// meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_recovery_blocks_what_was_enrolled_while_it_ran() {
+    let m = Emergency::new().await;
+    let mut device = Device::es256();
+    device.id = vec![9; 32];
+    let old = m.code("acme", RECOVERY).await;
+    let last = m.until_confirmed("acme", &old, &mut device).await;
+    let (read, go) = m.s.e.store.pause_after_next_get(at(ACCOUNT_KEY));
+    let meanwhile = async {
+        read.await.unwrap();
+        let (status, v) = m.step("acme", "confirmEnrolment", last).await;
+        assert_eq!(status, 200, "{v}");
+        let told = m.signs_in("acme", &device).await;
+        assert_eq!(told.0, 201, "{}", told.2);
+        drop(go);
+        cookie_of(&told)
+    };
+    let (code, cookie) = tokio::join!(m.code("acme", RECOVERY), meanwhile);
+    assert_eq!(m.get(WHOAMI, &cookie).await.0, 401);
+    assert_eq!(m.signs_in("acme", &device).await.0, 401);
+    assert_eq!(m.seen("acme").await["state"], "blocked");
+    let (status, v) = m.enrol("acme", &code, &mut device).await;
+    assert_eq!(status, 200, "{v}");
+    m.s.end().await;
+}
+
 /// A setup and the use of a first code never both win: of the two at once, the one that is written first
 /// does, whichever it is. Each is held here when it has seen an empty organization that is not frozen.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_setup_and_a_first_code_never_both_win() {
-    let set_up = || {
-        json!({
-            "user": {"provider": "corp", "id": "ann"},
-            "identity_provider": {"issuer": "https://corp.example", "audiences": ["torngat"]},
-        })
-    };
-    let uri = "/v1/platform/organizations/fresh:setup";
     for the_setup_waits in [true, false] {
         let m = Emergency::new().await;
         m.make_fresh().await;
@@ -246,16 +325,17 @@ async fn a_setup_and_a_first_code_never_both_win() {
         let last = m.until_confirmed("fresh", &code, &mut device).await;
         let freeze = crate::tenancy::delete::freeze_key(&fresh()).unwrap();
         let (read, go) = m.s.e.store.pause_after_next_get(freeze);
-        let setup = async || m.operator("POST", uri, set_up()).await;
+        let setup = async || m.operator("POST", SETUP, set_up()).await;
         let enrol = async || m.step("fresh", "confirmEnrolment", last.clone()).await;
-        let (lost, there, gone) = if the_setup_waits {
+        let (lost, why_not, gone) = if the_setup_waits {
             let meanwhile = async {
                 read.await.unwrap();
                 assert_eq!(enrol().await.0, 200);
                 drop(go);
             };
             let (lost, ()) = tokio::join!(setup(), meanwhile);
-            (lost, "an emergency account", "iam/orgs/fresh/providers/")
+            let why_not = (409, "an emergency account");
+            (lost, why_not, "iam/orgs/fresh/providers/")
         } else {
             let meanwhile = async {
                 read.await.unwrap();
@@ -263,9 +343,12 @@ async fn a_setup_and_a_first_code_never_both_win() {
                 drop(go);
             };
             let (lost, ()) = tokio::join!(enrol(), meanwhile);
-            (lost, "an identity provider", "iam/orgs/fresh/local/")
+            // Its code is gone.
+            let why_not = (400, "ask for another");
+            (lost, why_not, "iam/orgs/fresh/local/")
         };
-        assert!(lost.0 == 409 && why(&lost.1).contains(there), "{lost:?}");
+        let (status, there) = why_not;
+        assert!(lost.0 == status && why(&lost.1).contains(there), "{lost:?}");
         let all = m.all().await.into_iter().map(|(k, _)| k.to_string());
         let left: Vec<_> = all.filter(|k| k.starts_with(gone)).collect();
         assert_eq!(left, Vec::<String>::new());
