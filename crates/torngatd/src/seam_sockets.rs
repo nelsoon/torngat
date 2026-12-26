@@ -13,13 +13,14 @@
 //!
 //! And the sockets the other programs bind beside them, each in a directory a root step makes:
 //! the serving program's of the liveness stream ([`bind_heard`], #144 S2-8b) and of the consoles
-//! ([`bind_consoles`], #571), the customers' program's of its finished uploads ([`bind_uploads`],
-//! #571); and how the client programs reach their controller program ([`Reach`]).
+//! ([`bind_consoles`], kept by [`keep_consoles`], #571), the customers' program's of its finished
+//! uploads ([`bind_uploads`], #571); and how the client programs reach their controller program ([`Reach`]).
 
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use torngat_controller::Stop;
 use torngat_seam::Caller;
 use torngat_seam::client::{Client, Config, ConnectError, Fault};
 use torngat_seam::server::{DIRECTORY_MODE, Server, Socket};
@@ -167,14 +168,58 @@ pub(crate) fn bind_heard(test: Option<&Path>) -> Res<Socket> {
     bind_beside(test, HEARD, name, SCHEDULING_USER)
 }
 
-/// Binds the consoles' socket ([`torngat_seam::channel::consoles`], #571) in [`CONSOLES`]. `None`,
-/// said, if it cannot: on a base image from before [`TENANT_USER`], or for any other reason. Nothing
-/// asks on it yet, and nodes and operators do not lose this program for it.
-pub(crate) fn bind_consoles(test: Option<&Path>) -> Option<Socket> {
+/// Binds the consoles' socket ([`torngat_seam::channel::consoles`], #571) in [`CONSOLES`]. It cannot
+/// on a base image from before [`TENANT_USER`]: see [`keep_consoles`].
+pub(crate) fn bind_consoles(test: Option<&Path>) -> Res<Socket> {
     let name = torngat_seam::channel::CONSOLE_SOCKET;
     bind_beside(test, CONSOLES, name, TENANT_USER)
-        .inspect_err(|e| tracing::error!(error = %e, "no consoles for the customers' program"))
-        .ok()
+}
+
+/// Keeps the consoles' socket (`bound`, what [`bind_consoles`] gave) served with `serve` until
+/// `stop`: one that could not be bound, or whose server ended, is bound again after `retry`, and
+/// what is wrong is logged when it changes; one that ends within `retry` counts as wrong still.
+/// Nodes and operators do not lose this program for it.
+pub(crate) async fn keep_consoles<F>(
+    test: Option<&Path>,
+    mut bound: Res<Socket>,
+    retry: Duration,
+    stop: Stop,
+    serve: impl Fn(Socket) -> F,
+) where
+    F: Future<Output = Result<(), String>>,
+{
+    let mut said = None;
+    loop {
+        let wrong = match bound {
+            Err(e) => e.to_string(),
+            Ok(socket) => {
+                let mut served = std::pin::pin!(serve(socket));
+                let ended = match tokio::time::timeout(retry, &mut served).await {
+                    Ok(ended) => ended,
+                    Err(_) => {
+                        if said.take().is_some() {
+                            tracing::info!("the consoles' socket is served again");
+                        }
+                        served.await
+                    }
+                };
+                if stop.is_requested() {
+                    return;
+                }
+                format!("its server ended: {ended:?}")
+            }
+        };
+        if said.as_ref() != Some(&wrong) {
+            tracing::error!(error = %wrong, ?retry,
+                "no consoles for the customers' program: tried again (said once)");
+            said = Some(wrong);
+        }
+        tokio::select! {
+            () = tokio::time::sleep(retry) => {}
+            () = stop.clone().requested() => return,
+        }
+        bound = bind_consoles(test);
+    }
 }
 
 /// Binds the socket of the customers' program's finished uploads
@@ -204,34 +249,30 @@ struct Clients {
     tenant: Option<(u32, u32)>,
 }
 
-/// `looked_up`, the ids of the customers' program's user, or why there are none: only a node without
-/// that user has a base image from before it.
-fn tenant_ids(looked_up: Res<Option<(u32, u32)>>) -> Result<(u32, u32), String> {
-    match looked_up {
-        Ok(Some(ids)) => Ok(ids),
-        Ok(None) => Err(format!(
-            "{}: write this release's host image to this node and restart it",
-            missing(TENANT_USER)
-        )),
-        Err(e) => Err(format!("the user {TENANT_USER} was not looked up: {e}")),
-    }
+/// Why there is no customers' program on a node without its user: the base image is from before it.
+fn no_tenant() -> String {
+    let why = missing(TENANT_USER);
+    format!("{why}: write this release's host image to this node and restart it")
 }
 
 impl Clients {
-    /// On a node: `ids` of each program's user. Without those of the customers' program's user only
-    /// that program is without its socket, and why is said.
+    /// On a node: `ids` of each program's user. On one without the customers' program's user only
+    /// that program is without its socket, and why is said. A look-up that failed says nothing of
+    /// the node's users: it is an error, whichever user it is for.
     fn on_a_node(ids: impl Fn(&str) -> Res<Option<(u32, u32)>>) -> Res<Self> {
         let needed = |user: &str| -> Res<_> { ids(user)?.ok_or_else(|| missing(user).into()) };
+        let (serving, scheduling) = (needed(SERVING_USER)?, needed(SCHEDULING_USER)?);
+        let tenant = ids(TENANT_USER)
+            .map_err(|e| format!("the user {TENANT_USER} was not looked up: {e}"))?;
+        if tenant.is_none() {
+            tracing::error!(why = %no_tenant(),
+                "the customers' program has no socket here and does not serve (nodes, operators \
+                 and the scheduler are served)");
+        }
         Ok(Self {
-            serving: needed(SERVING_USER)?,
-            scheduling: needed(SCHEDULING_USER)?,
-            tenant: tenant_ids(ids(TENANT_USER))
-                .inspect_err(|why| {
-                    tracing::error!(%why,
-                        "the customers' program has no socket here and does not serve (nodes, \
-                         operators and the scheduler are served)");
-                })
-                .ok(),
+            serving,
+            scheduling,
+            tenant,
         })
     }
 }
@@ -609,15 +650,7 @@ mod tests {
             })
         };
         assert_eq!(without(TENANT_USER).unwrap().tenant, None);
-        // The older host image is named for a missing user only, not for a look-up that failed.
-        let unread = Clients::on_a_node(|user| match user {
-            TENANT_USER => Err("unread".into()),
-            _ => Ok(Some((991, 981))),
-        });
-        assert_eq!(unread.unwrap().tenant, None);
-        assert!(tenant_ids(Ok(None)).unwrap_err().contains("host image"));
-        let why = tenant_ids(Err("unread".into())).unwrap_err();
-        assert!(why.ends_with(": unread") && !why.contains("image"), "{why}");
+        assert!(no_tenant().contains("host image"));
         assert!(without(SERVING_USER).is_err() && without(SCHEDULING_USER).is_err());
 
         let root = tempfile::tempdir().unwrap();
@@ -635,6 +668,95 @@ mod tests {
         assert!(socket_in(&dir, SERVE).exists() && socket_in(&dir, SCHEDULE).exists());
         drop(sockets);
         assert!(bind_all(&dir, both(uid, group)).is_err());
+    }
+
+    /// #571 (fails first: the program went on without that socket until its next start): a look-up
+    /// of the customers' program's user that failed, unlike a user that is not there, ends the
+    /// start as this node's own fault, so that the unit starts the program again.
+    #[test]
+    fn a_failed_look_up_of_the_customers_user_ends_the_start() {
+        let e = Clients::on_a_node(|user| match user {
+            TENANT_USER => Err("unread".into()),
+            _ => Ok(Some((991, 981))),
+        })
+        .unwrap_err();
+        assert_eq!(crate::after_start(&*e), crate::AfterStart::Fatal);
+        let why = e.to_string();
+        assert!(why.contains(TENANT_USER) && why.ends_with(": unread"));
+        assert!(!why.contains("image"), "{why}");
+
+        // One that fails for long ends each start where it did before this user was looked up at
+        // all: at the first user, needed on every node.
+        let asked = std::cell::RefCell::new(Vec::new());
+        let failed = Clients::on_a_node(|user| {
+            asked.borrow_mut().push(user.to_owned());
+            Err("unread".into())
+        });
+        assert!(failed.is_err());
+        assert_eq!(*asked.borrow(), [SERVING_USER]);
+
+        // A node that never has the user: its file is read and names none.
+        assert!(matches!(ids_on_a_node("no-such-user"), Ok(None)));
+    }
+
+    /// #571: the consoles' socket that cannot be bound, or whose server ended, is bound and served
+    /// again, at each end, until the stop. What is wrong is said once over many tries, also when
+    /// the server is bound and ends at once each time, and again after it served for a while.
+    #[tokio::test(start_paused = true)]
+    async fn the_consoles_socket_is_served_again_after_its_server_ended() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("seam");
+        let log = root.path().join("log");
+        // With one subscriber in the process, `tracing` asks only the thread that first reaches a
+        // log line whether the line is wanted, and keeps the answer for all. With two it asks both
+        // (#139).
+        let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        let to_file = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(std::fs::File::create(&log).unwrap());
+        let _set = tracing::subscriber::set_default(to_file.finish());
+        let said = |what: &str| {
+            let text = std::fs::read_to_string(&log).unwrap();
+            text.lines().filter(|l| l.contains(what)).count()
+        };
+        let wrong = || said("no consoles for the customers' program");
+        let again = || said("the consoles' socket is served again");
+
+        let retry = Duration::from_secs(30);
+        let (stop, stopped) = Stop::new();
+        let (times, ends) = (std::cell::Cell::new(0), stopped.clone());
+        // Ends at once five times, then after ten tries' time, then at the stop.
+        let serve = |socket: Socket| {
+            times.set(times.get() + 1);
+            let (time, ends) = (times.get(), ends.clone());
+            async move {
+                match time {
+                    ..=5 => {}
+                    6 => tokio::time::sleep(10 * retry).await,
+                    _ => ends.requested().await,
+                }
+                // Its socket's file goes with a server that ends.
+                std::fs::remove_file(socket.path()).unwrap();
+                Ok(())
+            }
+        };
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join(CONSOLES), "in its way").unwrap();
+        let bound = bind_consoles(Some(&dir));
+        let kept = keep_consoles(Some(&dir), bound, retry, stopped, serve);
+        let seen = async {
+            tokio::time::sleep(retry * 9 / 2).await;
+            assert_eq!((times.get(), wrong(), again()), (0, 1, 0), "in its way");
+            std::fs::remove_file(dir.join(CONSOLES)).unwrap();
+            tokio::time::sleep(5 * retry).await;
+            assert_eq!((times.get(), wrong(), again()), (5, 2, 0), "ends at once");
+            tokio::time::sleep(5 * retry).await;
+            assert_eq!((times.get(), wrong(), again()), (6, 2, 1), "serves");
+            tokio::time::sleep(10 * retry).await;
+            assert_eq!((times.get(), wrong(), again()), (7, 3, 2), "after its end");
+            stop.send(true).unwrap();
+        };
+        tokio::join!(kept, seen);
     }
 
     /// A directory of another group than the client's is refused, the sockets' files are not

@@ -115,7 +115,7 @@ impl Serving {
         self
     }
 
-    /// Reads the uploads of projects' images from the customers' program with `from`.
+    /// Reads the uploads that other programs keep ([`FinishedUploads::keeps`]) with `from`.
     pub fn with_project_uploads(mut self, from: FinishedUploads) -> Self {
         self.project_uploads = Some(from);
         self
