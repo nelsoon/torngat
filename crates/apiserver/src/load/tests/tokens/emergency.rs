@@ -2,6 +2,7 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use futures_util::future::join_all;
 use torngat_accounts::testing::{Device, ORIGIN, opened, site};
 use torngat_accounts::{Account, Asked, CodeRecord, EnrolmentCode, Found, SignInAnswer};
 use torngat_api::session::SESSION_ENDED;
@@ -9,13 +10,14 @@ use torngat_iam::EMERGENCY_SESSION_LIFE;
 use torngat_pki::SessionToken;
 use torngat_store::Transaction;
 
-use super::exchange::COUNT_KEY;
+use super::exchange::{COUNT_KEY, endless};
 use super::session::key_of;
 use super::web::{APP, cooked, from, sent_from, web_app_at};
 use super::*;
 use crate::auth::MAX_REFUSALS;
-use crate::auth::emergency::AT_ONCE_EACH;
+use crate::auth::emergency::{AT_ONCE, AT_ONCE_EACH};
 use crate::auth::exchange::MAX_SESSIONS;
+use crate::body_time::{BODY_TIME, SIGN_IN_BODY_TIME};
 
 const CHALLENGE: &str = "/v1/orgs/acme/emergency:challenge";
 const SIGN_IN: &str = "/v1/orgs/acme/emergency:signIn";
@@ -108,10 +110,8 @@ impl Emergency {
         let uri = CHALLENGE.replace("acme", org);
         let (status, _, v) = self.s.send(page(&uri, json!(null))).await;
         assert_eq!(status, 200, "{v}");
-        assert_eq!(
-            (&v["rp_id"], &v["expires_in"]),
-            (&json!("signin.cloud.internal"), &json!(60))
-        );
+        let told = (v["rp_id"].as_str().unwrap(), v["expires_in"].as_u64());
+        assert_eq!(told, ("signin.cloud.internal", Some(60)));
         let asked = Asked {
             options: json!({"publicKey": {"challenge": v["challenge"]}}),
             sealed: v["sealed"].as_str().unwrap().to_owned(),
@@ -158,12 +158,8 @@ async fn the_emergency_account_signs_in_with_its_passkey() {
     let cookie = cookie_of(&told);
     let secret = cookie.rsplit('.').next().unwrap();
     assert!(v.get("token").is_none() && !v.to_string().contains(secret));
-    assert!(
-        head[header::SET_COOKIE]
-            .to_str()
-            .unwrap()
-            .contains("; HttpOnly")
-    );
+    let set = head[header::SET_COOKIE].to_str().unwrap();
+    assert!(set.contains("; HttpOnly"));
     assert_eq!(head[header::CACHE_CONTROL], "no-store");
     let left = v["session"]["expires_in"].as_i64().unwrap();
     assert!((3590..=EMERGENCY_SESSION_LIFE.whole_seconds()).contains(&left));
@@ -177,6 +173,18 @@ async fn the_emergency_account_signs_in_with_its_passkey() {
     let (status, _, v) = m.s.send(new).await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(m.rows(USES).await, 1);
+    // One that says it is of later, as only another hand writes it, is none.
+    let stored = m.s.e.store.get(&at(SESSION_KEY)).await.unwrap().unwrap();
+    let mut stored: Value = serde_json::from_slice(&stored.value).unwrap();
+    let format = &time::format_description::well_known::Rfc3339;
+    let text_of = |at: time::OffsetDateTime| json!(at.format(format).unwrap());
+    let (from, minute) = (now(), time::Duration::MINUTE);
+    let later = |minutes: i32| text_of(from + minute * minutes);
+    for (ahead, status) in [(0, 200), (10, 401)] {
+        (stored["create_time"], stored["expire_time"]) = (later(ahead), later(ahead + 60));
+        m.s.e.put(SESSION_KEY, stored.clone()).await;
+        assert_eq!(m.get(WHOAMI, &cookie).await.0, status, "{ahead}");
+    }
     m.s.end().await;
 }
 
@@ -212,17 +220,14 @@ async fn a_stranger_is_told_the_same_whatever_is_there() {
         assert_eq!(told("acme", &m.device).await, first, "{key}");
         m.put_back().await;
     }
-    assert_eq!(
-        m.rows("iam/orgs/acme/local/emergency").await,
-        1,
-        "nothing written"
-    );
+    let written = m.rows("iam/orgs/acme/local/emergency").await;
+    assert_eq!(written, 1, "the account alone");
     assert_eq!(m.sign_in().await.0, 201);
     m.s.end().await;
 }
 
-/// An address gets no more challenges in a minute than it may have refusals, and refused answers count
-/// among those; another address is not held back. The challenges alone keep no credential out.
+/// Refused answers count among the refusals of their address, and hold no other back. Challenges do not:
+/// they cost no read, and must be had when many ask.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_strangers_ask_is_bounded_for_each_address() {
     let m = Emergency::new().await;
@@ -231,13 +236,9 @@ async fn what_strangers_ask_is_bounded_for_each_address() {
     let mut two = one.clone();
     two.source = Source::of([192, 0, 2, 2].into());
     let ask = async |by: &Limited, req| m.s.send(sent_from(by, req)).await.0.as_u16();
-    for n in 0..MAX_REFUSALS {
-        // Whatever organization is named.
-        let uri = CHALLENGE.replace("acme", &format!("org{n}"));
-        assert_eq!(ask(&one, page(&uri, json!(null))).await, 200);
+    for _ in 0..=MAX_REFUSALS {
+        assert_eq!(ask(&one, page(CHALLENGE, json!(null))).await, 200);
     }
-    assert_eq!(ask(&one, page(CHALLENGE, json!(null))).await, 429);
-    assert_eq!(ask(&two, page(CHALLENGE, json!(null))).await, 200);
     let read = || cooked("GET", WHOAMI, &cookie, json!(null));
     assert_eq!(ask(&one, read()).await, 200);
 
@@ -252,32 +253,39 @@ async fn what_strangers_ask_is_bounded_for_each_address() {
     m.s.end().await;
 }
 
-/// No more than so many requests of one address are here at once, before their bodies are read.
+/// No more than so many requests of one address are here at once. Bodies that never end are not among
+/// them, and each is ended after 5 seconds; nor is one that is too long.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_address_has_a_share_of_the_strangers_places() {
-    let m = Emergency::new().await;
+    assert_eq!((AT_ONCE, AT_ONCE_EACH), (32, 4));
+    let mut m = Emergency::new().await;
+    let held = m.s.held_after_reading_of(CODE_KEY);
+    m.s.app = web_app_at(&m.s.e.st, &m.s.keys, ORIGIN);
     let one = an_address();
-    let entered = Arc::new(tokio::sync::Semaphore::new(0));
-    let slow = |_| {
-        let entered = entered.clone();
-        let never = futures_util::stream::once(async move {
-            entered.add_permits(1);
-            std::future::pending::<Result<axum::body::Bytes, std::io::Error>>().await
-        });
-        let mut req = sent_from(&one, page(SIGN_IN, json!(null)));
-        *req.body_mut() = Body::from_stream(never);
-        tokio::spawn(m.s.app.clone().oneshot(req))
-    };
-    let waiting: Vec<_> = (0..AT_ONCE_EACH).map(slow).collect();
-    let all = entered.acquire_many(AT_ONCE_EACH as u32).await;
-    drop(all.unwrap());
     let mut two = one.clone();
     two.source = Source::of([192, 0, 2, 2].into());
-    for (by, status) in [(&one, 503), (&two, 400)] {
-        let req = sent_from(by, page(SIGN_IN, json!({})));
-        assert_eq!(m.s.send(req).await.0, status);
+    let send = |req| tokio::spawn(m.s.app.clone().oneshot(sent_from(&one, req)));
+    let began = std::time::Instant::now();
+    let entered = Arc::new(tokio::sync::Semaphore::new(0));
+    let slow = |_| send(page(SIGN_IN, json!(null)).map(|_| endless(&entered)));
+    let slow: Vec<_> = (0..=AT_ONCE_EACH).map(slow).collect();
+    let all = entered.acquire_many(AT_ONCE_EACH as u32 + 1);
+    drop(tokio::time::timeout(BODY_TIME, all).await.unwrap());
+    let here = join_all((0..AT_ONCE_EACH).map(|_| m.request())).await;
+    let here: Vec<_> = here.into_iter().map(send).collect();
+    held.until_entered(AT_ONCE_EACH).await;
+    let ask = async |by, body| m.s.send(sent_from(by, page(CHALLENGE, body))).await.0;
+    assert_eq!(ask(&one, json!(null)).await, 503);
+    assert_eq!(ask(&two, json!(null)).await, 200);
+    assert_eq!(ask(&two, json!("a".repeat(16 << 10))).await, 400);
+    held.go.add_permits(1000);
+    join_all(here).await;
+    assert_eq!(ask(&one, json!(null)).await, 200, "the places came back");
+    for one in slow {
+        assert_eq!(one.await.unwrap().unwrap().status(), 408);
     }
-    waiting.iter().for_each(tokio::task::JoinHandle::abort);
+    let took = began.elapsed();
+    assert!(took >= SIGN_IN_BODY_TIME && took < BODY_TIME, "{took:?}");
     m.s.end().await;
 }
 
@@ -299,15 +307,11 @@ async fn the_sign_in_s_pages_alone_ask() {
         local.extensions_mut().remove::<Listener>();
         assert_eq!(m.s.send(local).await.0, 401);
         let bare = customers(&m.s.e.st, &m.s.keys);
-        assert_eq!(
-            bare.oneshot(page(uri, json!(null))).await.unwrap().status(),
-            401
-        );
+        let told = bare.oneshot(page(uri, json!(null))).await.unwrap();
+        assert_eq!(told.status(), 401, "no web interface");
     }
-    let (status, _, v) =
-        m.s.send(page(&format!("{CHALLENGE}?a=b"), json!(null)))
-            .await;
-    assert_eq!(status, 400, "{v}");
+    let unknown = page(&format!("{CHALLENGE}?a=b"), json!(null));
+    assert_eq!(m.s.send(unknown).await.0, 400);
     let mut req = m.request().await;
     let junk = HeaderValue::from_static("Bearer nothing");
     req.headers_mut().insert(header::AUTHORIZATION, junk);
@@ -428,6 +432,14 @@ async fn a_sign_in_is_written_only_over_the_records_it_was_checked_against() {
         assert!(m.s.e.store.get(&at(SESSION_KEY)).await.unwrap().is_none());
     }
     assert_eq!(m.rows(USES).await, 1);
+
+    // One of another program costs no read.
+    let foreign = site().begin_sign_in(m.s.e.acme, now()).unwrap();
+    let foreign = handed(&foreign.sealed, &m.device.signed(&foreign));
+    let before = held.entered.load(Ordering::SeqCst);
+    held.go.add_permits(1);
+    assert_eq!(m.s.send(page(SIGN_IN, foreign)).await.0, 400);
+    assert_eq!(held.entered.load(Ordering::SeqCst), before);
     m.s.end().await;
 }
 
@@ -484,13 +496,8 @@ async fn an_emergency_sign_in_is_logged_without_its_secrets() {
     let hash = SessionToken::parse(secret).unwrap().secret_sha256();
     let secret = secret.rsplit('.').next().unwrap();
     let mut never = vec![secret, &hash];
-    never.extend(
-        answer
-            .as_object()
-            .unwrap()
-            .values()
-            .filter_map(Value::as_str),
-    );
+    let parts = answer.as_object().unwrap().values();
+    never.extend(parts.filter_map(Value::as_str));
     let all = lines.join("\n");
     for never in never {
         assert!(!all.contains(never), "{never} in {all}");

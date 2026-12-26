@@ -84,12 +84,8 @@ async fn nothing_of_the_organization_keeps_its_emergency_account_out() {
     assert_eq!(get(e.user("ada")).await, StatusCode::OK);
 
     let stops = async |key: &str| {
-        assert_eq!(
-            get(e.user("ada")).await,
-            StatusCode::SERVICE_UNAVAILABLE,
-            "{key}"
-        );
-        assert_eq!(get(who()).await, StatusCode::OK, "{key}");
+        let (ada, account) = (get(e.user("ada")).await, get(who()).await);
+        assert_eq!((ada.as_u16(), account.as_u16()), (503, 200), "{key}");
     };
     for key in [
         IDP_KEY,
@@ -126,10 +122,8 @@ async fn an_emergency_account_is_nobody_elsewhere() {
     let e = Env::new().await;
     let (_, account) = e.emergency().await;
     let other = || As::emergency(Uuid::from_u128(99), account.uid());
-    assert_eq!(
-        e.status(other(), "GET", NETWORKS).await,
-        StatusCode::FORBIDDEN
-    );
+    let status = e.status(other(), "GET", NETWORKS).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     for who in [other(), As::emergency(e.acme, account.uid())] {
         let status = e.status(who, "GET", "/v1/platform/nodes").await;
         assert_eq!(status, StatusCode::FORBIDDEN);

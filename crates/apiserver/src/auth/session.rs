@@ -151,7 +151,9 @@ impl Sent {
         let Some(stored) = stored else {
             return Err(ApiError::Unauthenticated);
         };
-        if stored.ended(now()) {
+        // One made in the future was not made here: with a time of its own it would last as long as it says.
+        let at = now();
+        if stored.ended(at) || stored.create_time() > at.saturating_add(torngat_oidc::LEEWAY) {
             return Err(ApiError::SessionEnded);
         }
         let person = stored.person().ok_or(ApiError::Unauthenticated)?;
@@ -207,11 +209,7 @@ pub(super) fn still_vouched(caller: &Caller, read: &Loaded) -> Result<(), ApiErr
         Some(code) => read.opened_by.as_deref() == Some(code),
         None => read.provider_generation == Some(by.generation),
     };
-    if holds {
-        Ok(())
-    } else {
-        Err(ApiError::SessionEnded)
-    }
+    holds.then_some(()).ok_or(ApiError::SessionEnded)
 }
 
 /// The caller's own session, for the routes about it.

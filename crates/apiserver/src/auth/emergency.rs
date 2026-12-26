@@ -6,9 +6,9 @@
 //!   that waits for its recovery's code, or another passkey: `401`. A challenge is given for any name
 //!   without a read, and names nothing but that name's hash.
 //! - What a stranger costs is bounded before anything is read: only the pages of the sign-in ask, in a
-//!   browser; at most [`AT_ONCE`] such requests are here at once, [`AT_ONCE_EACH`] from one address;
-//!   an address gets as many challenges in a minute as it may have refusals, and what is refused counts
-//!   among its refusals, as any credential's.
+//!   browser; the body is small and has its time; at most [`AT_ONCE`] such requests with their bodies are
+//!   here at once, [`AT_ONCE_EACH`] from one address; and a `401` counts among the address's refusals, as
+//!   any credential's. A challenge that is over, or that was not given here, costs no read of the store.
 //! - A sign-in reads the organization's state, the account and its newest code in one view, and writes on
 //!   the condition that all three are so still: none passes a recovery. The passkey's challenge is used
 //!   up before that write, so it is tried again only while both records of the account are as they were.
@@ -32,7 +32,7 @@ use torngat_pki::Holder;
 use torngat_store::{Key, Operation, ReadSet, StoreError, Transaction};
 use uuid::Uuid;
 
-use super::bounds::{ReadPlace, ReadPlaces};
+use super::bounds::ReadPlace;
 use super::exchange::{NewSession, TRIES, as_it_was, organization, told_once};
 use super::*;
 use crate::answer::Show;
@@ -46,22 +46,8 @@ use crate::tokens::SignIn;
 pub(crate) const AT_ONCE: usize = 32;
 pub(crate) const AT_ONCE_EACH: usize = 4;
 
-/// The bounds on what strangers ask, one for the program.
-#[derive(Debug, Clone)]
-pub(crate) struct Strangers {
-    here: ReadPlaces,
-    /// The challenges given to each address, each counted as a refusal is.
-    challenges: RefusalLimit,
-}
-
-impl Default for Strangers {
-    fn default() -> Self {
-        Self {
-            here: ReadPlaces::new(AT_ONCE, AT_ONCE_EACH),
-            challenges: RefusalLimit::default(),
-        }
-    }
-}
+/// The longest body of a stranger: some times that of a passkey's answer. Chosen, not measured.
+const MAX_BODY: usize = 16 << 10;
 
 /// A request of nobody known, let in to its handler.
 #[derive(Debug, Clone)]
@@ -76,7 +62,7 @@ pub(crate) struct Stranger {
 /// The gate for a route that takes nobody known ([`Access::Stranger`]): no credential is looked at,
 /// and each is taken off the request (its key by [`gate`]). `401` where nobody can sign in so: on another
 /// listener than the customers' on the network, without a web interface, and for an organization of the
-/// other side. What is refused here has its body unread, and its connection closed.
+/// other side. The body is read before a place is taken, so that a slow one holds none.
 pub(super) async fn let_in(
     gate: &Gate,
     admitted: Admitted<'_>,
@@ -103,20 +89,22 @@ pub(super) async fn let_in(
         return Err(ApiError::SignInUnchecked);
     }
     let source = req.extensions().get::<Limited>().map(|l| l.source);
-    let place = tokens.strangers().here.take(source);
-    let place = place.ok_or(ApiError::SignInBusy)?;
-    req.extensions_mut().insert(Stranger {
+    let by = tokens.asked_from(source);
+    let (mut head, body) = req.into_parts();
+    let (body, late) = body_time::within(body, Some(body_time::SIGN_IN_BODY_TIME));
+    let body = axum::body::to_bytes(body, MAX_BODY).await;
+    let body = body.map_err(|_| match late.is_late() {
+        true => ApiError::BodyTooSlow,
+        false => invalid("the body is too long, or was cut"),
+    })?;
+    let place = by.stranger().ok_or(ApiError::SignInBusy)?;
+    head.extensions.insert(Stranger {
         state: gate.state.clone(),
-        by: tokens.asked_from(source),
+        by,
         source,
         _place: Arc::new(place),
     });
-    let (head, body) = req.into_parts();
-    let (body, late) = body_time::within(body, Some(body_time::SIGN_IN_BODY_TIME));
-    let answer = next.run(Request::from_parts(head, body)).await;
-    if late.is_late() {
-        return Err(ApiError::BodyTooSlow);
-    }
+    let answer = next.run(Request::from_parts(head, body.into())).await;
     if let (StatusCode::UNAUTHORIZED, Some(check)) = (answer.status(), admitted.in_check) {
         check.refused(Instant::now());
     }
@@ -137,11 +125,6 @@ pub(crate) async fn challenge(
     Extension(by): Extension<Stranger>,
     Path(org): Path<Name>,
 ) -> Result<Show<EmergencyChallenge>, ApiError> {
-    if let Some(source) = by.source {
-        let at = Instant::now();
-        let asked = by.by.strangers().challenges.admit(source, at)?;
-        asked.refused(at);
-    }
     let asked = by.passkeys()?.begin_sign_in(bound_to(&org), now());
     let not_made = |e: &dyn std::fmt::Debug| ApiError::Internal(format!("no challenge: {e:?}"));
     let Asked { options, sealed } = asked.map_err(|e| not_made(&e))?;
@@ -246,6 +229,9 @@ impl Stranger {
         sealed: &str,
         answer: &SignInAnswer,
     ) -> Result<NewSession, ApiError> {
+        let (bound, passkeys) = (bound_to(org), self.passkeys()?);
+        let asked = passkeys.is_asked(bound, sealed, now());
+        asked.map_err(|why| self.refused(org, why))?;
         let mut found = self.read(org).await?;
         let at = now();
         // The same work, and the same refusals, where there is nobody.
@@ -253,21 +239,15 @@ impl Stranger {
         let uid = account.map_or(Uuid::nil(), Account::uid);
         let has = account.and_then(|a| a.passkeys(found.code.as_ref()).ok());
         let has = has.unwrap_or_default();
-        let checked = self
-            .passkeys()?
-            .finish_sign_in(bound_to(org), sealed, answer, uid, &has, at);
-        let source = self.source;
-        let passkey = match checked {
+        let passkey = match passkeys.finish_sign_in(bound, sealed, answer, uid, &has, at) {
             Ok(passkey) => passkey,
-            // It says nothing of the account: every challenge ends so.
-            Err(Refused::AskAgain) => return Err(ask_again()),
             Err(why) => {
-                tracing::info!(%org, ?source, ?why, "a sign-in of an emergency account was refused");
+                let refused = self.refused(org, why);
                 if why == Refused::CounterBack {
                     self.counter_back(org, &found, &answer.credential_id)
                         .await?;
                 }
-                return Err(ApiError::Unauthenticated);
+                return Err(refused);
             }
         };
         let (Some(owner), Some(account)) = (found.owner, account) else {
@@ -297,13 +277,24 @@ impl Stranger {
             }
             if commit(&self.state, &found.stamps, writes.clone()).await? {
                 let id = token.id().id();
-                tracing::warn!(%org, session = id, ?source,
+                tracing::warn!(%org, session = id, source = ?self.source,
                     "the emergency account of an organization signed in");
                 let person = session.person().ok_or(ApiError::Unauthenticated)?;
                 return told_once(Principal::User(person), org, &token, &session);
             }
         }
         Err(ApiError::SignInBusy)
+    }
+
+    /// What is told of an answer that did not hold. That its challenge is over says nothing of the account:
+    /// every one ends so.
+    fn refused(&self, org: &Name, why: Refused) -> ApiError {
+        if why == Refused::AskAgain {
+            return ask_again();
+        }
+        let source = self.source;
+        tracing::info!(%org, ?source, ?why, "a sign-in of an emergency account was refused");
+        ApiError::Unauthenticated
     }
 
     /// Records that a passkey's counter went back, which a copy of it does. The passkey stays: it could
@@ -368,9 +359,8 @@ pub(super) fn is_its(id: &torngat_pki::SessionId, org: &Name) -> bool {
 pub(super) async fn end(state: &AppState, record: &Stamp) -> Result<(), ApiError> {
     let key = record.key.clone();
     let gone = vec![Operation::Delete { key }];
-    commit(state, std::slice::from_ref(record), gone)
-        .await
-        .map(|_| ())
+    commit(state, std::slice::from_ref(record), gone).await?;
+    Ok(())
 }
 
 /// The one write here: `writes`, while each of `read` is as it was. `false`: one is not, and nothing is

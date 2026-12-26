@@ -879,12 +879,17 @@ async fn one_organization_s_exchanges_leave_places_to_others() {
 /// A request to exchange `token` whose body never ends, and gives `read` a permit when it is first read.
 fn stuck(token: &str, read: &Arc<Semaphore>) -> Request<Body> {
     let mut req = exchange(token);
+    *req.body_mut() = endless(read);
+    req
+}
+
+/// A body that never ends, and gives `read` a permit when it is first read.
+pub(super) fn endless(read: &Arc<Semaphore>) -> Body {
     let read = read.clone();
-    *req.body_mut() = Body::from_stream(futures_util::stream::once(async move {
+    Body::from_stream(futures_util::stream::once(async move {
         read.add_permits(1);
         std::future::pending::<Result<axum::body::Bytes, std::io::Error>>().await
-    }));
-    req
+    }))
 }
 
 /// N7: the exchange is the one route whose body somebody without any role may send. Bodies that never

@@ -99,9 +99,7 @@ mod tests {
         assert!(read(&known.replacen(r#""signature":"c2ln","#, "", 1)).is_err());
 
         let shown = format!("{challenge:?} {answer:?}");
-        assert_eq!(
-            shown,
-            "EmergencyChallenge { .. } EmergencySignInRequest { .. }"
-        );
+        let nothing = "EmergencyChallenge { .. } EmergencySignInRequest { .. }";
+        assert_eq!(shown, nothing);
     }
 }
