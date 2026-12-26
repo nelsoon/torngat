@@ -201,6 +201,9 @@ impl<S: Default> Input<S> {
     }
 }
 
+/// The number of the views of this release, which is kept with each stored limit.
+pub const VIEW: u32 = 1;
+
 impl LimitedKind {
     /// The view of this kind, with its number, as the formula program is asked for it.
     pub fn view(self) -> &'static str {
