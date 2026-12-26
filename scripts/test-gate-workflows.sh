@@ -33,8 +33,9 @@ PY
 }
 for j in approvals-reset test-integrity risk-gate; do block "$j" >"$tmp/$j.sh"; done
 
-# A stub gh: labels from $tmp/labels (one per line), label events from $tmp/events ("label actor",
-# oldest first), the branch that the PR is on from $tmp/below (no file: the call fails), DELETE calls
+# A stub gh: labels from $tmp/labels (one per line), events from $tmp/events (event, label, actor and
+# time, as the block asks for them, oldest first), the last push from $tmp/pushed (its head and time;
+# no file: the call fails), the branch that the PR is on from $tmp/below (no file: the call fails), DELETE calls
 # logged to $tmp/deleted.
 mkdir -p "$tmp/bin"
 echo main >"$tmp/below"
@@ -46,9 +47,10 @@ case $args in
   *"-X DELETE "*) printf '%s\n' "${args##*/labels/}" | sed 's/ .*//' >>"$STUB/deleted" ;;
   *"/labels --jq"*) if [ -e "$STUB/labels-fail" ]; then echo "stub gh: labels call failed" >&2; exit 1; fi
     cat "$STUB/labels" ;;
-  *"/events?per_page=100"*)
-    l=$(sed -n 's/.*\.label\.name == "\([^"]*\)".*/\1/p' <<<"$args")
-    awk -v l="$l" '$1 == l { print $2 }' "$STUB/events" ;;
+  "api --paginate repos/o/r/issues/1/events?per_page=100 --jq "*)
+    if [ -e "$STUB/events-fail" ]; then echo "stub gh: events call failed" >&2; exit 1; fi
+    cat "$STUB/events" ;;
+  "api -X GET repositories/7/activity -f ref=refs/heads/feature/x -F per_page=1 --jq "*) cat "$STUB/pushed" ;;
   "api repos/o/r/pulls/1 --jq .base.ref") cat "$STUB/below" ;;
   *) echo "stub gh: unexpected call: $args" >&2; exit 3 ;;
 esac
@@ -92,14 +94,31 @@ pr() {
   (cd "$repo" && eval "$2")
   g add -A && g commit -qm "$1" --allow-empty
 }
-# gate JOB LABELS EVENTS [RESET]: run the job's block on the current branch (RESET: the result of
-# approvals-reset, default success); prints pass or fail.
+# gate JOB LABELS EVENTS [RESET] [PUSHED]: run the job's block on the current branch; prints pass or
+# fail. EVENTS: "LABEL ACTOR [SECOND]" for a label added, "base_ref_changed ACTOR SECOND" for another
+# base, and so on. RESET: the result of approvals-reset, default success. PUSHED: the second of the
+# last push, default 10, before the default of the events, 20; none: it cannot be read; or
+# "SECOND SHA", when that is not of this head.
+at() { printf '2026-01-01T00:00:%02dZ' "$1"; }
 gate() {
+  local head what who when pushed=${5:-10}
+  head=$(g rev-parse HEAD)
   printf '%s' "$2" | tr ',' '\n' >"$tmp/labels"
-  printf '%s' "$3" | tr ',' '\n' >"$tmp/events"
+  : >"$tmp/events"
+  while read -r what who when; do
+    [ -n "$what" ] || continue
+    case $what in *base*) printf '%s\t-\t' "$what" ;; *) printf 'labeled\t%s\t' "$what" ;; esac
+    printf '%s\t%s\n' "$who" "$(at "${when:-20}")"
+  done <<<"${3//,/$'\n'}" >>"$tmp/events"
+  rm -f "$tmp/pushed"
+  case $pushed in
+    none) ;;
+    *" "*) echo "${pushed#* } $(at "${pushed% *}")" >"$tmp/pushed" ;;
+    *) echo "$head $(at "$pushed")" >"$tmp/pushed" ;;
+  esac
   : >"$tmp/deleted"
   if (cd "$repo" && STUB=$tmp PATH=$tmp/bin:$PATH BASE=main OWNER=owner PR=1 REPO=o/r RESET=${4:-success} \
-    bash "$tmp/$1.sh") >"$tmp/out" 2>&1; then echo pass; else echo fail; fi
+    HEAD_REF=feature/x HEAD_REPO=7 HEAD_SHA=$head bash "$tmp/$1.sh") >"$tmp/out" 2>&1; then echo pass; else echo fail; fi
 }
 integrity() { # test-integrity.sh of this branch, run directly on the current branch
   if (cd "$repo" && scripts/test-integrity.sh main) >"$tmp/out" 2>&1; then echo pass; else echo fail; fi
@@ -188,6 +207,38 @@ for p in crates/keys/src/lib.rs CLAUDE.md docs/SECURITY-NOTES.md .github/w.yml .
 done
 pr "rename out of keys" 'mkdir -p crates/moved && git mv crates/keys/src/lib.rs crates/moved/lib.rs'
 check "risk-gate: a file moved out of crates/keys" fail "$(gate risk-gate risk:low "")"
+
+# --- An approval counts only for the diff that the owner saw ------------------------------------
+# On a PR that needs both labels. In a run that is no push, approvals-reset is skipped: that alone
+# says nothing of the labels, which it may have failed to take off, or not have come to yet.
+pr "needs both" 'printf "#[ignore]\n" >>crates/x/src/lib.rs; echo b >>CLAUDE.md'
+both=risk:low,risk-high-approved,tests-change-approved
+fresh() { # fresh LABEL WANT EVENTS [RESET] [PUSHED]: the same for each gate and its own label
+  local job l
+  for job in risk-gate test-integrity; do
+    l=risk-high-approved; [ $job = risk-gate ] || l=tests-change-approved
+    check "$job: $1" "$2" "$(gate $job "$both" "${3//LABEL/$l}" "${4:-skipped}" "${5:-10}")"
+  done
+}
+fresh "label after the push, also in a re-run" pass "LABEL owner 20"
+fresh "label, push, then an edited title" fail "LABEL owner 20" skipped 30
+fresh "label, push, then closed and opened again" fail "LABEL owner 20,LABEL-x owner 40" skipped 30
+fresh "label, push, then a label of the Claude app" fail "LABEL owner 20,risk:low claude[bot] 40" skipped 30
+fresh "label, push, then a run before the reset has ended, the push not listed yet" fail "LABEL owner 20" skipped "10 aaaa"
+fresh "label, push, label again" pass "LABEL owner 20,LABEL owner 40" skipped 30
+fresh "label, push, label again by someone else" fail "LABEL owner 20,LABEL claude[bot] 40" skipped 30
+fresh "label in the second of the push" fail "LABEL owner 20" skipped 20
+fresh "label, another base, then an edited title" fail "LABEL owner 20,base_ref_changed owner 30"
+fresh "label, a base that GitHub moved, then an edited title" fail "LABEL owner 20,automatic_base_change_succeeded owner 30"
+fresh "another base, then the label" pass "base_ref_changed owner 15,LABEL owner 20"
+fresh "the last push cannot be read" fail "LABEL owner 20" skipped none
+touch "$tmp/events-fail"
+fresh "the events cannot be read" fail "LABEL owner 20"
+rm "$tmp/events-fail"
+# Each label for itself: the one given again does not bring the other.
+again="risk-high-approved owner 20,tests-change-approved owner 20,risk-high-approved owner 40"
+check "risk-gate: its label given again after a push" pass "$(gate risk-gate "$both" "$again" skipped 30)"
+check "test-integrity: only the other label given again after a push" fail "$(gate test-integrity "$both" "$again" skipped 30)"
 
 # --- A stack: what comes from the PR below is said, and changes no result -----------------------
 # stacked NAME BELOW OWN: a PR with OWN on the branch `below`, itself a PR from main with BELOW.
@@ -280,6 +331,12 @@ ok("test-integrity.yml: a changed base starts a run",
 for name in ("test-integrity", "risk-gate"):
     env = next(s["env"] for s in j[name]["steps"] if "run" in s)
     ok(f"{name}: gets the result of approvals-reset", env.get("RESET") == "${{ needs.approvals-reset.result }}")
+    ok(f"{name}: gets the head of the pull request",
+       all(env.get(n) == f"${{{{ github.event.pull_request.head.{f} }}}}"
+           for n, f in (("HEAD_REF", "ref"), ("HEAD_REPO", "repo.id"), ("HEAD_SHA", "sha"))))
+approvals = [re.search(r"^approved\(\) \{.*?^\}", s["run"], re.S | re.M).group()
+             for name in ("test-integrity", "risk-gate") for s in j[name]["steps"] if "run" in s]
+ok("both gates count an approval in the same way", approvals[0] == approvals[1])
 ok("approvals-reset: no checkout, no action", all("uses" not in s for s in reset["steps"]))
 for name in ("test-integrity", "risk-gate"):
     job = j[name]

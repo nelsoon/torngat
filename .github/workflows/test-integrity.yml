@@ -7,6 +7,11 @@ permissions:
 # The approval labels (risk-high-approved, tests-change-approved) count only while they are on the
 # PR and only if the repository owner made the latest `labeled` event for them (issue events API).
 # Labels and events are read live, so re-running a job after a label change sees the change.
+# That event must also be later than the last push to the PR's branch and the last change of its base,
+# or the owner approved another diff: approvals-reset fails on a fork PR, and a run that is no push
+# (an edited title, a re-open, a label) skips it, or can come before it has ended. The times are those
+# that GitHub records, of the push in the activity of the head's repository: a commit's own dates are
+# written by its author. An answer that is missing, or is not about this head, means not approved.
 # The label tests-weakened (added or removed by the security review at each run) fails
 # test-integrity unless the owner adds tests-change-approved. Its `labeled` and `unlabeled` events
 # start a new run, also after an earlier one passed: the review uses the Claude app's token, which
@@ -25,9 +30,10 @@ jobs:
     # A changed title or description does not (`changes.base` is not there then). This is the one
     # job with a write permission, pull-requests: write, the narrowest that removes a label from a
     # pull request. It checks out nothing and runs no code from the PR. On a fork PR the token is
-    # read-only and this job fails; the labels then stay and the owner removes them by hand. Only on
-    # the first attempt: a re-run must not remove an approval the owner gave after the push. The
-    # gates count approvals only when this job succeeded or was skipped.
+    # read-only and this job fails; the labels then stay, and count for nothing until the owner removes
+    # them and adds them again. Only on the first attempt: a re-run must not remove an approval the
+    # owner gave after the push. The gates count no approval when this job failed; that it was skipped
+    # says nothing of the labels, whose time is looked at always.
     if: (github.event.action == 'synchronize' || github.event.changes.base.ref.from != '') && github.run_attempt == 1
     runs-on: ubuntu-latest
     permissions:
@@ -65,22 +71,36 @@ jobs:
       - env:
           BASE: ${{ github.base_ref }}
           GH_TOKEN: ${{ github.token }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.id }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           OWNER: ${{ github.repository_owner }}
           PR: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
           RESET: ${{ needs.approvals-reset.result }}
         run: |
           set -euo pipefail
-          approved() { # label $1 is on the PR and the owner added it last, and no reset failed
+          approved() { # label $1 is on the PR, the owner added it last, after the last push and the last base
             case $RESET in success | skipped) ;; *)
               echo "approvals-reset ended '$RESET': approval labels do not count in this run." >&2
               return 1 ;;
             esac
+            # In an `if`, so `set -e` is off here: each call that fails says "not approved" itself.
             gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name' | grep -Fxq -- "$1" || return 1
-            by=$(gh api --paginate "repos/$REPO/issues/$PR/events?per_page=100" \
-              --jq ".[] | select(.event == \"labeled\" and .label.name == \"$1\") | .actor.login" | tail -n 1)
-            [ "$by" = "$OWNER" ] && return 0
-            echo "$1 was last added by '$by', not by the owner: it does not count." >&2
+            local events last by at push based
+            events=$(gh api --paginate "repos/$REPO/issues/$PR/events?per_page=100" \
+              --jq '.[] | [.event, .label.name // "-", .actor.login // "-", .created_at] | @tsv') || return 1
+            last=$(awk -F '\t' -v l="$1" '$1 == "labeled" && $2 == l { v = $3 " " $4 } END { print v }' <<<"$events")
+            by=${last% *} at=${last#* }
+            if [ "$by" != "$OWNER" ]; then
+              echo "$1 was last added by '$by', not by the owner: it does not count." >&2
+              return 1
+            fi
+            push=$(gh api -X GET "repositories/$HEAD_REPO/activity" -f ref="refs/heads/$HEAD_REF" -F per_page=1 \
+              --jq '.[0] | "\(.after) \(.timestamp)"') || return 1
+            based=$(awk -F '\t' '$1 ~ /^(base_ref_changed|automatic_base_change_succeeded)$/ { v = $4 } END { print v }' <<<"$events")
+            [[ ${push% *} == "$HEAD_SHA" && $at > ${push#* } && $at > $based ]] && return 0
+            echo "$1 was added at $at, not after the last push (${push:-not known}) and the last change of the base (${based:-none}): it does not count. The owner removes it and adds it again." >&2
             return 1
           }
           if approved tests-change-approved; then
@@ -137,22 +157,36 @@ jobs:
       - env:
           BASE: ${{ github.base_ref }}
           GH_TOKEN: ${{ github.token }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.id }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           OWNER: ${{ github.repository_owner }}
           PR: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
           RESET: ${{ needs.approvals-reset.result }}
         run: |
           set -euo pipefail
-          approved() { # label $1 is on the PR and the owner added it last, and no reset failed
+          approved() { # label $1 is on the PR, the owner added it last, after the last push and the last base
             case $RESET in success | skipped) ;; *)
               echo "approvals-reset ended '$RESET': approval labels do not count in this run." >&2
               return 1 ;;
             esac
+            # In an `if`, so `set -e` is off here: each call that fails says "not approved" itself.
             gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name' | grep -Fxq -- "$1" || return 1
-            by=$(gh api --paginate "repos/$REPO/issues/$PR/events?per_page=100" \
-              --jq ".[] | select(.event == \"labeled\" and .label.name == \"$1\") | .actor.login" | tail -n 1)
-            [ "$by" = "$OWNER" ] && return 0
-            echo "$1 was last added by '$by', not by the owner: it does not count." >&2
+            local events last by at push based
+            events=$(gh api --paginate "repos/$REPO/issues/$PR/events?per_page=100" \
+              --jq '.[] | [.event, .label.name // "-", .actor.login // "-", .created_at] | @tsv') || return 1
+            last=$(awk -F '\t' -v l="$1" '$1 == "labeled" && $2 == l { v = $3 " " $4 } END { print v }' <<<"$events")
+            by=${last% *} at=${last#* }
+            if [ "$by" != "$OWNER" ]; then
+              echo "$1 was last added by '$by', not by the owner: it does not count." >&2
+              return 1
+            fi
+            push=$(gh api -X GET "repositories/$HEAD_REPO/activity" -f ref="refs/heads/$HEAD_REF" -F per_page=1 \
+              --jq '.[0] | "\(.after) \(.timestamp)"') || return 1
+            based=$(awk -F '\t' '$1 ~ /^(base_ref_changed|automatic_base_change_succeeded)$/ { v = $4 } END { print v }' <<<"$events")
+            [[ ${push% *} == "$HEAD_SHA" && $at > ${push#* } && $at > $based ]] && return 0
+            echo "$1 was added at $at, not after the last push (${push:-not known}) and the last change of the base (${based:-none}): it does not count. The owner removes it and adds it again." >&2
             return 1
           }
           labels=$(gh api "repos/$REPO/issues/$PR/labels" --jq '.[].name')
