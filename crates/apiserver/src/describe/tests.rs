@@ -214,11 +214,14 @@ fn the_customers_description_holds_no_operator_route_or_type() {
 /// organization has of its own and the platform has too, shown alike (`IdentityProviderView` and
 /// what is in it); and the role binding of an organization's administrator, which the operator names
 /// (`RoleBinding` and what is in it): the customer lists it too.
-const SHARED_TYPES: [&str; 42] = [
+const SHARED_TYPES: [&str; 45] = [
     "AccountOwner",
     "Burst",
     "Checksum",
     "Cidr",
+    "Condition",
+    "ConditionTag",
+    "ConditionTagValue",
     "Deleted",
     "DiskLimits",
     "Empty",
