@@ -1995,8 +1995,8 @@ fn a_scheduling_program_ends_once_another_took_its_liveness_call() {
     assert!(second.running(), "{}", second.stderr());
 }
 
-/// E12, S8-N3 (#144 S2-8c): on a leader that led and heard its nodes for more than a minute, the
-/// customers' program killed (#571), the serving program (its table is then empty), then the
+/// E12, S8-N3 (#144 S2-8c): the customers' program killed (#571), and, once the leader led and heard
+/// its nodes for more than a minute after it, the serving program (its table is then empty), then the
 /// scheduling program: no node is written `offline` because of one, and placements come back.
 #[test]
 fn neither_client_program_killed_shows_a_node_offline() {
@@ -2022,14 +2022,13 @@ fn neither_client_program_killed_shows_a_node_offline() {
             std::thread::sleep(Duration::from_millis(300));
         }
     };
-    none_offline(torngat_controller::REACHABILITY_OFFLINE_AFTER + Duration::from_secs(6));
-    // The customers' program (#571): nothing that hears or places waits for it.
+    // The customers' program (#571), before the minute: nothing that hears or places waits for it.
     let others = |p: &Program| (p.controller.0.id(), p.serving.pid(), p.scheduling.pid());
     let (before, pid) = (others(&program), program.tenant.pid());
     program.tenant.kill();
     another(&program.tenant, pid);
     n.wait_api(&mut program);
-    none_offline(Duration::from_secs(2));
+    none_offline(torngat_controller::REACHABILITY_OFFLINE_AFTER + Duration::from_secs(6));
     assert_eq!(others(&program), before, "one ended with it");
     // The serving program first: the scheduling program has led for the minute then, so only the
     // stream's later opening keeps from `offline` a node that is not heard again for a while.
@@ -2389,6 +2388,8 @@ fn a_read_begun_before_the_customers_program_started_ends_with_a_ready_image() {
     let image = eventually(&n, UP, "imported", |i| i["status"]["phase"] == "ready");
     assert_eq!(image["status"]["size_bytes"], size, "{image}");
     assert!(serving.running(), "{}", serving.stderr());
+    let given_up = serving.stderr().contains("an upload could not be read");
+    assert!(!given_up, "another read: {}", serving.stderr());
 }
 
 /// A console session of `vm-0`, as a customer has it: a WebSocket.
@@ -2571,6 +2572,8 @@ fn a_console_crosses_the_two_programs() {
     console.end();
     let status = tenant.exit_within(Duration::from_secs(8));
     assert!(status.success(), "{status}: {}", tenant.stderr());
+    let cut = tenant.stderr().contains("the stop took too long");
+    assert!(!cut, "the console held the stop: {}", tenant.stderr());
     assert!(controller.running(), "{}", controller.stderr());
 }
 
