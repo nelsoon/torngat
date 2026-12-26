@@ -6,17 +6,8 @@ use torngat_api::Name;
 /// The account, from the keyspace on. Its last uses are below it ([`emergency_use_path`]). The API that
 /// serves the sign-ins writes them.
 pub fn emergency_account_path(org: &Name) -> (&'static str, [&str; 5]) {
-    of(org, "account")
-}
-
-/// Its one session. Not among those of the organization's people: it is not counted, and ends by the
-/// delete of a key that is known.
-pub fn emergency_session_path(org: &Name) -> (&'static str, [&str; 5]) {
-    of(org, "session")
-}
-
-fn of<'a>(org: &'a Name, what: &'a str) -> (&'static str, [&'a str; 5]) {
-    ("iam", ["orgs", org.as_str(), "local", "emergency", what])
+    let org = org.as_str();
+    ("iam", ["orgs", org, "local", "emergency", "account"])
 }
 
 /// One of its last uses, by its place (`torngat_accounts::Use::place`).

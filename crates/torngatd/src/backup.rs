@@ -246,6 +246,8 @@ pub(crate) enum OfSessions {
 
 /// Whether `key` is that of a session, or of a count of them, of an organization or of the platform
 /// (`torngat_iam::session_path` and those beside it).
+///
+/// The one of an organization's emergency account (#557) is apart from the others, and not counted.
 pub(crate) fn of_sessions(key: &Key) -> Option<OfSessions> {
     let segs: Vec<&str> = key.as_str().split('/').collect();
     match segs[..] {
