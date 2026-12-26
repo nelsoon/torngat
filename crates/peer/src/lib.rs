@@ -251,7 +251,9 @@ pub const MAX_HANDSHAKES_SHARED: usize = 4;
 /// address leaves places to a named or introduced leader and to the other former members (#205
 /// 205-C, an addition to Q476 b).
 pub const MAX_HANDSHAKES_SHARED_PER_ADDRESS: usize = 2;
-/// How long one TLS handshake on the peer listener may take, from the TCP connection on.
+/// How long one TLS handshake between members may take, from the TCP connection on: on the peer
+/// listener, and on the dialer, which waits as long as the listener does. A handshake given up
+/// earlier begins anew, so that a member too busy to end one in that time would never be reached.
 pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long a request of a unary call (all but a snapshot transfer) may take to arrive whole,
 /// from its headers on: what a member can hold by sending headers alone.
@@ -340,7 +342,8 @@ pub const MAX_HAND_OVERS_NOTED: usize = 8;
 /// naming its candidate, before its claim is dropped and it is an ordinary vote (#205 205-A,
 /// owner's decision Q468 b): the vote can overtake the hand-over on another connection.
 pub const HAND_OVER_WAIT: Duration = Duration::from_millis(150);
-/// How long a dialer waits for a TCP connection to a member (design §2.8).
+/// How long a dialer waits for a TCP connection to a member (design §2.8), its TLS handshake not
+/// counted ([`HANDSHAKE_TIMEOUT`]).
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 /// HTTP/2 keepalive of a connection between members, the same as the seam's
 /// (`torngat_proto::http2`): a dead member is noticed well within an election timeout.

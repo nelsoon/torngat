@@ -429,7 +429,9 @@ impl Dialer {
         Ok(endpoint.connect_with_connector_lazy(connector))
     }
 
-    /// The endpoint and the connector of a new connection to `member` from `source`.
+    /// The endpoint and the connector of a new connection to `member` from `source`: its TCP
+    /// connection within [`CONNECT_TIMEOUT`], then its handshake within [`HANDSHAKE_TIMEOUT`]. The
+    /// calls that wait for it end at limits of their own, but a snapshot's, which has these alone.
     fn endpoint(
         &self,
         member: &Member,
@@ -465,8 +467,8 @@ impl Dialer {
                 Ok::<_, std::io::Error>(hyper_util::rt::TokioIo::new(tls))
             }
         });
+        // No `connect_timeout`: tonic's bounds the whole connector, the TLS handshake too.
         let endpoint = Endpoint::from_static("http://peer.invalid")
-            .connect_timeout(CONNECT_TIMEOUT)
             .http2_keep_alive_interval(KEEPALIVE_INTERVAL)
             .keep_alive_timeout(KEEPALIVE_TIMEOUT)
             .keep_alive_while_idle(true);

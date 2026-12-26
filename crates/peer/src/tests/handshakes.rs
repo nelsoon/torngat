@@ -130,6 +130,75 @@ async fn an_election_ends_while_signatures_sleep() {
     c.stop_all().await;
 }
 
+/// A member that takes the connection at once and needs two seconds for its part of the handshake (a
+/// busy node) is reached by its first call: [`crate::CONNECT_TIMEOUT`] is of the TCP connection
+/// alone (fails first: it ended the handshake too, and the next one began anew, #139).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_member_with_a_slow_handshake_is_reached() {
+    let mut c = solo(NEVER).await;
+    let ch = c.dialer(2).channel(1).unwrap();
+    let held = c.slow.hold();
+    let asked = tokio::spawn(ask_read_index(ch, envelope(&c.uid, 2, 1)));
+    until("its signature asleep", || c.slow.signing() == 1).await;
+    tokio::time::sleep(2 * crate::CONNECT_TIMEOUT).await;
+    drop(held);
+    authorized(asked.await.unwrap());
+    assert_eq!(get(&c.stats(1).full_handshakes), 1, "more than one try");
+}
+
+/// A member that takes connections and says nothing is given up at [`crate::HANDSHAKE_TIMEOUT`], by
+/// a call without a limit of its own too (a snapshot's).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_silent_member_is_given_up() {
+    let mut c = Cluster::new();
+    for id in 1..=2 {
+        c.add(id, Kind::Controller).await;
+    }
+    let _silent = c.take_listener(1);
+    let ch = c.dialer(2).channel(1).unwrap();
+    let asked = ask_read_index(ch, envelope(&c.uid, 2, 1));
+    let most = crate::CONNECT_TIMEOUT + crate::HANDSHAKE_TIMEOUT + Duration::from_secs(10);
+    let r = tokio::time::timeout(most, asked).await;
+    r.expect("never given up").unwrap_err();
+}
+
+/// One voter of three takes connections and says nothing. While the leader's connection to it
+/// waits, the two others elect one of them and take a write, and the silent one is taken out: no
+/// call of Raft waits for that connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_voter_holds_back_no_election_and_no_change() {
+    let mut c = Cluster::new();
+    form_three(&mut c).await;
+    let leader = leader_of(&[c.store(1), c.store(2), c.store(3)], None).await;
+    let rest: Vec<NodeId> = (1..=3).filter(|id| *id != leader).collect();
+    let (next, quiet) = (rest[0], rest[1]);
+    c.nodes.get_mut(&quiet).unwrap().stop().await;
+    let silent = tokio::net::TcpListener::bind(c.record(quiet).address)
+        .await
+        .unwrap();
+    let (waits, _) = tokio::time::timeout(Duration::from_secs(10), silent.accept())
+        .await
+        .expect("the leader calls it")
+        .unwrap();
+    let since = Instant::now();
+    let s = c.store(leader);
+    s.transfer_leader(next, crate::HANDSHAKE_TIMEOUT)
+        .await
+        .unwrap();
+    assert_eq!(leader_of(&[s, c.store(next)], None).await, next);
+    // Openraft takes a change only from a leader that a majority has answered.
+    c.store(next).confirm_leader().await.unwrap();
+    let raft = c.store(next).raft();
+    raft.change_membership([leader, next], false).await.unwrap();
+    assert!(
+        since.elapsed() < crate::HANDSHAKE_TIMEOUT / 2,
+        "{:?}",
+        since.elapsed()
+    );
+    drop((waits, silent));
+    c.stop_all().await;
+}
+
 /// A signature that outlasts its handshake's timeout keeps its place, as it keeps its thread: no
 /// more threads than places. Once it returns, the handshake ends, timed out unless its client's part
 /// was there at once, and the place is given back.
