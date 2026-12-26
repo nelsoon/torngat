@@ -1431,6 +1431,56 @@ async fn progress_requests_past_the_queue_end_the_watch() {
     s.stop().await;
 }
 
+/// A progress request that crosses, on its way, the mark that covers it is answered by that mark and
+/// is not held as unanswered (fails first: `RESOURCE_EXHAUSTED`). The client is sure to have the
+/// mark or to get it: the server puts a mark on the watch's answer stream before it reads the next
+/// request, and that stream keeps its order and loses nothing unless it ends, which ends the watch.
+/// So the client counts the request as answered, and may ask as many again. Here one request far
+/// ahead stays unanswered, a write makes a mark, a full count of requests asks for that mark again,
+/// and then come as many far ahead as the bound still leaves. No waiting: the server reads requests
+/// in order, so how it refuses the one after them, which no watch may send, says that it took all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_progress_request_a_sent_mark_covers_is_not_held() {
+    const FULL: usize = crate::bounds::WATCH_QUEUE;
+    const FAR: u64 = u64::MAX / 2;
+    let s = serve(With::default()).await;
+    let mut r = raw(&s.path);
+    let (tx, rx) = mpsc::channel(2 * FULL + 2);
+    let ask = async |i| {
+        let request = Some(v1::watch_request::Request::Progress(i));
+        tx.send(v1::WatchRequest { request }).await.unwrap();
+    };
+    tx.send(subscribe("compute")).await.unwrap();
+    let mut w = r.watch(ReceiverStream::new(rx)).await.unwrap().into_inner();
+    assert!(subscribed(w.message().await));
+    ask(FAR).await;
+    r.put(v1::PutRequest {
+        key: "compute/a".into(),
+        value: b"x".to_vec(),
+        precondition: Some(Precondition::None.to_wire()),
+    })
+    .await
+    .unwrap();
+    let marked = loop {
+        match w.message().await.unwrap().and_then(|m| m.message) {
+            Some(v1::watch_message::Message::Progress(at)) => break at,
+            Some(v1::watch_message::Message::Group(_)) => {}
+            other => panic!("{other:?}"),
+        }
+    };
+    for _ in 0..FULL {
+        ask(marked).await;
+    }
+    for _ in 1..FULL {
+        ask(FAR).await;
+    }
+    tx.send(subscribe("compute")).await.unwrap();
+    let end = tokio::time::timeout(Duration::from_secs(10), w.message()).await;
+    let end = end.expect("the watch did not end").unwrap_err();
+    assert_eq!(end.code(), tonic::Code::InvalidArgument, "{end:?}");
+    s.stop().await;
+}
+
 /// The seam's client holds a write's place until the write ends, also after its caller went away
 /// (as the server does): it never has more calls in flight than the server's bound.
 #[tokio::test(flavor = "multi_thread")]
