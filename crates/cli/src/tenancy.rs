@@ -52,12 +52,12 @@ impl Texts {
     }
 }
 
-/// How long a session in a browser lasts: `null` for `default`, which takes away what was set.
+/// How long a session in a browser lasts: `null` for `unset`, which takes away what was set.
 fn parse_web_session(s: &str) -> Result<Value, &'static str> {
-    if s == "default" {
+    if s == "unset" {
         return Ok(Value::Null);
     }
-    let n: u32 = s.parse().map_err(|_| "not a number, nor `default`")?;
+    let n: u32 = s.parse().map_err(|_| "not a number, nor `unset`")?;
     Ok(json!(n))
 }
 
@@ -206,7 +206,7 @@ pub(crate) enum OrgCmd {
         #[command(flatten)]
         texts: Texts,
         /// How many seconds a person's session in the web interface lasts from the sign-in: 900 (15
-        /// minutes) to 86400 (24 hours), or `default` (1 hour). For the sign-ins after it
+        /// minutes) to 86400 (24 hours), or `unset` for the platform's 1 hour. For the sign-ins after it
         #[arg(long, value_name = "SECONDS", value_parser = parse_web_session)]
         web_session: Option<Value>,
     },

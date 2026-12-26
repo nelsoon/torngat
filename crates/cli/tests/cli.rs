@@ -668,7 +668,7 @@ async fn organizations_and_projects_against_the_api() {
     let o = e.run(&web("60")).await;
     assert!(o.stderr.contains("web_session_seconds"), "{}", o.stderr);
     assert_eq!(e.run(&web("8h")).await.code, 2);
-    let changed = e.ok(&web("default")).await.json();
+    let changed = e.ok(&web("unset")).await.json();
     assert_eq!(changed["spec"], spec);
     // The operator's `show` has the cell, which an answer to the organization's own does not.
     let mut shown = e.ok(&["org", "show", "acme"]).await.json();

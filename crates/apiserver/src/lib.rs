@@ -97,7 +97,7 @@ pub use platform::backup::Backup;
 pub use tenancy::{
     LOOK_EVERY, PlatformOrganization, ensure_platform_organization, ensure_while_leading,
 };
-pub use tokens::SignIns;
+pub use web::SignIns;
 
 /// Largest accepted request body.
 pub const MAX_BODY: usize = 256 * 1024;

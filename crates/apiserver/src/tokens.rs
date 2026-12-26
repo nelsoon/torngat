@@ -47,7 +47,7 @@ use crate::handlers::{last_segment, now};
 use crate::identity_providers::whole_record;
 use crate::load::{LOAD_WITHIN, Stamp, given_on};
 use crate::tenancy::{read_state, state_key};
-use crate::web::WebInterface;
+use crate::web::{SignIns, WebInterface};
 
 /// Reads of an organization's providers at once in one program, one for each organization. Apart from
 /// the places of the decisions' reads, which only somebody whose token held takes.
@@ -306,21 +306,6 @@ pub(crate) fn verified<'a>(
         Refusal::Signature => ApiError::TokenRefused(e),
         _ => ApiError::Unauthenticated,
     })
-}
-
-/// What the credentials of organizations are checked with on the customers' listener on the network.
-#[derive(Debug, Clone)]
-pub struct SignIns {
-    /// The keys that a provider's tokens are signed with.
-    pub keys: ProviderKeys,
-    /// `None`: nobody signs in in a browser, and no cookie is a credential.
-    pub web: Option<WebInterface>,
-}
-
-impl From<ProviderKeys> for SignIns {
-    fn from(keys: ProviderKeys) -> Self {
-        Self { keys, web: None }
-    }
 }
 
 impl SignIn {

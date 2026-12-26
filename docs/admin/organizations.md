@@ -60,7 +60,7 @@ to 24 hours, in seconds:
 
 ```sh
 torngat org update acme --web-session 28800     # 8 hours
-torngat org update acme --web-session default   # 1 hour again
+torngat org update acme --web-session unset     # 1 hour again
 ```
 
 - It is for the sign-ins after the change. Sessions that are open keep the end they have.

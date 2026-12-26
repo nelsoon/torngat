@@ -15,6 +15,7 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header}
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use torngat_api::Name;
+use torngat_oidc::ProviderKeys;
 use torngat_pki::SessionToken;
 use zeroize::Zeroizing;
 
@@ -54,26 +55,38 @@ impl FromStr for Origin {
     }
 }
 
+/// What the credentials of organizations are checked with on the customers' listener on the network.
+#[derive(Debug, Clone)]
+pub struct SignIns {
+    /// The keys that a provider's tokens are signed with.
+    pub keys: ProviderKeys,
+    /// `None`: nobody signs in in a browser, and no cookie is a credential.
+    pub web: Option<WebInterface>,
+}
+
+impl From<ProviderKeys> for SignIns {
+    fn from(keys: ProviderKeys) -> Self {
+        Self { keys, web: None }
+    }
+}
+
 /// Where the pages of the web interface are.
 #[derive(Debug, Clone)]
 pub struct WebInterface {
     /// Of the application, which calls the API with a session.
     application: Origin,
     /// Of the pages of the sign-in, which hand a provider's token in for one.
-    sign_in: Origin,
+    login: Origin,
 }
 
 impl WebInterface {
-    pub fn new(application: Origin, sign_in: Origin) -> Result<Self, &'static str> {
-        if application == sign_in {
+    pub fn new(application: Origin, login: Origin) -> Result<Self, &'static str> {
+        if application == login {
             return Err(
                 "the pages of the sign-in are on an origin of their own, not on the application's",
             );
         }
-        Ok(Self {
-            application,
-            sign_in,
-        })
+        Ok(Self { application, login })
     }
 
     /// Whether the application's pages sent a request with these headers. One without an `Origin`, or
@@ -84,7 +97,7 @@ impl WebInterface {
 
     /// Whether the pages of the sign-in did.
     pub(crate) fn is_sign_in(&self, headers: &HeaderMap) -> bool {
-        origin(headers) == Some(&self.sign_in.0)
+        origin(headers) == Some(&self.login.0)
     }
 }
 
