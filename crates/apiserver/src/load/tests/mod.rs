@@ -54,6 +54,14 @@ impl As {
         )
     }
 
+    /// The emergency account `account` of the organization `org`.
+    fn emergency(org: Uuid, account: Uuid) -> Self {
+        let mut one = Self::of(org, "account");
+        (one.0.provider_uid, one.0.emergency) = (account, true);
+        one.0.groups = torngat_api::identity::Groups::Stated(Vec::new());
+        one
+    }
+
     /// `id` of the platform's provider.
     fn operator(id: &str) -> Self {
         Self(
@@ -1592,6 +1600,7 @@ mod accounts;
 mod constraints;
 mod custom;
 mod custom_routes;
+mod emergency;
 mod freeze;
 mod grants;
 mod proof;

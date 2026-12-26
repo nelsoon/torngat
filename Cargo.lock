@@ -4102,6 +4102,7 @@ dependencies = [
  "tokio-rustls",
  "tokio-tungstenite 0.30.0",
  "tokio-util",
+ "torngat-accounts",
  "torngat-api",
  "torngat-apiserver",
  "torngat-hostupdate",

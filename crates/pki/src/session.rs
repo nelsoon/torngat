@@ -34,6 +34,15 @@ impl Holder {
         ))
     }
 
+    /// The emergency account of the organization `org`: SHA-256 over `torngat/emergency/v1`, a zero byte
+    /// and the organization's name. Of the name, as whoever looks the session up knows no uid yet; the
+    /// session's record has it.
+    pub fn emergency(org: &torngat_api::Name) -> Self {
+        Self(hex_sha256(
+            format!("torngat/emergency/v1\0{org}").as_bytes(),
+        ))
+    }
+
     /// Its 64 hex digits, as the 2 and the 62 that are two segments of a store key: one segment
     /// has at most 63 characters.
     pub fn parts(&self) -> (&str, &str) {
@@ -167,6 +176,17 @@ mod tests {
         let digest = "8c0cc17a04942cc4f8e0fe0b302606d3108860c126428ba2ceeb5f9ed41c2b05";
         assert_eq!(token.secret_sha256(), digest);
         assert!(token.proves(Some(digest)));
+    }
+
+    /// A format, so it never changes: SHA-256 as `sha256sum` gives it.
+    #[test]
+    fn the_emergency_holder_known_answer() {
+        let of = |org| Holder::emergency(&torngat_api::Name::new(org).unwrap());
+        assert_eq!(
+            of("acme").0,
+            "78f1414fc1cdc233d990a1bcd08d1a924f0cc2661d345effab7714f690c222a3"
+        );
+        assert_ne!(of("acme"), of("acm"));
     }
 
     #[test]

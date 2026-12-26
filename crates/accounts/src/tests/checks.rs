@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::device::*;
+use crate::testing::*;
 use crate::{Asked, Enrolling, LIFETIME, Passkeys, Refused, SignInAnswer};
 
 #[test]

@@ -11,7 +11,10 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::base64url;
-use crate::{Asked, Enrolling, EnrolmentAnswer, Passkey, Passkeys, Refused, SignInAnswer};
+use crate::{
+    Account, Asked, CodeRecord, Enrolling, EnrolmentAnswer, EnrolmentCode, Found, Passkey,
+    Passkeys, Refused, SignInAnswer,
+};
 
 pub const NAME: &str = "signin.cloud.internal";
 pub const ORIGIN: &str = "https://signin.cloud.internal";
@@ -189,6 +192,26 @@ pub fn passkey(s: &Passkeys, d: &Device) -> Passkey {
     let asked = enrol(s, d, &[]).unwrap();
     s.confirm(&who(), &asked.sealed, &d.signed(&asked), now())
         .unwrap()
+}
+
+/// An account of `organization` that `d` has opened with its first code, and that code's record.
+pub fn opened(
+    s: &Passkeys,
+    d: &mut Device,
+    organization: Uuid,
+    now: OffsetDateTime,
+) -> (CodeRecord, Account) {
+    let first = CodeRecord::first(organization, EnrolmentCode::DEFAULT_TTL, now);
+    let (code, record) = first.unwrap();
+    let who = record.takes(&code, &Found::Nothing, now).unwrap();
+    d.account = who.account.as_bytes().to_vec();
+    let asked = s.begin_enrolment(&who, "ann", &[], now).unwrap();
+    let asked = s.enrol(&who, &asked.sealed, &d.enrolled(&asked), now);
+    let asked = asked.unwrap();
+    let passkey = s.confirm(&who, &asked.sealed, &d.signed(&asked), now);
+    let passkey = passkey.unwrap();
+    let account = record.enrolled(&code, &Found::Nothing, passkey, "blue key", now);
+    (record, account.unwrap().0)
 }
 
 /// A sign-in whose answer is changed by `edit` after it was signed.

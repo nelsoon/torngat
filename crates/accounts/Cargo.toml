@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 publish = false
 
+[features]
+# `testing`: a passkey in software, for tests of this crate and of its callers.
+test-util = []
+
 [dependencies]
 # The seal of a challenge (HMAC-SHA-256). The library below checks a passkey's signature.
 aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys", "alloc"] }

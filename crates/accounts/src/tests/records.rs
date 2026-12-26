@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use super::device::*;
+use crate::testing::*;
 use crate::{
     Account, CodeKind, CodeRecord, EnrolmentCode, Found, LIFETIME, MAX_LABEL, MAX_PASSKEYS,
     Passkey, Refused, Use, What,

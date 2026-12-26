@@ -186,6 +186,11 @@ impl Permission {
     pub fn is_platform(self) -> bool {
         self.name().starts_with("platform.")
     }
+
+    /// Whether who asks for it gives somebody a role, which is then read for the decision.
+    pub fn gives_a_role(self) -> bool {
+        self == Self::IamRoleBindingsCreate
+    }
 }
 
 impl std::fmt::Display for Permission {

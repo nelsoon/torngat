@@ -15,7 +15,7 @@ use torngat_api::identity::{Groups, TOKEN_AGE_SECONDS};
 use torngat_pki::{Holder, PkiError, SessionId, SessionToken};
 use uuid::Uuid;
 
-use crate::{Format, Owner, Person, PersonOwner, Subject};
+use crate::{EMERGENCY_PROVIDER, Format, Owner, Person, PersonOwner, Subject};
 
 /// Longest session as the server stores it, in bytes: its groups are those of a token, which has at
 /// most 16 KiB.
@@ -23,6 +23,8 @@ pub const MAX_SESSION_RECORD_LEN: usize = 20 << 10;
 /// Longest a person's session can last from when their provider's token was issued: the greatest age
 /// that a provider's record can allow its tokens.
 pub const MAX_SESSION_LIFE: Duration = Duration::seconds(*TOKEN_AGE_SECONDS.end() as i64);
+/// How long a session of an organization's emergency account lasts (#557).
+pub const EMERGENCY_SESSION_LIFE: Duration = Duration::hours(1);
 /// How far a provider's clock can be ahead: as much as when its token was checked.
 const TOKEN_LEEWAY: Duration = Duration::seconds(60);
 
@@ -88,6 +90,19 @@ fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Uuid>, D::Error> {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum SessionPrincipal {
     User(SessionUser),
+    Emergency(SessionEmergency),
+}
+
+/// The organization's emergency account, which no provider vouches for.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionEmergency {
+    org: Name,
+    uid: Uuid,
+    account: Uuid,
+    /// The id of the code that the account had answered at the sign-in. With another one it is no
+    /// longer the account that signed in.
+    code: String,
 }
 
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -188,6 +203,47 @@ impl StoredSession {
                 (Owner::Organization(*uid), owner)
             }
         };
+        let principal = SessionPrincipal::User(SessionUser {
+            owner,
+            provider: person.provider.clone(),
+            provider_uid: person.provider_uid,
+            provider_generation: from.provider_generation,
+            token_iat: from.token_iat,
+            subject: person.subject.as_str().to_owned(),
+            groups: person.groups.clone(),
+            groups_are_names: person.groups_are_names,
+        });
+        Self::new(token, at, principal, (now, person.until), client)
+    }
+
+    /// A new session of the emergency account `account` of the organization `org`, whose uid is `uid`,
+    /// and its token. `code` is the id of the code that the account has answered.
+    pub fn make_emergency(
+        org: &Name,
+        uid: Uuid,
+        account: Uuid,
+        code: &str,
+        client: Name,
+        now: OffsetDateTime,
+    ) -> Result<(SessionToken, Self), NewSessionError> {
+        let token = SessionToken::generate(Holder::emergency(org))?;
+        let principal = SessionPrincipal::Emergency(SessionEmergency {
+            org: org.clone(),
+            uid,
+            account,
+            code: code.to_owned(),
+        });
+        let times = (now, now.saturating_add(EMERGENCY_SESSION_LIFE));
+        Self::new(token, Owner::Organization(uid), principal, times, client)
+    }
+
+    fn new(
+        token: SessionToken,
+        at: Owner,
+        principal: SessionPrincipal,
+        (create_time, expire_time): (OffsetDateTime, OffsetDateTime),
+        client: Name,
+    ) -> Result<(SessionToken, Self), NewSessionError> {
         let record = Record {
             v: Format,
             secret_sha256: token.secret_sha256(),
@@ -195,17 +251,8 @@ impl StoredSession {
                 Owner::Platform => None,
                 Owner::Organization(uid) => Some(uid),
             },
-            principal: SessionPrincipal::User(SessionUser {
-                owner,
-                provider: person.provider.clone(),
-                provider_uid: person.provider_uid,
-                provider_generation: from.provider_generation,
-                token_iat: from.token_iat,
-                subject: person.subject.as_str().to_owned(),
-                groups: person.groups.clone(),
-                groups_are_names: person.groups_are_names,
-            }),
-            create_time: now,
+            principal,
+            create_time,
             expire_time,
             client,
             bound_key: Value::Null,
@@ -246,40 +293,54 @@ impl StoredSession {
         {
             return Err(SessionDamage::AnotherOwner);
         }
-        let SessionPrincipal::User(user) = &record.principal;
-        let home = match user.owner {
-            ProviderOwner::Platform {} => Owner::Platform,
-            ProviderOwner::Organization { uid, .. } => Owner::Organization(uid),
+        let home = match &record.principal {
+            SessionPrincipal::User(user) => match user.owner {
+                ProviderOwner::Platform {} => Owner::Platform,
+                ProviderOwner::Organization { uid, .. } => Owner::Organization(uid),
+            },
+            SessionPrincipal::Emergency(of) => Owner::Organization(of.uid),
         };
         // A guest: a person of one organization with a session at another.
         if owner != home {
             return Err(SessionDamage::NotEnforced("principal's owner"));
         }
+        let is_one = match &record.principal {
+            SessionPrincipal::User(user) => {
+                !user.provider_uid.is_nil()
+                    && user.provider_generation != 0
+                    && Subject::new(&user.subject).is_ok()
+            }
+            SessionPrincipal::Emergency(of) => {
+                !of.account.is_nil() && torngat_pki::unhex::<8>(&of.code).is_some()
+            }
+        };
         if torngat_pki::unhex::<32>(&record.secret_sha256).is_none()
             || home == Owner::Organization(Uuid::nil())
-            || user.provider_uid.is_nil()
-            || user.provider_generation == 0
-            || Subject::new(&user.subject).is_err()
+            || !is_one
         {
             return Err(SessionDamage::BadIdentity);
         }
-        if Holder::person(user.provider_uid, &user.subject) != *id.holder() {
+        let holder = match &record.principal {
+            SessionPrincipal::User(user) => Holder::person(user.provider_uid, &user.subject),
+            SessionPrincipal::Emergency(of) => Holder::emergency(&of.org),
+        };
+        if holder != *id.holder() {
             return Err(SessionDamage::AnotherHolder);
         }
-        // The bounds of a session made from a provider's token; another kind of caller has its own.
         let (create, expire) = (record.create_time, record.expire_time);
-        if expire <= create
-            || user.token_iat > create.saturating_add(TOKEN_LEEWAY)
-            || expire > user.token_iat.saturating_add(MAX_SESSION_LIFE)
-        {
+        let outlasts = match &record.principal {
+            SessionPrincipal::User(user) => {
+                user.token_iat > create.saturating_add(TOKEN_LEEWAY)
+                    || expire > user.token_iat.saturating_add(MAX_SESSION_LIFE)
+            }
+            SessionPrincipal::Emergency(_) => {
+                expire > create.saturating_add(EMERGENCY_SESSION_LIFE)
+            }
+        };
+        if expire <= create || outlasts {
             return Err(SessionDamage::BadTimes);
         }
         Ok(Self(record))
-    }
-
-    fn user(&self) -> &SessionUser {
-        let SessionPrincipal::User(user) = &self.0.principal;
-        user
     }
 
     /// What [`SessionToken::proves`] compares with.
@@ -295,7 +356,24 @@ impl StoredSession {
     /// The caller it makes, who ends with it. `None`: its subject is none, which [`Self::checked`]
     /// lets no session have.
     pub fn person(&self) -> Option<Person> {
-        let user = self.user();
+        let user = match &self.0.principal {
+            SessionPrincipal::User(user) => user,
+            SessionPrincipal::Emergency(of) => {
+                return Some(Person {
+                    owner: PersonOwner::Organization {
+                        name: of.org.clone(),
+                        uid: of.uid,
+                    },
+                    provider: Name::new(EMERGENCY_PROVIDER).ok()?,
+                    provider_uid: of.account,
+                    subject: Subject::new("account").ok()?,
+                    groups: Groups::Stated(Vec::new()),
+                    groups_are_names: false,
+                    until: self.0.expire_time,
+                    emergency: true,
+                });
+            }
+        };
         Some(Person {
             owner: match &user.owner {
                 ProviderOwner::Platform {} => PersonOwner::Platform,
@@ -310,19 +388,35 @@ impl StoredSession {
             groups: user.groups.clone(),
             groups_are_names: user.groups_are_names,
             until: self.0.expire_time,
-            // No session is the emergency account's yet (#557).
             emergency: false,
         })
     }
 
     /// The generation that the provider's record had. With another one the provider's settings are
-    /// no longer those that the person signed in under.
+    /// no longer those that the person signed in under. 0, which no record has, for the emergency
+    /// account: who does not ask for [`Self::answered_code`] finds that nothing vouches for it.
     pub fn provider_generation(&self) -> u64 {
-        self.user().provider_generation
+        match &self.0.principal {
+            SessionPrincipal::User(user) => user.provider_generation,
+            SessionPrincipal::Emergency(_) => 0,
+        }
     }
 
+    /// Of the emergency account's session, the id of the code that the account had answered at the
+    /// sign-in: the session holds only while that is the one it has answered.
+    pub fn answered_code(&self) -> Option<&str> {
+        match &self.0.principal {
+            SessionPrincipal::User(_) => None,
+            SessionPrincipal::Emergency(of) => Some(&of.code),
+        }
+    }
+
+    /// When they signed in: a person, when their token was issued.
     pub fn token_iat(&self) -> OffsetDateTime {
-        self.user().token_iat
+        match &self.0.principal {
+            SessionPrincipal::User(user) => user.token_iat,
+            SessionPrincipal::Emergency(_) => self.0.create_time,
+        }
     }
 
     pub fn create_time(&self) -> OffsetDateTime {

@@ -319,14 +319,19 @@ impl Account {
         self.uid
     }
 
-    /// The passkeys that sign in, if the account is open: `code` is the newest code record as it is
-    /// stored now, and this account answered it.
-    pub fn passkeys(&self, code: Option<&CodeRecord>) -> Result<Vec<Passkey>, Refused> {
+    /// The id of the code that this account has answered, if it is open: `code` is the newest code record
+    /// as it is stored now. What was let in under another id was let in before a recovery.
+    pub fn opened_by<'a>(&self, code: Option<&'a CodeRecord>) -> Result<&'a str, Refused> {
         let ours = |c: &&CodeRecord| {
             (c.organization, c.account) == (self.organization, self.uid)
                 && answers(&self.answer, &c.lock)
         };
-        code.filter(ours).ok_or(Refused::Blocked)?;
+        Ok(&code.filter(ours).ok_or(Refused::Blocked)?.code)
+    }
+
+    /// The passkeys that sign in, if the account is open, as [`Account::opened_by`] says.
+    pub fn passkeys(&self, code: Option<&CodeRecord>) -> Result<Vec<Passkey>, Refused> {
+        self.opened_by(code)?;
         Ok(self.passkeys.iter().map(|h| h.passkey.clone()).collect())
     }
 
