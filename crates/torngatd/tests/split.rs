@@ -492,12 +492,18 @@ impl Node {
     }
 
     fn set_role(&self, role: &str) {
+        self.edit_config(|cfg| {
+            cfg["role"] = role.into();
+            // A node of the agent's role reaches its controller at an address of its own.
+            cfg["controller"] = self.control.as_str().into();
+        });
+    }
+
+    fn edit_config(&self, edit: impl FnOnce(&mut serde_json::Value)) {
         let path = self.a.join("node.json");
         let mut cfg: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
-        cfg["role"] = role.into();
-        // A node of the agent's role reaches its controller at an address of its own.
-        cfg["controller"] = self.control.as_str().into();
+        edit(&mut cfg);
         std::fs::write(&path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
     }
 }
@@ -1608,25 +1614,7 @@ impl Worker {
     /// `name` joined to `n`'s cluster with its state in `dir/<name>`, `active` with the role
     /// `compute`.
     fn join(rt: &tokio::runtime::Runtime, dir: &Path, n: &Node, name: &str) -> Self {
-        let b = dir.join(name);
-        let port = |a: &str| a.rsplit(':').next().unwrap().to_owned();
-        let body = serde_json::json!({"node": name});
-        let (s, token) = n.call("POST", "/v1/platform/joinTokens", Some(body));
-        assert_eq!(s, 200, "no join token");
-        let token_file = dir.join(format!("{name}-token"));
-        std::fs::write(&token_file, token["token"].as_str().unwrap()).unwrap();
-        let out = Command::new(env!("CARGO_BIN_EXE_torngatd"))
-            .args(["join", "--controller", "127.0.0.1", "--name", name])
-            .args(["--join-port", &port(&n.join), "--control-port"])
-            .args([&port(&n.control), "--token-file"])
-            .arg(&token_file)
-            .args(["--tpm", "off", "--allow-unsealed-root", "--data"])
-            .arg(&b)
-            .stdin(Stdio::null())
-            .output()
-            .unwrap();
-        let said = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "{said}");
+        let b = joined(dir, n, name);
         let file = |f: &str| std::fs::read(b.join("identity").join(f)).unwrap();
         // Hardware acceleration, whether or not this machine has it.
         let root = b.join("host");
@@ -1714,6 +1702,31 @@ impl Worker {
         let running = rt.block_on(torngat_agent::Runtime::running(&self.runtime));
         running.iter().map(ToString::to_string).collect()
     }
+}
+
+/// `name` joined to `n`'s cluster by `torngatd join`, its state in the directory answered,
+/// `dir/<name>`.
+fn joined(dir: &Path, n: &Node, name: &str) -> PathBuf {
+    let b = dir.join(name);
+    let port = |a: &str| a.rsplit(':').next().unwrap().to_owned();
+    let body = serde_json::json!({"node": name});
+    let (s, token) = n.call("POST", "/v1/platform/joinTokens", Some(body));
+    assert_eq!(s, 200, "no join token");
+    let token_file = dir.join(format!("{name}-token"));
+    std::fs::write(&token_file, token["token"].as_str().unwrap()).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_torngatd"))
+        .args(["join", "--controller", "127.0.0.1", "--name", name])
+        .args(["--join-port", &port(&n.join), "--control-port"])
+        .args([&port(&n.control), "--token-file"])
+        .arg(&token_file)
+        .args(["--tpm", "off", "--allow-unsealed-root", "--data"])
+        .arg(&b)
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{said}");
+    b
 }
 
 /// `uri` as the API gives it once it says `what`, within a minute.
@@ -2606,6 +2619,228 @@ fn consoles_that_cannot_be_bound_do_not_stop_the_serving_program() {
     assert_eq!(program.serving.pid(), pid, "started again");
     term_after(&n, program);
     assert!(!socket.exists(), "left");
+}
+
+/// #571, Q797 a: a controller whose customers' program never came, then came, then is held down, says
+/// so on its own node once it lasted 30 s, with the `controller` role in `error`, and keeps the
+/// lead: no other program ends and the operators' API answers. With the program back it is over by
+/// itself.
+#[test]
+fn a_controller_without_its_customers_program_says_so_and_keeps_the_lead() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = Node::new(init_with(dir.path(), &["--roles", "controller"]));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let up = Instant::now();
+    let mut controller = n.controller();
+    let mut serving = n.serve();
+    let mut scheduling = n.schedule();
+    n.wait_operators(&mut serving);
+    let fault = |r: &serde_json::Value| r["status"]["member_fault"].clone();
+    n.until("not running", |r| fault(r) == "customers_api_not_running");
+    assert!(up.elapsed() > Duration::from_secs(29), "{:?}", up.elapsed());
+    let record = n.record();
+    assert!(record["status"]["member_fault_since"].is_string());
+    let of = |r: &serde_json::Value| {
+        let roles = r["status"]["roles"].as_array().unwrap();
+        let of = roles.iter().find(|r| r["role"] == "controller").unwrap();
+        of["health"].clone()
+    };
+    assert_eq!(of(&record)["state"], "error", "{record}");
+    assert_eq!(of(&record)["reason"], "customers_api_not_running");
+    assert_eq!(record["status"]["scheduler"]["state"], "placing");
+
+    let mut tenant = n.customers();
+    n.wait_up(&mut tenant, &n.customers_apis());
+    n.until("serving", |r| fault(r).is_null());
+    assert_eq!(of(&n.record())["state"], "ready");
+    let gone = Instant::now();
+    tenant.kill();
+    n.until("away again", |r| fault(r) == "customers_api_not_running");
+    assert!(gone.elapsed() > Duration::from_secs(29), "a restart shows");
+    assert!(controller.running() && serving.running() && scheduling.running());
+    assert!(!plain(&serving.stderr()).contains("no leader"));
+}
+
+/// Three controllers of one cluster, each a voter with what its agent and its programs need on disk.
+/// Made on loopback, which `--peer-address` refuses: `n2` and `n3` join as plain nodes, then the
+/// three stores are grown together in this process and each is given what a controller holds.
+fn three_controllers(dir: &Path) -> [Node; 3] {
+    use torngat_api::node::{MemberKind::Controller, MemberState::Voter};
+    use torngat_store::{Key, Precondition::None as Any, Store};
+    let n1 = Node::new(init_with(dir, &["--roles", "controller"]));
+    let nodes = {
+        let mut agent = n1.agent();
+        n1.wait_socket(&mut agent);
+        let mut program = n1.program();
+        n1.wait_api(&mut program);
+        n1.until("active", |r| r["status"]["phase"] == "active");
+        let [n2, n3] = ["n2", "n3"].map(|n| Node::new(joined(dir, &n1, n)));
+        [n1, n2, n3]
+    };
+    let from = common::ctl(&nodes[0].a);
+    let ca = torngat_pki::Ca::load(&from.join("pki")).unwrap();
+    let uid = torngat_store::ClusterUid::read(&from.join("store"));
+    let uid = uid.unwrap().unwrap();
+    let now = time::OffsetDateTime::now_utc();
+    let mut rows = vec![(
+        torngat_members::next_id_key().unwrap(),
+        torngat_members::encode_next_id(4).unwrap(),
+    )];
+    for (id, n) in (1..).zip(&nodes) {
+        let node = torngat_api::Name::new(format!("n{id}")).unwrap();
+        let cert = std::fs::read(n.a.join("identity/node.pem")).unwrap();
+        let cert = torngat_pki::pem_certs(&cert).unwrap().remove(0);
+        let record = torngat_members::Record {
+            node: node.clone(),
+            kind: Controller,
+            state: Voter,
+            address: Some(common::free()),
+            spki_sha256: torngat_pki::spki_sha256(&cert).unwrap(),
+            since: now,
+            keys_sent: Some(now),
+        };
+        rows.push((
+            torngat_members::record_key(id).unwrap(),
+            torngat_members::encode(&record).unwrap(),
+        ));
+        if id == 1 {
+            continue;
+        }
+        // The cluster's keys, a peer key of its own, pinned, an empty store and its membership.
+        let to = common::ctl(&n.a);
+        for d in ["keys", "pki", "store", "member"] {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut made = std::fs::DirBuilder::new();
+            made.recursive(true).mode(0o700).create(to.join(d)).unwrap();
+        }
+        for f in ["keys/platform.key", "pki/ca.key", "pki/ca.pem"] {
+            std::fs::copy(from.join(f), to.join(f)).unwrap();
+        }
+        let key = torngat_pki::ca::node_key().unwrap();
+        let spki = rcgen::PublicKeyData::subject_public_key_info(&key);
+        let peer = ca.sign_peer(&node, &spki, now).unwrap();
+        let pin = torngat_pki::spki_sha256(&peer.cert_der).unwrap();
+        rows.push((
+            torngat_members::peerkeys::pin_key(id).unwrap(),
+            torngat_members::peerkeys::encode_pin(&pin).unwrap(),
+        ));
+        let file = to.join(format!("member/peer-{id}.key"));
+        std::fs::write(&file, key.serialize_pem()).unwrap();
+        let owner = std::os::unix::fs::PermissionsExt::from_mode(0o600);
+        std::fs::set_permissions(&file, owner).unwrap();
+        uid.create(&to.join("store")).unwrap();
+        n.set_role("controller");
+        n.edit_config(|cfg| {
+            cfg["member"] = serde_json::json!({
+                "version": 1, "id": id, "cluster": uid.to_string(), "kind": "controller"
+            });
+        });
+    }
+    tokio::runtime::Runtime::new().unwrap().block_on(async {
+        let net = torngat_store::testnet::TestNet::default();
+        let mut stores = Vec::new();
+        for (id, n) in (1..).zip(&nodes) {
+            let at = common::ctl(&n.a).join("store");
+            let config = torngat_store::default_config();
+            let s = Store::open(&at, id, config, net.factory(id)).await.unwrap();
+            net.register(id, s.raft().clone());
+            stores.push(s);
+        }
+        let s = &stores[0];
+        let wait = s.raft().wait(Some(Duration::from_secs(30)));
+        wait.current_leader(1, "leads").await.unwrap();
+        for id in [2, 3] {
+            let key = Key::new("platform", ["nodes", &format!("n{id}")]).unwrap();
+            let node = s.get(&key).await.unwrap().unwrap().value;
+            let mut node: serde_json::Value = serde_json::from_slice(&node).unwrap();
+            node["spec"]["roles"] = serde_json::json!(["controller"]);
+            node["status"]["phase"] = "active".into();
+            rows.push((key, serde_json::to_vec(&node).unwrap()));
+        }
+        for (k, v) in rows {
+            s.put(k, v, Any).await.unwrap();
+        }
+        for id in [2, 3] {
+            let learner = torngat_store::Node::default();
+            s.raft().add_learner(id, learner, true).await.unwrap();
+        }
+        let grown = s.change_voters_if([1, 2, 3].into(), s.membership().id);
+        grown.await.unwrap();
+        for s in &stores {
+            s.shutdown().await.unwrap();
+        }
+    });
+    nodes
+}
+
+/// #571, Q797 a, what the administrator does (docs/admin/troubleshooting.md): of three controllers
+/// the one that leads has no customers' program, says so, and keeps the lead until its agent and
+/// its controller program are stopped. Then another leads, and its customers' API answers.
+#[test]
+fn a_controller_stopped_for_its_customers_program_leaves_the_lead_to_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let nodes = three_controllers(dir.path());
+    let mut agents: Vec<_> = nodes.iter().map(|n| Some(n.agent())).collect();
+    for (n, agent) in nodes.iter().zip(&mut agents) {
+        n.wait_socket(agent.as_mut().unwrap());
+    }
+    let mut programs: Vec<_> = nodes.iter().map(|n| Some(n.program())).collect();
+    for (n, program) in nodes.iter().zip(&mut programs) {
+        n.wait_api(program.as_mut().unwrap());
+    }
+    // Which of `of` leads: the one that answers. Another sends the administrator to it (307).
+    let leads = |of: &[usize]| {
+        let end = Instant::now() + Duration::from_secs(60);
+        loop {
+            let ask = |i: &usize| nodes[*i].call("GET", "/v1/platform/members", None);
+            let said: Vec<_> = of.iter().map(ask).collect();
+            let itself = |(i, (status, list)): (&usize, &(u16, serde_json::Value))| {
+                *status == 200 && list["leader"] == i + 1
+            };
+            if let Some(at) = of.iter().zip(&said).position(itself) {
+                return of[at];
+            }
+            assert!(Instant::now() < end, "no leader: {said:?}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    let first = leads(&[0, 1, 2]);
+    let Program {
+        tenant,
+        scheduling,
+        serving,
+        controller,
+    } = programs[first].take().unwrap();
+    drop(tenant);
+    assert!(!accept(&nodes[first].customers_apis()));
+    let uri = format!("/v1/platform/nodes/n{}", first + 1);
+    eventually(&nodes[first], &uri, "not running", |r| {
+        r["status"]["member_fault"] == "customers_api_not_running"
+    });
+    assert_eq!(leads(&[0, 1, 2]), first, "the lead moved");
+
+    // `systemctl stop torngatd torngat-controller`.
+    agents[first] = None;
+    drop((scheduling, serving, controller));
+    let rest: Vec<_> = (0..3).filter(|i| *i != first).collect();
+    let n = &nodes[leads(&rest)];
+    // Made and read there: 503 until the new leader is ready to answer.
+    let end = Instant::now() + Duration::from_secs(30);
+    let made = |uri: &str| {
+        loop {
+            let (status, said) = n.call("POST", uri, Some(serde_json::json!({"spec": {}})));
+            if status == 200 {
+                return;
+            }
+            assert!(status == 503 && Instant::now() < end, "{status} {said}");
+            std::thread::sleep(Duration::from_millis(200));
+        }
+    };
+    made("/v1/platform/organizations?organization_id=acme");
+    made("/v1/orgs/acme/projects?project_id=web");
+    let (status, web) = n.call("GET", "/v1/orgs/acme/projects/web", None);
+    assert_eq!(status, 200, "{web}");
 }
 
 /// #571, S6-N5: `member reset` empties the customers' program's directory too, after the serving

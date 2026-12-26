@@ -33,6 +33,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use torngat_api::Name;
@@ -437,7 +438,16 @@ impl Agent {
 /// What the program reports to the agent: its whole state, sent when it changes and every
 /// [`REPORT_AGAIN`] ([`report`]).
 #[derive(Clone, Default)]
-pub(crate) struct Reports(Arc<(std::sync::Mutex<Report>, tokio::sync::Notify)>);
+pub(crate) struct Reports(Arc<(std::sync::Mutex<Report>, tokio::sync::Notify, AtomicBool)>);
+
+/// How long the customers' program may not have said that it serves before the node's report says so
+/// (`customers_api_not_running`, #571): longer than its unit takes to stop it (8 s) and to start it
+/// again (2 s) and it to be ready, so that no restart of it, by hand or at an update, is shown.
+pub(crate) const CUSTOMERS_AWAY_AFTER: Duration = Duration::from_secs(30);
+
+/// How long the customers' program must have served for its absence to be over: one that ends again
+/// and again, each time a moment after it began to serve, is still away.
+pub(crate) const CUSTOMERS_BACK_AFTER: Duration = Duration::from_secs(5);
 
 impl Reports {
     fn update(&self, change: impl FnOnce(&mut Report)) {
@@ -475,11 +485,21 @@ impl Reports {
 
     /// What its replica says is wrong with its copy of the store (`member_fault`, #141;
     /// [`meeting::Guard::fault`]), from now on: kept with the rest, so that every report carries
-    /// it (the one a `left` sends too); a report goes at once only when it changed.
+    /// it (the one a `left` sends too); a report goes at once only when it changed. Without one, that
+    /// there is no customers' API here ([`Self::customers_away`]): one fault is said at a time.
     pub(crate) fn fault(&self, fault: Option<&str>) {
+        let away = self.0.2.load(Ordering::Relaxed);
+        let fault = fault
+            .or_else(|| away.then_some(torngat_api::node::MEMBER_FAULT_CUSTOMERS_API_NOT_RUNNING));
         if self.now().member_fault.as_deref() != fault {
             self.update(|r| r.member_fault = fault.map(str::to_owned));
         }
+    }
+
+    /// Whether the customers' API runs here is said from the next report on, which goes now.
+    fn customers_away(&self, away: bool) {
+        self.0.2.store(away, Ordering::Relaxed);
+        self.0.1.notify_one();
     }
 
     /// Member `id`'s store has applied its own addition: its first leader removed from the copy in
@@ -505,6 +525,52 @@ impl Reports {
         agent.report(r).await?;
         self.update(|r| r.left = Some(id));
         Ok(())
+    }
+}
+
+/// Follows what the customers' program says of itself (`serves`, `Serving.State` on its socket; #571),
+/// for ever: once it was not there for `away`, `reports` say that this controller has no customers'
+/// API, until it has served for `back`. A `serves` whose server is gone, or never was (no user for the
+/// program on this host image), is one that does not serve. Shown to the operator only: the lead stays
+/// where it is (owner's decision Q797 a), and nothing here decides from it.
+pub(crate) async fn follow_customers(
+    mut serves: tokio::sync::watch::Receiver<bool>,
+    reports: Reports,
+    (away, back): (Duration, Duration),
+) {
+    let mut last = tokio::time::Instant::now();
+    let mut shown = false;
+    loop {
+        // An error: no server any more, so no program that serves, whatever was said last.
+        let comes = async |serves: &mut tokio::sync::watch::Receiver<bool>| {
+            if serves.has_changed().is_err() || serves.wait_for(|s| *s).await.is_err() {
+                std::future::pending::<()>().await;
+            }
+        };
+        if !shown
+            && tokio::time::timeout_at(last + away, comes(&mut serves))
+                .await
+                .is_err()
+        {
+            shown = true;
+            tracing::warn!(
+                for_s = last.elapsed().as_secs(),
+                "the customers' program does not serve: this controller has no customers' API, and \
+                 the cluster none if it leads (its log says why)"
+            );
+            reports.customers_away(true);
+        }
+        comes(&mut serves).await;
+        let gone = serves.wait_for(|s| !*s);
+        if tokio::time::timeout(back, gone).await.is_ok() {
+            continue;
+        }
+        if std::mem::take(&mut shown) {
+            tracing::info!("the customers' program serves again");
+            reports.customers_away(false);
+        }
+        let _ = serves.wait_for(|s| !*s).await;
+        last = tokio::time::Instant::now();
     }
 }
 
@@ -1363,6 +1429,64 @@ pub(crate) mod tests {
         reports.fault(None);
         assert_eq!(reports.now().member_fault, None);
         assert_eq!(reports.now().left, Some(5));
+    }
+
+    /// #571: the report says that the customers' API does not run here once its program did not say for
+    /// 30 s that it serves; no restart is said, a program that ends within 5 s each time is, and it is no
+    /// more once the program served for 5 s. A fault of the store's copy is said before it, and it
+    /// is said again after that one.
+    #[tokio::test(start_paused = true)]
+    async fn the_report_says_when_the_customers_program_stays_away() {
+        const NOT_RUNNING: Option<&str> = Some("customers_api_not_running");
+        let reports = Reports::default();
+        let said = |store: Option<&str>| {
+            reports.fault(store);
+            reports.now().member_fault
+        };
+        let after = |s: u64| tokio::time::sleep(Duration::from_secs(s));
+        let (says, serves) = tokio::sync::watch::channel(false);
+        let waits = (CUSTOMERS_AWAY_AFTER, CUSTOMERS_BACK_AFTER);
+        let follows = tokio::spawn(follow_customers(serves, reports.clone(), waits));
+        // Never there.
+        after(29).await;
+        assert_eq!(said(None), None);
+        after(2).await;
+        assert_eq!(said(None).as_deref(), NOT_RUNNING);
+        assert_eq!(
+            said(Some("cannot_catch_up")).as_deref(),
+            Some("cannot_catch_up")
+        );
+        assert_eq!(said(None).as_deref(), NOT_RUNNING);
+        // There, and gone again after a moment: away still. Then it stays.
+        says.send_replace(true);
+        after(3).await;
+        says.send_replace(false);
+        after(3).await;
+        assert_eq!(said(None).as_deref(), NOT_RUNNING);
+        says.send_replace(true);
+        after(6).await;
+        assert_eq!(said(None), None);
+        // A restart that takes a while.
+        says.send_replace(false);
+        after(25).await;
+        says.send_replace(true);
+        after(20).await;
+        assert_eq!(said(None), None);
+        // It ends again and again, each time after a moment.
+        for _ in 0..12 {
+            says.send_replace(false);
+            after(2).await;
+            says.send_replace(true);
+            after(1).await;
+        }
+        assert_eq!(said(None).as_deref(), NOT_RUNNING);
+        after(5).await;
+        assert_eq!(said(None), None);
+        // Its server gone, as on a node without the program's user from the start.
+        drop(says);
+        after(31).await;
+        assert_eq!(said(None).as_deref(), NOT_RUNNING);
+        follows.abort();
     }
 
     /// A relay that waits on the agent (here an hour) holds no report back: reports have a

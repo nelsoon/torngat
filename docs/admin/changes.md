@@ -73,7 +73,10 @@ What else changes:
 - It starts, stops and restarts with the controller program: do not enable or start it yourself. What the customers' API
   logs is in `journalctl -u torngat-controller-tenant`.
 - While it does not run on the controller that leads, commands for organizations and projects fail and consoles close;
-  nodes, instances, scheduling and the operators' API go on. No other controller takes the lead for it.
+  nodes, instances, scheduling and the operators' API go on. No other controller takes the lead for it. After 30 seconds
+  without it, `torngat node get` of that controller shows its role in `error`, `customers_api_not_running`, on every
+  controller, leading or not ([what to do](nodes.md#a-controller-without-the-customers-api)). A script that reads
+  `status.member_fault` can now find that value there.
 - The certificate of the customers' API and its key (`tls/api.pem`, `tls/api.key`) are made anew in the program's own
   directory. The serving program removes the pair it had. A copy that someone took of the old key can answer as the
   customers' API until its certificate ends (at most a year).

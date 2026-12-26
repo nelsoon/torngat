@@ -111,8 +111,10 @@ Your settings stay: the instances that should run start again by themselves then
 - Every create, change and, unless `deletes` is `allowed`, delete in what is frozen is refused with
   `403 PERMISSION_DENIED`, a start of an instance, the parts of an image's upload, giving or taking away a role, and changing
   your own roles, your tags, your deny rules and your organization's limits too. What is also over a limit gets the
-  freeze's refusal, and that of the limit after the lift. Someone who must lose access meanwhile is stopped at your
-  identity provider. A service account can still be turned off (`disabled`), and not on again before the lift, and a key of
+  freeze's refusal, and that of the limit after the lift. Someone who must lose access meanwhile is removed at your
+  identity provider: they cannot sign in again, but the session they have goes on to its end (1 hour after they signed in
+  unless you chose another time, 24 hours at most). To stop them at once, disable the identity provider: that signs out
+  everybody of it, until the lift. A service account can still be turned off (`disabled`), and not on again before the lift, and a key of
   it removed; a request that turns it off and changes anything else is refused. The message says what is frozen and the operator's reason. In `details`, `reason` is `FROZEN`, and
   `metadata` has the frozen `resource`, the id of the `freeze`, its `level` and the operator's reason as
   `freeze_reason`; only `resource` when the freeze's record is damaged. Someone who may not make the change anyway gets

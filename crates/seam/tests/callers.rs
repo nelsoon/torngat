@@ -204,7 +204,9 @@ fn the_callers_lists_known_answer() {
     };
     assert_eq!(Bounds::of(t), bounds(1024, 4, 0, 1));
     assert_eq!(Bounds::of(p), bounds(256, 2, 1, 1));
-    for calls in [TENANT_CALLS, PLATFORM_CALLS] {
+    // Of another service, the customers' program has one call: that it serves (protocol 17).
+    let says: &[&str] = &["/torngat.seam.v1.Serving/State"];
+    for (calls, others) in [(TENANT_CALLS, says), (PLATFORM_CALLS, &[])] {
         let store = calls.iter().flat_map(|l| l.iter());
         let mut store: Vec<_> = store
             .filter_map(|c| c.strip_prefix("/torngat.seam.v1.Store/"))
@@ -214,9 +216,11 @@ fn the_callers_lists_known_answer() {
         let all: usize = calls.iter().map(|l| l.len()).sum();
         assert_eq!(
             all,
-            STORE_CALLS.len() + operations(calls),
+            STORE_CALLS.len() + operations(calls) + others.len(),
             "of another service"
         );
+        let held: Vec<_> = calls.iter().flat_map(|l| l.iter()).collect();
+        assert!(others.iter().all(|c| held.contains(&c)), "{others:?}");
     }
 }
 

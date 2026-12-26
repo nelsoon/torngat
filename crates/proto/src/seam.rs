@@ -49,7 +49,8 @@ use crate::codec::BoundedDecoder;
 /// another (#571).
 /// 16: the scheduler's state, said by the scheduling program on a stream of its socket and asked by
 /// the operators' API and the serving program (#571 AS-3).
-pub const SEAM_PROTOCOL: u32 = 16;
+/// 17: the customers' program says on its own socket that it serves (`Serving.State`, #571).
+pub const SEAM_PROTOCOL: u32 = 17;
 
 /// The metadata key every seam call carries [`SEAM_PROTOCOL`] in, as decimal text.
 pub const SEAM_PROTOCOL_HEADER: &str = "torngat-seam-protocol";

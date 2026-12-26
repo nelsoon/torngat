@@ -129,13 +129,14 @@ const API_CALLS: &[&str] =
     store_calls!["LocalGet", "ApplyReadIndex", "ReadBehindLeader", "ReadSet"];
 
 /// The calls the customers' API may make (#571): of the operations its own server certificate, the
-/// end of a project and the uids of what it makes. An operation may be here only if it takes no
-/// evidence that the controller program does not read again itself, uses no key, signs nothing and
-/// answers no secret.
+/// end of a project and the uids of what it makes; and, since protocol 17, that it serves. An
+/// operation may be here only if it takes no evidence that the controller program does not read
+/// again itself, uses no key, signs nothing and answers no secret.
 pub const TENANT_CALLS: &[&[&str]] = &[
     SHARED_CALLS,
     API_CALLS,
     operations!["ServerCertificate", "ProjectEnd", "UidNew"],
+    &["/torngat.seam.v1.Serving/State"],
 ];
 
 /// The calls the operators' API may make (#571): the administrator's operations, its own server
@@ -521,7 +522,8 @@ impl Server {
         self.relay.clone()
     }
 
-    /// Whether the serving program says it serves (`Serving.State`, owner's decision Q521 a):
+    /// Whether the program on this server's socket, the serving or the customers' (#571), says it
+    /// serves (`Serving.State`, owner's decision Q521 a):
     /// `true` while its last state call is open and its last message said so; `false` before,
     /// and once that call ended in any way.
     pub fn serving(&self) -> tokio::sync::watch::Receiver<bool> {

@@ -1,7 +1,8 @@
 //! The two services the controller program asks of the serving program (protocol 6, #144 S2-6b),
-//! on the serving socket only (the gate refuses them to the scheduling caller by name): the boot
+//! on the serving socket (the gate refuses them to the scheduling caller by name): the boot
 //! proof's relay (`Relay.ProveBoot`, [`Relays`]) and the serving program's state
-//! (`Serving.State`, [`States`]). Each is one call per connection and one at a time on the
+//! (`Serving.State`, [`States`]); the second also on the customers' program's socket, for that
+//! program's state (protocol 17, #571). Each is one call per connection and one at a time on the
 //! socket: a newer call replaces the older, which ends `ABORTED` ([`REPLACED`]). Neither is among
 //! the calls in flight. Each handler answers the call's head at once and leaves the call to a
 //! task, so that the 30 s bound of a call does not cut it; the task ends with the call, once
@@ -22,7 +23,7 @@ use crate::scheduler_state::TAKEN_EVERY;
 /// The `Relay` service: each call attaches to the server's relay ([`Server::relay`]).
 pub(super) struct Relays(pub(super) Arc<Server>);
 
-/// The `Serving` service: each call is the serving program's state ([`Server::serving`]).
+/// The `Serving` service: each call is the state of the program on this socket ([`Server::serving`]).
 pub(super) struct States(pub(super) Arc<Server>);
 
 /// The `Scheduling` service: each call is the scheduler's state ([`crate::SchedulerSays`]).
@@ -158,8 +159,8 @@ impl Server {
 impl v1::serving_server::Serving for States {
     type StateStream = ReceiverStream<Result<v1::StateAnswer, Status>>;
 
-    /// The serving program's state: each message sets it, while this call is the one open; its
-    /// end, of any kind, is "not serving". Its answer stream sends nothing and ends when its
+    /// The serving program's state: each message sets it, at most one every [`TAKEN_EVERY`], while
+    /// this call is the one open; its end, of any kind, is "not serving". Its answer stream sends nothing and ends when its
     /// request stream ends or fails, when the server stops (with no status), or when a newer
     /// call replaced it (`ABORTED`).
     async fn state(
@@ -179,15 +180,21 @@ impl v1::serving_server::Serving for States {
                 server: &server,
                 call,
             };
+            let mut next = tokio::time::Instant::now();
             let status = loop {
+                let state = async {
+                    tokio::time::sleep_until(next).await;
+                    states.message().await
+                };
                 tokio::select! {
-                    state = states.message() => match state {
+                    state = state => match state {
                         Ok(Some(s)) => server.set_serving(call, s.serving),
                         Ok(None) | Err(_) => break None,
                     },
                     _ = calls.wait_for(|c| *c != call) => break Some(Status::aborted(REPLACED)),
                     _ = stopping.wait_for(|s| *s) => break None,
                 }
+                next = tokio::time::Instant::now() + TAKEN_EVERY;
             };
             if let Some(s) = status {
                 let _ = end.try_send(Err(s));

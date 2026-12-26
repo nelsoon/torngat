@@ -370,7 +370,7 @@ of `node`, `role` or `health` closed it; with `health`, a `reason`) and a `healt
 |---|---|---|
 | `starting` | the role is given and the node does not run it yet | `not_reported` (the node has said nothing of it: just given, a report that was refused, or after a restore), `not_started` (the node has not taken the role yet) |
 | `ready` | the node runs it; `instances` is how many the node keeps | |
-| `error` | the node says it cannot do the role's work | `no_acceleration` ([below](#a-node-without-hardware-acceleration)); a word a later release adds is shown as it comes; `member_error` for a member role whose membership cannot be told; `cannot_catch_up` for a member role whose copy of the store cannot catch up by itself ([A controller that was away too long](#a-controller-that-was-away-too-long)); `store_unanswered` for the `controller` role of the node of the controller that leads, while its scheduler places nothing because its store does not answer it in time, and `scheduler_not_running` while its scheduling program does not run ([A paused scheduler](#a-paused-scheduler)) |
+| `error` | the node says it cannot do the role's work | `no_acceleration` ([below](#a-node-without-hardware-acceleration)); a word a later release adds is shown as it comes; `member_error` for a member role whose membership cannot be told; `cannot_catch_up` for a member role whose copy of the store cannot catch up by itself ([A controller that was away too long](#a-controller-that-was-away-too-long)); `store_unanswered` for the `controller` role of the node of the controller that leads, while its scheduler places nothing because its store does not answer it in time, and `scheduler_not_running` while its scheduling program does not run ([A paused scheduler](#a-paused-scheduler)); `customers_api_not_running` for the `controller` role of any controller on which the customers' API does not run ([A controller without the customers' API](#a-controller-without-the-customers-api)). A role with several shows one: `member_error`, then `cannot_catch_up`, then the scheduler's, then `customers_api_not_running` |
 | `removing` | the role is being taken away; `removal` and `holders` say where its removal is | `waiting`, `force_waits`, `forced`; `node_still_holds` (the role is gone and the node still keeps its compute side) |
 | `unknown` | it cannot be told | `node_offline` (the node is offline, [below](#a-node-that-is-offline)), `later_state` (the node reports a state of a later release), `removal_unreadable` (the record of its removal cannot be read) |
 
@@ -649,7 +649,8 @@ torngat-formulas`.
 - The customers' program, too, stops and restarts with the controller program. Restarted alone (`systemctl restart
   torngat-controller-tenant`), it costs a few seconds without the customers' API on that controller and closes the open
   consoles; nodes, instances and the operators' API go on. While it does not run on the controller that leads, the cluster
-  has no customers' API, and no other controller takes the lead for it: look at its log.
+  has no customers' API, and no other controller takes the lead for it: see
+  [A controller without the customers' API](#a-controller-without-the-customers-api).
 - Restart the controller program alone with `systemctl restart torngat-controller`, only while the agent runs, never
   while it is masked (a procedure below has the controller stopped on purpose). Restarting `torngatd` does not
   restart it. The API and the endpoints of that controller refuse connections for a few seconds meanwhile; a request
@@ -874,6 +875,35 @@ To repair it by hand:
 2. Wait until `torngat member list` no longer lists it. If one of the controllers it knows is still up, it learns
    there that its membership is over and leaves by itself. If none is, run `torngatd member reset` on that node.
 3. Give the role back. It joins again as a new member, with a fresh copy of the store.
+
+### A controller without the customers' API
+
+`torngat node get <node>` shows the `controller` role in `error` with the reason `customers_api_not_running` when the
+customers' program (`torngat-controller-tenant`) of that controller has not served for 30 seconds. Every controller
+shows it, the one that leads and the others: while the one that leads shows it, the cluster has no customers' API; on
+another one, there will be none once it leads. The operators' API, the nodes and all instances go on, and **no other
+controller takes the lead for it**.
+
+A restart or an update of the program is shorter than that and is not shown. The state ends by itself once the program
+has served for 5 seconds, so a program that ends each time within 5 seconds of serving stays shown.
+
+1. On the node, read why: `systemctl status torngat-controller-tenant` and `journalctl -u torngat-controller-tenant`.
+   - It is inactive because a start condition was not met, and the log of `torngat-controller` says that the user
+     `torngat-tenant` is missing: [update the host image](changes.md#updating-a-nodes-operating-system).
+   - It is started again every 2 seconds: its log says why, most often a port that is taken or a damaged certificate
+     file ([Troubleshooting](troubleshooting.md)).
+   - It was stopped by hand: it is inactive, not failed, and nothing starts it again. `systemctl restart
+     torngat-controller-tenant`, only while `torngat-controller` runs.
+2. If you cannot repair it now and this controller leads, let another one lead. You need at least three controllers, all up:
+   with fewer, stopping this one stops the store and both APIs of the whole cluster.
+   First look at the others with `torngat node get`: they should not show the same reason. Then, on this node:
+   `systemctl stop torngatd torngat-controller`. Another controller leads within seconds, and its customers' API
+   answers. Instances on this node go on, but it gets no orders and is shown offline until you start it again with
+   `systemctl start torngatd`, and until then a cluster of three controllers stands no loss of another one.
+
+What it cannot see: a program whose listeners are open and that does not answer, or a firewall in front of it; or one
+that serves for more than 5 seconds each time before it ends again. For that, ask the customers' API from outside.
+And it is the node's own word: a program that an attacker has taken over can say that it serves.
 
 ### A removal waits for its node
 
