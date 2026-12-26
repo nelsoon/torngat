@@ -3,10 +3,7 @@
 A **service account** is an identity for a program: a script, a CI job, a tool that sets up your projects. It belongs to your
 organization, not to a person, so it stays when somebody leaves. It proves who it is with a key of its own.
 
-## What does not work yet
-
-- **A new account has no role, and is refused everything.** You cannot give it one yet.
-- A service account belongs to an organization. **A project cannot have one of its own yet.**
+A service account belongs to an organization. **A project cannot have one of its own yet.**
 
 ## Make one, with a key
 
@@ -29,8 +26,34 @@ torngat --key-file ./deploy.pem admin-key new                # on that machine: 
 torngat service-account key create acme/deploy server --fingerprint torngatk1-sha256:...
 ```
 
-The program gives the file to the client by its path: `--key-file FILE`, or `TORNGAT_KEY_FILE=FILE`. Never put the key itself in an
-argument or a variable.
+## Give it a role
+
+**A new account has no role, and is refused everything.** Give it what its program needs and no more, on one project where that is
+enough: see [who may do what](access.md#the-roles). Whoever may give that
+role sends it so:
+
+```sh
+echo '{"spec": {"role": "editor", "principal": {"kind": "service_account",
+  "owner": {"kind": "organization", "org": "acme"}, "account": "deploy"}}}' |
+  torngat api POST /v1/orgs/acme/projects/web/roleBindings --data -
+```
+
+- `/v1/orgs/acme/roleBindings` gives it on the whole organization. **Do not give `admin` there to a program**: whoever reads its
+  key file then has your organization.
+- `torngat access list` shows it, and `torngat access revoke` takes it back, from the next request on.
+
+## Use it
+
+The program gives the key file to the client by its path, and no `--session`:
+
+```sh
+torngat --key-file ./deploy-ci.pem whoami --organization acme
+torngat --key-file ./deploy-ci.pem --project acme/web instance list
+```
+
+- `TORNGAT_KEY_FILE=FILE` says the same. Never put the key itself in an argument or a variable.
+- Any other HTTPS client can present the file as its client certificate: see [the user guide](README.md).
+- The key works in your organization alone, at the address where people sign in too.
 
 ## Put a new key in place of an old one
 
@@ -70,5 +93,9 @@ torngat service-account enable acme/deploy
 - **`key create` is refused.** Nothing was recorded, and the file that it had just made is removed. If the error says that the key is
   not known to be recorded, the file stays: go on as above.
 - **The file is there already.** The command stops. If an earlier run made the file, the error gives the command that finishes it.
+- **`401` with a key that should work.** The key ended or was removed, or its account is disabled: `torngat service-account get`
+  shows which. A program that goes on with a
+  removed key is told `429` after a while: give it the new one, or stop it.
+- **`403`.** The account has no role that allows it there.
 - **An account is `unreadable`.** The platform cannot read what it has stored of it, and none of its keys works. Delete it and make it
   again.

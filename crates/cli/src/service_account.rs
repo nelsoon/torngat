@@ -72,7 +72,7 @@ pub(crate) enum ServiceAccountCmd {
     },
     #[command(visible_alias = "show")]
     Get(One),
-    /// Make a service account: an identity for a program. It has no key and no role yet
+    /// Make a service account: an identity for a program. It has no key and no role at first
     Create {
         #[command(flatten)]
         one: One,
