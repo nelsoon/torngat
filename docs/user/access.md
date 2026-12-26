@@ -167,7 +167,7 @@ torngat deny-rule delete acme/no-prod-deletes
 |---|---|
 | `active` | it counts |
 | `node_gone` | its project was deleted. It stops nobody, also in a new project of that name: delete it |
-| `unreadable` | what is stored is damaged. **Nobody in the organization can do anything until it is deleted**, but list and delete rules |
+| `unreadable` | what is stored is damaged, or names a permission that was renamed. **Nobody in the organization can do anything until it is deleted**, but list and delete rules |
 | `unknown` (in the API: not there) | what the project's state is cannot be read now: ask again |
 
 A request that is refused for such a damaged rule answers `503` with the reason `DENY_RULES_UNREADABLE`. An `admin` deletes the one that is

@@ -100,9 +100,16 @@ What else changes:
 
 - **Before the update, look for deny rules with an earlier name**, in every organization: `torngat deny-rule list --org ORG`,
   then `torngat deny-rule show ORG/NAME`. After the update such a rule cannot be read, and **nobody in that organization can
-  do anything until it is deleted** (`503`, `DENY_RULES_UNREADABLE`), but list and delete rules. To keep what it says without a
-  gap: before the update, make a second rule with `--changes` in place of the name (it keeps more from people), delete the first,
-  and make the rule with the new name after all controllers are updated. A rule that has only `--changes` is not affected.
+  do anything until it is deleted** (`503`, `DENY_RULES_UNREADABLE`), but list and delete rules. So before the update:
+  1. Make a second rule under another name, for the same people and place, with all the other permissions of the old one.
+  2. To go on refusing the create, update and delete of identity providers, give that rule `--changes` too. It stops **every**
+     change there, not only those of identity providers.
+  3. **A denial of `list` or `get` of the identity providers cannot be kept across the update**: no other rule says it. Until
+     step 5, people whose role allows it can read them.
+  4. Delete the old rule.
+  5. After all controllers are updated, make the rule with the new names, and delete the second one.
+
+  A rule that names none of the five permissions is not affected.
 - **An organization's own role with an earlier name** goes on without that permission: only `iam.providers.list` and
   `iam.providers.get` could be in one. The role no longer shows it. After the update, add the new name to it:
   `torngat role update ORG/ROLE --add iam.identityProviders.list,iam.identityProviders.get`.
