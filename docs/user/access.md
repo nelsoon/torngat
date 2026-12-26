@@ -41,6 +41,8 @@ torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --project acme/web
 - `corp` is the name of an identity provider of your organization: the service where its people have their accounts. After the first `/`
   comes the **identifier** of the user or the group, exactly as the provider gives it. For a user it is never an e-mail
   address or a display name. Nothing can check it: with a mistake in it, the role is given to nobody.
+- A [service account](service-accounts.md) of your organization is written with its full name:
+  `torngat access grant editor orgs/acme/serviceAccounts/deploy --project acme/web`.
 - Give roles to groups when you can. An organization or a project can have 256 of these grants.
 - Some providers name a group by a name, not by an id. A group deleted and made again under that name then gets the
   access of the first one. When the provider is marked so, `grant` says it and asks you to type the provider's name (in a
@@ -49,8 +51,8 @@ torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --project acme/web
 - `list` shows an ID for each: `revoke` takes it. `--inherited` adds those given on the organization, if you may list them
   there; if not, it says that they are not shown.
 - **COUNTS** is `no` with a reason when a grant gives nothing: `provider_disabled` or `provider_gone` for its identity
-  provider, `unreadable` when what is stored is damaged. Revoke a damaged one, and give the role again. `unknown` means
-  that it cannot be told now.
+  provider, `account_gone` for a service account that was deleted, `unreadable` when what is stored is
+  damaged. Revoke a damaged one, and give the role again. `unknown` means that it cannot be told now.
 - What you take back is gone from the next request on.
 
 ## Roles of your own

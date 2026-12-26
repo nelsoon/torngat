@@ -252,7 +252,9 @@ mod tests {
             json!(parse_who("group:corp//ops").unwrap()),
             json!({"kind": "group", "provider": "corp", "id": "/ops"})
         );
-        for bad in ["", "All", "all:", "user", "user:corp", "corp/ann"] {
+        // One service account: in the API alone.
+        let account = "orgs/acme/serviceAccounts/app";
+        for bad in ["", "All", "all:", "user", "user:corp", "corp/ann", account] {
             assert!(parse_who(bad).is_err(), "{bad}");
         }
     }

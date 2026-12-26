@@ -30,15 +30,15 @@ torngat service-account key create acme/deploy server --fingerprint torngatk1-sh
 
 **A new account has no role, and is refused everything.** Give it what its program needs and no more, on one project where that is
 enough: see [who may do what](access.md#the-roles). Whoever may give that role
-sends it so:
+gives it so:
 
 ```sh
-echo '{"spec": {"role": "editor", "principal": {"kind": "service_account",
-  "owner": {"kind": "organization", "org": "acme"}, "account": "deploy"}}}' |
-  torngat api POST /v1/orgs/acme/projects/web/roleBindings --data -
+torngat access grant editor orgs/acme/serviceAccounts/deploy --project acme/web
 ```
 
-- `/v1/orgs/acme/roleBindings` gives it on the whole organization. **Do not give `admin` there to a program**: whoever reads its
+- Here the account is written with its full name, `orgs/ORG/serviceAccounts/ACCOUNT`, as `torngat access list` and
+  `torngat whoami` show it. An account of another organization is refused.
+- `--org acme` in place of `--project` gives it on the whole organization. **Do not give `admin` there to a program**: whoever reads its
   key file then has your organization.
 - `torngat access list` shows it, and `torngat access revoke` takes it back, from the next request on.
 

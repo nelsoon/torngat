@@ -610,7 +610,8 @@ torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme
 
 - `--org` is the organization itself, `--project` (or `TORNGAT_PROJECT`) one project. Give one of them: both on the
   command line are refused. With `--org`, `TORNGAT_PROJECT` is not used.
-- Whom a role is for is written `user:PROVIDER/ID` or `group:PROVIDER/ID`, with the identifier as the provider gives it.
+- Whom a role is for is written `user:PROVIDER/ID` or `group:PROVIDER/ID`, with the identifier as the provider gives it, or
+  `orgs/ORG/serviceAccounts/ACCOUNT` for a service account of the organization.
 - `grant` to a group of a provider marked with `--groups-are-names true` asks for the provider's name; `--confirm` gives it
   without a terminal.
 - After a `grant` or a `revoke` with `--org`, a warning says when fewer than two users or groups have `admin` there. A group
