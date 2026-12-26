@@ -577,6 +577,8 @@ of its reads, lists, creates and changes:
   them, `DELETE .../tagBindings/{key}` takes one off. Who is `admin` of the project only can read
   them, not change them. Nothing depends on a tag yet.
 - A tag key or a value that is attached cannot be deleted: take it off first. The answer names the first ten places.
+- While one of an organization's deny rules cannot be read, no tag key or value of the organization is deleted, nor a
+  project with a tag of its own: delete the rule first. The answer names it.
 - A tag key that cannot be read cannot be deleted either while something may have it. `GET .../tagBindings` shows such a
   tag with a `key_uid` and no `key`: take it off with `DELETE .../tagBindings?key_uid=<uid>`, then delete the key.
 - A project's tags go with it: one that is deleted and made again under its name has none of its own.

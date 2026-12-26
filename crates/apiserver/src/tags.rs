@@ -20,7 +20,8 @@ use torngat_api::tenancy::State as Life;
 use torngat_api::view::Empty;
 use torngat_api::{Etag, Name, Scope};
 use torngat_iam::{
-    Format, Permission, Principal, StoredTagKey, StoredTagValue, TagDamage, Tags, decode_node_tags,
+    Format, Formula, Permission, Principal, StoredTagKey, StoredTagValue, TagDamage, Tags,
+    decode_node_tags,
 };
 use torngat_store::{Condition, Key, Operation, Prefix, Versioned};
 use uuid::Uuid;
@@ -37,7 +38,7 @@ use crate::merge::Only;
 use crate::revision::{check_etag, etag};
 use crate::role_bindings::{NAMED, SEARCH, named_to, still_there, turn, write_on};
 use crate::tenancy::{Body, changed, log_change, path, resolved, state_now};
-use crate::{ApiError, AppState};
+use crate::{ApiError, AppState, deny_rules, role_bindings};
 
 impl From<TagError> for ApiError {
     fn from(e: TagError) -> Self {
@@ -343,10 +344,11 @@ pub async fn delete_tag_value(
 /// Makes `edit` of the key `named`, or deletes it (`None`), if its etag is the one given; answers
 /// the key as it is from then on, `None` once it is deleted.
 ///
-/// What is attached is not deleted ([`none_has`]). That search is safe only after [`still_there`],
-/// and if every attach, a project's too, puts the organization's state key again: one made after the
-/// search then fails this write, and it looks again. Not as a role binding on a project does, which
-/// puts the project's key alone.
+/// What is attached is not deleted ([`none_has`]), nor what a condition names ([`none_reads`]). Those
+/// searches are safe only after [`still_there`], and if every attach, a project's too, and whatever
+/// stores a condition put the organization's state key again: one made after the search then fails
+/// this write, and it looks again. A role binding on a project puts the project's key alone: that is
+/// enough only while none is made with a condition.
 async fn change(
     st: &AppState,
     by: Principal,
@@ -379,6 +381,7 @@ async fn change(
                     _ => named.path(),
                 };
                 none_has(&st, &within.by, &named.org, &gone, &what).await?;
+                none_reads(&st, &within.by, &named, &gone, &what).await?;
             }
             let key = named.stored_at()?;
             let was = vec![Condition::Revision {
@@ -443,6 +446,17 @@ impl Gone {
             Self::NoneOf(others) => tags.keys().any(|key| !others.contains(key)),
         }
     }
+
+    /// Whether `formula` names it. Of a key that cannot be read, `name` is all that is known.
+    fn is_named_in(&self, formula: &Formula, name: &Name) -> bool {
+        formula.tags.iter().any(|tag| match self {
+            Self::Key(key) => tag.key_uid == *key,
+            Self::Value(key, value) => {
+                tag.key_uid == *key && tag.values.iter().any(|v| v.uid == *value)
+            }
+            Self::NoneOf(_) => tag.key == *name,
+        })
+    }
 }
 
 /// Refuses to delete `what`, of `org`, while an organization or a project has a tag of it: a rule
@@ -474,6 +488,32 @@ async fn none_has(
     };
     Err(ApiError::FailedPrecondition(format!(
         "{what} is attached to something, take it off first{these}{how}"
+    )))
+}
+
+/// Refuses to delete `what`, of the key `named`, while the condition of a deny rule or a role binding
+/// names it: made again under its name it would be another, which the formula does not mean. A rule
+/// that cannot be read may name it. Which they are is said to who may list them.
+async fn none_reads(
+    st: &AppState,
+    by: &Authorized,
+    named: &Named,
+    gone: &Gone,
+    what: &str,
+) -> Result<(), ApiError> {
+    let (org, reads) = (&named.org, |f: &Formula| gone.is_named_in(f, &named.key));
+    let mut found = deny_rules::that_read(st, org, reads).await?;
+    let (mut list, mut kind) = (Permission::IamDenyRulesList, "deny rules");
+    if found.is_empty() {
+        found = role_bindings::that_read(st, org, reads).await?;
+        (list, kind) = (Permission::IamRoleBindingsList, "role bindings");
+    }
+    if found.is_empty() {
+        return Ok(());
+    }
+    let these = named_to(by, list, org, found).await?;
+    Err(ApiError::FailedPrecondition(format!(
+        "{what} is named in the conditions of {kind}, delete those first{these}"
     )))
 }
 

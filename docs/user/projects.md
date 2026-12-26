@@ -141,6 +141,13 @@ An answer that says the project "still has the key of volume" is about a volume 
 after a minute, and tell the operator if the answer stays. Tell the operator too if it says that the key record of a volume
 cannot be read, or that the project's key "still wraps the key of a volume": the project stays as it was.
 
+- "has tags that deny rules read" means that the project has a [tag](tags.md) of its own that a deny rule of your
+  organization depends on: a new project of the name would not have it. Whoever may take the tags named off does so first,
+  then you delete. No deny rule can read a tag yet. A tag of the organization does not matter here.
+  - A deny rule that cannot be read could depend on any tag: a project with a tag of its own is then kept until an `admin`
+    deletes that rule.
+  - A rule made once the delete began does not stop it. If the delete was cut short and you send it again, such a rule
+    does: the project is then `active` again, with all it had.
 - Send the project's `uid`. `torngat project delete` reads it for you, and prints it; in a script, give `--uid UID`. If
   another project has the name by then, the answer is `409 ABORTED` and nothing is deleted.
 - `409 ABORTED` with "the delete of a project is being finished" means that another project's delete is at its last step, or

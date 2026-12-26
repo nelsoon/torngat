@@ -4,7 +4,8 @@
 //! project in use. Then it ends the object first and cleans up after, each step one write
 //! conditioned on the state key:
 //! 0. **refused while a freeze is on it** (#552): a freeze goes by the name, and must not be left for
-//!    a later project of the name;
+//!    a later project of the name. A project's is refused too while a deny rule reads a tag of its
+//!    own ([`kept_by_a_rule`]);
 //! 1. **mark**: the state key says `deleting`, so nothing is made in the object any more;
 //! 2. **empty**: what is in it is read. While the state key stays at the mark's revision, there can
 //!    only be less of it, so this look is the proof, not the one before the mark;
@@ -28,19 +29,23 @@
 //! says `deleting` ([`crate::role_bindings`]): the delete then goes on from step 2, at the new
 //! revision.
 //!
-//! A delete cut between two steps is sent again: one left `deleting` goes on from step 2; where the
-//! object is gone, the clear goes on. A create of a project clears first too
+//! A delete cut between two steps is sent again: one left `deleting` goes on from step 2, or puts a
+//! project back when a deny rule reads a tag of it by then, as nothing is destroyed before the end;
+//! where the object is gone, the clear goes on. A create of a project clears first too
 //! ([`clear_before_create`]). Nothing deletes in the background, and no delete removes a resource.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
 use tokio::time::Instant;
+use torngat_api::iam::Node;
 use torngat_api::operation::Operation as LongRunning;
 use torngat_api::tenancy::{State as Life, StateKey};
 use torngat_api::view::Deleted;
 use torngat_api::{Etag, Name, Scope};
+use torngat_iam::{DenyRule, NamedTag, Tags, decode_tags};
 use torngat_seam::OpError;
 use torngat_store::{Condition, Key, MAX_OPERATIONS, Operation, Prefix, StoreError, Versioned};
 use uuid::Uuid;
@@ -56,7 +61,9 @@ use crate::handlers::{DEFAULT_PAGE, in_own_task, last_segment, now, project_scop
 use crate::load::given_on;
 use crate::platform::organizations::CreateRequest;
 use crate::revision::check_etag;
-use crate::{ApiError, AppState};
+use crate::tag_bindings::as_read;
+use crate::tags::tags_at;
+use crate::{ApiError, AppState, deny_rules};
 
 /// Where what is in a project is stored, under the project's path, in the order in which a delete
 /// reads it. The owners of volumes come first: the scheduler makes a volume only on its owner's
@@ -189,6 +196,7 @@ pub(crate) async fn delete(
             },
             None => None,
         };
+        let (org_as_read, kept) = kept_by_a_rule(st, of, uid).await?;
         let (mark, marked) = if state.state == Life::Active {
             if is_frozen(st, of).await? {
                 // Unless the freeze is of another object, which got the name since.
@@ -201,9 +209,13 @@ pub(crate) async fn delete(
                 to_delete(st, of, Some(uid)).await?;
                 return Err(not_empty(of, &left));
             }
+            if let Some(why) = &kept {
+                return Err(ApiError::FailedPrecondition(why.clone()));
+            }
             let mark = Life::Deleting(now());
             let put = vec![state_as(of, uid, mark)?];
-            let done = write_at(by, of, Some(at), as_asked, put).await?;
+            let more = as_asked.into_iter().chain(org_as_read);
+            let done = write_at(by, of, Some(at), more, put).await?;
             log_write(by.principal(), of, uid, "marked for deletion", &done);
             match done {
                 Err(StoreError::ConditionFailed { .. }) => continue,
@@ -215,6 +227,14 @@ pub(crate) async fn delete(
         // What follows only ends what the mark began, or takes it off. The right to that was proved
         // when the mark was made, also where an earlier delete made it.
         let by = by.finishing();
+        // Of an earlier delete's mark. Nothing is lost yet: what destroys the project's key takes its
+        // state key away in the same write, and this is on that key as it was read.
+        if let Some(why) = kept {
+            if put_back(st, &by, of, (uid, mark), marked, RULED).await? {
+                return Err(ApiError::FailedPrecondition(why));
+            }
+            continue;
+        }
         let left = what_is_in(st, of).await?;
         if !left.is_empty() {
             if put_back(st, &by, of, (uid, mark), marked, NOT_EMPTY).await? {
@@ -257,6 +277,68 @@ pub(crate) async fn delete(
         return Ok(Deleted { cleanup });
     }
     Err(last)
+}
+
+/// Why the project `of`, of `uid`, is kept, if it is: a tag of its own is named in the condition of a
+/// deny rule on it or on its organization (#559, Q746). Made again under its name it would not have the
+/// tag, and the rule could pass it over. Tags that it has from its organization do not count, as it
+/// would have them again. A rule that cannot be read may name a tag.
+///
+/// With it, that the organization's state key is as it was before the tags and the rules were read:
+/// whatever writes one of them puts that key again. The mark is made on it, so one written between
+/// this and the mark is seen. A rule made after the mark does not stop that delete.
+async fn kept_by_a_rule(
+    st: &AppState,
+    of: &Scope,
+    uid: Uuid,
+) -> Result<(Option<Condition>, Option<String>), ApiError> {
+    let Scope::Project { org, .. } = of else {
+        return Ok((None, None));
+    };
+    let root = organization(org.as_str())?;
+    let at = state_now(st, &root).await?.map(|(_, at)| at);
+    let why = its_tag_is_read(st, of, org, uid).await?;
+    Ok((Some(as_read(state_key(&root)?, at)), why))
+}
+
+/// The reads of [`kept_by_a_rule`] after the organization's state key.
+async fn its_tag_is_read(
+    st: &AppState,
+    of: &Scope,
+    org: &Name,
+    uid: Uuid,
+) -> Result<Option<String>, ApiError> {
+    let Some(stored) = st.seam.get(&tags_at(of)?).await? else {
+        return Ok(None);
+    };
+    // `None`: they cannot be read.
+    let tags = decode_tags(uid, &stored.value).ok();
+    if tags.as_ref().is_some_and(Tags::is_empty) {
+        return Ok(None);
+    }
+    let rules = match deny_rules::all_of(st, org).await? {
+        Ok(rules) => rules,
+        Err(why) => return Ok(Some(why)),
+    };
+    let is_over = |r: &&DenyRule| match &r.record().node {
+        Node::Project { .. } => r.record().node_uid == uid,
+        _ => true,
+    };
+    let read = rules.iter().filter(is_over).filter_map(DenyRule::formula);
+    let read = read.flat_map(|f| &f.tags);
+    let is_its_own = |t: &&NamedTag| (tags.as_ref()).is_none_or(|own| own.contains_key(&t.key_uid));
+    let read: BTreeSet<_> = read.filter(is_its_own).map(|t| t.key.to_string()).collect();
+    if read.is_empty() {
+        return Ok(None);
+    }
+    let (what, read) = (path(of), Vec::from_iter(read).join(", "));
+    Ok(Some(match tags {
+        Some(_) => format!("{what} has tags that deny rules read, take them off first: {read}"),
+        None => format!(
+            "{what} has tags that cannot be read, and deny rules read tags: an administrator's key \
+             can take all of them off, with DELETE {what}/tagBindings?all=true"
+        ),
+    }))
 }
 
 /// The key of the freeze on `of` itself.
@@ -306,12 +388,13 @@ pub(crate) fn state_as(of: &Scope, uid: Uuid, state: Life) -> Result<Operation, 
 const NOT_EMPTY: &str = "active again, as it is not empty";
 const FROZEN: &str = "active again, as it is frozen";
 const REFUSED: &str = "active again, as its end was refused";
+const RULED: &str = "active again, as a deny rule reads a tag of it, or could";
 
 /// Makes `of` active again, on the condition that its state key is still at `marked`: it was not
-/// empty after its mark, a freeze is on it, or its end was refused. Done also when another delete
-/// put it back or marked it again since; one that ended it, or that the name has another object, is
-/// [`to_delete`]'s error. Not done (`false`) when it still has this very `mark`, at another
-/// revision: a role binding on it was removed.
+/// empty after its mark, a freeze is on it, a deny rule reads a tag of it, or its end was refused.
+/// Done also when another delete put it back or marked it again since; one that ended it, or that the
+/// name has another object, is [`to_delete`]'s error. Not done (`false`) when it still has this very
+/// `mark`, at another revision: a role binding on it was removed.
 async fn put_back(
     st: &AppState,
     by: &Authorized,
