@@ -1459,7 +1459,7 @@ fn only_the_api_server_checks_tokens() {
                 let text = std::fs::read_to_string(&path).unwrap();
                 read += 1;
                 assert!(!text.contains("customers_router("), "{path:?}");
-                if text.contains("ProviderKeys") || text.contains("serve_customers_until") {
+                if text.contains("ProviderKeys") || text.contains("serve_customers_until(") {
                     named.push((path, text));
                 }
             }

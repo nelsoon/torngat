@@ -4877,10 +4877,14 @@ mod tests {
                 .map(|a| a.get_id().as_str())
                 .collect()
         };
-        assert_eq!(
-            flags("tenant"),
-            ["data", "api", "api_tls", "with_parent", "seam_dir"]
-        );
+        let of_a_node = ["data", "api", "api_tls", "with_parent", "seam_dir"];
+        // Only in a build for tests, which is none that is released.
+        let for_tests: &[&str] = if cfg!(feature = "test-util") {
+            &["providers_at"]
+        } else {
+            &[]
+        };
+        assert_eq!(flags("tenant"), [&of_a_node[..], for_tests].concat());
         let flags = flags("serve");
         let want = [
             "data",

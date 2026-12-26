@@ -157,13 +157,8 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
         places: places.clone(),
     })?;
     let (stop, stopped) = Stop::new();
-    let api = api_listeners(
-        (a.api, a.api_tls),
-        a.provider_keys(),
-        &slot,
-        &state,
-        &stopped,
-    )?;
+    let keys = a.provider_keys();
+    let api = api_listeners((a.api, a.api_tls), keys, &slot, &state, &stopped)?;
 
     let mut listeners = JoinSet::new();
     let mut tasks = JoinSet::new();
