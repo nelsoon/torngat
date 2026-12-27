@@ -173,6 +173,7 @@ torngat operation wait "$id" --project "$project" --timeout 30m
 case $? in
   0) echo "vm-1 is deleted" ;;
   3) echo "vm-1 is not deleted after 30 minutes; the delete goes on"; exit 3 ;;
+  130) echo "stopped waiting; the delete goes on"; exit 130 ;;
   *) echo "the delete failed, or cannot be followed: see the error above"; exit 1 ;;
 esac
 ```

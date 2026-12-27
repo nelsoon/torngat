@@ -65,7 +65,7 @@ pub struct ApiError {
     pub status: u16,
     pub text: String,
     /// Not a matter of waiting: a `429` that names a reason and no time to come back (a bound that is
-    /// full), or a session that gives no token.
+    /// full), or a session that gives no token until the person does something.
     pub settled: bool,
 }
 
@@ -700,8 +700,7 @@ impl Client {
         let Some(session) = &self.session else {
             return self.rounds(&method, path, body, within, None).await;
         };
-        let token = session.token(self, path, None).await;
-        let token = token.map_err(settled)?;
+        let token = session.token(self, path, None).await?;
         let answer = self.rounds(&method, path, body, within, Some(&token)).await;
         let refused = match answer {
             Err(e) if e.status == 401 => e,
@@ -709,9 +708,14 @@ impl Client {
         };
         let token = session.token(self, path, Some(&token)).await;
         let token = token.map_err(|why| ApiError {
-            status: refused.status,
+            // A `401` never passes; a renewal that failed may.
+            status: if why.may_pass() {
+                why.status
+            } else {
+                refused.status
+            },
             text: format!("{refused}; {why}"),
-            settled: false,
+            settled: why.settled,
         })?;
         self.rounds(&method, path, body, within, Some(&token)).await
     }

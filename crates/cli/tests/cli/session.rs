@@ -348,6 +348,11 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
         if req.uri.path() == WHOAMI {
             return axum::Json(who).into_response();
         }
+        // An operation is done once the API made a session: a wait sees that with a renewed one only.
+        if req.uri.path().contains("/operations/") {
+            let op = json!({"id": "1", "target": "vm", "done": s.made > 0});
+            return axum::Json(op).into_response();
+        }
         ([(CONTENT_TYPE, "application/json")], OBJECT).into_response()
     };
     axum::Router::new().fallback(move |req: Request| async move {
@@ -780,6 +785,64 @@ async fn a_session_without_a_refresh_token_ends_with_its_token() {
     assert_eq!(o.code, 1, "{}", o.stderr);
     assert!(o.stderr.contains("sign in again"), "{}", o.stderr);
     assert!(!o.stderr.contains("asking again"), "{}", o.stderr);
+}
+
+const WAIT: [&str; 7] = [
+    "operation",
+    "wait",
+    "0192f0a0-0000-7000-8000-000000000001",
+    "--project",
+    "acme/web",
+    "--timeout",
+    "1m",
+];
+
+/// The API is away when a session has ended, or has just refused it, and comes back: a wait goes on,
+/// and the provider is asked once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_goes_on_when_the_api_comes_back_after_the_session_ended() {
+    for left in [-5, 3600] {
+        let s = Signed::new(left).await;
+        s.renews();
+        if left > 0 {
+            s.state().sessions.clear();
+        }
+        s.state().not_yet = [(201, None), (201, None)].into();
+        let o = s.run(&WAIT).await;
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(o.stderr.matches("asking again").count(), 1, "{}", o.stderr);
+        let state = s.state();
+        assert_eq!((state.made, state.forms.len()), (1, 1));
+    }
+}
+
+/// A provider that is away when the session is about to end, and still when it has, does not end a
+/// wait. It is asked once while the session lasts, then each time the operation is asked for.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_goes_on_when_the_provider_comes_back() {
+    let s = Signed::new(2).await;
+    s.renews_with(503, json!({}));
+    let back = async {
+        let asked_again = until(|| s.state().forms.len() == 2);
+        let within = Duration::from_secs(30);
+        let asked_again = tokio::time::timeout(within, asked_again).await;
+        asked_again.expect("the provider was not asked again");
+        s.renews();
+    };
+    let (o, ()) = tokio::join!(s.run(&WAIT), back);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.stderr.matches("asking again").count(), 1, "{}", o.stderr);
+    assert_eq!(s.state().made, 1);
+    assert_eq!(s.state().forms.len(), 3);
+
+    // One that says no has ended the session.
+    let ended = s.session(&session_token(0), ahead(-1));
+    s.keep(&ended);
+    s.renews_with(400, json!({"error": "invalid_grant"}));
+    let o = s.run(&WAIT).await;
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    assert!(!o.stderr.contains("asking again"), "{}", o.stderr);
+    assert_eq!(s.state().forms.len(), 4);
 }
 
 /// The API says for how long the session lasts: that this machine's clock is ahead, so that the time
