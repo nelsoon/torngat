@@ -1030,6 +1030,9 @@ async fn add_in_flight(c: &Cluster, s: &Store) -> (impl Drop + use<>, impl Futur
         .await
         .unwrap();
     let (_, from) = RaftView::confirmed(s).await.unwrap();
+    // The core learns that a write is applied after its writer does. Held before that, it could
+    // answer no read in the round: each would wait for the metrics to show the apply (#139).
+    s.confirm_leader().await.unwrap();
     let hold = held_round(s).await;
     let raft = s.raft().clone();
     let mut add = Box::pin(async move {
