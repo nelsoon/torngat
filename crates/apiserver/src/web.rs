@@ -239,7 +239,7 @@ impl Cookies {
         let first = values.next()?;
         let alone = values.next().is_none();
         let text = std::str::from_utf8(first).ok().filter(|_| alone);
-        Some(text.and_then(|text| SentToken::parse(text)))
+        Some(text.and_then(SentToken::parse))
     }
 }
 
