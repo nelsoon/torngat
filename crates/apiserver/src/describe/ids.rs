@@ -281,4 +281,12 @@ pub(super) const SHARED: [(&str, &str); 83] = [
         "DELETE /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}",
         "iam.serviceAccounts.deleteOutside",
     ),
+    (
+        "PUT /v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}",
+        "iam.serviceAccounts.trust",
+    ),
+    (
+        "DELETE /v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}",
+        "iam.serviceAccounts.deleteTrust",
+    ),
 ];

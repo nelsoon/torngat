@@ -871,6 +871,7 @@ DELETE /v1/orgs/{org}/projects/{project}/tagBindings iam.projectTagBindings.dele
 DELETE /v1/orgs/{org}/projects/{project}/tagBindings/{key} iam.projectTagBindings.delete
 DELETE /v1/orgs/{org}/roleBindings/{binding} iam.organizationRoleBindings.delete
 DELETE /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other} iam.serviceAccounts.deleteOutside
+DELETE /v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted} iam.serviceAccounts.deleteTrust
 DELETE /v1/orgs/{org}/sessions/current iam.sessions.deleteCurrent
 DELETE /v1/orgs/{org}/tagBindings iam.organizationTagBindings.deleteMany
 DELETE /v1/orgs/{org}/tagBindings/{key} iam.organizationTagBindings.delete

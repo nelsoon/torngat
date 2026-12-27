@@ -835,8 +835,13 @@ const STEPS: Steps = Steps {
 
 /// What no service account has, whatever its role (owner's decision Q714 a). Whoever adds a key is
 /// that account: with a stolen key, one could make itself the next, and the theft would outlast the
-/// key's end. So an account does not hold all of a role with one of these, and gives it to nobody.
-pub const WITHHELD_FROM_ACCOUNTS: &[Permission] = &[Permission::IamServiceAccountKeysCreate];
+/// key's end. Whoever has an account trust one of another organization gives a way to be it too, which
+/// its keys do not end. So an account does not hold all of a role with one of these, and gives it to
+/// nobody.
+pub const WITHHELD_FROM_ACCOUNTS: &[Permission] = &[
+    Permission::IamServiceAccountKeysCreate,
+    Permission::IamServiceAccountsTrust,
+];
 
 impl Steps {
     fn decide(&self, q: &Question<'_>) -> Result<Outcome, Undecided> {
@@ -1191,7 +1196,8 @@ mod tests {
     #[test]
     fn the_permissions_withheld_from_accounts_known_answer() {
         let names: Vec<_> = WITHHELD_FROM_ACCOUNTS.iter().map(|p| p.name()).collect();
-        assert_eq!(names, ["iam.serviceAccountKeys.create"]);
+        let known = ["iam.serviceAccountKeys.create", "iam.serviceAccounts.trust"];
+        assert_eq!(names, known);
     }
 
     /// S-R7, S-R22: an account is at home where the chain has its owner, by uid, and nowhere else. A

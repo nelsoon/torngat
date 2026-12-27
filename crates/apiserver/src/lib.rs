@@ -78,6 +78,7 @@ mod tenancy;
 #[cfg(feature = "test-util")]
 pub mod testing;
 pub mod tokens;
+mod trusts;
 pub mod web;
 
 use std::net::{IpAddr, SocketAddr};

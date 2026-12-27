@@ -14,7 +14,9 @@ use torngat_api::iam::{
     UsableFrom,
 };
 use torngat_api::network::IpRange;
-use torngat_api::outside::AllowOutsideRequest;
+use torngat_api::outside::{
+    AccountReference, AllowOutsideRequest, NoReference, TrustAccountRequest,
+};
 use torngat_pki::admin::AdminFingerprint;
 
 use crate::Cli;
@@ -51,6 +53,10 @@ pub(crate) struct One {
     /// ORG/ACCOUNT
     #[arg(value_parser = parse_account)]
     name: AccountName,
+}
+
+fn parse_reference(s: &str) -> Result<AccountReference, NoReference> {
+    AccountReference::new(s)
 }
 
 fn collection(org: &Name) -> String {
@@ -131,6 +137,43 @@ pub(crate) enum ServiceAccountCmd {
     /// administrator there. It does nothing yet: no service account can go there
     #[command(subcommand)]
     Outside(OutsideCmd),
+    /// The service accounts of other organizations that may come to act as this one; `get` shows them.
+    /// It does nothing yet: none can come
+    #[command(subcommand)]
+    Trust(TrustCmd),
+}
+
+/// `ORG/ACCOUNT OTHER/ACCOUNT`.
+#[derive(Args, Debug)]
+pub(crate) struct Trusted {
+    #[command(flatten)]
+    one: One,
+    /// The other organization's service account, OTHER/ACCOUNT
+    #[arg(value_parser = parse_account)]
+    trusted: AccountName,
+}
+
+impl Trusted {
+    fn path(&self) -> String {
+        let AccountName { org, account } = &self.trusted;
+        format!("{}/trusts/{org}/{account}", self.one.path())
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum TrustCmd {
+    /// Trust it. Both organizations must have agreed (`torngat outside`), and the other one must have
+    /// allowed its account into yours. With another reference than before, that one takes its place
+    Add {
+        #[command(flatten)]
+        of: Trusted,
+        /// The reference that the other organization's administrator gave you, for your organization
+        /// alone
+        #[arg(long, value_parser = parse_reference)]
+        reference: AccountReference,
+    },
+    /// Trust it no longer. Works while ORG is frozen too
+    Delete(Trusted),
 }
 
 /// `ORG/ACCOUNT OTHER`.
@@ -273,6 +316,21 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ServiceAccountCmd) -> Resul
         ServiceAccountCmd::Key(KeyCmd::Create(new)) => create_key(c, new).await,
         ServiceAccountCmd::Key(KeyCmd::Delete { one, key }) => delete_key(c, one, key).await,
         ServiceAccountCmd::Outside(cmd) => outside(c, cli, cmd).await,
+        ServiceAccountCmd::Trust(cmd) => trust(c, cmd).await,
+    }
+}
+
+async fn trust(c: &Client, cmd: &TrustCmd) -> Result<(), String> {
+    match cmd {
+        TrustCmd::Add { of, reference } => {
+            let (org, other) = (&of.one.name.org, &of.trusted.org);
+            TrustAccountRequest::validate_between(org, other).map_err(|e| e.to_string())?;
+            send(c, "PUT", &of.path(), &json!({"reference": reference})).await
+        }
+        TrustCmd::Delete(of) => {
+            answer(&c.request("DELETE", &of.path(), None).await?);
+            Ok(())
+        }
     }
 }
 

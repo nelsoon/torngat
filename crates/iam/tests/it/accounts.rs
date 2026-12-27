@@ -148,7 +148,7 @@ fn an_account_belongs_where_its_owner_is() {
 
 /// S-R7, S-R22: with every account granted the most on every node, each acts where its owner
 /// reaches and nowhere else: the platform's on the platform, an organization's in it, a project's
-/// in that project. And nowhere the one permission that no account has (Q714 a).
+/// in that project. And nowhere one of the two permissions that no account has (Q714 a, #559).
 #[test]
 fn an_account_never_acts_beyond_its_owner() {
     let acme = [
@@ -177,7 +177,11 @@ fn an_account_never_acts_beyond_its_owner() {
         for on in everywhere() {
             let held = catalogue.role(&role(most(&on))).unwrap();
             for p in Permission::ALL {
-                let withheld = *p == Permission::IamServiceAccountKeysCreate;
+                let withheld = [
+                    Permission::IamServiceAccountKeysCreate,
+                    Permission::IamServiceAccountsTrust,
+                ]
+                .contains(p);
                 let want = reached.contains(&on) && held.permissions.contains(p) && !withheld;
                 assert_eq!(w.allows(&who(a), *p, &on), want, "{a:?}: {p} on {on}");
             }

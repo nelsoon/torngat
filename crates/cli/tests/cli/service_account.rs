@@ -372,6 +372,59 @@ async fn a_service_account_is_allowed_outside_and_taken_back() {
     assert_eq!(a.bodies.lock().unwrap().len(), sent, "{}", own.stderr);
 }
 
+/// Another organization's account is trusted with the reference it has for this one, shown with the
+/// account, and trusted no longer.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_service_account_trusts_another_organization_s() {
+    let a = Accounts::new().await;
+    a.e.ok(&["org", "create", "partner"]).await;
+    for half in [
+        ["acme/partner", "--lets-in"],
+        ["partner/acme", "--lets-out"],
+    ] {
+        a.e.ok(&[&["outside", "set"], &half[..]].concat()).await;
+    }
+    a.ok(&["create", "partner/prog"]).await;
+    let theirs = a.ok(&["outside", "allow", "partner/prog", "acme"]).await;
+    let theirs = theirs.json()["reference"].clone();
+    let add = |reference: &str| {
+        let reference = format!("--reference={reference}");
+        ["trust", "add", "acme/app", "partner/prog", &reference].map(str::to_owned)
+    };
+    let given = add(theirs.as_str().unwrap());
+    let given: Vec<_> = given.iter().map(String::as_str).collect();
+    let made = a.ok(&given).await.json();
+    assert_eq!(made["reference"], theirs);
+    let shown = a.ok(&["get", "acme/app"]).await.json();
+    assert_eq!(shown["status"]["trusts"], serde_json::json!([made]));
+    let end = ["trust", "delete", "acme/app", "partner/prog"];
+    a.ok(&end).await;
+    let shown = a.ok(&["get", "acme/app"]).await.json();
+    assert_eq!(shown["status"]["trusts"], serde_json::Value::Null);
+    assert_eq!(a.run(&end).await.code, 1);
+
+    let wrong = add(&"0".repeat(32));
+    let wrong: Vec<_> = wrong.iter().map(String::as_str).collect();
+    let refused = a.run(&wrong).await;
+    assert_eq!(refused.code, 1);
+    assert!(
+        refused.stderr.contains("cannot be trusted"),
+        "{}",
+        refused.stderr
+    );
+
+    // Refused here, before anything is sent.
+    let sent = a.bodies.lock().unwrap().len();
+    for (to, reference, code) in [
+        ("partner/prog", "--reference=x", 2),
+        ("acme/web", given[4], 1),
+    ] {
+        let args = ["trust", "add", "acme/app", to, reference];
+        assert_eq!(a.run(&args).await.code, code);
+    }
+    assert_eq!(a.bodies.lock().unwrap().len(), sent);
+}
+
 /// One made again under the name meanwhile is another account: it stays.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_service_account_delete_removes_the_account_it_saw_and_no_other() {

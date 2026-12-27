@@ -226,7 +226,10 @@ const WRITES: [Permission; 2] = [
 ];
 
 /// What no service account has (Q714 a).
-const WITHHELD: &[Permission] = &[Permission::IamServiceAccountKeysCreate];
+const WITHHELD: &[Permission] = &[
+    Permission::IamServiceAccountKeysCreate,
+    Permission::IamServiceAccountsTrust,
+];
 
 /// One question, printed whole when the answers differ.
 #[derive(Debug, Clone)]
@@ -1273,7 +1276,7 @@ fn an_emergency_account_has_what_admin_has_at_home() {
     for asked in PLACES {
         of.ask_one(asked, &near(asked), &mut compared);
     }
-    compared.end(2_368_520, 145_905);
+    compared.end(2_353_140, 145_905);
 }
 
 /// Q748: with every one of these rules, also one that cannot be read, which refuses everybody else.
@@ -1329,7 +1332,7 @@ fn no_account_has_what_is_withheld() {
     for asked in PLACES {
         of.ask_one(asked, &near(asked), &mut compared);
     }
-    compared.end(1_584_557, 122_150);
+    compared.end(3_169_114, 244_300);
 }
 
 #[test]

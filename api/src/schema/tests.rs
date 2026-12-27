@@ -101,7 +101,8 @@ described! {
         HealthState, RoleStatus, RolePlacement, RoleHealth, LastHealth, HealthRemoval, HoldLevel;
     crate::operation: Operation, OperationError, OperationVerb;
     crate::outside: PutOutsideAgreementRequest, AgreementState, OutsideAgreement, AccountReference,
-        AllowOutsideRequest, NewReferenceRequest, AllowedOutside;
+        AllowOutsideRequest, NewReferenceRequest, AllowedOutside, TrustAccountRequest,
+        AccountTrust;
     crate::placement: PlacedKind, Placed<compute::InstancePhase>, Placed<storage::VolumePhase>,
         Placed<image::ImagePhase>;
     crate::read: Consistency, ReadParams;

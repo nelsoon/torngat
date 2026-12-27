@@ -337,6 +337,7 @@ wire!(
     torngat_api::outside::PutOutsideAgreementRequest,
     torngat_api::outside::AllowOutsideRequest,
     torngat_api::outside::NewReferenceRequest,
+    torngat_api::outside::TrustAccountRequest,
     node::ForceRemoveRole,
     node::ForgetMember,
     node::NodeSpec,

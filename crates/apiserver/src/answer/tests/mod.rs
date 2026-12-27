@@ -22,6 +22,7 @@ use torngat_api::iam::{AccountOwner, Node, RoleBinding, RoleName, ServiceAccount
 use torngat_api::identity::IdentityProvider;
 use torngat_api::image::{Checksum, Image, ImagePhase};
 use torngat_api::network::{Network, ProviderNetwork};
+use torngat_api::outside::AccountTrust;
 use torngat_api::storage::{Volume, VolumeType};
 use torngat_api::tag::TagValue;
 use torngat_api::tenancy::{Organization, Project, State, StateKey};
@@ -30,7 +31,7 @@ use torngat_api::{Name, Object, Operation};
 use torngat_iam::{
     AccountKeyCount, AccountRecord, BindingRecord, DenyRuleRecord, Format, Formula, FormulaEnv,
     NamedTag, NamedValue, StoredAgreement, StoredAllowed, StoredRole, StoredTagKey, StoredTagValue,
-    Tags, encode_tags,
+    StoredTrust, Tags, encode_tags,
 };
 use torngat_seam::holds::{self, Hold};
 use torngat_store::{Key, Precondition, Prefix, Store};
@@ -55,9 +56,11 @@ const BINDING: &str = "00000000-0000-0000-0000-00000000000a";
 const GUEST: &[u8] = b"login: ";
 /// The part that is uploaded.
 const PART: &str = "hello";
+const ACCOUNT_TRUST: &str = "/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}";
 /// In each parameter of a path: the names of the samples.
-const NAMES: [(&str, &str); 18] = [
+const NAMES: [(&str, &str); 19] = [
     ("{other}", "partner"),
+    ("{trusted}", "prog"),
     ("{limit}", "prod-size"),
     ("{org}", "acme"),
     ("{project}", "web"),
@@ -130,6 +133,19 @@ struct Stored {
     custom_limits_read: bool,
     /// Whether the organization has an emergency account, with two passkeys.
     emergency: bool,
+}
+
+/// The record of the trust `shown`, of an organization and an account that have uids.
+fn stored_trust(shown: AccountTrust) -> StoredTrust {
+    StoredTrust {
+        organization: shown.organization,
+        organization_uid: Uuid::from_u128(0x70),
+        account: shown.account,
+        account_uid: Uuid::from_u128(0x71),
+        reference: shown.reference,
+        create_time: shown.create_time,
+        created_by: shown.created_by,
+    }
 }
 
 /// The record of the condition `shown`.
@@ -273,6 +289,59 @@ impl Stored {
             image.status.phase = ImagePhase::Pending;
             (image.status.node, image.status.node_uid) = (None, None);
         })
+    }
+
+    /// What the other organization stores of the account that `account` trusts: that it is there, lets its
+    /// own out, and allows this one here.
+    fn trusted(&self, account: &AccountRecord, put: &mut impl FnMut(&str, &[&str], Vec<u8>)) {
+        let trust = &account.trusts[0];
+        let (org, name) = (trust.organization.as_str(), trust.account.as_str());
+        let acme = self.organization.metadata.name.clone();
+        let here = acme.as_str();
+        let state = StateKey {
+            uid: trust.organization_uid,
+            state: State::Active,
+        };
+        let state = state.encode().unwrap();
+        put("tenancy", &["state", "organizations", org], state);
+        let agreement = StoredAgreement {
+            v: Format,
+            organization: acme.clone(),
+            lets_in: false,
+            lets_out: true,
+            update_time: trust.create_time,
+            updated_by: MARKERS[0].to_owned(),
+        };
+        let agreement = agreement.encode().unwrap();
+        put("iam", &["orgs", org, "outside", here], agreement);
+        let theirs = AccountRecord {
+            uid: trust.account_uid,
+            owner: AccountOwner::Organization {
+                org: trust.organization.clone(),
+            },
+            owner_uid: trust.organization_uid,
+            name: trust.account.clone(),
+            keys: Vec::new(),
+            trusts: Vec::new(),
+            ..account.clone()
+        };
+        let theirs = json_of(&theirs);
+        put("iam", &["orgs", org, "serviceaccounts", name], theirs);
+        let allowed = StoredAllowed {
+            v: Format,
+            account: trust.account.clone(),
+            organization: acme.clone(),
+            account_uid: trust.account_uid,
+            reference: trust.reference.clone(),
+            reference_time: trust.create_time,
+            reference_by: MARKERS[0].to_owned(),
+        };
+        let allowed = allowed.encode().unwrap();
+        put(
+            "iam",
+            &["orgs", org, "outsideaccounts", name, here],
+            allowed,
+        );
     }
 
     /// The keys and values it is stored as, with the operation [`Operation::sample`].
@@ -546,7 +615,9 @@ impl Stored {
             keys: serde_json::from_slice(&json_of(&status.keys)).unwrap(),
             create_time: metadata.create_time.unwrap(),
             created_by: metadata.created_by.unwrap(),
+            trusts: status.trusts.into_iter().map(stored_trust).collect(),
         };
+        self.trusted(&account, &mut put);
         let key = &account.keys[0];
         let (_, hex) = key.fingerprint.split_once(':').unwrap();
         let mut put_iam = |family: &str, name: &[&str], value: Vec<u8>| {
@@ -1101,6 +1172,23 @@ fn row(route: &Route) -> Option<Row> {
         });
     }
 
+    if route.path == ACCOUNT_TRUST {
+        let of_trust = samples::SERVICE_ACCOUNT_SHOWN.iter();
+        let of_trust = of_trust.filter_map(|s| s.strip_prefix("status.trusts[]."));
+        let of_trust: Vec<_> = of_trust.collect();
+        let asked = json!({"reference": samples::account_trust().reference});
+        let mut stale_too = asked.clone();
+        stale_too["etag"] = json!(crate::revision::etag(testing::cluster(), 1));
+        return Some(match route.verb {
+            Verb::Put => Row::new(&[&of_trust], ask(live(), "", asked))
+                .refuses(400, ask(live(), "", "{"))
+                .refuses(400, ask(live(), "", json!({"reference": "0".repeat(32)})))
+                .refuses(409, ask(live(), "", stale_too)),
+            Verb::Delete => nothing(ask(live(), "", "")).refuses(409, ask(live(), &stale, "")),
+            _ => return None,
+        });
+    }
+
     if route.path.contains("/serviceAccounts") {
         let row = |ok| Row::new(&[samples::SERVICE_ACCOUNT_SHOWN], ok);
         let key = |name: &str, byte: &str| {
@@ -1497,8 +1585,9 @@ async fn no_tenant_route_shows_an_operator_field() {
         }
         let mut params = route.path.split(['/', ':']).filter(|s| s.starts_with('{'));
         // An organization can say its half of any other, also of one that is not there: only its own is
-        // to be there.
-        let is_any = |p: &str| p == "{part}" || (p == "{other}" && route.verb == Verb::Put);
+        // to be there. Nor is it said whether an account that is to be trusted is.
+        let theirs = |p: &str| ["{other}", "{trusted}"].contains(&p);
+        let is_any = |p: &str| p == "{part}" || (theirs(p) && route.verb == Verb::Put);
         if let Some(last) = params.rfind(|p| !is_any(p)) {
             let mut elsewhere = names.clone();
             let nil = Uuid::nil().to_string();

@@ -173,6 +173,10 @@ pub const PARAMETERS: &[(&str, &str)] = &[
     ("storage_pool_id", "The name of the new storage pool."),
     ("tagBindings/{key}", "The name of the tag's key."),
     ("tagKeys/{key}", "The tag key's name."),
+    (
+        "trusted",
+        "The name of the other organization's service account.",
+    ),
     ("type", "The volume type's name."),
     (
         "uid",

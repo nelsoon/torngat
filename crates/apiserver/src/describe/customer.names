@@ -1,6 +1,7 @@
 AccountOwner
 AccountOwnerInput
 AccountReference
+AccountTrust
 AgreementState
 AllowedOutside
 AllowedOutsideList
@@ -212,6 +213,7 @@ TestCustomLimitResult
 Time
 TokenAlgorithm
 TokenAlgorithmInput
+TrustAccountRequest
 Upload
 UploadPart
 UsableFrom

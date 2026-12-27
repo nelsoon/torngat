@@ -131,6 +131,25 @@ fn shown(
     }
 }
 
+/// The uid of `account`, which `org` allows into `other` with `reference`. `None` for whatever else there
+/// is: no such account, one that cannot be read, not allowed there, or with another reference.
+pub(crate) async fn allowed_with(
+    st: &AppState,
+    (org, account): (&Name, &Name),
+    other: &Name,
+    reference: &AccountReference,
+) -> Result<Option<Uuid>, ApiError> {
+    let of = match uid_there(st, org, account).await {
+        Err(ApiError::NotFound(_)) => None,
+        of => of?,
+    };
+    let Some(uid) = of else { return Ok(None) };
+    let found = st.seam.get(&stored_at(org, account, other)?).await?;
+    let allowed = found.and_then(|v| read(account, of, other, &v));
+    // It is no secret, so how long this takes may tell it.
+    Ok(allowed.filter(|a| a.reference == *reference).map(|_| uid))
+}
+
 // ---------- the routes ----------
 
 pub async fn list_allowed_organizations(

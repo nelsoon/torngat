@@ -227,8 +227,13 @@ What else changes:
   `/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations`. Each gets a reference, for the administrator there. See
   [service accounts](../user/service-accounts.md#let-it-act-in-another-organization). **It does nothing yet**: no service account can go
   to another organization.
-- `admin` has the new permission `iam.serviceAccounts.allowOutside`. Whoever has `iam.serviceAccounts.get` reads what is said.
+- The other organization's `admin` makes a service account of theirs trust that one, with the reference:
+  `torngat service-account trust add`, `/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}`. See
+  [trust another organization's](../user/service-accounts.md#trust-another-organizations-service-account). That does nothing yet either.
+- `admin` has the new permissions `iam.serviceAccounts.allowOutside` and `iam.serviceAccounts.trust`. No service account has the second
+  one, whatever its role. Whoever has `iam.serviceAccounts.get` reads what is said.
 - The delete of a service account takes these with it.
+- An earlier version cannot read a service account that trusts another one: it shows it as `unreadable`. Its keys go on working there.
 
 ## An organization can have an emergency account
 

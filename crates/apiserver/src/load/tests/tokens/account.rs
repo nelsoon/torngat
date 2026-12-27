@@ -689,6 +689,28 @@ async fn a_service_account_with_admin_adds_no_key() {
     s.end().await;
 }
 
+/// Nor has one an account trust another organization's, which would be a way to be that account that no
+/// key's end closes; it is told so before anything is looked up. It may say where an account goes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_account_with_admin_makes_no_account_trust_another() {
+    let s = SignedIn::with_app().await;
+    s.give_app(ACME, "admin").await;
+    let trust = format!("{ALL}/app/trusts/partner/prog");
+    let asked = json!({"reference": "0".repeat(32)});
+    for method in ["PUT", "DELETE"] {
+        let (status, v) = s.asks(1, method, &trust, asked.clone()).await;
+        let lacks = &v["error"]["details"][0]["permission"];
+        assert_eq!(
+            (status, lacks),
+            (403, &json!("iam.serviceAccounts.trust")),
+            "{method}"
+        );
+    }
+    let outside = format!("{ALL}/app/outsideOrganizations/partner");
+    assert_eq!(s.asks(1, "PUT", &outside, json!({})).await.0, 200);
+    s.end().await;
+}
+
 /// An account's key under a freeze, at each level: it is still the account, reads what it may, and
 /// changes nothing, also with `admin` and by a request that was let in before the freeze. What takes
 /// access away passes for it too (Q754): it turns accounts off, its own among them, and none on.

@@ -442,7 +442,8 @@ an organization is frozen, its projects. Everything else stays refused.
   reason. They cannot add a key, nor make, turn on or delete an account.
 - They can delete what their organization says of [another one](../user/other-organizations.md) (`torngat outside delete`),
   which ends an agreement in both directions. They cannot end one direction alone, nor agree again before the lift. They can also take
-  back that a [service account](../user/service-accounts.md#let-it-act-in-another-organization) may act in another organization.
+  back that a [service account](../user/service-accounts.md#let-it-act-in-another-organization) may act in another organization, and
+  that one of theirs [trusts another organization's](../user/service-accounts.md#trust-another-organizations-service-account).
 - What was asked for before the freeze goes on: a disk or an image that was being deleted is deleted, an image that was
   being fetched arrives, and so does the delete of a project that had begun when you froze its organization.
 - **An instance that was being deleted is not removed until the lift**, or until you allow deletes, though it is stopped.

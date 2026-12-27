@@ -369,6 +369,7 @@ iam.serviceAccounts.delete: changes
 iam.serviceAccountKeys.create: changes
 iam.serviceAccountKeys.delete: changes
 iam.serviceAccounts.allowOutside: changes
+iam.serviceAccounts.trust: changes
 iam.outsideOrganizations.list: deniable
 iam.outsideOrganizations.get: deniable
 iam.outsideOrganizations.set: changes

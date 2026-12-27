@@ -884,7 +884,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         auth::emergency::{enrolment, providers},
         catalog, console, constraints, custom_limits, custom_roles, deny_rules, emergency_account,
         freezes, identity_providers, images, networks, outside, role_bindings, roles,
-        service_accounts, storage, tag_bindings, tags, tenancy, tokens,
+        service_accounts, storage, tag_bindings, tags, tenancy, tokens, trusts,
     };
     use Group::*;
     use Verb::*;
@@ -968,6 +968,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         "/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations";
     const ALLOWED_ORGANIZATION: &str =
         "/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}";
+    const ACCOUNT_TRUST: &str = "/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}";
     const OUTSIDE_ORGANIZATIONS: &str = "/v1/orgs/{org}/outsideOrganizations";
     const OUTSIDE_ORGANIZATION: &str = "/v1/orgs/{org}/outsideOrganizations/{other}";
     const PROJECTS: &str = "/v1/orgs/{org}/projects";
@@ -2334,6 +2335,20 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         allowed::delete_allowed_organization,
     )
     .add(
+        Put,
+        ACCOUNT_TRUST,
+        Writes,
+        organization(IamServiceAccountsTrust),
+        trusts::put_account_trust,
+    )
+    .add(
+        Delete,
+        ACCOUNT_TRUST,
+        Writes,
+        organization(IamServiceAccountsTrust).with_past_a_freeze(&[""]),
+        trusts::delete_account_trust,
+    )
+    .add(
         Get,
         OUTSIDE_ORGANIZATIONS,
         Reads,
@@ -2948,6 +2963,7 @@ mod tests {
 /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}
 /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations
 /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}
+/v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}
 /v1/orgs/{org}/outsideOrganizations
 /v1/orgs/{org}/outsideOrganizations/{other}
 /v1/roles
@@ -3046,6 +3062,7 @@ mod tests {
             "PATCH /v1/orgs/{org}/serviceAccounts/{account}",
             "DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}",
             "DELETE /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}",
+            "DELETE /v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}",
             "DELETE /v1/orgs/{org}/outsideOrganizations/{other}",
         ];
         // Of no permission, so no class says it: the gate looks for no freeze there, and each of them
@@ -3810,6 +3827,8 @@ PUT /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other} iam.se
 POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other} iam.serviceAccounts.allowOutside
 POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}:newReference iam.serviceAccounts.allowOutside
 DELETE /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other} iam.serviceAccounts.allowOutside
+PUT /v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted} iam.serviceAccounts.trust
+DELETE /v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted} iam.serviceAccounts.trust
 GET /v1/orgs/{org}/outsideOrganizations iam.outsideOrganizations.list
 GET /v1/orgs/{org}/outsideOrganizations/{other} iam.outsideOrganizations.get
 PUT /v1/orgs/{org}/outsideOrganizations/{other} iam.outsideOrganizations.set
@@ -4139,6 +4158,8 @@ PUT /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}: admin
 POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}: admin
 POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}:newReference: admin
 DELETE /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}: admin
+PUT /v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}: admin
+DELETE /v1/orgs/{org}/serviceAccounts/{account}/trusts/{other}/{trusted}: admin
 GET /v1/orgs/{org}/outsideOrganizations: admin, auditor
 GET /v1/orgs/{org}/outsideOrganizations/{other}: admin, auditor
 PUT /v1/orgs/{org}/outsideOrganizations/{other}: admin
