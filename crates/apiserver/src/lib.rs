@@ -843,29 +843,42 @@ mod tests {
             assert_eq!(&got, b"HTTP/1.1 200");
         }
 
-        /// A console has a time of its own ([`console`]): its connection is not cut for what waits.
-        #[tokio::test(start_paused = true)]
-        async fn a_console_that_is_not_read_keeps_its_connection() {
-            const SENT: usize = 64 << 10;
+        /// What a console sends at once in [`console`].
+        const SENT: usize = 64 << 10;
+
+        /// A connection of which `buffer` bytes fit unread, that asked for a console, and its server. The
+        /// console keeps one of `sessions`.
+        async fn console(buffer: usize, sessions: Arc<Semaphore>) -> (DuplexStream, Connections) {
             type Answers = Extension<sending::Answers>;
             let places = places::Places::default();
             let open = |ws: WebSocketUpgrade, Extension(answers): Answers| async move {
                 let place = places.take(Listener::Network, &testing::principal());
+                let session = sessions.try_acquire_owned().unwrap();
                 let answer = ws.on_upgrade(|mut s| async move {
                     s.send(vec![b'x'; SENT].into()).await.unwrap();
                     while let Some(Ok(_)) = s.recv().await {}
+                    drop(session);
                 });
                 answers.hold(answer, Arc::new(place.unwrap()))
             };
             let app = Router::new().route("/ws", get(open));
             let conns = Connections::new(app, 1, Listener::Network);
-            let mut c = connect(&conns);
+            let (mut c, served) = tokio::io::duplex(buffer);
+            conns.serve(served, ([192, 0, 2, 1], 1).into(), ClientKey(None));
             c.write_all(
                 b"GET /ws HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\
                   Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
             )
             .await
             .unwrap();
+            (c, conns)
+        }
+
+        /// A console has a time of its own ([`crate::console`]) once the client's side has its `101`: its
+        /// connection is not cut for what waits.
+        #[tokio::test(start_paused = true)]
+        async fn a_console_that_is_not_read_keeps_its_connection() {
+            let (mut c, _conns) = console(4096, Arc::new(Semaphore::new(1))).await;
             tokio::time::sleep(LONG).await;
             let mut head = Vec::new();
             while !head.ends_with(b"\r\n\r\n") {
@@ -874,6 +887,19 @@ mod tests {
             assert!(head.starts_with(b"HTTP/1.1 101"));
             // The message, and the ten bytes ahead of it.
             c.read_exact(&mut [0; SENT + 10]).await.unwrap();
+        }
+
+        /// A `101` that waits for its client is an answer as any other: the console has not begun, and
+        /// what it was opened with, its session on the node, goes with the connection.
+        #[tokio::test(start_paused = true)]
+        async fn a_console_whose_101_is_not_read_ends() {
+            let sessions = Arc::new(Semaphore::new(1));
+            let (_c, conns) = console(64, sessions.clone()).await;
+            let free = || (conns.open.available_permits(), sessions.available_permits());
+            tokio::time::sleep(sending::UNREAD_AT_MOST - Duration::from_secs(1)).await;
+            assert_eq!(free(), (0, 0));
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert_eq!(free(), (1, 1));
         }
     }
 }

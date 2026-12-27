@@ -8,11 +8,12 @@
 //!
 //! Clients that do not read would then hold the places, and the connections with any answer. So a
 //! connection ends once what is written to it has waited [`UNREAD_AT_MOST`] for its client with
-//! nothing taken, whatever is written, until it is upgraded. What the client takes shows here when a
-//! write goes on. The system would let one go on only after megabytes, and a client that is slow
-//! would be cut, so it is told to take little ahead of the client ([`AHEAD`]). Its own limit
-//! (`TCP_USER_TIMEOUT`) is no help: it cuts a client that makes room for less than a segment at a
-//! time, however steadily (`a_slow_reader_is_not_cut`).
+//! nothing taken, whatever is written, until the `101` of a console was taken, whose own time
+//! ([`crate::console`]) begins then. What the client takes shows here when a write goes on. The
+//! system would let one go on only after megabytes, and a client that is slow would be cut, so it is
+//! told to take little ahead of the client ([`AHEAD`]). Its own limit (`TCP_USER_TIMEOUT`) is no
+//! help: it cuts a client that makes room for less than a segment at a time, however steadily
+//! (`a_slow_reader_is_not_cut`).
 
 use std::io;
 use std::pin::Pin;
@@ -49,9 +50,10 @@ pub(crate) struct Answers(Arc<Mutex<State>>);
 
 #[derive(Debug, Default)]
 struct State {
-    /// The places of those whose body hyper has taken whole, until its buffer is empty.
-    buffered: Vec<Arc<Held>>,
-    /// A console has the connection, with a time of its own.
+    /// The places of those whose body hyper has taken whole, until its buffer is empty; `None` for the
+    /// answer of an upgrade.
+    buffered: Vec<Option<Arc<Held>>>,
+    /// That answer was taken: a console has the connection, with a time of its own.
     upgraded: bool,
 }
 
@@ -60,17 +62,14 @@ impl Answers {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `answer`, which holds `place` until it is sent. An upgrade is no answer to wait for: the console
-    /// that follows holds none.
+    /// `answer`, which holds `place` until it is sent. That of an upgrade holds none, as the console that
+    /// follows.
     pub(crate) fn hold(self, answer: Response, place: Arc<Held>) -> Response {
-        if answer.status() == StatusCode::SWITCHING_PROTOCOLS {
-            self.lock().upgraded = true;
-            return answer;
-        }
+        let upgrades = answer.status() == StatusCode::SWITCHING_PROTOCOLS;
         answer.map(|body| {
             Body::new(Holding {
                 body,
-                place: Some(place),
+                place: (!upgrades).then_some(place),
                 answers: self,
             })
         })
@@ -78,12 +77,16 @@ impl Answers {
 
     /// All that hyper had in its buffer was taken.
     fn flushed(&self) {
-        // Dropped once the lock is free.
-        let _sent = std::mem::take(&mut self.lock().buffered);
+        let mut st = self.lock();
+        let sent = std::mem::take(&mut st.buffered);
+        st.upgraded |= sent.iter().any(Option::is_none);
+        // The places are given back once the lock is free.
+        drop(st);
     }
 }
 
-/// An answer's body, and the place it holds.
+/// An answer's body, and the place it holds. hyper drops it as it writes the answer's head or its last
+/// bytes into its buffer, so no flush before that is taken for theirs.
 struct Holding {
     body: Body,
     place: Option<Arc<Held>>,
@@ -92,7 +95,7 @@ struct Holding {
 
 impl Drop for Holding {
     fn drop(&mut self) {
-        self.answers.lock().buffered.extend(self.place.take());
+        self.answers.lock().buffered.push(self.place.take());
     }
 }
 
