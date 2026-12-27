@@ -892,6 +892,8 @@ GET /v1/platform/placement/volumes platform.placement.listVolumes
 GET /v1/roles iam.predefinedRoles.list
 GET /v1/roles/{role} iam.predefinedRoles.get
 GET /v1/version version.get
+PATCH /v1/orgs/{org}/constraints/custom/{limit} tenancy.customLimits.update
+POST /v1/orgs/{org}/constraints/custom tenancy.customLimits.create
 POST /v1/orgs/{org}/emergency:beginEnrolment iam.emergency.beginEnrolment
 POST /v1/orgs/{org}/emergency:challenge iam.emergency.challenge
 POST /v1/orgs/{org}/emergency:confirmEnrolment iam.emergency.confirmEnrolment

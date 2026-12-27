@@ -335,6 +335,18 @@ pub const CONSTRAINTS_SHOWN: &[&str] = &[
     "update_time",
 ];
 
+/// The fields of a custom limit ([`custom_limit`]), all shown.
+pub const CUSTOM_LIMIT_SHOWN: &[&str] = &[
+    "create_time",
+    "etag",
+    "expression",
+    "kind",
+    "message",
+    "name",
+    "on[]",
+    "update_time",
+];
+
 /// The fields of what an organization is shown of its emergency account ([`emergency_account`]).
 pub const EMERGENCY_ACCOUNT_SHOWN: &[&str] = &[
     "changes",

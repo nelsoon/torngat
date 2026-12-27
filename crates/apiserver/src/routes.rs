@@ -875,9 +875,9 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         volume_types,
     };
     use crate::{
-        auth::emergency::enrolment, catalog, console, constraints, custom_roles, deny_rules,
-        emergency_account, freezes, identity_providers, images, networks, role_bindings, roles,
-        service_accounts, storage, tag_bindings, tags, tenancy, tokens,
+        auth::emergency::enrolment, catalog, console, constraints, custom_limits, custom_roles,
+        deny_rules, emergency_account, freezes, identity_providers, images, networks,
+        role_bindings, roles, service_accounts, storage, tag_bindings, tags, tenancy, tokens,
     };
     use Group::*;
     use Verb::*;
@@ -2572,6 +2572,7 @@ mod tests {
                 || r.path == "/v1/orgs/{org}/identityProviders"
                 || r.path == "/v1/orgs/{org}/identityProviders/{provider}"
                 || r.path == "/v1/orgs/{org}/constraints"
+                || r.path.starts_with("/v1/orgs/{org}/constraints/custom")
                 || r.path == "/v1/orgs/{org}/emergency"
                 || r.path == "/v1/orgs/{org}/policy"
                 || r.path == "/v1/orgs/{org}/roleBindings"

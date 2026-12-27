@@ -894,6 +894,35 @@ fn row(route: &Route) -> Option<Row> {
         });
     }
 
+    if route.path.starts_with("/v1/orgs/{org}/constraints/custom") {
+        let row = |ok| Row::new(&[samples::CUSTOM_LIMIT_SHOWN], ok);
+        let sent = json!({
+            "kind": "volume", "on": ["create"], "expression": "true", "message": "Yes.",
+        });
+        let stale_too = json!({"etag": crate::revision::etag(testing::cluster(), 1)});
+        let unread = || with(|s| s.custom_limits_read = false);
+        return Some(match route.verb {
+            Verb::Get => {
+                let row = row(ask(live(), "", "")).refuses(503, ask(unread(), "", ""));
+                Row {
+                    all: Some(row.shown.clone()),
+                    ..row
+                }
+            }
+            Verb::Post => row(ask(live(), "custom_limit_id=new", &sent))
+                .refuses(400, ask(live(), "custom_limit_id=new", "{"))
+                .refuses(409, ask(live(), "custom_limit_id=prod-size", &sent)),
+            Verb::Patch => row(ask(live(), "", json!({"expression": "true"})))
+                .refuses(400, ask(live(), "", json!({"kind": "volume"})))
+                .refuses(409, ask(live(), "", stale_too)),
+            Verb::Delete if single => {
+                nothing(ask(live(), "", "")).refuses(409, ask(live(), &stale, ""))
+            }
+            Verb::Delete => nothing(ask(unread(), "", "")).refuses(400, ask(live(), "", "")),
+            _ => return None,
+        });
+    }
+
     if route.path == "/v1/orgs/{org}/emergency" {
         // There is none. What is told of one: `an_empty_organization_gets_its_emergency_account`.
         let none = ["passkeys"];
