@@ -1,12 +1,16 @@
 //! The place of an answer, over real connections: held until the client's side took its last byte.
 
+use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::task::{Context, Poll};
 use std::time::Instant;
 
 use axum::body::Bytes;
 use axum::http::StatusCode;
 use axum::response::IntoResponse as _;
-use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _, ReadBuf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::{TlsAcceptor, TlsConnector, client};
@@ -14,6 +18,7 @@ use torngat_pki::{Ca, ServerRole};
 use torngat_store::Store;
 
 use super::*;
+use crate::sending::{Answers, OnWire, UNREAD_AT_MOST, Wire};
 use crate::{Backup, Connections, testing};
 
 const NODES: &str = "/v1/platform/nodes";
@@ -177,8 +182,123 @@ async fn a_connection_whose_client_reads_nothing_is_closed() {
     assert_eq!(free(&e.places), ALL_FREE);
     let mut left = Vec::new();
     let cut = c.0.read_to_end(&mut left).await;
-    assert!(cut.is_err() && left.len() < LARGE, "{cut:?}");
+    // Reset: the system of the API's side keeps nothing of it either.
+    assert_eq!(cut.unwrap_err().kind(), io::ErrorKind::ConnectionReset);
+    assert!(left.len() < LARGE);
     e.store.shutdown().await.unwrap();
+}
+
+/// So does one whose answers hold no place.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_never_reads_the_version_is_closed() {
+    let mut e = Env::new().await;
+    e.conns.unread_at_most = UNREAD;
+    let mut c = e.connect().await;
+    let many = "GET /v1/version HTTP/1.1\r\nHost: x\r\n\r\n".repeat(1000);
+    let ended = async {
+        loop {
+            if let Err(ended) = c.0.write_all(many.as_bytes()).await {
+                return ended.kind();
+            }
+        }
+    };
+    let ended = tokio::time::timeout(Duration::from_secs(60), ended).await;
+    assert_eq!(ended.unwrap(), io::ErrorKind::ConnectionReset);
+    e.until_closed().await;
+    e.store.shutdown().await.unwrap();
+}
+
+/// And one that does not read a refusal: one of the gate's own holds its place too, one of a caller
+/// that is not known has none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_does_not_read_a_refusal_is_closed() {
+    let mut e = Env::new().await;
+    e.conns.unread_at_most = UNREAD;
+    let query = format!("{NODES}?nothing=1");
+    for (key, uri, want, taken) in [
+        (testing::admin(), &*query, "HTTP/1.1 400", 1),
+        (testing::proved(None), NODES, "HTTP/1.1 401", 0),
+    ] {
+        // Less than the answer.
+        let (mut c, served) = tokio::io::duplex(64);
+        e.conns.serve(served, ([192, 0, 2, 1], 1).into(), key);
+        let head = format!("GET {uri} HTTP/1.1\r\nHost: x\r\n\r\n");
+        c.write_all(head.as_bytes()).await.unwrap();
+        tokio::time::sleep(UNREAD / 4).await;
+        assert_eq!(e.places.in_flight(), taken, "{want}");
+        assert_eq!(e.conns.open.available_permits(), CONNECTIONS as usize - 1);
+        e.until_closed().await;
+        let mut got = Vec::new();
+        c.read_to_end(&mut got).await.unwrap();
+        assert!(got.starts_with(want.as_bytes()), "{want}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// What a connection waits for that takes nothing: a write, a flush or a shutdown. Each ends it, by a
+/// reset, at the time and not before.
+#[tokio::test(start_paused = true)]
+async fn whatever_a_connection_writes_is_timed() {
+    type Step = fn(Pin<&mut OnWire<Stuck>>, &mut Context<'_>) -> Poll<io::Result<()>>;
+    let steps: [Step; 4] = [
+        |io, cx| io.poll_write(cx, b"x").map_ok(drop),
+        |io, cx| {
+            io.poll_write_vectored(cx, &[io::IoSlice::new(b"x")])
+                .map_ok(drop)
+        },
+        |io, cx| io.poll_flush(cx),
+        |io, cx| io.poll_shutdown(cx),
+    ];
+    for step in steps {
+        let reset = Arc::new(AtomicBool::new(false));
+        let permit = Arc::new(tokio::sync::Semaphore::new(1));
+        let permit = permit.try_acquire_owned().unwrap();
+        let io = Stuck(reset.clone());
+        let mut io = OnWire::new(io, Answers::default(), UNREAD_AT_MOST, permit).unwrap();
+        let from = tokio::time::Instant::now();
+        let ended = std::future::poll_fn(|cx| step(Pin::new(&mut io), cx)).await;
+        assert_eq!(ended.unwrap_err().kind(), io::ErrorKind::TimedOut);
+        assert_eq!(from.elapsed().as_secs(), 30);
+        assert!(reset.load(Ordering::Relaxed));
+    }
+}
+
+/// A connection that takes nothing. It says whether it was to be reset.
+struct Stuck(Arc<AtomicBool>);
+
+impl Wire for Stuck {
+    fn take_ahead(&self, _: u32) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn reset_at_drop(&self) -> io::Result<()> {
+        self.0.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+impl AsyncRead for Stuck {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+        _: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Pending
+    }
+}
+
+impl AsyncWrite for Stuck {
+    fn poll_write(self: Pin<&mut Self>, _: &mut Context<'_>, _: &[u8]) -> Poll<io::Result<usize>> {
+        Poll::Pending
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Pending
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Pending
+    }
 }
 
 /// One that takes a little at a time, for much longer than that, gets all of it: also while it takes

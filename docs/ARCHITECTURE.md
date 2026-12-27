@@ -1178,9 +1178,10 @@ Only the API writes a type's record; the controller's passes read it, whether it
   one key from the network; the operators' side has 128 of its own, 32 for its loopback listener and 16 for
   administrator keys, and at most 64 for one key. The gate takes it after the key matched and before the
   permission; it is given back once the system took the last byte of the answer or the connection ended, and not before
-  the task that finishes the request's work ends. The version takes none. While an answer waits for its client, the
-  connection is closed once nothing of it could be written for 30 s (`sending.rs`). The system takes little ahead of the
-  client on these connections (`TCP_NOTSENT_LOWAT`), so a client that reads slowly shows and is not cut.
+  the task that finishes the request's work ends. The version takes none. A connection is reset once
+  whatever is written to it, an answer without a place too, has waited 30 s for its client (`sending.rs`), until it is
+  upgraded to a console. The system takes little ahead of the client on these connections (`TCP_NOTSENT_LOWAT`), so a
+  client that reads slowly shows and is not cut. One that closes its own side before its answer is written loses the rest.
   Such a request's body has 30 s, an image part's 30 s without a byte (`body_time.rs`), then `408`.
 - The API answers on every voting controller, and on a controller that is a learner while it is promoted (it runs
   the controller's services before it votes; it does not lead, so it answers as any controller that does not lead). Every route is registered with its group

@@ -805,4 +805,75 @@ mod tests {
             .unwrap();
         assert!(answer(&mut third).await.starts_with("HTTP/1.1 200 OK"));
     }
+
+    /// What [`sending`] does not cut; the rest of its tests are in `places/tests/answers.rs`.
+    mod answers {
+        use super::*;
+        use axum::Extension;
+        use axum::body::Bytes;
+        use axum::extract::ws::WebSocketUpgrade;
+        use axum::routing::post;
+
+        /// More than any clock of a connection.
+        const LONG: Duration = Duration::from_secs(300);
+
+        /// Only what waits for the client counts: not a handler, nor a body that is still to come.
+        #[tokio::test(start_paused = true)]
+        async fn an_answer_that_has_not_begun_is_waited_for() {
+            let app = Router::new()
+                .route("/slow", get(|| tokio::time::sleep(LONG)))
+                .route("/upload", post(|body: Bytes| async move { body }));
+            let conns = Connections::new(app, 2, Listener::Network);
+            let mut got = [0; 12];
+            let mut c = connect(&conns);
+            c.write_all(b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n")
+                .await
+                .unwrap();
+            c.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"HTTP/1.1 200");
+            let mut c = connect(&conns);
+            c.write_all(b"POST /upload HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\n\r\n")
+                .await
+                .unwrap();
+            for _ in 0..4 {
+                tokio::time::sleep(LONG).await;
+                c.write_all(b"x").await.unwrap();
+            }
+            c.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"HTTP/1.1 200");
+        }
+
+        /// A console has a time of its own ([`console`]): its connection is not cut for what waits.
+        #[tokio::test(start_paused = true)]
+        async fn a_console_that_is_not_read_keeps_its_connection() {
+            const SENT: usize = 64 << 10;
+            type Answers = Extension<sending::Answers>;
+            let places = places::Places::default();
+            let open = |ws: WebSocketUpgrade, Extension(answers): Answers| async move {
+                let place = places.take(Listener::Network, &testing::principal());
+                let answer = ws.on_upgrade(|mut s| async move {
+                    s.send(vec![b'x'; SENT].into()).await.unwrap();
+                    while let Some(Ok(_)) = s.recv().await {}
+                });
+                answers.hold(answer, Arc::new(place.unwrap()))
+            };
+            let app = Router::new().route("/ws", get(open));
+            let conns = Connections::new(app, 1, Listener::Network);
+            let mut c = connect(&conns);
+            c.write_all(
+                b"GET /ws HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\
+                  Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            tokio::time::sleep(LONG).await;
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                head.push(c.read_u8().await.unwrap());
+            }
+            assert!(head.starts_with(b"HTTP/1.1 101"));
+            // The message, and the ten bytes ahead of it.
+            c.read_exact(&mut [0; SENT + 10]).await.unwrap();
+        }
+    }
 }

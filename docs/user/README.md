@@ -45,8 +45,9 @@ everyone's. Nothing was done: send the same request again after that many second
 image, stopped coming for 30 seconds. Nothing was done: send it again.
 
 A request counts among those served at once until you have read its answer. If your program reads nothing of an answer for
-30 seconds, the connection is closed; reading slowly is fine. What the request did stays done, so read the object before you
-send a change again.
+30 seconds, the connection is closed, and a program that nearly stops reading (less than about 10 KiB a second) is cut
+too. Do not close your side of the connection before the answer has come: the rest of it is lost. What the request did
+stays done, so read the object before you send a change again.
 
 To repeat the create of an instance or a volume without reading first, give it `request_id={uuid}` in its query, a new
 UUID for each create, kept for its retries; ids are per project. No other create takes one: read the object before you

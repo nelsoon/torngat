@@ -105,8 +105,9 @@ What else changes:
 - A request takes one of the [requests that the API serves at once](install.md#too-many-requests-at-once) until its answer
   was sent, not only until it was made. A script that sends many requests and reads the answers later can now be answered
   `429` with `Retry-After`: read each answer, or send fewer at a time.
-- The API closes a connection whose client takes nothing of an answer for 30 seconds. Slow reading is fine. A program
-  that starts to download a backup and pauses for longer has to start again.
+- The API closes a connection whose client takes nothing of an answer for 30 seconds. One that nearly stops
+  reading (less than about 10 KiB a second) is cut too. A program that starts to download a backup and pauses for longer
+  has to start again.
 
 ## People and service accounts can use the customers' API
 

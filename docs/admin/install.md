@@ -363,7 +363,8 @@ again after a second. The message says which limit it was, and a program can rea
 - A request whose data stops coming for 30 seconds is ended with `408 DEADLINE_EXCEEDED`, and so is one, other than a
   part of an image, whose data takes more than 30 seconds in all. Nothing was done; its connection is closed.
 - A request counts until its answer was sent. A client that takes nothing of its answer for 30 seconds loses the
-  connection; one that reads slowly does not. What the request did stays done.
+  connection, and so does one that nearly stops reading (less than about 10 KiB a second). What the request did stays
+  done.
 - Each part of an image being uploaded counts as one request for as long as its data keeps coming; an open console does
   not count.
 - The limits are per controller and cannot be changed. The controller that leads serves nearly all requests.
