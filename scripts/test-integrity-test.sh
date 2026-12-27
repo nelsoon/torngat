@@ -176,6 +176,8 @@ export default defineConfig({
 })
 TS
 printf "export default { testDir: 'e2e', forbidOnly: true }\n" >web/playwright.config.ts
+mkdir -p web/real
+cp web/playwright.config.ts web/real/
 printf '{\n  "scripts": {\n    "lint": "eslint .",\n    "test": "vitest run",\n    "test:browser": "playwright test"\n  }\n}\n' >web/package.json
 printf '#!/bin/sh\n# checks\nset -e\npnpm run lint\npnpm run test\n' >scripts/web-check.sh
 printf "export const a = { only: 1 }\n" >web/src/a.ts
@@ -474,6 +476,13 @@ sed -i "s/forbidOnly: true/forbidOnly: true, testNamePattern: 'x'/" web/playwrig
 check 1 "web: a setting added to playwright.config" "${settings}web/playwright.config.ts"
 echo "export default { test: {} }" >web/vitest.config.ts
 check 1 "web: a new vitest.config, which wins over vite.config" "${settings}web/vitest.config.ts"
+sed -i "s/forbidOnly: true/forbidOnly: true, grep: \/x\//" web/real/playwright.config.ts
+check 1 "web: a setting added to the playwright.config of the real run" "${settings}web/real/playwright.config.ts"
+rm web/real/playwright.config.ts
+check 1 "web: the playwright.config of the real run removed" "${settings}web/real/playwright.config.ts"
+mkdir -p web/other
+cp web/playwright.config.ts web/other/
+check 0 "web: a new playwright.config for tests of their own" 'test-integrity: ok'
 rm web/playwright.config.ts
 check 1 "web: playwright.config removed" "${settings}web/playwright.config.ts"
 runs='changes or removes what runs the checks of web/: '

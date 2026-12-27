@@ -4,7 +4,8 @@
 # out without a word where a systemd cannot do them, and the workflow web-unit runs on another one.
 #   image/test/web-unit-vm.sh RAW TORNGATD
 # RAW: a host image of image/build.sh, only read. TORNGATD: built on this machine (cargo build -p torngatd).
-# Without root. Needs KVM, qemu, busybox (static), cpio, zstd, xz, python3 with its library, and about 3 GB
+# Without root. Needs KVM, qemu, busybox (static), cpio, zstd, xz, strip (binutils), sfdisk (fdisk),
+# python3 with its library, and about 3 GB
 # of a temporary directory. The machine has the image's /usr, with python3 and TORNGATD of this one beside
 # it, no network and no disk that it can write. Some three minutes, more on a busy one.
 set -euo pipefail
@@ -88,11 +89,13 @@ echo "vm: $(systemctl --version | head -1), kernel $(uname -r), lockdown $(cat /
 systemd-sysusers /work/sysusers.conf
 # The kernel's settings for the network alone.
 while IFS='= ' read -r k v; do case $k in net.*) echo "$v" >"/proc/sys/${k//.//}" ;; esac; done </work/sysctl.conf
+[ "$(cat /proc/sys/net/ipv4/tcp_fastopen)" = 0 ] || echo "vm: FAILED TCP Fast Open is not off, as the image has it"
 try() { # NAME SED-EXPRESSION SAYS: web-unit.sh on the unit with that change, and what it is to say
   mkdir -p "/work/$1/image" "/work/$1/web"
   cp /work/web/sites.json "/work/$1/web/"
   sed -e "$2" /work/torngat-web.service >"/work/$1/image/unit.service"
   bash /work/image/test/web-unit.sh "/work/$1/image/unit.service" /usr/local/bin/torngatd >/work/said 2>&1
+  sed -n "s/^web-unit: NOTE/vm: $1: NOTE/p" /work/said
   if grep -q "^web-unit: $3" /work/said; then echo "vm: ok $1"; else echo "vm: FAILED $1"; tail -20 /work/said; fi
 }
 try the-unit '' 'all checks passed'

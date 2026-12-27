@@ -159,7 +159,8 @@ torngat org emergency acme
    elsewhere. `torngat org emergency acme` then says `open` and shows both. Do this first: nothing else may be recorded before.
 2. Until people can have accounts of the platform's own, what works in that organization is a program, or a person with a program's key. With your
    administrator's key you make a project and a [service account](../user/service-accounts.md), give it a role **on that project**,
-   and record the fingerprint of a key that they made on their machine:
+   and record the fingerprint of a key that they made on their machine. **Take the fingerprint over a way that you both trust**, such
+   as a call to a number that you know: whoever puts their own in its place gets the access.
 
    ```sh
    torngat project create acme/web
@@ -225,7 +226,8 @@ torngat org update acme --web-session unset     # 1 hour again
   [how to stop them at once](identity-providers.md).
 - It says nothing about `torngat login`, whose session ends when the provider's token would.
 
-There is no web interface to sign in to yet: this sets what it will use.
+People cannot sign in to the web interface with their provider yet: this sets what they will get. The [emergency
+account](#its-emergency-account)'s session is always 1 hour.
 
 ## Limits
 

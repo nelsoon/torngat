@@ -1,7 +1,7 @@
 # Release workflow (#98). A pushed version tag (vYYYY.R.P) is a release: preflight checks, build, sign
 # with the release keys after the owner approves the run (environment release), then a draft GitHub
-# release that the owner publishes. A pull request that changes this file, image/ or scripts/release/
-# is a dry run: the same builds with throwaway --dev keys; it never reaches the release keys or the
+# release that the owner publishes. A pull request that changes this file, image/, scripts/release/ or
+# web/ is a dry run: the same builds with throwaway --dev keys; it never reaches the release keys or the
 # environment, and publishes nothing.
 # The logic is in scripts/release/; scripts/test-release-workflow.sh checks this file (local and CI).
 # Owner setup, how a release is cut and the image job's trust boundary: docs/RELEASING.md.
@@ -14,6 +14,7 @@ on:
       - .github/workflows/release.yml
       - image/**
       - scripts/release/**
+      - web/**
 permissions: {}
 env:
   # The one switch for the host image: built and signed, but not attached while it is "no". A release

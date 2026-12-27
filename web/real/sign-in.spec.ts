@@ -81,5 +81,5 @@ test('the emergency account: its first passkey by the code, a second one, in and
   await press(page, 'Sign out')
   await expect(heading(page)).toHaveText('You are signed out of acme')
   await page.goto(`${consolePage}/orgs/acme`)
-  await expect(page.getByText('the emergency account')).toHaveCount(0)
+  await expect(heading(page)).toHaveText('You are not signed in to acme')
 })

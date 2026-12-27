@@ -106,14 +106,19 @@ status() { sed -n "s/^$1:[[:space:]]*//p" "/proc/$pid/status"; }
 # nothing: what waits in the kernel counts too. It ends one that does nothing for 10 s, so on a slow machine they are not all open at once.
 began=$SECONDS
 python3 -I - "$port" "$own/etc/tls/pages/cert.pem" <<'PY' || fail "it does not hold 1000 connections of clients that do not read"
-import resource, socket, ssl, sys, time
+import resource, select, socket, ssl, sys, time
 resource.setrlimit(resource.RLIMIT_NOFILE, (4096, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
 tls = ssl.create_default_context(cafile=sys.argv[2])
 end, kept = time.monotonic() + 300, []
+def still(what):
+    gone = select.poll()
+    for s in kept: gone.register(s, select.POLLRDHUP)
+    print(f"web-unit: NOTE: of 1000 clients with {what}, {len(kept) - len(gone.poll(0))} are open at the end")
 for i in range(2000):
     much = 56000 if i < 1000 else 15000
     if i == 1000:
         time.sleep(2)
+        still("heads of 56 KB")
         while kept: kept.pop().close()
         time.sleep(1)
     s = socket.socket()
@@ -132,6 +137,7 @@ for i in range(2000):
     kept.append(s)
     if time.monotonic() > end: sys.exit(f"five minutes are over, at client {i} of 2000")
 time.sleep(2)
+still("heads of 15 KB")
 PY
 [ "$(prop MainPID)" = "$pid" ] || fail "1000 connections of clients that do not read end it: $(prop Result)"
 echo "web-unit: NOTE: $(($(prop MemoryPeak) >> 20)) MiB of memory at most, with 1000 connections, twice, in $((SECONDS - began)) s"

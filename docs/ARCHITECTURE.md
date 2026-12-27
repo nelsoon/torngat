@@ -2680,9 +2680,11 @@ no socket to another program, no call outward, nothing of a person. A browser ta
   have no action, and the command line cannot sign it in yet.
 - *Tests*: the built files as `torngatd web` serves them, an API that the test plays and holds to `api/openapi/customer.json`, and
   Chromium's made-up security key. `scripts/sign-in-check.sh` (workflow `sign-in`) does the whole way with the real programs: a code, two
-  passkeys, in and out, with the sign-in and the last step sent twice, as a browser may.
+  passkeys, in and out, with the sign-in and the last step sent twice, one after the other.
 - *While controllers are updated one by one* a page of one can ask another for a file that only the first has. The page's own text
-  then says to load it again. The files of the version before are not given too: that would help only the other way round.
+  then says to load it again. The files of the version before are not given too: that would help the other way round.
+  Two cases do not show that text: where only the stylesheet changed, the page works without its looks; and a page of the new version works, but
+  a leader of the old one may not know what it asks, and the page says that something went wrong. Both end with the update.
 
 #### The customers' program
 

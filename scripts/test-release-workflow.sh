@@ -66,8 +66,8 @@ steps = {j: jobs[j].get("steps", []) for j in jobs}
 check(w.get("permissions") == {}, "top-level permissions: {}")
 check(set(on) == {"push", "pull_request"}, "triggers: push and pull_request only")
 check(on.get("push") == {"tags": ["v*"]}, "push: tags v* only, no branch")
-check(on.get("pull_request") == {"paths": [".github/workflows/release.yml", "image/**", "scripts/release/**"]},
-      "pull_request: only for the workflow, image/ and scripts/release/")
+check(on.get("pull_request") == {"paths": [".github/workflows/release.yml", "image/**", "scripts/release/**", "web/**"]},
+      "pull_request: only for the workflow, image/, scripts/release/ and web/")
 check("pull_request_target" not in raw and "workflow_run" not in raw, "no pull_request_target or workflow_run")
 check(set(jobs) == {"preflight", "binaries", "formulas", "pages", "image", "image-dry-run", "publish"},
       "jobs: preflight, binaries, formulas, pages, image, image-dry-run, publish")
@@ -113,7 +113,7 @@ check(not pinned_here("binaries", "example/action@" + OTHER_SHA), "pin rule: an 
 # to the letter, is the only one accepted, and setup-go must have it. Go's tools are in one job only.
 # The same for setup-node and its `package-manager-cache: false`.
 check(not any("cache" in str(k).lower() and not (k in ("cache", "package-manager-cache") and v is False) for _, k, v in walk(w)),
-      "no cache settings anywhere but cache: false (keys named *cache*)")
+      "no cache settings anywhere but cache: false and package-manager-cache: false (keys named *cache*)")
 check(not re.search(r"actions/cache|\bcache\s*:", re.sub(r"(?m)^ +(package-manager-)?cache: false$", "", raw), re.I),
       "no actions/cache and no cache: input but the line cache: false anywhere in the text (docs/RELEASING.md: no cache is used)")
 setup_go = [(j, s) for j in steps for s in steps[j] if "setup-go" in str(s.get("uses", "")).lower()]
@@ -410,7 +410,7 @@ mutant 'a plain actions/cache step' 's|^      - uses: dtolnay/rust-toolchain@d91
 mutant 'an actions/cache/restore step' 's|^      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31.*|      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0|'
 mutant 'an actions/cache/save step' 's|^      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31.*|      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0|'
 mutant 'actions/cache named in a comment' 's|^      - run: scripts/release/build-image.sh .* --dev$|& # actions/cache|'
-keys='no cache settings anywhere but cache: false (keys named *cache*)'
+keys='no cache settings anywhere but cache: false and package-manager-cache: false (keys named *cache*)'
 text='no actions/cache and no cache: input but the line cache: false anywhere in the text (docs/RELEASING.md: no cache is used)'
 off='^          cache: false$'
 mutant 'setup-go with cache: true' "s|$off|          cache: true|" '' "$keys"
@@ -756,7 +756,7 @@ img() {
 ran() { [ -e "$l/args" ]; }
 removed() { [ -s "$l/keys" ] && [ ! -e "$(cat "$l/keys")" ]; }
 img pass 'release' '' RELEASE_SIGNING_KEY="$sk" RELEASE_PCR_KEY="$pk" --
-ok 'build-image: release: image/build.sh got only --torngatd, --formulas and --keys (no --dev, no --zfs)' \
+ok 'build-image: release: image/build.sh got only --torngatd, --formulas, --pages and --keys (no --dev, no --zfs)' \
   test "$(cat "$l/args")" = "--torngatd
 /x/torngatd
 --formulas
@@ -1052,10 +1052,10 @@ ok 'pages: one file, and its digest as the output' \
   test "$(ls -A "$t/out") $(cat "$l/output")" = "torngat-pages.tar files=torngat-pages.tar=$(sum "$t/out/torngat-pages.tar")"
 ok 'pages: the files of both sites and their licences, nothing else' \
   test "$(tar -tf "$t/out/torngat-pages.tar" | grep -v '/$' | xargs)" = \
-  'application/assets/a-AAAAAAAA.js application/index.html licences/application.md licences/sign-in.md sign-in/assets/a-AAAAAAAA.js sign-in/sign-in.html sites.json'
+  'application/assets/a-AAAAAAAA.js application/index.html licences/application.md licences/sign-in.md sign-in/assets/a-AAAAAAAA.js sign-in/sign-in.html'
 first=$(cat "$l/output")
 touch -d '2001-02-03' "$tmp/built"/*/*.html
-chmod g+w "$tmp/built/sites.json"
+chmod g+w "$tmp/built/sign-in/sign-in.html"
 pbuild pass 'the same files, another day and with other modes' ''
 ok 'pages: the same bytes' test "$(cat "$l/output")" = "$first"
 pbuild fail 'another Node than .nvmrc names' 'this is Node v24.18.0, not the v24.19.0' v24.18.0

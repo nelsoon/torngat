@@ -199,7 +199,8 @@ are and until when. People do not sign in with their identity provider there yet
    ss -Hltn 'sport = :443'
    ```
 
-5. Open the address in `SIGN_IN` in a browser: a page with the title "Sign in" and two buttons. Then make an
+5. Open the address in `SIGN_IN` in a browser: a page with the title "Sign in" and the buttons "Use the emergency
+   account" and "I have a code". Then make an
    [emergency account](organizations.md#its-emergency-account) for a first organization: its code, its passkey and its sign-in go
    through every part of this.
 
@@ -224,10 +225,14 @@ Good to know:
   passes connections on (layer 4) works, with a check that connects to port 8446; all browsers then count as one address too, so
   one that is refused ten times in a minute holds back the others.
 - **When another controller takes the lead**, at an update or after a failure, a page that is open goes on: the browser's next request
-  goes to the new one, and the session is still there. A sign-in under way asks for one more touch of the passkey.
+  goes to the new one, and the session is still there. A sign-in under way asks for one more touch of the passkey. The making of a
+  passkey begins again, and the code still works.
+- **For some seconds no controller leads**, and what somebody presses then ends with "The platform cannot be reached": try again.
 - **When the machine of a controller is switched off**, a browser meets an address that does not answer. Chrome goes on to the next
   after a third of a second, Firefox once waits for half a minute, then no more. With two such addresses Chrome waits for more than two
   minutes: take an address out of the DNS when its machine stays off, or use such a balancer, which avoids all of it.
+  These waits are for a page that loads. What a page itself asks of the API is given up after 15 seconds, with "The platform cannot be
+  reached": try again.
 - **While you update the controllers one by one**, a browser can get a page from one and ask another, of the other version, for its
   parts. It then shows "Loading. If this text stays, load the page again.", which helps at once or when the update is over.
 - For port 443, a controller needs a second address, as the pages take 443 of the first. Give the program that address and the

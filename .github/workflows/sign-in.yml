@@ -3,18 +3,19 @@ name: sign-in
 # security key (scripts/sign-in-check.sh). For a change to what they agree on. Not a required check, for the
 # reason that web.yml gives.
 on:
+  # Weekly, on main: what else these programs are made of changes too.
+  schedule:
+    - cron: "17 5 * * 1"
   workflow_dispatch:
   pull_request:
     paths:
       - web/**
       - crates/accounts/**
-      - crates/apiserver/src/auth/**
-      - crates/apiserver/src/emergency_account.rs
-      - crates/apiserver/src/web.rs
-      - crates/torngatd/src/web.rs
-      - crates/torngatd/src/web/**
-      - crates/torngatd/src/sites.rs
-      - crates/torngatd/src/tenant/browsers.rs
+      - crates/apiserver/**
+      - crates/cli/**
+      - crates/controller/src/tls.rs
+      - crates/torngatd/**
+      - Cargo.lock
       - scripts/sign-in-check.sh
       - .github/workflows/sign-in.yml
   push:
@@ -22,13 +23,11 @@ on:
     paths:
       - web/**
       - crates/accounts/**
-      - crates/apiserver/src/auth/**
-      - crates/apiserver/src/emergency_account.rs
-      - crates/apiserver/src/web.rs
-      - crates/torngatd/src/web.rs
-      - crates/torngatd/src/web/**
-      - crates/torngatd/src/sites.rs
-      - crates/torngatd/src/tenant/browsers.rs
+      - crates/apiserver/**
+      - crates/cli/**
+      - crates/controller/src/tls.rs
+      - crates/torngatd/**
+      - Cargo.lock
       - scripts/sign-in-check.sh
       - .github/workflows/sign-in.yml
 permissions:

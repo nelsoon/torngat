@@ -336,6 +336,8 @@ mkdir "$tmp/repart"
 cat >"$tmp/repart/systemd-repart" <<'EOF'
 #!/usr/bin/env bash
 for a; do case $a in --copy-source=*) cd "${a#*=}" && find . -type f >"$STUB_LIST" ;; esac; done
+find . -printf '%y %m %P\n' >"$STUB_LIST.modes"
+cp usr/share/torngat/web/sites.json "$STUB_LIST.sites" 2>/dev/null || true
 EOF
 chmod +x "$tmp/repart/systemd-repart"
 printf 'void _start(void) { for (;;) {} }\n' >"$tmp/start.c"
@@ -372,7 +374,7 @@ pages_with() { # NAME CONTENT-COMMAND: $tmp/pages.tar with what the command chan
   local at=$tmp/pages
   rm -rf "$at" "$tmp/pages.tar"
   mkdir -p "$at"/{licences,{sign-in,application}/assets}
-  touch "$at"/{sites.json,licences/{sign-in,application}.md,sign-in/sign-in.html,application/index.html}
+  touch "$at"/{licences/{sign-in,application}.md,sign-in/sign-in.html,application/index.html}
   touch "$at"/{sign-in,application}/assets/main-abcd_-12.js
   (cd "$at" && eval "$1")
   tar -C "$at" -cf "$tmp/pages.tar" .
@@ -385,19 +387,27 @@ ok 'extension, no pages: none in it' test -z "$(web_files)"
 pages_with :
 with_pages pass 'the pages: built' ''
 ok 'extension, the pages: they and their licences' test "$(web_files)" = "$good_pages"
+ok "extension, the pages: the repository's list and headers" cmp -s web/sites.json "$list.sites"
+# As in a release, whose build hides what it makes from everybody else (build-image.sh).
+umask 077
+with_pages pass 'made under umask 077: built' ''
+umask 022
+ok 'extension, made under umask 077: folders 755, the two programs 755, every other file 644' \
+  test "$(grep -vE '^(d 755 |f 644 |l )' "$list.modes" | LC_ALL=C sort | xargs)" = 'f 755 usr/bin/torngat-formulas f 755 usr/bin/torngatd'
 while IFS='|' read -r label change; do
   pages_with "$change"
   with_pages fail "pages with $label: refused" 'no part of the pages'
   ok "extension, pages with $label: nothing built" test ! -e "$list"
 done <<'EOF'
 another file|touch more
+a list and headers of its own|touch sites.json
 a page more|touch application/sign-in.html
 a file of another type|touch sign-in/assets/main-abcd_-12.html
 an asset without a hash|touch sign-in/assets/main.js
 a link|ln -s /etc/passwd sign-in/assets/more-abcd_-12.js
 a hidden file|touch application/.vite
 EOF
-for gone in sites.json sign-in/sign-in.html application/index.html licences/sign-in.md licences/application.md; do
+for gone in sign-in/sign-in.html application/index.html licences/sign-in.md licences/application.md; do
   pages_with "rm $gone"
   with_pages fail "pages without $gone: refused" "has no $gone"
 done

@@ -4,8 +4,8 @@
 #
 #   scripts/release/build-pages.sh OUT
 #
-# OUT/torngat-pages.tar, and nothing else in OUT: sites.json, the two sites, and the licences of what is
-# in them. Built with exactly the Node of web/.nvmrc and the pnpm whose hash web/package.json has, from the
+# OUT/torngat-pages.tar, and nothing else in OUT: the two sites, and the licences of what is in them. Not
+# sites.json, their headers: image/sysext/build.sh takes the repository's. Built with exactly the Node of web/.nvmrc and the pnpm whose hash web/package.json has, from the
 # packages that web/pnpm-lock.yaml names by their hashes: those alone are fetched, and none runs a script
 # of its own at the install. Who builds the same commit so gets the same bytes, and the digest that is printed.
 set -euo pipefail
@@ -29,5 +29,5 @@ for site in sign-in application; do
   rmdir "dist/$site/.vite"
 done
 tar -C dist --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=u=rwX,go=rX --format=ustar \
-  -cf "$out/torngat-pages.tar" application licences sign-in sites.json
+  -cf "$out/torngat-pages.tar" application licences sign-in
 give_files pages "$out"

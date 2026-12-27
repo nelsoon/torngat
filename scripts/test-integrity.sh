@@ -512,6 +512,9 @@ js_runs() { # REF OUT
     web/vite.config.*) js_scan "$1" "$f" test | sed "s|^|config $f: |" ;;
     web/vitest.config.* | web/vitest.workspace.* | web/playwright.config.*)
       js_scan "$1" "$f" all | sed "s|^|config $f: |" ;;
+    # Of tests of their own (web/real/), which run by that file's name alone: a new one changes no other.
+    web/*/playwright.config.*)
+      ! git cat-file -e "$base:$f" 2>/dev/null || js_scan "$1" "$f" all | sed "s|^|config $f: |" ;;
     web/package.json) git show "$1:$f" \
       | jq -r '.scripts // {} | to_entries[] | select(.key | contains("test")) | "script \(.key): \(.value)"' ;;
     scripts/web-check.sh) git show "$1:$f" | sed -nE 's/^[[:space:]]+//; /^(#|$)/!s/^/check /p' ;;

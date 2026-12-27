@@ -552,12 +552,12 @@ of its reads, lists, creates and changes:
 
 ## Sessions for a web interface
 
-- The API can keep a person signed in in a browser, with a cookie, for the web interface to come. **Nothing changes until you
-  write the names of the web interface in `/etc/torngat/names`** ([Browsers](install.md#browsers)), and there are no pages yet.
+- The API can keep a person signed in in a browser, with a cookie, for the web interface. **Nothing changes until you
+  write the names of the web interface in `/etc/torngat/names`** ([Browsers](install.md#browsers)).
 - Browsers get a listener of their own, on port 8446 (`--api-browsers`), with a certificate of yours, on the controller that leads
   alone. Port 8443 takes no cookie and nothing from a web page.
-- A controller has one program more, the web program (`torngat-web.service`, as the user `torngat-web`), which will give out the
-  pages on port 443. It stays inactive until there are pages and the names are written. Its user comes with the host image of this
+- A controller has one program more, the web program (`torngat-web.service`, as the user `torngat-web`), which gives out the
+  pages on port 443. It stays inactive until the names are written. Its user comes with the host image of this
   release: with an older one it cannot start (`217/USER`), and nothing else is affected.
 - `--web-origin` and `--sign-in-origin` are gone (breaking, if you set them): take them out of your drop-in of
   `torngat-controller-tenant.service`, or it does not start, and write the names in the file.

@@ -266,7 +266,7 @@ The owner does this; the workflow is `.github/workflows/release.yml`, its logic 
 The host image is built and signed but not attached (`ATTACH_HOST_IMAGE: "no"` in the workflow):
 it has no way to log in yet (no password, autologin or SSH key) until first-boot setup exists.
 
-A pull request that changes the workflow, `image/` or `scripts/release/` runs the same checks and
+A pull request that changes the workflow, `image/`, `scripts/release/` or `web/` runs the same checks and
 builds as a dry run, with throwaway `--dev` keys, without the environment or the keys, and
 publishes nothing.
 

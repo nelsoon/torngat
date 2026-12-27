@@ -47,17 +47,19 @@ install -D -m 0755 "$formulas" "$tree/usr/bin/torngat-formulas"
 mkdir -p "$tree/usr/share/doc/torngat-formulas"
 (cd "$here/../../formulas/vendor" && find . -type f \( -name LICENSE -o -name NOTICE -o -name PATENTS \) \
   -exec cp --parents -t "$tree/usr/share/doc/torngat-formulas" {} +)
-# The pages: the files that torngatd web reads (crates/torngatd/src/web/files.rs) and no other.
+# The pages: the files that torngatd web reads (crates/torngatd/src/web/files.rs) and no other. Which there
+# are and the headers they get, the policy too, come from the repository and not from who built them.
 if [ -n "$pages" ]; then
   web=$tree/usr/share/torngat/web
   mkdir -p "$web"
   tar -C "$web" --no-same-owner --no-same-permissions -xf "$pages"
   other=$(cd "$web" && find . -mindepth 1 ! -type d ! \( -type f -regextype posix-extended -regex \
-    '\./(sites\.json|licences/(sign-in|application)\.md|sign-in/sign-in\.html|application/index\.html|(sign-in|application)/assets/[A-Za-z0-9_.-]+-[A-Za-z0-9_-]{8}\.(js|css|svg|png|woff2))' \))
+    '\./(licences/(sign-in|application)\.md|sign-in/sign-in\.html|application/index\.html|(sign-in|application)/assets/[A-Za-z0-9_.-]+-[A-Za-z0-9_-]{8}\.(js|css|svg|png|woff2))' \))
   [ -z "$other" ] || { echo "sysext/build.sh: $pages has files that are no part of the pages: $other" >&2; exit 1; }
-  for f in sites.json {licences/sign-in,licences/application}.md sign-in/sign-in.html application/index.html; do
+  for f in {licences/sign-in,licences/application}.md sign-in/sign-in.html application/index.html; do
     [ -f "$web/$f" ] || { echo "sysext/build.sh: $pages has no $f" >&2; exit 1; }
   done
+  cp "$here/../../web/sites.json" "$web/"
   mkdir -p "$tree/usr/share/doc"
   mv "$web/licences" "$tree/usr/share/doc/torngat-pages"
 else
@@ -74,6 +76,10 @@ SYSEXT_ID=torngat-platform
 SYSEXT_VERSION_ID=$version
 EXTENSION_RELOAD_MANAGER=1
 EOR
+
+# Modes that do not depend on the umask here (a release is built under 077) nor on the checkout's: /usr of a
+# node gets them, and the programs that read these files are not root.
+chmod -R u=rwX,go=rX "$tree"
 
 # The agent's AppArmor profiles parse and compile as the node's loader compiles them (#144 step 1,
 # S1-9b, owner's decision Q145 a): an extension whose profiles would not load is not built.
