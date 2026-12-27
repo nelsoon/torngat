@@ -382,7 +382,11 @@ impl BackupOperations for Client {
                 return Err(lost());
             };
             let mut assembly = match backup_first(first).map_err(|_| lost())? {
-                BackupFirst::Done(made) => return made,
+                BackupFirst::Done(made) => {
+                    // To the answer's end, as `Client::rows`.
+                    let _ = parts.message().await;
+                    return made;
+                }
                 BackupFirst::Follows(a) => a,
             };
             while let Some(part) = next(parts.message().await)? {

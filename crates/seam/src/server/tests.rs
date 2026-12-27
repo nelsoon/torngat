@@ -1322,9 +1322,10 @@ async fn burst(s: &Served, dir: &str, n: usize) {
     }
 }
 
-/// H4: an answer the client does not read keeps its place until it is sent: with every full
-/// reading left unread (each more than HTTP/2 holds unread), one more is refused; once they are
-/// dropped, one is served.
+/// H4: an answer the client does not read keeps its place while HTTP/2 has not taken all of it:
+/// with every full reading left unread (each more than HTTP/2 holds unread), one more is refused;
+/// once they are dropped, one is served. A connection that is cut gives the places of its unread
+/// answers back.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_not_read_keeps_its_place() {
     let s = serve(With::default()).await;
@@ -1347,7 +1348,63 @@ async fn an_answer_not_read_keeps_its_place() {
     assert_eq!(status.code(), tonic::Code::ResourceExhausted, "{status:?}");
     drop(unread);
     eventually(async || read().await.is_ok()).await;
+
+    eventually(async || s.readings.available_permits() == FULL_READINGS).await;
+    let _unread = read().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(s.readings.available_permits(), FULL_READINGS - 1);
+    cut_all(&s.conns);
+    eventually(async || s.readings.available_permits() == FULL_READINGS).await;
     s.stop().await;
+}
+
+/// The frames of an answer, given one by one.
+struct Frames(std::collections::VecDeque<http_body::Frame<Bytes>>);
+
+impl http_body::Body for Frames {
+    type Data = Bytes;
+    type Error = Status;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Bytes>, Status>>> {
+        Poll::Ready(self.0.pop_front().map(Ok))
+    }
+}
+
+/// An answer's place is held while its data is given, and is free once its trailers are: before they
+/// can reach the client (fails first: it was held until the answer was dropped, after that). One that
+/// is dropped before its end gives it back too.
+#[tokio::test]
+async fn an_answer_s_place_is_free_before_its_end_is_sent() {
+    let places = Arc::new(Semaphore::new(1));
+    let answer = || {
+        let data = http_body::Frame::data(Bytes::from_static(b"x"));
+        let trailers = http_body::Frame::trailers(http::HeaderMap::new());
+        let held = place(&places, "calls").unwrap();
+        Held {
+            body: tonic::body::Body::new(Frames([data, trailers].into())),
+            place: holding((), held).extensions_mut().remove(),
+        }
+    };
+    let next = async |held: &mut Held| {
+        let frame =
+            std::future::poll_fn(|cx| http_body::Body::poll_frame(Pin::new(&mut *held), cx));
+        frame.await.unwrap().unwrap()
+    };
+    let mut held = answer();
+    assert!(next(&mut held).await.is_data());
+    assert_eq!(places.available_permits(), 0);
+    assert!(next(&mut held).await.is_trailers());
+    assert_eq!(places.available_permits(), 1);
+    drop(held);
+
+    let mut held = answer();
+    assert!(next(&mut held).await.is_data());
+    assert_eq!(places.available_permits(), 0);
+    drop(held);
+    assert_eq!(places.available_permits(), 1);
 }
 
 fn subscribed(m: Result<Option<v1::WatchMessage>, Status>) -> bool {
@@ -1514,6 +1571,33 @@ async fn a_client_s_write_holds_its_place_until_it_ends() {
     );
     eventually(async || s.store.get(&key("compute/held")).await.unwrap().is_some()).await;
     eventually(async || c.free_calls() == CALLS_IN_FLIGHT).await;
+    s.stop().await;
+}
+
+/// The seam's client queues where its server would refuse: a call that waited for a place finds one,
+/// also when many end together and as many wait. Full readings and calls in flight, each at many
+/// times or twice its bound. It passes on the code before too, unless the server gives its places
+/// back late (30 ms): the guard is `an_answer_s_place_is_free_before_its_end_is_sent`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_call_that_waited_for_a_place_is_not_refused() {
+    let s = serve(With::default()).await;
+    let c = Seam::connected(s.client().await);
+    let readings = (0..10 * FULL_READINGS).map(|_| {
+        let c = c.clone();
+        tokio::spawn(async move { c.read_prefixes(&[prefix("compute")]).await.map(drop) })
+    });
+    let gets = (0..2 * CALLS_IN_FLIGHT).map(|_| {
+        let c = c.clone();
+        tokio::spawn(async move { c.get(&key("compute/a")).await.map(drop) })
+    });
+    let (readings, gets): (Vec<_>, Vec<_>) = (readings.collect(), gets.collect());
+    for (what, asked) in [("full readings", readings), ("calls", gets)] {
+        let mut refused = 0;
+        for a in asked {
+            refused += usize::from(a.await.unwrap().is_err());
+        }
+        assert_eq!(refused, 0, "{what} refused");
+    }
     s.stop().await;
 }
 

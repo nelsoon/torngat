@@ -1,12 +1,15 @@
 //! What one caller can make the seam's server hold (#144 S2-5b, spec H4), in one place: the server
 //! refuses a call over a bound at once (`RESOURCE_EXHAUSTED`), never queues it; the client holds
-//! the same numbers and queues on its side, so that a write of a client of this version is not
-//! refused while the server's places and the client's are given back together. They are not
-//! always: a read its caller cancels gives the client's place back before the server has seen
-//! the reset; a call the server's [`CALL_WITHIN`] cuts gives the client's place back while the
-//! server's task still holds its own until the call ends; and the calls of a connection that was
-//! cut run on, among [`RUNNING`], while the client sends on a new one. A call sent then can be
-//! refused (`Unavailable` to its caller).
+//! the same numbers and queues on its side, so that a call or a full reading of a client of this
+//! version is not refused: the server gives an answer's place back before the client can see the
+//! answer's end, and the client gives its own back at that end. Three cases are left for them: a
+//! read its caller cancels gives the client's place back before the server has seen the reset; a
+//! call the server's [`CALL_WITHIN`] cuts gives the client's place back while the server's task
+//! still holds its own until the call ends; and the calls of a connection that was cut run on,
+//! among [`RUNNING`], while the client sends on a new one. One sent then can be refused
+//! (`Unavailable` to its caller). Two more beside them: a backup's place among the calls is not
+//! counted by the client, and a watch's belongs to the server's task, which ends after the client
+//! has dropped its own.
 //!
 //! A starting judgement, not the result of a load run: S2-7 sets the values from its runs, with
 //! the classes of calls and the write rate, which are not here. The constants below without a
@@ -23,8 +26,8 @@ use crate::Caller;
 pub const CONNECTIONS: usize = 2;
 
 /// Calls in flight on one connection, the streams below aside (`ReadSet` among them, whose answer
-/// is at most `torngat_store::MAX_SET_BYTES` and holds its place until it is sent): a write or an operation holds
-/// its place until it ends, also after its caller went away.
+/// is at most `torngat_store::MAX_SET_BYTES` and holds its place until HTTP/2 has taken its last
+/// chunk): a write or an operation holds its place until it ends, also after its caller went away.
 pub const CALLS_IN_FLIGHT: usize = 1024;
 
 /// Writes and operations running on one socket, every connection together, also those of a
