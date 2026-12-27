@@ -178,8 +178,8 @@ esac
 ```
 
 `wait` exits with 0 when the operation did what was asked, with 1 when it failed, was cancelled or cannot be read, with 2
-when the command line is wrong, with 3 when the operation was not done in time, and with 130 after Ctrl-C. The operation goes
-on whenever the wait ends.
+when the command line is wrong, with 3 when the operation was not done in time, and with 130 after Ctrl-C. The operation
+does not need the wait: it goes on when that ends early.
 
 - Ask again until `done` is `true`. With an `error` it failed, or was cancelled; without one it did what was asked.
   Until then `message` can say what it waits for.

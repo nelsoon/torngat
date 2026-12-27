@@ -9,7 +9,7 @@ use serde_json::Value;
 use tokio::time::Instant;
 
 use crate::common::{org_and_project, parse, place, print, print_json, project_path, show_list};
-use crate::http::{ApiError, Client};
+use crate::http::{ApiError, Client, settled};
 use crate::members::parse_wait;
 use crate::tenancy::parse_uuid;
 use crate::{Cli, Format, output};
@@ -53,7 +53,7 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &OperationCmd) -> Result<Exi
         OperationCmd::List => show_list(c, cli, &all, &output::OPERATIONS).await?,
         OperationCmd::Get { id } => {
             let op = ask(c, &format!("{all}/{id}")).await;
-            print_json(&op.map_err(why_none)??);
+            print_json(&op.map_err(why_none)?);
         }
         OperationCmd::Wait { id, timeout } => {
             let limit = Duration::from_secs(*timeout);
@@ -125,7 +125,7 @@ async fn until_done(
     loop {
         let now = match ask(c, path).await {
             Ok(op) => {
-                let op = last.insert(op?);
+                let op = last.insert(op);
                 if op["done"] == true {
                     return Ok(true);
                 }
@@ -149,14 +149,12 @@ async fn until_done(
     }
 }
 
-/// The operation at `path`, as the API has it; or that the answer is not one.
-async fn ask(c: &Client, path: &str) -> Result<Result<Value, String>, ApiError> {
+/// The operation at `path`, as the API has it.
+async fn ask(c: &Client, path: &str) -> Result<Value, ApiError> {
     let answer = c.fetch("GET", path, None, ASK_WITHIN).await?;
-    let op = parse(&answer.bytes().await?);
-    Ok(op.and_then(|op| match op["done"].is_boolean() {
-        true => Ok(op),
-        false => Err("the answer is not an operation".into()),
-    }))
+    let op = parse(&answer.bytes().await?).ok();
+    op.filter(|op| op["done"].is_boolean())
+        .ok_or_else(|| settled("the answer is not an operation".into()))
 }
 
 /// Why an operation is not read: of a `404`, also what it can mean, as the API does not say which.

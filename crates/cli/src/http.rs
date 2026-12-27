@@ -119,6 +119,14 @@ pub(crate) fn local(text: String) -> ApiError {
     }
 }
 
+/// [`local`], of what asking again does not change.
+pub(crate) fn settled(text: String) -> ApiError {
+    ApiError {
+        settled: true,
+        ..local(text)
+    }
+}
+
 /// A side of the API: which addresses a request goes to, and the name they must have.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Side {
@@ -693,10 +701,7 @@ impl Client {
             return self.rounds(&method, path, body, within, None).await;
         };
         let token = session.token(self, path, None).await;
-        let token = token.map_err(|why| ApiError {
-            settled: true,
-            ..local(why)
-        })?;
+        let token = token.map_err(settled)?;
         let answer = self.rounds(&method, path, body, within, Some(&token)).await;
         let refused = match answer {
             Err(e) if e.status == 401 => e,
