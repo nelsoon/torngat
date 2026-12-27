@@ -232,10 +232,10 @@ impl Given {
     }
 
     /// `these` as they are answered: the accounts and the other organizations that they name are read
-    /// first, after the role bindings and so not in one view with them. Nothing is decided on it. Those that are too much
-    /// for one read, as only records that this server did not write are, count as ones that cannot
-    /// be read: the rest of the list is still shown. The reads are made in the turn that `self` was
-    /// read in, and all of them by one time.
+    /// first, after the role bindings and so not in one view with them. Nothing is decided on it. Those
+    /// that are too much for one read, as only records that this server did not write are, count as ones
+    /// that cannot be read: the rest of the list is still shown. The reads are made in the turn that
+    /// `self` was read in, and all of them by one time.
     async fn show(
         &mut self,
         st: &AppState,

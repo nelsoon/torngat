@@ -18,7 +18,6 @@ use uuid::Uuid;
 use crate::condition::{Condition, ConditionError, NewCondition};
 use crate::iam::{AccountRef, Identity, Node, NodeKind, present, valid_principal_id};
 use crate::outside::{OutsideError, two_customers};
-use crate::tenancy::SYSTEM_ORGANIZATION;
 use crate::{Etag, Name};
 
 /// Most deny rules of an organization, those on its projects among them.
@@ -49,10 +48,8 @@ pub enum DenyRuleError {
     ServerSet,
     #[error("a principal's organization is another one than the rule's own")]
     OwnOrganization,
-    #[error(
-        "a principal's organization: the platform's own organization, {SYSTEM_ORGANIZATION}, lets nobody of another one in, and none of its people out"
-    )]
-    SystemOrganization,
+    #[error("a principal's organization: {0}")]
+    Outside(OutsideError),
     #[error(
         "a deny rule names a permission or a set, and at most {MAX_DENY_PERMISSIONS} permissions"
     )]
@@ -183,9 +180,9 @@ impl CreateDenyRuleRequest {
                 | DenyPrincipal::ServiceAccounts {} => {}
             }
             if let (Some(own), Some(other)) = (self.node.org(), p.organization())
-                && two_customers(own, other) == Err(OutsideError::System)
+                && let Err(e @ OutsideError::System) = two_customers(own, other)
             {
-                return Err(DenyRuleError::SystemOrganization);
+                return Err(DenyRuleError::Outside(e));
             }
         }
         (self.spec.condition.as_ref()).map_or(Ok(()), NewCondition::validate)?;
@@ -494,7 +491,7 @@ mod tests {
         for mut who in [group, outside] {
             for at in ["/spec/principals/1", "/spec/except/0"] {
                 assert_eq!(check(&with(at, who.clone())), Ok(()));
-                let system = Err(DenyRuleError::SystemOrganization);
+                let system = Err(DenyRuleError::Outside(OutsideError::System));
                 let mut of_system = with(at, who.clone());
                 of_system["node"] = json!({"kind": "organization", "org": "system"});
                 assert_eq!(check(&of_system), system);

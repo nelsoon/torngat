@@ -1907,7 +1907,7 @@
               },
               "organization": {
                 "$ref": "#/components/schemas/Name",
-                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. Refused in a request: not supported yet."
+                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. In a request, both must have agreed that its people may come (`outsideOrganizations`)."
               },
               "organization_uid": {
                 "description": "Set by the server, and refused in a request: that organization's uid. There exactly when `organization` is.",
@@ -1944,7 +1944,7 @@
               },
               "organization": {
                 "$ref": "#/components/schemas/Name",
-                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. Refused in a request: not supported yet."
+                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. In a request, both must have agreed that its people may come (`outsideOrganizations`)."
               },
               "organization_uid": {
                 "description": "Set by the server, and refused in a request: that organization's uid. There exactly when `organization` is.",
@@ -1997,7 +1997,7 @@
             "type": "object"
           },
           {
-            "description": "Everybody who comes from another organization: its people and, once they can come, its services. Refused in a request: not supported yet.",
+            "description": "Everybody who comes from another organization: its people and, once they can come, its services. In a request, both must have agreed that its people may come (`outsideOrganizations`).",
             "properties": {
               "kind": {
                 "const": "outside",
@@ -2083,7 +2083,7 @@
               },
               "organization": {
                 "$ref": "#/components/schemas/Name",
-                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. Refused in a request: not supported yet."
+                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. In a request, both must have agreed that its people may come (`outsideOrganizations`)."
               },
               "organization_uid": {
                 "description": "Set by the server, and refused in a request: that organization's uid. There exactly when `organization` is.",
@@ -2121,7 +2121,7 @@
               },
               "organization": {
                 "$ref": "#/components/schemas/Name",
-                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. Refused in a request: not supported yet."
+                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. In a request, both must have agreed that its people may come (`outsideOrganizations`)."
               },
               "organization_uid": {
                 "description": "Set by the server, and refused in a request: that organization's uid. There exactly when `organization` is.",
@@ -2176,7 +2176,7 @@
           },
           {
             "additionalProperties": false,
-            "description": "Everybody who comes from another organization: its people and, once they can come, its services. Refused in a request: not supported yet.",
+            "description": "Everybody who comes from another organization: its people and, once they can come, its services. In a request, both must have agreed that its people may come (`outsideOrganizations`).",
             "properties": {
               "kind": {
                 "const": "outside",
@@ -4355,7 +4355,7 @@
           },
           "organization": {
             "$ref": "#/components/schemas/Name",
-            "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. Refused in a request: not supported yet."
+            "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. In a request, both must have agreed that its people may come (`outsideOrganizations`)."
           },
           "organization_uid": {
             "description": "Set by the server, and refused in a request: that organization's uid. There exactly when `organization` is.",
@@ -8652,7 +8652,7 @@
               },
               "organization": {
                 "$ref": "#/components/schemas/Name",
-                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. Refused in a request: not supported yet."
+                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. In a request, both must have agreed that its people may come (`outsideOrganizations`)."
               },
               "organization_uid": {
                 "description": "Set by the server, and refused in a request: that organization's uid. There exactly when `organization` is.",
@@ -8689,7 +8689,7 @@
               },
               "organization": {
                 "$ref": "#/components/schemas/Name",
-                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. Refused in a request: not supported yet."
+                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. In a request, both must have agreed that its people may come (`outsideOrganizations`)."
               },
               "organization_uid": {
                 "description": "Set by the server, and refused in a request: that organization's uid. There exactly when `organization` is.",
@@ -8764,7 +8764,7 @@
               },
               "organization": {
                 "$ref": "#/components/schemas/Name",
-                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. Refused in a request: not supported yet."
+                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. In a request, both must have agreed that its people may come (`outsideOrganizations`)."
               },
               "organization_uid": {
                 "description": "Set by the server, and refused in a request: that organization's uid. There exactly when `organization` is.",
@@ -8802,7 +8802,7 @@
               },
               "organization": {
                 "$ref": "#/components/schemas/Name",
-                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. Refused in a request: not supported yet."
+                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. In a request, both must have agreed that its people may come (`outsideOrganizations`)."
               },
               "organization_uid": {
                 "description": "Set by the server, and refused in a request: that organization's uid. There exactly when `organization` is.",

@@ -190,8 +190,10 @@ pub(crate) async fn agreed_with(
             keys.push(state_key(&of(home))?);
             keys.extend(both(at, home)?);
             for name in providers {
-                let of = ["orgs", home.as_str(), "providers", name.as_str()];
-                keys.push(store_key("iam", &of)?);
+                keys.push(store_key(
+                    "iam",
+                    &["orgs", home.as_str(), "providers", name.as_str()],
+                )?);
             }
             taken += 1;
         }

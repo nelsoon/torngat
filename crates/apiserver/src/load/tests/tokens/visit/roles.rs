@@ -2,6 +2,7 @@
 
 use torngat_api::deny::{MAX_DENY_EXCEPTIONS, MAX_DENY_PRINCIPALS};
 
+use super::super::super::conditions::saved::knows_tags;
 use super::*;
 
 const ON_ORG: &str = "/v1/orgs/partner/roleBindings";
@@ -46,6 +47,17 @@ impl SignedIn {
             kept(&["orgs", "partner", "denyrules"]),
         ];
         self.e.store.read_prefixes(&all).await.unwrap().0.len()
+    }
+
+    /// Makes `org`, with a provider, whose people may come too: what it says of `partner`.
+    async fn agrees_too(&self, org: &str) -> String {
+        testing::write_project(&self.e.store, org, "web").await;
+        self.provider_at(org).await;
+        let theirs = format!("/v1/orgs/{org}/outsideOrganizations/partner");
+        let ours = format!("/v1/orgs/partner/outsideOrganizations/{org}");
+        self.e.done("PUT", &theirs, says(false, true)).await;
+        self.e.done("PUT", &ours, says(true, false)).await;
+        theirs
     }
 
     /// The administrator's request about somebody of `acme` is refused before anything is stored: the
@@ -186,8 +198,8 @@ async fn who_is_named_of_another_organization_must_be_let_in() {
     assert!(why.ends_with("has a record that cannot be read"), "{why}");
 
     for (org, why) in [
-        ("partner", "another organization"),
-        ("system", "system, let"),
+        ("partner", "not its own"),
+        ("system", "the platform's own organization"),
     ] {
         let who = who_of(org, "user", "idp", "ann");
         let told = s.not_named(ON_SITE, role("viewer", who)).await.1;
@@ -293,12 +305,7 @@ async fn a_list_says_of_many_organizations_whether_a_role_counts() {
     let mut want = Vec::new();
     for i in 0..9 {
         let org = format!("o{i}");
-        testing::write_project(&s.e.store, &org, "web").await;
-        s.provider_at(&org).await;
-        let theirs = format!("/v1/orgs/{org}/outsideOrganizations/partner");
-        let ours = format!("/v1/orgs/partner/outsideOrganizations/{org}");
-        s.e.done("PUT", &theirs, says(false, true)).await;
-        s.e.done("PUT", &ours, says(true, false)).await;
+        let theirs = s.agrees_too(&org).await;
         let who = who_of(&org, "user", "idp", "ann");
         s.e.done("POST", ON_SITE, role("viewer", who)).await;
         if i % 3 == 1 {
@@ -403,25 +410,17 @@ async fn a_rule_is_made_about_people_of_another_organization() {
 
 /// The writes with the most conditions that name people of others are taken from a guest, whose request
 /// has two more: a rule on a project about people of eight organizations, and a role binding there of a
-/// custom role under a condition.
+/// custom role, both under a condition.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_guest_names_people_of_as_many_organizations_as_can_be() {
     let mut s = SignedIn::agreed().await;
-    let _program = s.e.judged_by(|r| {
-        let texts = r["formulas"].as_array().unwrap().iter();
-        Some(texts.map(|_| json!({"value": true})).collect())
-    });
+    let _program = s.e.judged_by(knows_tags);
     s.app = customers(&s.e.st, &s.keys);
     s.grant_guest(&partner(), "admin", "ann").await;
     let mut named = Vec::new();
     for i in 0..MAX_DENY_PRINCIPALS + MAX_DENY_EXCEPTIONS {
         let org = format!("o{i}");
-        testing::write_project(&s.e.store, &org, "web").await;
-        s.provider_at(&org).await;
-        let theirs = format!("/v1/orgs/{org}/outsideOrganizations/partner");
-        let ours = format!("/v1/orgs/partner/outsideOrganizations/{org}");
-        s.e.done("PUT", &theirs, says(false, true)).await;
-        s.e.done("PUT", &ours, says(true, false)).await;
+        s.agrees_too(&org).await;
         named.push(who_of(&org, "group", "idp", "ops"));
     }
     let visit = s.visits(&s.signed("ann").await).await;
@@ -430,21 +429,23 @@ async fn a_guest_names_people_of_as_many_organizations_as_can_be() {
         assert_eq!(status, 200, "{uri}: {v}");
         v
     };
+    let env = makes("/v1/orgs/partner/tagKeys", env_key()).await;
+    let condition = json!({"formula": "resource.tags.env == 'prod'"});
     let (about, except) = named.split_at(MAX_DENY_PRINCIPALS);
     let mut wide = rule(json!(about), json!(except));
     wide["node"] = json!({"kind": "project", "org": "partner", "project": "web"});
+    wide["spec"]["condition"] = condition.clone();
     makes(&new_rule("wide"), wide).await;
 
     let own = json!({"title": "t", "permissions": ["network.networks.get"]});
     makes("/v1/orgs/partner/roles?role_id=ops", own).await;
-    let env = makes("/v1/orgs/partner/tagKeys", env_key()).await;
     // Of another organization than the guest's own, whose state key is a condition beside theirs, and of
     // their own, whose state key is there once.
     for mut to in [named[0].clone(), ann()] {
         to["id"] = json!("p");
         let mut body = role("ops", to);
         body["spec"]["role_owner"] = json!("organization");
-        body["spec"]["condition"] = json!({"formula": "resource.tags.env == 'prod'"});
+        body["spec"]["condition"] = condition.clone();
         let made = makes(ON_SITE, body).await;
         let tags = &made["spec"]["condition"]["tags"];
         assert_eq!(tags[0]["key_uid"], env["uid"], "{made}");

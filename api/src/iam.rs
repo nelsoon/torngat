@@ -28,7 +28,6 @@ use uuid::Uuid;
 use crate::condition::{Condition, ConditionError, NewCondition};
 use crate::network::IpRange;
 use crate::outside::{OutsideError, two_customers};
-use crate::tenancy::SYSTEM_ORGANIZATION;
 use crate::{Etag, Name};
 
 /// Longest identifier of a user or a group, in bytes.
@@ -94,14 +93,9 @@ pub enum RoleBindingError {
         "principal.provider_uid, principal.organization_uid, principal.account_uid and role_uid are set by the server"
     )]
     ServerSet,
-    #[error(
-        "principal.organization is another organization than the role's own, whose people are named without it"
-    )]
-    OwnOrganization,
-    #[error(
-        "principal.organization: the platform and its own organization, {SYSTEM_ORGANIZATION}, let nobody of another one in, and none of its people out"
-    )]
-    SystemOrganization,
+    /// The platform itself counts as its own organization.
+    #[error("principal.organization: {0}")]
+    Outside(#[from] OutsideError),
     #[error("role_owner is \"organization\" or \"platform\", or left out for a predefined role")]
     RoleOwner,
     #[error("a role with a role_owner is named as other objects are, without a \".\"")]
@@ -539,11 +533,8 @@ impl CreateRoleBindingRequest {
         let Some(other) = &who.organization else {
             return Ok(());
         };
-        let own = node.org().ok_or(RoleBindingError::SystemOrganization)?;
-        two_customers(own, other).map_err(|e| match e {
-            OutsideError::Itself => RoleBindingError::OwnOrganization,
-            OutsideError::System | OutsideError::Neither => RoleBindingError::SystemOrganization,
-        })
+        let own = node.org().ok_or(OutsideError::System)?;
+        Ok(two_customers(own, other)?)
     }
 
     /// What the kind of node is enough to check. Not public: it does not say whether a service
@@ -1248,12 +1239,12 @@ mod tests {
             let named = json!({"organization": "partner"});
             assert_eq!(ask(json!({})).unwrap(), Ok(()));
             assert_eq!(ask(named.clone()).unwrap(), Ok(()));
-            let system = RoleBindingError::SystemOrganization;
+            let system = RoleBindingError::Outside(OutsideError::System);
             assert_eq!(ask_on("system", named.clone()).unwrap(), Err(system));
             let of_system = json!({"organization": "system"});
             assert_eq!(ask(of_system).unwrap(), Err(system));
             let of_acme = json!({"organization": "acme"});
-            let own = RoleBindingError::OwnOrganization;
+            let own = RoleBindingError::Outside(OutsideError::Itself);
             assert_eq!(ask(of_acme).unwrap(), Err(own));
             let who =
                 json!({"kind": kind, "organization": "partner", "provider": "corp", "id": "u"});
