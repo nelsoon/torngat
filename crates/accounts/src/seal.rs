@@ -30,6 +30,8 @@ pub(crate) enum Purpose {
     Enrol,
     Confirm,
     SignIn,
+    /// A passkey that the account has is to be shown, for another to be enrolled.
+    Prove,
 }
 
 /// What a challenge is for. The answer must be for the same.
@@ -40,6 +42,7 @@ pub(crate) struct Bound {
     pub organization: Uuid,
     pub account: Option<Uuid>,
     pub code: Option<String>,
+    pub changes: Option<u64>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -102,13 +105,30 @@ impl Seal {
         [base64url::encode(body), base64url::encode(tag)].join(".")
     }
 
-    /// Nothing of the text is read before its code held.
     pub fn open(
         &self,
         text: &str,
         bound: &Bound,
         now: OffsetDateTime,
     ) -> Result<(Opened, Value, Option<Passkey>), Refused> {
+        let body = self.read(text, now)?;
+        if body.bound != *bound {
+            return Err(Refused::Challenge);
+        }
+        let opened = Opened {
+            id: body.id,
+            end: body.end,
+        };
+        Ok((opened, body.state, body.pending))
+    }
+
+    /// What it is for, if it was given by this program and is not over.
+    pub fn bound(&self, text: &str, now: OffsetDateTime) -> Result<Bound, Refused> {
+        self.read(text, now).map(|body| body.bound)
+    }
+
+    /// Nothing of the text is read before its code held.
+    fn read(&self, text: &str, now: OffsetDateTime) -> Result<Body, Refused> {
         if text.len() > MAX_BYTES {
             return Err(Refused::Malformed);
         }
@@ -120,14 +140,7 @@ impl Seal {
         if body.end <= now.unix_timestamp() {
             return Err(Refused::AskAgain);
         }
-        if body.bound != *bound {
-            return Err(Refused::Challenge);
-        }
-        let opened = Opened {
-            id: body.id,
-            end: body.end,
-        };
-        Ok((opened, body.state, body.pending))
+        Ok(body)
     }
 
     /// Marks a challenge as used. Last of all checks: of two answers to one challenge, one passes.

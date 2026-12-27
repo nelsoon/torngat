@@ -1,6 +1,7 @@
 //! The sign-in of the emergency account (`crate::auth::emergency`) and its session.
 
 mod enrolment;
+mod passkeys;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -12,6 +13,7 @@ use torngat_iam::EMERGENCY_SESSION_LIFE;
 use torngat_pki::SessionToken;
 use torngat_store::Transaction;
 
+use super::super::grants::parsed;
 use super::exchange::{COUNT_KEY, endless};
 use super::session::key_of;
 use super::web::{APP, cooked, from, sent_from, web_app_at};

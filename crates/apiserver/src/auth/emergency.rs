@@ -21,9 +21,9 @@ use axum::extract::{Extension, Path};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use sha2::{Digest, Sha256};
-use torngat_accounts::{Account, Asked, CodeRecord, Passkeys, Refused, SignInAnswer, Use};
+use torngat_accounts::{Account, Asked, CodeRecord, Passkey, Passkeys, Refused, SignInAnswer, Use};
 use torngat_api::Name;
-use torngat_api::emergency::{EmergencyChallenge, EmergencySignInRequest};
+use torngat_api::emergency::{ChallengePurpose, EmergencyChallenge, EmergencySignInRequest};
 use torngat_api::session::WEB_CLIENT;
 use torngat_api::tenancy::StateKey;
 use torngat_iam::{
@@ -38,10 +38,11 @@ use super::bounds::ReadPlace;
 use super::exchange::{NewSession, TRIES, as_it_was, organization, told_once};
 use super::*;
 use crate::answer::Show;
-use crate::crud::{invalid, retry_wait};
-use crate::handlers::{body, now, store_key};
+use crate::crud::{Params, invalid, retry_wait};
+use crate::handlers::{body, now, query, store_key};
 use crate::load::LOAD_WITHIN;
-use crate::tenancy::{Body, read_state, state_key};
+use crate::tenancy::empty::{refuse_frozen, refuse_in_use};
+use crate::tenancy::{Body, read_state, resolved, state_key};
 use crate::tokens::SignIn;
 
 pub(crate) mod enrolment;
@@ -126,13 +127,25 @@ fn bound_to(org: &Name) -> Uuid {
     Uuid::from_slice(half).unwrap_or_default()
 }
 
-/// `POST /v1/orgs/{org}/emergency:challenge`: a challenge for a sign-in there. Nothing is read, and
-/// nothing is kept of it.
+#[derive(Debug, serde::Deserialize)]
+#[cfg_attr(feature = "describe", derive(schemars::JsonSchema))]
+pub struct ChallengeQuery {
+    #[serde(default)]
+    purpose: ChallengePurpose,
+}
+
+/// `POST /v1/orgs/{org}/emergency:challenge`: a challenge for a passkey of the account. Nothing is read,
+/// and nothing is kept of it.
 pub(crate) async fn challenge(
     Extension(by): Extension<Stranger>,
     Path(org): Path<Name>,
+    q: Params<ChallengeQuery>,
 ) -> Result<Show<EmergencyChallenge>, ApiError> {
-    let asked = by.passkeys()?.begin_sign_in(bound_to(&org), now());
+    let (passkeys, org) = (by.passkeys()?, bound_to(&org));
+    let asked = match query(q)?.purpose {
+        ChallengePurpose::SignIn => passkeys.begin_sign_in(org, now()),
+        ChallengePurpose::Enrolment => passkeys.begin_proof(org, now()),
+    };
     to_sign(asked.map_err(|e| not_made(&e))?)
 }
 
@@ -160,6 +173,10 @@ fn to_sign(asked: Asked) -> Result<Show<EmergencyChallenge>, ApiError> {
         sealed: asked.sealed,
         expires_in: expires_in(),
     }))
+}
+
+fn text(bytes: &[u8]) -> String {
+    URL_SAFE_NO_PAD.encode(bytes)
 }
 
 /// The bytes of a part of an answer.
@@ -260,29 +277,63 @@ pub(crate) async fn read(state: &AppState, org: &Name) -> Result<Found, ApiError
     })
 }
 
+/// An answer that held: with a passkey of the account as it was `found`.
+struct Shown {
+    found: Found,
+    /// The account once that is written, and its record.
+    after: Account,
+    used: Use,
+    at: time::OffsetDateTime,
+}
+
+/// The check of an answer: of a sign-in, or of a proof.
+type Check = fn(
+    &Passkeys,
+    Uuid,
+    &str,
+    &SignInAnswer,
+    Uuid,
+    &[Passkey],
+    time::OffsetDateTime,
+) -> Result<Passkey, Refused>;
+
+/// The account after an answer that held: of a sign-in, or of a proof.
+type After = fn(&Account, Passkey, time::OffsetDateTime) -> Result<(Account, Use), Refused>;
+
+/// What must be so of an organization that is there, for a write to its emergency account.
+#[derive(Clone, Copy)]
+enum Needs {
+    Nothing,
+    NotFrozen,
+    Empty,
+}
+
 impl Stranger {
     fn passkeys(&self) -> Result<&Passkeys, ApiError> {
         let web = self.by.web().ok_or(ApiError::Unauthenticated)?;
         Ok(web.passkeys())
     }
 
-    async fn login(
+    /// The answer to a challenge given for `org`, by `check`. Nothing is written but that a counter went
+    /// back.
+    async fn shown(
         &self,
         org: &Name,
         sealed: &str,
         answer: &SignInAnswer,
-    ) -> Result<NewSession, ApiError> {
+        (check, after): (Check, After),
+    ) -> Result<Shown, ApiError> {
         let (bound, passkeys) = (bound_to(org), self.passkeys()?);
         let asked = passkeys.is_asked(bound, sealed, now());
         asked.map_err(|why| self.refused(org, why))?;
-        let mut found = read(&self.state, org).await?;
+        let found = read(&self.state, org).await?;
         let at = now();
         // The same work, and the same refusals, where there is nobody.
         let account = found.account();
         let uid = account.map_or(Uuid::nil(), Account::uid);
         let has = account.and_then(|a| a.passkeys(found.code.as_ref()).ok());
         let has = has.unwrap_or_default();
-        let passkey = match passkeys.finish_sign_in(bound, sealed, answer, uid, &has, at) {
+        let passkey = match check(passkeys, bound, sealed, answer, uid, &has, at) {
             Ok(passkey) => passkey,
             Err(why) => {
                 let refused = self.refused(org, why);
@@ -293,40 +344,89 @@ impl Stranger {
                 return Err(refused);
             }
         };
-        let (Some(owner), Some(account)) = (found.owner(), account) else {
-            return Err(ApiError::Unauthenticated);
-        };
-        let nobody = |_: Refused| ApiError::Unauthenticated;
-        let code = account.opened_by(found.code.as_ref()).map_err(nobody)?;
-        let (after, used) = account.signed_in(passkey, at).map_err(nobody)?;
+        let after = account.and_then(|a| after(a, passkey, at).ok());
+        let (after, used) = after.ok_or(ApiError::Unauthenticated)?;
+        Ok(Shown {
+            found,
+            after,
+            used,
+            at,
+        })
+    }
+
+    async fn login(
+        &self,
+        org: &Name,
+        sealed: &str,
+        answer: &SignInAnswer,
+    ) -> Result<NewSession, ApiError> {
+        let how: (Check, After) = (Passkeys::finish_sign_in, Account::signed_in);
+        let shown = self.shown(org, sealed, answer, how);
+        let Shown {
+            found,
+            after,
+            used,
+            at,
+        } = shown.await?;
+        let owner = found.owner().ok_or(ApiError::Unauthenticated)?;
+        let code = after.opened_by(found.code.as_ref());
+        let code = code.map_err(|_| ApiError::Unauthenticated)?;
         let web = Name::new(WEB_CLIENT).map_err(|e| ApiError::Internal(e.to_string()))?;
-        let made = StoredSession::make_emergency(org, owner, uid, code, web, at);
+        let made = StoredSession::make_emergency(org, owner, after.uid(), code, web, at);
         let (token, session) = made.map_err(|e| ApiError::Internal(e.to_string()))?;
         let value = session.encode()?;
         let value = value.ok_or_else(|| ApiError::Internal("a session is too long".into()))?;
         let mut writes = recording(org, &after, &used)?;
         let key = session_key(org)?;
         writes.push(Operation::Put { key, value });
+        self.write(org, found, writes, None).await?;
+        let id = token.id().id();
+        tracing::warn!(%org, session = id, source = ?self.source,
+            "the emergency account of an organization signed in");
+        let person = session.person().ok_or(ApiError::Unauthenticated)?;
+        told_once(Principal::User(person), org, &token, &session)
+    }
 
+    /// Writes `writes` over what was `found`, in an organization that is as `needs` says, if at all. The
+    /// challenge that led here is used up, so it is tried again while only the organization's state
+    /// differs, which whoever changes what is in the organization writes.
+    async fn write(
+        &self,
+        org: &Name,
+        mut found: Found,
+        writes: Vec<Operation>,
+        needs: Option<Needs>,
+    ) -> Result<(), ApiError> {
         for tried in 0..TRIES {
             if tried > 0 {
-                // Whoever changes what is in the organization writes its state: only that may differ.
                 retry_wait(tried).await;
                 let again = read(&self.state, org).await?;
                 if !again.is_as(&found) {
                     return Err(ask_again());
                 }
+                if let Some(needs) = needs {
+                    self.is_fit(org, &again, needs).await?;
+                }
                 found = again;
             }
             if commit(&self.state, &found.stamps, writes.clone()).await? {
-                let id = token.id().id();
-                tracing::warn!(%org, session = id, source = ?self.source,
-                    "the emergency account of an organization signed in");
-                let person = session.person().ok_or(ApiError::Unauthenticated)?;
-                return told_once(Principal::User(person), org, &token, &session);
+                return Ok(());
             }
         }
         Err(ApiError::SignInBusy)
+    }
+
+    /// Refuses an organization that is not there, or not as `needs` says, as it was `found`.
+    async fn is_fit(&self, org: &Name, found: &Found, needs: Needs) -> Result<(), ApiError> {
+        let of = organization(org);
+        resolved(&of, found.state)?;
+        if matches!(needs, Needs::Empty) {
+            refuse_in_use(&self.state, org).await?;
+        }
+        if !matches!(needs, Needs::Nothing) {
+            refuse_frozen(&self.state, &of).await?;
+        }
+        Ok(())
     }
 
     /// What is told of an answer that did not hold. That its challenge is over says nothing of the account:
@@ -352,6 +452,32 @@ impl Stranger {
         }
         Ok(())
     }
+}
+
+/// `account` as it was `found`, without its passkey `name`: what to write on what conditions, and how many
+/// are left. Its session goes too: it could be of that passkey.
+pub(crate) fn removal(
+    org: &Name,
+    found: &Found,
+    name: &str,
+) -> Result<(Vec<torngat_store::Condition>, Vec<Operation>, usize), ApiError> {
+    let none = || ApiError::NotFound(format!("orgs/{org}/emergency: the passkey"));
+    let account = found.account().ok_or_else(none)?;
+    let (after, used) = account.removed(name, now()).map_err(|why| match why {
+        Refused::Last => ApiError::WouldLockOut(
+            "it is the last passkey of the emergency account, which would open for nobody: enrol \
+             another first"
+                .into(),
+        ),
+        _ => none(),
+    })?;
+    let mut writes = recording(org, &after, &used)?;
+    writes.push(Operation::Delete {
+        key: session_key(org)?,
+    });
+    let read = found.stamps.iter();
+    let as_read = read.map(|s| as_it_was(s.key.clone(), s.revision));
+    Ok((as_read.collect(), writes, after.labels().count()))
 }
 
 /// The writes of the account as it is `after` it was `used`.

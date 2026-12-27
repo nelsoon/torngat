@@ -102,9 +102,9 @@ described! {
     crate::registration: CreateNodeRegistrationRequest, NodeRegistrationInfo;
     crate::scheduling: ResourceClaimSpec, DeviceRequest, Constraint, ResourceClaimStatus,
         Allocation, ResourceClaim;
-    crate::emergency: EmergencyChallenge, EmergencySignInRequest, NewEmergencyCode, EmergencyCode,
+    crate::emergency: ChallengePurpose, EmergencyChallenge, EmergencySignInRequest, NewEmergencyCode, EmergencyCode,
         BeginEmergencyEnrolment, EmergencyEnrolment, EnrolEmergencyPasskey,
-        ConfirmEmergencyEnrolment, EmergencyAccount, EmergencyState, EmergencyPasskey;
+        ConfirmEmergencyEnrolment, RemoveEmergencyPasskey, EmergencyAccount, EmergencyState, EmergencyPasskey;
     crate::session: CreateSessionRequest, SessionInfo, CreateSessionResponse;
     crate::settings: TpmSettings, LevelSettings, LevelHold, BootSettings, NodeStreams,
         StreamsFrom, NodeStreamsSettings, BudgetMode, NodeWritesSettings, NodeWritesChange,

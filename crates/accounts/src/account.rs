@@ -72,7 +72,7 @@ pub struct Account {
     /// [`EnrolmentCode::answer`] of the code it was last enrolled with.
     answer: String,
     passkeys: Vec<Held>,
-    /// How many there ever were, those refused for their counter too.
+    /// How many there ever were, those refused for their counter and the proofs too.
     sign_ins: u64,
     /// How often its passkeys changed.
     changes: u64,
@@ -121,12 +121,18 @@ pub struct Use {
 #[serde(rename_all = "snake_case")]
 pub enum What {
     SignIn,
+    /// A passkey was shown for another one to be enrolled, which may not have come.
+    Proved,
     /// The signature held and the counter had not risen.
     CounterBack,
     /// The account was made, with its first passkey.
     Made,
     /// Every passkey went and one came.
     Recovered,
+    /// One more came, by the account itself.
+    Added,
+    /// One went.
+    Removed,
 }
 
 shows_nothing!(CodeRecord, Account, Found, Use);
@@ -241,6 +247,7 @@ impl CodeRecord {
             organization: self.organization,
             account: self.account,
             code: Some(self.code.clone()),
+            changes: None,
         })
     }
 
@@ -330,7 +337,7 @@ impl Account {
         held.map(|h| (h.label.as_str(), h.enrol_time, h.last_use_time))
     }
 
-    /// How many sign-ins there ever were, those refused for their counter too.
+    /// How many sign-ins there ever were, those refused for their counter and the proofs too.
     pub fn uses(&self) -> u64 {
         self.sign_ins
     }
@@ -362,15 +369,104 @@ impl Account {
 
     /// The account after a sign-in that held, with `passkey` as [`crate::Passkeys::finish_sign_in`] gave it.
     pub fn signed_in(&self, passkey: Passkey, now: OffsetDateTime) -> Result<(Self, Use), Refused> {
+        self.used(passkey, What::SignIn, now)
+    }
+
+    /// The same of a proof ([`crate::Passkeys::finish_proof`]), which is counted among the sign-ins.
+    pub fn proved(&self, passkey: Passkey, now: OffsetDateTime) -> Result<(Self, Use), Refused> {
+        self.used(passkey, What::Proved, now)
+    }
+
+    fn used(
+        &self,
+        passkey: Passkey,
+        what: What,
+        now: OffsetDateTime,
+    ) -> Result<(Self, Use), Refused> {
         let mut after = self.clone();
         let id = passkey.credential_id();
         let mut held = after.passkeys.iter_mut();
         let held = held.find(|h| h.passkey.credential_id() == id);
         let held = held.ok_or(Refused::NotTheAccounts)?;
-        let used = Use::new(self.sign_ins, What::SignIn, &held.label, now);
+        let used = Use::new(self.sign_ins, what, &held.label, now);
         (held.passkey, held.last_use_time) = (passkey, Some(now));
         after.sign_ins = self.sign_ins.saturating_add(1);
         Ok((after, used))
+    }
+
+    /// Who enrols another passkey for the account, for both steps, if it is open. To be told only to
+    /// whoever has just signed in with one it has.
+    pub fn adds(&self, code: Option<&CodeRecord>) -> Result<Enrolling, Refused> {
+        Ok(Enrolling {
+            organization: self.organization,
+            account: self.uid,
+            code: Some(self.opened_by(code)?.to_owned()),
+            changes: Some(self.changes),
+        })
+    }
+
+    pub fn has_room(&self) -> Result<(), Refused> {
+        let room = self.passkeys.len() < MAX_PASSKEYS;
+        room.then_some(()).ok_or(Refused::Full)
+    }
+
+    /// The account with `passkey` too, once that was confirmed ([`crate::Passkeys::confirm`]) for who
+    /// [`Account::adds`] says.
+    pub fn added(
+        &self,
+        passkey: Passkey,
+        label: &str,
+        now: OffsetDateTime,
+    ) -> Result<(Self, Use), Refused> {
+        self.has_room()?;
+        if !is_label(label) {
+            return Err(Refused::Malformed);
+        }
+        for held in &self.passkeys {
+            if held.label == label {
+                return Err(Refused::NameTaken);
+            }
+            if held.passkey.credential_id() == passkey.credential_id() {
+                return Err(Refused::NotAsked);
+            }
+        }
+        let mut passkeys = self.passkeys.clone();
+        passkeys.push(Held {
+            label: label.to_owned(),
+            enrol_time: now,
+            last_use_time: None,
+            passkey,
+        });
+        Ok(self.changed(passkeys, What::Added, label, now))
+    }
+
+    /// The account without its passkey `label`, blocked or not. Never without any. Its session is to end
+    /// in the same write: it could be of that passkey.
+    pub fn removed(&self, label: &str, now: OffsetDateTime) -> Result<(Self, Use), Refused> {
+        let mut passkeys = self.passkeys.clone();
+        passkeys.retain(|h| h.label != label);
+        if passkeys.len() == self.passkeys.len() {
+            return Err(Refused::NotTheAccounts);
+        }
+        if passkeys.is_empty() {
+            return Err(Refused::Last);
+        }
+        Ok(self.changed(passkeys, What::Removed, label, now))
+    }
+
+    fn changed(
+        &self,
+        passkeys: Vec<Held>,
+        what: What,
+        label: &str,
+        now: OffsetDateTime,
+    ) -> (Self, Use) {
+        let after = Self {
+            passkeys,
+            changes: self.changes.saturating_add(1),
+            ..self.clone()
+        };
+        (after, Use::new(self.changes, what, label, now))
     }
 
     /// The account after a sign-in that was refused with [`Refused::CounterBack`]. No passkey goes: it
@@ -415,8 +511,8 @@ impl Use {
     /// looked for.
     pub fn place(&self) -> (&'static str, String) {
         let (of, kept) = match self.what {
-            What::SignIn | What::CounterBack => ("signins", SIGN_INS_KEPT),
-            What::Made | What::Recovered => ("changes", CHANGES_KEPT),
+            What::SignIn | What::Proved | What::CounterBack => ("signins", SIGN_INS_KEPT),
+            What::Made | What::Recovered | What::Added | What::Removed => ("changes", CHANGES_KEPT),
         };
         (of, format!("{:03}", self.number % kept))
     }

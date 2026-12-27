@@ -79,6 +79,12 @@ pub enum Refused {
     Blocked,
     /// Not the newest code of the account, past its end, or used.
     Code,
+    /// The account has as many passkeys as it can.
+    Full,
+    /// Another of its passkeys has that name.
+    NameTaken,
+    /// The passkey is the account's last.
+    Last,
     /// The signature holds and the counter did not rise: the passkey may have been copied.
     CounterBack,
     /// The name or origin of the site cannot be used, or the system gave no random bytes.

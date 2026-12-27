@@ -15,6 +15,7 @@ pub enum Class {
     /// account, and who changes an account makes a disabled one's keys good again. Who adds a platform image, or changes
     /// where images may come from, gets into the instances that customers start from platform
     /// images. Who deletes a deny rule lifts it, and who makes one takes away what others hold.
+    /// Who removes a passkey of the emergency account can leave it only one that is lost.
     /// Who defines, attaches or removes a tag can lift a rule that reads it. That
     /// nobody gives more than they hold does not catch any of these.
     PredefinedOnly,
@@ -51,6 +52,7 @@ impl Permission {
             | Self::PlatformIdentityProvidersDelete
             | Self::IamServiceAccountsUpdate
             | Self::IamServiceAccountKeysCreate
+            | Self::IamEmergencyRemovePasskey
             | Self::PlatformJoinTokensCreate
             | Self::PlatformNodeRegistrationsCreate
             | Self::PlatformTpmSettingsUpdate
@@ -232,6 +234,7 @@ iam.roleBindings.get: Open
 iam.roleBindings.delete: Open
 iam.policy.get: Open
 iam.emergency.get: Open
+iam.emergency.removePasskey: PredefinedOnly
 iam.roles.create: Open
 iam.roles.update: Open
 iam.roles.delete: Open

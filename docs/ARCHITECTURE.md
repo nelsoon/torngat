@@ -1377,7 +1377,9 @@ instance's link cleared (one transaction).
   codes (`:newSetupCode` for an organization with nothing in it, `:recoverEmergencyAccount`;
   `crates/apiserver/src/platform/emergency_codes.rs`), and a code is used at `emergency:beginEnrolment`,
   `:enrol` and `:confirmEnrolment` (`crates/apiserver/src/auth/emergency/enrolment.rs`). These five are
-  the only routes that take a request of nobody known.
+  the only routes that take a request of nobody known. The same three enrol another passkey, up to four, for
+  the account itself, which brings no code but the answer of a passkey that it has. An `admin` removes one at
+  `emergency:removePasskey` (`crates/apiserver/src/emergency_account.rs`), never the last.
 - An organization's identity providers (`api/src/identity.rs`, `crates/apiserver/src/identity_providers.rs`):
   recorded, changed and deleted at `/v1/orgs/{org}/identityProviders`. In the
   keyspace `iam`:

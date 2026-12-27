@@ -269,6 +269,14 @@ pub(crate) enum OrgCmd {
         #[arg(long, value_parser = parse_name, requires = "recover")]
         confirm: Option<Name>,
     },
+    /// Take a passkey away from the emergency account of an organization, and end the account's session. The
+    /// last one stays
+    RemoveEmergencyPasskey {
+        #[arg(value_parser = parse_name)]
+        name: Name,
+        /// The passkey's name, as `org emergency` shows it
+        passkey: String,
+    },
     /// Limits on what may be made in all the projects of an organization
     #[command(subcommand)]
     Constraints(ConstraintsCmd),
@@ -487,6 +495,13 @@ pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), Strin
         OrgCmd::Emergency { name } => {
             let path = format!("/v1/orgs/{name}/emergency");
             print_json(&parse(&c.request("GET", &path, None).await?)?);
+            Ok(())
+        }
+        OrgCmd::RemoveEmergencyPasskey { name, passkey } => {
+            let path = format!("/v1/orgs/{name}/emergency:removePasskey");
+            let body = json!({"name": passkey}).to_string().into_bytes();
+            c.request("POST", &path, Some(body)).await?;
+            println!("The passkey is removed, and the account's session is over.");
             Ok(())
         }
         OrgCmd::EmergencyCode {

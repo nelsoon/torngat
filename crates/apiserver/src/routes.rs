@@ -1834,6 +1834,13 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         emergency_account::get_emergency_account,
     )
     .add(
+        Post,
+        emergency_account::REMOVE,
+        Writes,
+        organization(IamEmergencyRemovePasskey).with_past_a_freeze(&[""]),
+        emergency_account::remove_emergency_passkey,
+    )
+    .add(
         Get,
         IDENTITY_PROVIDERS,
         Reads,
@@ -2574,6 +2581,7 @@ mod tests {
                 || r.path == "/v1/orgs/{org}/constraints"
                 || r.path.starts_with("/v1/orgs/{org}/constraints/custom")
                 || r.path == "/v1/orgs/{org}/emergency"
+                || r.path == "/v1/orgs/{org}/emergency:removePasskey"
                 || r.path == "/v1/orgs/{org}/policy"
                 || r.path == "/v1/orgs/{org}/roleBindings"
                 || r.path == "/v1/orgs/{org}/roleBindings/{binding}"
@@ -2638,7 +2646,7 @@ mod tests {
         let of_the_emergency_account = [
             (Verb::Post, "/v1/orgs/{org}/emergency:challenge"),
             (Verb::Post, "/v1/orgs/{org}/emergency:signIn"),
-            // With a code of the platform's operator.
+            // With a code of the platform's operator, or a passkey of the account.
             (Verb::Post, "/v1/orgs/{org}/emergency:beginEnrolment"),
             (Verb::Post, "/v1/orgs/{org}/emergency:enrol"),
             (Verb::Post, "/v1/orgs/{org}/emergency:confirmEnrolment"),
@@ -2793,6 +2801,7 @@ mod tests {
 /v1/orgs/{org}/emergency:enrol
 /v1/orgs/{org}/emergency:confirmEnrolment
 /v1/orgs/{org}/emergency
+/v1/orgs/{org}/emergency:removePasskey
 /v1/orgs/{org}/tagKeys
 /v1/orgs/{org}/tagKeys/{key}
 /v1/orgs/{org}/tagKeys/{key}/values
@@ -2892,8 +2901,9 @@ mod tests {
     /// turning off (`a_frozen_customer_can_still_turn_an_account_off`).
     #[test]
     fn what_passes_a_freeze_known_answer() {
-        const KNOWN: [&str; 4] = [
+        const KNOWN: [&str; 5] = [
             "GET /v1/orgs/{org}/projects/{project}/images/{image}/upload",
+            "POST /v1/orgs/{org}/emergency:removePasskey",
             "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
             "PATCH /v1/orgs/{org}/serviceAccounts/{account}",
             "DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}",
@@ -2914,7 +2924,8 @@ mod tests {
             "POST /v1/orgs/{org}/emergency:signIn",
             // The use of a code of the operator. Its handler refuses a first one while the organization is
             // frozen (`empty_is_asked_again_when_a_first_code_is_used`) and lets a recovery's through, as
-            // it resets an account that was there.
+            // it resets an account that was there. Without a code, by the account itself, it is refused too
+            // (`a_frozen_organization_s_account_gets_no_passkey`).
             "POST /v1/orgs/{org}/emergency:beginEnrolment",
             "POST /v1/orgs/{org}/emergency:enrol",
             "POST /v1/orgs/{org}/emergency:confirmEnrolment",
@@ -3621,6 +3632,7 @@ POST /v1/orgs/{org}/emergency:beginEnrolment nobody-known
 POST /v1/orgs/{org}/emergency:enrol nobody-known
 POST /v1/orgs/{org}/emergency:confirmEnrolment nobody-known
 GET /v1/orgs/{org}/emergency iam.emergency.get
+POST /v1/orgs/{org}/emergency:removePasskey iam.emergency.removePasskey
 GET /v1/roles signed-in
 GET /v1/roles/{role} signed-in
 GET /v1/operations/{id} ops.operations.get
@@ -3868,6 +3880,7 @@ POST /v1/orgs/{org}/identityProviders/{provider}:disable: admin
 POST /v1/orgs/{org}/identityProviders/{provider}:enable: admin
 DELETE /v1/orgs/{org}/identityProviders/{provider}: admin
 GET /v1/orgs/{org}/emergency: admin, auditor
+POST /v1/orgs/{org}/emergency:removePasskey: admin
 GET /v1/orgs/{org}/constraints: viewer, editor, admin, auditor
 PUT /v1/orgs/{org}/constraints: admin
 GET /v1/orgs/{org}/constraints/custom: viewer, editor, admin, auditor

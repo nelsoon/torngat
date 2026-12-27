@@ -3,7 +3,6 @@
 
 use torngat_api::emergency::EmergencyState;
 
-use super::super::super::grants::parsed;
 use super::*;
 use crate::tenancy::race_tests::{Meanwhile, change_state};
 
@@ -26,12 +25,12 @@ fn set_up() -> Value {
     })
 }
 
-fn why(v: &Value) -> &str {
+pub(super) fn why(v: &Value) -> &str {
     v["error"]["message"].as_str().unwrap()
 }
 
 /// The answer of `device` to the challenge `v` for a new passkey.
-fn made(device: &mut Device, code: &str, v: &Value) -> Value {
+pub(super) fn made(device: &mut Device, code: &str, v: &Value) -> Value {
     device.account = URL_SAFE_NO_PAD
         .decode(v["user_id"].as_str().unwrap())
         .unwrap();
@@ -46,9 +45,13 @@ fn made(device: &mut Device, code: &str, v: &Value) -> Value {
 
 /// The answer to the challenge `v` for one sign-in with it.
 fn confirmed(device: &Device, code: &str, v: &Value) -> Value {
+    json!({"code": code, "name": NAME, "answer": new_answer(device, v)})
+}
+
+/// The answer of `device` to the challenge `v`.
+pub(super) fn new_answer(device: &Device, v: &Value) -> Value {
     let asked = asked(v);
-    let answer = handed(&asked.sealed, &device.signed(&asked));
-    json!({"code": code, "name": NAME, "answer": answer})
+    handed(&asked.sealed, &device.signed(&asked))
 }
 
 fn asked(v: &Value) -> Asked {
@@ -71,20 +74,20 @@ impl Emergency {
     }
 
     /// The text of a code.
-    async fn code(&self, org: &str, act: &str) -> String {
+    pub(super) async fn code(&self, org: &str, act: &str) -> String {
         let (status, v) = self.new_code(org, act).await;
         assert_eq!(status, 200, "{act}: {v}");
         v["code"].as_str().unwrap().to_owned()
     }
 
     /// The organization `fresh`, with nothing in it.
-    async fn make_fresh(&self) {
+    pub(super) async fn make_fresh(&self) {
         let new = "/v1/platform/organizations?organization_id=fresh";
         let (status, v) = self.operator("POST", new, json!({"spec": {}})).await;
         assert_eq!(status, 200, "{v}");
     }
 
-    async fn step(&self, org: &str, step: &str, body: Value) -> (u16, Value) {
+    pub(super) async fn step(&self, org: &str, step: &str, body: Value) -> (u16, Value) {
         let uri = format!("/v1/orgs/{org}/emergency:{step}");
         let (status, _, v) = self.s.send(page(&uri, body)).await;
         (status.as_u16(), v)
@@ -103,7 +106,7 @@ impl Emergency {
         confirmed(device, code, &v)
     }
 
-    async fn enrol(&self, org: &str, code: &str, device: &mut Device) -> (u16, Value) {
+    pub(super) async fn enrol(&self, org: &str, code: &str, device: &mut Device) -> (u16, Value) {
         let body = self.until_confirmed(org, code, device).await;
         self.step(org, "confirmEnrolment", body).await
     }

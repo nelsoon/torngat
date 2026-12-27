@@ -231,7 +231,12 @@ the passkey of a phone or a computer.
 - **It can be used only once the web interface has its sign-in's pages.** They are not there yet, and there is no other way in with it.
 - An `admin` and an `auditor` can see whether it opens, its passkeys by name, and how often it was used:
   `torngat org emergency ORG`, or `GET /v1/orgs/ORG/emergency`. Look at it now and then: a use that nobody can explain is a reason to call the operator.
-- **When the passkey is lost or stolen**, ask the operator for a recovery. From then on no passkey of the account signs in, and their
+- **Have a second passkey, kept in another place.** The account can have four. On the sign-in's page, use the one that you have, then
+  add the other. While the platform's operator has frozen the organization, none can be added.
+- **When one is lost and you have another**, an `admin` takes it away by its name, and the account's session ends:
+  `torngat org remove-emergency-passkey ORG NAME`, or `POST /v1/orgs/ORG/emergency:removePasskey`. The last one stays.
+- **When one was stolen, look at the whole list**: whoever has a passkey can add another.
+- **When you have none left, or do not know which are yours**, ask the operator for a recovery. From then on no passkey of the account signs in, and their
   new code makes one new passkey its only one.
 
 ## Keep access small

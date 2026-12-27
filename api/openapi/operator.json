@@ -325,15 +325,26 @@
       },
       "BeginEmergencyEnrolment": {
         "additionalProperties": false,
-        "description": "Body of `POST /v1/orgs/{org}/emergency:beginEnrolment`.",
+        "description": "Body of `POST /v1/orgs/{org}/emergency:beginEnrolment`: a code, or the answer of a passkey that the account has.",
         "properties": {
+          "answer": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/EmergencySignInRequest"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "To a challenge of `emergency:challenge?purpose=enrolment`: that of a sign-in does not do."
+          },
           "code": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
-        "required": [
-          "code"
-        ],
         "type": "object"
       },
       "BootCheck": {
@@ -879,6 +890,21 @@
         "$ref": "#/components/schemas/Name",
         "description": "Identifies the shard (\"cell\") of a region that owns a resource."
       },
+      "ChallengePurpose": {
+        "description": "The `purpose` of `POST /v1/orgs/{org}/emergency:challenge`. The answer does for nothing else.",
+        "oneOf": [
+          {
+            "const": "sign_in",
+            "description": "To sign in.",
+            "type": "string"
+          },
+          {
+            "const": "enrolment",
+            "description": "To begin the enrolment of another passkey.",
+            "type": "string"
+          }
+        ]
+      },
       "Checksum": {
         "anyOf": [
           {
@@ -1208,22 +1234,25 @@
       },
       "ConfirmEmergencyEnrolment": {
         "additionalProperties": false,
-        "description": "Body of `POST /v1/orgs/{org}/emergency:confirmEnrolment`. From its answer on the passkey is the only one of the account, and the code is used.",
+        "description": "Body of `POST /v1/orgs/{org}/emergency:confirmEnrolment`. From its answer on the passkey is the account's: the only one, and the code is used; or one more, without a code.",
         "properties": {
           "answer": {
             "$ref": "#/components/schemas/EmergencySignInRequest",
             "description": "The answer to the challenge of `emergency:enrol`."
           },
           "code": {
-            "type": "string"
+            "description": "If it was begun with one.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "name": {
-            "description": "What the passkey is called: where it is kept, not whose it is. 1 to 64 characters.",
+            "description": "What the passkey is called: where it is kept, not whose it is. 1 to 64 characters, no space first or last, and not the name of another of the account's.",
             "type": "string"
           }
         },
         "required": [
-          "code",
           "name",
           "answer"
         ],
@@ -2566,7 +2595,7 @@
             "description": "When a passkey was last refused as its counter went back: there may be a copy of it."
           },
           "passkeys": {
-            "description": "Its passkeys. While the account is `blocked` they do not sign in.",
+            "description": "Its passkeys, four at most. While the account is `blocked` they do not sign in.",
             "items": {
               "$ref": "#/components/schemas/EmergencyPasskey"
             },
@@ -2576,7 +2605,7 @@
             "$ref": "#/components/schemas/EmergencyState"
           },
           "uses": {
-            "description": "How often it ever signed in, and how often its passkeys changed.",
+            "description": "How often one of its passkeys was ever used, and how often they changed.",
             "format": "uint64",
             "maximum": 18446744073709551615,
             "minimum": 0,
@@ -2654,6 +2683,13 @@
           "challenge": {
             "description": "The `challenge`.",
             "type": "string"
+          },
+          "exclude_credentials": {
+            "description": "The `id` of each of `excludeCredentials`: the passkeys that the account has already. Not with a code, which replaces them.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
           },
           "expires_in": {
             "description": "The seconds it can be answered in.",
@@ -2793,7 +2829,11 @@
             "type": "string"
           },
           "code": {
-            "type": "string"
+            "description": "If it was begun with one.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "sealed": {
             "description": "Of the challenge.",
@@ -2801,7 +2841,6 @@
           }
         },
         "required": [
-          "code",
           "sealed",
           "client_data_json",
           "attestation_object"
@@ -8874,6 +8913,19 @@
         "description": "Where the removal of a role from a node is (`status.role_removals`, the member list). Computed from stored facts at each read: `failed` is not an end (still waiting, past the role's time limit), and only `done` and `forced` end a removal. Known values: `requested`, `in_progress`, `failed`, `done`, `forced`. A later release may add others.",
         "type": "string"
       },
+      "RemoveEmergencyPasskey": {
+        "additionalProperties": false,
+        "description": "Body of `POST /v1/orgs/{org}/emergency:removePasskey`. The last one is not removed. The account's session ends.",
+        "properties": {
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name"
+        ],
+        "type": "object"
+      },
       "RenewalTokenInfo": {
         "description": "The answer to `POST /v1/platform/nodes/{node}:renewalToken`. Only the token's hash is stored: it is shown this once. A node has at most one: making another replaces it.",
         "properties": {
@@ -13674,6 +13726,15 @@
             "schema": {
               "$ref": "#/components/schemas/Name"
             }
+          },
+          {
+            "description": "What the answer to the challenge is for: `sign_in`, also if absent; `enrolment`, to begin the enrolment of another passkey.",
+            "in": "query",
+            "name": "purpose",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/ChallengePurpose"
+            }
           }
         ],
         "responses": {
@@ -13882,6 +13943,90 @@
         },
         "security": [],
         "x-torngat-access": "nobody-known",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/emergency:removePasskey": {
+      "post": {
+        "operationId": "iam.emergency.removePasskey",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RemoveEmergencyPasskey"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Empty"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "iam.emergency.removePasskey",
         "x-torngat-scope": "organization"
       }
     },

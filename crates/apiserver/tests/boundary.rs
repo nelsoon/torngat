@@ -1334,8 +1334,9 @@ fn the_kinds_checked_are_every_kind_a_client_writes() {
         .routes()
         .iter()
         .filter(|r| r.access != routes::Access::Exchange)
-        // Nothing with metadata either: a passkey's answer.
+        // Nothing with metadata either: a passkey's answer, and the name of one to remove.
         .filter(|r| r.access != routes::Access::Stranger)
+        .filter(|r| r.path != "/v1/orgs/{org}/emergency:removePasskey")
         .filter(|r| {
             r.verb == routes::Verb::Patch
                 || (r.verb == routes::Verb::Post && r.group == routes::Group::Writes)

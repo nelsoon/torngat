@@ -32,6 +32,7 @@ CatalogVolumeType
 CatalogVolumeTypeList
 CatalogVolumeTypeSpec
 Cell
+ChallengePurpose
 Checksum
 ChecksumInput
 Cidr
@@ -281,6 +282,7 @@ ReachabilityState
 RecoverOrganization
 RemovalHolder
 RemovalState
+RemoveEmergencyPasskey
 RenewalTokenInfo
 RoleBinding
 RoleBindingList
