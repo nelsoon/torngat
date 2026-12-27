@@ -426,7 +426,8 @@ where
 
 /// Serves `pages`, which are no part of the API, as [`serve_tls_until`] does a side of it: with the
 /// same bounds, and each connection closed after [`PAGES_CONNECTION`], whatever is under way. So who
-/// asks for a large file and does not read it holds a place for that long, not for ever.
+/// asks for a large file and reads it slowly holds a place for that long, not for ever. Who reads
+/// nothing of it is cut sooner, as on the API's listeners ([`sending::UNREAD_AT_MOST`]).
 pub async fn serve_pages_until<S>(
     incoming: S,
     pages: Router,

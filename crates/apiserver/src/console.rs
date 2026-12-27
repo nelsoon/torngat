@@ -415,27 +415,33 @@ pub async fn console_session(
     let what = format!("orgs/{org}/projects/{project}/instances/{instance}");
     let node = node.as_ref().map(tracing::field::display);
     tracing::info!(instance = %what, node, mode = ?q.mode, "console session opened");
+    let told = st.consoles.ended.clone();
+    // What was typed is never logged: only how much.
+    let closed = move |since: tokio::time::Instant,
+                       (end, typed, shown): (&'static str, usize, usize)| {
+        tracing::info!(
+            instance = %what, mode = ?q.mode, seconds = since.elapsed().as_secs(),
+            bytes_in = typed, bytes_out = shown, end, "console session closed"
+        );
+        if let Some(told) = &told {
+            told(end);
+        }
+    };
+    let never_begun = closed.clone();
     let upgraded = ws
         .max_message_size(MAX_MESSAGE)
         .max_frame_size(MAX_MESSAGE)
         .write_buffer_size(WRITE_BUFFER)
         .max_write_buffer_size(MAX_WRITE_BUFFER)
+        .on_failed_upgrade(move |_| never_begun(let_in, (NOT_BEGUN, 0, 0)))
         .on_upgrade(move |socket| async move {
             let started = tokio::time::Instant::now();
             let since = started.into_std();
             let within = st.consoles.within;
             let refused = refused(&by, let_in, within);
             let leads = || leads(&st, since);
-            let (end, typed, shown) =
-                relay(socket, session, cut, q.mode, within, leads, refused).await;
-            // What was typed is never logged: only how much.
-            tracing::info!(
-                instance = %what, mode = ?q.mode, seconds = started.elapsed().as_secs(),
-                bytes_in = typed, bytes_out = shown, end, "console session closed"
-            );
-            if let Some(ended) = &st.consoles.ended {
-                ended(end);
-            }
+            let end = relay(socket, session, cut, q.mode, within, leads, refused).await;
+            closed(started, end);
         });
     Ok(Upgrade(upgraded))
 }
@@ -482,6 +488,9 @@ pub(crate) const CUT_OFF: &str = "the console was cut off: open the session agai
 
 /// Why a session ends when the client closed it, or its connection is gone.
 const BY_THE_CLIENT: &str = "closed by the client";
+
+/// Why a session ends that never began: its client did not take the answer that opens it, or left.
+pub(crate) const NOT_BEGUN: &str = "never begun: the client did not take the answer";
 
 /// Why a session ends when the client does not read: a send did not go within `send_within`, or
 /// could not be queued because the write buffer is full ([`MAX_WRITE_BUFFER`]).

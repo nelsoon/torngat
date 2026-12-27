@@ -5,6 +5,7 @@
 use std::sync::atomic::{AtomicBool, AtomicUsize};
 
 use futures_util::{SinkExt, StreamExt};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
@@ -21,7 +22,8 @@ use super::super::grants::WEB;
 use super::session::key_of;
 use super::*;
 use crate::console::{
-    CUT_OFF, ConsoleError, Consoles, NO_LONGER_LEADS, NOT_ALLOWED, NOT_CHECKED, SIGNED_OUT, Session,
+    CUT_OFF, ConsoleError, Consoles, NO_LONGER_LEADS, NOT_ALLOWED, NOT_BEGUN, NOT_CHECKED,
+    SIGNED_OUT, Session,
 };
 
 const CONSOLE: &str = "/v1/orgs/acme/projects/web/instances/vm-1/console";
@@ -314,6 +316,31 @@ impl Open {
         let end = tokio::time::timeout(time, self.ws.next()).await;
         assert!(end.is_err(), "{end:?}");
     }
+}
+
+/// A client that leaves before it took the `101` had a session on the node, which ends, and its end is
+/// told as any other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_console_that_never_began_is_told_as_ended() {
+    let s = Served::new(LONG, LONG).await;
+    let conns = crate::Connections::new(s.s.app.clone(), 1, Listener::Network);
+    // Too small for the answer.
+    let (mut client, served) = tokio::io::duplex(64);
+    conns.serve(served, ([192, 0, 2, 1], 1).into(), testing::admin());
+    let ask = format!(
+        "GET {CONSOLE} HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    );
+    let within = Duration::from_secs(10);
+    let node = async {
+        client.write_all(ask.as_bytes()).await.unwrap();
+        s.opened.lock().await.recv().await.unwrap()
+    };
+    let (mut typed, _guest) = tokio::time::timeout(within, node).await.unwrap();
+    drop(client);
+    let end = tokio::time::timeout(within, async { s.ended.lock().await.recv().await }).await;
+    assert_eq!(end, Ok(Some(NOT_BEGUN)));
+    assert_eq!(tokio::time::timeout(within, typed.recv()).await, Ok(None));
 }
 
 /// What takes a console from who opened it.

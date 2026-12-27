@@ -124,6 +124,7 @@ for i in range(2000):
         still("heads of 56 KB")
         while kept: kept.pop().close()
         time.sleep(1)
+        opened = time.monotonic()
     s = socket.socket()
     s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     s.settimeout(5)
@@ -139,6 +140,9 @@ for i in range(2000):
         if much == 15000: raise
     kept.append(s)
     if time.monotonic() > end: sys.exit(f"five minutes are over, at client {i} of 2000")
+took = time.monotonic() - opened
+print(f"web-unit: NOTE: the second 1000 connections took {took:.0f} s to open" +
+      (": over 30 s, so they were not all open at once, and the memory below is of fewer" if took > 30 else ""))
 time.sleep(2)
 still("heads of 15 KB")
 PY
