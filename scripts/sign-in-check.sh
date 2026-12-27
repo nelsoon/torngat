@@ -4,8 +4,8 @@
 # security key that does what docs/user/sign-in.md says (web/real/).
 # A person signs in too, at an identity provider of the test's own (crates/oidc/examples/provider.rs).
 #   scripts/sign-in-check.sh TORNGATD TORNGAT PROVIDER      three built programs:
-#     cargo build -p torngatd -p torngat-cli -p torngat-oidc --bins --example provider \
-#       --features torngatd/test-util,torngat-oidc/test-util
+#     cargo build -p torngatd -p torngat-cli --features torngatd/test-util
+#     cargo build -p torngat-oidc --example provider --features test-util
 # By that feature the customers' program finds the provider (--providers-at); no release has it.
 # web/ must be built, and its Chromium there (scripts/web-check.sh does both). Needs openssl and python3.
 # Everything is made in a directory of its own, on free ports of 127.0.0.1, and gone at the end.
