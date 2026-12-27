@@ -193,8 +193,9 @@ fetched again as long as the provider lists it.
   administrator's key, or an `admin` of another provider, enables it again. So they are refused it (`409 WOULD_LOCK_OUT`, the provider
   is NOT stopped) until they say that they know it: `disable --acknowledge-lock-out`. **When the provider's signing key is stolen, do say
   it.** An administrator's key, an `admin` of another provider and a service account are not asked. Nothing asks about another
-  change that signs them out for good, such as other client ids. The emergency account of an organization, which is still to come,
-  is not asked either, and will be able to enable the provider again.
+  change that signs them out for good, such as other client ids. The
+  [emergency account](organizations.md#its-emergency-account) of an organization is not asked either, and can enable the provider
+  again once the sign-in pages exist.
 - **A damaged record.** When a provider's record cannot be read, reading it and listing the organization's providers
   answer `UNAVAILABLE`, and recording another one is refused with a message that names it. `torngat provider delete
   acme/corp` then refuses too, and gives an etag: give it back with `--etag` to delete the record all the same. The name

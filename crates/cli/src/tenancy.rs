@@ -12,7 +12,9 @@ use crate::common::{
     NameArg, answer, org_and_project, parse, parse_name, patch_spec, print_json, show_list,
 };
 use crate::http::Client;
+use crate::input::path_arg;
 use crate::members::confirm;
+use crate::nodes::made_secret;
 use crate::output;
 use crate::provider::{MayBeNew, NewProvider, collection};
 
@@ -241,6 +243,32 @@ pub(crate) enum OrgCmd {
         #[arg(long, value_parser = parse_name)]
         confirm: Option<Name>,
     },
+    /// The emergency account of an organization: whether it opens, its passkeys, and how often it was used
+    Emergency {
+        #[arg(value_parser = parse_name)]
+        name: Name,
+    },
+    /// Make the code with which somebody of an organization enrols the first passkey of its emergency
+    /// account, on the sign-in's page. Without --recover the organization must be empty. The newest code
+    /// alone can be used
+    EmergencyCode {
+        #[arg(value_parser = parse_name)]
+        name: Name,
+        /// The new file to write the code to
+        #[arg(long, value_name = "FILE", value_parser = path_arg())]
+        out: std::path::PathBuf,
+        /// How long the code can be used, in seconds: 60 to 604800, a day if not given
+        #[arg(long, value_name = "SECONDS")]
+        ttl_seconds: Option<u64>,
+        /// For an account that nobody can open, or that somebody hostile can: every passkey it has stops
+        /// at once, and the code makes one new passkey its only one. With an administrator's key only. Be
+        /// sure who asks you for it
+        #[arg(long)]
+        recover: bool,
+        /// Recover without a terminal: the organization's name again
+        #[arg(long, value_parser = parse_name, requires = "recover")]
+        confirm: Option<Name>,
+    },
     /// Limits on what may be made in all the projects of an organization
     #[command(subcommand)]
     Constraints(ConstraintsCmd),
@@ -455,6 +483,50 @@ pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), Strin
                 body["identity_provider"] = new;
             }
             recover(c, name, &admin.user.provider, body, confirmed.as_ref()).await
+        }
+        OrgCmd::Emergency { name } => {
+            let path = format!("/v1/orgs/{name}/emergency");
+            print_json(&parse(&c.request("GET", &path, None).await?)?);
+            Ok(())
+        }
+        OrgCmd::EmergencyCode {
+            name,
+            out,
+            ttl_seconds,
+            recover,
+            confirm: confirmed,
+        } => {
+            let act = if *recover {
+                eprintln!(
+                    "Every passkey of the emergency account of {name} stops at once, and its session \
+                     ends. The account opens again when the new code is used."
+                );
+                confirm(("organization", name), confirmed.as_ref())?;
+                "recoverEmergencyAccount"
+            } else {
+                "newSetupCode"
+            };
+            let path = format!("{ORGS_PATH}/{name}:{act}");
+            let until = made_secret(c, &path, "code", out, *ttl_seconds).await;
+            let until = until.inspect_err(|e| {
+                // It may have been made, and nobody has the code.
+                let lost = e.is_unknown() || e.status == 200 || e.status >= 500;
+                if *recover && lost {
+                    eprintln!(
+                        "The account may be blocked already, by a code that is lost. Look at it with \
+                         `torngat org emergency {name}`, then run this again for another code."
+                    );
+                }
+            })?;
+            println!(
+                "Code for the emergency account of {name} written to the file given to --out (used \
+                 once, expires {until})."
+            );
+            println!(
+                "Whoever has it becomes administrator of {name}: hand it over in person or by a way \
+                 that only they read."
+            );
+            Ok(())
         }
         OrgCmd::Constraints(cmd) => {
             let path = |name: &Name| format!("/v1/orgs/{name}/constraints");

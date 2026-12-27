@@ -230,7 +230,7 @@ the passkey of a phone or a computer.
   Give the passkey a name that says where it is kept, not whose it is.
 - **It can be used only once the web interface has its sign-in's pages.** They are not there yet, and there is no other way in with it.
 - An `admin` and an `auditor` can see whether it opens, its passkeys by name, and how often it was used:
-  `GET /v1/orgs/ORG/emergency`. Look at it now and then: a use that nobody can explain is a reason to call the operator.
+  `torngat org emergency ORG`, or `GET /v1/orgs/ORG/emergency`. Look at it now and then: a use that nobody can explain is a reason to call the operator.
 - **When the passkey is lost or stolen**, ask the operator for a recovery. From then on no passkey of the account signs in, and their
   new code makes one new passkey its only one.
 
