@@ -82,13 +82,12 @@ fn all_of(org: &Name) -> Result<Prefix, ApiError> {
 }
 
 /// What each of `others` says of `org`, in their order. `None`: nothing that counts, whatever the
-/// reason. The same keys are read of each.
+/// reason. The same keys are read of each. A page is many reads: each has a time of its own.
 async fn said_of(
     st: &AppState,
     org: &Name,
     others: &[Name],
 ) -> Result<Vec<Option<StoredAgreement>>, ApiError> {
-    let by = st.loads.by();
     let of = |other: &Name| Scope::Organization { org: other.clone() };
     let mut said = Vec::with_capacity(others.len());
     for some in others.chunks(MAX_SET_KEYS / 2) {
@@ -96,8 +95,8 @@ async fn said_of(
         for other in some {
             keys.extend([state_key(&of(other))?, stored_at(other, org)?]);
         }
-        let read = st.seam.read_set(ReadSet::new(keys, Vec::new())?, by);
-        let read = read.await?.keys;
+        let set = ReadSet::new(keys, Vec::new())?;
+        let read = st.seam.read_set(set, st.loads.by()).await?.keys;
         said.extend(some.iter().zip(read.chunks(2)).map(|(other, read)| {
             let [Some(state), Some(record)] = read else {
                 return None;
@@ -234,6 +233,8 @@ pub async fn delete_outside_organization(
 }
 
 /// Makes `change`, if the record is the one that the request's etag is of; what is stored from then on.
+/// What is said again as it is is not written: a visit is to rest on the record's revision, so that an
+/// agreement ended and made again does not bring one back.
 async fn change(
     st: &AppState,
     by: &Principal,
@@ -250,6 +251,11 @@ async fn change(
         }
         let at = still_there(st, on).await?;
         let uid = resolved(&on.of, Some(at.0))?;
+        // Before the record is read, and told after what is wrong with the request itself.
+        let room = match &change {
+            Change::Put { asked, .. } => has_room(st, named, &asked.change).await,
+            Change::Delete { .. } => Ok(()),
+        };
         let old = st.seam.get(&key).await?;
         let (value, how) = match (&change, &old) {
             (Change::Delete { .. }, None) => return Err(ApiError::NotFound(named.path())),
@@ -265,6 +271,13 @@ async fn change(
                         if *compares {
                             asked.compare(&show(st, named, old).await?)?;
                         }
+                        let says = StoredAgreement::decode(named.other.as_str(), &old.value);
+                        let as_asked = |r: StoredAgreement| {
+                            r.lets_in == new.lets_in && r.lets_out == new.lets_out
+                        };
+                        if says.is_ok_and(as_asked) {
+                            return Ok(Some(old.clone()));
+                        }
                     }
                     None if *compares || new.etag.is_some() => {
                         let gone = format!("{} is not there now: read it again", named.path());
@@ -272,7 +285,7 @@ async fn change(
                     }
                     None => {}
                 }
-                has_room(st, named, new).await?;
+                room?;
                 let record = StoredAgreement {
                     v: Format,
                     organization: named.other.clone(),

@@ -348,6 +348,50 @@ async fn the_agreements_of_an_organization_are_bounded() {
     e.store.shutdown().await.unwrap();
 }
 
+/// What is said again as it is is not written: the etag stays, and the state key. Ended and said again it
+/// is another revision, on which nothing that rested on the one before can rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_agreement_said_again_is_not_written() {
+    let e = Env::with_partner().await;
+    let first = e.done("PUT", OURS, says(true, false)).await;
+    let (record, state) = (e.raw(OURS_KEY).await, e.raw(ACME_STATE).await);
+    for body in [says(true, false), first.clone()] {
+        assert_eq!(e.done("PUT", OURS, body).await, first);
+    }
+    assert_eq!(e.raw(OURS_KEY).await, record);
+    assert_eq!(e.raw(ACME_STATE).await, state);
+    e.done("DELETE", OURS, json!({})).await;
+    let again = e.done("PUT", OURS, says(true, false)).await;
+    assert_ne!(again["etag"], first["etag"]);
+    assert!(e.raw(OURS_KEY).await.revision > record.revision);
+    // Said as it was before, with that etag: refused, though it says the same.
+    refused(e.by_key("PUT", OURS, first).await, 409, "");
+    e.store.shutdown().await.unwrap();
+}
+
+/// An organization that is deleted takes what it said with it. Another one's word of it stays, and
+/// waits: the name is given to nobody again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deleted_organization_s_agreements_go_with_it() {
+    let e = Env::new().await;
+    let new = "/v1/platform/organizations?organization_id=partner";
+    e.done("POST", new, json!({"spec": {}})).await;
+    e.done("PUT", OURS, says(true, true)).await;
+    e.done("PUT", THEIRS, says(true, true)).await;
+    let agreed = (json!("agreed"), json!("agreed"));
+    assert_eq!(e.states(OURS).await, agreed);
+    let delete = "/v1/platform/organizations/partner";
+    e.done("DELETE", delete, json!({})).await;
+    assert!(e.store.get(&at(THEIRS_KEY)).await.unwrap().is_none());
+    let waits = (json!("waiting"), json!("waiting"));
+    assert_eq!(e.states(OURS).await, waits);
+    let listed = e.done("GET", ALL, json!({})).await;
+    assert_eq!(listed["items"][0]["in_state"], "waiting");
+    let (status, v) = e.by_key("POST", new, json!({"spec": {}})).await;
+    assert!(status.is_client_error(), "{v}");
+    e.store.shutdown().await.unwrap();
+}
+
 /// Every write is on the state key that was read first, and moves it: one that comes between is seen, so
 /// two at once do not pass a bound, and nothing is written in an organization that is being deleted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -375,6 +419,21 @@ async fn an_agreement_is_written_on_what_was_read() {
     assert_ne!(made, before);
     e.done("DELETE", &format!("{ALL}/first"), json!({})).await;
     assert_ne!(state().await, made);
+
+    // Between the count and the write: the last place is taken there.
+    let (reached, go) = e.store.pause_after_next_get(at(OURS_KEY));
+    let meanwhile = async {
+        reached.await.unwrap();
+        e.done("PUT", &format!("{ALL}/first"), says(true, false))
+            .await;
+        drop(go);
+    };
+    let asked = ("PUT", OURS, says(true, false));
+    let (status, v) = e.call_beside(Roles::default(), asked, meanwhile).await;
+    assert_eq!(status, 400, "{v}");
+    assert!(v.contains("32 others"), "{v}");
+    assert!(e.store.get(&at(OURS_KEY)).await.unwrap().is_none());
+    e.done("DELETE", &format!("{ALL}/first"), json!({})).await;
 
     let (reached, go) = e.store.pause_after_next_get(at(ACME_STATE));
     let meanwhile = async {

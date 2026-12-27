@@ -56,19 +56,21 @@ pub(crate) enum OutsideCmd {
     #[command(visible_alias = "show")]
     Get(One),
     /// Say it, in place of what was said before: what is not given here is not allowed any more. It
-    /// counts once the administrator of the other organization says the other half
+    /// counts once the administrator of the other organization says the other half: whoever gets that
+    /// name, if nobody has it yet. While ORG is frozen nothing is set, only deleted
     #[command(group = ArgGroup::new("ways").required(true).multiple(true))]
     Set {
         #[command(flatten)]
         one: One,
-        /// The people of OTHER may come into ORG: a role there is what lets them do something
+        /// The people of OTHER may come into ORG, and later its service accounts that you trust one
+        /// by one: a role in ORG is what lets them do something
         #[arg(long, group = "ways")]
         lets_in: bool,
-        /// The people of ORG may go to OTHER
+        /// The people of ORG may go to OTHER, and later its service accounts
         #[arg(long, group = "ways")]
         lets_out: bool,
     },
-    /// Take back all that ORG says of OTHER, both ways
+    /// Take back all that ORG says of OTHER, both ways. Works while ORG is frozen too
     Delete(One),
 }
 

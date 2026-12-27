@@ -11,8 +11,9 @@ use crate::identity::IdentityProviderSpec;
 use crate::view::IdentityProviderView;
 
 /// Body of `POST /v1/platform/organizations/{org}:setup`. The organization must be empty: no identity
-/// provider, no role binding on it, no project, no emergency account. Sent again, it is answered as
-/// the first time; with other content it is refused.
+/// provider, no role binding on it, no project, no service account, no agreement with another
+/// organization, no emergency account. Sent again, it is answered as the first time; with other content
+/// it is refused.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]

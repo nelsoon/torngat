@@ -3,7 +3,7 @@
 //!
 //! People of an organization come into another only while both say so: the one they come to lets them
 //! in, and their own lets them out. Each says its half alone. That alone gives nobody anything there:
-//! a role does.
+//! a role does. Service accounts are to come by the same agreement, each trusted by itself.
 
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
@@ -27,14 +27,18 @@ pub enum OutsideError {
     System,
 }
 
-/// The body of the `PUT`. It replaces what was said before, or is the first that is said.
+/// The body of the `PUT`. It replaces what was said before, or is the first that is said; the same again
+/// changes nothing. What is said of a name that no organization has yet waits for the one that gets it.
+/// While the organization is frozen it is refused, also to end one direction alone: only the `DELETE`,
+/// which ends both, is not.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PutOutsideAgreementRequest {
-    /// Whether the other organization's people may come into this one.
+    /// Whether the other organization's people may come into this one, and later its service accounts
+    /// that are trusted here one by one.
     pub lets_in: bool,
-    /// Whether this organization's people may go to the other one.
+    /// Whether this organization's people may go to the other one, and later its service accounts.
     pub lets_out: bool,
     /// Of what is there now, as it was read: refused if it has changed since. Absent: whatever is
     /// there, if anything is.

@@ -10197,7 +10197,7 @@
       },
       "SetUpOrganization": {
         "additionalProperties": false,
-        "description": "Body of `POST /v1/platform/organizations/{org}:setup`. The organization must be empty: no identity provider, no role binding on it, no project, no emergency account. Sent again, it is answered as the first time; with other content it is refused.",
+        "description": "Body of `POST /v1/platform/organizations/{org}:setup`. The organization must be empty: no identity provider, no role binding on it, no project, no service account, no agreement with another organization, no emergency account. Sent again, it is answered as the first time; with other content it is refused.",
         "properties": {
           "identity_provider": {
             "$ref": "#/components/schemas/IdentityProviderSpecInput",
@@ -15930,7 +15930,7 @@
             "application/json": {
               "schema": {
                 "additionalProperties": false,
-                "description": "The body of the `PUT`. It replaces what was said before, or is the first that is said.",
+                "description": "The body of the `PUT`. It replaces what was said before, or is the first that is said; the same again changes nothing. What is said of a name that no organization has yet waits for the one that gets it. While the organization is frozen it is refused, also to end one direction alone: only the `DELETE`, which ends both, is not.",
                 "properties": {
                   "etag": {
                     "anyOf": [
@@ -15956,11 +15956,11 @@
                     "readOnly": true
                   },
                   "lets_in": {
-                    "description": "Whether the other organization's people may come into this one.",
+                    "description": "Whether the other organization's people may come into this one, and later its service accounts that are trusted here one by one.",
                     "type": "boolean"
                   },
                   "lets_out": {
-                    "description": "Whether this organization's people may go to the other one.",
+                    "description": "Whether this organization's people may go to the other one, and later its service accounts.",
                     "type": "boolean"
                   },
                   "name": {

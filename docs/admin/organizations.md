@@ -71,7 +71,7 @@ torngat org setup acme --admin user:corp/00u1ab2cd --issuer https://login.exampl
 - The command shows what it will record and, at a terminal, asks for the organization's name. **Read it: a wrong issuer,
   client id or person makes an organization that nobody can sign in to.** You cannot set it up again; put it right
   [with an administrator's key](#when-nobody-administers-it-any-more).
-- Only an **empty** organization is set up: without an identity provider, a role given on it, a project, a service account, an
+- **Set it up first, then make service accounts and agreements.** Only an **empty** organization is set up: without an identity provider, a role given on it, a project, a service account, an
   agreement with [another organization](../user/other-organizations.md) or an emergency account, damaged ones too. A [code](#its-emergency-account) that nobody used yet is nothing. The same command sent again changes nothing. It is refused while the organization is
   [frozen](#freeze-a-customer).
 
@@ -147,7 +147,7 @@ torngat org emergency acme
 - Tell them the address too, by another way: the one in `SIGN_IN` with the organization's name, such as `https://signin.example.com/#acme`. There
   they choose "I have a code": [what they do](../user/sign-in.md#the-emergency-account).
 - The organization must be **empty** and not frozen when the code is made and when it is used, so use it before anything else is
-  recorded. An organization in use that has no emergency account cannot get one yet.
+  recorded, a service account too. An organization in use that has no emergency account cannot get one yet.
 - The second shows whether the account opens (`open`), its passkeys and how often it was used. An `admin` and an `auditor` of the
   organization can read it too, at `/v1/orgs/acme/emergency`.
 - The code is made with the role `platform.admin` or an administrator's key. The account is not shown to `platform.admin`: only
@@ -436,6 +436,8 @@ an organization is frozen, its projects. Everything else stays refused.
   before the lift.
 - They can turn off a [service account](changes.md#service-accounts-can-be-recorded) and remove a key of it, for the same
   reason. They cannot add a key, nor make, turn on or delete an account.
+- They can delete what their organization says of [another one](../user/other-organizations.md) (`torngat outside delete`),
+  which ends an agreement in both directions. They cannot end one direction alone, nor agree again before the lift.
 - What was asked for before the freeze goes on: a disk or an image that was being deleted is deleted, an image that was
   being fetched arrives, and so does the delete of a project that had begun when you froze its organization.
 - **An instance that was being deleted is not removed until the lift**, or until you allow deletes, though it is stopped.

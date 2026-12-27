@@ -143,8 +143,11 @@ What else changes:
 - `torngat org recover` (`:recover`) does it for an organization that nobody administers any more. It takes an administrator's
   key and writes a warning with `event=operator_recovery` in the log: a good line to be alerted on.
 - `torngat provider disable` warns when the organization has no administrator left, or one.
-- An organization with a service account is not empty any more, for `torngat org setup` and for the first code of an emergency
-  account: delete the account first, or use `torngat org recover`.
+- **An organization with a service account is not empty any more**, nor is one with an agreement about
+  [people of other organizations](../user/other-organizations.md). `torngat org setup` refuses it: delete them first, or use
+  `torngat org recover`. The first code of an emergency account is refused too, and there only the delete helps. A code
+  that you handed out before stops working when one of them was made since: look at the organization
+  (`torngat service-account list --org ORG`) before somebody uses it.
 
 ## Two organizations can agree on their people
 
