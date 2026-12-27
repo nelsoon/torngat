@@ -4,6 +4,21 @@
 //! Each takes few requests at once, of all organizations together ([`CONNECTIONS`]). So one
 //! organization has at most [`PER_ORGANIZATION`] with it ([`Formulas::turn`],
 //! [`Formulas::conditions`]): one whose formulas take long leaves places for the others.
+//!
+//! What a decision that needs the answers to conditions passes, in this order; another has the first
+//! alone:
+//! 1. One of the places of all users' reads ([`crate::load::SETS`]). It is given back when the next is
+//!    there, so that none that waits for the program has one.
+//! 2. A place to wait ([`Formulas::waits`]): [`WAITING`] for all organizations, [`WAITING_OF_ONE`] of
+//!    them for one, and [`WAITING_OF_PROJECTS`] of those for decisions that conditions on its projects
+//!    are asked for. Nobody waits for it: with none free the program is not asked, and the condition
+//!    has no answer. It is held as long as what was read is.
+//! 3. For each request a turn of its organization, [`PER_ORGANIZATION`] and [`OF_PROJECTS`] of them,
+//!    held until the program has answered.
+//! 4. One of the [`CONNECTIONS`].
+//!
+//! 3 and 4 are waited for, until the decision's time is over ([`DECIDED_WITHIN`]): what has not been
+//! sent by then is not.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
@@ -28,6 +43,17 @@ const PER_ORGANIZATION: usize = 2;
 const OF_PROJECTS: usize = 1;
 const _: () = assert!(OF_PROJECTS < PER_ORGANIZATION && PER_ORGANIZATION < CONNECTIONS);
 
+/// Decisions that wait for the program at once in one program, both listeners together. What each has
+/// read counts for as long as it does: together they hold at most this many times
+/// [`torngat_store::MAX_SET_BYTES`], as stored, beside those that read.
+const WAITING: usize = 64;
+/// Those of them of one organization.
+pub(crate) const WAITING_OF_ONE: usize = 16;
+/// Those of one organization that ask for conditions on its projects: the rest is for those that ask
+/// for its own alone, as with [`OF_PROJECTS`].
+const WAITING_OF_PROJECTS: usize = 12;
+const _: () = assert!(WAITING_OF_PROJECTS < WAITING_OF_ONE && WAITING_OF_ONE < WAITING);
+
 /// How long the conditions of one decision may take in all: the turns, the connections and what is
 /// asked again. The program gives a request 200 ms; the first run of the most that can be stored in one
 /// takes about 160 ms on a workstation, the next about 15.
@@ -45,24 +71,31 @@ struct Program {
     of_conditions: Turns,
     /// Taken before one [`Program::of_conditions`].
     of_projects: Turns,
+    waiting: Arc<Semaphore>,
+    /// Taken before one of [`Program::waiting`].
+    waiting_of_one: Turns,
+    /// Taken before one of [`Program::waiting_of_one`].
+    waiting_of_projects: Turns,
     decided_within: Duration,
 }
 
-/// The turns of each organization that has a request with the program or waits for its turn.
+/// The turns of each organization that has one or waits for one.
 #[derive(Debug, Default)]
 struct Turns(Mutex<HashMap<Name, Arc<Semaphore>>>);
 
 impl Turns {
+    /// The `most` turns of `org`.
+    fn all_of(&self, org: &Name, most: usize) -> Arc<Semaphore> {
+        let mut turns = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        // Whoever has a turn or waits for one holds the semaphore.
+        turns.retain(|_, of| Arc::strong_count(of) > 1);
+        let new = || Arc::new(Semaphore::new(most));
+        turns.entry(org.clone()).or_insert_with(new).clone()
+    }
+
     /// One of the `most` turns of `org`, once it is free.
     async fn of(&self, org: &Name, most: usize) -> Option<OwnedSemaphorePermit> {
-        let turns = {
-            let mut turns = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-            // Whoever has a turn or waits for one holds the semaphore.
-            turns.retain(|_, of| Arc::strong_count(of) > 1);
-            let new = || Arc::new(Semaphore::new(most));
-            turns.entry(org.clone()).or_insert_with(new).clone()
-        };
-        turns.acquire_owned().await.ok()
+        self.all_of(org, most).acquire_owned().await.ok()
     }
 }
 
@@ -102,6 +135,9 @@ impl Formulas {
             of_limits: Turns::default(),
             of_conditions: Turns::default(),
             of_projects: Turns::default(),
+            waiting: Arc::new(Semaphore::new(WAITING)),
+            waiting_of_one: Turns::default(),
+            waiting_of_projects: Turns::default(),
             decided_within,
         })))
     }
@@ -130,15 +166,34 @@ impl Formulas {
         }
     }
 
+    /// A place for a decision of `org` to wait for the program in, `on_project` when it can ask for
+    /// conditions on one: to be held as long as what was read for it. Busy at once when none is free.
+    pub(crate) fn waits(
+        &self,
+        org: &Name,
+        on_project: bool,
+    ) -> Result<Vec<OwnedSemaphorePermit>, CallError> {
+        let program = self.0.as_ref().ok_or(CallError::Down(Down::NoSocket))?;
+        let of_projects = &program.waiting_of_projects;
+        let of_projects = on_project.then(|| of_projects.all_of(org, WAITING_OF_PROJECTS));
+        let of_one = program.waiting_of_one.all_of(org, WAITING_OF_ONE);
+        let places = [of_projects, Some(of_one), Some(program.waiting.clone())];
+        let places = places.into_iter().flatten();
+        let taken: Result<_, _> = places.map(Semaphore::try_acquire_owned).collect();
+        taken.map_err(|_| CallError::Busy)
+    }
+
     /// The results of these formulas of `org`'s conditions, `on_project` when they are of role bindings
-    /// on a project. It waits for a turn as long as its caller does. The turn is held until the program
-    /// has answered, also when nobody waits any more: the program is still at work on it.
+    /// on a project. It waits for a turn as long as its caller does, and sends nothing once it is `by`.
+    /// The turn is held until the program has answered, also when nobody waits any more: the program is
+    /// still at work on it.
     pub(crate) async fn conditions(
         &self,
         org: &Name,
         on_project: bool,
         formulas: Vec<String>,
         of: &Arc<AskedOf>,
+        by: tokio::time::Instant,
     ) -> Result<Answered<Evaluated>, CallError> {
         let program = self.0.clone().ok_or(CallError::Down(Down::NoSocket))?;
         let of_project = match on_project {
@@ -151,7 +206,7 @@ impl Formulas {
             let _turns = (turn, of_project);
             let formulas: Vec<_> = formulas.iter().map(String::as_str).collect();
             let conditions = &program.conditions;
-            let asked = conditions.evaluate_conditions(&formulas, &of.tags, of.time);
+            let asked = conditions.evaluate_conditions(&formulas, &of.tags, of.time, by);
             asked.await
         });
         asked.await.unwrap_or(Err(CallError::Lost))
@@ -211,6 +266,34 @@ mod tests {
         drop(third);
         drop(program.turn(&corp).await.unwrap());
         assert_eq!(count(), 1);
+    }
+
+    /// So many decisions wait for the program, of one organization and in all, and those that ask for
+    /// conditions on its projects leave places for the others of it. The next is told so at once.
+    #[test]
+    fn so_many_decisions_wait_for_the_program() {
+        let program = Formulas::at("nowhere".into(), "nowhere".into());
+        let name = |n: usize| Name::new(format!("org-{n}")).unwrap();
+        let waits = |n, on_project| program.waits(&name(n), on_project);
+        let fill = |n, on_project| {
+            let all = std::iter::from_fn(|| waits(n, on_project).ok());
+            all.collect::<Vec<_>>()
+        };
+        let of_projects = fill(0, true);
+        assert_eq!(of_projects.len(), WAITING_OF_PROJECTS);
+        let own = fill(0, false);
+        assert_eq!(of_projects.len() + own.len(), WAITING_OF_ONE);
+        let others: Vec<_> = (1..WAITING / WAITING_OF_ONE)
+            .map(|n| fill(n, false))
+            .collect();
+        assert!(others.iter().all(|of| of.len() == WAITING_OF_ONE));
+        assert_eq!(waits(99, false).unwrap_err(), CallError::Busy);
+        drop(own);
+        assert_eq!(fill(99, true).len(), WAITING_OF_ONE - WAITING_OF_PROJECTS);
+        drop(of_projects);
+        assert_eq!(fill(0, false).len(), WAITING_OF_ONE);
+        let none = Formulas::default().waits(&name(0), false).unwrap_err();
+        assert_eq!(none, CallError::Down(Down::NoSocket));
     }
 
     /// What goes wrong for each request of one organization is logged once in a while, and leaves

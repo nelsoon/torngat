@@ -1347,7 +1347,14 @@ async fn decide(
         gives,
     };
     let mut facts = std::mem::take(&mut read.facts);
-    let judged = judge(state, &*with_stored, &mut facts, &question).await;
+    let judged = judge(
+        state,
+        &*with_stored,
+        &mut facts,
+        &mut read.places,
+        &question,
+    )
+    .await;
     let facts = judged.facts;
     let undecided = |e: &Undecided| match e {
         Undecided::TooManyDenyRules | Undecided::UnreadableDenyRule => {

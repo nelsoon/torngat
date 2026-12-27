@@ -4,6 +4,8 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::{Condvar, Mutex};
 
+use futures_util::StreamExt as _;
+use futures_util::stream::FuturesUnordered;
 use torngat_api::deny::MAX_DENY_RULES_PER_ORGANIZATION;
 use torngat_iam::{MAX_CONDITIONS_PER_NODE, MAX_FORMULA_LEN};
 
@@ -11,6 +13,7 @@ use super::grants::{ACME, give, parsed};
 use super::tags::named::naming;
 use super::tags::{KEYS, env_key};
 use super::*;
+use crate::formulas::WAITING_OF_ONE;
 use crate::testing::FormulaProgram;
 
 const UNANSWERED: &str = "CONDITION_UNANSWERED";
@@ -351,6 +354,107 @@ async fn a_turn_is_held_while_the_program_works() {
         tries += 1;
         assert!(tries < 100, "the turn was not given back");
     }
+    e.store.shutdown().await.unwrap();
+}
+
+/// What waits for a place at the program when its decision is over is not sent any more.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn nothing_is_asked_for_a_decision_that_is_over() {
+    let mut e = Env::new().await;
+    let held = Arc::new(Held::default());
+    let (gate, _opens) = (held.clone(), Opens(held.clone()));
+    let program = e.judged_by(move |r| {
+        gate.wait();
+        all_said(r)
+    });
+    e.st.formulas = program.formulas_within(Duration::from_millis(300));
+    let asked = |text| {
+        let asked = program.asked();
+        asked.iter().filter(|r| texts(r).contains(&text)).count()
+    };
+    let mut who = Vec::new();
+    for (org, text) in [
+        ("one", "yes 1"),
+        ("two", "yes 2"),
+        ("late", "yes late"),
+        ("late", "yes next"),
+    ] {
+        let on = Scope::Organization {
+            org: Name::new(org).unwrap(),
+        };
+        if who.len() < 3 {
+            testing::write_project(&e.store, org, "web").await;
+            let of_org = format!("iam/orgs/{org}/providers/idp");
+            e.put(&of_org, provider(&on, IDP)).await;
+        }
+        e.grant_under(&on, "viewer", text, cond(text)).await;
+        let caller = As::of(uid(&e.store, &on).await, text);
+        who.push((caller, format!("/v1/orgs/{org}/projects/web/networks")));
+    }
+    let reads = async |i: usize| {
+        let (caller, uri) = &who[i];
+        e.status(caller.clone(), "GET", uri).await
+    };
+    // Two organizations have the program's four places.
+    for (i, text) in [(0, "yes 1"), (1, "yes 2")] {
+        while asked(text) < 2 {
+            assert_eq!(reads(i).await, 503);
+        }
+    }
+    assert_eq!(reads(2).await, 503);
+    held.open();
+    let mut tries = 0;
+    while reads(3).await != 200 {
+        tries += 1;
+        assert!(tries < 100, "the places were not given back");
+    }
+    assert_eq!(asked("yes late"), 0);
+    e.store.shutdown().await.unwrap();
+}
+
+/// A decision that waits for the program keeps none of the places that all organizations' reads share:
+/// while the program answers nothing to one of them, another without a condition is answered. Of the
+/// one, so many wait, and the next are told at once to come again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn who_waits_for_the_program_holds_up_nobody_without_a_condition() {
+    const SENT: usize = SETS + 8;
+    let mut e = Env::new().await;
+    let other = Scope::Organization {
+        org: Name::new("other").unwrap(),
+    };
+    testing::write_project(&e.store, "other", "web").await;
+    e.put("iam/orgs/other/providers/idp", provider(&other, IDP))
+        .await;
+    e.grant(&other, "viewer", "bea").await;
+    let bea = As::of(uid(&e.store, &other).await, "bea");
+    e.grant_under(&org(), "viewer", "eve", cond("yes")).await;
+    e.grant(&org(), "viewer", "vic").await;
+    let held = Arc::new(Held::default());
+    let (gate, _opens) = (held.clone(), Opens(held.clone()));
+    let program = e.judged_by(move |r| {
+        gate.wait();
+        all_said(r)
+    });
+
+    let mut sent: FuturesUnordered<_> = (0..SENT).map(|_| e.reads("eve")).collect();
+    let mut refused = Vec::new();
+    let some_seconds = Duration::from_secs(5);
+    while let Ok(Some(got)) = tokio::time::timeout(some_seconds, sent.next()).await {
+        refused.push(got);
+        if refused.len() == SENT - WAITING_OF_ONE {
+            break;
+        }
+    }
+    let networks = "/v1/orgs/other/projects/web/networks";
+    assert_eq!(e.status(bea, "GET", networks).await, 200);
+    assert_eq!(e.reads("vic").await.0, 200, "of the same organization");
+    assert_eq!(refused.len(), SENT - WAITING_OF_ONE);
+    refused.iter().for_each(open);
+    assert!(program.asked().len() <= 2, "nothing was asked for them");
+
+    held.open();
+    let waited: Vec<_> = sent.map(|got| got.0).collect().await;
+    assert_eq!(waited, [200; WAITING_OF_ONE]);
     e.store.shutdown().await.unwrap();
 }
 

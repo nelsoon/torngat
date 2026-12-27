@@ -2,7 +2,8 @@
 //!
 //! [`judge`] is the one place that asks the evaluator for a decision: whoever asked it past this would
 //! decide without the answers to the formulas. A decision that no condition could change asks nothing,
-//! takes no turn and waits for nobody.
+//! takes no turn and waits for nobody. One that asks gives back its place among the reads first
+//! ([`crate::formulas`] has the bounds it passes).
 //!
 //! **A formula gives what it says of the node's tags and of the time of this one decision.** No answer is
 //! kept for another decision, not when the program is away either. One that is late, lost or not as it
@@ -17,14 +18,15 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::{Instant, sleep_until, timeout_at};
 use torngat_api::Name;
 use torngat_api::iam::{Node, RoleName, RoleOwner};
 use torngat_formula_client::message::{Failed, Truth};
 use torngat_formula_client::{CallError, Evaluated, Reason};
 use torngat_iam::{
-    Answer, Evaluator, Facts, Formula, Give, Gives, Outcome, Permission, Scope, Tags, Undecided,
-    Who,
+    Answer, Evaluator, Facts, Formula, FormulaOf, Give, Gives, Outcome, Permission, Scope, Tags,
+    Undecided, Who,
 };
 use uuid::Uuid;
 
@@ -58,16 +60,18 @@ pub(crate) struct Judged<'a> {
 }
 
 /// Decides `question` from what was read for it, `facts`, into which the time and the answers go.
+/// `places` are held for as long as these are; those to wait in replace them when formulas are asked.
 pub(crate) async fn judge<'a>(
     state: &AppState,
     evaluator: &'a dyn Evaluator,
     facts: &'a mut Facts,
+    places: &mut Vec<OwnedSemaphorePermit>,
     question: &'a Question<'a>,
 ) -> Judged<'a> {
     facts.now = Some(crate::handlers::now());
     let mut decision = Decision::of(evaluator, facts, question);
     if decision.is_open() {
-        let asked = answer(state, evaluator, facts, question).await;
+        let asked = answer(state, evaluator, facts, places, question).await;
         decision = Decision::of(evaluator, facts, question);
         if let Err(e) = asked {
             decision.outcome = Err(e);
@@ -165,6 +169,7 @@ async fn answer(
     state: &AppState,
     evaluator: &dyn Evaluator,
     facts: &mut Facts,
+    places: &mut Vec<OwnedSemaphorePermit>,
     question: &Question<'_>,
 ) -> Result<(), Undecided> {
     let by = Instant::now() + state.formulas.decided_within();
@@ -185,6 +190,17 @@ async fn answer(
     // Those of the organization first: of two that contradict each other, the first one counts.
     let mut asked: Vec<_> = asked.into_iter().map(|(f, of)| (of, f.clone())).collect();
     asked.sort();
+    let on_project = asked.iter().any(|(of, _)| *of == FormulaOf::Below);
+    match state.formulas.waits(&org, on_project) {
+        // The place among the reads is given back here.
+        Ok(to_wait) => *places = to_wait,
+        Err(why) => {
+            for (_, formula) in &asked {
+                state.loads.log_unanswered(facts, formula, &why.into());
+            }
+            return Ok(());
+        }
+    }
     let has = facts.tags()?;
     let sent = Sent::new(&has, asked.iter().map(|(_, f)| f));
     let (asked, contradict): (Vec<_>, Vec<_>) =
@@ -249,7 +265,7 @@ async fn results(
         if texts.is_empty() {
             break;
         }
-        let ask = program.conditions(org, on_project, texts.clone(), of);
+        let ask = program.conditions(org, on_project, texts.clone(), of, by);
         let answered = match timeout_at(by, ask).await {
             Ok(answered) => answered.map_err(Unanswered::Call),
             Err(_) => Err(Unanswered::Late),

@@ -555,7 +555,14 @@ impl Exchange {
             scope: on.scope(),
             gives: None,
         };
-        let judged = judge(state, &*evaluator, &mut read.facts, &question).await;
+        let judged = judge(
+            state,
+            &*evaluator,
+            &mut read.facts,
+            &mut read.places,
+            &question,
+        )
+        .await;
         match judged.outcome {
             Ok(outcome) => Ok(Some(matches!(outcome, Outcome::Allow { .. }))),
             // They may have one, under a condition.

@@ -11,6 +11,7 @@ use tempfile::TempDir;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use tokio::net::UnixListener;
+use tokio::time::Instant;
 use torngat_api::Name;
 use torngat_api::custom_limit::{LimitedKind, MAX_EXPRESSION_LEN};
 use torngat_formula_client::frame::{MAX_FRAME, read_frame, write_frame};
@@ -65,6 +66,11 @@ impl StandIn {
     fn bodies(&self) -> Vec<String> {
         self.bodies.lock().unwrap().clone()
     }
+}
+
+/// By when a call is to be over that has all the time it needs.
+fn later() -> Instant {
+    Instant::now() + Duration::from_secs(20)
 }
 
 /// Longer than any answer takes, on a loaded machine too.
@@ -136,7 +142,7 @@ async fn the_protocol_of_conditions_known_answers() {
     let formulas = ["true", "false", "resource.tags.team == 'core'"];
     let ran = p
         .client()
-        .evaluate_conditions(&formulas, &on, at("2027-03-01T00:00:00.5Z"))
+        .evaluate_conditions(&formulas, &on, at("2027-03-01T00:00:00.5Z"), later())
         .await
         .unwrap();
     assert_eq!(
@@ -240,7 +246,8 @@ async fn a_request_on_conditions_over_a_bound_is_not_sent() {
             .collect::<Vec<_>>(),
     );
     let full = [longest.as_str(); MAX_CONDITIONS];
-    let ran = c.evaluate_conditions(&full, &on, now).await.unwrap();
+    let ran = c.evaluate_conditions(&full, &on, now, later()).await;
+    let ran = ran.unwrap();
     assert!(ran.results.iter().all(Evaluated::passes));
     assert_eq!(ran.results.len(), 96);
     let sent = p.bodies();
@@ -255,7 +262,7 @@ async fn a_request_on_conditions_over_a_bound_is_not_sent() {
     ] {
         let unasked = CallError::Unasked;
         assert_eq!(c.check_conditions(formulas).await, Err(unasked));
-        let ran = c.evaluate_conditions(formulas, &on, now).await;
+        let ran = c.evaluate_conditions(formulas, &on, now, later()).await;
         assert_eq!(ran, Err(unasked));
     }
     assert_eq!(p.bodies().len(), sent.len());
@@ -290,6 +297,22 @@ async fn a_check_of_conditions_has_its_own_bound_and_no_other_escape() {
     assert_eq!(p.bodies().len(), 2);
 }
 
+/// Once the time that the call was given is over nothing is sent, on a connection that is there neither.
+#[tokio::test]
+async fn nothing_is_sent_when_nobody_waits_any_more() {
+    let p = StandIn::new(HELLO, r#"{"id":ID,"results":[{"value":true}]}"#);
+    let (c, none, now) = (p.client(), BTreeMap::new(), OffsetDateTime::now_utc());
+    let over = c.evaluate_conditions(&["true"], &none, now, Instant::now());
+    assert!(over.await.is_err());
+    let ran = c.evaluate_conditions(&["true"], &none, now, later()).await;
+    assert!(ran.is_ok());
+    let over = c.evaluate_conditions(&["true"], &none, now, Instant::now());
+    assert_eq!(over.await, Err(CallError::Busy));
+    let bodies = p.bodies();
+    let sent = bodies.iter().filter(|b| b.contains("formulas"));
+    assert_eq!(sent.count(), 1, "{bodies:?}");
+}
+
 /// A client is for limits or for conditions, and so is its program: the one is never asked about the
 /// other.
 #[tokio::test]
@@ -301,8 +324,8 @@ async fn limits_and_conditions_are_asked_of_their_own_program() {
     let asked = p.client().check(LimitedKind::Instance, &["true"]).await;
     assert_eq!(asked, Err(CallError::Unasked));
     let limits = p.client_for_limits();
-    let asked = limits.evaluate_conditions(&["true"], &none, now).await;
-    assert_eq!(asked, Err(CallError::Unasked));
+    let asked = limits.evaluate_conditions(&["true"], &none, now, later());
+    assert_eq!(asked.await, Err(CallError::Unasked));
     assert_eq!(p.bodies().len(), 0);
 
     // On the socket of the other.
@@ -312,8 +335,9 @@ async fn limits_and_conditions_are_asked_of_their_own_program() {
         .await;
     assert_eq!(ran, other);
     let q = StandIn::new(LIMITS, truth);
-    let ran = q.client().evaluate_conditions(&["true"], &none, now).await;
-    assert_eq!(ran, other);
+    let client = q.client();
+    let ran = client.evaluate_conditions(&["true"], &none, now, later());
+    assert_eq!(ran.await, other);
     assert_eq!((p.bodies().len(), q.bodies().len()), (1, 1));
 }
 

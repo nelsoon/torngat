@@ -112,6 +112,7 @@ async fn conditions(program: &str, testdata: &Path, socket: &Path) -> Result<usi
     let _running = Running::start(program, socket, &["conditions"]).await?;
     let mut formulas = Formulas::for_conditions(socket.to_owned());
     formulas.set_within(WITHIN);
+    let by = || tokio::time::Instant::now() + WITHIN;
     let (mut holding, mut wrong) = (0, 0);
     for v in vectors(testdata)? {
         let one = [v.formula.as_str()];
@@ -120,7 +121,7 @@ async fn conditions(program: &str, testdata: &Path, socket: &Path) -> Result<usi
             Err(CallError::Unasked) if v.refused.is_some() => continue,
             said => said?.results,
         };
-        let ran = formulas.evaluate_conditions(&one, &tags, now).await?;
+        let ran = formulas.evaluate_conditions(&one, &tags, now, by()).await?;
         let as_checked = match (&checked[..], v.refused) {
             ([CheckedCondition::Measured(m)], None) => m.names == v.reads && m.tags == v.tags,
             ([CheckedCondition::Failed(f)], Some(why)) => f.reason == why,
@@ -138,7 +139,9 @@ async fn conditions(program: &str, testdata: &Path, socket: &Path) -> Result<usi
     }
     let many = ["has(resource.tags.env) && request.time > timestamp('2020-01-01T00:00:00Z')";
         MAX_CONDITIONS];
-    let ran = formulas.evaluate_conditions(&many, &tags, now).await?;
+    let ran = formulas
+        .evaluate_conditions(&many, &tags, now, by())
+        .await?;
     if ran.results.len() != many.len() || !ran.results.iter().all(Evaluated::passes) {
         return Err("a full request on conditions does not pass".into());
     }

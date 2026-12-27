@@ -971,15 +971,17 @@ Only the API writes a type's record; the controller's passes read it, whether it
   The API asks it in **one place**, `judge` in `crates/apiserver/src/conditions.rs`, which makes every decision on a caller:
   1. It asks the evaluator. When that decides, no formula is asked: nearly every request ends here.
   2. When a condition without an answer keeps it open (`NoAnswer`), `formulas_asked` names the formulas that could make
-     the difference, those of the rules on what the caller gives to others too, each with where it is stored.
+     the difference, those of the rules on what the caller gives to others too, each with where it is stored. The
+     decision takes a place to wait in and gives back the one that it read in; with none free nothing is asked.
   3. The tags of the node are put under the names that these formulas have for them, found by the uids in their records.
   4. Those of the organization's role bindings and those of its deny rules are asked at the same time, in a request
      each. Then the evaluator is asked again; only while it is still open are those of the project's role bindings asked.
   5. What the program says goes into `Facts::answers`, and the evaluator decides with it. A formula without an answer
      is not there.
 
-  All of it has 500 ms (`DECIDED_WITHIN` in `formulas.rs`), with one time of day. `formulas.rs` also has the turns: two requests of
-  one organization at once, one of them for its projects. An answer is true, false, or that the formula needs a tag
+  All of it has 500 ms (`DECIDED_WITHIN` in `formulas.rs`), with one time of day. `formulas.rs` also has the bounds, each
+  with its number, in the order that a decision passes them: 64 decisions wait at once, 16 of one organization, and two requests of
+  one organization are with the program, one of them for its projects. An answer is true, false, or that the formula needs a tag
   that the node does not have, which gives nothing and does refuse. Without one the request is answered `503`, reason
   `CONDITION_UNANSWERED`.
 

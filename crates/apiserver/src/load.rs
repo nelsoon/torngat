@@ -17,7 +17,8 @@
 //! the freezes, the account and its newest code, and nothing that others of the organization write.
 //!
 //! At most [`SETS`] of these reads run at once in one program for users, and [`KEY_SETS`] for the
-//! administrator's keys, whose reads users therefore cannot hold up. The places of
+//! administrator's keys, whose reads users therefore cannot hold up. A decision that waits for the
+//! formula program has none of them ([`crate::formulas`]). The places of
 //! [`crate::places`] do not bound them, as a request that is sent on has none.
 
 use std::collections::BTreeSet;
@@ -53,7 +54,8 @@ use crate::tenancy::{path, read_state, record_key, state_key};
 use crate::{ApiError, freezes};
 
 /// Reads for a user's decision at once in one program, both listeners together. What each found
-/// counts until its decision is made, so together they hold at most this many times
+/// counts until its decision is made, or waits for the formula program
+/// ([`crate::formulas`]), so together they hold at most this many times
 /// [`torngat_store::MAX_SET_BYTES`], as stored.
 pub const SETS: usize = 32;
 /// The same for the administrator's keys, whose reads are five small records at most.
@@ -144,8 +146,9 @@ pub(crate) struct Loaded {
     /// For the emergency account, the id of the code that it has answered; `None`: it is not open, or
     /// is not there.
     pub(crate) opened_by: Option<String>,
-    /// Given back with the facts: the memory they take is bounded too.
-    _permit: Option<OwnedSemaphorePermit>,
+    /// Given back with the facts: the memory they take is bounded too. While a decision waits for the
+    /// formula program they are others than those of the reads ([`crate::conditions::judge`]).
+    pub(crate) places: Vec<OwnedSemaphorePermit>,
 }
 
 /// What a freeze says whose record is `hold` if it can be read.
@@ -278,7 +281,7 @@ impl Loads {
             }
         }
         Ok(Loaded {
-            _permit: Some(permit),
+            places: vec![permit],
             ..found
         })
     }
