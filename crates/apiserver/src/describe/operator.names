@@ -318,6 +318,8 @@ ServiceAccountSpecPatch
 ServiceAccountStatus
 SessionInfo
 SetUpOrganization
+SignInProvider
+SignInProviders
 SlotContents
 SlotName
 SocketAddress

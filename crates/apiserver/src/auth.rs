@@ -49,7 +49,7 @@ use crate::load::{AskedFor, Loaded, Loads, NodeRead, Stamp};
 use crate::role_bindings::role_as;
 use crate::routes::{self, Access, Place, ScopeFrom, Side};
 use crate::tenancy::path;
-use crate::tokens::{self, Presented, Vouched};
+use crate::tokens::{self, Presented, SignedInBy, Vouched};
 use crate::web::take_cookies;
 use crate::{ApiError, AppState, Gate, Listener, body_time, places, query};
 

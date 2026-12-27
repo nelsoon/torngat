@@ -215,8 +215,8 @@ pub enum Access {
     /// No permission: a person of the organization in the path, about the session they came with. An
     /// administrator's key has none, and is told so.
     Session,
-    /// Nobody known: the sign-in of an organization's emergency account
-    /// ([`crate::auth::emergency`]), which looks at no credential. No other route takes a caller that is
+    /// Nobody known: the sign-in of an organization's emergency account, and which providers its people
+    /// sign in with ([`crate::auth::emergency`]). It looks at no credential. No other route takes a caller that is
     /// not authenticated.
     Stranger,
     /// A permission, on the scope the path names.
@@ -886,9 +886,10 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         volume_types,
     };
     use crate::{
-        auth::emergency::enrolment, catalog, console, constraints, custom_limits, custom_roles,
-        deny_rules, emergency_account, freezes, identity_providers, images, networks,
-        role_bindings, roles, service_accounts, storage, tag_bindings, tags, tenancy, tokens,
+        auth::emergency::{enrolment, providers},
+        catalog, console, constraints, custom_limits, custom_roles, deny_rules, emergency_account,
+        freezes, identity_providers, images, networks, role_bindings, roles, service_accounts,
+        storage, tag_bindings, tags, tenancy, tokens,
     };
     use Group::*;
     use Verb::*;
@@ -1803,6 +1804,13 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         crate::auth::session::end_current,
     )
     .add(
+        Get,
+        providers::PATH,
+        Reads,
+        Access::Stranger,
+        providers::list,
+    )
+    .add(
         Post,
         EMERGENCY_CHALLENGE,
         Writes,
@@ -2661,7 +2669,9 @@ mod tests {
         let own = "/v1/orgs/{org}/sessions/current";
         assert_eq!(session, [(Verb::Get, own), (Verb::Delete, own)]);
         // The whole of what is asked by nobody known.
-        let of_the_emergency_account = [
+        let of_nobody_known = [
+            // Where a page can send somebody to sign in.
+            (Verb::Get, "/v1/orgs/{org}/signIn"),
             (Verb::Post, "/v1/orgs/{org}/emergency:challenge"),
             (Verb::Post, "/v1/orgs/{org}/emergency:signIn"),
             // With a code of the platform's operator, or a passkey of the account.
@@ -2669,7 +2679,7 @@ mod tests {
             (Verb::Post, "/v1/orgs/{org}/emergency:enrol"),
             (Verb::Post, "/v1/orgs/{org}/emergency:confirmEnrolment"),
         ];
-        assert_eq!(stranger, of_the_emergency_account);
+        assert_eq!(stranger, of_nobody_known);
         // Asked by a handler once it has read the body (`Authorized::also`), each with a test of
         // its own.
         let after_the_body = [
@@ -2814,6 +2824,7 @@ mod tests {
 /v1/orgs/{org}/roles/{role}
 /v1/orgs/{org}/denyRules
 /v1/orgs/{org}/denyRules/{rule}
+/v1/orgs/{org}/signIn
 /v1/orgs/{org}/emergency:challenge
 /v1/orgs/{org}/emergency:signIn
 /v1/orgs/{org}/emergency:beginEnrolment
@@ -2931,7 +2942,7 @@ mod tests {
         // passes. A change that comes here is decided as one of `KNOWN`: those that are here make a
         // session, as a frozen customer's people still sign in and read, its emergency account too, and
         // end one's own.
-        const NO_PERMISSION: [&str; 14] = [
+        const NO_PERMISSION: [&str; 15] = [
             "GET /v1/version",
             "GET /v1/roles",
             "GET /v1/roles/{role}",
@@ -2939,6 +2950,7 @@ mod tests {
             "POST /v1/orgs/{org}/sessions",
             "GET /v1/orgs/{org}/sessions/current",
             "DELETE /v1/orgs/{org}/sessions/current",
+            "GET /v1/orgs/{org}/signIn",
             "POST /v1/orgs/{org}/emergency:challenge",
             "POST /v1/orgs/{org}/emergency:signIn",
             // The use of a code of the operator. Its handler refuses a first one while the organization is
@@ -3670,6 +3682,7 @@ GET /v1/orgs/{org}/whoami signed-in
 POST /v1/orgs/{org}/sessions exchange
 GET /v1/orgs/{org}/sessions/current own-session
 DELETE /v1/orgs/{org}/sessions/current own-session
+GET /v1/orgs/{org}/signIn nobody-known
 POST /v1/orgs/{org}/emergency:challenge nobody-known
 POST /v1/orgs/{org}/emergency:signIn nobody-known
 POST /v1/orgs/{org}/emergency:beginEnrolment nobody-known
@@ -4009,6 +4022,7 @@ GET /v1/orgs/{org}/whoami: who belongs
 POST /v1/orgs/{org}/sessions: a provider's token
 GET /v1/orgs/{org}/sessions/current: whose session it is
 DELETE /v1/orgs/{org}/sessions/current: whose session it is
+GET /v1/orgs/{org}/signIn: nobody known
 POST /v1/orgs/{org}/emergency:challenge: nobody known
 POST /v1/orgs/{org}/emergency:signIn: nobody known
 POST /v1/orgs/{org}/emergency:beginEnrolment: nobody known

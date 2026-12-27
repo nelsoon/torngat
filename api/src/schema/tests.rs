@@ -77,7 +77,8 @@ described! {
         UsableFrom, ServiceAccountSpec, ServiceAccountKey, ServiceAccountStatus, ServiceAccount,
         CreateServiceAccountRequest, CreateServiceAccountKeyRequest;
     crate::identity: SubjectClaim, TokenAlgorithm, IdentityProviderSpec, IdentityProviderStatus,
-        IdentityProvider, DisableIdentityProvider, EnableIdentityProvider, Groups;
+        IdentityProvider, DisableIdentityProvider, EnableIdentityProvider, SignInProviders,
+        SignInProvider, Groups;
     crate::image: Checksum, ImageSource, ImageSpec, ImagePhase, ImageFormat, ImageStatus, Image;
     crate::join: CreateJoinTokenRequest, CreateRenewalTokenRequest, RenewalTokenInfo,
         JoinTokenInfo;

@@ -234,6 +234,17 @@ impl Signed<'_> {
         nonce.is_some_and(|nonce| nonce.starts_with(prefix))
     }
 
+    /// Whether the provider made it for the client `client`: its `azp`, or its one audience where it has
+    /// none ([`Unverified::vouched_by`] took no other without it).
+    pub fn is_for(&self, client: &str) -> bool {
+        let of = self.claims.get("azp").or_else(|| self.claims.get("aud"));
+        match of {
+            Some(Json::List(list)) => matches!(&list[..], [one] if one.text() == Some(client)),
+            Some(one) => one.text() == Some(client),
+            None => false,
+        }
+    }
+
     /// What the provider calls the person, to be shown to them beside the subject. Many providers let
     /// people choose it, so it decides nothing.
     pub fn shown_name(&self) -> Option<&str> {

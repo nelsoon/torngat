@@ -61,7 +61,7 @@ fn get(uri: &str, cookie: &str) -> Request<Body> {
 }
 
 /// The request of a page at `origin` that hands `token` in for a session of the web interface.
-fn web_exchange(token: &str, origin: Option<&str>) -> Request<Body> {
+pub(super) fn web_exchange(token: &str, origin: Option<&str>) -> Request<Body> {
     let asked = json!({"grant": "provider_token", "client": "web"});
     from(origin, request("POST", SESSIONS, token, asked))
 }
@@ -81,14 +81,23 @@ fn guess(cookie: &str, n: u32) -> String {
 }
 
 impl SignedIn {
-    async fn with_web() -> Self {
+    pub(super) async fn with_web() -> Self {
         let mut s = Self::new().await;
-        s.app = web_app(&s.e.st, &s.keys);
+        s.opens_to_browsers().await;
         s
     }
 
+    /// From now on with a web interface, and a client of the provider for it.
+    async fn opens_to_browsers(&mut self) {
+        // Of its first generation still: what is stored for a test says so.
+        let mut record = self.record(&org(), IDP);
+        record["spec"]["web_client_id"] = json!("torngat");
+        self.e.put(IDP_KEY, record).await;
+        self.app = web_app(&self.e.st, &self.keys);
+    }
+
     /// The token of a sign-in of the web interface, with `claims` in place of the usual ones.
-    fn web_token(&self, subject: &str, claims: Value) -> String {
+    pub(super) fn web_token(&self, subject: &str, claims: Value) -> String {
         let mut all = json!({"sub": subject, "nonce": "torngatw1.abc"});
         for (name, value) in claims.as_object().unwrap() {
             all[name] = value.clone();
@@ -238,7 +247,7 @@ async fn a_web_session_is_no_bearer() {
 async fn a_cookie_is_no_other_kind_s_credential() {
     let mut s = SignedIn::with_app().await;
     let without = s.app.clone();
-    s.app = web_app(&s.e.st, &s.keys);
+    s.opens_to_browsers().await;
     let cookie = s.cookie("ann").await;
     let add = |mut req: Request<Body>| {
         let cookie = HeaderValue::from_str(&cookie).unwrap();
@@ -802,7 +811,7 @@ async fn a_console_takes_no_cookie() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn each_credential_has_one_door() {
     let mut s = SignedIn::with_app().await;
-    s.app = web_app(&s.e.st, &s.keys);
+    s.opens_to_browsers().await;
     let nobody = nothing(&s).await;
     let (cookie, cli) = (s.cookie("ann").await, s.signed("ann").await);
     let at_browsers = |mut req: Request<Body>| {

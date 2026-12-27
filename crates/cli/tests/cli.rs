@@ -1061,6 +1061,28 @@ async fn an_identity_provider_is_recorded_changed_and_deleted() {
         (&json!("b"), &json!(["profile"]))
     );
 
+    // The web interface's is accepted beside those there are, and is not what a person's machine signs
+    // in with.
+    let web = e.ok(&corp("update", &["--web-client-id=w"])).await.json();
+    assert_eq!(web["spec"]["audiences"], json!(["a", "b", "w"]));
+    assert_eq!(web["spec"]["web_client_id"], "w");
+    refused(
+        &corp("update", &["--client-id=a"]),
+        1,
+        "web_client_id must be",
+    )
+    .await;
+    let two = ["--client-id=a", "--web-client-id=w"];
+    let web = e.ok(&corp("update", &two)).await.json();
+    assert_eq!(web["spec"]["audiences"], json!(["a", "w"]));
+    let o = e.ok(&corp("login-file", &[])).await.json();
+    assert_eq!(o["client_id"], "a");
+    let both = ["--web-client-id=w", "--no-web-client-id"];
+    refused(&corp("update", &both), 2, "cannot be used with").await;
+    let back = ["--client-id=a", "--client-id=b", "--no-web-client-id"];
+    let back = e.ok(&corp("update", &back)).await.json();
+    assert_eq!(back["spec"], changed["spec"]);
+
     // Within the minute: only the emergency stop.
     for args in [corp("update", &["--new-keys"]), corp("create", &new)] {
         let why = if args[1] == "create" {

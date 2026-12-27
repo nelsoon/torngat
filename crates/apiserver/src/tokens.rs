@@ -22,7 +22,7 @@ use axum::Extension;
 use axum::http::{HeaderMap, header};
 use time::OffsetDateTime;
 use tokio::time::Instant;
-use torngat_api::identity::{IdentityProvider, SubjectClaim, TokenAlgorithm};
+use torngat_api::identity::{IdentityProvider, SignInProvider, SubjectClaim, TokenAlgorithm};
 use torngat_api::session::WEB_NONCE_PREFIX;
 use torngat_api::tenancy::State as Life;
 use torngat_api::whoami::WhoAmI;
@@ -110,7 +110,19 @@ struct Inner {
     sessions: ReadPlaces,
     account_keys: ReadPlaces,
     strangers: ReadPlaces,
+    lookups: ReadPlaces,
     enrolments: ReadPlaces,
+}
+
+/// What somebody who is not known asks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StrangerAsks {
+    /// With a passkey.
+    ToSignIn,
+    /// To use a code, or to enrol a passkey without one.
+    WithACode,
+    /// Which providers the organization's people sign in with.
+    ForProviders,
 }
 
 /// The providers of one organization, locked while they are read: the others who ask wait for it.
@@ -140,6 +152,30 @@ pub(crate) struct Known {
     pub(crate) old: bool,
 }
 
+impl Known {
+    /// Those that people sign in with in a browser. Of none it is only said when that is so now.
+    pub(crate) fn of_the_web(&self) -> Result<Vec<SignInProvider>, ApiError> {
+        let all = match &*self.providers {
+            Providers::None => &[][..],
+            Providers::Unreadable => return Err(ApiError::SignInUnchecked),
+            Providers::Of { providers, .. } => providers,
+        };
+        let of_the_web = |v: &Vouches| {
+            Some(SignInProvider {
+                client_id: v.web_client.clone().filter(|_| !v.provider.disabled)?,
+                name: v.name.clone(),
+                issuer: v.provider.issuer.clone(),
+                scopes: v.scopes.clone(),
+            })
+        };
+        let found: Vec<_> = all.iter().filter_map(of_the_web).collect();
+        match found.is_empty() && self.old {
+            true => Err(ApiError::SignInUnchecked),
+            false => Ok(found),
+        }
+    }
+}
+
 /// The identity providers of an organization, as read.
 #[derive(Debug)]
 pub(crate) enum Providers {
@@ -162,6 +198,9 @@ pub(crate) struct Vouches {
     uid: Uuid,
     /// What its server's certificate is checked with, when it says.
     certificate: Option<String>,
+    /// What the web interface's pages sign in with; `None`: they do not.
+    web_client: Option<String>,
+    scopes: Vec<String>,
     groups_are_names: bool,
     generation: u64,
     /// The record as it was read.
@@ -177,6 +216,27 @@ pub(crate) struct Checked {
     pub(crate) vouched: Vouched,
 }
 
+/// What somebody signed in with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SignedInBy {
+    /// A program on their machine.
+    Program,
+    /// The pages of the web interface.
+    Pages,
+    /// Pages with a token for another client than the provider's record has for those.
+    PagesOfAnotherClient,
+}
+
+impl SignedInBy {
+    /// What a session of the web interface asks for, or one of any other client.
+    pub(crate) fn asked(web: bool) -> Self {
+        match web {
+            true => Self::Pages,
+            false => Self::Program,
+        }
+    }
+}
+
 /// What a session keeps of the token and the record it was made from.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Vouched {
@@ -184,8 +244,7 @@ pub(crate) struct Vouched {
     pub(crate) issued: OffsetDateTime,
     /// The `metadata.generation` of the provider's record.
     pub(crate) generation: u64,
-    /// Whether the sign-in was the web interface's.
-    pub(crate) web: bool,
+    pub(crate) by: SignedInBy,
 }
 
 /// A token of somebody who calls `organization`, to be checked, and again when the record that it
@@ -252,7 +311,12 @@ impl Presented {
         let signed = verified(token, &by.provider, known, || {
             keys.unknown_key(record, asked)
         })?;
-        let web = signed.has_nonce_of(WEB_NONCE_PREFIX);
+        let of_the_web = by.web_client.as_deref().is_some_and(|c| signed.is_for(c));
+        let signed_in_by = match (signed.has_nonce_of(WEB_NONCE_PREFIX), of_the_web) {
+            (false, _) => SignedInBy::Program,
+            (true, true) => SignedInBy::Pages,
+            (true, false) => SignedInBy::PagesOfAnotherClient,
+        };
         let identity = signed.check(now()).map_err(|refusal| {
             tracing::info!(%org, provider = %by.name, %refusal, "a token was refused");
             ApiError::TokenRefused(refusal)
@@ -278,7 +342,7 @@ impl Presented {
             vouched: Vouched {
                 issued: identity.issued(),
                 generation: by.generation,
-                web,
+                by: signed_in_by,
             },
         })
     }
@@ -323,6 +387,7 @@ impl SignIn {
             sessions: ReadPlaces::new(session::READS, READS_EACH),
             account_keys: ReadPlaces::new(account::READS, READS_EACH),
             strangers: ReadPlaces::new(emergency::AT_ONCE, emergency::AT_ONCE_EACH),
+            lookups: ReadPlaces::new(emergency::AT_ONCE, emergency::AT_ONCE_EACH),
             enrolments: ReadPlaces::new(emergency::AT_ONCE, emergency::AT_ONCE_EACH),
         };
         Self(Arc::new(inner), None)
@@ -348,12 +413,13 @@ impl SignIn {
         self.0.sessions.take(self.1)
     }
 
-    /// The place of a request of nobody known; those with a code have theirs apart, so that sign-ins
-    /// do not keep a recovery out.
-    pub(crate) fn stranger(&self, with_a_code: bool) -> Option<ReadPlace> {
-        let places = match with_a_code {
-            true => &self.0.enrolments,
-            false => &self.0.strangers,
+    /// The place of a request of nobody known. Each kind has its own, so that sign-ins do not keep a
+    /// recovery out, nor who asks for the providers either.
+    pub(crate) fn stranger(&self, asks: StrangerAsks) -> Option<ReadPlace> {
+        let places = match asks {
+            StrangerAsks::ToSignIn => &self.0.strangers,
+            StrangerAsks::WithACode => &self.0.enrolments,
+            StrangerAsks::ForProviders => &self.0.lookups,
         };
         places.take(self.1)
     }
@@ -494,6 +560,8 @@ impl Vouches {
             name: record.metadata.name,
             uid: record.metadata.uid,
             certificate: record.spec.trusted_certificate().map(str::to_owned),
+            web_client: record.spec.web_client_id,
+            scopes: record.spec.scopes,
             groups_are_names: record.spec.groups_are_names,
             generation: record.metadata.generation,
             stamp,

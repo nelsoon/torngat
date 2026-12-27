@@ -561,6 +561,9 @@ of its reads, lists, creates and changes:
   release: with an older one it cannot start (`217/USER`), and nothing else is affected.
 - `--web-origin` and `--sign-in-origin` are gone (breaking, if you set them): take them out of your drop-in of
   `torngat-controller-tenant.service`, or it does not start, and write the names in the file.
+- An identity provider has a new setting, the client id that the web interface signs people in with:
+  `torngat provider update ORG/PROVIDER --web-client-id ID` ([for the web interface](identity-providers.md#for-the-web-interface)). Nobody can use it
+  before the sign-in pages offer it. Update all controllers before you set it: an older one does not know it.
 - An organization has a new setting, how long such a session lasts: `torngat org update ORG --web-session SECONDS`
   ([organizations](organizations.md#how-long-a-session-in-a-browser-lasts)). Update all controllers before you set it: an older
   one can remove it at the next change of the organization.

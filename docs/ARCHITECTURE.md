@@ -1380,13 +1380,15 @@ instance's link cleared (one transaction).
   (`crates/apiserver/src/auth/emergency.rs`), for one session at a fixed key. The operators' API makes the
   codes (`:newSetupCode` for an organization with nothing in it, `:recoverEmergencyAccount`;
   `crates/apiserver/src/platform/emergency_codes.rs`), and a code is used at `emergency:beginEnrolment`,
-  `:enrol` and `:confirmEnrolment` (`crates/apiserver/src/auth/emergency/enrolment.rs`). These five are
-  the only routes that take a request of nobody known. The same three enrol another passkey, up to four, for
+  `:enrol` and `:confirmEnrolment` (`crates/apiserver/src/auth/emergency/enrolment.rs`). These five and
+  `GET /v1/orgs/{org}/signIn` (below) are the only routes that take a request of nobody known. The same three enrol another passkey, up to four, for
   the account itself, which brings no code but the answer of a passkey that it has. An `admin` removes one at
   `emergency:removePasskey` (`crates/apiserver/src/emergency_account.rs`), never the last.
 - An organization's identity providers (`api/src/identity.rs`, `crates/apiserver/src/identity_providers.rs`):
-  recorded, changed and deleted at `/v1/orgs/{org}/identityProviders`. In the
-  keyspace `iam`:
+  recorded, changed and deleted at `/v1/orgs/{org}/identityProviders`. One of a provider's client ids can be
+  the web interface's (`web_client_id`): `GET /v1/orgs/{org}/signIn` tells a page of the sign-in, before anybody is
+  known, the providers that have one (`crates/apiserver/src/auth/emergency/providers.rs`), and the exchange makes a session of
+  the web interface only of a token for that client. In the keyspace `iam`:
 
   | Key | Holds |
   |---|---|

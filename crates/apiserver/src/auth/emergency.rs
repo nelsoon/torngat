@@ -1,6 +1,7 @@
 //! The sign-in of an organization's emergency account (#557), with a passkey, and the account's session.
-//! The use of a code, with which it gets that passkey, is in [`enrolment`]. Their routes are the only
-//! ones that take a request of nobody known. The checks of the passkey and what is stored of
+//! The use of a code, with which it gets that passkey, is in [`enrolment`]. Their routes, and the
+//! one that says which providers a page can send somebody to ([`providers`]), are the only ones that take a
+//! request of nobody known. The checks of the passkey and what is stored of
 //! the account are `torngat-accounts`'; this reads, asks it, and writes.
 //!
 //! - What a stranger learns is one answer, whether there is no such organization, no account in it, one
@@ -16,6 +17,8 @@
 //! - The session is at one fixed key, so there is never more than one: a new one takes the place of the
 //!   last. It is therefore in no count of the organization's sessions, and a full organization does not
 //!   keep the account out.
+
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use axum::extract::{Extension, Path};
 use base64::Engine as _;
@@ -43,9 +46,10 @@ use crate::handlers::{body, now, query, store_key};
 use crate::load::LOAD_WITHIN;
 use crate::tenancy::empty::{refuse_frozen, refuse_in_use};
 use crate::tenancy::{Body, read_state, resolved, state_key};
-use crate::tokens::SignIn;
+use crate::tokens::{SignIn, StrangerAsks};
 
 pub(crate) mod enrolment;
+pub(crate) mod providers;
 
 /// Requests of strangers here at once in one program, and from one address. Chosen, not measured.
 pub(crate) const AT_ONCE: usize = 32;
@@ -60,6 +64,8 @@ pub(crate) struct Stranger {
     state: AppState,
     by: SignIn,
     source: Option<Source>,
+    /// Set by a handler whose answer says that nothing is there, and is no `401`: it counts as one.
+    found_nothing: Arc<AtomicBool>,
     /// Held until the request is over, and what it began in the store.
     _place: Arc<ReadPlace>,
 }
@@ -102,18 +108,24 @@ pub(super) async fn let_in(
         true => ApiError::BodyTooSlow,
         false => invalid("the body is too long, or was cut"),
     })?;
-    let with_a_code = admitted
-        .route
-        .is_some_and(|r| enrolment::PATHS.contains(&r.path));
-    let place = by.stranger(with_a_code).ok_or(ApiError::SignInBusy)?;
+    let asks = match admitted.route.map(|r| r.path) {
+        Some(providers::PATH) => StrangerAsks::ForProviders,
+        Some(path) if enrolment::PATHS.contains(&path) => StrangerAsks::WithACode,
+        _ => StrangerAsks::ToSignIn,
+    };
+    let place = by.stranger(asks).ok_or(ApiError::SignInBusy)?;
+    let found_nothing = Arc::<AtomicBool>::default();
     head.extensions.insert(Stranger {
         state: gate.state.clone(),
         by,
         source,
+        found_nothing: found_nothing.clone(),
         _place: Arc::new(place),
     });
     let answer = next.run(Request::from_parts(head, body.into())).await;
-    if let (StatusCode::UNAUTHORIZED, Some(check)) = (answer.status(), admitted.in_check) {
+    let refused =
+        answer.status() == StatusCode::UNAUTHORIZED || found_nothing.load(Ordering::Relaxed);
+    if let Some(check) = admitted.in_check.filter(|_| refused) {
         check.refused(Instant::now());
     }
     Ok(answer)

@@ -656,6 +656,32 @@ fn a_nonce_is_that_of_the_sign_in_or_not_there() {
     }
 }
 
+/// Of several audiences the one that asked is `azp`: that another is among them says nothing.
+#[test]
+fn a_token_is_for_the_client_that_asked() {
+    let mut d = Double::new();
+    d.record.audiences = vec!["cli".into(), "web".into()];
+    for (claims, web, cli) in [
+        (json!({"aud": "web"}), true, false),
+        (json!({"aud": ["web"]}), true, false),
+        (json!({"aud": "cli"}), false, true),
+        (json!({"aud": "web", "azp": "cli"}), false, true),
+        (json!({"aud": ["web", "cli"], "azp": "cli"}), false, true),
+        (json!({"aud": ["web", "cli"], "azp": "web"}), true, false),
+        (json!({"aud": ["web", "api"], "azp": "web"}), true, false),
+    ] {
+        let token = d.signer.with(claims.clone());
+        let token = Unverified::parse(token.as_bytes()).unwrap();
+        let signed = token.verify(&d.record, &d.keys).unwrap();
+        assert_eq!(
+            (signed.is_for("web"), signed.is_for("cli")),
+            (web, cli),
+            "{claims}"
+        );
+        assert!(!signed.is_for("api") && !signed.is_for(""), "{claims}");
+    }
+}
+
 #[test]
 fn the_shown_name_is_the_first_that_can_be_shown() {
     let d = Double::new();

@@ -112,6 +112,11 @@ pub(crate) struct Settings {
     /// else. Several (at most 4): the option again
     #[arg(long = "client-id")]
     client_ids: Vec<String>,
+    /// The client id that the web interface signs people in with, registered at the provider without a
+    /// secret. It is accepted beside those of --client-id. Without it nobody signs in in a browser with
+    /// this provider
+    #[arg(long, value_name = "ID")]
+    web_client_id: Option<String>,
     /// A signature algorithm accepted. Several: the option again. A new provider accepts ES256 when
     /// none is given
     #[arg(long = "algorithm", value_parser = ["ES256", "RS256", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"])]
@@ -144,6 +149,10 @@ impl Settings {
         let list = |l: &Vec<String>| (!l.is_empty()).then(|| json!(l));
         let fields = [
             ("audiences", list(&self.client_ids)),
+            (
+                "web_client_id",
+                self.web_client_id.as_ref().map(|c| json!(c)),
+            ),
             ("algorithms", list(&self.algorithms)),
             ("groups_claim", self.groups_claim.as_ref().map(|c| json!(c))),
             ("groups_are_names", self.groups_are_names.map(Value::from)),
@@ -155,6 +164,20 @@ impl Settings {
         Ok(given.collect())
     }
 
+    /// Puts the client of the web interface, if one is given, among the client ids of `spec`, or of
+    /// `stored` where `spec` gives none.
+    fn accept_web_client(&self, spec: &mut Value, stored: &Value) {
+        let Some(id) = &self.web_client_id else {
+            return;
+        };
+        let all = spec.get("audiences").or(stored.get("audiences"));
+        let mut all = all.and_then(Value::as_array).cloned().unwrap_or_default();
+        if !all.contains(&json!(id)) {
+            all.push(json!(id));
+        }
+        spec["audiences"] = json!(all);
+    }
+
     /// The spec of a new provider with these.
     fn of_new(&self, issuer: &str, subject_claim: Option<&str>) -> Result<Value, String> {
         let mut spec = json!({"issuer": issuer});
@@ -164,6 +187,7 @@ impl Settings {
         for (field, value) in self.fields()? {
             spec[field] = value;
         }
+        self.accept_web_client(&mut spec, &Value::Null);
         if spec.get("audiences").is_none() {
             return Err("give --client-id".into());
         }
@@ -264,6 +288,9 @@ pub(crate) enum ProviderCmd {
         /// Trust the system's certificate authorities again. Throws away the keys held
         #[arg(long, conflicts_with = "provider_ca")]
         no_provider_ca: bool,
+        /// Let nobody sign in in a browser with this provider. The client id stays among those accepted
+        #[arg(long, conflicts_with = "web_client_id")]
+        no_web_client_id: bool,
         /// Refuse every token issued before this time (RFC 3339), so that everybody signs in
         /// again. Give a time 60 seconds ahead: the provider's clock can be a minute ahead of yours
         #[arg(long, value_name = "TIME", value_parser = parse_time)]
@@ -339,6 +366,7 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), 
             settings,
             no_provider_ca,
             no_scopes,
+            no_web_client_id,
             tokens_not_before,
             new_keys,
         } => {
@@ -348,6 +376,9 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), 
             }
             if *no_scopes {
                 fields.push(("scopes", json!([])));
+            }
+            if *no_web_client_id {
+                fields.push(("web_client_id", Value::Null));
             }
             if let Some(time) = tokens_not_before {
                 fields.push(("tokens_not_before", json!(time)));
@@ -368,6 +399,8 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), 
                     let now = stored["keys_generation"].as_u64().unwrap_or(0);
                     spec.insert("keys_generation".into(), json!(now.wrapping_add(1)));
                 }
+                let mut spec = Value::Object(spec);
+                settings.accept_web_client(&mut spec, stored);
                 json!({"spec": spec})
             })
             .await?;
@@ -416,7 +449,11 @@ fn login_file(
         let list = spec[field].as_array().into_iter().flatten();
         list.filter_map(|t| t.as_str().map(str::to_owned)).collect()
     };
-    let clients = texts("audiences");
+    let mut clients = texts("audiences");
+    if client_id.is_none() && clients.len() > 1 {
+        // The web interface's is not for people's own machines.
+        clients.retain(|id| spec["web_client_id"].as_str() != Some(id));
+    }
     let client = match (client_id, &clients[..]) {
         (None, [one]) => one.clone(),
         (None, _) => return Err("the provider has several client ids: give --client-id".into()),

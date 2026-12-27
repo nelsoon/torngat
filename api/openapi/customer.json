@@ -2732,6 +2732,13 @@
               }
             ],
             "description": "Tokens issued before it, by the provider's clock, are refused: everybody signs in again. The server refuses to set it more than 120 seconds ahead of its own clock."
+          },
+          "web_client_id": {
+            "description": "The one of `audiences` that the pages of the web interface sign in with: a client registered at the provider without a secret, as the pages can keep none. Without it nobody signs in in a browser with this provider. A session of the web interface is made only of a token for this client. Of an organization's provider: nobody signs in with the platform's yet.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -2826,6 +2833,13 @@
               }
             ],
             "description": "Tokens issued before it, by the provider's clock, are refused: everybody signs in again. The server refuses to set it more than 120 seconds ahead of its own clock."
+          },
+          "web_client_id": {
+            "description": "The one of `audiences` that the pages of the web interface sign in with: a client registered at the provider without a secret, as the pages can keep none. Without it nobody signs in in a browser with this provider. A session of the web interface is made only of a token for this client. Of an organization's provider: nobody signs in with the platform's yet.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
@@ -2910,6 +2924,13 @@
               }
             ],
             "description": "Tokens issued before it, by the provider's clock, are refused: everybody signs in again. The server refuses to set it more than 120 seconds ahead of its own clock."
+          },
+          "web_client_id": {
+            "description": "The one of `audiences` that the pages of the web interface sign in with: a client registered at the provider without a secret, as the pages can keep none. Without it nobody signs in in a browser with this provider. A session of the web interface is made only of a token for this client. Of an organization's provider: nobody signs in with the platform's yet.",
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -5336,6 +5357,51 @@
           "expire_time",
           "expires_in",
           "client"
+        ],
+        "type": "object"
+      },
+      "SignInProvider": {
+        "description": "What a page needs to send a person to an identity provider.",
+        "properties": {
+          "client_id": {
+            "description": "The `web_client_id`.",
+            "type": "string"
+          },
+          "issuer": {
+            "description": "The provider's address, compared with a token's `iss` byte for byte.",
+            "type": "string"
+          },
+          "name": {
+            "$ref": "#/components/schemas/Name"
+          },
+          "scopes": {
+            "description": "What to ask for besides `openid`.",
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "name",
+          "issuer",
+          "client_id",
+          "scopes"
+        ],
+        "type": "object"
+      },
+      "SignInProviders": {
+        "description": "The answer to `GET /v1/orgs/{org}/signIn`: the identity providers that people of the organization sign in with in a browser, those with a `web_client_id` that are not disabled. It is empty where there is none, and the same where there is no such organization. Anybody can read it.",
+        "properties": {
+          "providers": {
+            "items": {
+              "$ref": "#/components/schemas/SignInProvider"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "providers"
         ],
         "type": "object"
       },
@@ -8542,7 +8608,7 @@
     },
     "/v1/orgs/{org}/emergency:beginEnrolment": {
       "post": {
-        "description": "Asks for no credential, and looks at none: the sign-in of the organization's emergency account, which the web interface's sign-in pages alone may ask for.",
+        "description": "Asks for no credential, and looks at none: for the sign-in pages of the web interface, which alone may ask it.",
         "operationId": "iam.emergency.beginEnrolment",
         "parameters": [
           {
@@ -8620,7 +8686,7 @@
     },
     "/v1/orgs/{org}/emergency:challenge": {
       "post": {
-        "description": "Asks for no credential, and looks at none: the sign-in of the organization's emergency account, which the web interface's sign-in pages alone may ask for.",
+        "description": "Asks for no credential, and looks at none: for the sign-in pages of the web interface, which alone may ask it.",
         "operationId": "iam.emergency.challenge",
         "parameters": [
           {
@@ -8697,7 +8763,7 @@
     },
     "/v1/orgs/{org}/emergency:confirmEnrolment": {
       "post": {
-        "description": "Asks for no credential, and looks at none: the sign-in of the organization's emergency account, which the web interface's sign-in pages alone may ask for.",
+        "description": "Asks for no credential, and looks at none: for the sign-in pages of the web interface, which alone may ask it.",
         "operationId": "iam.emergency.confirmEnrolment",
         "parameters": [
           {
@@ -8775,7 +8841,7 @@
     },
     "/v1/orgs/{org}/emergency:enrol": {
       "post": {
-        "description": "Asks for no credential, and looks at none: the sign-in of the organization's emergency account, which the web interface's sign-in pages alone may ask for.",
+        "description": "Asks for no credential, and looks at none: for the sign-in pages of the web interface, which alone may ask it.",
         "operationId": "iam.emergency.enrol",
         "parameters": [
           {
@@ -8937,7 +9003,7 @@
     },
     "/v1/orgs/{org}/emergency:signIn": {
       "post": {
-        "description": "Asks for no credential, and looks at none: the sign-in of the organization's emergency account, which the web interface's sign-in pages alone may ask for.",
+        "description": "Asks for no credential, and looks at none: for the sign-in pages of the web interface, which alone may ask it.",
         "operationId": "iam.emergency.signIn",
         "parameters": [
           {
@@ -16312,6 +16378,92 @@
           }
         ],
         "x-torngat-access": "own-session",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/signIn": {
+      "get": {
+        "description": "Asks for no credential, and looks at none: for the sign-in pages of the web interface, which alone may ask it.",
+        "operationId": "iam.signIn.listProviders",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
+            "in": "query",
+            "name": "consistency",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Consistency"
+            }
+          },
+          {
+            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
+            "in": "query",
+            "name": "min_revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SignInProviders"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [],
+        "x-torngat-access": "nobody-known",
         "x-torngat-scope": "organization"
       }
     },

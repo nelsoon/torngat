@@ -29,7 +29,7 @@ use crate::handlers::{now, store_key};
 use crate::load::{LOAD_WITHIN, Loaded};
 use crate::shape::Form;
 use crate::tenancy::{read_state, state_key};
-use crate::tokens::SignIn;
+use crate::tokens::{SignIn, SignedInBy};
 use crate::web::no_cookie;
 
 /// Reads of sessions at once in one program: past them, `503` to come again. Chosen, not measured.
@@ -163,7 +163,7 @@ impl Sent {
             vouched: Some(Vouched {
                 issued: stored.token_iat(),
                 generation: stored.provider_generation(),
-                web: self.cookie,
+                by: SignedInBy::asked(self.cookie),
             }),
             session: Some(Arc::new(Open {
                 id: token.id().id().to_owned(),

@@ -1291,7 +1291,8 @@ async fn no_tenant_route_shows_an_operator_field() {
             continue;
         }
         if route.access == Access::Stranger {
-            // What it answers: `the_emergency_account_signs_in_with_its_passkey`.
+            // What they answer: `the_emergency_account_signs_in_with_its_passkey`,
+            // `anybody_learns_where_an_organization_signs_in`.
             let at = uri(route.path, &names);
             let ask = ask(Stored::live(), "", "");
             is_refused(&what, 401, e.send(route, &at, &ask, false).await);

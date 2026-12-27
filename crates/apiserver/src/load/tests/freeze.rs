@@ -638,8 +638,9 @@ async fn a_side_tells_of_no_freeze_of_an_organization_it_does_not_serve() {
                 let (only, method) = (Some(side), method.as_str());
                 let by_key = Roles::default();
                 let by_key = e.call_on(only, true, by_key, method, &uri, json!({})).await;
-                let of_strangers = path.starts_with("/v1/orgs/{org}/emergency:")
-                    && !path.ends_with(":removePasskey");
+                let of_strangers = path.ends_with("/signIn")
+                    || path.starts_with("/v1/orgs/{org}/emergency:")
+                        && !path.ends_with(":removePasskey");
                 if of_strangers && side == Side::Tenant {
                     // It looks at no credential, and nobody signs in so here.
                     assert_eq!(by_key.0, StatusCode::UNAUTHORIZED, "{method} {uri}");

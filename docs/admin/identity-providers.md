@@ -49,6 +49,7 @@ A provider is written `ORG/PROVIDER`. Options, for `create` and `update`:
 | Option | Meaning | Default |
 |---|---|---|
 | `--client-id ID` | a client id accepted; give the option again for more (at most 4) | none: needed |
+| `--web-client-id ID` | the client id that the web interface signs people in with ([below](#for-the-web-interface)); it is accepted beside the others, and counts among the 4 | none: nobody signs in in a browser |
 | `--algorithm NAME` | a signature algorithm accepted: `ES256`, `RS256`, `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`; again for more | `ES256` |
 | `--subject-claim` | what names a person: `sub` or `oid`. **For `create` only: it never changes** | `sub` |
 | `--groups-claim NAME` | the part of a token that lists the person's groups; `""` reads none | `groups` |
@@ -59,7 +60,8 @@ A provider is written `ORG/PROVIDER`. Options, for `create` and `update`:
 
 An `update` replaces what you give and keeps the rest: to add a client id, give the ones there are too. `update` has
 more: `--tokens-not-before` and `--new-keys` (below), `--no-provider-ca` to trust the system's authorities again, and
-`--no-scopes` to ask for `openid` alone again.
+`--no-scopes` to ask for `openid` alone again, and `--no-web-client-id` to let nobody sign in in a browser.
+**Any change of a provider's settings ends the sessions of its people**: they sign in again.
 
 An organization has at most 4 providers, each with another issuer. A name is used once: after `delete` it is never free
 again in that organization.
@@ -112,6 +114,22 @@ torngat --api https://api-1.example.com:8443,https://api-2.example.com:8443 \
 
 Without the file, tell people the issuer and the client id, exactly as recorded, and the options they need. A provider that takes the client's
 secret only in an `Authorization` header (`client_secret_basic`) is not supported.
+
+## For the web interface
+
+**The sign-in pages do not offer a provider yet**: you can record the client now, and people use it once they do.
+
+- Register a second client at the provider, for a web page ("single-page application", public), **without a secret**: a page
+  cannot keep one. A provider that lets one registration serve both kinds can have one client id for both. What the client's
+  redirect address is will be said here with the pages.
+- Give its client id: `torngat provider update acme/corp --web-client-id torngat-acme-web`.
+- With a provider that names a person differently to each client, the same person is two. For Microsoft Entra ID use
+  `--subject-claim oid`; at Keycloak and Okta do not choose "pairwise" subjects.
+- Google wants a secret of a web client, so its people cannot sign in in a browser: they use `torngat login`.
+- **Anybody can then ask where the people of an organization sign in**, by the organization's name: the provider's name,
+  issuer, client id and scopes. Where there is nothing to tell, the answer does not say whether there is such an
+  organization. After 10 such answers in a minute an address waits for the rest of it, for everything that it asks of the API.
+- When you change it to another client id, the old one stays among those accepted: give `--client-id` with the ones to keep.
 
 ## The platform's own providers, for operators
 
@@ -195,14 +213,10 @@ fetched again as long as the provider lists it.
   it.** An administrator's key, an `admin` of another provider and a service account are not asked. Nothing asks about another
   change that signs them out for good, such as other client ids. The
   [emergency account](organizations.md#its-emergency-account) of an organization is not asked either, and can enable the provider
-  again once the sign-in pages exist.
-- **A damaged record.** While a provider's record cannot be read, the organization's people and service accounts are answered
-  `UNAVAILABLE`, and nobody signs in with a provider. One thing still works: an `admin` who signed in before, with another provider,
-  or a service account that is `admin`, can stop a provider that is not damaged: `torngat provider disable` with its name, as `list`
-  does not answer. The [emergency account](organizations.md#its-emergency-account) is not held back at all, once the
-  sign-in pages exist. The repair needs it or an administrator's key, and even for them reading the record and listing the
-  organization's providers answer `UNAVAILABLE`, and recording another one is refused with a message that names it. `torngat provider
-  delete acme/corp` then refuses too, and gives an etag: give it back with `--etag` to delete the record all the same. The name
+  again once the web interface has that action.
+- **A damaged record.** When a provider's record cannot be read, reading it and listing the organization's providers
+  answer `UNAVAILABLE`, and recording another one is refused with a message that names it. `torngat provider delete
+  acme/corp` then refuses too, and gives an etag: give it back with `--etag` to delete the record all the same. The name
   stays taken: record the provider again under another one. While a deny rule is about a user or a group of it, the delete is
   refused with the rule's name: keep a copy of the rule, delete it, and make it again for the new provider. Then give its users
   and groups their roles again: those they had were for the deleted one, and count for nothing.
@@ -215,7 +229,7 @@ fetched again as long as the provider lists it.
 since is enabled. Compare `torngat provider list --org` with what you know of each organization, and `torngat provider
 list --platform` with the platform's own, and disable those again first.
 What was changed since the backup is lost too: a sign-out (`--tokens-not-before`), so that older tokens are accepted
-again, and a change of `ca` or of the client ids (`audiences`). Check them with `torngat provider get`, and set them again.
+again, and a change of `ca` or of the client ids (`audiences`, `web_client_id`). Check them with `torngat provider get`, and set them again.
 
 ## The API
 
@@ -225,6 +239,7 @@ again, and a change of `ca` or of the client ids (`audiences`). Check them with 
 | Read, change, delete | `GET`, `PATCH`, `DELETE /v1/orgs/{org}/identityProviders/{name}` |
 | Stop it now | `POST /v1/orgs/{org}/identityProviders/{name}:disable`, no body, or `{"acknowledge_lock_out": true}`, which a person who signed in with it must send |
 | Accept it again | `POST /v1/orgs/{org}/identityProviders/{name}:enable`, body `{"etag": "..."}`: the `metadata.etag` you read |
+| Where people sign in, for the sign-in's pages alone | `GET /v1/orgs/{org}/signIn`, no credential |
 
 The platform's own are at `/v1/platform/identityProviders`, with the same requests.
 

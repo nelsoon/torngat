@@ -359,8 +359,9 @@ impl Exchange {
             return Err(ApiError::OtherOrigin);
         }
         // A provider's token of one kind of sign-in is worth nothing to a thief at the other, and a
-        // browser gets no session that a script could read.
-        if web != by.vouched.web || web != self.of_browser {
+        // browser gets no session that a script could read. One of the web interface's is for the client
+        // that the provider's record has for it, and not for the command line's in a page.
+        if by.vouched.by != SignedInBy::asked(web) || web != self.of_browser {
             return Err(ApiError::FailedPrecondition(
                 "this sign-in is of another kind of client: sign in again".into(),
             ));
