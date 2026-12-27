@@ -122,6 +122,8 @@ struct Stored {
     bindings: bool,
     /// The limits of the organization, if some are set.
     limits: Option<ConstraintsSpec>,
+    /// Whether its custom limit, which is always there, can be read.
+    custom_limits_read: bool,
     /// Whether the organization has an emergency account, with two passkeys.
     emergency: bool,
 }
@@ -219,6 +221,7 @@ impl Stored {
             freeze: None,
             bindings: true,
             limits: None,
+            custom_limits_read: true,
             emergency: false,
         }
     }

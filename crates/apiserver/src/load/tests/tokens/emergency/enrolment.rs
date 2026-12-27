@@ -16,6 +16,15 @@ fn fresh() -> Scope {
     }
 }
 
+const SETUP: &str = "/v1/platform/organizations/fresh:setup";
+
+fn set_up() -> Value {
+    json!({
+        "user": {"provider": "corp", "id": "ann"},
+        "identity_provider": {"issuer": "https://corp.example", "audiences": ["torngat"]},
+    })
+}
+
 pub(super) fn why(v: &Value) -> &str {
     v["error"]["message"].as_str().unwrap()
 }

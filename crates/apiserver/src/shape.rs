@@ -275,6 +275,7 @@ wire!(
     admin::RemoveAdminKey,
     console::OutputQuery,
     console::SessionQuery,
+    custom_limits::CreateCustomLimitQuery,
     crate::auth::emergency::ChallengeQuery,
     custom_roles::CreateRoleQuery,
     custom_roles::RolesQuery,
