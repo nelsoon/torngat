@@ -750,18 +750,18 @@ pub(crate) fn strip<S>(o: &mut Object<S, NetworkStatus>) {
 /// `no_address_is_given_twice_by_two_passes_at_once` name only what the code had before the
 /// records, so that they ran (and failed) on it.
 #[cfg(test)]
-pub(crate) mod tests {
+mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
     use serde_json::{Value, json};
-    use torngat_store::{Leadership, NodeId, Prefix, Rows};
 
     use super::*;
     use crate::Controller;
+    use crate::lose_answer::LoseAnswer;
     use crate::node_index::tests::{instance, instance_uid, n, node_record, node_uid, store};
     use torngat_store::Store;
 
@@ -1539,68 +1539,6 @@ pub(crate) mod tests {
             ]
         );
         store.shutdown().await.unwrap();
-    }
-
-    /// The store, with the answer of its next transaction lost: the transaction lands, its
-    /// caller is told `Unavailable`.
-    #[derive(Clone)]
-    pub(crate) struct LoseAnswer {
-        pub(crate) store: Store,
-        pub(crate) lose: Arc<AtomicBool>,
-        /// The prefixes listed, in order.
-        pub(crate) listed: Arc<std::sync::Mutex<Vec<Prefix>>>,
-    }
-
-    impl Leadership for LoseAnswer {
-        fn id(&self) -> NodeId {
-            self.store.id()
-        }
-        fn known_leader(&self) -> Option<NodeId> {
-            self.store.known_leader()
-        }
-    }
-
-    impl Kv for LoseAnswer {
-        async fn get(&self, key: &Key) -> Result<Option<Versioned>, StoreError> {
-            self.store.get(key).await
-        }
-        async fn list(
-            &self,
-            prefix: &Prefix,
-            start_after: Option<&Key>,
-            limit: usize,
-        ) -> Result<Rows, StoreError> {
-            self.listed.lock().unwrap().push(prefix.clone());
-            self.store.list(prefix, start_after, limit).await
-        }
-        async fn read_prefixes(
-            &self,
-            prefixes: &[Prefix],
-        ) -> Result<(Rows, Option<u64>), StoreError> {
-            self.store.read_prefixes(prefixes).await
-        }
-        async fn put(
-            &self,
-            key: Key,
-            value: Vec<u8>,
-            precondition: Precondition,
-        ) -> Result<u64, StoreError> {
-            self.store.put(key, value, precondition).await
-        }
-        async fn delete(&self, key: Key, precondition: Precondition) -> Result<u64, StoreError> {
-            self.store.delete(key, precondition).await
-        }
-        async fn transact(&self, txn: Transaction) -> Result<u64, StoreError> {
-            let r = self.store.transact(txn).await;
-            if self.lose.swap(false, Ordering::SeqCst) {
-                r?;
-                return Err(StoreError::Unavailable);
-            }
-            r
-        }
-        async fn confirm_leader(&self) -> Result<(), StoreError> {
-            self.store.confirm_leader().await
-        }
     }
 
     /// The transaction that gives an address lands and its answer is lost: the next try finds

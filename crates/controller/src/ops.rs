@@ -917,7 +917,7 @@ mod tests {
         for n in 0..=OLD_AT_ONCE as u16 {
             old(n).await;
         }
-        let kv = crate::interfaces::tests::LoseAnswer {
+        let kv = crate::lose_answer::LoseAnswer {
             store: store.clone(),
             lose: Arc::new(true.into()),
             listed: Arc::default(),
@@ -966,12 +966,47 @@ mod tests {
         }
     }
 
+    /// A page that 16 old operations ended goes on after the last of them, though the last row that it read is
+    /// a recent one. From the last project the operations of the platform have their turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_page_that_old_ones_ended_stays_in_its_project() {
+        let (_dir, store) = store().await;
+        let seam = &controller(&store).sched().seam.clone();
+        let (all, begun) = ((OLD_AT_ONCE + MAX_LIST) as u16, days_ago(40));
+        let row = |n: u16| {
+            let id = id_of(if n < all - 20 { begun } else { days_ago(1) }, n);
+            let op = pending(id);
+            let is_old = usize::from(n) < OLD_AT_ONCE;
+            (okey(id), if is_old { op.ended(None, begun) } else { op })
+        };
+        let mut ops: Vec<_> = (0..all).map(row).collect();
+        let (last_old, last) = (ops[OLD_AT_ONCE - 1].0.clone(), ops[MAX_LIST - 1].0.clone());
+        assert!(is_recent(&last, NOW));
+        let id = id_of(begun, 0);
+        let of_platform = keys::operation(&torngat_api::Scope::Platform, id).unwrap();
+        ops.push((of_platform.clone(), pending(id).ended(None, begun)));
+        put_all(&store, &ops).await;
+        let mut after = None;
+        for (removed, next) in [
+            (OLD_AT_ONCE, Some(last_old)),
+            (0, Some(okey(Uuid::max()))),
+            (1, None),
+        ] {
+            assert_eq!(page(seam, &mut after, NOW).await, removed);
+            assert_eq!(after, next);
+        }
+        assert!(store.get(&of_platform).await.unwrap().is_none());
+        store.shutdown().await.unwrap();
+    }
+
     /// The scheduling round looks at a page each minute, the first an hour after its lead began, so that
     /// a clock set wrong at the start is not gone by. A page goes on where the one before ended, here after
-    /// 1,000 that stay. A confirmation that failed in between does not begin the hour again.
+    /// 1,000 that stay. A confirmation that failed in between does not begin the hour again. A freeze of the
+    /// project keeps none: it is about what the project has, not what was once done.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn old_operations_are_removed_each_minute_of_a_lead() {
         let (_dir, store) = store().await;
+        crate::node_index::tests::freeze(&store, &projects()[0]).await;
         let ctl = controller(&store);
         let stays = |n| (okey(Uuid::from_u128(n)), pending(Uuid::from_u128(n)));
         let stay: Vec<_> = (1..=MAX_LIST as u128).map(stays).collect();

@@ -421,6 +421,8 @@ an organization is frozen, its projects. Everything else stays refused.
   lift, or until you allow deletes again; what was removed is gone. The delete of a disk, an image or a project
   that had begun goes on, also when you refuse deletes by the freeze of the project's organization.
 - **A deleted instance gives its addresses back, and another customer can get them.** Note them first if the case needs them.
+- A freeze does not keep old operations: each is removed 30 days after it ended, at the earliest, as anywhere else. If you need
+  them as evidence, save them first: `torngat operation list --project ORG/PROJECT -o json`.
 - A freeze keeps its changes, with who, when and why, in `changes` (`torngat freeze show`). The customer reads whether
   deletes are allowed and the level, not the reason of the change. A freeze takes 16 changes, fewer with long reasons. After
   that you can still make it stricter (refuse deletes, or set `stopped`), but not loosen it, also not in one thing while the
