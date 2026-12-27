@@ -858,7 +858,8 @@ pub(crate) async fn named_to(
     // What was found may have come after the decision: a refusal must not leave it out by chance.
     match by.also_now(permission, &root).await {
         Ok(()) => Ok(format!(": {}", some_of(found))),
-        Err(ApiError::PermissionDenied { .. }) => Ok(String::new()),
+        // Nor is it told while it is not known whether they may.
+        Err(ApiError::PermissionDenied { .. } | ApiError::ConditionUnanswered) => Ok(String::new()),
         Err(e) => Err(e),
     }
 }
@@ -973,8 +974,8 @@ pub async fn get_role_binding(
 
 /// `GET .../policy`: all that counts on a node, its own role bindings and those above it, whole. Of
 /// a node above, only for a caller who may list them there; anyone else is told that there is such a
-/// node, which its path says already, and not whether it has any. Each node's are of one moment, and
-/// not of the same one.
+/// node, which its path says already, and not whether it has any. So is a caller whose condition for that
+/// has no answer. Each node's are of one moment, and not of the same one.
 pub async fn get_policy(
     State(st): State<AppState>,
     Extension(authorized): Extension<Authorized>,
@@ -995,7 +996,11 @@ pub async fn get_policy(
                 let mut given = Given::read(&st, above, false).await?;
                 policy.bindings.extend(given.show_all(&st).await?);
             }
-            Err(ApiError::PermissionDenied { .. }) => policy.inherited_hidden = true,
+            // One whose list may be theirs under a condition without an answer too: the rest of the
+            // policy does not wait for it.
+            Err(ApiError::PermissionDenied { .. } | ApiError::ConditionUnanswered) => {
+                policy.inherited_hidden = true;
+            }
             Err(e) => return Err(e),
         }
     }
@@ -1056,7 +1061,10 @@ async fn create_in(
                 let list = Permission::IamRoleBindingsList;
                 match authorized.also(list, &on.of).await {
                     Ok(()) => {}
-                    Err(ApiError::PermissionDenied { .. }) => *id = None,
+                    // Nor is it told while it is not known whether they may.
+                    Err(ApiError::PermissionDenied { .. } | ApiError::ConditionUnanswered) => {
+                        *id = None;
+                    }
                     // Not in one view with the decision, which the role binding found may have come
                     // after: both again, or the refusal would leave the id out by chance.
                     Err(ApiError::PermissionUnchecked | ApiError::PermissionUnread) => {

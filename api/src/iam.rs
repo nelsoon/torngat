@@ -640,7 +640,8 @@ pub struct Policy {
     pub etag: Etag,
     /// Each says in its `metadata` where it was made.
     pub bindings: Vec<RoleBinding>,
-    /// There is a place above whose bindings the caller may not list, whether it has any or not.
+    /// There is a place above whose bindings the caller may not list, whether it has any or not. Also
+    /// when a condition that would let them do so could not be checked now.
     pub inherited_hidden: bool,
 }
 

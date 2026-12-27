@@ -8265,7 +8265,7 @@
             "description": "Changes with every change of the bindings made there, and not with what `status` says of them: one stops applying under the same etag when its provider is disabled."
           },
           "inherited_hidden": {
-            "description": "There is a place above whose bindings the caller may not list, whether it has any or not.",
+            "description": "There is a place above whose bindings the caller may not list, whether it has any or not. Also when a condition that would let them do so could not be checked now.",
             "type": "boolean"
           },
           "node": {

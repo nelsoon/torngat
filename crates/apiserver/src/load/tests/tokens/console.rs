@@ -16,6 +16,7 @@ use torngat_seam::testing::ChannelDir;
 use torngat_store::{Leadership, NodeId, Unconfirmed};
 
 use super::super::accounts::{ALL, acme_s, is_disabled};
+use super::super::conditions::{Says, cond};
 use super::super::grants::WEB;
 use super::session::key_of;
 use super::*;
@@ -801,6 +802,40 @@ async fn an_open_console_stays_until_its_decision_is_answered() {
         for mut console in open {
             assert_eq!(console.end().await, (1008, SIGNED_OUT.to_owned()));
         }
+        a.s.end().await;
+    }
+}
+
+/// The same where it is a condition that has no answer, of the role that opened it: once it says that it
+/// is false, the console ends at the next check, and while it says nothing not before its time.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_console_ends_with_the_condition_that_let_it_in() {
+    for ends_by in [Some(false), None] {
+        let unchecked = Duration::from_secs(3);
+        let mut a = Served::new(SOON, unchecked).await;
+        let says = Says::new();
+        let program = {
+            let says = says.clone();
+            a.s.e.judged_by(move |r| says.of(r))
+        };
+        let app = crate::customers_router(a.s.e.st.clone(), a.s.keys.clone());
+        let nobody = axum::Extension(testing::proved(None));
+        a.at[0] = serve(app.layer(nobody), &a.from).await;
+        a.s.e.grant_under(&web(), "editor", "ann", cond("x")).await;
+        let ann = a.s.signed("ann").await;
+        let mut open = a.console(Some(&ann)).await;
+        open.stays_open(SOON * 4).await;
+        assert!(program.asked().len() > 1, "each check asks");
+        says.now(None);
+        open.stays_open(unchecked / 2).await;
+        says.now(Some(true));
+        open.stays_open(SOON * 4).await;
+        says.now(ends_by);
+        let end = match ends_by {
+            Some(_) => (1008, NOT_ALLOWED.to_owned()),
+            None => (1013, NOT_CHECKED.to_owned()),
+        };
+        assert_eq!(open.end().await, end);
         a.s.end().await;
     }
 }
