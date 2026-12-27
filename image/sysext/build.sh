@@ -54,9 +54,9 @@ if [ -n "$pages" ]; then
   mkdir -p "$web"
   tar -C "$web" --no-same-owner --no-same-permissions -xf "$pages"
   other=$(cd "$web" && find . -mindepth 1 ! -type d ! \( -type f -regextype posix-extended -regex \
-    '\./(licences/(sign-in|application)\.md|sign-in/sign-in\.html|application/index\.html|(sign-in|application)/assets/[A-Za-z0-9_.-]+-[A-Za-z0-9_-]{8}\.(js|css|svg|png|woff2))' \))
+    '\./(licences/(sign-in|application)\.md|sign-in/(sign-in|sso)\.html|application/index\.html|(sign-in|application)/assets/[A-Za-z0-9_.-]+-[A-Za-z0-9_-]{8}\.(js|css|svg|png|woff2))' \))
   [ -z "$other" ] || { echo "sysext/build.sh: $pages has files that are no part of the pages: $other" >&2; exit 1; }
-  for f in {licences/sign-in,licences/application}.md sign-in/sign-in.html application/index.html; do
+  for f in {licences/sign-in,licences/application}.md sign-in/{sign-in,sso}.html application/index.html; do
     [ -f "$web/$f" ] || { echo "sysext/build.sh: $pages has no $f" >&2; exit 1; }
   done
   cp "$here/../../web/sites.json" "$web/"

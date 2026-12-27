@@ -117,12 +117,20 @@ secret only in an `Authorization` header (`client_secret_basic`) is not supporte
 
 ## For the web interface
 
-**The sign-in pages do not offer a provider yet**: you can record the client now, and people use it once they do.
+People of the organization sign in in a browser with their own account once you did these two things. No provider was tried with it
+yet but the platform's own test one.
+
+1. **At the provider, register this return address, and exactly this one, for a public client:**
+   `https://SIGN-IN-NAME/sso/ORGANIZATION/PROVIDER`, such as `https://signin.example.com/sso/acme/corp`. Your operator tells you the name; the
+   other two are what you gave to `torngat provider create`. **Never a wildcard** (`https://signin.example.com/*`): with one, another
+   customer of the platform could have your people's sign-in sent to them.
+2. Give the client id: `torngat provider update acme/corp --web-client-id torngat-acme`.
+
+Then give people the link with your organization's name in it, `https://signin.example.com/#acme`: the page has the name filled in.
 
 - **Use one registration for both, the command line and the web interface, where the provider allows it**: the same person is then
   surely one. Add a web page ("single-page application", public) to the registration that you have, **without a secret**, as a page
-  cannot keep one. What its redirect address is will be said here with the pages. Then give the client id that is there already:
-  `torngat provider update acme/corp --web-client-id torngat-acme`.
+  cannot keep one. Then give the client id that is there already.
 - Where the provider wants another registration for a web page, give that client id: it is accepted beside the first. Give the two the
   **same settings**: the groups in the token, the signature algorithm, and who may use them.
 - **With two client ids, a provider can name one person differently to each.** The person is then two here: they lose their roles when
@@ -138,6 +146,12 @@ secret only in an `Authorization` header (`client_secret_basic`) is not supporte
 - **Anybody can then ask where the people of an organization sign in**, by the organization's name: the provider's name,
   issuer, client id and scopes. Where there is nothing to tell, the answer does not say whether there is such an
   organization. After 30 such answers in a minute an address waits for the rest of it, with this question alone.
+- A provider that is recorded under another name has another return address: register that one.
+- The pages never ask for `offline_access`, also when it is among the scopes: a session in a browser is not renewed.
+- When it does not work, the page says "cannot be used from here" and the address to register. The provider does not answer a page
+  of another site then (CORS, in the table), is not reached from that browser, wants a secret, or refuses what the page asks for, such as a
+  scope. A provider that shows an error itself does not
+  know the address or the client.
 - When you change it to another client id, the old one stays among those accepted: give `--client-id` with the ones to keep.
 
 **What to register for a page.** From the providers' documentation or, where the table says so, not confirmed: none of it was

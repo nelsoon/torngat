@@ -13,7 +13,13 @@ export function useTask() {
   const [wait, setWait] = useState(0)
   const [device, setDevice] = useState(false)
   const [problem, setProblem] = useState<Kind | null>(null)
-  useEffect(() => () => running.current?.abort(), [])
+  useEffect(
+    () => () => {
+      running.current?.abort()
+      running.current = null
+    },
+    [],
+  )
 
   const run = async (task: (waits: Waits) => Promise<void>, failed?: (kind: Kind) => void) => {
     if (running.current) return

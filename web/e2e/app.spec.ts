@@ -28,6 +28,14 @@ const ofTheSignIn = {
   ...ofAPage,
   'Permissions-Policy': 'publickey-credentials-create=(self), publickey-credentials-get=(self)',
 }
+/** Where an identity provider sends people back to. It asks that provider, wherever it is. */
+const ofTheWayBack = {
+  ...ofAPage,
+  'Content-Security-Policy': ofAPage['Content-Security-Policy'].replace(
+    'localhost:4173;',
+    'localhost:4173 https:;',
+  ),
+}
 /** What a server sends of itself. */
 const ofTheServer = [
   'connection',
@@ -80,6 +88,11 @@ test('the build is served with exactly the expected security headers', async ({ 
     await check('console.localhost', path, path === '/' ? ofAPage : everywhere)
   }
   await check('console.localhost', '/orgs/acme', ofAPage)
+  for (const path of ['/sso/', '/sso/acme/corp', '/sso/acme/corp?code=x']) {
+    await check('signin.localhost', path, ofTheWayBack)
+  }
+  for (const path of ['/sso', '/sso.html']) await check('signin.localhost', path, everywhere)
+  await check('console.localhost', '/sso/acme/corp', everywhere)
 })
 
 test('the build works under the Content-Security-Policy', async ({ page, baseURL }) => {
@@ -151,15 +164,18 @@ for (const colorScheme of ['light', 'dark'] as const) {
 // While controllers are updated, a page of one can ask another that has other files.
 test('a page whose files are not there says what to do', async ({ page }) => {
   await page.route('**/assets/*', (route) => route.fulfill({ status: 404 }))
-  for (const site of [signInPage, consolePage]) {
+  for (const site of [signInPage, `${signInPage}/sso/acme/corp`, consolePage]) {
     await page.goto(site)
     await expect(page.getByText('If this text stays, load the page again.')).toBeVisible()
   }
 })
 
 test('the built files hold no inline script or style and name no other origin', () => {
-  for (const site of ['dist/sign-in', 'dist/application']) {
-    const page = site === 'dist/sign-in' ? 'sign-in.html' : 'index.html'
+  for (const [site, page] of [
+    ['dist/sign-in', 'sign-in.html'],
+    ['dist/sign-in', 'sso.html'],
+    ['dist/application', 'index.html'],
+  ]) {
     const html = readFileSync(`${site}/${page}`, 'utf8')
     expect(html).not.toMatch(/<style|\sstyle=|\son[a-z]+=|<script(?![^>]*\ssrc=)/i)
     const css = readdirSync(`${site}/assets`)

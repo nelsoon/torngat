@@ -61,7 +61,7 @@ export function Title({ first = false, children }: { first?: boolean; children: 
 }
 
 export function Words({ children }: { children: ReactNode }) {
-  return <p className={quiet}>{children}</p>
+  return <p className={`break-words ${quiet}`}>{children}</p>
 }
 
 /** What went wrong and what to do: said aloud, and focused. */

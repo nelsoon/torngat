@@ -2669,9 +2669,18 @@ no socket to another program, no call outward, nothing of a person. A browser ta
 
 `web/` (#558), two builds of one source, as each name has pages of its own and shares no file with the other.
 
-- *Sign-in* (`src/sign-in/`): the emergency account's sign-in, its first passkey with a code, one more with one that it has. One page,
+- *Sign-in* (`src/sign-in/`): where a person's organization signs in, the emergency account's sign-in, its first passkey with a code, one more with one that it has. One page,
   whose steps are not in the address: `/#acme` fills in the organization, and nothing else is taken from there. It asks the API by
   `emergency:*`, gets the session's cookie from it and goes to the application's page of that organization.
+- *The way to an identity provider and back* (`src/sso/`, at `/sso/<org>/<provider>`): a page of its own, as it alone may ask other
+  sites (`connect-src https:`) and it may use no passkeys: a mistake in one page then does little in the other. It is no boundary, as
+  both are of one origin.
+  1. On the first page the person presses for a company account; the page asks `GET /v1/orgs/<org>/signIn` and shows the providers. The press
+     on one leaves word of it in the tab's `sessionStorage` (`src/shared/journey.ts`) and goes to that provider's page here.
+  2. That page takes the word away, reads the provider's description, leaves the state, the nonce and the PKCE verifier in the same place, and
+     sends the person to the provider. An address alone does nothing: without the word there is no request.
+  3. The provider sends the person back to the same address, which is that provider's alone. The page takes away what was left, holds the answer
+     against it, turns the code into a token at the provider, and the token into the session's cookie at the API.
 - *Application* (`src/application/`): `/orgs/<org>`, who is signed in and until when, by `whoami` and `sessions/current`. The end is
   counted from the seconds that were left, not from the computer's clock.
 - *Failures* (`src/shared/request.ts`, `problem.ts`, `src/strings.ts`): each by the answer's status and reason, with a sentence of the

@@ -147,6 +147,8 @@ What else changes:
 
 - The platform extension has the pages of the sign-in and of the application, which `torngat-web.service` gives browsers on port 443. **Nothing
   changes until you write its [names](install.md#browsers)**: without them the program stays inactive.
+- People sign in there with their company account, once their organization's administrator
+  [set it up](identity-providers.md#for-the-web-interface).
 - An organization's emergency account gets its passkeys there and signs in. Whoever is signed in sees who they are and until when, and can
   sign out. Nothing else can be done there yet.
 - `image/build.sh` needs `--pages TAR` for a release too; a `--dev` image is built without the pages when it is not given.
@@ -562,8 +564,8 @@ of its reads, lists, creates and changes:
 - `--web-origin` and `--sign-in-origin` are gone (breaking, if you set them): take them out of your drop-in of
   `torngat-controller-tenant.service`, or it does not start, and write the names in the file.
 - An identity provider has a new setting, the client id that the web interface signs people in with:
-  `torngat provider update ORG/PROVIDER --web-client-id ID` ([for the web interface](identity-providers.md#for-the-web-interface)). Nobody can use it
-  before the sign-in pages offer it. Update all controllers before you set it: an older one
+  `torngat provider update ORG/PROVIDER --web-client-id ID` ([for the web interface](identity-providers.md#for-the-web-interface)), and
+  the return address to register at the provider. Update all controllers before you set it: an older one
   goes on without it, and removes it at the next change of the provider.
 - An organization has a new setting, how long such a session lasts: `torngat org update ORG --web-session SECONDS`
   ([organizations](organizations.md#how-long-a-session-in-a-browser-lasts)). Update all controllers before you set it: an older

@@ -30,11 +30,17 @@ pub(super) fn built() -> tempfile::TempDir {
     let dir = tempfile::tempdir().unwrap();
     let list = include_str!("../../../../web/sites.json");
     std::fs::write(dir.path().join("sites.json"), list).unwrap();
-    for (of, file) in [("sign-in", "sign-in.html"), ("application", "index.html")] {
+    for (of, files) in [
+        ("sign-in", &["sign-in.html", "sso.html"][..]),
+        ("application", &["index.html"]),
+    ] {
         let at = dir.path().join(of);
         std::fs::create_dir_all(at.join("assets")).unwrap();
-        let page = format!("{of} __SIGN_IN__ __APPLICATION__ __API__");
-        std::fs::write(at.join(file), page).unwrap();
+        for file in files {
+            let page = format!("{of} __SIGN_IN__ __APPLICATION__ __API__");
+            let more = if *file == "sso.html" { ", sso" } else { "" };
+            std::fs::write(at.join(file), page + more).unwrap();
+        }
         let script = if of == "sign-in" {
             "index-abcd_-12.js"
         } else {

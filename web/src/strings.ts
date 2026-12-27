@@ -10,6 +10,10 @@ const problems: Record<Kind, (org: string) => string> = {
   inUse: (org) =>
     `${org} is in use already, so this code can no longer be used. Ask who runs the platform.`,
   tooMany: () => 'Too many tries were refused from your network. Wait a minute, then try again.',
+  personFull: () =>
+    'You have eight sessions of the command line, so there is no place for one here. End one with "torngat logout", then sign in again.',
+  organizationFull: (org) =>
+    `${org} has as many sessions as it can have. Sign out where you do not need yours, or ask its administrator.`,
   busy: () => 'The platform is busy. Try again in a moment.',
   unreachable: () => 'The platform cannot be reached. Check your connection, then try again.',
   failed: () => 'Something went wrong. Try again, and if it stays, ask who runs the platform.',
@@ -19,6 +23,19 @@ const problems: Record<Kind, (org: string) => string> = {
   there: () => 'This device has a passkey of the account already. Use another one.',
   cannot: () => 'This device cannot keep a passkey. If it is a security key, give it a PIN first.',
   noPasskeys: () => 'This browser cannot use a passkey. Use another browser.',
+  notBegun: () => 'This sign-in was not begun here, or is over. Begin again.',
+  noStorage: () =>
+    'Your browser does not let this page keep anything. Allow site data for it, then begin again.',
+  saidNo: () => "Your company's sign-in did not let you in. Begin again, or ask who runs it.",
+  provider: () =>
+    "Your company's sign-in cannot be used from here: it cannot be reached, or is not set up for a browser. Try again later, or tell your organization's administrator.",
+}
+
+/** The same where no passkey is asked for. */
+const companyProblems: Partial<typeof problems> = {
+  refused: () =>
+    "The platform did not accept your company's sign-in. Begin again. If it stays so, tell your organization's administrator.",
+  over: () => 'That took too long, or the sign-in was changed meanwhile. Begin again.',
 }
 
 /** Every text the interface shows, so that a second language is a file. */
@@ -37,6 +54,14 @@ export const strings = {
 
   signIn: {
     title: 'Sign in',
+    company: 'Sign in with your company account',
+    companyTitle: (org: string) => `Sign in to ${org}`,
+    companyText: 'You go to the page where you always sign in, and come back here.',
+    /** `name` where there are several, as two can be at one address. */
+    goTo: (host: string, name: string | false) => `Go to ${host}${name ? ` (${name})` : ''}`,
+    noCompany: (org: string) => `Nobody signs in to ${org} here with a company account`,
+    noCompanyText:
+      "Check the organization's name. If it is right, sign in with the torngat command, or ask your organization's administrator.",
     emergency: 'Use the emergency account',
     code: 'I have a code',
     waiting: 'Follow your browser: it asks for the passkey.',
@@ -89,6 +114,15 @@ export const strings = {
     /** After the last request, which may have been carried out: the browser itself can send it twice. */
     maybeDone:
       'If you had just shown the new passkey, it may be ready all the same: try to sign in with it.',
+  },
+
+  sso: {
+    title: (org: string) => `Signing in to ${org}`,
+    going: 'One moment…',
+    beginAgain: 'Begin again',
+    problem: (kind: Kind, org: string) => (companyProblems[kind] ?? problems[kind])(org),
+    toRegister: (address: string) =>
+      `For the administrator: at the identity provider, a public client for a web page needs exactly this return address: ${address}`,
   },
 
   application: {

@@ -46,9 +46,11 @@ createServer((request, response) => {
   const { hostname, pathname } = new URL(request.url ?? '/', `http://${request.headers.host}`)
   // By its address, which only these tests have, the application.
   const name = hostname === '127.0.0.1' ? names.application : hostname
-  const answer =
-    answers.get(name + pathname) ??
-    // `/orgs/*`: one part more.
-    answers.get(name + pathname.replace(/\/[^/]+$/, '/*'))
+  // `/orgs/*`: every path that begins so.
+  const below = () =>
+    [...answers.keys()].find(
+      (at) => at.endsWith('*') && (name + pathname).startsWith(at.slice(0, -1)),
+    )
+  const answer = answers.get(name + pathname) ?? answers.get(below() ?? '')
   response.writeHead(answer ? 200 : 404, answer?.headers ?? everywhere).end(answer?.body)
 }).listen(port, '127.0.0.1')

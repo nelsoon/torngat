@@ -47,6 +47,7 @@ const usual: Record<string, Answer> = {
   'POST emergency:beginEnrolment': { body: enrolment },
   'POST emergency:enrol': { body: { ...challenge, sealed: 'sealed-3' } },
   'POST emergency:confirmEnrolment': { body: {} },
+  'POST sessions': { status: 201, body: {} },
   'GET whoami': { body: { kind: 'user', provider: 'emergency', subject: 'account' } },
   'GET sessions/current': { body: { expires_in: 3600 } },
   'DELETE sessions/current': { body: {} },
@@ -56,6 +57,8 @@ interface Schema {
   $ref?: string
   type?: string | string[]
   anyOf?: Schema[]
+  oneOf?: Schema[]
+  const?: unknown
   properties?: Record<string, Schema>
   required?: string[]
 }
@@ -64,11 +67,13 @@ const contract = JSON.parse(readFileSync('../api/openapi/customer.json', 'utf8')
 /** What of `value` does not fit the API's own description. */
 function unfit(schema: Schema, value: unknown, at: string): string[] {
   if (schema.$ref) return unfit(contract.components.schemas[schema.$ref.split('/')[3]!], value, at)
-  if (schema.anyOf) {
-    const all = schema.anyOf.map((one) => unfit(one, value, at))
+  const some = schema.anyOf ?? schema.oneOf
+  if (some) {
+    const all = some.map((one) => unfit(one, value, at))
     return all.find((one) => one.length === 0) ?? all[0]!
   }
   if (![schema.type].flat().includes(value === null ? 'null' : typeof value)) return [at]
+  if ('const' in schema && schema.const !== value) return [at]
   if (typeof value !== 'object' || value === null) return []
   const fields = schema.properties ?? {}
   return [
@@ -82,6 +87,10 @@ function unfit(schema: Schema, value: unknown, at: string): string[] {
 /** An API that answers as it is told: by act, a list one after another and its last one from then on. */
 export class Api {
   readonly asked: { act: string; body: Record<string, unknown> | null }[] = []
+  /** The bearers it got. */
+  readonly tokens: string[] = []
+  /** Where the pages may go and ask. */
+  readonly sites = [signInPage, consolePage, api]
   /** What a page did that it must not. */
   readonly wrong: string[] = []
   readonly console: string[] = []
@@ -90,13 +99,18 @@ export class Api {
   acts = () => this.asked.map(({ act }) => act.replace(/^POST emergency:/, ''))
   body = (act: string) => this.asked.filter((one) => one.act === act).at(-1)?.body
 
-  async play(page: Page) {
-    await page.addInitScript(() => {
+  /** `kept`: what a page may leave in the storage of its tab. */
+  async play(page: Page, kept = '') {
+    await page.addInitScript((kept) => {
       document.addEventListener('securitypolicyviolation', (event) => {
         console.log(`violation: ${event.effectiveDirective}`)
       })
-      Storage.prototype.setItem = (key) => console.log(`stored: ${key}`)
-    })
+      const { setItem } = Storage.prototype
+      Storage.prototype.setItem = function (key, value) {
+        if (key === kept && this === sessionStorage) setItem.call(this, key, value)
+        else console.log(`stored: ${key}`)
+      }
+    }, kept)
     page.on('console', (message) => {
       this.console.push(message.text())
       if (/^(violation|stored): /.test(message.text())) this.wrong.push(message.text())
@@ -104,14 +118,16 @@ export class Api {
     page.on('pageerror', (error) => this.wrong.push(error.message))
     page.on('request', (request) => {
       const { origin, href } = new URL(request.url())
-      if (![signInPage, consolePage, api].includes(origin)) this.wrong.push(`asks ${href}`)
+      if (!this.sites.includes(origin)) this.wrong.push(`asks ${href}`)
     })
     await page.route(`${api}/**`, async (route) => {
       const request = route.request()
       const url = new URL(request.url())
-      const rest = url.pathname.replace('/v1/orgs/acme/', '')
-      const act = `${request.method()} ${rest}${url.search}`
+      const [, org, rest] = /^\/v1\/orgs\/([^/]+)\/(.*)$/.exec(url.pathname) ?? []
+      const act = `${request.method()} ${org === 'acme' ? '' : `${org}:`}${rest}${url.search}`
       const body = request.postDataJSON()
+      const bearer = await request.headerValue('authorization')
+      if (bearer) this.tokens.push(bearer)
       this.asked.push({ act, body })
       const described = contract.paths[`/v1/orgs/{org}/${rest}`]?.[request.method().toLowerCase()]
       if (!described) this.wrong.push(`no such act: ${act}`)

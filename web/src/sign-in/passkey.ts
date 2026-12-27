@@ -1,3 +1,4 @@
+import { toBytes, toText } from '../shared/bytes'
 import { Problem } from '../shared/problem'
 import type { Waits } from '../shared/request'
 
@@ -35,17 +36,6 @@ interface Made {
   sealed: string
   client_data_json: string
   attestation_object: string
-}
-
-/** Base64url without padding, as the API writes bytes. */
-function toText(bytes: ArrayBuffer): string {
-  const text = btoa(String.fromCharCode(...new Uint8Array(bytes)))
-  return text.replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '')
-}
-
-function toBytes(text: string): Uint8Array<ArrayBuffer> {
-  const plain = atob(text.replaceAll('-', '+').replaceAll('_', '/'))
-  return Uint8Array.from(plain, (one) => one.charCodeAt(0))
 }
 
 const problems: Record<string, Problem['kind']> = {

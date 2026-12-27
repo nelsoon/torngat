@@ -1024,7 +1024,7 @@ ok 'formulas: refused program: no digest given' test ! -e "$l/output"
 # build-pages.sh, with a corepack that "builds" what is in $STUB_DIST.
 mkdir -p "$t/web/node_modules/left" "$t/web/dist/left" "$tmp/stubs-pages" "$tmp/built"/{sign-in,application}/{.vite,assets}
 echo 24.19.0 >"$t/web/.nvmrc"
-for f in sites.json {sign-in,application}/{.vite/license.md,assets/a-AAAAAAAA.js} sign-in/sign-in.html application/index.html; do
+for f in sites.json {sign-in,application}/{.vite/license.md,assets/a-AAAAAAAA.js} sign-in/{sign-in,sso}.html application/index.html; do
   echo "$f" >"$tmp/built/$f"
 done
 cat >"$tmp/stubs-pages/node" <<'STUB'
@@ -1052,7 +1052,7 @@ ok 'pages: one file, and its digest as the output' \
   test "$(ls -A "$t/out") $(cat "$l/output")" = "torngat-pages.tar files=torngat-pages.tar=$(sum "$t/out/torngat-pages.tar")"
 ok 'pages: the files of both sites and their licences, nothing else' \
   test "$(tar -tf "$t/out/torngat-pages.tar" | grep -v '/$' | xargs)" = \
-  'application/assets/a-AAAAAAAA.js application/index.html licences/application.md licences/sign-in.md sign-in/assets/a-AAAAAAAA.js sign-in/sign-in.html'
+  'application/assets/a-AAAAAAAA.js application/index.html licences/application.md licences/sign-in.md sign-in/assets/a-AAAAAAAA.js sign-in/sign-in.html sign-in/sso.html'
 first=$(cat "$l/output")
 touch -d '2001-02-03' "$tmp/built"/*/*.html
 chmod g+w "$tmp/built/sign-in/sign-in.html"

@@ -140,10 +140,10 @@ systemctl try-restart torngat-controller-tenant
 
 #### Browsers
 
-The web interface is in the release and does nothing until you give it its names. **What it does today**: an organization's
-[emergency account](organizations.md#its-emergency-account) gets its passkeys there and signs in, and whoever is signed in sees who they
-are and until when. People do not sign in with their identity provider there yet, and nothing can be changed there: that is the
-[command-line client](cli.md)'s. It needs three names of your own domain and certificates that browsers trust:
+The web interface is in the release and does nothing until you give it its names. **What it does today**: people sign in there
+with their company account, once their organization's administrator [set it up](identity-providers.md#for-the-web-interface); an
+organization's [emergency account](organizations.md#its-emergency-account) gets its passkeys there and signs in; and whoever is signed in
+sees who they are and until when. Nothing can be changed there yet: that is the [command-line client](cli.md)'s. It needs three names of your own domain and certificates that browsers trust:
 
 | Name (example) | What answers | Port |
 |---|---|---|
@@ -199,8 +199,8 @@ are and until when. People do not sign in with their identity provider there yet
    ss -Hltn 'sport = :443'
    ```
 
-5. Open the address in `SIGN_IN` in a browser: a page with the title "Sign in" and the buttons "Use the emergency
-   account" and "I have a code". Then make an
+5. Open the address in `SIGN_IN` in a browser: a page with the title "Sign in" and the buttons "Sign in with your company
+   account", "Use the emergency account" and "I have a code". Then make an
    [emergency account](organizations.md#its-emergency-account) for a first organization: its code, its passkey and its sign-in go
    through every part of this.
 

@@ -14,6 +14,7 @@ on:
       - crates/apiserver/**
       - crates/cli/**
       - crates/controller/src/tls.rs
+      - crates/oidc/**
       - crates/torngatd/**
       - Cargo.lock
       - scripts/sign-in-check.sh
@@ -26,6 +27,7 @@ on:
       - crates/apiserver/**
       - crates/cli/**
       - crates/controller/src/tls.rs
+      - crates/oidc/**
       - crates/torngatd/**
       - Cargo.lock
       - scripts/sign-in-check.sh
@@ -55,8 +57,10 @@ jobs:
         with:
           node-version-file: web/.nvmrc
           package-manager-cache: false
-      # Without the TPM's libraries: this node has none.
-      - run: cargo build -p torngatd -p torngat-cli --no-default-features --locked
+      # Without the TPM's libraries: this node has none. The feature is for the test's identity provider, which is
+      # built by itself: an example brings what its tests need, and those of torngatd need the libraries.
+      - run: cargo build -p torngatd -p torngat-cli --no-default-features --features torngatd/test-util --locked
+      - run: cargo build -p torngat-oidc --example provider --features test-util --locked
       # As in web.yml.
       - run: corepack pnpm fetch
         working-directory: web
@@ -66,4 +70,4 @@ jobs:
         working-directory: web
       - run: corepack pnpm run build
         working-directory: web
-      - run: scripts/sign-in-check.sh target/debug/torngatd target/debug/torngat
+      - run: scripts/sign-in-check.sh target/debug/torngatd target/debug/torngat target/debug/examples/provider

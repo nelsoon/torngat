@@ -2,8 +2,11 @@ import tailwindcss from '@tailwindcss/vite'
 import react from '@vitejs/plugin-react'
 import { defineConfig } from 'vitest/config'
 
-/** The page of each of the operator's two names. Each has a build of its own: they share no file. */
-const pages: Record<string, string> = { 'sign-in': 'sign-in.html', application: 'index.html' }
+/** The pages of each of the operator's two names. Each name has a build of its own: they share no file. */
+const pages: Record<string, string[]> = {
+  'sign-in': ['sign-in.html', 'sso.html'],
+  application: ['index.html'],
+}
 
 export default defineConfig(({ mode }) => ({
   plugins: [react(), tailwindcss()],
@@ -11,7 +14,7 @@ export default defineConfig(({ mode }) => ({
   publicDir: false,
   build: {
     outDir: `dist/${mode}`,
-    rollupOptions: { input: pages[mode] ?? 'index.html' },
+    rollupOptions: { input: pages[mode] ?? ['index.html'] },
     // Assets stay files: the CSP allows no `data:` URL but for images.
     assetsInlineLimit: 0,
     // Goes with the pages into a release (scripts/release/build-pages.sh).
