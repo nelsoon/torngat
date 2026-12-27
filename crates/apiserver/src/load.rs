@@ -190,12 +190,11 @@ impl Loaded {
         all.rev().max_by_key(strictness)
     }
 
-    /// No freeze refuses what is asked ([`crate::routes::Needs::past_a_freeze`]).
+    /// No freeze of where it is asked refuses it ([`crate::routes::Needs::past_a_freeze`]), and none is
+    /// named. That of a guest's own organization still does: it holds them in all they change elsewhere.
     pub(crate) fn pass_freezes(&mut self) {
         self.facts.frozen = Frozen::No;
-        for outside in &mut self.facts.outside {
-            outside.frozen = Frozen::No;
-        }
+        self.freezes.clear();
     }
 
     /// Of a guest, what a write by them needs unchanged in their own organization.
