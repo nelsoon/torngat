@@ -83,7 +83,7 @@ pub fn client(i: u16) -> Ipv4Addr {
 
 /// How long a client number is given to no other port after its port is gone: longer than an answer
 /// to that port can be on its way ([`CONNECTION_TIMEOUT`]). It holds within one run of the agent; a
-/// new agent ends the service, and every connection with it, before it gives any number.
+/// new agent ends the service, and every connection with it, before it sets any metadata flows.
 pub const REST: Duration = Duration::from_secs(60);
 
 /// Client numbers for `ports`: the one each has, the lowest free for the others, but none of
@@ -350,21 +350,17 @@ impl Guests {
             .filter(|i| !i.spec.interfaces.is_empty() && i.metadata.delete_time.is_none())
             .map(|i| (i.metadata.uid, i))
             .collect();
-        let current = |uid: &Uuid, written: u64| {
-            wanted
-                .get(uid)
-                .is_some_and(|i| written >= i.metadata.generation)
+        let useless = |uid: &Uuid, written: &mut u64| {
+            let inst = wanted.get(uid);
+            inst.is_none_or(|i| *written < i.metadata.generation)
         };
-        let old = self
-            .0
-            .extract_if(.., |uid, written| !current(uid, *written))
-            .map(|(uid, generation)| Guest { uid, generation }.file())
-            .collect();
-        let lacking = wanted
-            .into_values()
-            .filter(|i| self.ready(i).is_none())
-            .collect();
-        (lacking, old)
+        let old = self.0.extract_if(.., useless);
+        let old = old.map(|(uid, generation)| Guest { uid, generation }.file());
+        let old = old.collect();
+        // What is left is current.
+        let lacking = wanted.into_values();
+        let lacking = lacking.filter(|i| !self.0.contains_key(&i.metadata.uid));
+        (lacking.collect(), old)
     }
 
     /// Has `write` make the file of `inst`, with `config` as fetched from the controller.
