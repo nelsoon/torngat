@@ -810,6 +810,7 @@ fn a_body_that_may_be_left_out_is_not_required() {
         Vec::from_iter(free),
         [
             "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
+            "POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}:newReference",
             "POST /v1/platform/identityProviders/{provider}:disable",
         ]
     );
@@ -869,6 +870,7 @@ DELETE /v1/orgs/{org}/projects/{project}/roleBindings/{binding} iam.projectRoleB
 DELETE /v1/orgs/{org}/projects/{project}/tagBindings iam.projectTagBindings.deleteMany
 DELETE /v1/orgs/{org}/projects/{project}/tagBindings/{key} iam.projectTagBindings.delete
 DELETE /v1/orgs/{org}/roleBindings/{binding} iam.organizationRoleBindings.delete
+DELETE /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other} iam.serviceAccounts.deleteOutside
 DELETE /v1/orgs/{org}/sessions/current iam.sessions.deleteCurrent
 DELETE /v1/orgs/{org}/tagBindings iam.organizationTagBindings.deleteMany
 DELETE /v1/orgs/{org}/tagBindings/{key} iam.organizationTagBindings.delete
@@ -891,6 +893,8 @@ GET /v1/orgs/{org}/roleBindings iam.organizationRoleBindings.list
 GET /v1/orgs/{org}/roleBindings/{binding} iam.organizationRoleBindings.get
 GET /v1/orgs/{org}/roles iam.roles.list
 GET /v1/orgs/{org}/roles/{role} iam.roles.get
+GET /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations iam.serviceAccounts.listOutside
+GET /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other} iam.serviceAccounts.getOutside
 GET /v1/orgs/{org}/sessions/current iam.sessions.getCurrent
 GET /v1/orgs/{org}/signIn iam.signIn.listProviders
 GET /v1/orgs/{org}/tagBindings iam.organizationTagBindings.list
@@ -919,6 +923,7 @@ POST /v1/orgs/{org}/projects/{project}/images/{image}/upload:finish compute.imag
 POST /v1/orgs/{org}/projects/{project}/roleBindings iam.projectRoleBindings.create
 POST /v1/orgs/{org}/projects/{project}/tagBindings iam.projectTagBindings.create
 POST /v1/orgs/{org}/roleBindings iam.organizationRoleBindings.create
+POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}:newReference iam.serviceAccounts.newOutsideReference
 POST /v1/orgs/{org}/sessions iam.sessions.create
 POST /v1/orgs/{org}/tagBindings iam.organizationTagBindings.create
 POST /v1/orgs/{org}/tagKeys/{key}/values iam.tagValues.create
@@ -1047,6 +1052,9 @@ async fn every_described_read_takes_the_parameters_of_a_read() {
     let store = crate::testing::open_store(dir.path()).await;
     // Without them a list is `404` before its query is looked at.
     crate::testing::write_project(&store, "x", "x").await;
+    let account = torngat_store::Key::new("iam", ["orgs", "x", "serviceaccounts", "x"]).unwrap();
+    let there = store.put(account, b"{}".to_vec(), torngat_store::Precondition::None);
+    there.await.unwrap();
     crate::ensure_platform_organization(&store).await.unwrap();
     let made = Request::post("/v1/orgs/system/projects?project_id=x")
         .extension(crate::testing::admin())

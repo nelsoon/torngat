@@ -221,6 +221,15 @@ What else changes:
 - A freeze of an organization also stops what its people change in others.
 - `admin` has the permissions `iam.outsideOrganizations.list`, `.get`, `.set` and `.delete`, and `auditor` the first two.
 
+## A service account can be prepared for other organizations
+
+- An `admin` says in which other organizations a service account may act: `torngat service-account outside allow`,
+  `/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations`. Each gets a reference, for the administrator there. See
+  [service accounts](../user/service-accounts.md#let-it-act-in-another-organization). **It does nothing yet**: no service account can go
+  to another organization.
+- `admin` has the new permission `iam.serviceAccounts.allowOutside`. Whoever has `iam.serviceAccounts.get` reads what is said.
+- The delete of a service account takes these with it.
+
 ## An organization can have an emergency account
 
 - `torngat org emergency-code` makes the code with which somebody of an empty organization enrols a passkey, and

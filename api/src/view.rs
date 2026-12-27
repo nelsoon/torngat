@@ -120,7 +120,7 @@ use crate::identity::{
 };
 use crate::image::{ImageFormat, ImagePhase, ImageSpec, ImageStatus};
 use crate::network::{InterfaceStatus, NetworkSpec, NetworkStatus};
-use crate::outside::OutsideAgreement;
+use crate::outside::{AllowedOutside, OutsideAgreement};
 use crate::session::{CreateSessionResponse, SessionInfo};
 use crate::storage::{Fill, VolumeOwner, VolumePhase, VolumeSpec, VolumeStatus};
 use crate::tag::{TagBinding, TagKey};
@@ -175,6 +175,7 @@ shown!(
     TagKey,
     TagBinding,
     OutsideAgreement,
+    AllowedOutside,
     ServiceAccount,
     ServiceAccountKey,
     Operation,

@@ -240,6 +240,11 @@
           }
         ]
       },
+      "AccountReference": {
+        "description": "What the platform made for one service account in one other organization. It is no secret.",
+        "pattern": "^[0-9a-f]{32}$",
+        "type": "string"
+      },
       "AdminKeyEntry": {
         "description": "One administrator key. Body of `POST /v1/platform/adminKeys`, and an entry of `AdminKeyList`.",
         "properties": {
@@ -295,6 +300,71 @@
       "AgreementState": {
         "description": "Whether the other organization says its half too. Known values: `agreed`, `waiting`. A later release may add others.",
         "type": "string"
+      },
+      "AllowedOutside": {
+        "description": "Another organization that a service account may act in: that is what its own organization says of it.",
+        "properties": {
+          "etag": {
+            "$ref": "#/components/schemas/Etag"
+          },
+          "name": {
+            "$ref": "#/components/schemas/Name",
+            "description": "The other organization's name."
+          },
+          "reference": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AccountReference"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "For that organization's administrator, who gives it when they trust the account. Absent when what is stored cannot be read."
+          },
+          "reference_time": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When the reference was made."
+          },
+          "unreadable": {
+            "description": "What is stored cannot be read: it allows nothing until the account is allowed there again, or it is deleted.",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "etag"
+        ],
+        "type": "object"
+      },
+      "AllowedOutsideList": {
+        "description": "One page of a list.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/AllowedOutside"
+            },
+            "type": "array"
+          },
+          "next_page_token": {
+            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
       },
       "Arch": {
         "description": "Known values: `x86_64`, `aarch64`, `riscv64`. A later release may add others.",
@@ -6701,6 +6771,24 @@
         "required": [
           "roles"
         ],
+        "type": "object"
+      },
+      "NewReferenceRequest": {
+        "additionalProperties": false,
+        "description": "The body of the `POST` that makes a new reference: the one before is over. The other organization needs the new one.",
+        "properties": {
+          "etag": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Etag"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Of what is there now, as it was read: refused if it has changed since."
+          }
+        },
         "type": "object"
       },
       "NewRoleBindingSpec": {
@@ -22703,6 +22791,588 @@
           }
         ],
         "x-torngat-permission": "iam.serviceAccountKeys.delete",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations": {
+      "get": {
+        "operationId": "iam.serviceAccounts.listOutside",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The service account's name.",
+            "in": "path",
+            "name": "account",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "Most objects in a page: 100 if absent, never more than 1000.",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The `next_page_token` of the page before; absent for the first page.",
+            "in": "query",
+            "name": "page_token",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
+            "in": "query",
+            "name": "consistency",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Consistency"
+            }
+          },
+          {
+            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
+            "in": "query",
+            "name": "min_revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AllowedOutsideList"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-paged": true,
+        "x-torngat-permission": "iam.serviceAccounts.get",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}": {
+      "delete": {
+        "operationId": "iam.serviceAccounts.deleteOutside",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The service account's name.",
+            "in": "path",
+            "name": "account",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The other organization's name.",
+            "in": "path",
+            "name": "other",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The object's `metadata.etag` as it was read: refused if the object has changed since.",
+            "in": "query",
+            "name": "etag",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Empty"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "iam.serviceAccounts.allowOutside",
+        "x-torngat-scope": "organization"
+      },
+      "get": {
+        "operationId": "iam.serviceAccounts.getOutside",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The service account's name.",
+            "in": "path",
+            "name": "account",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The other organization's name.",
+            "in": "path",
+            "name": "other",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
+            "in": "query",
+            "name": "consistency",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Consistency"
+            }
+          },
+          {
+            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
+            "in": "query",
+            "name": "min_revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AllowedOutside"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "iam.serviceAccounts.get",
+        "x-torngat-scope": "organization"
+      },
+      "put": {
+        "operationId": "iam.serviceAccounts.allowOutside",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The service account's name.",
+            "in": "path",
+            "name": "account",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The other organization's name.",
+            "in": "path",
+            "name": "other",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "description": "The body of the `PUT` that allows a service account into another organization: `{}`. The platform makes the reference. When the account is allowed there already nothing changes, and the reference stays.",
+                "properties": {
+                  "etag": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/Etag"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "Of what is there now, as it was read: refused if it has changed since. Absent: whatever is there, if anything is."
+                  },
+                  "name": {
+                    "$ref": "#/components/schemas/Name",
+                    "description": "The other organization's name.",
+                    "readOnly": true
+                  },
+                  "reference": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/AccountReference"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "For that organization's administrator, who gives it when they trust the account. Absent when what is stored cannot be read.",
+                    "readOnly": true
+                  },
+                  "reference_time": {
+                    "anyOf": [
+                      {
+                        "$ref": "#/components/schemas/Time"
+                      },
+                      {
+                        "type": "null"
+                      }
+                    ],
+                    "description": "When the reference was made.",
+                    "readOnly": true
+                  },
+                  "unreadable": {
+                    "description": "What is stored cannot be read: it allows nothing until the account is allowed there again, or it is deleted.",
+                    "readOnly": true,
+                    "type": "boolean"
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AllowedOutside"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "iam.serviceAccounts.allowOutside",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}:newReference": {
+      "post": {
+        "operationId": "iam.serviceAccounts.newOutsideReference",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The service account's name.",
+            "in": "path",
+            "name": "account",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The other organization's name.",
+            "in": "path",
+            "name": "other",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewReferenceRequest"
+              }
+            }
+          },
+          "required": false
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AllowedOutside"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "iam.serviceAccounts.allowOutside",
         "x-torngat-scope": "organization"
       }
     },

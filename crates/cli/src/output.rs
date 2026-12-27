@@ -1052,6 +1052,15 @@ pub const OUTSIDE: Columns = Columns {
     },
 };
 
+/// The other organizations that a service account may act in.
+pub const ALLOWED_OUTSIDE: Columns = Columns {
+    headers: &["ORGANIZATION", "REFERENCE"],
+    row: |v| {
+        let reference = v["reference"].as_str().unwrap_or("unreadable");
+        vec![field(v, "/name"), reference.into()]
+    },
+};
+
 /// The limits with a formula of an organization: flat records, no metadata.
 pub const CUSTOM_LIMITS: Columns = Columns {
     headers: &["NAME", "KIND", "ON", "FORMULA", "MESSAGE"],

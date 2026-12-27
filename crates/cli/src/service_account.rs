@@ -14,6 +14,7 @@ use torngat_api::iam::{
     UsableFrom,
 };
 use torngat_api::network::IpRange;
+use torngat_api::outside::AllowOutsideRequest;
 use torngat_pki::admin::AdminFingerprint;
 
 use crate::Cli;
@@ -59,6 +60,10 @@ fn collection(org: &Name) -> String {
 impl One {
     fn path(&self) -> String {
         format!("{}/{}", collection(&self.name.org), self.name.account)
+    }
+
+    fn outside(&self) -> String {
+        format!("{}/outsideOrganizations", self.path())
     }
 
     async fn read(&self, c: &Client) -> Result<ServiceAccount, String> {
@@ -109,7 +114,7 @@ pub(crate) enum ServiceAccountCmd {
     Disable(One),
     /// Let the keys of a disabled service account work again
     Enable(One),
-    /// Delete a service account and its keys. One made later under its name is another one, and gets
+    /// Delete a service account, its keys and where it may act outside. One made later under its name is another one, and gets
     /// none of its roles. Asks you to type the account's name
     Delete {
         #[command(flatten)]
@@ -122,6 +127,41 @@ pub(crate) enum ServiceAccountCmd {
     /// the place of an old one
     #[command(subcommand)]
     Key(KeyCmd),
+    /// The other organizations that a service account may act in, each with a reference for the
+    /// administrator there. It does nothing yet: no service account can go there
+    #[command(subcommand)]
+    Outside(OutsideCmd),
+}
+
+/// `ORG/ACCOUNT OTHER`.
+#[derive(Args, Debug)]
+pub(crate) struct In {
+    #[command(flatten)]
+    one: One,
+    /// The other organization
+    #[arg(value_parser = parse_name)]
+    other: Name,
+}
+
+impl In {
+    fn path(&self) -> String {
+        format!("{}/{}", self.one.outside(), self.other)
+    }
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum OutsideCmd {
+    /// Where it may act, with the reference for each
+    List(One),
+    #[command(visible_alias = "show")]
+    Get(In),
+    /// Allow it into OTHER, and print the reference that the administrator there needs. Allowed
+    /// already, it keeps the reference it has
+    Allow(In),
+    /// Make a new reference: the one before is over, and the administrator there needs the new one
+    NewReference(In),
+    /// Take it back. Works while ORG is frozen too
+    Delete(In),
 }
 
 #[derive(Args, Debug)]
@@ -232,6 +272,30 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ServiceAccountCmd) -> Resul
         }
         ServiceAccountCmd::Key(KeyCmd::Create(new)) => create_key(c, new).await,
         ServiceAccountCmd::Key(KeyCmd::Delete { one, key }) => delete_key(c, one, key).await,
+        ServiceAccountCmd::Outside(cmd) => outside(c, cli, cmd).await,
+    }
+}
+
+async fn outside(c: &Client, cli: &Cli, cmd: &OutsideCmd) -> Result<(), String> {
+    match cmd {
+        OutsideCmd::List(one) => show_list(c, cli, &one.outside(), &output::ALLOWED_OUTSIDE).await,
+        OutsideCmd::Get(of) => {
+            print_json(&parse(&c.request("GET", &of.path(), None).await?)?);
+            Ok(())
+        }
+        OutsideCmd::Allow(of) => {
+            let AccountName { org, .. } = &of.one.name;
+            AllowOutsideRequest::validate_between(org, &of.other).map_err(|e| e.to_string())?;
+            send(c, "PUT", &of.path(), &json!({})).await
+        }
+        OutsideCmd::NewReference(of) => {
+            let path = format!("{}:newReference", of.path());
+            send(c, "POST", &path, &json!({})).await
+        }
+        OutsideCmd::Delete(of) => {
+            answer(&c.request("DELETE", &of.path(), None).await?);
+            Ok(())
+        }
     }
 }
 

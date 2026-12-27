@@ -880,6 +880,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         renewal_tokens, settings, volume_types,
     };
     use crate::{
+        allowed,
         auth::emergency::{enrolment, providers},
         catalog, console, constraints, custom_limits, custom_roles, deny_rules, emergency_account,
         freezes, identity_providers, images, networks, outside, role_bindings, roles,
@@ -963,6 +964,10 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const ACCOUNT: &str = "/v1/orgs/{org}/serviceAccounts/{account}";
     const ACCOUNT_KEYS: &str = "/v1/orgs/{org}/serviceAccounts/{account}/keys";
     const ACCOUNT_KEY: &str = "/v1/orgs/{org}/serviceAccounts/{account}/keys/{key}";
+    const ALLOWED_ORGANIZATIONS: &str =
+        "/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations";
+    const ALLOWED_ORGANIZATION: &str =
+        "/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}";
     const OUTSIDE_ORGANIZATIONS: &str = "/v1/orgs/{org}/outsideOrganizations";
     const OUTSIDE_ORGANIZATION: &str = "/v1/orgs/{org}/outsideOrganizations/{other}";
     const PROJECTS: &str = "/v1/orgs/{org}/projects";
@@ -2293,6 +2298,43 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
+        ALLOWED_ORGANIZATIONS,
+        Reads,
+        organization(IamServiceAccountsGet),
+        allowed::list_allowed_organizations,
+    )
+    .add(
+        Get,
+        ALLOWED_ORGANIZATION,
+        Reads,
+        organization(IamServiceAccountsGet),
+        allowed::get_allowed_organization,
+    )
+    .add(
+        Put,
+        ALLOWED_ORGANIZATION,
+        Writes,
+        organization(IamServiceAccountsAllowOutside),
+        allowed::put_allowed_organization,
+    )
+    .add_methods(
+        Post,
+        ALLOWED_ORGANIZATION,
+        Writes,
+        organization(IamServiceAccountsAllowOutside)
+            .with_methods(&[(allowed::NEW_REFERENCE, IamServiceAccountsAllowOutside)]),
+        custom(allowed::NEW_REFERENCE, allowed::new_allowed_reference),
+        vec![],
+    )
+    .add(
+        Delete,
+        ALLOWED_ORGANIZATION,
+        Writes,
+        organization(IamServiceAccountsAllowOutside).with_past_a_freeze(&[""]),
+        allowed::delete_allowed_organization,
+    )
+    .add(
+        Get,
         OUTSIDE_ORGANIZATIONS,
         Reads,
         organization(IamOutsideOrganizationsList),
@@ -2904,6 +2946,8 @@ mod tests {
 /v1/orgs/{org}/serviceAccounts/{account}
 /v1/orgs/{org}/serviceAccounts/{account}/keys
 /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}
+/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations
+/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}
 /v1/orgs/{org}/outsideOrganizations
 /v1/orgs/{org}/outsideOrganizations/{other}
 /v1/roles
@@ -3001,6 +3045,7 @@ mod tests {
             "POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret",
             "PATCH /v1/orgs/{org}/serviceAccounts/{account}",
             "DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}",
+            "DELETE /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}",
             "DELETE /v1/orgs/{org}/outsideOrganizations/{other}",
         ];
         // Of no permission, so no class says it: the gate looks for no freeze there, and each of them
@@ -3179,6 +3224,7 @@ mod tests {
             named(&|c| c.shape.may_be_empty),
             known(
                 "POST /v1/orgs/{org}/identityProviders/{provider}:disable\n\
+                 POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}:newReference\n\
                  POST /v1/platform/identityProviders/{provider}:disable"
             )
         );
@@ -3285,16 +3331,10 @@ mod tests {
                 provider,
             ),
             (
-                ":setWebClientSecret",
-                "set_web_client_secret",
-                "SetWebClientSecret",
-                provider,
-            ),
-            (
-                ":removeWebClientSecret",
-                "remove_web_client_secret",
-                "-",
-                provider,
+                ":newReference",
+                "new_allowed_reference",
+                "NewReferenceRequest",
+                "AllowedOutside",
             ),
         ];
         assert_eq!(found, want);
@@ -3752,6 +3792,12 @@ PATCH /v1/orgs/{org}/serviceAccounts/{account} iam.serviceAccounts.update
 DELETE /v1/orgs/{org}/serviceAccounts/{account} iam.serviceAccounts.delete
 POST /v1/orgs/{org}/serviceAccounts/{account}/keys iam.serviceAccountKeys.create
 DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key} iam.serviceAccountKeys.delete
+GET /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations iam.serviceAccounts.get
+GET /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other} iam.serviceAccounts.get
+PUT /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other} iam.serviceAccounts.allowOutside
+POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other} iam.serviceAccounts.allowOutside
+POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}:newReference iam.serviceAccounts.allowOutside
+DELETE /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other} iam.serviceAccounts.allowOutside
 GET /v1/orgs/{org}/outsideOrganizations iam.outsideOrganizations.list
 GET /v1/orgs/{org}/outsideOrganizations/{other} iam.outsideOrganizations.get
 PUT /v1/orgs/{org}/outsideOrganizations/{other} iam.outsideOrganizations.set
@@ -4075,6 +4121,12 @@ PATCH /v1/orgs/{org}/serviceAccounts/{account}: admin
 DELETE /v1/orgs/{org}/serviceAccounts/{account}: admin
 POST /v1/orgs/{org}/serviceAccounts/{account}/keys: admin, service-account-key-admin
 DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}: admin, service-account-key-admin
+GET /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations: admin, auditor, service-account-key-admin
+GET /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}: admin, auditor, service-account-key-admin
+PUT /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}: admin
+POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}: admin
+POST /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}:newReference: admin
+DELETE /v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}: admin
 GET /v1/orgs/{org}/outsideOrganizations: admin, auditor
 GET /v1/orgs/{org}/outsideOrganizations/{other}: admin, auditor
 PUT /v1/orgs/{org}/outsideOrganizations/{other}: admin

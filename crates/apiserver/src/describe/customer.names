@@ -1,6 +1,9 @@
 AccountOwner
 AccountOwnerInput
+AccountReference
 AgreementState
+AllowedOutside
+AllowedOutsideList
 BeginEmergencyEnrolment
 BootDisk
 BootDiskInput
@@ -139,6 +142,7 @@ NetworkStatusView
 NetworkView
 NetworkViewList
 NewCondition
+NewReferenceRequest
 NewRoleBindingSpec
 NotApplied
 Operation

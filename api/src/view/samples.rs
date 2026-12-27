@@ -47,7 +47,7 @@ use crate::network::{
     Cidr, InterfaceRef, InterfaceStatus, IpPool, IpRange, Network, NetworkSpec, NetworkStatus,
     PoolScope, ProviderNetwork, ProviderNetworkSpec,
 };
-use crate::outside::{AgreementState, OutsideAgreement};
+use crate::outside::{AccountReference, AgreementState, AllowedOutside, OutsideAgreement};
 use crate::storage::{
     Burst, DiskLimits, Fill, Limit, PoolRef, Volume, VolumeOwner, VolumePhase, VolumeSpec,
     VolumeStatus, VolumeType, VolumeTypeSpec,
@@ -426,6 +426,10 @@ pub const OUTSIDE_AGREEMENT_SHOWN: &[&str] = &[
     "unreadable",
     "update_time",
 ];
+
+/// The fields of another organization that a service account may act in ([`allowed_outside`]), all shown.
+pub const ALLOWED_OUTSIDE_SHOWN: &[&str] =
+    &["etag", "name", "reference", "reference_time", "unreadable"];
 
 /// The fields of a role ([`role`]), all shown.
 pub const ROLE_SHOWN: &[&str] = &[
@@ -1279,6 +1283,19 @@ pub fn outside_agreement() -> OutsideAgreement {
         out_state: Some(AgreementState::Waiting),
         etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),
         update_time: Some(time(1)),
+        unreadable: true,
+    }
+}
+
+/// Another organization that a service account may act in with every field, also the one that says it
+/// cannot be read.
+pub fn allowed_outside() -> AllowedOutside {
+    let reference = AccountReference::new("0123456789abcdef".repeat(2));
+    AllowedOutside {
+        name: name("partner"),
+        reference: Some(reference.unwrap_or_else(|e| unreachable!("{e}"))),
+        etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),
+        reference_time: Some(time(1)),
         unreadable: true,
     }
 }

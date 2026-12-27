@@ -1657,6 +1657,7 @@ fn no_decision_is_kept_between_requests() {
 
 mod accounts;
 mod administrators;
+mod allowed;
 mod conditions;
 mod constraints;
 mod custom;

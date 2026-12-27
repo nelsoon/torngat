@@ -121,6 +121,33 @@ torngat service-account enable acme/deploy
 - While your organization is [frozen](projects.md), you can disable the account and delete its keys. `enable`, new keys and a change of
   its addresses are refused until the freeze is lifted.
 
+## Let it act in another organization
+
+**It does nothing yet**: no service account can go to another organization. You can prepare it, if your program is to work for others,
+your customers for example. A later version lets the other organization trust the account.
+
+```sh
+torngat service-account outside allow acme/deploy partner            # prints the reference for partner
+torngat service-account outside list acme/deploy
+torngat service-account outside new-reference acme/deploy partner
+torngat service-account outside delete acme/deploy partner
+```
+
+- Each organization that the account may act in has a **reference** of its own. The platform makes it; you cannot choose one. It is no
+  secret, and you can read it again at any time (`show`).
+- **Give each customer the reference made for them, and no other.** Your program has one key for all of them, and is to send the reference
+  of the customer that it works for: keep the reference with that customer, never take it from what a customer sends you. A customer who
+  gives you the name of somebody else's organization then gets nothing there.
+- `allow` for an organization that has a reference keeps it. `new-reference` makes another one: the old one is over, and the
+  administrator there needs the new one.
+- **You are not told whether there is an organization of that name.** Check it with the people you know there.
+- It takes an `admin` of your organization. `delete` works while your organization is frozen too; the others do not.
+- All your service accounts together can have 1,024 of them. An account that you delete takes its own with it.
+
+In the API it is `GET`, `PUT` (with the body `{}`) and `DELETE` of
+`/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}`, `POST` with `:newReference` after it, and `GET` without
+`/{other}` for all of them.
+
 ## All commands
 
 | To | Run |
@@ -128,10 +155,13 @@ torngat service-account enable acme/deploy
 | See the accounts of an organization, and when their keys end | `torngat service-account list --org acme` |
 | See one | `torngat service-account get acme/deploy` |
 | Set the addresses that its keys work from | `torngat service-account usable-from acme/deploy 203.0.113.0/24` |
-| Delete one, with its keys | `torngat service-account delete acme/deploy` |
+| See where it may act in [other organizations](#let-it-act-in-another-organization) | `torngat service-account outside list acme/deploy` |
+| Delete one, with its keys and where it may act outside | `torngat service-account delete acme/deploy` |
 
 - `delete` asks you to type the account's name (`--confirm NAME` without a terminal). An account that you make later under the same
   name is another one: it gets none of the old one's roles.
+- When it may act in many other organizations and the `delete` ends without an answer, it can be there still, with fewer of them. Run it
+  again.
 - An organization can have 256 service accounts, and 2,048 keys in all of them together.
 
 ## When something goes wrong

@@ -900,6 +900,15 @@ Only the API writes a type's record; the controller's passes read it, whether it
   `agreed`, or `waiting` for all other cases, a name that nobody has among them, from the same reads each time: the other's state
   key and record. Every write puts the organization's own state key again, so the bounds are exact (32 let in, 1,024 let out to).
 
+  In which other organizations a **service account** may act (`crates/apiserver/src/allowed.rs`,
+  `/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations`) is one record for each,
+  `iam/orgs/<org>/outsideaccounts/<account>/<other>` (`crates/iam/src/allowed.rs`), with the account's uid and a reference that the
+  server makes: 16 random bytes, in the clear, as it is no secret. No decision reads it yet: the other organization is to trust the
+  account with that reference, and the account's requests to carry it. Every write puts the organization's state key again, as every
+  write of an account does, so there are 1,024 at most of all accounts together, and none for an account that is gone. An account's
+  delete takes them with it: up to 8 in its own write, as a transaction has 16 operations; more are deleted before it, 15 in a write
+  (`end_most`), and the account last.
+
   A **deny rule** (`api/src/deny.rs`, `crates/iam/src/deny.rs`; #560) says what an organization's callers may not do in it, whatever their roles give. It is on the organization or
   on one of its projects and reaches all that is below; it names up to 4 principals (all, every user, every service
   account, or one user, group or account), up to 4 it lets through, and up to 16 permissions, or the set `changes` (each

@@ -33,6 +33,7 @@
 #![forbid(unsafe_code)]
 
 pub mod admin_keys;
+mod allowed;
 mod answer;
 pub mod auth;
 pub mod body_time;
