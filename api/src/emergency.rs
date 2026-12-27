@@ -1,13 +1,30 @@
-//! The sign-in of an organization's emergency account, with a passkey, on the pages of the web
-//! interface's sign-in: a page asks for a challenge
+//! An organization's emergency account: its sign-in with a passkey, and the code with which it gets its
+//! first one.
+//!
+//! The sign-in is on the pages of the web interface's sign-in: a page asks for a challenge
 //! (`POST /v1/orgs/{org}/emergency:challenge`), has the browser answer it, and hands the answer in
 //! (`POST /v1/orgs/{org}/emergency:signIn`) for a session.
+//!
+//! The platform's operator makes a code ([`EmergencyCode`]) and hands it over. On the same pages it is
+//! used in three requests, each with the code: `emergency:beginEnrolment` asks for a challenge,
+//! `emergency:enrol` hands in what `navigator.credentials.create()` answered, and
+//! `emergency:confirmEnrolment` the answer to one sign-in with the new passkey. Nothing is recorded before
+//! the last.
 //!
 //! Bytes are base64url text without padding, as a browser writes them.
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+
+/// Longest name of a passkey, in characters.
+pub const MAX_PASSKEY_NAME: usize = 64;
+/// How long a code can be used unless the request says otherwise, and at most.
+pub const DEFAULT_CODE_TTL_SECONDS: u64 = 24 * 60 * 60;
+pub const MAX_CODE_TTL_SECONDS: u64 = 7 * 24 * 60 * 60;
+/// And at least.
+pub const MIN_CODE_TTL_SECONDS: u64 = 60;
 
 /// The answer to `POST /v1/orgs/{org}/emergency:challenge`: what a page gives to
 /// `navigator.credentials.get()`. It lists no passkey, and is the same whether there is such an
@@ -45,6 +62,175 @@ pub struct EmergencySignInRequest {
     pub user_handle: String,
 }
 
+/// Body of `POST /v1/platform/organizations/{org}:newSetupCode` and of `:recoverEmergencyAccount`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct NewEmergencyCode {
+    /// How long the code can be used, in seconds: 60 to 604800, 86400 if absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ttl_seconds: Option<u64>,
+}
+
+impl NewEmergencyCode {
+    pub fn validate(&self) -> Result<(), EmergencyError> {
+        let lasts = self.ttl().whole_seconds().unsigned_abs();
+        let known = (MIN_CODE_TTL_SECONDS..=MAX_CODE_TTL_SECONDS).contains(&lasts);
+        known.then_some(()).ok_or(EmergencyError::Ttl)
+    }
+
+    pub fn ttl(&self) -> time::Duration {
+        let seconds = self.ttl_seconds.unwrap_or(DEFAULT_CODE_TTL_SECONDS);
+        time::Duration::seconds(i64::try_from(seconds).unwrap_or(i64::MAX))
+    }
+}
+
+/// A code with which one passkey is enrolled as the organization's emergency account. Only its hash is
+/// stored: it is shown this once. The newest one alone can be used, once.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct EmergencyCode {
+    pub code: String,
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
+    #[serde(with = "time::serde::rfc3339")]
+    pub expire_time: OffsetDateTime,
+}
+
+/// Body of `POST /v1/orgs/{org}/emergency:beginEnrolment`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BeginEmergencyEnrolment {
+    pub code: String,
+}
+
+/// The answer to `POST /v1/orgs/{org}/emergency:beginEnrolment`: what a page gives to
+/// `navigator.credentials.create()`. It asks for a passkey that is found without a list
+/// (`residentKey: "required"`) and for the check of who holds it (`userVerification: "required"`), and
+/// for no attestation.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct EmergencyEnrolment {
+    /// The `challenge`.
+    pub challenge: String,
+    /// `rp.id`: the name that the passkey is bound to, for ever.
+    pub rp_id: String,
+    /// `user.id`.
+    pub user_id: String,
+    /// `user.name` and `user.displayName`: what the device shows.
+    pub user_name: String,
+    /// The `alg` of each of `pubKeyCredParams`, the first preferred.
+    pub algorithms: Vec<i64>,
+    /// Sent back with the answer, as it is.
+    pub sealed: String,
+    /// The seconds it can be answered in.
+    pub expires_in: u64,
+}
+
+/// Body of `POST /v1/orgs/{org}/emergency:enrol`. Its answer is an [`EmergencyChallenge`], for one
+/// sign-in with the new passkey.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct EnrolEmergencyPasskey {
+    pub code: String,
+    /// Of the challenge.
+    pub sealed: String,
+    /// `response.clientDataJSON`.
+    pub client_data_json: String,
+    /// `response.attestationObject`.
+    pub attestation_object: String,
+}
+
+/// Body of `POST /v1/orgs/{org}/emergency:confirmEnrolment`. From its answer on the passkey is the only
+/// one of the account, and the code is used.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ConfirmEmergencyEnrolment {
+    pub code: String,
+    /// What the passkey is called: where it is kept, not whose it is. 1 to 64 characters.
+    pub name: String,
+    /// The answer to the challenge of `emergency:enrol`.
+    pub answer: EmergencySignInRequest,
+}
+
+impl ConfirmEmergencyEnrolment {
+    pub fn validate(&self) -> Result<(), EmergencyError> {
+        let count = self.name.chars().count();
+        let shown = (1..=MAX_PASSKEY_NAME).contains(&count);
+        let shown = shown && !self.name.chars().any(crate::is_hidden);
+        shown.then_some(()).ok_or(EmergencyError::PasskeyName)
+    }
+}
+
+/// An organization's emergency account, as `GET /v1/orgs/{org}/emergency` answers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct EmergencyAccount {
+    pub state: EmergencyState,
+    /// Until when the newest code can be used, if it was not used.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
+    #[serde(
+        default,
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub code_expire_time: Option<OffsetDateTime>,
+    /// Its passkeys. While the account is `blocked` they do not sign in.
+    pub passkeys: Vec<EmergencyPasskey>,
+    /// How often it ever signed in, and how often its passkeys changed.
+    pub uses: u64,
+    pub changes: u64,
+    /// When a passkey was last refused as its counter went back: there may be a copy of it.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
+    #[serde(
+        default,
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub counter_back_time: Option<OffsetDateTime>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum EmergencyState {
+    /// There is no account.
+    None,
+    /// Its passkeys sign in.
+    Open,
+    /// No passkey signs in: it waits for a code of the platform's operator to be used, or cannot be read.
+    Blocked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct EmergencyPasskey {
+    pub name: String,
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
+    #[serde(with = "time::serde::rfc3339")]
+    pub create_time: OffsetDateTime,
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
+    #[serde(
+        default,
+        with = "time::serde::rfc3339::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub last_use_time: Option<OffsetDateTime>,
+}
+
+/// What is wrong with such a request. No message repeats a value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum EmergencyError {
+    #[error("ttl_seconds must be between {MIN_CODE_TTL_SECONDS} and {MAX_CODE_TTL_SECONDS}")]
+    Ttl,
+    #[error(
+        "name must be 1 to {MAX_PASSKEY_NAME} characters, none of them a control or hidden one"
+    )]
+    PasskeyName,
+}
+
 /// Nothing of what is in it.
 macro_rules! shows_nothing {
     ($($name:ty),+) => {$(
@@ -56,7 +242,15 @@ macro_rules! shows_nothing {
     )+};
 }
 
-shows_nothing!(EmergencyChallenge, EmergencySignInRequest);
+shows_nothing!(
+    EmergencyChallenge,
+    EmergencySignInRequest,
+    EmergencyCode,
+    BeginEmergencyEnrolment,
+    EmergencyEnrolment,
+    EnrolEmergencyPasskey,
+    ConfirmEmergencyEnrolment
+);
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -101,5 +295,115 @@ mod tests {
         let shown = format!("{challenge:?} {answer:?}");
         let nothing = "EmergencyChallenge { .. } EmergencySignInRequest { .. }";
         assert_eq!(shown, nothing);
+    }
+
+    #[test]
+    fn the_emergency_enrolment_known_answers() {
+        fn known<T: Serialize + serde::de::DeserializeOwned + PartialEq + fmt::Debug>(
+            value: &T,
+            text: &str,
+        ) {
+            assert_eq!(serde_json::to_string(value).unwrap(), text);
+            assert_eq!(serde_json::from_str::<T>(text).unwrap(), *value);
+        }
+        let s = |s: &str| s.to_owned();
+        let at = OffsetDateTime::UNIX_EPOCH;
+        known(&NewEmergencyCode::default(), "{}");
+        let lasts = |ttl_seconds| NewEmergencyCode { ttl_seconds };
+        known(&lasts(Some(60)), r#"{"ttl_seconds":60}"#);
+        for (ttl, good) in [(None, true), (Some(60), true), (Some(604_800), true)] {
+            assert_eq!(lasts(ttl).validate().is_ok(), good, "{ttl:?}");
+        }
+        for ttl in [0, 59, 604_801, u64::MAX] {
+            assert_eq!(
+                lasts(Some(ttl)).validate(),
+                Err(EmergencyError::Ttl),
+                "{ttl}"
+            );
+        }
+
+        let code = EmergencyCode {
+            code: s("torngate1.a.b"),
+            expire_time: at,
+        };
+        let text = r#"{"code":"torngate1.a.b","expire_time":"1970-01-01T00:00:00Z"}"#;
+        known(&code, text);
+        let begin = BeginEmergencyEnrolment { code: s("c") };
+        known(&begin, r#"{"code":"c"}"#);
+        let asked = EmergencyEnrolment {
+            challenge: s("Y2g"),
+            rp_id: s("login.example"),
+            user_id: s("dWlk"),
+            user_name: s("acme emergency"),
+            algorithms: vec![-7, -257],
+            sealed: s("c2U"),
+            expires_in: 60,
+        };
+        let text = concat!(
+            r#"{"challenge":"Y2g","rp_id":"login.example","user_id":"dWlk","#,
+            r#""user_name":"acme emergency","algorithms":[-7,-257],"sealed":"c2U","expires_in":60}"#
+        );
+        known(&asked, text);
+        let enrol = EnrolEmergencyPasskey {
+            code: s("c"),
+            sealed: s("c2U"),
+            client_data_json: s("e30"),
+            attestation_object: s("b2I"),
+        };
+        let text =
+            r#"{"code":"c","sealed":"c2U","client_data_json":"e30","attestation_object":"b2I"}"#;
+        known(&enrol, text);
+        let mut confirm = ConfirmEmergencyEnrolment {
+            code: s("c"),
+            name: s("safe, head office"),
+            answer: EmergencySignInRequest {
+                sealed: s("c2U"),
+                credential_id: s("aWQ"),
+                client_data_json: s("e30"),
+                authenticator_data: s("ZGF"),
+                signature: s("c2l"),
+                user_handle: s("dXM"),
+            },
+        };
+        let text = concat!(
+            r#"{"code":"c","name":"safe, head office","answer":{"sealed":"c2U","#,
+            r#""credential_id":"aWQ","client_data_json":"e30","authenticator_data":"ZGF","#,
+            r#""signature":"c2l","user_handle":"dXM"}}"#
+        );
+        known(&confirm, text);
+        assert_eq!(confirm.validate(), Ok(()));
+        let long = "é".repeat(MAX_PASSKEY_NAME);
+        for (name, good) in [(long.clone(), true), (long + "e", false), (s(""), false)] {
+            confirm.name = name;
+            assert_eq!(confirm.validate().is_ok(), good);
+        }
+        for hidden in ["a\nb", "a\u{202e}b"] {
+            confirm.name = s(hidden);
+            assert_eq!(confirm.validate(), Err(EmergencyError::PasskeyName));
+        }
+        let shown = format!("{code:?} {begin:?} {asked:?} {enrol:?} {confirm:?}");
+        assert_eq!(shown.matches("{ .. }").count(), 5, "{shown}");
+        assert!(
+            !shown.contains("torngate1") && !shown.contains("c2U"),
+            "{shown}"
+        );
+
+        let account = EmergencyAccount {
+            state: EmergencyState::Open,
+            code_expire_time: None,
+            passkeys: vec![EmergencyPasskey {
+                name: s("safe"),
+                create_time: at,
+                last_use_time: Some(at),
+            }],
+            uses: 2,
+            changes: 1,
+            counter_back_time: None,
+        };
+        let text = concat!(
+            r#"{"state":"open","passkeys":[{"name":"safe","create_time":"1970-01-01T00:00:00Z","#,
+            r#""last_use_time":"1970-01-01T00:00:00Z"}],"uses":2,"changes":1}"#
+        );
+        known(&account, text);
     }
 }

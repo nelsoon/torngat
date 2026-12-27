@@ -258,10 +258,6 @@ async fn a_setup_asks_for_an_empty_organization() {
             "iam/orgs/fresh/local/emergency/account",
             "an emergency account",
         ),
-        (
-            "iam/emergency/orgs/fresh",
-            "a code for an emergency account",
-        ),
     ] {
         f.e.put_raw(key, b"{".to_vec()).await;
         let (status, v) = f.refused(SETUP, names("ann")).await;
@@ -273,6 +269,9 @@ async fn a_setup_asks_for_an_empty_organization() {
     f.e.put_raw("iam/orgs/fresh2/bindings/b1", b"{".to_vec())
         .await;
     f.e.put_raw("iam/orgs/fresh/roles/ops", b"{".to_vec()).await;
+    // A code that waits: its use asks for an empty organization again
+    // (`empty_is_asked_again_when_a_first_code_is_used`).
+    f.e.put_raw("iam/emergency/orgs/fresh", b"{".to_vec()).await;
     f.ok("POST", SETUP, names("ann")).await;
     f.end().await;
 }

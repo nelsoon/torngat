@@ -156,11 +156,13 @@ fn the_customers_caller_writes_nothing_in_the_platform_organization() {
 }
 
 /// Of who may do what in an organization, the operators' caller writes its identity providers and the
-/// role bindings on the organization itself (`:setup` and `:recover`, #556), and nothing beside them.
+/// role bindings on the organization itself (`:setup` and `:recover`, #556), and the code of its emergency
+/// account (#557), and nothing beside them.
 #[test]
 fn the_operators_caller_writes_an_administrator_of_an_organization_alone() {
     let writes = Caller::Platform.writes();
     for k in [
+        "iam/emergency/orgs/acme",
         "iam/orgs/acme/bindings/b1",
         "iam/orgs/acme/providerchange",
         "iam/orgs/acme/providers/corp",
@@ -179,7 +181,6 @@ fn the_operators_caller_writes_an_administrator_of_an_organization_alone() {
         "iam/orgs/acme/projects/web/bindings/b1",
         "iam/orgs/acme/projects/web/providers/corp",
         "iam/orgs/acme/roles/ops",
-        "iam/emergency/orgs/acme",
         "iam/gone/orgs/acme/providers/corp",
     ] {
         assert!(!writes.holds_key(k), "{k}");

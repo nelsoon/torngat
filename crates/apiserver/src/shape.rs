@@ -337,6 +337,10 @@ wire!(
     node::WithdrawForce,
     registration::CreateNodeRegistrationRequest,
     torngat_api::emergency::EmergencySignInRequest,
+    torngat_api::emergency::NewEmergencyCode,
+    torngat_api::emergency::BeginEmergencyEnrolment,
+    torngat_api::emergency::EnrolEmergencyPasskey,
+    torngat_api::emergency::ConfirmEmergencyEnrolment,
     session::CreateSessionRequest,
     settings::BootSettings,
     settings::ImageSettings,
@@ -359,6 +363,7 @@ wire!(
 wire!(
     admin::AdminKeyList,
     administrator::OrganizationAdministrator,
+    torngat_api::emergency::EmergencyCode,
     Deleted,
     Empty,
     freeze::Freeze,

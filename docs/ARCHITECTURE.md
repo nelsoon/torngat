@@ -1373,8 +1373,11 @@ instance's link cleared (one transaction).
   account: `crates/iam/src/emergency.rs` says where both are stored (`iam/emergency/orgs/<org>` and
   `iam/orgs/<org>/local/emergency/...`), and `decide` gives a `Person` with the mark `emergency` what
   `admin` has in its organization. It signs in at `/v1/orgs/{org}/emergency:challenge` and `:signIn`
-  (`crates/apiserver/src/auth/emergency.rs`), the only routes that take a request of nobody known, for one
-  session at a fixed key; nothing enrols a passkey yet.
+  (`crates/apiserver/src/auth/emergency.rs`), for one session at a fixed key. The operators' API makes the
+  codes (`:newSetupCode` for an organization with nothing in it, `:recoverEmergencyAccount`;
+  `crates/apiserver/src/platform/emergency_codes.rs`), and a code is used at `emergency:beginEnrolment`,
+  `:enrol` and `:confirmEnrolment` (`crates/apiserver/src/auth/emergency/enrolment.rs`). These five are
+  the only routes that take a request of nobody known.
 - An organization's identity providers (`api/src/identity.rs`, `crates/apiserver/src/identity_providers.rs`):
   recorded, changed and deleted at `/v1/orgs/{org}/identityProviders`. In the
   keyspace `iam`:
@@ -2557,7 +2560,7 @@ the planned seam are the step 2 spec's; the scan shows where the code differs fr
 | `holds/orgs/` (the operator's freezes, #552) | read, write | read, write | read | read |
 | `holds/ended/`, `platform/holdnotes/` (freezes lifted, the operator's notes) | read, write | read, write | no | no |
 | `iam/orgs/`, `iam/gone/orgs/` | read, write | read, write (#557) | no | no |
-| `iam/emergency/orgs/` (the codes of emergency accounts, #557; the customers' API reads it and never writes it) | read, write | read, for the sign-in and the gate's decisions | no | no |
+| `iam/emergency/orgs/` (the codes of emergency accounts, #557; the customers' API reads it and never writes it) | read, write | read; write by the operators' API alone | no | no |
 | `iam/platform/`, `iam/gone/platform/` | read, write | read, for the gate's decisions (#556); write of its `providers`, `providerchange` and `state`, for the platform's identity providers (#557) | no | no |
 | `platform/providernetworks/` | read, write | read, write | read | read (since S2-4n an address is given in the network's allocation record, under `network/`; the network's key is only in the transaction's condition) |
 | `platform/volumetypes/` | read, write | read, write | read | read (the scan also counts it written) |

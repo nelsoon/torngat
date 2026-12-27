@@ -1,5 +1,6 @@
 AccountOwner
 AccountOwnerInput
+BeginEmergencyEnrolment
 BootDisk
 BootDiskInput
 Burst
@@ -25,6 +26,7 @@ ComputeConstraintsInput
 Condition
 ConditionTag
 ConditionTagValue
+ConfirmEmergencyEnrolment
 Consistency
 ConstraintFailed
 ConstraintViolated
@@ -58,10 +60,15 @@ DisableIdentityProvider
 DiskLimits
 DiskRef
 DiskRefInput
+EmergencyAccount
 EmergencyChallenge
+EmergencyEnrolment
+EmergencyPasskey
 EmergencySignInRequest
+EmergencyState
 Empty
 EnableIdentityProvider
+EnrolEmergencyPasskey
 ErrorBody
 ErrorDetail
 ErrorInfo

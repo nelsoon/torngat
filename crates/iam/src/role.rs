@@ -10,7 +10,7 @@ use crate::{Class, Permission, Scope};
 
 /// The permissions the administrator's key alone has: no catalogue takes a role that holds one.
 /// Each is worth the whole platform.
-pub const KEY_ONLY: [Permission; 7] = [
+pub const KEY_ONLY: [Permission; 8] = [
     Permission::PlatformAdminKeysList,
     Permission::PlatformAdminKeysCreate,
     Permission::PlatformAdminKeysDelete,
@@ -18,6 +18,7 @@ pub const KEY_ONLY: [Permission; 7] = [
     Permission::PlatformMembersForget,
     Permission::PlatformNodesMakeController,
     Permission::PlatformOrganizationsRecover,
+    Permission::PlatformOrganizationsRecoverEmergencyAccount,
 ];
 
 /// A role.
@@ -238,6 +239,7 @@ fn predefined_roles() -> [Role; 7] {
         P::IamRoleBindingsList,
         P::IamRoleBindingsGet,
         P::IamPolicyGet,
+        P::IamEmergencyGet,
         P::IamDenyRulesList,
         P::IamDenyRulesGet,
         P::IamServiceAccountsList,

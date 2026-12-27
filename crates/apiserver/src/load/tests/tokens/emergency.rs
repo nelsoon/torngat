@@ -1,5 +1,7 @@
 //! The sign-in of the emergency account (`crate::auth::emergency`) and its session.
 
+mod enrolment;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::future::join_all;

@@ -110,6 +110,7 @@ struct Inner {
     sessions: ReadPlaces,
     account_keys: ReadPlaces,
     strangers: ReadPlaces,
+    enrolments: ReadPlaces,
 }
 
 /// The providers of one organization, locked while they are read: the others who ask wait for it.
@@ -322,6 +323,7 @@ impl SignIn {
             sessions: ReadPlaces::new(session::READS, READS_EACH),
             account_keys: ReadPlaces::new(account::READS, READS_EACH),
             strangers: ReadPlaces::new(emergency::AT_ONCE, emergency::AT_ONCE_EACH),
+            enrolments: ReadPlaces::new(emergency::AT_ONCE, emergency::AT_ONCE_EACH),
         };
         Self(Arc::new(inner), None)
     }
@@ -346,9 +348,14 @@ impl SignIn {
         self.0.sessions.take(self.1)
     }
 
-    /// The place of a request of nobody known.
-    pub(crate) fn stranger(&self) -> Option<ReadPlace> {
-        self.0.strangers.take(self.1)
+    /// The place of a request of nobody known; those with a code have theirs apart, so that sign-ins
+    /// do not keep a recovery out.
+    pub(crate) fn stranger(&self, with_a_code: bool) -> Option<ReadPlace> {
+        let places = match with_a_code {
+            true => &self.0.enrolments,
+            false => &self.0.strangers,
+        };
+        places.take(self.1)
     }
 
     /// The places of the exchanges at once.

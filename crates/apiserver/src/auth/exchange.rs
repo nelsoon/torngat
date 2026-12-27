@@ -624,7 +624,7 @@ fn count_key(org: &Name) -> Result<Key, ApiError> {
 }
 
 /// That `key` is as it was read.
-pub(super) fn as_it_was(key: Key, revision: Option<u64>) -> Condition {
+pub(crate) fn as_it_was(key: Key, revision: Option<u64>) -> Condition {
     match revision {
         Some(revision) => Condition::Revision { key, revision },
         None => Condition::Absent { key },

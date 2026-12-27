@@ -923,6 +923,15 @@ fn row(route: &Route) -> Option<Row> {
         });
     }
 
+    if route.path == "/v1/orgs/{org}/emergency" {
+        // There is none. What is told of one: `an_empty_organization_gets_its_emergency_account`.
+        let none = ["passkeys"];
+        let shown = [samples::EMERGENCY_ACCOUNT_SHOWN, &none];
+        let mut row = Row::new(&shown, ask(live(), "", ""));
+        row.all = Some(set(&["changes", "passkeys", "state", "uses"]));
+        return (route.verb == Verb::Get).then_some(row);
+    }
+
     if route.path.ends_with("/policy") {
         let mut row = Row::new(&[samples::POLICY_SHOWN], ask(live(), "", ""));
         let mut all = row.shown.clone();

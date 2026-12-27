@@ -12,7 +12,7 @@ administrator key can do everything, whatever the roles.
 | `viewer` | read the projects and what is in them; no console, and no console output |
 | `editor` | all of that, and create projects; create, change and delete what is in them; use consoles |
 | `admin` | all that an editor can do, and change and delete projects, manage the identity providers and the [tag](tags.md) keys, attach tags and take them off, set the [limits](projects.md#limits-of-the-organization) of the organization, give and take back roles, and make and delete deny rules. An `admin` of one project alone can neither make tag keys nor attach tags |
-| `auditor` | read the projects' settings, the identity providers, who has which role and the deny rules; not what is in the projects |
+| `auditor` | read the projects' settings, the identity providers, who has which role, the deny rules, and the organization's emergency account; not what is in the projects |
 | `service-account-key-admin` | read the [service accounts](service-accounts.md), and make and delete their keys; nothing else |
 
 **Whoever has `service-account-key-admin` can act as any service account of the organization**, one that is `admin` too: they
@@ -216,6 +216,23 @@ and nothing is known of a condition. A role with a condition has no `status.appl
 
 `tags` are the [tag](tags.md) keys and values that the formula names, with the identifiers they had when the condition was saved: one
 deleted and made again under the same name has another.
+
+## The emergency account
+
+An organization can have one account that needs no identity provider. It is for the day when nobody can sign in the usual way:
+the provider is down, was set up wrongly, or a deny rule keeps everybody out. It signs in with a **passkey**: a security key, or
+the passkey of a phone or a computer.
+
+- **Whoever has the passkey is `admin` of the whole organization.** No deny rule holds the account, and it needs no role. Keep the
+  passkey in a safe place, and its PIN somewhere else.
+- **It starts with a code of the platform's operator.** Ask them for one before anything else is set up: today only an empty
+  organization can get the account. The code is used once, on the sign-in's pages, and makes your passkey the account's.
+  Give the passkey a name that says where it is kept, not whose it is.
+- **It can be used only once the web interface has its sign-in's pages.** They are not there yet, and there is no other way in with it.
+- An `admin` and an `auditor` can see whether it opens, its passkeys by name, and how often it was used:
+  `GET /v1/orgs/ORG/emergency`. Look at it now and then: a use that nobody can explain is a reason to call the operator.
+- **When the passkey is lost or stolen**, ask the operator for a recovery. From then on no passkey of the account signs in, and their
+  new code makes one new passkey its only one.
 
 ## Keep access small
 

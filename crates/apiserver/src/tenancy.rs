@@ -44,6 +44,7 @@ use crate::revision::etag;
 use crate::{ApiError, AppState};
 
 pub(crate) mod delete;
+pub(crate) mod empty;
 mod platform;
 
 pub(crate) use platform::refuse_for_the_platform_s;

@@ -83,7 +83,8 @@ const LIFTED: &str = "ended";
 
 /// What `iam` holds of `of`, each with what is there before the object's path. Of a project the
 /// role bindings on it and its tags; of an organization everything: its identity providers, the role
-/// bindings on it and in it, and the names of its deleted providers. It keeps no object from being
+/// bindings on it and in it, the names of its deleted providers, and its emergency account with the
+/// code. It keeps no object from being
 /// deleted, and goes after it, before the rows of [`LEFT`]. Written out for the scan of what the
 /// serving program touches (`crates/torngatd/tests/store_sides.rs`).
 fn access_of(of: &Scope) -> Result<Vec<(Prefix, &'static str)>, ApiError> {
@@ -95,8 +96,9 @@ fn access_of(of: &Scope) -> Result<Vec<(Prefix, &'static str)>, ApiError> {
     let org = org.as_str();
     let kept = Prefix::new("iam", ["orgs", org]).map(|p| (p, ""));
     let gone = Prefix::new("iam", ["gone", "orgs", org]).map(|p| (p, "gone"));
-    let both = [kept, gone].into_iter().collect::<Result<_, _>>();
-    both.map_err(|e| ApiError::Internal(e.to_string()))
+    let code = Prefix::new("iam", ["emergency", "orgs", org]).map(|p| (p, "emergency"));
+    let all = [kept, gone, code].into_iter().collect::<Result<_, _>>();
+    all.map_err(|e| ApiError::Internal(e.to_string()))
 }
 
 /// The freezes on `org` and on its projects that were lifted. They go with the organization, as the
@@ -596,6 +598,8 @@ fn owner_of(key: &Key, family: &str) -> Result<Scope, ApiError> {
     match segs {
         ["orgs", org, "projects", project, _, ..] => project_scope(org, project),
         ["orgs", org, _, ..] => organization(org),
+        // One record for each, at the organization's own path.
+        ["orgs", org] if family == "emergency" => organization(org),
         _ => Err(ApiError::Internal(
             "a key of no organization in a deleted object's rows".into(),
         )),
@@ -656,6 +660,7 @@ mod tests {
         let written: BTreeSet<_> = written.filter(|k| !k.starts_with("platform/")).collect();
         // The operators' own (#557).
         let platform = [
+            "iam/emergency/orgs",
             "iam/gone/platform",
             "iam/platform/providerchange",
             "iam/platform/providers",

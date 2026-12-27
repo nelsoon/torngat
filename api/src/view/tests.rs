@@ -336,6 +336,15 @@ fn custom_limit_shown_fields() {
 }
 
 #[test]
+fn emergency_account_shown_fields() {
+    fn is_shown(_: &impl Shown) {}
+    let account = samples::emergency_account();
+    is_shown(&account);
+    let seen = paths(&to_json(&account));
+    assert!(seen.iter().eq(samples::EMERGENCY_ACCOUNT_SHOWN), "{seen:?}");
+}
+
+#[test]
 fn role_shown_fields() {
     fn is_shown(_: &impl Shown) {}
     let role = samples::role();

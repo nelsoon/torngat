@@ -323,6 +323,19 @@
         ],
         "description": "An attribute of a device: `true` or `false`, a number, or a text."
       },
+      "BeginEmergencyEnrolment": {
+        "additionalProperties": false,
+        "description": "Body of `POST /v1/orgs/{org}/emergency:beginEnrolment`.",
+        "properties": {
+          "code": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "type": "object"
+      },
       "BootCheck": {
         "description": "The last check of a node's boot (`status.boot`).",
         "properties": {
@@ -1190,6 +1203,29 @@
         "required": [
           "name",
           "uid"
+        ],
+        "type": "object"
+      },
+      "ConfirmEmergencyEnrolment": {
+        "additionalProperties": false,
+        "description": "Body of `POST /v1/orgs/{org}/emergency:confirmEnrolment`. From its answer on the passkey is the only one of the account, and the code is used.",
+        "properties": {
+          "answer": {
+            "$ref": "#/components/schemas/EmergencySignInRequest",
+            "description": "The answer to the challenge of `emergency:enrol`."
+          },
+          "code": {
+            "type": "string"
+          },
+          "name": {
+            "description": "What the passkey is called: where it is kept, not whose it is. 1 to 64 characters.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "name",
+          "answer"
         ],
         "type": "object"
       },
@@ -2498,6 +2534,63 @@
         ],
         "type": "object"
       },
+      "EmergencyAccount": {
+        "description": "An organization's emergency account, as `GET /v1/orgs/{org}/emergency` answers.",
+        "properties": {
+          "changes": {
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "code_expire_time": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Until when the newest code can be used, if it was not used."
+          },
+          "counter_back_time": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When a passkey was last refused as its counter went back: there may be a copy of it."
+          },
+          "passkeys": {
+            "description": "Its passkeys. While the account is `blocked` they do not sign in.",
+            "items": {
+              "$ref": "#/components/schemas/EmergencyPasskey"
+            },
+            "type": "array"
+          },
+          "state": {
+            "$ref": "#/components/schemas/EmergencyState"
+          },
+          "uses": {
+            "description": "How often it ever signed in, and how often its passkeys changed.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "state",
+          "passkeys",
+          "uses",
+          "changes"
+        ],
+        "type": "object"
+      },
       "EmergencyChallenge": {
         "description": "The answer to `POST /v1/orgs/{org}/emergency:challenge`: what a page gives to `navigator.credentials.get()`. It lists no passkey, and is the same whether there is such an organization or account.",
         "properties": {
@@ -2526,6 +2619,99 @@
           "rp_id",
           "sealed",
           "expires_in"
+        ],
+        "type": "object"
+      },
+      "EmergencyCode": {
+        "description": "A code with which one passkey is enrolled as the organization's emergency account. Only its hash is stored: it is shown this once. The newest one alone can be used, once.",
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "expire_time": {
+            "$ref": "#/components/schemas/Time"
+          }
+        },
+        "required": [
+          "code",
+          "expire_time"
+        ],
+        "type": "object"
+      },
+      "EmergencyEnrolment": {
+        "description": "The answer to `POST /v1/orgs/{org}/emergency:beginEnrolment`: what a page gives to `navigator.credentials.create()`. It asks for a passkey that is found without a list (`residentKey: \"required\"`) and for the check of who holds it (`userVerification: \"required\"`), and for no attestation.",
+        "properties": {
+          "algorithms": {
+            "description": "The `alg` of each of `pubKeyCredParams`, the first preferred.",
+            "items": {
+              "format": "int64",
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
+              "type": "integer"
+            },
+            "type": "array"
+          },
+          "challenge": {
+            "description": "The `challenge`.",
+            "type": "string"
+          },
+          "expires_in": {
+            "description": "The seconds it can be answered in.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rp_id": {
+            "description": "`rp.id`: the name that the passkey is bound to, for ever.",
+            "type": "string"
+          },
+          "sealed": {
+            "description": "Sent back with the answer, as it is.",
+            "type": "string"
+          },
+          "user_id": {
+            "description": "`user.id`.",
+            "type": "string"
+          },
+          "user_name": {
+            "description": "`user.name` and `user.displayName`: what the device shows.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "challenge",
+          "rp_id",
+          "user_id",
+          "user_name",
+          "algorithms",
+          "sealed",
+          "expires_in"
+        ],
+        "type": "object"
+      },
+      "EmergencyPasskey": {
+        "properties": {
+          "create_time": {
+            "$ref": "#/components/schemas/Time"
+          },
+          "last_use_time": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Time"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "create_time"
         ],
         "type": "object"
       },
@@ -2568,6 +2754,10 @@
         ],
         "type": "object"
       },
+      "EmergencyState": {
+        "description": "Known values: `none`, `open`, `blocked`. A later release may add others.",
+        "type": "string"
+      },
       "Empty": {
         "description": "The answer of a call that has nothing to say: `{}`.",
         "type": "object"
@@ -2588,6 +2778,34 @@
             "description": "The provider's `metadata.etag` as it was read. Without it the request is refused: one that comes late must not undo a stop made since."
           }
         },
+        "type": "object"
+      },
+      "EnrolEmergencyPasskey": {
+        "additionalProperties": false,
+        "description": "Body of `POST /v1/orgs/{org}/emergency:enrol`. Its answer is an `EmergencyChallenge`, for one sign-in with the new passkey.",
+        "properties": {
+          "attestation_object": {
+            "description": "`response.attestationObject`.",
+            "type": "string"
+          },
+          "client_data_json": {
+            "description": "`response.clientDataJSON`.",
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "sealed": {
+            "description": "Of the challenge.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "code",
+          "sealed",
+          "client_data_json",
+          "attestation_object"
+        ],
         "type": "object"
       },
       "ErrorBody": {
@@ -6106,6 +6324,23 @@
         "required": [
           "items"
         ],
+        "type": "object"
+      },
+      "NewEmergencyCode": {
+        "additionalProperties": false,
+        "description": "Body of `POST /v1/platform/organizations/{org}:newSetupCode` and of `:recoverEmergencyAccount`.",
+        "properties": {
+          "ttl_seconds": {
+            "description": "How long the code can be used, in seconds: 60 to 604800, 86400 if absent.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
         "type": "object"
       },
       "NewNodesSettings": {
@@ -13256,6 +13491,176 @@
         "x-torngat-scope": "organization"
       }
     },
+    "/v1/orgs/{org}/emergency": {
+      "get": {
+        "operationId": "iam.emergency.get",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
+            "in": "query",
+            "name": "consistency",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Consistency"
+            }
+          },
+          {
+            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
+            "in": "query",
+            "name": "min_revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EmergencyAccount"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "iam.emergency.get",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/emergency:beginEnrolment": {
+      "post": {
+        "description": "Asks for no credential, and looks at none: the sign-in of the organization's emergency account, which the web interface's sign-in pages alone may ask for.",
+        "operationId": "iam.emergency.beginEnrolment",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/BeginEmergencyEnrolment"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EmergencyEnrolment"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [],
+        "x-torngat-access": "nobody-known",
+        "x-torngat-scope": "organization"
+      }
+    },
     "/v1/orgs/{org}/emergency:challenge": {
       "post": {
         "description": "Asks for no credential, and looks at none: the sign-in of the organization's emergency account, which the web interface's sign-in pages alone may ask for.",
@@ -13271,6 +13676,162 @@
             }
           }
         ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EmergencyChallenge"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [],
+        "x-torngat-access": "nobody-known",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/emergency:confirmEnrolment": {
+      "post": {
+        "description": "Asks for no credential, and looks at none: the sign-in of the organization's emergency account, which the web interface's sign-in pages alone may ask for.",
+        "operationId": "iam.emergency.confirmEnrolment",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ConfirmEmergencyEnrolment"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Empty"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [],
+        "x-torngat-access": "nobody-known",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/emergency:enrol": {
+      "post": {
+        "description": "Asks for no credential, and looks at none: the sign-in of the organization's emergency account, which the web interface's sign-in pages alone may ask for.",
+        "operationId": "iam.emergency.enrol",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EnrolEmergencyPasskey"
+              }
+            }
+          },
+          "required": true
+        },
         "responses": {
           "200": {
             "content": {
@@ -26482,6 +27043,87 @@
         "x-torngat-scope": "platform"
       }
     },
+    "/v1/platform/organizations/{org}:newSetupCode": {
+      "post": {
+        "operationId": "platform.organizations.newSetupCode",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewEmergencyCode"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EmergencyCode"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          }
+        ],
+        "x-torngat-permission": "platform.organizations.setup",
+        "x-torngat-scope": "platform"
+      }
+    },
     "/v1/platform/organizations/{org}:recover": {
       "post": {
         "description": "Only an administrator's key can make this call: anyone else is refused, whatever their roles.",
@@ -26562,6 +27204,89 @@
         ],
         "x-torngat-access": "admin-key",
         "x-torngat-permission": "platform.organizations.recover",
+        "x-torngat-scope": "platform"
+      }
+    },
+    "/v1/platform/organizations/{org}:recoverEmergencyAccount": {
+      "post": {
+        "description": "Only an administrator's key can make this call: anyone else is refused, whatever their roles.",
+        "operationId": "platform.organizations.recoverEmergencyAccount",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NewEmergencyCode"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EmergencyCode"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          }
+        ],
+        "x-torngat-access": "admin-key",
+        "x-torngat-permission": "platform.organizations.recoverEmergencyAccount",
         "x-torngat-scope": "platform"
       }
     },

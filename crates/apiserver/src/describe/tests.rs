@@ -894,7 +894,10 @@ GET /v1/roles/{role} iam.predefinedRoles.get
 GET /v1/version version.get
 PATCH /v1/orgs/{org}/constraints/custom/{limit} tenancy.customLimits.update
 POST /v1/orgs/{org}/constraints/custom tenancy.customLimits.create
+POST /v1/orgs/{org}/emergency:beginEnrolment iam.emergency.beginEnrolment
 POST /v1/orgs/{org}/emergency:challenge iam.emergency.challenge
+POST /v1/orgs/{org}/emergency:confirmEnrolment iam.emergency.confirmEnrolment
+POST /v1/orgs/{org}/emergency:enrol iam.emergency.enrol
 POST /v1/orgs/{org}/emergency:signIn iam.emergency.signIn
 POST /v1/orgs/{org}/identityProviders/{provider}:disable iam.identityProviders.disable
 POST /v1/orgs/{org}/identityProviders/{provider}:enable iam.identityProviders.enable
@@ -909,6 +912,7 @@ POST /v1/platform/freezes:lift platform.freezes.liftUnreadable
 POST /v1/platform/identityProviders/{provider}:disable platform.identityProviders.disable
 POST /v1/platform/identityProviders/{provider}:enable platform.identityProviders.enable
 POST /v1/platform/images/{image}/upload:finish platform.images.finishUpload
+POST /v1/platform/organizations/{org}:newSetupCode platform.organizations.newSetupCode
 PUT /v1/orgs/{org}/projects/{project}/images/{image}/upload/parts/{part} compute.images.uploadPart
 PUT /v1/platform/images/{image}/upload/parts/{part} platform.images.uploadPart";
     assert_eq!(found, known.lines().collect::<Vec<_>>());
@@ -1174,6 +1178,7 @@ fn a_call_that_no_role_can_hold_is_told_as_the_keys_alone() {
             "GET /v1/platform/backup",
             "GET /v1/platform/adminKeys",
             "POST /v1/platform/organizations/{org}:recover",
+            "POST /v1/platform/organizations/{org}:recoverEmergencyAccount",
         ]
     );
     let all = operations(&operator);
