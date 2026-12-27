@@ -97,13 +97,41 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  # The pages of the web interface (web/, #558). Node's tools and the packages that build them are in this
+  # job alone, for the same reason: what they could change is the pages, which this job makes anyway.
+  pages:
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      files: ${{ steps.build.outputs.files }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The exact version that .nvmrc names. The last line: nothing is kept between runs.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: web/.nvmrc
+          package-manager-cache: false
+      - id: build
+        run: scripts/release/build-pages.sh dist/pages
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: pages
+          path: dist/pages/
+          if-no-files-found: error
+          retention-days: 1
+
   # The only job that can read the release keys: on a tag push, in the environment release (the
   # owner approves each run; only v* tags may deploy to it). Named in the env of the one step that
   # signs, but any code that runs in this job can reach them (docs/RELEASING.md). Artifacts are kept
   # 1 day: the signed extension is downloadable by any signed-in GitHub user meanwhile.
   image:
     if: github.event_name == 'push' && github.ref_type == 'tag'
-    needs: [preflight, binaries, formulas]
+    needs: [preflight, binaries, formulas, pages]
     runs-on: ubuntu-latest
     timeout-minutes: 120
     environment: release
@@ -125,18 +153,21 @@ jobs:
         run: |
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name binaries --dir dist/binaries
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name formulas --dir dist/formulas
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name pages --dir dist/pages
       - env:
           BINARIES: ${{ needs.binaries.outputs.files }}
           FORMULAS: ${{ needs.formulas.outputs.files }}
+          PAGES: ${{ needs.pages.outputs.files }}
         run: |
           scripts/release/take-files.sh dist/binaries "$BINARIES"
           scripts/release/take-files.sh dist/formulas "$FORMULAS"
+          scripts/release/take-files.sh dist/pages "$PAGES"
       - name: Build and sign with the release keys
         id: build
         env:
           RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
           RELEASE_PCR_KEY: ${{ secrets.RELEASE_PCR_KEY }}
-        run: scripts/release/build-image.sh --torngatd dist/binaries/torngatd --formulas dist/formulas/torngat-formulas --out dist/image
+        run: scripts/release/build-image.sh --torngatd dist/binaries/torngatd --formulas dist/formulas/torngat-formulas --pages dist/pages/torngat-pages.tar --out dist/image
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: image
@@ -147,7 +178,7 @@ jobs:
   # The same build on a pull request, with throwaway keys: no environment, no key, no upload.
   image-dry-run:
     if: github.event_name == 'pull_request'
-    needs: [preflight, binaries, formulas]
+    needs: [preflight, binaries, formulas, pages]
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -166,13 +197,16 @@ jobs:
         run: |
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name binaries --dir dist/binaries
           gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name formulas --dir dist/formulas
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" --name pages --dir dist/pages
       - env:
           BINARIES: ${{ needs.binaries.outputs.files }}
           FORMULAS: ${{ needs.formulas.outputs.files }}
+          PAGES: ${{ needs.pages.outputs.files }}
         run: |
           scripts/release/take-files.sh dist/binaries "$BINARIES"
           scripts/release/take-files.sh dist/formulas "$FORMULAS"
-      - run: scripts/release/build-image.sh --torngatd dist/binaries/torngatd --formulas dist/formulas/torngat-formulas --out dist/image --dev
+          scripts/release/take-files.sh dist/pages "$PAGES"
+      - run: scripts/release/build-image.sh --torngatd dist/binaries/torngatd --formulas dist/formulas/torngat-formulas --pages dist/pages/torngat-pages.tar --out dist/image --dev
 
   publish:
     if: github.event_name == 'push' && github.ref_type == 'tag'

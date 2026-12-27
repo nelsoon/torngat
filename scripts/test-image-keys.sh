@@ -279,11 +279,12 @@ done
 # check (a key's public half, a certificate's fingerprint, owners and modes) came before its first
 # other call but making a development pair (openssl req).
 # stats ("PATH UID MODE" lines) is what stat says of those paths; append, a file mkosi changes;
-# without_formulas=1: no formula program is given.
+# without_formulas=1: no formula program is given; without_pages=1: no pages of the web interface.
 order() {
   local want=$1 label=$2 got rc first use last
   shift 2
   [ -n "${without_formulas:-}" ] || set -- --formulas "$tmp/formulas" "$@"
+  [ -n "${without_pages:-}" ] || set -- --pages "$tmp/pages.tar" "$@"
   pin_case
   : >"$calls"
   printf '%s\n' "${stats:-}" >"$tmp/stats"
@@ -314,6 +315,7 @@ ok 'build order, release: both certificates checked against the pins first' \
   test "$(checked_first '^openssl x509 .*-outform DER')" = 2
 ok 'build order, release: goes on to the checks of the built image' grep -q '^sfdisk ' "$calls"
 # The formula program (#561) is required, for the extension.
+handed=$(grep '^build.sh ' "$calls")
 ok 'extension, formula program given: handed over' grep -q "^build.sh .*--formulas $tmp/formulas " "$calls"
 new; release "$d"
 without_formulas=1 order refused 'build order, release, no formula program: nothing run'
@@ -321,6 +323,14 @@ new; devpair "$d"
 without_formulas=1 order refused 'build order, dev, no formula program: nothing run' --dev
 new; release "$d"
 formulas=x without_formulas=1 order refused 'build order, release, formula program in the environment alone: nothing run'
+# So are the pages (#558), for a release.
+ok 'extension, pages given: handed over' eval '[[ $handed == *" --pages $tmp/pages.tar "* ]]'
+new; release "$d"
+without_pages=1 order refused 'build order, release, no pages: nothing run'
+new; release "$d"
+pages=x without_pages=1 order refused 'build order, release, pages in the environment alone: nothing run'
+new; devpair "$d"
+without_pages=1 order signed 'build order, dev, no pages: built without them' --dev
 # The extension's own build, with a systemd-repart that lists what it is given.
 mkdir "$tmp/repart"
 cat >"$tmp/repart/systemd-repart" <<'EOF'
@@ -357,6 +367,42 @@ extension fail 'dynamic formula program: refused' 'is not a static program' --fo
 ok 'extension, dynamic formula program: nothing built' test ! -e "$list"
 extension fail 'formula program that is no program: refused' 'is not a static program' --formulas "$tmp/start.c"
 extension fail 'formula program that is not there: refused' 'is not a static program' --formulas "$tmp/none"
+# The pages: what build-pages.sh makes, and nothing else.
+pages_with() { # NAME CONTENT-COMMAND: $tmp/pages.tar with what the command changes in a good one
+  local at=$tmp/pages
+  rm -rf "$at" "$tmp/pages.tar"
+  mkdir -p "$at"/{licences,{sign-in,application}/assets}
+  touch "$at"/{sites.json,licences/{sign-in,application}.md,sign-in/sign-in.html,application/index.html}
+  touch "$at"/{sign-in,application}/assets/main-abcd_-12.js
+  (cd "$at" && eval "$1")
+  tar -C "$at" -cf "$tmp/pages.tar" .
+}
+web_files() { grep -E '^\./usr/share/(torngat/web|doc/torngat-pages)/' "$list" | sort | sed 's|^\./usr/share/||' | xargs; }
+good_pages='doc/torngat-pages/application.md doc/torngat-pages/sign-in.md torngat/web/application/assets/main-abcd_-12.js torngat/web/application/index.html torngat/web/sign-in/assets/main-abcd_-12.js torngat/web/sign-in/sign-in.html torngat/web/sites.json'
+with_pages() { extension "$1" "$2" "$3" --formulas "$tmp/static" --pages "$tmp/pages.tar"; }
+extension pass 'no pages: built without them' 'without the pages of the web interface' --formulas "$tmp/static"
+ok 'extension, no pages: none in it' test -z "$(web_files)"
+pages_with :
+with_pages pass 'the pages: built' ''
+ok 'extension, the pages: they and their licences' test "$(web_files)" = "$good_pages"
+while IFS='|' read -r label change; do
+  pages_with "$change"
+  with_pages fail "pages with $label: refused" 'no part of the pages'
+  ok "extension, pages with $label: nothing built" test ! -e "$list"
+done <<'EOF'
+another file|touch more
+a page more|touch application/sign-in.html
+a file of another type|touch sign-in/assets/main-abcd_-12.html
+an asset without a hash|touch sign-in/assets/main.js
+a link|ln -s /etc/passwd sign-in/assets/more-abcd_-12.js
+a hidden file|touch application/.vite
+EOF
+for gone in sites.json sign-in/sign-in.html application/index.html licences/sign-in.md licences/application.md; do
+  pages_with "rm $gone"
+  with_pages fail "pages without $gone: refused" "has no $gone"
+done
+echo 'no archive' >"$tmp/pages.tar"
+with_pages fail 'pages that are no archive: refused' 'tar'
 new; release "$d"; : >"$pins"
 own_pins=1 order refused 'build order, release, nothing pinned: nothing run'
 new; release "$d"; pin_case; pair "$d" pcr "/CN=test release pcr" "$d/pcr.key"

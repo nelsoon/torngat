@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # Builds the signed `torngat-platform` system extension: torngatd plus its systemd units and its
-# AppArmor profiles, and the formula program (formulas/, #561). Needs systemd-repart, readelf (binutils)
+# AppArmor profiles, the formula program (formulas/, #561) and the pages of the web interface (web/, #558). Needs systemd-repart, readelf (binutils)
 # and apparmor_parser (Debian's apparmor package).
 #
-#   sysext/build.sh --torngatd PATH --formulas PATH --version V --key KEY --cert CERT [--out DIR]
+#   sysext/build.sh --torngatd PATH --formulas PATH [--pages TAR] --version V --key KEY --cert CERT [--out DIR]
 #
 # Refused without the formula program: a controller with this extension would refuse every create and
-# change that a customer's custom limit is about.
+# change that a customer's custom limit is about. TAR is what scripts/release/build-pages.sh makes; without
+# it the web program stays inactive (a development build: image/build.sh asks for it for a release).
 #
 # Output: DIR/torngat-platform_V.raw, an erofs image with dm-verity whose root hash is signed with
 # KEY. Hosts merge it only if CERT is in their /usr/lib/verity.d. Install it on a host as
@@ -14,11 +15,12 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=$here/../out
-formulas= # Not from the environment.
+formulas= pages= # Not from the environment.
 while [ $# -gt 0 ]; do
   case $1 in
     --torngatd) bin=$2; shift 2 ;;
     --formulas) formulas=$2; shift 2 ;;
+    --pages) pages=$2; shift 2 ;;
     --version) version=$2; shift 2 ;;
     --key) key=$2; shift 2 ;;
     --cert) cert=$2; shift 2 ;;
@@ -45,6 +47,22 @@ install -D -m 0755 "$formulas" "$tree/usr/bin/torngat-formulas"
 mkdir -p "$tree/usr/share/doc/torngat-formulas"
 (cd "$here/../../formulas/vendor" && find . -type f \( -name LICENSE -o -name NOTICE -o -name PATENTS \) \
   -exec cp --parents -t "$tree/usr/share/doc/torngat-formulas" {} +)
+# The pages: the files that torngatd web reads (crates/torngatd/src/web/files.rs) and no other.
+if [ -n "$pages" ]; then
+  web=$tree/usr/share/torngat/web
+  mkdir -p "$web"
+  tar -C "$web" --no-same-owner --no-same-permissions -xf "$pages"
+  other=$(cd "$web" && find . -mindepth 1 ! -type d ! \( -type f -regextype posix-extended -regex \
+    '\./(sites\.json|licences/(sign-in|application)\.md|sign-in/sign-in\.html|application/index\.html|(sign-in|application)/assets/[A-Za-z0-9_.-]+-[A-Za-z0-9_-]{8}\.(js|css|svg|png|woff2))' \))
+  [ -z "$other" ] || { echo "sysext/build.sh: $pages has files that are no part of the pages: $other" >&2; exit 1; }
+  for f in sites.json {licences/sign-in,licences/application}.md sign-in/sign-in.html application/index.html; do
+    [ -f "$web/$f" ] || { echo "sysext/build.sh: $pages has no $f" >&2; exit 1; }
+  done
+  mkdir -p "$tree/usr/share/doc"
+  mv "$web/licences" "$tree/usr/share/doc/torngat-pages"
+else
+  echo "sysext/build.sh: without the pages of the web interface (--pages)" >&2
+fi
 mkdir -p "$tree/usr/lib/extension-release.d"
 # Built against Debian 13's libraries: only merge on a Debian 13 host.
 cat > "$tree/usr/lib/extension-release.d/extension-release.torngat-platform" <<EOR

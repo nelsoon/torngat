@@ -1,0 +1,107 @@
+#!/usr/bin/env bash
+# The sign-in's pages with the real programs (#558): a cluster of one controller as an ordinary user, the
+# steps of docs/admin/organizations.md for an organization's emergency account, and a browser with a made-up
+# security key that does what docs/user/sign-in.md says (web/real/).
+#   scripts/sign-in-check.sh TORNGATD TORNGAT      two built programs (cargo build -p torngatd -p torngat-cli)
+# web/ must be built, and its Chromium there (scripts/web-check.sh does both). Needs openssl and python3.
+# Everything is made in a directory of its own, on free ports of 127.0.0.1, and gone at the end.
+set -euo pipefail
+torngatd=$(realpath "${1:?TORNGATD}") torngat=$(realpath "${2:?TORNGAT}")
+cd "$(dirname "$0")/.."
+[ -f web/dist/sites.json ] || { echo "sign-in-check: build the pages first (web/: pnpm run build)" >&2; exit 1; }
+tmp=$(mktemp -d)
+pids=()
+end() {
+  local rc=$?
+  trap - EXIT
+  touch "$tmp/over"
+  # The programs and what starts them again.
+  [ ${#pids[@]} = 0 ] || kill "${pids[@]}" 2>/dev/null || true
+  wait || true
+  [ $rc = 0 ] || tail -n 15 "$tmp"/log/* >&2
+  rm -rf "$tmp"
+  exit $rc
+}
+trap end EXIT
+mkdir "$tmp/log"
+read -r control api api_tls browsers operators operators_tls join pages < <(python3 -I -c '
+import socket
+held = [socket.create_server(("127.0.0.1", 0)) for _ in range(8)]
+print(*(s.getsockname()[1] for s in held))')
+at=127.0.0.1
+
+# Runs a program, and again when it ends, as its unit would: it ends while another that it needs is not there.
+keep() { # NAME ARGS...
+  local name=$1
+  shift
+  (
+    trap 'kill "$child" 2>/dev/null; wait; exit' TERM
+    until [ -e "$tmp/over" ]; do
+      "$torngatd" "$@" >>"$tmp/log/$name" 2>&1 &
+      child=$!
+      wait "$child" || true
+      sleep 0.3
+    done
+  ) &
+  pids+=($!)
+}
+until_done() { # WHAT COMMAND...
+  local what=$1
+  shift
+  for _ in $(seq 300); do
+    ! "$@" >"$tmp/said" 2>&1 || return 0
+    sleep 0.2
+  done
+  cat "$tmp/said" >&2
+  echo "sign-in-check: $what" >&2
+  return 1
+}
+
+# The names of docs/admin/install.md and a certificate for each program, of an authority of this run's own.
+sites=$tmp/sites
+mkdir -p "$sites"/tls/{api,pages}
+printf '%s\n' SIGN_IN=https://signin.example.com APPLICATION=https://console.example.com \
+  API=https://api.example.com:8446 >"$sites/names"
+certificate() { # DIR NAMES
+  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=check \
+    -addext "subjectAltName=$2" -keyout "$1/key.pem" -out "$1/cert.pem" 2>/dev/null
+  chmod 0640 "$1/key.pem"
+  # How the browser is told to trust it: the hash of its key.
+  openssl x509 -in "$1/cert.pem" -noout -pubkey | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64
+}
+trusted=$(certificate "$sites/tls/api" DNS:api.example.com)
+trusted+=,$(certificate "$sites/tls/pages" DNS:signin.example.com,DNS:console.example.com)
+
+fingerprint=$("$torngat" admin-key new --key-file "$tmp/admin.pem" | grep -o 'torngatk1-sha256:[0-9a-f]*' | head -1)
+data=$tmp/a seam=$tmp/a-controller.seam
+"$torngatd" init --controller-child --name n1 --peer-address 192.0.2.10 --admin-key "$fingerprint" \
+  --tpm optional --tpm-device none --allow-unsealed-root --data "$data" >"$tmp/log/init" 2>&1
+keep agent run --controller-external --control "$at:$control" --data "$data"
+keep controller controller --control "$at:$control" --data "$data-controller" --socket "$tmp/a.run/agent.sock" --seam-dir "$seam"
+keep serve serve --control "$at:$control" --join "$at:$join" --platform-api "$at:$operators" \
+  --platform-api-tls "$at:$operators_tls" --data "$data-controller-serve" --seam-dir "$seam"
+keep schedule schedule --seam-dir "$seam"
+keep tenant tenant --api "$at:$api" --api-tls "$at:$api_tls" --api-browsers "$at:$browsers" --sites "$sites" \
+  --seam-dir "$seam" --data "$data-controller-tenant"
+keep web web --sites "$sites" --pages web/dist --listen "$at:$pages"
+
+export TORNGAT_API=https://$at:$api TORNGAT_PLATFORM_API=https://$at:$operators TORNGAT_KEY_FILE=$tmp/admin.pem \
+  TORNGAT_CA_FILE=$data/identity/ca.pem
+until_done "the operators' API does not answer" "$torngat" org list
+# What the operator does (docs/admin/organizations.md, "Its emergency account").
+"$torngat" org create acme >/dev/null
+"$torngat" org emergency-code acme --out "$tmp/acme-code" >/dev/null
+until_done "the API is not open to browsers" python3 -I -c "import socket; socket.create_connection(('$at', $browsers), 1)"
+until_done "the pages are not served" python3 -I -c "import socket; socket.create_connection(('$at', $pages), 1)"
+
+cd web
+env TRUSTED="$trusted" CODE_FILE="$tmp/acme-code" RESULTS="$tmp/results" \
+  WHERE="MAP signin.example.com:443 $at:$pages,MAP console.example.com:443 $at:$pages,MAP api.example.com:8446 $at:$browsers" \
+  corepack pnpm exec playwright test --config real/playwright.config.ts
+# What the operator sees then.
+"$torngat" org emergency acme >"$tmp/account"
+grep -q '"open"\|open' "$tmp/account"
+for name in 'safe in the office' 'at home'; do
+  grep -qF "$name" "$tmp/account" || { cat "$tmp/account" >&2; echo "sign-in-check: the account has no passkey '$name'" >&2; exit 1; }
+done
+echo "sign-in-check: ok"

@@ -79,6 +79,7 @@ file_list() {
   case $1 in
     binaries) names=("torngat_${version}_x86_64-linux-musl" torngatd) ;;
     formulas) names=(torngat-formulas) ;;
+    pages) names=(torngat-pages.tar) ;;
     image)
       names=("torngat-platform_$version.raw")
       if attach_host_image; then names+=("torngat_$version.raw"); fi ;;
