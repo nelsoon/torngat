@@ -118,6 +118,7 @@ use crate::iam::{Policy, Role, RoleBinding, ServiceAccount, ServiceAccountKey};
 use crate::identity::{IdentityProviderSpec, IdentityProviderStatus, SignInProviders};
 use crate::image::{ImageFormat, ImagePhase, ImageSpec, ImageStatus};
 use crate::network::{InterfaceStatus, NetworkSpec, NetworkStatus};
+use crate::outside::OutsideAgreement;
 use crate::session::{CreateSessionResponse, SessionInfo};
 use crate::storage::{Fill, VolumeOwner, VolumePhase, VolumeSpec, VolumeStatus};
 use crate::tag::{TagBinding, TagKey};
@@ -171,6 +172,7 @@ shown!(
     DenyRule,
     TagKey,
     TagBinding,
+    OutsideAgreement,
     ServiceAccount,
     ServiceAccountKey,
     Operation,

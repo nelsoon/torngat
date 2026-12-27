@@ -3,6 +3,7 @@ AccountOwnerInput
 AdminKeyEntry
 AdminKeyEntryInput
 AdminKeyList
+AgreementState
 Arch
 AttrValue
 BeginEmergencyEnrolment
@@ -245,6 +246,8 @@ OrganizationStatus
 OrganizationStatusView
 OrganizationView
 Origin
+OutsideAgreement
+OutsideAgreementList
 PermissionDenied
 PermissionSet
 PermissionSetInput

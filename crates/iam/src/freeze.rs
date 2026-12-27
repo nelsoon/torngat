@@ -49,7 +49,9 @@ impl Permission {
             | Self::IamDenyRulesList
             | Self::IamDenyRulesGet
             | Self::IamServiceAccountsList
-            | Self::IamServiceAccountsGet => UnderFreeze::Stays,
+            | Self::IamServiceAccountsGet
+            | Self::IamOutsideOrganizationsList
+            | Self::IamOutsideOrganizationsGet => UnderFreeze::Stays,
             Self::ComputeInstancesCreate
             | Self::ComputeInstancesUpdate
             | Self::ComputeImagesCreate
@@ -82,7 +84,9 @@ impl Permission {
             | Self::IamServiceAccountsDelete
             | Self::IamServiceAccountKeysCreate
             | Self::IamServiceAccountKeysDelete
-            | Self::IamEmergencyRemovePasskey => UnderFreeze::Refused,
+            | Self::IamEmergencyRemovePasskey
+            | Self::IamOutsideOrganizationsSet
+            | Self::IamOutsideOrganizationsDelete => UnderFreeze::Refused,
             Self::ComputeInstancesDelete
             | Self::ComputeImagesDelete
             | Self::StorageVolumesDelete
@@ -249,6 +253,10 @@ iam.serviceAccounts.update: Refused
 iam.serviceAccounts.delete: Refused
 iam.serviceAccountKeys.create: Refused
 iam.serviceAccountKeys.delete: Refused
+iam.outsideOrganizations.list: Stays
+iam.outsideOrganizations.get: Stays
+iam.outsideOrganizations.set: Refused
+iam.outsideOrganizations.delete: Refused
 ";
         let (mut found, mut platform) = (Vec::new(), 0);
         for p in Permission::ALL {

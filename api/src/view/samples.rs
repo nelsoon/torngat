@@ -47,6 +47,7 @@ use crate::network::{
     Cidr, InterfaceRef, InterfaceStatus, IpPool, IpRange, Network, NetworkSpec, NetworkStatus,
     PoolScope, ProviderNetwork, ProviderNetworkSpec,
 };
+use crate::outside::{AgreementState, OutsideAgreement};
 use crate::storage::{
     Burst, DiskLimits, Fill, Limit, PoolRef, Volume, VolumeOwner, VolumePhase, VolumeSpec,
     VolumeStatus, VolumeType, VolumeTypeSpec,
@@ -406,6 +407,18 @@ pub const TAG_BINDING_SHOWN: &[&str] = &[
     "node.project",
     "value",
     "value_uid",
+];
+
+/// The fields of what an organization says of another ([`outside_agreement`]), all shown.
+pub const OUTSIDE_AGREEMENT_SHOWN: &[&str] = &[
+    "etag",
+    "in_state",
+    "lets_in",
+    "lets_out",
+    "name",
+    "out_state",
+    "unreadable",
+    "update_time",
 ];
 
 /// The fields of a role ([`role`]), all shown.
@@ -1246,6 +1259,20 @@ pub fn tag_binding() -> TagBinding {
         key_uid: Uuid::from_u128(14),
         value: Some(name("prod")),
         value_uid: Uuid::from_u128(15),
+    }
+}
+
+/// What an organization says of another with every field, also the one that says it cannot be read.
+pub fn outside_agreement() -> OutsideAgreement {
+    OutsideAgreement {
+        name: name("partner"),
+        lets_in: Some(true),
+        lets_out: Some(true),
+        in_state: Some(AgreementState::Agreed),
+        out_state: Some(AgreementState::Waiting),
+        etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),
+        update_time: Some(time(1)),
+        unreadable: true,
     }
 }
 

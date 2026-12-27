@@ -29,7 +29,8 @@ use torngat_api::view::samples::{self, MARKERS, paths};
 use torngat_api::{Name, Object, Operation};
 use torngat_iam::{
     AccountKeyCount, AccountRecord, BindingRecord, DenyRuleRecord, Format, Formula, FormulaEnv,
-    NamedTag, NamedValue, StoredRole, StoredTagKey, StoredTagValue, Tags, encode_tags,
+    NamedTag, NamedValue, StoredAgreement, StoredRole, StoredTagKey, StoredTagValue, Tags,
+    encode_tags,
 };
 use torngat_seam::holds::{self, Hold};
 use torngat_store::{Key, Precondition, Prefix, Store};
@@ -53,7 +54,8 @@ const GUEST: &[u8] = b"login: ";
 /// The part that is uploaded.
 const PART: &str = "hello";
 /// In each parameter of a path: the names of the samples.
-const NAMES: [(&str, &str); 17] = [
+const NAMES: [(&str, &str); 18] = [
+    ("{other}", "partner"),
     ("{limit}", "prod-size"),
     ("{org}", "acme"),
     ("{project}", "web"),
@@ -439,6 +441,20 @@ impl Stored {
             "iam",
             &["orgs", "acme", "tag-keys", "env"],
             tag.encode().unwrap(),
+        );
+        let outside = samples::outside_agreement();
+        let agreement = StoredAgreement {
+            v: Format,
+            organization: outside.name,
+            lets_in: outside.lets_in.unwrap(),
+            lets_out: outside.lets_out.unwrap(),
+            update_time: time,
+            updated_by: MARKERS[0].to_owned(),
+        };
+        put(
+            "iam",
+            &["orgs", "acme", "outside", "partner"],
+            agreement.encode().unwrap(),
         );
         let tags = Tags::from([(tag.uid, tag.values[0].uid)]);
         for (of, uid) in [
@@ -879,6 +895,31 @@ fn row(route: &Route) -> Option<Row> {
             Verb::Delete => nothing(ask(with(|s| s.bindings = false), "", ""))
                 .refuses(400, ask(live(), "", ""))
                 .refuses(409, ask(live(), &stale, "")),
+            _ => return None,
+        });
+    }
+
+    if route
+        .path
+        .starts_with("/v1/orgs/{org}/outsideOrganizations")
+    {
+        let row = |ok| Row::new(&[samples::OUTSIDE_AGREEMENT_SHOWN], ok);
+        // It can be read.
+        let mut all = set(samples::OUTSIDE_AGREEMENT_SHOWN);
+        assert!(all.remove("unreadable"));
+        let row = |ok| Row {
+            all: Some(all.clone()),
+            ..row(ok)
+        };
+        let asked = json!({"lets_in": true, "lets_out": true});
+        let mut stale_too = asked.clone();
+        stale_too["etag"] = json!(crate::revision::etag(testing::cluster(), 1));
+        return Some(match route.verb {
+            Verb::Get => row(ask(live(), "", "")),
+            Verb::Put => row(ask(live(), "", asked))
+                .refuses(400, ask(live(), "", "{"))
+                .refuses(409, ask(live(), "", stale_too)),
+            Verb::Delete => nothing(ask(live(), "", "")).refuses(409, ask(live(), &stale, "")),
             _ => return None,
         });
     }
@@ -1364,7 +1405,10 @@ async fn no_tenant_route_shows_an_operator_field() {
             ask.query = query;
         }
         let mut params = route.path.split(['/', ':']).filter(|s| s.starts_with('{'));
-        if let Some(last) = params.rfind(|p| *p != "{part}") {
+        // An organization can say its half of any other, also of one that is not there: only its own is
+        // to be there.
+        let is_any = |p: &str| p == "{part}" || (p == "{other}" && route.verb == Verb::Put);
+        if let Some(last) = params.rfind(|p| !is_any(p)) {
             let mut elsewhere = names.clone();
             let nil = Uuid::nil().to_string();
             elsewhere.insert(last, if last == "{id}" { &nil } else { "none" });

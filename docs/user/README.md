@@ -155,6 +155,7 @@ Make the project first: a create in a project that does not exist answers `404 N
 [Projects](projects.md) to create, list and change projects, and [Who may do what](access.md) to give people roles in them.
 [Tags](tags.md) are keys and values that an organization attaches to itself and to its projects.
 [Service accounts](service-accounts.md) for programs: make one, give it a key, replace the key.
+[Other organizations](other-organizations.md): agree with one that its people may come into yours, which does nothing yet.
 
 ## Instances
 

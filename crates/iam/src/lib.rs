@@ -10,6 +10,7 @@
 #![forbid(unsafe_code)]
 
 mod account;
+mod agreement;
 mod class;
 mod condition;
 mod custom;
@@ -35,6 +36,7 @@ use torngat_pki::admin::AdminFingerprint;
 use uuid::Uuid;
 
 pub use account::{AccountKey, AccountKeyCount, AccountKeyRecord, AccountRecord, KeyOwner};
+pub use agreement::{AgreementDamage, MAX_AGREEMENT_RECORD_LEN, StoredAgreement};
 pub use class::Class;
 pub use condition::{
     Answer, Condition, ConditionBound, Formula, FormulaEnv, FormulaOf,

@@ -258,6 +258,11 @@ async fn a_setup_asks_for_an_empty_organization() {
             "iam/orgs/fresh/local/emergency/account",
             "an emergency account",
         ),
+        ("iam/orgs/fresh/serviceaccounts/app", "a service account"),
+        (
+            "iam/orgs/fresh/outside/partner",
+            "an agreement with another organization",
+        ),
     ] {
         f.e.put_raw(key, b"{".to_vec()).await;
         let (status, v) = f.refused(SETUP, names("ann")).await;
@@ -323,8 +328,13 @@ async fn a_setup_is_written_on_what_it_read() {
     let (method, uri, body) = new_provider("second");
     let freeze = json!({"organization": "fresh", "level": "changes", "reason": "unpaid"});
     let role = json!({"permissions": ["network.networks.list"]});
+    let account = "/v1/orgs/fresh/serviceAccounts?service_account_id=app";
+    let partner = "/v1/orgs/fresh/outsideOrganizations/partner";
+    let agreement = json!({"lets_in": false, "lets_out": true});
     for (method, uri, body, want) in [
         (method, uri.as_str(), body, 409),
+        ("POST", account, json!({}), 409),
+        ("PUT", partner, agreement, 409),
         ("POST", "/v1/platform/freezes", freeze, 403),
         ("POST", "/v1/orgs/fresh/roles?role_id=ops", role, 200),
     ] {

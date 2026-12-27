@@ -363,6 +363,15 @@ fn tag_key_shown_fields() {
 }
 
 #[test]
+fn outside_agreement_shown_fields() {
+    fn is_shown(_: &impl Shown) {}
+    let agreement = samples::outside_agreement();
+    is_shown(&agreement);
+    let seen = paths(&to_json(&agreement));
+    assert!(seen.iter().eq(samples::OUTSIDE_AGREEMENT_SHOWN), "{seen:?}");
+}
+
+#[test]
 fn tag_binding_shown_fields() {
     fn is_shown(_: &impl Shown) {}
     let tag = samples::tag_binding();

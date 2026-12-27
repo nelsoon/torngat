@@ -886,10 +886,9 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         volume_types,
     };
     use crate::{
-        auth::emergency::{enrolment, providers},
-        catalog, console, constraints, custom_limits, custom_roles, deny_rules, emergency_account,
-        freezes, identity_providers, images, networks, role_bindings, roles, service_accounts,
-        storage, tag_bindings, tags, tenancy, tokens,
+        auth::emergency::enrolment, catalog, console, constraints, custom_limits, custom_roles,
+        deny_rules, emergency_account, freezes, identity_providers, images, networks, outside,
+        role_bindings, roles, service_accounts, storage, tag_bindings, tags, tenancy, tokens,
     };
     use Group::*;
     use Verb::*;
@@ -969,6 +968,8 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const ACCOUNT: &str = "/v1/orgs/{org}/serviceAccounts/{account}";
     const ACCOUNT_KEYS: &str = "/v1/orgs/{org}/serviceAccounts/{account}/keys";
     const ACCOUNT_KEY: &str = "/v1/orgs/{org}/serviceAccounts/{account}/keys/{key}";
+    const OUTSIDE_ORGANIZATIONS: &str = "/v1/orgs/{org}/outsideOrganizations";
+    const OUTSIDE_ORGANIZATION: &str = "/v1/orgs/{org}/outsideOrganizations/{other}";
     const PROJECTS: &str = "/v1/orgs/{org}/projects";
     const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
     let r = Routes {
@@ -2258,6 +2259,34 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Get,
+        OUTSIDE_ORGANIZATIONS,
+        Reads,
+        organization(IamOutsideOrganizationsList),
+        outside::list_outside_organizations,
+    )
+    .add(
+        Get,
+        OUTSIDE_ORGANIZATION,
+        Reads,
+        organization(IamOutsideOrganizationsGet),
+        outside::get_outside_organization,
+    )
+    .add(
+        Put,
+        OUTSIDE_ORGANIZATION,
+        Writes,
+        organization(IamOutsideOrganizationsSet),
+        outside::put_outside_organization,
+    )
+    .add(
+        Delete,
+        OUTSIDE_ORGANIZATION,
+        Writes,
+        organization(IamOutsideOrganizationsDelete).with_past_a_freeze(&[""]),
+        outside::delete_outside_organization,
+    )
+    .add(
+        Get,
         PROJECTS,
         Reads,
         organization(TenancyProjectsList),
@@ -2617,6 +2646,8 @@ mod tests {
                 || r.path == "/v1/orgs/{org}/denyRules/{rule}"
                 || r.path.starts_with("/v1/orgs/{org}/tagKeys")
                 || r.path.starts_with("/v1/orgs/{org}/serviceAccounts")
+                || r.path == "/v1/orgs/{org}/outsideOrganizations"
+                || r.path == "/v1/orgs/{org}/outsideOrganizations/{other}"
                 || r.path.starts_with("/v1/orgs/{org}/catalog/")
                 || r.path.starts_with("/v1/orgs/{org}/tagBindings")
                 // Who attaches a tag to a project, or takes one off, is asked on the organization:
@@ -2625,7 +2656,8 @@ mod tests {
             {
                 // The organization itself, the collection of its projects, the freezes in it, its
                 // identity providers, its limits, its emergency account, its own roles, its deny rules and tag keys, the role
-                // bindings on it, its service accounts, the catalog as it is read in it.
+                // bindings on it, its service accounts, what it says of other organizations, the catalog
+                // as it is read in it.
                 Scope::Organization { org: "a-org" }
             } else if r.path == "/v1/orgs/{org}/projects/{project}"
                 || r.path.starts_with("/v1/orgs/{org}/projects/{project}/")
@@ -2844,6 +2876,8 @@ mod tests {
 /v1/orgs/{org}/serviceAccounts/{account}
 /v1/orgs/{org}/serviceAccounts/{account}/keys
 /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}
+/v1/orgs/{org}/outsideOrganizations
+/v1/orgs/{org}/outsideOrganizations/{other}
 /v1/roles
 /v1/roles/{role}
 /v1/version
@@ -2931,12 +2965,13 @@ mod tests {
     /// turning off (`a_frozen_customer_can_still_turn_an_account_off`).
     #[test]
     fn what_passes_a_freeze_known_answer() {
-        const KNOWN: [&str; 5] = [
+        const KNOWN: [&str; 6] = [
             "GET /v1/orgs/{org}/projects/{project}/images/{image}/upload",
             "POST /v1/orgs/{org}/emergency:removePasskey",
             "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
             "PATCH /v1/orgs/{org}/serviceAccounts/{account}",
             "DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}",
+            "DELETE /v1/orgs/{org}/outsideOrganizations/{other}",
         ];
         // Of no permission, so no class says it: the gate looks for no freeze there, and each of them
         // passes. A change that comes here is decided as one of `KNOWN`: those that are here make a
@@ -3672,6 +3707,10 @@ PATCH /v1/orgs/{org}/serviceAccounts/{account} iam.serviceAccounts.update
 DELETE /v1/orgs/{org}/serviceAccounts/{account} iam.serviceAccounts.delete
 POST /v1/orgs/{org}/serviceAccounts/{account}/keys iam.serviceAccountKeys.create
 DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key} iam.serviceAccountKeys.delete
+GET /v1/orgs/{org}/outsideOrganizations iam.outsideOrganizations.list
+GET /v1/orgs/{org}/outsideOrganizations/{other} iam.outsideOrganizations.get
+PUT /v1/orgs/{org}/outsideOrganizations/{other} iam.outsideOrganizations.set
+DELETE /v1/orgs/{org}/outsideOrganizations/{other} iam.outsideOrganizations.delete
 GET /v1/orgs/{org}/projects tenancy.projects.list
 POST /v1/orgs/{org}/projects tenancy.projects.create
 GET /v1/orgs/{org}/projects/{project} tenancy.projects.get
@@ -3988,6 +4027,10 @@ PATCH /v1/orgs/{org}/serviceAccounts/{account}: admin
 DELETE /v1/orgs/{org}/serviceAccounts/{account}: admin
 POST /v1/orgs/{org}/serviceAccounts/{account}/keys: admin, service-account-key-admin
 DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}: admin, service-account-key-admin
+GET /v1/orgs/{org}/outsideOrganizations: admin, auditor
+GET /v1/orgs/{org}/outsideOrganizations/{other}: admin, auditor
+PUT /v1/orgs/{org}/outsideOrganizations/{other}: admin
+DELETE /v1/orgs/{org}/outsideOrganizations/{other}: admin
 GET /v1/orgs/{org}/projects: viewer, editor, admin, auditor
 POST /v1/orgs/{org}/projects: editor, admin
 GET /v1/orgs/{org}/projects/{project}: viewer, editor, admin, auditor

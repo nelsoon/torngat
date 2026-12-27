@@ -2,6 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::panic)]
 
 mod accounts;
+mod agreements;
 mod custom;
 mod decisions;
 mod deny;

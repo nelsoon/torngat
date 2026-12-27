@@ -18,6 +18,7 @@ mod members;
 mod network;
 mod nodes;
 mod output;
+mod outside;
 mod placement;
 mod provider;
 mod service_account;
@@ -70,6 +71,7 @@ use nodes::{
     removal_notes, renewal_token, role_notes,
 };
 use output::FileArg;
+use outside::OutsideCmd;
 use placement::PlacementCmd;
 use provider::ProviderCmd;
 use service_account::ServiceAccountCmd;
@@ -197,6 +199,9 @@ enum Command {
     /// Deny rules of an organization: what nobody may do in it, whatever their roles
     #[command(subcommand)]
     DenyRule(DenyRuleCmd),
+    /// Other organizations: whose people an organization lets in, and to whom it lets its own out
+    #[command(subcommand)]
+    Outside(OutsideCmd),
     /// Limits with a formula of an organization: what may be made and changed in all its projects
     #[command(subcommand)]
     CustomLimit(CustomLimitCmd),
@@ -427,6 +432,7 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
         Command::Provider(cmd) => provider::run(c, cli, cmd).await,
         Command::Access(cmd) => access::access(c, cli, cmd).await,
         Command::DenyRule(cmd) => deny_rule::run(c, cli, cmd).await,
+        Command::Outside(cmd) => outside::run(c, cli, cmd).await,
         Command::CustomLimit(cmd) => custom_limit::run(c, cli, cmd).await,
         Command::Role(cmd) => access::role(c, cli, cmd).await,
         Command::Tag(cmd) => tag::run(c, cli, cmd).await,

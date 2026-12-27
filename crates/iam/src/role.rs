@@ -244,6 +244,8 @@ fn predefined_roles() -> [Role; 7] {
         P::IamDenyRulesGet,
         P::IamServiceAccountsList,
         P::IamServiceAccountsGet,
+        P::IamOutsideOrganizationsList,
+        P::IamOutsideOrganizationsGet,
     ];
     let admin_adds = [
         P::TenancyOrganizationsUpdate,
@@ -270,6 +272,8 @@ fn predefined_roles() -> [Role; 7] {
         P::IamServiceAccountKeysCreate,
         P::IamServiceAccountKeysDelete,
         P::IamEmergencyRemovePasskey,
+        P::IamOutsideOrganizationsSet,
+        P::IamOutsideOrganizationsDelete,
     ];
     // These four and no other (owner's decision Q733 b): an account's keys are read with it. Not to
     // change an account, which says where its keys work.

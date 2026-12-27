@@ -71,8 +71,8 @@ torngat org setup acme --admin user:corp/00u1ab2cd --issuer https://login.exampl
 - The command shows what it will record and, at a terminal, asks for the organization's name. **Read it: a wrong issuer,
   client id or person makes an organization that nobody can sign in to.** You cannot set it up again; put it right
   [with an administrator's key](#when-nobody-administers-it-any-more).
-- Only an **empty** organization is set up: without an identity provider, a role given on it, a project or an emergency account,
-  damaged ones too. A [code](#its-emergency-account) that nobody used yet is nothing. The same command sent again changes nothing. It is refused while the organization is
+- Only an **empty** organization is set up: without an identity provider, a role given on it, a project, a service account, an
+  agreement with [another organization](../user/other-organizations.md) or an emergency account, damaged ones too. A [code](#its-emergency-account) that nobody used yet is nothing. The same command sent again changes nothing. It is refused while the organization is
   [frozen](#freeze-a-customer).
 
 After that the administrator does the rest. Tell them to give the role `admin` to a second person: if the only one can no
