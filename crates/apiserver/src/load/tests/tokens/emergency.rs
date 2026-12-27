@@ -474,6 +474,31 @@ async fn neither_a_freeze_nor_a_full_organization_keeps_the_account_out() {
     m.s.end().await;
 }
 
+/// #557: it signed in with no provider, so it stops one and is not asked first, stays signed in, and
+/// starts it again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_emergency_account_stops_and_starts_a_provider_unasked() {
+    let m = Emergency::new().await;
+    let cookie = m.cookie().await;
+    let send = async |verb: &str, body: Value| {
+        let uri = format!("/v1/orgs/acme/identityProviders/idp:{verb}");
+        let (status, _, v) = m.s.send(cooked("POST", &uri, &cookie, body)).await;
+        assert_eq!(status, 200, "{verb}: {v}");
+        v
+    };
+    let stopped = send("disable", json!({})).await;
+    assert_eq!(stopped["spec"]["disabled"], true);
+    // As when a minute went by: a provider is not started sooner after a stop.
+    let earlier = |r: &mut Value| r["status"]["keys_time"] = json!("2026-01-01T00:00:00Z");
+    m.s.change(earlier).await;
+    let (status, _, read) = m.get(PROVIDER, &cookie).await;
+    assert_eq!(status, 200, "{read}");
+    let etag = &read["metadata"]["etag"];
+    let started = send("enable", json!({ "etag": etag })).await;
+    assert_eq!(started["spec"]["disabled"], false);
+    m.s.end().await;
+}
+
 /// N2: the log says which organization, session and address, and nothing of the secret, the challenge or
 /// the answer; nor of a refused one.
 #[tokio::test]
