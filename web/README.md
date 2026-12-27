@@ -49,7 +49,8 @@ The dev server is not under the Content-Security-Policy; the browser tests are.
   that. The tests run in Chromium alone; the oldest Safari is a lab check.
 - **Tests:** `*.test.ts` or `*.test.tsx` anywhere (Vitest), `e2e/*.spec.ts` (Playwright).
   The browser tests play the API (`e2e/played.ts`) and check every request against `api/openapi/customer.json`; a passkey is
-  made and used with Chromium's made-up security key. The run with a real API is of the step that ships the pages (S4).
+  made and used with Chromium's made-up security key. `scripts/sign-in-check.sh` runs `real/` with the real
+  programs and a cluster of its own; CI does it too (workflow `sign-in`).
   `scripts/test-integrity.sh` reports a test or a case that is removed, renamed or skipped.
 - **What the pages are served with on a controller:** `sites.json`, read by `torngatd web` (`crates/torngatd/src/web/files.rs`):
   the pages of each of the two names, by path, and every header. The build has to give one folder for each name

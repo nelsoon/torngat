@@ -2654,11 +2654,14 @@ no socket to another program, no call outward, nothing of a person. A browser ta
 - *Its certificate* is the operator's (`sites.rs`), of the two names and not good for the API's. Until there is one no port is open, and
   it is looked for each minute.
 - *Its unit* lets it take port 443 and no other (`SocketBindAllow=`), make no connection (`connect` and `io_uring` end it, and the image has TCP Fast Open off) and no local socket. Two
-  conditions keep it inactive: the operator's names, and pages in the extension, which no release has yet.
+  conditions keep it inactive: the operator's names, and pages in the extension, which a development build can lack.
+- *Its pages in a release*: the job `pages` of the release workflow builds them (`scripts/release/build-pages.sh`), one archive with the same
+  bytes each time, and `image/sysext/build.sh --pages` takes the files that the program reads and no other, with their licences.
 - *Its life* is as the formula program's: only the controller program's unit starts it, and it stops and restarts with it. Every
   controller runs it, a standby too. The boot check does not wait for it, as a mistake of the operator's in the names, or a certificate that
   is over, says nothing about an image.
-- *What looks at it*: `image/test/web-unit.sh`, as root in CI (workflow `web-unit`); `image/test/hardening.sh` on a node.
+- *What looks at it*: `image/test/web-unit.sh`, as root in CI (workflow `web-unit`); `image/test/hardening.sh` on a node; `image/test/web-unit-vm.sh` on the
+  systemd and the kernel of a built image, by hand when either changes.
 
 #### The web interface's pages
 
@@ -2676,7 +2679,12 @@ no socket to another program, no call outward, nothing of a person. A browser ta
 - *The limit of today*: the emergency account can sign in, see that it is, and add a passkey. It can change nothing: these pages
   have no action, and the command line cannot sign it in yet.
 - *Tests*: the built files as `torngatd web` serves them, an API that the test plays and holds to `api/openapi/customer.json`, and
-  Chromium's made-up security key. No release has the pages yet.
+  Chromium's made-up security key. `scripts/sign-in-check.sh` (workflow `sign-in`) does the whole way with the real programs: a code, two
+  passkeys, in and out, with the sign-in and the last step sent twice, one after the other.
+- *While controllers are updated one by one* a page of one can ask another for a file that only the first has. The page's own text
+  then says to load it again. The files of the version before are not given too: that would help the other way round.
+  Two cases do not show that text: where only the stylesheet changed, the page works without its looks; and a page of the new version works, but
+  a leader of the old one may not know what it asks, and the page says that something went wrong. Both end with the update.
 
 #### The customers' program
 

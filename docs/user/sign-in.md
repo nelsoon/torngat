@@ -108,7 +108,7 @@ sign in again.
 
 In a browser, a session lasts 1 hour from the sign-in, or as long as your organization chose (15 minutes to 24 hours), and is not
 renewed: sign in again. It ends sooner when you sign out, and when your administrator changes or stops the identity provider.
-The web interface is not there yet.
+So far only the [emergency account](#the-emergency-account) signs in there.
 
 You can have 8 sessions in an organization, of the command line and in browsers together. One more:
 
@@ -126,6 +126,37 @@ With the command-line client:
   not need a session, or ask your administrator.
 - When the session's file cannot be written (a full disk), the command goes on with a note. The note says so if you will have to sign in again.
 - After an update of the client that says that the session's file `has format 1`, sign in again.
+
+## The emergency account
+
+An organization can have one account that needs no identity provider ([what it is for](access.md#the-emergency-account)). It signs in
+in a browser, on a page whose address your platform's operator gives you, such as `https://signin.example.com/#acme`. You need a passkey: a
+security key **with a PIN**, or the passkey of a phone or a computer; and Chrome or Edge 116, Firefox 128 or Safari 17.4, or a newer one.
+
+**The first time**, with the code that the operator gave you:
+
+1. Look at the address in the browser: it must be the one that you were told, to the letter. **Type a code nowhere else.**
+2. Choose "I have a code", type the code, and give the passkey a name that says where it is kept, such as "safe in the office".
+3. "Make the passkey": your browser asks for the security key, its PIN and a touch, or for your phone.
+4. "Show the new passkey": once more. Only then is it the account's, and the code is used up.
+5. Sign in with it, to see that it works.
+6. **Add a second passkey now**, and keep it in another place: "Use the emergency account", then "Add another passkey". You show the
+   one that you have, then make the new one.
+
+**Later**: "Use the emergency account", then "Sign in with the passkey". The session lasts an hour; the page
+says when it ends. "Sign out" ends it at once, and so does another sign-in of the account.
+
+What the account can do today is this, and no more: **it cannot change anything yet**, here or with the command-line client. If nobody can
+sign in the usual way, call the operator.
+
+| The page says | What to do |
+|---|---|
+| This code does not work, or no longer | A code works once, for a day at most if the operator said nothing else, and a newer one ends it. If you had shown the new passkey already, try to sign in with it: it may be ready. Else ask for a new code |
+| That took too long | You have a minute for each step. Begin again |
+| This passkey did not open the emergency account | Is the name of the organization right? Is this passkey one of the account's? After a recovery none of the earlier ones is |
+| Nothing happened yet | The device was not touched, is not there, or has no PIN. Set a PIN on the security key with its maker's program or in your system's settings |
+| The platform is busy, or cannot be reached | Try again in a minute |
+| Loading. If this text stays, load the page again | The platform is being updated. Load the page again, or wait some minutes |
 
 ## The session's file
 

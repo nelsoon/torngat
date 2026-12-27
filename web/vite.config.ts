@@ -14,6 +14,8 @@ export default defineConfig(({ mode }) => ({
     rollupOptions: { input: pages[mode] ?? 'index.html' },
     // Assets stay files: the CSP allows no `data:` URL but for images.
     assetsInlineLimit: 0,
+    // Goes with the pages into a release (scripts/release/build-pages.sh).
+    license: true,
     // Browsers with passkeys have it.
     modulePreload: { polyfill: false },
   },

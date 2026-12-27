@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
 # The image jobs of the release workflow, as root in the Debian 13 container:
 #
-#   scripts/release/build-image.sh --torngatd PATH --formulas PATH --out DIR          (a release: the release keys)
-#   scripts/release/build-image.sh --torngatd PATH --formulas PATH --out DIR --dev    (a dry run: throwaway keys)
+#   scripts/release/build-image.sh --torngatd PATH --formulas PATH --pages TAR --out DIR          (a release: the release keys)
+#   scripts/release/build-image.sh --torngatd PATH --formulas PATH --pages TAR --out DIR --dev    (a dry run: throwaway keys)
 #
-# Both programs are required, as image/build.sh requires them (#561).
+# Both programs (#561) and the pages of the web interface (#558) are required.
 #
 # A release takes the two release keys from the environment variables RELEASE_SIGNING_KEY and
 # RELEASE_PCR_KEY (each the key file in base64, docs/RELEASING.md) and stops if either is
@@ -32,18 +32,19 @@ signing_b64=${RELEASE_SIGNING_KEY-} pcr_b64=${RELEASE_PCR_KEY-}
 unset RELEASE_SIGNING_KEY RELEASE_PCR_KEY
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 . "$repo/scripts/release/lib.sh"
-dev= bin= formulas= out=
+dev= bin= formulas= pages= out=
 while [ $# -gt 0 ]; do
   case $1 in
     --torngatd) bin=${2:-}; shift 2 ;;
     --formulas) formulas=${2:-}; shift 2 ;;
+    --pages) pages=${2:-}; shift 2 ;;
     --out) out=${2:-}; shift 2 ;;
     --dev) dev=1; shift ;;
     *) die "unknown argument $1" ;;
   esac
 done
-[ -n "$bin" ] && [ -n "$formulas" ] && [ -n "$out" ] ||
-  die "usage: build-image.sh --torngatd PATH --formulas PATH --out DIR [--dev]"
+[ -n "$bin" ] && [ -n "$formulas" ] && [ -n "$pages" ] && [ -n "$out" ] ||
+  die "usage: build-image.sh --torngatd PATH --formulas PATH --pages TAR --out DIR [--dev]"
 # Checked first: a wrong value must not cost a build.
 attach=no
 attach_host_image && attach=yes
@@ -65,7 +66,7 @@ decode() {
   printf '%s' "${!2}" | base64 -d >"$keys/$3" 2>/dev/null || die "$1 is not valid base64"
   [ -s "$keys/$3" ] || die "$1 decodes to nothing"
 }
-args=(--torngatd "$bin" --formulas "$formulas" --keys "$keys")
+args=(--torngatd "$bin" --formulas "$formulas" --pages "$pages" --keys "$keys")
 if [ -n "$dev" ]; then
   args+=(--dev)
 else

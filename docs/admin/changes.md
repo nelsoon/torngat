@@ -136,12 +136,20 @@ What else changes:
 ## An organization can have an emergency account
 
 - `torngat org emergency-code` makes the code with which somebody of an empty organization enrols a passkey, and
-  `torngat org emergency` shows the account: see [its emergency account](organizations.md#its-emergency-account). The pages that use
-  a code come with the web interface, later.
+  `torngat org emergency` shows the account: see [its emergency account](organizations.md#its-emergency-account). The pages
+  where a code is used are in the web interface (next).
 - With `--recover` it ends every passkey of the account at once, takes an administrator's key, and writes a warning with
   `event=operator_recovery` in the log.
-- The account can have up to four passkeys. It will add one itself on those pages; `torngat org remove-emergency-passkey` takes one away.
+- The account can have up to four passkeys. It adds one itself on those pages; `torngat org remove-emergency-passkey` takes one away.
 - **Before the first code, be sure of the name in `SIGN_IN`** ([Browsers](install.md#browsers)): the passkeys are bound to it for ever.
+
+## The web interface has its first pages
+
+- The platform extension has the pages of the sign-in and of the application, which `torngat-web.service` gives browsers on port 443. **Nothing
+  changes until you write its [names](install.md#browsers)**: without them the program stays inactive.
+- An organization's emergency account gets its passkeys there and signs in. Whoever is signed in sees who they are and until when, and can
+  sign out. Nothing else can be done there yet.
+- `image/build.sh` needs `--pages TAR` for a release too; a `--dev` image is built without the pages when it is not given.
 
 ## The permissions on identity providers have other names (breaking)
 
@@ -544,12 +552,12 @@ of its reads, lists, creates and changes:
 
 ## Sessions for a web interface
 
-- The API can keep a person signed in in a browser, with a cookie, for the web interface to come. **Nothing changes until you
-  write the names of the web interface in `/etc/torngat/names`** ([Browsers](install.md#browsers)), and there are no pages yet.
+- The API can keep a person signed in in a browser, with a cookie, for the web interface. **Nothing changes until you
+  write the names of the web interface in `/etc/torngat/names`** ([Browsers](install.md#browsers)).
 - Browsers get a listener of their own, on port 8446 (`--api-browsers`), with a certificate of yours, on the controller that leads
   alone. Port 8443 takes no cookie and nothing from a web page.
-- A controller has one program more, the web program (`torngat-web.service`, as the user `torngat-web`), which will give out the
-  pages on port 443. It stays inactive until there are pages and the names are written. Its user comes with the host image of this
+- A controller has one program more, the web program (`torngat-web.service`, as the user `torngat-web`), which gives out the
+  pages on port 443. It stays inactive until the names are written. Its user comes with the host image of this
   release: with an older one it cannot start (`217/USER`), and nothing else is affected.
 - `--web-origin` and `--sign-in-origin` are gone (breaking, if you set them): take them out of your drop-in of
   `torngat-controller-tenant.service`, or it does not start, and write the names in the file.

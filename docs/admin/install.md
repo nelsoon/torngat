@@ -66,8 +66,8 @@
 | 8080/tcp | controller, loopback only | customers' API, with TLS, for the node itself ([below](#the-api)) |
 | 8081/tcp | controller, standby, loopback only | operators' API, with TLS, for the node itself |
 | 8443/tcp | controller | customers' API, with TLS, for other machines: whoever uses projects, the machine you administer from too, must reach it on every controller |
-| 8446/tcp | controller | customers' API for browsers, with TLS, once there is a [web interface](#browsers): whoever signs in in a browser |
-| 443/tcp | controller | the pages of the web interface, once a release has them and you wrote its [names](#browsers): whoever signs in in a browser |
+| 8446/tcp | controller | customers' API for browsers, with TLS, once you wrote the [names](#browsers) of the web interface: whoever signs in in a browser |
+| 443/tcp | controller | the pages of the web interface, once you wrote its [names](#browsers): whoever signs in in a browser |
 | 8444/tcp | controller, standby | operators' API, with TLS, for other machines, on the node's peer address: the machine you administer from must reach it on every controller (a standby sends everything but the version on to the controller that leads) |
 | 22/tcp | every node | SSH |
 
@@ -140,14 +140,15 @@ systemctl try-restart torngat-controller-tenant
 
 #### Browsers
 
-People will sign in in a browser with the web interface. **It is not in this release yet, so nothing below is needed today**; what
-is there already is the part of the API that its pages call, and the program that will give out the pages. It needs three names of your
-own domain and certificates that browsers trust:
+The web interface is in the release and does nothing until you give it its names. **What it does today**: an organization's
+[emergency account](organizations.md#its-emergency-account) gets its passkeys there and signs in, and whoever is signed in sees who they
+are and until when. People do not sign in with their identity provider there yet, and nothing can be changed there: that is the
+[command-line client](cli.md)'s. It needs three names of your own domain and certificates that browsers trust:
 
 | Name (example) | What answers | Port |
 |---|---|---|
-| `signin.example.com` | the web program: the pages of the sign-in (to come) | 443 |
-| `console.example.com` | the web program: the application (to come) | 443 |
+| `signin.example.com` | the web program: the pages of the sign-in | 443 |
+| `console.example.com` | the web program: the application | 443 |
 | `api.example.com` | the customers' API, for those pages | 8446 |
 
 1. In your DNS, give each name the addresses of all controllers. Every controller gives out the pages. For the API only the one that
@@ -191,8 +192,17 @@ own domain and certificates that browsers trust:
    ss -Hltn 'sport = :8446'
    ```
 
-   Once a release has the pages, restart the web program too, on every controller: `systemctl restart torngat-web`, and
-   `ss -Hltn 'sport = :443'`. Until then it is inactive, as its start condition is not met.
+   Then the web program, on every controller. It opens its port once it has a certificate:
+
+   ```sh
+   systemctl restart torngat-web
+   ss -Hltn 'sport = :443'
+   ```
+
+5. Open the address in `SIGN_IN` in a browser: a page with the title "Sign in" and the buttons "Use the emergency
+   account" and "I have a code". Then make an
+   [emergency account](organizations.md#its-emergency-account) for a first organization: its code, its passkey and its sign-in go
+   through every part of this.
 
 Good to know:
 
@@ -209,11 +219,22 @@ Good to know:
 - Without `/etc/torngat/names` there is no listener for browsers. With a mistake in that file, or one that the program cannot read, there
   is none either, and the log says why, with the line. The command line and other programs are served all the same.
 - Put nothing else on the API's name, and no page that a customer writes anywhere under your domain.
+- **Cookies that other sites set for your whole domain** (`Domain=example.com`) go to these names too. If the head of a
+  browser's request, cookies among it, is over 16 KiB, the pages answer `431`: remove such cookies, or use a domain that has none.
 - **Put no proxy that opens TLS in front of it**: it would see every session, and all browsers would count as one address. A balancer that
   passes connections on (layer 4) works, with a check that connects to port 8446; all browsers then count as one address too, so
   one that is refused ten times in a minute holds back the others.
-- When the machine of a controller is switched off, a browser can wait up to half a minute, once, before it goes on to another.
-  Such a balancer avoids it.
+- **When another controller takes the lead**, at an update or after a failure, a page that is open goes on: the browser's next request
+  goes to the new one, and the session is still there. A sign-in under way asks for one more touch of the passkey. The making of a
+  passkey begins again, and the code still works.
+- **For some seconds no controller leads**, and what somebody presses then ends with "The platform cannot be reached": try again.
+- **When the machine of a controller is switched off**, a browser meets an address that does not answer. Chrome goes on to the next
+  after a third of a second, Firefox once waits for half a minute, then no more. With two such addresses Chrome waits for more than two
+  minutes: take an address out of the DNS when its machine stays off, or use such a balancer, which avoids all of it.
+  These waits are for a page that loads. What a page itself asks of the API is given up after 15 seconds, with "The platform cannot be
+  reached": try again.
+- **While you update the controllers one by one**, a browser can get a page from one and ask another, of the other version, for its
+  parts. It then shows "Loading. If this text stays, load the page again.", which helps at once or when the update is over.
 - For port 443, a controller needs a second address, as the pages take 443 of the first. Give the program that address and the
   right to a low port in the drop-in above, and write `API=https://api.example.com`:
 

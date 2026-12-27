@@ -7,8 +7,8 @@ from a program such as a billing system.
 ## What does not work yet
 
 - **There are no folders** to group projects in. Every project is directly under its organization.
-- **There are no accounts for tenants here.** Their people sign in with the organization's own
-  [identity provider](identity-providers.md) and need a [role](cli.md#roles-and-access). You [set up both for the first
+- **There are no accounts for tenants here**, but for one [emergency account](#its-emergency-account) for each. Their people sign in with the
+  organization's own [identity provider](identity-providers.md) and need a [role](cli.md#roles-and-access). You [set up both for the first
   of them](#its-first-administrator).
 
 ## Names
@@ -128,10 +128,12 @@ An organization can have one account that needs no identity provider: it signs i
 of a phone or a computer), is administrator of the organization, and no deny rule and no provider that is down keeps it out.
 You make a code, and somebody of the organization uses it, once, to make their passkey the account's.
 
-The pages where a code is used and where the account signs in come with the web interface, which is not there yet: a code
-that you make today cannot be used in a browser.
+**What it can do today is sign in**, on the pages of the [web interface](install.md#browsers), and get more passkeys. It cannot change
+anything yet: those pages have no action, and the command-line client cannot sign it in. So it does not yet open a door to somebody who is
+locked out: until it does, [you help them](#when-nobody-administers-it-any-more). Make it all the same with each new organization, as it can be
+made for an empty one alone.
 
-**Before the first code, be sure of the name in [`SIGN_IN`](install.md#browsers).** Every passkey is bound to it for ever: under
+**Before the first code, be sure of the name in [`SIGN_IN`](install.md#browsers), and open that address in a browser.** Every passkey is bound to it for ever: under
 another name none signs in, and each organization needs a recovery.
 
 ```sh
@@ -142,12 +144,34 @@ torngat org emergency acme
 - The first writes the code to a new file that you alone can read. It can be used for a day, or as long as `--ttl-seconds` says,
   from a minute to 7 days. A new code ends the one before.
 - **Whoever has the code becomes administrator.** Hand it over in person, or by a way that only they read, then delete the file.
+- Tell them the address too, by another way: the one in `SIGN_IN` with the organization's name, such as `https://signin.example.com/#acme`. There
+  they choose "I have a code": [what they do](../user/sign-in.md#the-emergency-account).
 - The organization must be **empty** and not frozen when the code is made and when it is used, so use it before anything else is
   recorded. An organization in use that has no emergency account cannot get one yet.
 - The second shows whether the account opens (`open`), its passkeys and how often it was used. An `admin` and an `auditor` of the
   organization can read it too, at `/v1/orgs/acme/emergency`.
 - The code is made with the role `platform.admin` or an administrator's key. The account is not shown to `platform.admin`: only
   to an administrator's key, and to those of the organization.
+
+**A customer without an identity provider** begins like this:
+
+1. You make the organization and the code (above). They make their passkey, sign in with it once, and add a second one that they keep
+   elsewhere. `torngat org emergency acme` then says `open` and shows both. Do this first: nothing else may be recorded before.
+2. Until people can have accounts of the platform's own, what works in that organization is a program, or a person with a program's key. With your
+   administrator's key you make a project and a [service account](../user/service-accounts.md), give it a role **on that project**,
+   and record the fingerprint of a key that they made on their machine. **Take the fingerprint over a way that you both trust**, such
+   as a call to a number that you know: whoever puts their own in its place gets the access.
+
+   ```sh
+   torngat project create acme/web
+   torngat service-account create acme/first
+   torngat service-account key create acme/first laptop --fingerprint torngatk1-sha256:...
+   torngat access grant editor orgs/acme/serviceAccounts/first --project acme/web
+   ```
+
+   Do not give it `admin` on the organization: whoever gets the key would then have everything.
+3. Everything that needs `admin` goes through you: more projects, roles, more service accounts. When they get an identity provider,
+   record it, and give one of its people `admin`: from then on they do it themselves.
 
 **Up to four passkeys.** Whoever has one of them adds another on the sign-in's page, where they use the one they have first; it
 needs nothing of you, and is refused while the organization is frozen. An `admin` of the organization takes one away, or you do,
@@ -202,7 +226,8 @@ torngat org update acme --web-session unset     # 1 hour again
   [how to stop them at once](identity-providers.md).
 - It says nothing about `torngat login`, whose session ends when the provider's token would.
 
-There is no web interface to sign in to yet: this sets what it will use.
+People cannot sign in to the web interface with their provider yet: this sets what they will get. The [emergency
+account](#its-emergency-account)'s session is always 1 hour.
 
 ## Limits
 

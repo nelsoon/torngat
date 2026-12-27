@@ -4,13 +4,15 @@
 # systemd-ukify, erofs-utils, sbsigntool, efitools, binutils, mtools, fdisk, jq, cpio, zstd and apparmor (and
 # xz-utils with --zfs).
 #
-#   sudo image/build.sh --torngatd PATH --formulas PATH [--version V] [--authorized-keys FILE] [--zfs] [--dev]
+#   sudo image/build.sh --torngatd PATH --formulas PATH --pages TAR [--version V] [--authorized-keys FILE] [--zfs] [--dev]
 #                       [--keys DIR]
 #   image/build.sh --check-keys [--dev] [--keys DIR]
 #
 #   --torngatd PATH         torngatd binary built for Debian 13 (cargo build --release -p torngatd)
 #   --formulas PATH         the formula program (formulas/README.md); refused without it: a controller that
 #                           cannot check customers' formulas refuses what their limits are about
+#   --pages TAR             the pages of the web interface (scripts/release/build-pages.sh); a --dev build goes
+#                           on without them, and its web program stays inactive
 #   --version V             image and extension version, a release version like 2026.1.0
 #                           (default: the workspace version). The release name is always the
 #                           workspace's (workspace.metadata.torngat.release-name).
@@ -62,6 +64,7 @@ dev=
 zfs=
 keys_file=
 formulas=
+pages=
 keys=$here/keys
 check_keys=
 die() { echo "build.sh: $*" >&2; exit 1; }
@@ -69,6 +72,7 @@ while [ $# -gt 0 ]; do
   case $1 in
     --torngatd) bin=$2; shift 2 ;;
     --formulas) [ -n "${2:-}" ] || die "--formulas needs a path"; formulas=$2; shift 2 ;;
+    --pages) [ -n "${2:-}" ] || die "--pages needs a path"; pages=$2; shift 2 ;;
     --version) version=$2; shift 2 ;;
     --authorized-keys) keys_file=$2; shift 2 ;;
     --zfs) zfs=1; shift ;;
@@ -82,6 +86,7 @@ valid_version "$version" || die "the version must be a release version, year.rel
 valid_release_name "$release_name" || die "release-name in Cargo.toml is missing, defined twice or not valid (1 to 32 of letters, digits, '.', '_', '-', the first a letter or digit): '$release_name'"
 if [ -z "$check_keys" ]; then
   : "${bin:?--torngatd is required}" "${formulas:?--formulas is required (formulas/README.md)}"
+  [ -n "$pages$dev" ] || die "--pages is required: the pages of the web interface (scripts/release/build-pages.sh)"
   [ "$(id -u)" = 0 ] || die "run as root (mkosi needs it)"
   [ -z "$zfs" ] || [ "${SUDO_UID:-0}" != 0 ] || die "with --zfs, run with sudo from a normal user (who compiles ZFS)"
 fi
@@ -193,8 +198,8 @@ fi
 sums=$(sha256sum "$key" "$cert" "$pcr_key" "$pcr_cert")
 
 out=$here/out
-sysext=$("$here/sysext/build.sh" --torngatd "$bin" --formulas "$formulas" --version "$version" --key "$key" \
-  --cert "$cert" --out "$out")
+sysext=$("$here/sysext/build.sh" --torngatd "$bin" --formulas "$formulas" --pages "$pages" \
+  --version "$version" --key "$key" --cert "$cert" --out "$out")
 
 extra=$(mktemp -d)
 mkdir "$extra.initrd" "$extra.zfs" "$extra.sign"

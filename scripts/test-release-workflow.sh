@@ -66,16 +66,17 @@ steps = {j: jobs[j].get("steps", []) for j in jobs}
 check(w.get("permissions") == {}, "top-level permissions: {}")
 check(set(on) == {"push", "pull_request"}, "triggers: push and pull_request only")
 check(on.get("push") == {"tags": ["v*"]}, "push: tags v* only, no branch")
-check(on.get("pull_request") == {"paths": [".github/workflows/release.yml", "image/**", "scripts/release/**"]},
-      "pull_request: only for the workflow, image/ and scripts/release/")
+check(on.get("pull_request") == {"paths": [".github/workflows/release.yml", "image/**", "scripts/release/**", "web/**"]},
+      "pull_request: only for the workflow, image/, scripts/release/ and web/")
 check("pull_request_target" not in raw and "workflow_run" not in raw, "no pull_request_target or workflow_run")
-check(set(jobs) == {"preflight", "binaries", "formulas", "image", "image-dry-run", "publish"},
-      "jobs: preflight, binaries, formulas, image, image-dry-run, publish")
+check(set(jobs) == {"preflight", "binaries", "formulas", "pages", "image", "image-dry-run", "publish"},
+      "jobs: preflight, binaries, formulas, pages, image, image-dry-run, publish")
 
 perms = {
     "preflight": {"contents": "read"},
     "binaries": {"contents": "read"},
     "formulas": {"contents": "read"},
+    "pages": {"contents": "read"},
     "image": {"contents": "read", "actions": "read"},
     "image-dry-run": {"contents": "read", "actions": "read"},
     "publish": {"contents": "write", "actions": "read", "id-token": "write", "attestations": "write"},
@@ -110,20 +111,25 @@ check(not pinned_here(only_job, only_use.split("@")[0] + "@" + OTHER_SHA), "pin 
 check(not pinned_here("binaries", "example/action@" + OTHER_SHA), "pin rule: an action at a SHA no other workflow uses is refused")
 # setup-go keeps a cache unless it is told not to: so the one line that turns a cache off, `cache: false`
 # to the letter, is the only one accepted, and setup-go must have it. Go's tools are in one job only.
-check(not any("cache" in str(k).lower() and not (k == "cache" and v is False) for _, k, v in walk(w)),
-      "no cache settings anywhere but cache: false (keys named *cache*)")
-check(not re.search(r"actions/cache|\bcache\s*:", re.sub(r"(?m)^ +cache: false$", "", raw), re.I),
+# The same for setup-node and its `package-manager-cache: false`.
+check(not any("cache" in str(k).lower() and not (k in ("cache", "package-manager-cache") and v is False) for _, k, v in walk(w)),
+      "no cache settings anywhere but cache: false and package-manager-cache: false (keys named *cache*)")
+check(not re.search(r"actions/cache|\bcache\s*:", re.sub(r"(?m)^ +(package-manager-)?cache: false$", "", raw), re.I),
       "no actions/cache and no cache: input but the line cache: false anywhere in the text (docs/RELEASING.md: no cache is used)")
 setup_go = [(j, s) for j in steps for s in steps[j] if "setup-go" in str(s.get("uses", "")).lower()]
 check(setup_go and all((s.get("with") or {}).get("cache") is False for _, s in setup_go), "setup-go: always with cache: false")
 check([j for j, _ in setup_go] == ["formulas"], "setup-go: once, in the job formulas")
+setup_node = [(j, s) for j in steps for s in steps[j] if "setup-node" in str(s.get("uses", "")).lower()]
+check(setup_node and all((s.get("with") or {}).get("package-manager-cache") is False for _, s in setup_node),
+      "setup-node: always with package-manager-cache: false")
+check([j for j, _ in setup_node] == ["pages"], "setup-node: once, in the job pages")
 check(not any(k == "continue-on-error" for _, k, _ in walk(w)), "no continue-on-error")
 
 # Expressions: every ${{ }} is one of these, and every if is one of the two triggers. GitHub's
 # expressions ignore case, so the word checks below do too.
 EXPRESSIONS = {
     "steps.preflight.outputs.container", "needs.preflight.outputs.container",
-    "steps.build.outputs.files", "needs.binaries.outputs.files", "needs.formulas.outputs.files", "needs.image.outputs.files",
+    "steps.build.outputs.files", "needs.binaries.outputs.files", "needs.formulas.outputs.files", "needs.pages.outputs.files", "needs.image.outputs.files",
     "github.token", "github.repository", "github.ref",
     "secrets.RELEASE_SIGNING_KEY", "secrets.RELEASE_PCR_KEY",
 }
@@ -147,7 +153,7 @@ check(lines == [f"{k}: {v}" for k, v in SECRETS.items()] and len(re.findall(r"(?
       "the word secrets only in the two env entries of the signing step")
 image = jobs.get("image", {})
 signing = [s for s in steps.get("image", []) if s.get("env") == SECRETS]
-BUILD_IMAGE = "scripts/release/build-image.sh --torngatd dist/binaries/torngatd --formulas dist/formulas/torngat-formulas --out dist/image"
+BUILD_IMAGE = "scripts/release/build-image.sh --torngatd dist/binaries/torngatd --formulas dist/formulas/torngat-formulas --pages dist/pages/torngat-pages.tar --out dist/image"
 check(len(signing) == 1 and signing[0].get("run") == BUILD_IMAGE,
       "image: one step has the two release keys as its whole env, and runs build-image.sh as a release build")
 check(image.get("environment") == "release", "image: environment release")
@@ -160,7 +166,7 @@ check(dry.get("if") == PR, f"image-dry-run: only on a pull request ({PR})")
 check(any(s.get("run") == BUILD_IMAGE + " --dev" for s in steps.get("image-dry-run", [])),
       "image-dry-run: build-image.sh --dev (throwaway keys)")
 check(jobs.get("publish", {}).get("if") == TAG, "publish: only on a tag push")
-for j in ("preflight", "binaries", "formulas"):
+for j in ("preflight", "binaries", "formulas", "pages"):
     check("if" not in jobs.get(j, {}), f"{j}: runs for both triggers")
 
 # Scripts get nothing interpolated: values come in through env.
@@ -197,6 +203,7 @@ for j in jobs:
         check("preflight" in closure(j), f"{j}: needs preflight")
 check({"binaries", "image"} <= closure("publish"), "publish: needs binaries and image")
 check(all({"binaries", "formulas"} <= closure(j) for j in ("image", "image-dry-run")), "image jobs: need binaries and formulas")
+check(all("pages" in closure(j) for j in ("image", "image-dry-run")), "image jobs: need pages")
 co = [s for s in steps.get("preflight", []) if str(s.get("uses", "")).startswith("actions/checkout@")]
 check(co and (co[0].get("with") or {}).get("fetch-depth") == 0, "preflight: full clone (fetch-depth 0, for origin/main)")
 check(any(s.get("run") == "scripts/release/check.sh" for s in steps.get("preflight", [])),
@@ -224,6 +231,7 @@ UPLOAD = "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
 TOOLCHAIN = "dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31"
 ATTEST = "actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6"
 SETUP_GO = "actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5"
+SETUP_NODE = "actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce"
 # The files publish.sh attaches (not the host image while ATTACH_HOST_IMAGE is no), one per line.
 SUBJECTS = "dist/binaries/torngat_*_x86_64-linux-musl\ndist/image/torngat-platform_*.raw\ndist/SHA256SUMS\n"
 IMAGE_TOOLS = ("scripts/release/debian-setup.sh ca-certificates gh mkosi systemd-ukify systemd-repart erofs-utils "
@@ -255,7 +263,8 @@ for j in steps:
         got = re.findall(r"gh run download .* --name (\S+)", s.get("run", ""))
         if got:
             check(steps[j][i + 1:i + 2] == [take(*got)], f"{j}: the step after the download checks each artifact against its own job's output")
-IMAGE_STEPS = [checkout(), {"run": IMAGE_TOOLS}, {"env": TOKEN, "run": download("binaries", "formulas") + "\n"}, take("binaries", "formulas")]
+IMAGE_STEPS = [checkout(), {"run": IMAGE_TOOLS}, {"env": TOKEN, "run": download("binaries", "formulas", "pages") + "\n"},
+               take("binaries", "formulas", "pages")]
 EXPECTED_STEPS = {
     "preflight": [checkout(**{"fetch-depth": 0}), {"id": "preflight", "run": "scripts/release/check.sh"}],
     "binaries": [
@@ -270,6 +279,12 @@ EXPECTED_STEPS = {
         {"uses": SETUP_GO, "with": {"go-version-file": "formulas/go.mod", "cache": False}},
         {"id": "build", "run": "scripts/release/build-formulas.sh dist/formulas"},
         upload("formulas"),
+    ],
+    "pages": [
+        checkout(),
+        {"uses": SETUP_NODE, "with": {"node-version-file": "web/.nvmrc", "package-manager-cache": False}},
+        {"id": "build", "run": "scripts/release/build-pages.sh dist/pages"},
+        upload("pages"),
     ],
     "image": IMAGE_STEPS + [
         {"name": "Build and sign with the release keys", "id": "build",
@@ -287,14 +302,16 @@ EXPECTED_STEPS = {
     ],
 }
 # needs, explicitly: image does not rely on binaries needing preflight.
-EXPECTED_NEEDS = {"preflight": [], "binaries": ["preflight"], "formulas": ["preflight"],
-                  "image": ["preflight", "binaries", "formulas"], "image-dry-run": ["preflight", "binaries", "formulas"],
+EXPECTED_NEEDS = {"preflight": [], "binaries": ["preflight"], "formulas": ["preflight"], "pages": ["preflight"],
+                  "image": ["preflight", "binaries", "formulas", "pages"],
+                  "image-dry-run": ["preflight", "binaries", "formulas", "pages"],
                   "publish": ["preflight", "binaries", "image"]}
 JOB_KEYS = {"runs-on", "timeout-minutes", "permissions", "steps"}
 EXPECTED_JOB_KEYS = {
     "preflight": JOB_KEYS | {"outputs"},
     "binaries": JOB_KEYS | {"needs", "container", "outputs"},
     "formulas": JOB_KEYS | {"needs", "outputs"},
+    "pages": JOB_KEYS | {"needs", "outputs"},
     "image": JOB_KEYS | {"needs", "if", "environment", "container", "outputs"},
     "image-dry-run": JOB_KEYS | {"needs", "if", "container"},
     "publish": JOB_KEYS | {"needs", "if", "concurrency"},
@@ -303,9 +320,9 @@ CONTAINER = "${{ needs.preflight.outputs.container }}"
 EXPECTED_CONTAINER = {"binaries": {"image": CONTAINER},
                       "image": {"image": CONTAINER, "options": "--privileged"},
                       "image-dry-run": {"image": CONTAINER, "options": "--privileged"}}
-for j in ("binaries", "formulas", "image"):
+for j in ("binaries", "formulas", "pages", "image"):
     check(jobs.get(j, {}).get("outputs") == {"files": "${{ steps.build.outputs.files }}"}, f"{j}: its output is the digests of its files, nothing else")
-EXPECTED_TIMEOUT = {"preflight": 10, "binaries": 60, "formulas": 15, "image": 120, "image-dry-run": 120, "publish": 30}
+EXPECTED_TIMEOUT = {"preflight": 10, "binaries": 60, "formulas": 15, "pages": 15, "image": 120, "image-dry-run": 120, "publish": 30}
 # One publish at a time per tag, never cancelled.
 check(jobs.get("publish", {}).get("concurrency") == {"group": "release-publish-${{ github.ref }}", "cancel-in-progress": False},
       "publish: concurrency group per tag ref, no cancel-in-progress")
@@ -326,10 +343,10 @@ for j in EXPECTED_STEPS:
 check(not any(k == "shell" and where[-1:] != ("run",) for where, k, _ in walk(w)), "no shell: on a step or job")
 runs = [s.get("run", "") for j in steps for s in steps[j]]
 dl = [l for r in runs for l in r.splitlines() if "gh run download" in l]
-check(dl and all(re.fullmatch(r'gh run download "\$GITHUB_RUN_ID" --repo "\$GITHUB_REPOSITORY" --name (binaries|formulas|image) --dir dist/\1', l) for l in dl),
+check(dl and all(re.fullmatch(r'gh run download "\$GITHUB_RUN_ID" --repo "\$GITHUB_REPOSITORY" --name (binaries|formulas|pages|image) --dir dist/\1', l) for l in dl),
       "gh run download only from this run (GITHUB_RUN_ID), into dist/")
 paths = {(s.get("with") or {}).get("path") for j in steps for s in steps[j] if str(s.get("uses", "")).startswith("actions/upload-artifact@")}
-check(paths == {"dist/binaries/", "dist/formulas/", "dist/image/"}, "uploads only dist/binaries/, dist/formulas/ and dist/image/")
+check(paths == {"dist/binaries/", "dist/formulas/", "dist/pages/", "dist/image/"}, "uploads only dist/binaries/, dist/formulas/, dist/pages/ and dist/image/")
 check(all((s.get("with") or {}).get("retention-days") == 1 for j in steps for s in steps[j]
           if str(s.get("uses", "")).startswith("actions/upload-artifact@")), "uploads kept 1 day (retention-days: 1)")
 # The attestation: one step, in publish only, after publish.sh, on exactly the attached files.
@@ -393,7 +410,7 @@ mutant 'a plain actions/cache step' 's|^      - uses: dtolnay/rust-toolchain@d91
 mutant 'an actions/cache/restore step' 's|^      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31.*|      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0|'
 mutant 'an actions/cache/save step' 's|^      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31.*|      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0|'
 mutant 'actions/cache named in a comment' 's|^      - run: scripts/release/build-image.sh .* --dev$|& # actions/cache|'
-keys='no cache settings anywhere but cache: false (keys named *cache*)'
+keys='no cache settings anywhere but cache: false and package-manager-cache: false (keys named *cache*)'
 text='no actions/cache and no cache: input but the line cache: false anywhere in the text (docs/RELEASING.md: no cache is used)'
 off='^          cache: false$'
 mutant 'setup-go with cache: true' "s|$off|          cache: true|" '' "$keys"
@@ -408,11 +425,22 @@ once='setup-go: once, in the job formulas'
 mutant "Go's tools in the binaries job" "0,/^      - id: build\$/s||$go_step\n&|" '' "$once"
 mutant "Go's tools in the image job" "s|^      - name: Build and sign with the release keys\$|$go_step\n&|" '' "$once"
 mutant 'the newest Go instead of the one in go.mod' 's|^          go-version-file: formulas/go.mod$|          go-version: stable|'
+mutant 'setup-node with a cache of pnpm' 's|^          package-manager-cache: false$|&\n          cache: pnpm|' '' "$keys"
+mutant 'setup-node without its cache setting' '/^          package-manager-cache: false$/d' '' 'setup-node: always with package-manager-cache: false'
+mutant 'setup-node with package-manager-cache: true' 's|^          package-manager-cache: false$|          package-manager-cache: true|' '' "$keys"
+node_step='      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce\n        with:\n          node-version-file: web/.nvmrc\n          package-manager-cache: false'
+mutant "Node's tools in the image job" "s|^      - name: Build and sign with the release keys\$|$node_step\n&|" '' 'setup-node: once, in the job pages'
+mutant 'environment release on the pages job' 's|^  pages:$|&\n    environment: release|'
+mutant 'a release key in the pages job' \
+  "$(with_env '        run: scripts/release/build-pages.sh dist/pages' 'X: ${{ secrets.RELEASE_PCR_KEY }}')"
+mutant 'pages removed from the needs of the image jobs' 's|^    needs: \[preflight, binaries, formulas, pages\]$|    needs: [preflight, binaries, formulas]|'
+mutant 'image without the check of pages' '/take-files.sh dist.pages/d' '' "image: the step after the download checks each artifact against its own job's output"
+mutant 'an image build without the pages' 's| --pages dist/pages/torngat-pages.tar||'
 mutant 'actions write on the formulas job' '/^  formulas:$/,/^    steps:$/s|^      contents: read$|&\n      actions: write|'
 mutant 'environment release on the formulas job' 's|^  formulas:$|&\n    environment: release|'
 mutant 'a release key in the formulas job' \
   "$(with_env '        run: scripts/release/build-formulas.sh dist/formulas' 'X: ${{ secrets.RELEASE_PCR_KEY }}')"
-mutant 'formulas removed from the needs of the image jobs' 's|^    needs: \[preflight, binaries, formulas\]$|    needs: [preflight, binaries]|'
+mutant 'formulas removed from the needs of the image jobs' 's|^    needs: \[preflight, binaries, formulas, pages\]$|    needs: [preflight, binaries, pages]|'
 for j in image image-dry-run publish; do
   taken="$j: the step after the download checks each artifact against its own job's output"
   in_job="/^  $j:\$/,/^      - .*\\(build-image\\|Build and sign\\|attest@\\)/"
@@ -442,7 +470,7 @@ mutant 'an extra step in publish that undrafts' \
 mutant 'gh run download from another run id' '0,/"\$GITHUB_RUN_ID"/s//123456789/'
 mutant 'a services container in image' 's|^    environment: release$|&\n    services:\n      helper:\n        image: busybox|'
 mutant 'uploading /dev/shm/' 's|^          path: dist/image/$|          path: /dev/shm/|'
-mutant 'preflight removed from image.needs' '0,/^    needs: \[preflight, binaries, formulas\]$/s//    needs: [binaries, formulas]/'
+mutant 'preflight removed from image.needs' '0,/^    needs: \[preflight, binaries, formulas, pages\]$/s//    needs: [binaries, formulas, pages]/'
 mutant 'volumes ["/:/host"] in image.container' 's|^      options: --privileged$|&\n      volumes: ["/:/host"]|'
 mutant 'env BASH_ENV in image.container' 's|^      options: --privileged$|&\n      env:\n        BASH_ENV: /tmp/x|'
 mutant 'credentials in image.container' 's|^      options: --privileged$|&\n      credentials:\n        username: x\n        password: y|'
@@ -720,18 +748,21 @@ img() {
   rm -rf "$t/dist" "$t/image/out"/*
   run "$want" "build-image: $label" "$part" env -u RELEASE_SIGNING_KEY -u RELEASE_PCR_KEY \
     PATH="$bin:$PATH" REAL_PATH="$PATH" STUB_LOG="$l" ATTACH_HOST_IMAGE=no GITHUB_OUTPUT="$l/output" "${e[@]}" \
-    "$t/scripts/release/build-image.sh" --torngatd /x/torngatd --formulas /x/torngat-formulas --out "$t/dist" "$@"
+    "$t/scripts/release/build-image.sh" --torngatd /x/torngatd --formulas /x/torngat-formulas --pages /x/torngat-pages.tar \
+    --out "$t/dist" "$@"
   # The output never has a key (checked for every case at the end).
   [[ $out != *"$sk"* && $out != *"$pk"* ]] || echo "$label" >>"$tmp/leaks"
 }
 ran() { [ -e "$l/args" ]; }
 removed() { [ -s "$l/keys" ] && [ ! -e "$(cat "$l/keys")" ]; }
 img pass 'release' '' RELEASE_SIGNING_KEY="$sk" RELEASE_PCR_KEY="$pk" --
-ok 'build-image: release: image/build.sh got only --torngatd, --formulas and --keys (no --dev, no --zfs)' \
+ok 'build-image: release: image/build.sh got only --torngatd, --formulas, --pages and --keys (no --dev, no --zfs)' \
   test "$(cat "$l/args")" = "--torngatd
 /x/torngatd
 --formulas
 /x/torngat-formulas
+--pages
+/x/torngat-pages.tar
 --keys
 $(cat "$l/keys")"
 ok 'build-image: release: the key directory is in memory (tmpfs)' test "$(cat "$l/fs")" = tmpfs
@@ -782,6 +813,9 @@ img fail 'unknown argument' 'unknown argument --zfs' -- --zfs
 img fail 'release without the formula program: refused' 'usage: build-image.sh --torngatd PATH --formulas PATH' \
   RELEASE_SIGNING_KEY="$sk" RELEASE_PCR_KEY="$pk" -- --formulas ''
 ok 'build-image: no formula program: image/build.sh not run' eval '! ran'
+img fail 'release without the pages: refused' 'usage: build-image.sh --torngatd PATH --formulas PATH --pages TAR' \
+  RELEASE_SIGNING_KEY="$sk" RELEASE_PCR_KEY="$pk" -- --pages ''
+ok 'build-image: no pages: image/build.sh not run' eval '! ran'
 ok 'build-image: no program started in any case gets a RELEASE_ variable' \
   test "$(cat "$tmp"/log*/children | grep -c ' RELEASE$')" = 0
 ok "build-image: no case's output holds a key" test ! -s "$tmp/leaks"
@@ -987,6 +1021,47 @@ ok 'formulas: one file, and its digest as the output' \
 fbuild fail 'another Go than go.mod names' 'this is go1.26.9, not the go1.26.8' "$tmp/static" go1.26.9
 fbuild fail 'dynamically linked program' 'not a static x86_64 Linux program' "$(command -v bash)"
 ok 'formulas: refused program: no digest given' test ! -e "$l/output"
+# build-pages.sh, with a corepack that "builds" what is in $STUB_DIST.
+mkdir -p "$t/web/node_modules/left" "$t/web/dist/left" "$tmp/stubs-pages" "$tmp/built"/{sign-in,application}/{.vite,assets}
+echo 24.19.0 >"$t/web/.nvmrc"
+for f in sites.json {sign-in,application}/{.vite/license.md,assets/a-AAAAAAAA.js} sign-in/sign-in.html application/index.html; do
+  echo "$f" >"$tmp/built/$f"
+done
+cat >"$tmp/stubs-pages/node" <<'STUB'
+#!/usr/bin/env bash
+echo "$STUB_NODE"
+STUB
+cat >"$tmp/stubs-pages/corepack" <<'STUB'
+#!/usr/bin/env bash
+echo "$*$(ls -d node_modules dist 2>/dev/null)" >>"$STUB_LOG/corepack"
+case $* in
+  'pnpm run build') cp -r "$STUB_DIST" dist ;;
+esac
+STUB
+chmod +x "$tmp/stubs-pages"/*
+pbuild() { # WANT LABEL MESSAGE-PART [NODE-VERSION]
+  n=$((n + 1)); l=$tmp/log$n; mkdir "$l"
+  rm -rf "$t/out"
+  run "$1" "pages: $2" "$3" env PATH="$tmp/stubs-pages:$PATH" STUB_LOG="$l" STUB_DIST="$tmp/built" STUB_NODE="${4:-v24.19.0}" \
+    GITHUB_OUTPUT="$l/output" "$t/scripts/release/build-pages.sh" "$t/out"
+}
+pbuild pass 'both sites' ''
+ok 'pages: the packages of the lock file, none left from before' \
+  test "$(cat "$l/corepack")" = "$(printf '%s\n' 'pnpm fetch' 'pnpm install --offline --frozen-lockfile' 'pnpm run build')"
+ok 'pages: one file, and its digest as the output' \
+  test "$(ls -A "$t/out") $(cat "$l/output")" = "torngat-pages.tar files=torngat-pages.tar=$(sum "$t/out/torngat-pages.tar")"
+ok 'pages: the files of both sites and their licences, nothing else' \
+  test "$(tar -tf "$t/out/torngat-pages.tar" | grep -v '/$' | xargs)" = \
+  'application/assets/a-AAAAAAAA.js application/index.html licences/application.md licences/sign-in.md sign-in/assets/a-AAAAAAAA.js sign-in/sign-in.html'
+first=$(cat "$l/output")
+touch -d '2001-02-03' "$tmp/built"/*/*.html
+chmod g+w "$tmp/built/sign-in/sign-in.html"
+pbuild pass 'the same files, another day and with other modes' ''
+ok 'pages: the same bytes' test "$(cat "$l/output")" = "$first"
+pbuild fail 'another Node than .nvmrc names' 'this is Node v24.18.0, not the v24.19.0' v24.18.0
+rm "$tmp/built/sign-in/.vite/license.md"
+pbuild fail 'a site without its licences' 'license.md'
+ok 'pages: refused: no digest given' test ! -e "$l/output"
 take() { # WANT LABEL MESSAGE-PART JOB LIST [VAR=VALUE]: take-files.sh on $t/dist/JOB
   run "$1" "take-files: $2" "$3" env ATTACH_HOST_IMAGE=no ${6:+"$6"} "$t/scripts/release/take-files.sh" "$t/dist/$4" "$5"
 }
@@ -1014,6 +1089,10 @@ put formulas "$tmp/arm" $f
 take fail 'a program for another processor' 'not a static x86_64 Linux program' formulas "$f=$(sum "$tmp/arm")"
 put formulas "$(command -v bash)" $f
 take fail 'a dynamically linked program' 'not a static x86_64 Linux program' formulas "$f=$(sum "$(command -v bash)")"
+pages=torngat-pages.tar
+put pages "$tmp/static" $pages
+take pass 'the pages that were built' '' pages "$pages=$digest"
+take fail 'other pages' 'is not what the job pages made' pages "$pages=$(sum "$tmp/arm")"
 cli=torngat_${version}_x86_64-linux-musl both="torngat_${version}_x86_64-linux-musl=$digest torngatd=$(sum "$tmp/arm")"
 put binaries "$tmp/static" "$cli" "$tmp/arm" torngatd
 take pass 'the binaries that were built' '' binaries "$both"
