@@ -249,7 +249,8 @@ impl IdentityProviderSpec {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DisableIdentityProvider {
-    /// The caller knows that they may lock themselves out. The server does not ask for it yet.
+    /// The caller knows that this is the provider that they signed in with, and that they and everyone
+    /// else of it are locked out. Without it a person is refused that, with `WOULD_LOCK_OUT`.
     #[serde(default)]
     pub acknowledge_lock_out: bool,
 }

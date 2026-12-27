@@ -704,9 +704,9 @@ pub(crate) async fn disable_identity_provider(
     b: OrEmpty<DisableIdentityProvider>,
 ) -> Result<Show<IdentityProviderView>, ApiError> {
     let org = name("organization", &org)?;
-    let p = to_disable(organization(&org, keys(&org)?), &provider, b)?;
+    let (p, set) = to_disable(organization(&org, keys(&org)?), &provider, b)?;
     let within = Within::organization(&authorized)?;
-    in_own_task(async move { set_disabled(&st, &by, within, p, None).await }).await
+    in_own_task(async move { set_disabled(&st, &by, within, p, set).await }).await
 }
 
 /// `POST /v1/orgs/{org}/identityProviders/{provider}:enable`.
@@ -719,24 +719,29 @@ pub(crate) async fn enable_identity_provider(
     b: Body<EnableIdentityProvider>,
 ) -> Result<Show<IdentityProviderView>, ApiError> {
     let org = name("organization", &org)?;
-    let (p, etag) = to_enable(organization(&org, keys(&org)?), &provider, b)?;
+    let (p, set) = to_enable(organization(&org, keys(&org)?), &provider, b)?;
     let within = Within::organization(&authorized)?;
-    in_own_task(async move { set_disabled(&st, &by, within, p, Some(etag)).await }).await
+    in_own_task(async move { set_disabled(&st, &by, within, p, set).await }).await
 }
 
-/// The provider `name` of `owner` that a `:disable` stops. An empty body is `{}`: a stop needs to say
-/// nothing.
+/// What a change of `disabled` asks for.
+pub(crate) enum Set {
+    /// `acknowledged`: also when it is the caller's own provider.
+    Disabled { acknowledged: bool },
+    /// Enabled, if the provider is still as this names it.
+    Enabled(Etag),
+}
+
+/// The provider `name` of `owner` that a `:disable` stops. An empty body is `{}`.
 pub(crate) fn to_disable(
     owner: Owner,
     name: &str,
     OrEmpty(b): OrEmpty<DisableIdentityProvider>,
-) -> Result<ProviderName, ApiError> {
-    // Not asked for yet (#557), also of who signed in through this very provider: an administrator's
-    // key enables it again (docs/admin/identity-providers.md).
+) -> Result<(ProviderName, Set), ApiError> {
     let DisableIdentityProvider {
-        acknowledge_lock_out: _,
+        acknowledge_lock_out: acknowledged,
     } = body(b)?;
-    owner.provider(name)
+    Ok((owner.provider(name)?, Set::Disabled { acknowledged }))
 }
 
 /// The provider `name` of `owner` that a `:enable` starts, and the etag to enable it at.
@@ -744,43 +749,51 @@ pub(crate) fn to_enable(
     owner: Owner,
     name: &str,
     b: Body<EnableIdentityProvider>,
-) -> Result<(ProviderName, Etag), ApiError> {
+) -> Result<(ProviderName, Set), ApiError> {
     let etag = body(b)?.etag.ok_or_else(|| {
         ApiError::FailedPrecondition(format!(
             "{owner}/identityProviders/{name}{ENABLE} needs the metadata.etag that the provider was \
              read with"
         ))
     })?;
-    Ok((owner.provider(name)?, etag))
+    Ok((owner.provider(name)?, Set::Enabled(etag)))
 }
 
-/// Changes `disabled` of the provider `p` and nothing else: enabled if it is still as `start` names
-/// it, else disabled, whatever it is by now. Beside its owner's state key, nothing but its own
-/// record is read, and no other field of it is checked for a stop, beyond what makes the record
-/// readable ([`whole_record`]). A stop always writes, also on a provider that is disabled already: the
+/// Changes `disabled` of the provider `p` as `set` says, and nothing else. It is disabled whatever it is
+/// by now, but by who signed in with it only once they acknowledged that (#557). Beside its owner's
+/// state key, nothing but its own record is read, and no other field of it is checked for a stop,
+/// beyond what makes the record readable ([`whole_record`]). A stop always writes, also on a provider that is disabled already: the
 /// new version refuses an enable whose etag was read before it.
 pub(crate) async fn set_disabled(
     st: &AppState,
     by: &Principal,
     within: Within,
     p: ProviderName,
-    start: Option<Etag>,
+    set: Set,
 ) -> Result<Show<IdentityProviderView>, ApiError> {
     let at = p.at()?;
     // Each change of a provider moves its owner's state key too: a try that meets one is decided
     // again by the write itself, and only its own record is read again here.
-    let (disabled, change) = match start {
-        None => (true, "changed, disabled"),
-        Some(_) => (false, "changed, enabled"),
+    let (disabled, acknowledged, etag_sent, change) = match &set {
+        Set::Disabled { acknowledged } => (true, *acknowledged, None, "changed, disabled"),
+        // It locks nobody out.
+        Set::Enabled(etag) => (false, true, Some(etag), "changed, enabled"),
     };
     for failed in 0..CAS_RETRIES {
         if failed > 0 {
             retry_wait(failed).await;
         }
         let cur = at.find(st).await?;
-        check_etag(st.cluster, start.as_ref(), &cur)?;
+        check_etag(st.cluster, etag_sent, &cur)?;
         let revision = cur.revision;
         let mut new = record(st, &p, cur)?;
+        if !acknowledged && signed_in_with(by, &new) {
+            return Err(ApiError::WouldLockOut(format!(
+                "you signed in with {}: disabling it locks you out, and everyone else of it. To do \
+                 it all the same, send acknowledge_lock_out (disable --acknowledge-lock-out)",
+                at.path
+            )));
+        }
         if new.spec.disabled != disabled {
             let old = new.clone();
             new.spec.disabled = disabled;
@@ -804,6 +817,11 @@ pub(crate) async fn set_disabled(
         }
     }
     Err(ApiError::Aborted(format!("{} changed: try again", at.path)))
+}
+
+/// Whether `by` is a person of the provider `p`: by its uid, as another can have its name.
+fn signed_in_with(by: &Principal, p: &IdentityProvider) -> bool {
+    matches!(by, Principal::User(person) if person.provider_uid == p.metadata.uid)
 }
 
 pub async fn delete_identity_provider(
@@ -1105,6 +1123,59 @@ mod race_tests {
                 );
                 assert!(as_wanted, "{call} {change:?}: {done:?}");
                 assert_eq!(stored().await != before, done.is_ok(), "{call} {change:?}");
+            }
+        }
+        store.shutdown().await.unwrap();
+    }
+
+    /// #557: who stops a provider without the acknowledgement: refused to a person of it, an operator
+    /// for one of the platform's; not to a person of another provider of its name, to a service
+    /// account, whatever its uid, or to an administrator's key.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_a_person_of_the_provider_is_asked() {
+        use crate::testing::{self, operator, person, service_account};
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = testing::open_store(dir.path()).await;
+        testing::write_project(&store, "acme", "web").await;
+        let of_platform = crate::platform::identity_providers::keys().unwrap();
+        let of_platform = Owner::new(Scope::Platform, of_platform).provider("idp");
+        for (side, p) in [
+            (crate::routes::Side::Tenant, idp("acme")),
+            (crate::routes::Side::Platform, of_platform.unwrap()),
+        ] {
+            let st = testing::state_of(side, &store, dir.path());
+            let on_platform = p.owner.scope == Scope::Platform;
+            let let_in = async || crate::auth::proof::let_in(&st, &Scope::Platform).await;
+            let within = async || match on_platform {
+                false => within(&st, &p.owner.scope).await,
+                true => Within::Platform {
+                    by: let_in().await.unwrap(),
+                    stops: true,
+                },
+            };
+            let key = testing::principal();
+            let spec = json!({"spec": {"issuer": "https://idp.example", "audiences": ["torngat"]}});
+            let spec = serde_json::from_value(spec).unwrap();
+            let made = create_in(&st, &key, within().await, p.clone(), spec).await;
+            let uid = made.unwrap().0.metadata.uid.as_u128();
+            let person = if on_platform { operator } else { person };
+            let stop = async |by: &Principal, acknowledged: bool| {
+                let set = Set::Disabled { acknowledged };
+                set_disabled(&st, by, within().await, p.clone(), set).await
+            };
+            let refused = stop(&person(uid, "ann"), false).await;
+            assert!(
+                matches!(refused, Err(ApiError::WouldLockOut(_))),
+                "{refused:?}"
+            );
+            for (by, acknowledged) in [
+                (person(uid, "ann"), true),
+                (person(uid + 1, "ann"), false),
+                (service_account(uid), false),
+                (key, false),
+            ] {
+                let done = stop(&by, acknowledged).await.unwrap();
+                assert!(done.0.spec.disabled, "{by:?}");
             }
         }
         store.shutdown().await.unwrap();
