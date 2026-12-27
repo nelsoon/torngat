@@ -14,6 +14,15 @@ use crate::whoami::WhoAmI;
 pub const SESSION_ENDED: &str = "SESSION_ENDED";
 /// The reason in a `429`: the organization has as many sessions as it can.
 pub const ORGANIZATION_SESSIONS_FULL: &str = "ORGANIZATION_SESSIONS_FULL";
+/// The reason in a `429` to the web interface: the person has as many sessions as they can, none of
+/// them of a browser. A sign-in in a browser ends no other kind of session.
+pub const PERSON_SESSIONS_FULL: &str = "PERSON_SESSIONS_FULL";
+
+/// The `client` of the web interface. Its session is in a cookie, and works nowhere else.
+pub const WEB_CLIENT: &str = "web";
+/// What the `nonce` of the web interface's sign-ins begins with: a provider's token with such a one
+/// makes a session of the web interface and no other, and one without it makes none.
+pub const WEB_NONCE_PREFIX: &str = "torngatw1.";
 
 /// Body of `POST /v1/orgs/{org}/sessions`, by its `grant`: what the session is asked with. A grant
 /// or a field that is not known is refused.
@@ -24,12 +33,15 @@ pub enum CreateSessionRequest {
     /// The token of an identity provider of the organization, sent as the request's bearer and
     /// never in the body.
     ProviderToken {
-        /// The program that asks, for people to tell their sessions apart: `cli`.
+        /// The program that asks, for people to tell their sessions apart: `cli`. `web` is the web
+        /// interface's alone, whose session is answered in a cookie.
         client: Name,
     },
 }
 
-/// A session as the API shows it. It never lasts longer than the token it was made from.
+/// A session as the API shows it. It never lasts longer than the token it was made from; one of the
+/// web interface lasts as long as its organization says (`web_session_seconds`), and at most a day from
+/// that token's issue.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SessionInfo {
@@ -52,8 +64,10 @@ pub struct SessionInfo {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CreateSessionResponse {
     /// The full token text, the bearer of every other request. A plain text, which is not erased
-    /// when dropped: who makes or keeps it moves it to a type that is.
-    pub token: String,
+    /// when dropped: who makes or keeps it moves it to a type that is. Left out for the web interface,
+    /// which has it in the answer's cookie alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
     pub session: SessionInfo,
     pub who: WhoAmI,
 }
@@ -96,7 +110,7 @@ mod tests {
     fn the_session_answer_known_answer_and_its_debug_without_the_token() {
         let name = |s| Name::new(s).unwrap();
         let answer = CreateSessionResponse {
-            token: "the-secret-text".into(),
+            token: Some("the-secret-text".into()),
             session: SessionInfo {
                 id: "05".repeat(16),
                 create_time: OffsetDateTime::UNIX_EPOCH,
@@ -120,5 +134,16 @@ mod tests {
         assert!(!shown.contains("secret-text") && !shown.contains("laptop"));
         let reasons = [SESSION_ENDED, ORGANIZATION_SESSIONS_FULL];
         assert_eq!(reasons, ["SESSION_ENDED", "ORGANIZATION_SESSIONS_FULL"]);
+        assert_eq!(PERSON_SESSIONS_FULL, "PERSON_SESSIONS_FULL");
+        // The web interface's has no token, and no word of one.
+        let web = CreateSessionResponse {
+            token: None,
+            ..answer
+        };
+        let known = known.replacen(r#""token":"the-secret-text","#, "", 1);
+        assert_eq!(serde_json::to_string(&web).unwrap(), known);
+        let read: CreateSessionResponse = serde_json::from_str(&known).unwrap();
+        assert_eq!(read, web);
+        assert_eq!((WEB_CLIENT, WEB_NONCE_PREFIX), ("web", "torngatw1."));
     }
 }

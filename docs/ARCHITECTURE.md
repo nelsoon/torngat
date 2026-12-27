@@ -812,7 +812,10 @@ Only the API writes a type's record; the controller's passes read it, whether it
      `auth/account.rs` makes one of the key that the connection proved, when it is no administrator's,
      by its record in the organization in the path. Only a gate that was given the keys to check a
      token with does any of this (`customers_router`): that of the customers' program's listener on the network
-     (`serve_customers_until`). What one address can make it
+     (`serve_customers_until`). Where that program has a web interface (`SignIns::web`,
+     `crates/apiserver/src/web.rs`: the origins of its pages), a session also comes in a cookie, one name for each
+     organization, looked at last and only with the application's own `Origin`; a layer outside the gate answers a
+     browser's preflight and lets those pages read the answers. What one address can make it
      read for these credentials is bounded by two rules (`auth/bounds.rs`): a share of the places of such reads,
      past which it is told to come again (`503`), and a key that nobody recorded counts against the address
      once in a minute, and is held back alone after 120 refusals in it (`429`). A controller that does not lead looks at no session: `503`.
@@ -995,7 +998,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   record needs no condition: its writers put the organization's state key, which is read first.
 
   A **session** (#558) is what a person who signed in sends in place of their
-  provider's token, which they exchange for it once; it ends when that token would have. The gate
+  provider's token, which they exchange for it once; it ends when that token would have, or, of the web interface
+  (`client: web`), after the organization's `web_session_seconds`. The gate
   takes a provider's token at the exchange alone, and a session everywhere else
   (`crates/apiserver/src/auth/session.rs`): it reads the session's record with its organization's
   state, 64 such reads at once and 8 for one address, and compares the secret before anything is read for a decision. The
@@ -1011,7 +1015,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   answered, at `POST /v1/orgs/{org}/sessions`. That route is the exchange (`crates/apiserver/src/auth/exchange.rs`):
   the gate checks the provider's token as any person's, and the handler reads, in one view, the organization's state, the
   provider's record, the count and the person's sessions, and writes the session and the count on the condition that the
-  first three are as read, or tries again, five times. A person's ninth session ends their oldest. Sessions that ended
+  first three are as read, or tries again, five times. A person's ninth session ends their oldest, and one of the
+  web interface the oldest of that kind. Sessions that ended
   are removed by later exchanges, with no work in the background. A count that is missing or damaged is made from the
   sessions, a page at a time, while nobody can add or remove one. A restore brings back neither sessions nor counts, and a
   recovery deletes them (`drop_sessions` in `crates/torngatd/src/recover.rs`).

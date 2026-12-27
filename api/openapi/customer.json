@@ -855,7 +855,7 @@
             "properties": {
               "client": {
                 "$ref": "#/components/schemas/Name",
-                "description": "The program that asks, for people to tell their sessions apart: `cli`."
+                "description": "The program that asks, for people to tell their sessions apart: `cli`. `web` is the web interface's alone, whose session is answered in a cookie."
               },
               "grant": {
                 "const": "provider_token",
@@ -877,15 +877,17 @@
             "$ref": "#/components/schemas/SessionInfo"
           },
           "token": {
-            "description": "The full token text, the bearer of every other request. A plain text, which is not erased when dropped: who makes or keeps it moves it to a type that is.",
-            "type": "string"
+            "description": "The full token text, the bearer of every other request. A plain text, which is not erased when dropped: who makes or keeps it moves it to a type that is. Left out for the web interface, which has it in the answer's cookie alone.",
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "who": {
             "$ref": "#/components/schemas/WhoAmI"
           }
         },
         "required": [
-          "token",
           "session",
           "who"
         ],
@@ -3571,6 +3573,16 @@
           "display_name": {
             "description": "For people: may be empty, may change, is not unique and proves nothing.",
             "type": "string"
+          },
+          "web_session_seconds": {
+            "description": "How long a session of the web interface lasts from its sign-in, in seconds: 900 (15 minutes) to 86400 (24 hours), 3600 (1 hour) when there is none. It never lasts longer than a day from the issue of the provider's token. A change is for the sessions made after it.",
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "required": [
@@ -3589,6 +3601,16 @@
           "display_name": {
             "description": "For people: may be empty, may change, is not unique and proves nothing.",
             "type": "string"
+          },
+          "web_session_seconds": {
+            "description": "How long a session of the web interface lasts from its sign-in, in seconds: 900 (15 minutes) to 86400 (24 hours), 3600 (1 hour) when there is none. It never lasts longer than a day from the issue of the provider's token. A change is for the sessions made after it.",
+            "format": "uint32",
+            "maximum": 4294967295,
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           }
         },
         "type": "object"
@@ -4492,7 +4514,7 @@
         "type": "object"
       },
       "SessionInfo": {
-        "description": "A session as the API shows it. It never lasts longer than the token it was made from.",
+        "description": "A session as the API shows it. It never lasts longer than the token it was made from; one of the web interface lasts as long as its organization says (`web_session_seconds`), and at most a day from that token's issue.",
         "properties": {
           "client": {
             "$ref": "#/components/schemas/Name"

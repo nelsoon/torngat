@@ -16,7 +16,8 @@ Every request says who makes it, in one of two ways, and the command-line client
   from a file that holds the certificate and the private key (with curl, `--cert key.pem`). The private key itself is
   never sent;
 - **with a person's session**, in an `Authorization: Bearer` header, on a connection that proves no key: the header is not
-  read beside one. The session's token is as good as a password until the session ends.
+  read beside one. The session's token is as good as a password until the session ends. The web interface keeps its
+  session in a cookie that no page can read; a program cannot use that one.
 
 Any other caller is refused with `401 UNAUTHENTICATED`, which always means that nothing was done. A session or a service
 account's key works in its own organization alone. `torngat version` shows which version the server runs.

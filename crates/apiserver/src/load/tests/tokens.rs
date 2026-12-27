@@ -10,6 +10,7 @@ mod bounds;
 mod console;
 mod exchange;
 mod session;
+mod web;
 
 use super::custom::{READS as ROLE_READS, give_own};
 use super::custom_routes::{NEW_OPS, OPS, OPS_KEY, ROLES};

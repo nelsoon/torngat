@@ -155,11 +155,16 @@ pub struct SignIn<'a> {
     pub token_iat: OffsetDateTime,
     /// The `metadata.generation` of the provider's record.
     pub provider_generation: u64,
+    /// How long the session lasts, where that is the platform's to say. `None`: as long as what they
+    /// signed in with.
+    pub lasts: Option<Duration>,
 }
 
 impl StoredSession {
-    /// A new session of a person at whose provider vouched for them, and its token. It ends when what they
-    /// signed in with does ([`Person::until`]), and nothing moves that end.
+    /// A new session of a person whose provider vouched for them, and its token. It ends when what they
+    /// signed in with does ([`Person::until`]), or after [`SignIn::lasts`] and at most
+    /// [`MAX_SESSION_LIFE`] from the token's issue; nothing moves that end. None is made for who
+    /// signed in with what has ended.
     pub fn make(
         from: &SignIn<'_>,
         client: Name,
@@ -169,6 +174,10 @@ impl StoredSession {
         if now >= person.until {
             return Err(NewSessionError::Ended);
         }
+        let expire_time = from.lasts.map_or(person.until, |lasts| {
+            let latest = from.token_iat.saturating_add(MAX_SESSION_LIFE);
+            now.saturating_add(lasts).min(latest)
+        });
         let holder = Holder::person(person.provider_uid, person.subject.as_str());
         let token = SessionToken::generate(holder)?;
         let (at, owner) = match &person.owner {
@@ -197,7 +206,7 @@ impl StoredSession {
                 groups_are_names: person.groups_are_names,
             }),
             create_time: now,
-            expire_time: person.until,
+            expire_time,
             client,
             bound_key: Value::Null,
             ceiling: "none".into(),

@@ -227,6 +227,13 @@ impl Signed<'_> {
         self.claims.text("nonce") == Some(nonce)
     }
 
+    /// Whether its `nonce` begins with `prefix`: which program's sign-in it is of, as that program marks
+    /// its own.
+    pub fn has_nonce_of(&self, prefix: &str) -> bool {
+        let nonce = self.claims.text("nonce");
+        nonce.is_some_and(|nonce| nonce.starts_with(prefix))
+    }
+
     /// What the provider calls the person, to be shown to them beside the subject. Many providers let
     /// people choose it, so it decides nothing.
     pub fn shown_name(&self) -> Option<&str> {

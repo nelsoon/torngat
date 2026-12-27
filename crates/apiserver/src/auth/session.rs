@@ -11,31 +11,37 @@
 //! found by the decision, whose read has the provider's record too ([`still_vouched`]).
 
 use axum::extract::Extension;
+use axum::http::header::SET_COOKIE;
+use sha2::{Digest, Sha256};
 use torngat_api::Name;
-use torngat_api::session::SessionInfo;
+use torngat_api::session::{SessionInfo, WEB_CLIENT};
 use torngat_api::view::Empty;
 use torngat_iam::{Owner, StoredSession, session_path};
 use torngat_pki::SessionToken;
 use torngat_store::{Key, ReadSet, Versioned};
 
-use super::bounds::ReadPlace;
+use super::bounds::{Kept, ReadPlace, UnknownKey};
 use super::exchange::{Stored, TRIES, organization, session_info};
 use super::*;
-use crate::answer::Show;
+use crate::answer::{Answer, Answered, Show};
 use crate::crud::retry_wait;
 use crate::handlers::{now, store_key};
 use crate::load::{LOAD_WITHIN, Loaded};
+use crate::shape::Form;
 use crate::tenancy::{read_state, state_key};
 use crate::tokens::SignIn;
+use crate::web::no_cookie;
 
 /// Reads of sessions at once in one program: past them, `503` to come again. Chosen, not measured.
 pub const READS: usize = 64;
 
-/// The bearer of a request, and the organization in its path.
+/// The bearer of a request or the session's cookie, and the organization in its path.
 #[derive(Debug, Clone)]
 pub(super) struct Sent {
     /// `None`: it is no session, so nobody's.
     token: Option<Arc<SessionToken>>,
+    /// Whether it came in a cookie.
+    cookie: bool,
     org: Name,
     by: SignIn,
 }
@@ -84,13 +90,28 @@ pub(super) async fn read(
 }
 
 impl Sent {
-    pub(super) fn new(token: Option<SessionToken>, org: Name, by: SignIn) -> Self {
+    pub(super) fn new(token: Option<SessionToken>, cookie: bool, org: Name, by: SignIn) -> Self {
         let token = token.map(Arc::new);
-        Self { token, org, by }
+        Self {
+            token,
+            cookie,
+            org,
+            by,
+        }
+    }
+
+    /// Of a cookie, it, as it is remembered when there is no such session. A bearer is a guess each time.
+    pub(super) fn unknown(&self) -> Option<UnknownKey> {
+        let token = self.token.as_ref().filter(|_| self.cookie)?;
+        Some(UnknownKey {
+            key: Kept::Cookie(Sha256::digest(token.encode().as_bytes()).into()),
+            org: self.org.clone(),
+        })
     }
 
     /// Whose session it is, as the store has it now. `401` without a reason unless its secret held;
-    /// `503` while that cannot be told.
+    /// `503` while that cannot be told. A session of the web interface is one in its cookie alone, and
+    /// only such a one is: a text copied out of a browser is no bearer.
     pub(super) async fn check(&self, state: &AppState) -> Result<Caller, ApiError> {
         let token = self.token.as_ref().ok_or(ApiError::Unauthenticated)?;
         let (keyspace, path) = session_path(&self.org, token.id());
@@ -112,7 +133,8 @@ impl Sent {
         });
         // The same work whether or not there is one.
         let proved = token.proves(stored.as_ref().map(StoredSession::secret_sha256));
-        let Some(stored) = stored.filter(|_| proved) else {
+        let stored = stored.filter(|s| proved && is_web(s) == self.cookie);
+        let Some(stored) = stored else {
             return Err(ApiError::Unauthenticated);
         };
         if stored.ended(now()) {
@@ -125,6 +147,7 @@ impl Sent {
             vouched: Some(Vouched {
                 issued: stored.token_iat(),
                 generation: stored.provider_generation(),
+                web: self.cookie,
             }),
             session: Some(Arc::new(Open {
                 id: token.id().id().to_owned(),
@@ -150,6 +173,11 @@ impl Sent {
             tracing::warn!(org = %self.org, error = %why, "a stored session lets nobody in");
         }
     }
+}
+
+/// Whether `session` is the web interface's.
+pub(super) fn is_web(session: &StoredSession) -> bool {
+    session.client().as_str() == WEB_CLIENT
 }
 
 /// Refuses who came by a provider that has other settings now than they signed in under: stopped,
@@ -227,9 +255,37 @@ pub(crate) async fn get_current(Extension(current): Extension<Current>) -> Show<
 }
 
 /// `DELETE /v1/orgs/{org}/sessions/current`: ends it. No request is let in with it from the commit
-/// on, and what was let in before writes nothing more.
+/// on, and what was let in before writes nothing more. A browser is told to forget its cookie, here
+/// alone: anywhere else, a late answer could take away the cookie of a newer sign-in.
 pub(crate) async fn end_current(
     Extension(current): Extension<Current>,
-) -> Result<Show<Empty>, ApiError> {
-    current.end().await.map(|()| Show(Empty {}))
+) -> Result<SignedOut, ApiError> {
+    let web = is_web(&current.open.stored);
+    let forget = web.then(|| no_cookie(&current.org)).transpose()?;
+    current.end().await.map(|()| SignedOut(forget))
+}
+
+/// Nothing, and what takes a browser's cookie away.
+#[derive(Debug)]
+pub(crate) struct SignedOut(Option<HeaderValue>);
+
+impl IntoResponse for SignedOut {
+    fn into_response(self) -> Response {
+        let mut answer = Show(Empty {}).into_response();
+        answer
+            .headers_mut()
+            .extend(self.0.map(|cookie| (SET_COOKIE, cookie)));
+        answer
+    }
+}
+
+impl Answered for SignedOut {
+    const ANSWER: Answer = Show::<Empty>::ANSWER;
+    const FORM: Form = Show::<Empty>::FORM;
+    #[cfg(feature = "describe")]
+    const SCHEMA: Option<crate::describe::Write> = Show::<Empty>::SCHEMA;
+
+    fn holds() -> &'static str {
+        Show::<Empty>::holds()
+    }
 }

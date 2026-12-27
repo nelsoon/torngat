@@ -791,9 +791,9 @@ impl Members {
 pub(crate) enum Serves {
     /// This side, to the holders of administrators' keys.
     AdministratorKeys(Side, Listener),
-    /// The customers' side on the network, to people and service accounts of organizations too; what
-    /// a person's provider signed is checked with these keys.
-    Customers(torngat_oidc::ProviderKeys),
+    /// The customers' side on the network, to people and service accounts of organizations too,
+    /// checked with these.
+    Customers(torngat_apiserver::SignIns),
 }
 
 /// One listener of a side of the API: each with handshakes and connections of its own, so that a

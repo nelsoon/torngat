@@ -29,7 +29,8 @@ use std::time::Duration;
 use tokio::task::JoinSet;
 use torngat_apiserver::places::Places;
 use torngat_apiserver::routes::Side;
-use torngat_apiserver::{AppState, Consoles, Customers, Listener};
+use torngat_apiserver::web::{Origin, WebInterface};
+use torngat_apiserver::{AppState, Consoles, Customers, Listener, SignIns};
 use torngat_controller::uploads::{UPLOADS_EVERY, run_for_projects};
 use torngat_controller::{CertSlot, Stop};
 use torngat_members::leader::{
@@ -69,6 +70,9 @@ pub(crate) struct Args {
     /// The customers' API's two listeners: on loopback and on the network.
     pub api: SocketAddr,
     pub api_tls: SocketAddr,
+    /// Where the web interface's pages are, both or none: of the application, and of the sign-in.
+    pub web_origin: Option<Origin>,
+    pub sign_in_origin: Option<Origin>,
     /// Child form (tests): it ends when its standard input closes, the agent that started it
     /// gone.
     pub with_parent: bool,
@@ -89,6 +93,17 @@ impl Args {
         }
         ProviderKeys::new()
     }
+
+    /// The web interface, if this installation has one.
+    fn web(&self) -> Res<Option<WebInterface>> {
+        match (&self.web_origin, &self.sign_in_origin) {
+            (Some(web), Some(sign_in)) => {
+                Ok(Some(WebInterface::new(web.clone(), sign_in.clone())?))
+            }
+            (None, None) => Ok(None),
+            _ => Err("give both --web-origin and --sign-in-origin, or none".into()),
+        }
+    }
 }
 
 /// Makes the process not dumpable, then refuses root, as the other programs do.
@@ -100,29 +115,30 @@ fn refuse_root() -> Res<()> {
 /// `torngatd tenant`.
 pub(crate) async fn tenant(a: Args) -> Res<()> {
     refuse_root()?;
+    let web = a.web()?;
     if a.with_parent {
         crate::program::exit_with_parent();
     }
     // Made by systemd (`StateDirectory=`, 0700) on a node; by itself in the child form.
     crate::private_dir(&a.data)?;
     let _running = crate::hold(&a.data, BUSY)?;
-    live(start(a), "the customers' program").await
+    live(start(a, web), "the customers' program").await
 }
 
 /// Waits for its controller program, then starts what that program's run is for.
-async fn start(a: Args) -> Res<Running> {
+async fn start(a: Args, web: Option<WebInterface>) -> Res<Running> {
     let reach = Reach::of(a.seam_dir.clone())?;
     let client = reach
         .connect(TENANT, Caller::Tenant, WAIT_SAID_EVERY)
         .await?;
-    let running = services(&a, client).await?;
+    let running = services(&a, web, client).await?;
     tracing::info!(api = %a.api, api_tls = %a.api_tls,
         "torngatd customers' program: connected, serving customers");
     Ok(running)
 }
 
 /// The customers' API on `client`'s store. An error is why it could not start.
-async fn services(a: &Args, client: Client) -> Res<Running> {
+async fn services(a: &Args, web: Option<WebInterface>, client: Client) -> Res<Running> {
     let test = a.seam_dir.as_deref();
     let ca_der = certs::leaf(client.ca_certificate_pem().as_bytes())?;
     let tls = a.data.join(TLS_DIR);
@@ -158,6 +174,7 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
     })?;
     let (stop, stopped) = Stop::new();
     let keys = a.provider_keys();
+    let keys = SignIns { keys, web };
     let api = api_listeners((a.api, a.api_tls), keys, &slot, &state, &stopped)?;
 
     let mut listeners = JoinSet::new();
@@ -212,7 +229,7 @@ async fn follow(client: Client, current: Current) -> String {
 /// them ends, `Ok` after `stop`, once the requests under way are answered or `STOP_GRACE` later.
 fn api_listeners(
     (loopback, network): (SocketAddr, SocketAddr),
-    keys: ProviderKeys,
+    keys: SignIns,
     slot: &Arc<CertSlot>,
     state: &AppState,
     stop: &Stop,

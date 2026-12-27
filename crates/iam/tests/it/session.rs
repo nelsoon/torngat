@@ -85,12 +85,17 @@ fn ann(groups: Groups) -> Person {
 type Made = Result<(SessionToken, StoredSession), NewSessionError>;
 
 fn make(person: &Person, now: OffsetDateTime) -> Made {
+    make_as(person, "cli", None, now)
+}
+
+fn make_as(person: &Person, client: &str, lasts: Option<Duration>, now: OffsetDateTime) -> Made {
     let from = SignIn {
         person,
         token_iat: at(0),
         provider_generation: 3,
+        lasts,
     };
-    StoredSession::make(&from, Name::new("cli").unwrap(), now)
+    StoredSession::make(&from, Name::new(client).unwrap(), now)
 }
 
 /// At-rest formats: vectors are only ever added.
@@ -165,6 +170,29 @@ fn a_session_ends_when_its_token_does() {
         long,
         NewSessionError::Damage(SessionDamage::BadTimes)
     ));
+}
+
+/// One that lasts as long as it was told to is the same record: it ends then, before its token or after
+/// it, and never later than a day from the token's issue. A token that has ended makes none.
+#[test]
+fn a_web_session_never_passes_a_day_from_its_token() {
+    let person = ann(Groups::Stated(vec!["dev".into()]));
+    let make = |lasts, now| make_as(&person, "web", Some(Duration::seconds(lasts)), now);
+    let (token, made) = make(8 * 3600, at(5)).unwrap();
+    let value = String::from_utf8(made.encode().unwrap().unwrap()).unwrap();
+    // A format: vectors are only ever added.
+    let known = with("23T11:00:00Z", "23T18:00:05Z").replace(r#""cli""#, r#""web""#);
+    assert_eq!(value.replace(&token.secret_sha256(), SECRET_SHA256), known);
+    assert_eq!(decode(&known).unwrap().expire_time(), at(8 * 3600 + 5));
+    assert_eq!(made.person().unwrap().until, at(8 * 3600 + 5));
+
+    let day = MAX_SESSION_LIFE.whole_seconds();
+    for (lasts, now, end) in [(900, 5, 905), (day, 0, day), (day, 3599, day)] {
+        let (_, session) = make(lasts, at(now)).unwrap();
+        assert_eq!(session.expire_time(), at(end), "{lasts} {now}");
+    }
+    let late = make(day, at(3600)).unwrap_err();
+    assert!(matches!(late, NewSessionError::Ended));
 }
 
 #[test]

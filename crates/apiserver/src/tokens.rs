@@ -23,6 +23,7 @@ use axum::http::{HeaderMap, header};
 use time::OffsetDateTime;
 use tokio::time::Instant;
 use torngat_api::identity::{IdentityProvider, SubjectClaim, TokenAlgorithm};
+use torngat_api::session::WEB_NONCE_PREFIX;
 use torngat_api::tenancy::State as Life;
 use torngat_api::whoami::WhoAmI;
 use torngat_api::{Name, Scope};
@@ -46,6 +47,7 @@ use crate::handlers::{last_segment, now};
 use crate::identity_providers::whole_record;
 use crate::load::{LOAD_WITHIN, Stamp, given_on};
 use crate::tenancy::{read_state, state_key};
+use crate::web::{SignIns, WebInterface};
 
 /// Reads of an organization's providers at once in one program, one for each organization. Apart from
 /// the places of the decisions' reads, which only somebody whose token held takes.
@@ -99,6 +101,7 @@ pub(crate) struct SignIn(Arc<Inner>, Option<Source>);
 #[derive(Debug)]
 struct Inner {
     keys: ProviderKeys,
+    web: Option<WebInterface>,
     /// By the organization's name.
     kept: Mutex<HashMap<Name, Arc<Slot>>>,
     reads: ReadPlaces,
@@ -178,6 +181,8 @@ pub(crate) struct Vouched {
     pub(crate) issued: OffsetDateTime,
     /// The `metadata.generation` of the provider's record.
     pub(crate) generation: u64,
+    /// Whether the sign-in was the web interface's.
+    pub(crate) web: bool,
 }
 
 /// A token of somebody who calls `organization`, to be checked, and again when the record that it
@@ -244,6 +249,7 @@ impl Presented {
         let signed = verified(token, &by.provider, known, || {
             keys.unknown_key(record, asked)
         })?;
+        let web = signed.has_nonce_of(WEB_NONCE_PREFIX);
         let identity = signed.check(now()).map_err(|refusal| {
             tracing::info!(%org, provider = %by.name, %refusal, "a token was refused");
             ApiError::TokenRefused(refusal)
@@ -269,6 +275,7 @@ impl Presented {
             vouched: Vouched {
                 issued: identity.issued(),
                 generation: by.generation,
+                web,
             },
         })
     }
@@ -302,9 +309,11 @@ pub(crate) fn verified<'a>(
 }
 
 impl SignIn {
-    pub(crate) fn new(keys: ProviderKeys) -> Self {
+    pub(crate) fn new(with: impl Into<SignIns>) -> Self {
+        let SignIns { keys, web } = with.into();
         let inner = Inner {
             keys,
+            web,
             kept: Mutex::default(),
             reads: ReadPlaces::new(READS, PROVIDER_READS_EACH),
             exchanges: Exchanges::default(),
@@ -317,6 +326,11 @@ impl SignIn {
     /// The same, for a request from `source`: its reads are among those of that address.
     pub(crate) fn asked_from(&self, source: Option<Source>) -> Self {
         Self(self.0.clone(), source)
+    }
+
+    /// The web interface, if there is one.
+    pub(crate) fn web(&self) -> Option<&WebInterface> {
+        self.0.web.as_ref()
     }
 
     /// A place for the read of a service account's key; `None`: there is none now.

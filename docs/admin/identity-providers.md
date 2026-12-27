@@ -9,7 +9,8 @@ Once one is recorded and a person has a [role](cli.md#roles-and-access), they si
 controller's own `127.0.0.1:8080`, which stays for administrators' keys.
 
 **Somebody whom you remove at the provider keeps the session they have until it ends**, 1 hour after they signed in unless
-you chose another `--max-token-age`, 24 hours at most. To stop them at once, do one of these:
+you chose another `--max-token-age`, 24 hours at most. In a browser it lasts [as long as the organization
+says](organizations.md#how-long-a-session-in-a-browser-lasts), 1 hour unless it was changed. To stop them at once, do one of these:
 
 - Make a [deny rule](../user/access.md#deny-rules-what-nobody-may-do-whatever-their-roles) about that person that denies
   everything. The session stays, and is refused what the rule denies.

@@ -134,7 +134,23 @@ systemctl daemon-reload
 systemctl try-restart torngat-controller-tenant
 ```
 
-`--api` goes on the same line. The other listeners are the serving program's: `--platform-api-tls`, `--platform-api`,
+`--api` goes on the same line, and so do the two addresses of a web interface, if you have one:
+`--web-origin https://console.example.com --sign-in-origin https://login.example.com`. Without both, nobody can sign in in a
+browser. The platform has no web interface yet: leave them out until it does. When you set them:
+
+- `--web-origin` is where the application's pages are, and `--sign-in-origin` where the pages of the sign-in are. They are two
+  different names, each written as a browser shows it: `https://`, small letters, no `/` at the end, and the port only when it is
+  not 443. The program does not start with anything else, nor with one of them alone.
+- Both names and the API's are under one domain of yours, such as `example.com`. Put nothing else on the API's name, and
+  no page that a customer writes anywhere under that domain.
+- Browsers do not trust the cluster's own certificate. They need a front with a certificate that they trust, which sends to the
+  controller that leads. Today all browsers behind such a front count as one address, and one that is refused ten times in a
+  minute holds back all the others: wait for the release that has the web interface.
+- At the identity provider, the web interface needs a client of its own, apart from the command line's, with sign-in by device
+  code turned off.
+- Give every controller the same two.
+
+The other listeners are the serving program's: `--platform-api-tls`, `--platform-api`,
 `--control` and `--join` go in a drop-in of `torngat-controller-serve.service`, on the line
 `ExecStart=/usr/bin/torngatd serve ...`; that program refuses to start with `--api` or `--api-tls`. If you set `--control`,
 set the same one on the controller program too (`ExecStart=/usr/bin/torngatd controller --control ...`, in a drop-in
@@ -189,8 +205,8 @@ bounds what those callers can hold: at most 256 TLS handshakes in progress (10 s
 connections, a request's headers 64 KiB at most, sent within 10 seconds (an idle connection is closed after 10
 seconds). A flood on the network listener does not use up the loopback listener's share.
 
-On the network listener, after 10 refused requests (no client certificate, or one whose key the cluster does not
-keep; a session that nobody holds; a sign-in that is refused) within a minute from one address (an
+On the network listener, after 10 refused requests (a client certificate whose key the cluster does not
+keep; on the operators' API, none at all too; a session that nobody holds; a sign-in that is refused) within a minute from one address (an
 IPv6 address counts with its whole /64), that address gets `429 RESOURCE_EXHAUSTED` ("too many failed
 authentications from this address") until the minute has passed, even with the administrator's key. Other machines behind
 the same NAT or in the same /64 share that count, so a stray or hostile one there can keep you out of the network

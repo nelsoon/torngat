@@ -52,6 +52,15 @@ impl Texts {
     }
 }
 
+/// How long a session in a browser lasts: `null` for `unset`, which takes away what was set.
+fn parse_web_session(s: &str) -> Result<Value, &'static str> {
+    if s == "unset" {
+        return Ok(Value::Null);
+    }
+    let n: u32 = s.parse().map_err(|_| "not a number, nor `unset`")?;
+    Ok(json!(n))
+}
+
 /// A UUID as `uuidgen` writes it. Anything else is refused here: it would go in an address.
 pub(crate) fn parse_uuid(s: &str) -> Result<String, &'static str> {
     let shape = s.bytes().enumerate().all(|(i, b)| match i {
@@ -190,12 +199,16 @@ pub(crate) enum OrgCmd {
         #[arg(long, value_parser = parse_uuid)]
         request_id: Option<String>,
     },
-    /// Change the display name or the description
+    /// Change the display name, the description or how long a session in a browser lasts
     Update {
         #[arg(value_parser = parse_name)]
         name: Name,
         #[command(flatten)]
         texts: Texts,
+        /// How many seconds a person's session in the web interface lasts from the sign-in: 900 (15
+        /// minutes) to 86400 (24 hours), or `unset` for the platform's 1 hour. For the sign-ins after it
+        #[arg(long, value_name = "SECONDS", value_parser = parse_web_session)]
+        web_session: Option<Value>,
     },
     /// Limits on what may be made in all the projects of an organization
     #[command(subcommand)]
@@ -291,7 +304,19 @@ pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), Strin
             answer(&c.request("POST", &path, Some(texts.create_body())).await?);
             Ok(())
         }
-        OrgCmd::Update { name, texts } => texts.update(c, &format!("/v1/orgs/{name}")).await,
+        OrgCmd::Update {
+            name,
+            texts,
+            web_session,
+        } => {
+            let path = format!("/v1/orgs/{name}");
+            let Some(lasts) = web_session else {
+                return texts.update(c, &path).await;
+            };
+            let mut spec = texts.spec();
+            spec["web_session_seconds"] = lasts.clone();
+            patch_spec(c, &path, spec).await.map(drop)
+        }
         OrgCmd::Constraints(cmd) => {
             let path = |name: &Name| format!("/v1/orgs/{name}/constraints");
             match cmd {

@@ -561,6 +561,15 @@ enum Cmd {
         #[arg(long, value_name = "ADDR",
               default_value_t = SocketAddr::from(([0, 0, 0, 0], API_TLS_PORT)))]
         api_tls: SocketAddr,
+        /// Where the web interface's application is, such as `https://console.example.com`: only its
+        /// pages may use the session of a browser. With --sign-in-origin; without both, nobody signs
+        /// in in a browser.
+        #[arg(long, value_name = "ORIGIN", requires = "sign_in_origin")]
+        web_origin: Option<torngat_apiserver::web::Origin>,
+        /// Where the web interface's pages of the sign-in are, on a name of their own: only they may
+        /// ask for such a session.
+        #[arg(long, value_name = "ORIGIN", requires = "web_origin")]
+        sign_in_origin: Option<torngat_apiserver::web::Origin>,
         /// Ends when its standard input closes (the agent that started it as a child is gone).
         #[arg(long, hide = true)]
         with_parent: bool,
@@ -3658,6 +3667,8 @@ async fn main_async() -> Res<()> {
             data,
             api,
             api_tls,
+            web_origin,
+            sign_in_origin,
             with_parent,
             seam_dir,
             #[cfg(feature = "test-util")]
@@ -3667,6 +3678,8 @@ async fn main_async() -> Res<()> {
                 data,
                 api,
                 api_tls,
+                web_origin,
+                sign_in_origin,
                 with_parent,
                 seam_dir,
                 #[cfg(feature = "test-util")]
@@ -4882,7 +4895,15 @@ mod tests {
                 .map(|a| a.get_id().as_str())
                 .collect()
         };
-        let of_a_node = ["data", "api", "api_tls", "with_parent", "seam_dir"];
+        let of_a_node = [
+            "data",
+            "api",
+            "api_tls",
+            "web_origin",
+            "sign_in_origin",
+            "with_parent",
+            "seam_dir",
+        ];
         // Only in a build for tests, which is none that is released.
         let for_tests: &[&str] = if cfg!(feature = "test-util") {
             &["providers_at"]
@@ -4903,6 +4924,27 @@ mod tests {
             "seam_dir",
         ];
         assert_eq!(flags, want);
+    }
+
+    /// The two origins of the web interface come together, each as a browser writes it. The program
+    /// itself refuses one that is both.
+    #[test]
+    fn the_web_interface_has_two_origins_or_none() {
+        let start = |args: &[&str]| Cli::try_parse_from([&["torngatd", "tenant"], args].concat());
+        let (web, sign_in) = ("https://console.example", "https://login.example");
+        assert!(start(&[]).is_ok());
+        assert!(start(&["--web-origin", web, "--sign-in-origin", sign_in]).is_ok());
+        assert!(start(&["--web-origin", web]).is_err());
+        assert!(start(&["--sign-in-origin", sign_in]).is_err());
+        for bad in [
+            "*",
+            "null",
+            "http://console.example",
+            "https://console.example/",
+        ] {
+            let args = ["--web-origin", bad, "--sign-in-origin", sign_in];
+            assert!(start(&args).is_err(), "{bad}");
+        }
     }
 
     /// G1: `run` warns when the API's network listener does not take the address the other

@@ -639,6 +639,21 @@ fn a_nonce_is_that_of_the_sign_in_or_not_there() {
         let signed = token.verify(&d.record, &d.keys).unwrap();
         assert_eq!(signed.has_nonce("n-1"), ours, "{claim}");
     }
+    for (claim, of_ours) in [
+        (json!("web.1"), true),
+        (json!("web."), true),
+        (json!("web"), false),
+        (json!("Web.1"), false),
+        (json!(" web.1"), false),
+        (json!("1web."), false),
+        (json!(null), false),
+        (json!(["web.1"]), false),
+    ] {
+        let token = d.signer.with(json!({ "nonce": claim }));
+        let token = Unverified::parse(token.as_bytes()).unwrap();
+        let signed = token.verify(&d.record, &d.keys).unwrap();
+        assert_eq!(signed.has_nonce_of("web."), of_ours, "{claim}");
+    }
 }
 
 #[test]

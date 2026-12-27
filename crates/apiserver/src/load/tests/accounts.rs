@@ -58,7 +58,7 @@ pub(super) fn is_disabled(disabled: bool) -> Value {
 
 impl Env {
     /// The administrator's request.
-    async fn by_key(&self, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
+    pub(super) async fn by_key(&self, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
         let (status, _, body) = self.call(Roles::default(), method, uri, body).await;
         (status, parsed(&body))
     }

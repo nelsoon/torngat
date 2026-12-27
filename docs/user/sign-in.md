@@ -106,6 +106,18 @@ token would, or less: from a few minutes to some hours, as your administrators s
 before its end, if your provider gave it what it needs for that. When it cannot, the command says why and asks you to
 sign in again.
 
+In a browser, a session lasts 1 hour from the sign-in, or as long as your organization chose (15 minutes to 24 hours), and is not
+renewed: sign in again. It ends sooner when you sign out, and when your administrator changes or stops the identity provider.
+The web interface is not there yet.
+
+You can have 8 sessions in an organization, of the command line and in browsers together. One more:
+
+- with `torngat login` ends the oldest of them, whichever it is;
+- in a browser ends the oldest in a browser. If all 8 are of the command line, none ends and the sign-in is refused: sign out of
+  one with `torngat logout`.
+
+With the command-line client:
+
 - If a command is stopped, or the connection to your provider is cut, at the very moment the session is renewed, the client does not
   try again: some providers would end your whole sign-in. The session works to its end; then sign in again.
 - While the platform is too busy to make the next session, the client uses the one it has, or tries for up to 30 seconds when that has

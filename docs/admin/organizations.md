@@ -53,6 +53,24 @@ torngat project update acme/web --description "public site"
 
 `status.phase` is `active`, or `deleting` while the object is being deleted.
 
+## How long a session in a browser lasts
+
+A person who signs in to the web interface stays signed in for 1 hour. An organization can have another time, from 15 minutes
+to 24 hours, in seconds:
+
+```sh
+torngat org update acme --web-session 28800     # 8 hours
+torngat org update acme --web-session unset     # 1 hour again
+```
+
+- It is for the sign-ins after the change. Sessions that are open keep the end they have.
+- No session lasts longer than 24 hours from the moment the identity provider issued its token.
+- **Somebody whom you remove at the provider alone stays signed in until then.** The longer the time, the longer that is:
+  [how to stop them at once](identity-providers.md).
+- It says nothing about `torngat login`, whose session ends when the provider's token would.
+
+There is no web interface to sign in to yet: this sets what it will use.
+
 ## Limits
 
 An organization can have [limits](../user/projects.md#limits-of-the-organization) on what is made in it. They are the

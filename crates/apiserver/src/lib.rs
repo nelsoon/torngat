@@ -69,6 +69,7 @@ mod tenancy;
 #[cfg(feature = "test-util")]
 pub mod testing;
 pub mod tokens;
+pub mod web;
 
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
@@ -96,6 +97,7 @@ pub use platform::backup::Backup;
 pub use tenancy::{
     LOOK_EVERY, PlatformOrganization, ensure_platform_organization, ensure_while_leading,
 };
+pub use web::SignIns;
 
 /// Largest accepted request body.
 pub const MAX_BODY: usize = 256 * 1024;
@@ -229,10 +231,20 @@ pub(crate) fn router_with(state: AppState, evaluator: Arc<dyn Evaluator>) -> Rou
 /// identity providers sign in, on the network listener; and at the exchange, which gives them one,
 /// their provider's token ([`tokens`]), checked with `keys`. It takes the keys of organizations'
 /// service accounts there too.
-pub fn customers_router(state: AppState, keys: torngat_oidc::ProviderKeys) -> Router {
-    let tokens = tokens::SignIn::new(keys);
+///
+/// Where there is a web interface, its pages read the answers, and its sessions are taken in their
+/// cookie ([`web`]).
+pub fn customers_router(state: AppState, keys: impl Into<SignIns>) -> Router {
+    let with = keys.into();
+    let web = with.web.clone().map(Arc::new);
+    let tokens = tokens::SignIn::new(with);
     let roles = Arc::new(Roles::default());
-    gated(Some(routes::Side::Tenant), state, roles, Some(tokens))
+    let app = gated(Some(routes::Side::Tenant), state, roles, Some(tokens));
+    match web {
+        // Outside the gate: a refusal is read too.
+        Some(web) => app.layer(middleware::from_fn_with_state(web, web::across_origins)),
+        None => app,
+    }
 }
 
 /// The routes of the side `only` (`None`: of both), each request through the gate first: what is not
@@ -357,11 +369,11 @@ where
 }
 
 /// [`serve_tls_until`] on the customers' listener on the network, whose gate takes the credentials of
-/// organizations too ([`customers_router`]), what a provider signed being checked with `keys`.
+/// organizations too ([`customers_router`]), checked with what is in `keys`.
 pub async fn serve_customers_until<S>(
     incoming: S,
     state: AppState,
-    keys: torngat_oidc::ProviderKeys,
+    keys: impl Into<SignIns>,
     stop: impl Future<Output = ()>,
     grace: Duration,
 ) -> Result<(), ServeError>

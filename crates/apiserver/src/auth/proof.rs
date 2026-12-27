@@ -58,6 +58,8 @@ impl Again {
                     Credential::Token(token) => Box::pin(signed_in(&state, token, true)),
                     Credential::Session(sent) => Box::pin(sent.check(&state)),
                     Credential::NotHere => return Err(ApiError::SignInUnchecked),
+                    Credential::OtherOrigin => return Err(ApiError::OtherOrigin),
+                    Credential::Nothing => return Err(ApiError::Unauthenticated),
                 };
                 looking.await
             })

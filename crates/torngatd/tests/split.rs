@@ -723,7 +723,10 @@ fn a_person_and_a_service_account_are_served_by_the_customers_program() {
     let _controller = n.controller();
     let mut serving = n.serve();
     n.wait_operators(&mut serving);
-    let mut tenant = n.customers_with(&["--providers-at", &idp.address().to_string()]);
+    let at = idp.address().to_string();
+    let (web, sign_in) = ("https://console.example", "https://login.example");
+    let origins = ["--web-origin", web, "--sign-in-origin", sign_in];
+    let mut tenant = n.customers_with(&[&["--providers-at", at.as_str()], &origins[..]].concat());
     n.wait_up(&mut tenant, &n.customers_apis());
 
     let done = |uri: &str, body: serde_json::Value| {
@@ -819,12 +822,55 @@ fn a_person_and_a_service_account_are_served_by_the_customers_program() {
     assert_eq!(status, 200, "{v}");
     assert_eq!(ask(network, ann, ("GET", NETWORKS)).0, 401);
 
+    // In a browser: the page of the sign-in gets a cookie, with which the application's reads.
+    let of_web = idp.token(&json!({
+        "iss": torngat_oidc::testing::ISSUER, "aud": "torngat", "sub": "ann", "iat": now,
+        "exp": now + 600, "nonce": "torngatw1.abc",
+    }));
+    let page = |(addr, name): (&String, &'static str), line: &str, headers: &str, body: &str| {
+        let request = format!(
+            "{line} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{headers}\
+             Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let tcp = TcpStream::connect(addr).unwrap();
+        let got = common::over(tcp, name, &ca, None, request.as_bytes()).unwrap();
+        String::from_utf8(got).unwrap()
+    };
+    let told = page(
+        network,
+        &format!("POST {SESSIONS}"),
+        &format!("Origin: {sign_in}\r\nAuthorization: Bearer {of_web}\r\n"),
+        r#"{"grant": "provider_token", "client": "web"}"#,
+    );
+    assert!(told.starts_with("HTTP/1.1 201 "), "{}", tenant.stderr());
+    let (_, cookie) = told.split_once("set-cookie: ").unwrap();
+    let (cookie, _) = cookie.split_once(';').unwrap();
+    let of = |origin: &str| format!("Origin: {origin}\r\nCookie: {cookie}\r\n");
+    let get = format!("GET {NETWORKS}");
+    let told = page(network, &get, &of(web), "");
+    assert!(told.starts_with("HTTP/1.1 200 "), "{told}");
+    assert!(told.contains(&format!("access-control-allow-origin: {web}\r\n")));
+    let told = page(network, &get, &of("https://blog.example"), "");
+    assert!(told.starts_with("HTTP/1.1 403 "), "{told}");
+    for listener in [&n.customers_apis()[..1], &n.operators_apis()].concat() {
+        let told = page(listener, &get, &of(web), "");
+        assert!(told.starts_with("HTTP/1.1 401 "), "{listener:?}: {told}");
+    }
+    let asks = "Access-Control-Request-Method: GET\r\n";
+    let asks = format!("Origin: {web}\r\n{asks}");
+    let told = page(network, &format!("OPTIONS {NETWORKS}"), &asks, "");
+    assert!(told.starts_with("HTTP/1.1 204 "), "{told}");
+
     // The log says which session it was, and holds no secret of it, nor the provider's token.
     let said = plain(&tenant.stderr());
     let id = made["session"]["id"].as_str().unwrap();
     let line = format!("session=\"{id}\" method=DELETE path={CURRENT}");
     assert!(said.contains(&line), "{said}");
-    for secret in [session.rsplit('.').next().unwrap(), &signed] {
+    for secret in [session, cookie].map(|text| text.rsplit('.').next().unwrap()) {
+        assert!(!said.contains(secret));
+    }
+    for secret in [&signed, &of_web] {
         assert!(!said.contains(secret));
     }
 }

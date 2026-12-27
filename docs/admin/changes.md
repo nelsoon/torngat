@@ -514,6 +514,15 @@ of its reads, lists, creates and changes:
 - **An open console session now ends, within about a minute, when the administrator key it was opened with is removed**
   (`torngat admin-key`). Before, it ran on until it closed. The close code is 1008, and the text says why.
 
+## Sessions for a web interface
+
+- The API can keep a person signed in in a browser, with a cookie, for the web interface to come. **Nothing changes until you
+  give the customers' program `--web-origin` and `--sign-in-origin`**
+  ([the options](install.md#the-api)), and there are no pages to give yet.
+- An organization has a new setting, how long such a session lasts: `torngat org update ORG --web-session SECONDS`
+  ([organizations](organizations.md#how-long-a-session-in-a-browser-lasts)). Update all controllers before you set it: an older
+  one can remove it at the next change of the organization.
+
 ## The command-line client can keep a person's sign-in
 
 - `torngat --session NAME`, `torngat whoami` and `torngat logout` use a sign-in kept in `~/.config/torngat/sessions`
