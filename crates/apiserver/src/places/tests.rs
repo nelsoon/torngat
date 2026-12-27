@@ -505,6 +505,7 @@ async fn a_minute_with_denials_is_logged_once() {
     log.abort();
 }
 #[cfg(feature = "test-util")]
+mod answers;
 mod gate;
 #[cfg(feature = "test-util")]
 mod uids;
