@@ -303,8 +303,10 @@ pub(crate) struct Administrator {
 
 fn parse_user(s: &str) -> Result<Identity, &'static str> {
     match parse_principal(s) {
-        Ok(Principal::User(who)) => Ok(who),
-        _ => Err("user:PROVIDER/ID: the first administrator is a person"),
+        Ok(Principal::User(who)) if who.organization.is_none() => Ok(who),
+        _ => {
+            Err("user:PROVIDER/ID: the first administrator is a person of the organization itself")
+        }
     }
 }
 
@@ -633,5 +635,21 @@ mod tests {
             "later": {"x": true},
         });
         assert_eq!(spec, want);
+    }
+
+    /// Somebody of another organization is refused before anything is asked or sent, as a group is.
+    #[test]
+    fn the_first_administrator_is_a_person_of_the_organization_itself() {
+        let who = parse_user("user:corp/ann").unwrap();
+        assert_eq!((who.organization, who.id.as_str()), (None, "ann"));
+        for bad in [
+            "user:partner:corp/ann",
+            "group:corp/dev",
+            "group:partner:corp/dev",
+            "orgs/acme/serviceAccounts/app",
+        ] {
+            let said = parse_user(bad).unwrap_err();
+            assert!(said.contains("of the organization itself"), "{bad}: {said}");
+        }
     }
 }

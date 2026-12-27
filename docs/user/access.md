@@ -386,6 +386,7 @@ The deny rule above, as the API takes it (`--changes` is `"sets": ["changes"]`):
 }
 ```
 
-In a role, `kind` is `user` or `group`. A grant is never changed: take it back and give another. A `403 PERMISSION_DENIED` names, in
+In a role, `kind` is `user`, `group` or `service_account`, and `organization` beside it names people
+[of another organization](other-organizations.md#give-them-a-role). A grant is never changed: take it back and give another. A `403 PERMISSION_DENIED` names, in
 `error.details`, the permission that was missing, where, and the roles that hold it. When a deny rule refused it, `reason` is
 `DENIED_BY_RULE` and `decided_by` names the rules, four at most: no role would do.

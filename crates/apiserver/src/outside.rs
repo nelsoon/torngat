@@ -18,6 +18,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use axum::extract::{Extension, Path, State};
+use tokio::time::Instant;
 use torngat_api::identity::IdentityProvider;
 use torngat_api::outside::{
     AgreementState, MAX_LET_IN, MAX_LET_OUT, OutsideAgreement, OutsideError,
@@ -116,7 +117,7 @@ pub(crate) struct Agreed {
     /// its half of the agreement, and by its delete. So what is written on this alone names nothing of it
     /// that is over.
     at: Condition,
-    /// Those that are there. `None`: the record cannot be read.
+    /// Those that are there. `None`: the record cannot be read, or was not.
     providers: BTreeMap<Name, Option<IdentityProvider>>,
 }
 
@@ -162,34 +163,32 @@ impl Agreed {
     }
 }
 
-/// Those of `others` whose people may come to `at` now. One that is not among them is so for any reason
-/// there can be, and nobody is told which ([`not_agreed`]). Each is one view, and a few are in one read.
+/// Those of `others` whose people may come to `at` now, read by `by`, all of it. One that is not among them
+/// is so for any reason there can be, and nobody is told which ([`not_agreed`]). Each is one view, and a
+/// few are in one read. Of one of them no more providers are read than fit beside what was agreed, which is
+/// more than it can have: the others count as ones that cannot be read.
 pub(crate) async fn agreed_with(
     st: &AppState,
     at: &Name,
     others: &Others,
+    by: Instant,
 ) -> Result<BTreeMap<Name, Agreed>, ApiError> {
     /// Its state, and what each says of the other.
     const EACH: usize = 3;
-    let mut asked = Vec::new();
-    for (home, providers) in others {
-        let providers: Vec<_> = providers.iter().collect();
-        let some = providers.chunks(MAX_SET_KEYS - EACH).map(<[_]>::to_vec);
-        let alone = providers.is_empty().then(Vec::new);
-        asked.extend(some.chain(alone).map(|providers| (home, providers)));
-    }
-    let mut agreed: BTreeMap<Name, Agreed> = BTreeMap::new();
+    const MOST: usize = MAX_SET_KEYS - EACH;
+    let mut agreed = BTreeMap::new();
+    let asked: Vec<_> = others.iter().collect();
     let mut left = asked.as_slice();
     while !left.is_empty() {
         let mut keys = Vec::with_capacity(MAX_SET_KEYS);
         let mut taken = 0;
         for (home, providers) in left {
-            if keys.len() + EACH + providers.len() > MAX_SET_KEYS {
+            if keys.len() + EACH + providers.len().min(MOST) > MAX_SET_KEYS {
                 break;
             }
             keys.push(state_key(&of(home))?);
             keys.extend(both(at, home)?);
-            for name in providers {
+            for name in providers.iter().take(MOST) {
                 keys.push(store_key(
                     "iam",
                     &["orgs", home.as_str(), "providers", name.as_str()],
@@ -200,7 +199,7 @@ pub(crate) async fn agreed_with(
         let (these, later) = left.split_at(taken);
         left = later;
         let set = ReadSet::new(keys.clone(), Vec::new())?;
-        let read = match st.seam.read_set(set, st.loads.by()).await {
+        let read = match st.seam.read_set(set, by).await {
             // As only records that this server did not write are: nobody comes by them.
             Err(e @ StoreError::SetTooLarge(_)) => {
                 unreadable("what other organizations agreed to", e);
@@ -210,7 +209,8 @@ pub(crate) async fn agreed_with(
         };
         let mut read = keys.into_iter().zip(read);
         for (home, providers) in these {
-            let its: Vec<_> = read.by_ref().take(EACH + providers.len()).collect();
+            let its = EACH + providers.len().min(MOST);
+            let its: Vec<_> = read.by_ref().take(its).collect();
             let [(key, state), (_, lets_in), (_, lets_out), records @ ..] = its.as_slice() else {
                 return Err(ApiError::Internal("a read without its keys".into()));
             };
@@ -224,22 +224,21 @@ pub(crate) async fn agreed_with(
             if now.state != Life::Active {
                 continue;
             }
-            // Of one that takes two reads the condition of the first stays: the write then fails if
-            // anything moved in between.
-            let one = agreed.entry((*home).clone()).or_insert_with(|| Agreed {
+            let records = providers.iter().zip(records).filter_map(|(name, (_, v))| {
+                let record = whole_record(&of(home), name.as_str(), &v.as_ref()?.value);
+                Some((name.clone(), record))
+            });
+            let beyond = providers.iter().skip(MOST).map(|name| (name.clone(), None));
+            let one = Agreed {
                 name: (*home).clone(),
                 uid: now.uid,
                 at: Condition::Revision {
                     key: key.clone(),
                     revision: state.revision,
                 },
-                providers: BTreeMap::new(),
-            });
-            let records = providers.iter().zip(records);
-            one.providers.extend(records.filter_map(|(name, (_, v))| {
-                let record = whole_record(&of(home), name.as_str(), &v.as_ref()?.value);
-                Some(((*name).clone(), record))
-            }));
+                providers: records.chain(beyond).collect(),
+            };
+            agreed.insert((*home).clone(), one);
         }
     }
     Ok(agreed)

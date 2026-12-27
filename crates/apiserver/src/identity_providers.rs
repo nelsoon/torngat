@@ -1018,7 +1018,7 @@ async fn to_delete(
         }
     };
     let turn = turn(st, within, &p.owner).await?;
-    // The platform has no deny rules, and an organization's are about its own providers alone.
+    // The platform has no deny rules, and an organization's are never about one of the platform's.
     if let Scope::Organization { org } = &p.owner.scope {
         crate::deny_rules::none_names(st, org, &p.name, &p.path()).await?;
     }

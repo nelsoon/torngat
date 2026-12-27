@@ -287,7 +287,7 @@ async fn with_uids(
             }
         }
     }
-    let agreed = agreed_with(st, org, &others).await?;
+    let agreed = agreed_with(st, org, &others, st.loads.by()).await?;
     for p in spec.principals.iter_mut().chain(&mut spec.except) {
         let home = p.organization().map(|home| {
             let agreed = agreed.get(home);

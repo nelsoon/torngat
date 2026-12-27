@@ -57,12 +57,29 @@ torngat access revoke 5b1d7c34-2f0a-4c0e-9c59-7a4a0b8d2e61 --project acme/web
 - **A role for a group is for whoever the other organization puts in it.** Who runs its identity provider can put anyone there.
 - They never count as your last `admin`: you always need one of your own.
 - COUNTS in `access list` says `no` once their people may not come any more (`outside_not_allowed`), or the provider there is disabled
-  or gone. The role stays, and counts again when they may come again: take it back if you do not want that.
+  or gone. The role stays, and counts again when they may come again or the provider is enabled: take it back if you do not want that.
+  A provider that is gone does not come back, also when one is made again under its name: give the role again.
 - To hold all of them at once, make a [deny rule](access.md#deny-rules-what-nobody-may-do-whatever-their-roles) for `outside:partner`.
   Rules for `all` and `users` hold them too.
 
 ```sh
 torngat deny-rule create acme/partner-reads-prod --project acme/prod --for outside:partner --changes
+```
+
+The API takes them in the same places as your own people, with `organization` beside the provider. The body of
+`POST /v1/orgs/acme/projects/web/roleBindings`:
+
+```json
+{"spec": {"role": "editor", "principal": {"kind": "user", "organization": "partner", "provider": "corp", "id": "00u1ab2cd"}}}
+```
+
+The rule above is `POST /v1/orgs/acme/denyRules?deny_rule_id=partner-reads-prod`:
+
+```json
+{
+  "node": {"kind": "project", "org": "acme", "project": "prod"},
+  "spec": {"principals": [{"kind": "outside", "organization": "partner"}], "sets": ["changes"]}
+}
 ```
 
 ## Go to another organization

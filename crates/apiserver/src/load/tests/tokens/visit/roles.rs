@@ -1,6 +1,7 @@
 //! Roles and deny rules for people of another organization, by requests: `partner` names those of `acme`.
 
 use torngat_api::deny::{MAX_DENY_EXCEPTIONS, MAX_DENY_PRINCIPALS};
+use torngat_store::MAX_SET_KEYS;
 
 use super::super::super::conditions::saved::knows_tags;
 use super::*;
@@ -199,7 +200,7 @@ async fn who_is_named_of_another_organization_must_be_let_in() {
 
     for (org, why) in [
         ("partner", "not its own"),
-        ("system", "the platform's own organization"),
+        ("system", "its own organization, system,"),
     ] {
         let who = who_of(org, "user", "idp", "ann");
         let told = s.not_named(ON_SITE, role("viewer", who)).await.1;
@@ -323,6 +324,69 @@ async fn a_list_says_of_many_organizations_whether_a_role_counts() {
         .collect();
     told.sort();
     assert_eq!(told, want);
+    s.end().await;
+}
+
+/// All that a list reads of other organizations is over by one time, so that a slow store keeps its turn, of
+/// a few for everybody, no longer than one read. Here each read is answered in time and all are not.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_of_many_organizations_is_read_by_one_time() {
+    let mut s = SignedIn::agreed().await;
+    for i in 0..9 {
+        let org = format!("o{i}");
+        s.agrees_too(&org).await;
+        let who = who_of(&org, "user", "idp", "ann");
+        s.e.done("POST", ON_SITE, role("viewer", who)).await;
+    }
+    s.e.st.loads = Loads::with(4, 4, Duration::from_secs(2));
+    let held = Held::new(&s.e.store);
+    s.e.st.seam = s.e.st.seam.clone().with_read_index(held.clone());
+    let slow = async {
+        for n in 1..100 {
+            held.until_entered(n).await;
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            held.go.add_permits(1);
+        }
+    };
+    let (status, v) = tokio::select! {
+        answer = s.e.by_key("GET", ON_SITE, json!({})) => answer,
+        () = slow => unreachable!(),
+    };
+    assert_eq!(status, 503, "{v}");
+    held.go.add_permits(1000);
+    s.e.done("GET", ON_SITE, json!({})).await;
+    s.end().await;
+}
+
+/// Role bindings can name more providers of one organization than it can have, as those that are gone stay
+/// named: of those beyond one read it is not said whether they count, and the rest is told.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn more_providers_than_there_can_be_are_not_known() {
+    let s = SignedIn::agreed().await;
+    let of = uid(&s.e.store, &site()).await;
+    s.grant_guest(&site(), "viewer", "ann").await;
+    for i in 0..MAX_SET_KEYS {
+        let binding = Uuid::now_v7();
+        let mut record = grant(binding, &site(), Some(of), "viewer", "ann");
+        record["principal"]["organization"] = json!("acme");
+        record["principal"]["organization_uid"] = json!(s.e.acme);
+        record["principal"]["provider"] = json!(format!("p{i:02}"));
+        record["principal"]["provider_uid"] = json!(Uuid::now_v7());
+        let key = format!("iam/orgs/partner/projects/web/bindings/{binding}");
+        s.e.put(&key, record).await;
+    }
+    let all = s.e.done("GET", ON_SITE, json!({})).await;
+    let items = all["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1 + MAX_SET_KEYS);
+    for b in items {
+        let provider = &b["spec"]["principal"]["provider"];
+        let want = if provider == "idp" {
+            json!({"applies": true})
+        } else {
+            json!({})
+        };
+        assert_eq!(b["status"], want, "{provider}");
+    }
     s.end().await;
 }
 

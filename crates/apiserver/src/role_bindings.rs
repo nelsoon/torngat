@@ -138,7 +138,7 @@ impl Given {
     /// organization of a person or a group is read after it, in a view of its own.
     async fn read_for(st: &AppState, decided: &NodeRead, to: &Grantee) -> Result<Self, ApiError> {
         let mut read = Self::read_with(st, decided, false, Some(to)).await?;
-        read.outside = agreed_with(st, &read.org, &others([to])).await?;
+        read.outside = agreed_with(st, &read.org, &others([to]), st.loads.by()).await?;
         Ok(read)
     }
 
@@ -253,7 +253,7 @@ impl Given {
         }
         let named = these.iter().filter_map(|b| b.binding.as_ref());
         let others = others(named.map(|b| &b.principal));
-        self.outside = agreed_with(st, &self.org, &others).await?;
+        self.outside = agreed_with(st, &self.org, &others, by).await?;
         Ok(these.iter().map(|b| self.shown(b)).collect())
     }
 
