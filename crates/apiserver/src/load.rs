@@ -181,6 +181,22 @@ impl Loaded {
     }
 }
 
+/// What a read is for ([`Loads::read`]).
+pub(crate) struct AskedFor {
+    pub(crate) permission: Option<Permission>,
+    /// [`Plan::stops_a_provider`].
+    pub(crate) stops_a_provider: bool,
+}
+
+impl From<Option<Permission>> for AskedFor {
+    fn from(permission: Option<Permission>) -> Self {
+        Self {
+            permission,
+            stops_a_provider: false,
+        }
+    }
+}
+
 impl Loads {
     fn with(sets: usize, key_sets: usize, within: Duration) -> Self {
         Self {
@@ -204,9 +220,11 @@ impl Loads {
         on: &Scope,
         checked: Option<&Stamp>,
         later: bool,
-        asked: Option<Permission>,
+        asked: impl Into<AskedFor>,
     ) -> Result<Loaded, ApiError> {
-        let plan = Plan::new(who, on, checked, asked)?;
+        let asked = asked.into();
+        let mut plan = Plan::new(who, on, checked, asked.permission)?;
+        plan.stops_a_provider = asked.stops_a_provider;
         if plan.nodes.is_empty() && !(later && checked.is_some()) {
             return Ok(Loaded::default());
         }
@@ -407,6 +425,10 @@ struct Plan {
     /// code are stored. Of the rest that is read for a user it needs nothing, and nothing of that can
     /// refuse it: no role binding, provider, tag or deny rule. Custom roles are read when it gives a role.
     emergency: Option<[Key; 2]>,
+    /// Whether it is for the stop of an identity provider, and nothing else (Q762 a). A provider whose
+    /// record cannot be read is then left out, and gives nobody anything, if the one that vouched for the
+    /// caller is among those that can. A service account has none, and is refused as for all else.
+    stops_a_provider: bool,
 }
 
 impl Plan {
@@ -447,6 +469,7 @@ impl Plan {
             prefixes: Vec::new(),
             rules: user && *on != Scope::Platform && asked.is_some_and(Permission::deniable),
             emergency,
+            stops_a_provider: false,
         };
         match on {
             Scope::Platform if user => {
@@ -599,17 +622,23 @@ impl Plan {
                 tags: (owner.filter(|_| !is_emergency)).map(|_| tags.next().unwrap_or_default()),
             });
         }
+        let mut damaged = None;
         for (key, v) in rows.next().unwrap_or_default() {
             let root = found.nodes.first();
             let read = root.and_then(|n| whole_record(&n.of, last_segment(&key), &v.value));
             let Some(IdentityProvider { metadata, spec, .. }) = read else {
-                return Err(key);
+                damaged.get_or_insert(key);
+                continue;
             };
             let (uid, disabled) = (metadata.uid, spec.disabled);
             if Some(uid) == provider {
                 found.provider_generation = Some(metadata.generation);
             }
             found.facts.providers.push(Provider { uid, disabled });
+        }
+        let passed_over = self.stops_a_provider && found.provider_generation.is_some();
+        if let Some(key) = damaged.filter(|_| !passed_over) {
+            return Err(key);
         }
         if !is_emergency {
             found.roles = rows.next().unwrap_or_default();

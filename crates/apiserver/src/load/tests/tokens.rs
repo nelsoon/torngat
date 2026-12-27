@@ -1285,6 +1285,163 @@ async fn a_token_is_not_refused_for_a_record_that_cannot_be_read() {
     s.end().await;
 }
 
+const CORP_KEY: &str = "iam/orgs/acme/providers/corp";
+const DAMAGED_KEY: &str = "iam/orgs/acme/providers/other";
+const STOP_CORP: &str = "/v1/orgs/acme/identityProviders/corp:disable";
+const STOP_IDP: &str = "/v1/orgs/acme/identityProviders/idp:disable";
+
+impl SignedIn {
+    /// With the provider `corp`, `ada` an administrator, and a session of hers. No record is damaged yet.
+    async fn with_corp() -> (Self, String) {
+        let s = Self::new().await;
+        s.e.grant(&org(), "admin", "ada").await;
+        s.put_corp().await;
+        let ada = s.signed("ada").await;
+        (s, ada)
+    }
+
+    /// The provider `corp`, enabled.
+    async fn put_corp(&self) {
+        let mut corp = provider(&org(), Uuid::now_v7());
+        corp["metadata"]["name"] = json!("corp");
+        corp["spec"]["issuer"] = json!("https://corp.example");
+        self.e.put(CORP_KEY, corp).await;
+    }
+
+    /// Writes what cannot be read there, with the organization's state key: a request that is decided by
+    /// then is decided again at its write.
+    async fn damage(&self, key: &str) {
+        let (key, value) = (at(key), b"{}".to_vec());
+        self.e
+            .moves(&org(), vec![Operation::Put { key, value }])
+            .await;
+    }
+
+    /// The answer to a stop.
+    async fn stop(&self, uri: &str, session: &str, body: Value) -> (u16, Value) {
+        let (status, _, v) = self.send(request("POST", uri, session, body)).await;
+        (status.as_u16(), v)
+    }
+
+    async fn is_stopped(&self, key: &str) -> bool {
+        let stored = self.e.store.get(&at(key)).await.unwrap().unwrap();
+        let record: Value = serde_json::from_slice(&stored.value).unwrap();
+        record["spec"]["disabled"] == json!(true)
+    }
+}
+
+/// Q762 a: while the record of one provider cannot be read, somebody of another one who may stop a
+/// provider does so, their own too once they say that they know it, also under a freeze, and when the
+/// record is damaged only between the decision and the write. Nothing else of theirs goes through, a
+/// new sign-in neither, nor does the stop of the damaged one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_provider_is_stopped_beside_one_that_cannot_be_read() {
+    let (s, ada) = SignedIn::with_corp().await;
+    let bob = s.signed("bob").await;
+    let binding = s.e.grant(&org(), "viewer", "bob").await;
+    let req = request("POST", STOP_CORP, &ada, json!({}));
+    let damaged = async || s.damage(DAMAGED_KEY).await;
+    let (status, v) = s.write(req, CORP_KEY, damaged).await;
+    assert_eq!((status, &v["spec"]["disabled"]), (200, &json!(true)), "{v}");
+    s.put_corp().await;
+
+    // Each of these is allowed to her when all is well.
+    let binding = format!("{ACME}/{}", binding.rsplit('/').next().unwrap());
+    for (method, uri, body) in [
+        ("GET", WHOAMI, json!(null)),
+        ("GET", PROVIDERS, json!(null)),
+        ("GET", PROVIDER, json!(null)),
+        ("GET", NETWORK, json!(null)),
+        ("POST", NEW_NETWORK, network()),
+        ("DELETE", &binding, json!({})),
+        (
+            "PATCH",
+            PROVIDER,
+            json!({"spec": {"max_token_age_seconds": 60}}),
+        ),
+        ("DELETE", "/v1/orgs/acme/identityProviders/corp", json!({})),
+        (
+            "POST",
+            "/v1/orgs/acme/identityProviders/corp:enable",
+            json!({}),
+        ),
+        (
+            "POST",
+            "/v1/orgs/acme/identityProviders/other:disable",
+            json!({}),
+        ),
+    ] {
+        let (status, _, v) = s.send(request(method, uri, &ada, body)).await;
+        assert_eq!(status, 503, "{method} {uri}: {v}");
+    }
+    tokio::time::sleep(crate::tokens::KEPT).await;
+    assert_eq!(s.exchange(&s.token("ada")).await.0, 503);
+    assert_eq!(s.stop(STOP_CORP, &bob, json!({})).await.0, 403);
+    assert!(!s.is_stopped(CORP_KEY).await);
+
+    s.e.freeze_to(&org(), "stopped").await;
+    let (status, v) = s.stop(STOP_CORP, &ada, json!({})).await;
+    assert_eq!((status, &v["spec"]["disabled"]), (200, &json!(true)), "{v}");
+    let (status, v) = s.stop(STOP_IDP, &ada, json!({})).await;
+    assert_eq!(
+        (status, &v["error"]["status"]),
+        (409, &json!("WOULD_LOCK_OUT"))
+    );
+    assert!(!s.is_stopped(IDP_KEY).await);
+    let known = json!({"acknowledge_lock_out": true});
+    assert_eq!(s.stop(STOP_IDP, &ada, known).await.0, 200);
+    assert!(s.is_stopped(IDP_KEY).await);
+
+    // Of a provider that is disabled now, she stops nothing.
+    s.put_corp().await;
+    assert_eq!(s.stop(STOP_CORP, &ada, json!({})).await.0, 401);
+    assert!(!s.is_stopped(CORP_KEY).await);
+    s.end().await;
+}
+
+/// Q762 a: a record that cannot be read gives nothing to anybody: who signed in with it stops no
+/// provider, and is not told that they are signed out, as it may be repaired.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_person_of_a_provider_that_cannot_be_read_stops_nothing() {
+    let (s, ada) = SignedIn::with_corp().await;
+    let was = s.e.store.get(&at(IDP_KEY)).await.unwrap().unwrap().value;
+    s.damage(IDP_KEY).await;
+    let known = json!({"acknowledge_lock_out": true});
+    for uri in [STOP_CORP, STOP_IDP] {
+        assert_eq!(s.stop(uri, &ada, known.clone()).await.0, 503, "{uri}");
+    }
+    assert!(!s.is_stopped(CORP_KEY).await);
+    s.e.put_raw(IDP_KEY, was).await;
+    assert_eq!(s.stop(STOP_CORP, &ada, json!({})).await.0, 200);
+
+    // Nor does one whose provider was deleted and made again: the uid is another.
+    s.put_corp().await;
+    s.damage(DAMAGED_KEY).await;
+    s.e.put(IDP_KEY, s.record(&org(), Uuid::now_v7())).await;
+    assert_ne!(s.stop(STOP_CORP, &ada, json!({})).await.0, 200);
+    assert!(!s.is_stopped(CORP_KEY).await);
+    s.end().await;
+}
+
+/// Q762 a leaves the deny rules as they are (Q748): one that denies the stop holds it back, and so
+/// does one that cannot be read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_deny_rule_holds_back_a_stop_beside_a_damaged_provider() {
+    let (s, ada) = SignedIn::with_corp().await;
+    s.damage(DAMAGED_KEY).await;
+    s.e.rule(&org(), "hold").await;
+    let (status, v) = s.stop(STOP_CORP, &ada, json!({})).await;
+    let denied = denied_by("iam.identityProviders.update", "orgs/acme", &["hold"]);
+    assert_eq!((status, &v["error"]["details"]), (403, &denied));
+    s.e.put_rule("hold", b"x".to_vec()).await;
+    let (status, v) = s.stop(STOP_CORP, &ada, json!({})).await;
+    assert_eq!((status, reason(&v)), (503, &json!("DENY_RULES_UNREADABLE")));
+    assert!(!s.is_stopped(CORP_KEY).await);
+    s.e.no_rule("hold").await;
+    assert_eq!(s.stop(STOP_CORP, &ada, json!({})).await.0, 200);
+    s.end().await;
+}
+
 /// N10, F14: an organization's providers are read once for all who ask within the second, made-up
 /// names too, and at most [`READS`] organizations' at once: one more is told to come again, and one
 /// whose providers are held is not held up.

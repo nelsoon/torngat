@@ -404,6 +404,17 @@ impl Needs {
         let suffix = self.method(params).map_or("", |(_, suffix, _)| suffix);
         self.past_a_freeze.contains(&suffix)
     }
+
+    /// Whether the request is the stop of an organization's identity provider: the one that goes
+    /// through while the record of another provider cannot be read (Q762 a).
+    pub(crate) fn stops_a_provider(&self, params: &[(String, String)]) -> bool {
+        let stop = (
+            crate::identity_providers::DISABLE,
+            Permission::IamIdentityProvidersUpdate,
+        );
+        let asked = self.method(params);
+        asked.is_some_and(|(_, suffix, permission)| (suffix, permission) == stop)
+    }
 }
 
 /// One route: a method on a path (axum's form, `{name}` for a segment), its group, what it asks of
@@ -2971,6 +2982,30 @@ mod tests {
         assert_eq!(found, KNOWN);
         assert_eq!(no_permission, NO_PERMISSION);
         assert!(refused > 20, "{refused}");
+    }
+
+    /// Q762 a: the one request that goes through while the record of an identity provider cannot be read,
+    /// on either side. It only takes access away; another here is a decision of its own.
+    #[test]
+    fn what_passes_a_damaged_provider_known_answer() {
+        let mut found = Vec::new();
+        for r in table().routes() {
+            let Access::Needs(needs) = r.access else {
+                continue;
+            };
+            for suffix in [""]
+                .into_iter()
+                .chain(needs.methods.iter().map(|(s, _)| *s))
+            {
+                let sent = [("last".to_owned(), format!("x{suffix}"))];
+                if needs.stops_a_provider(&sent) {
+                    assert!(needs.passes_a_freeze(&sent), "{r:?}");
+                    found.push(format!("{} {}{suffix}", r.verb.method(), r.path));
+                }
+            }
+        }
+        let stop = "POST /v1/orgs/{org}/identityProviders/{provider}:disable";
+        assert_eq!(found, [stop]);
     }
 
     /// #562: every route has its calls with their types: one, or one for each of its custom methods,

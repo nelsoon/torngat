@@ -127,6 +127,20 @@ async fn a_service_account_has_what_is_granted_to_it() {
     s.end().await;
 }
 
+/// Q762 a: the stop beside a provider that cannot be read is for somebody whose own provider can be. A
+/// service account has none, so it is refused as for all else.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_account_stops_no_provider_beside_a_damaged_one() {
+    let s = SignedIn::with_app().await;
+    s.give_app(ACME, "admin").await;
+    s.damage(DAMAGED_KEY).await;
+    assert_eq!(s.asks(1, "POST", STOP_IDP, json!({})).await.0, 503);
+    assert!(!s.is_stopped(IDP_KEY).await);
+    s.e.delete(DAMAGED_KEY).await;
+    assert_eq!(s.asks(1, "POST", STOP_IDP, json!({})).await.0, 200);
+    s.end().await;
+}
+
 /// S-R2: a request with a certificate is judged by it alone, whatever bearer comes too: a good session
 /// adds nothing to an account's key and does not stand in for a key that is nobody's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

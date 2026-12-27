@@ -201,7 +201,9 @@ fetched again as long as the provider lists it.
   acme/corp` then refuses too, and gives an etag: give it back with `--etag` to delete the record all the same. The name
   stays taken: record the provider again under another one. While a deny rule is about a user or a group of it, the delete is
   refused with the rule's name: keep a copy of the rule, delete it, and make it again for the new provider. All of this needs an
-  administrator's key, as nobody of the organization is let in meanwhile. Then give its users and groups their roles again: those they
+  administrator's key, as nobody of the organization is let in meanwhile. **They can still stop another provider**: an `admin` who
+  signed in before, with a provider whose record can be read, runs `torngat provider disable` with its name (`list` does not answer).
+  A service account cannot. Then give its users and groups their roles again: those they
   had were for the deleted one, and count for nothing.
 - **The platform's state cannot be read.** Every change of a platform provider then answers `UNAVAILABLE`, and the log
   (`journalctl -u torngat-controller-serve`) names `iam/platform/state`. **`disable` still works**, and so do `get`,
