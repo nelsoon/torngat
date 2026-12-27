@@ -2429,15 +2429,14 @@ async fn deny_rule_create_sends_its_condition() {
         let o = e.exec(&[&create[..], under].concat(), "key", &api).await;
         assert_eq!(o.code, 0, "{}", o.stderr);
     }
-    let sent = sent.lock().unwrap();
+    let sent = std::mem::take(&mut *sent.lock().unwrap());
     let conditions: Vec<_> = sent.iter().map(|b| b["spec"].get("condition")).collect();
     let untitled = json!({"title": "", "formula": formula});
     let titled = json!({"title": "Prod", "formula": formula});
     assert_eq!(conditions, [None, Some(&untitled), Some(&titled)]);
-    for body in sent.iter() {
+    for body in &sent {
         assert_eq!(body["spec"]["sets"], json!(["changes"]), "{body}");
     }
-    drop(sent);
     e.store.shutdown().await.unwrap();
 }
 
