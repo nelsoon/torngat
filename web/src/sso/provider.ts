@@ -91,7 +91,8 @@ function codeOf(sent: Sent, answer: URLSearchParams): string {
   if (iss === undefined ? sent.namesItself : iss !== sent.provider.issuer) {
     throw new Problem('notBegun')
   }
-  if (error !== undefined) throw new Problem('saidNo')
+  // Every other one is of the client, the request or the provider itself (RFC 6749, 4.1.2.1).
+  if (error !== undefined) throw new Problem(error === 'access_denied' ? 'saidNo' : 'provider')
   if (!code) throw new Problem('notBegun')
   return code
 }

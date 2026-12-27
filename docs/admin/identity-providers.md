@@ -126,6 +126,8 @@ yet but the platform's own test one.
    customer of the platform could have your people's sign-in sent to them.
 2. Give the client id: `torngat provider update acme/corp --web-client-id torngat-acme`.
 
+Then give people the link with your organization's name in it, `https://signin.example.com/#acme`: the page has the name filled in.
+
 - **Use one registration for both, the command line and the web interface, where the provider allows it**: the same person is then
   surely one. Add a web page ("single-page application", public) to the registration that you have, **without a secret**, as a page
   cannot keep one. Then give the client id that is there already.
@@ -147,7 +149,8 @@ yet but the platform's own test one.
 - A provider that is recorded under another name has another return address: register that one.
 - The pages never ask for `offline_access`, also when it is among the scopes: a session in a browser is not renewed.
 - When it does not work, the page says "cannot be used from here" and the address to register. The provider does not answer a page
-  of another site then (CORS, in the table), is not reached from that browser, or wants a secret. A provider that shows an error itself does not
+  of another site then (CORS, in the table), is not reached from that browser, wants a secret, or refuses what the page asks for, such as a
+  scope. A provider that shows an error itself does not
   know the address or the client.
 - When you change it to another client id, the old one stays among those accepted: give `--client-id` with the ones to keep.
 

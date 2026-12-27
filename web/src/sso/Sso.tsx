@@ -15,7 +15,12 @@ export function arrive() {
   const { pathname, search } = window.location
   const answer = new URLSearchParams(search)
   window.history.replaceState(null, '', pathname)
-  const step = take()
+  let step
+  try {
+    step = take()
+  } catch (blocked) {
+    return { pathname, answer, step: null, blocked }
+  }
   // An answer at the address of one provider is not of another, to which the person was sent.
   return { pathname, answer, step: step && pathOf(step) === pathname ? step : null }
 }
@@ -24,10 +29,11 @@ export function arrive() {
  * The way to an identity provider and back. It goes on by itself, because the person pressed the button
  * on the page before, and only then: that page left word of it, and an address alone begins nothing.
  */
-export function Sso({ pathname, answer, step }: ReturnType<typeof arrive>) {
+export function Sso({ pathname, answer, step, blocked }: ReturnType<typeof arrive>) {
   const { run, busy, wait, problem } = useTask()
   useEffect(() => {
     void run(async (waits) => {
+      if (blocked) throw blocked
       if (step?.at === 'chosen' && answer.size === 0) return begin(step, waits)
       if (step?.at !== 'sent') throw new Problem('notBegun')
       await finish(step, answer, waits)

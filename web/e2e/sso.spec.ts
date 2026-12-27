@@ -240,6 +240,90 @@ test('a provider that no page can ask', async ({ page, corp }) => {
   await expect(trouble(page)).toHaveText(/not set up for a browser/)
 })
 
+for (const error of [
+  'invalid_scope',
+  'invalid_request',
+  'unauthorized_client',
+  'unsupported_response_type',
+  'server_error',
+  'temporarily_unavailable',
+  'interaction_required',
+]) {
+  test(`the provider answers ${error}: the address to register is said`, async ({ page, corp }) => {
+    corp.answer = (state) => ({ error, state })
+    await choose(page)
+    await press(page, GO)
+    await expect(trouble(page)).toContainText('is not set up for a browser.')
+    await expect(page.getByText(`exactly this return address: ${RETURN}`)).toBeVisible()
+    expect(corp.forms).toEqual([])
+  })
+}
+
+for (const [what, path] of [
+  ['description', '/.well-known/openid-configuration'],
+  ['token', '/token'],
+] as const) {
+  for (const status of [302, 307]) {
+    test(`a ${what} that is elsewhere (${status}) is not asked for there`, async ({
+      page,
+      corp,
+    }) => {
+      const other = 'https://elsewhere.localhost:1'
+      const asked: string[] = []
+      page.on('request', (request) => asked.push(request.url()))
+      await page.route(corp.issuer + path, (route) =>
+        route.fulfill({
+          status,
+          headers: { location: `${other}${path}`, 'access-control-allow-origin': '*' },
+        }),
+      )
+      await choose(page)
+      await press(page, GO)
+      await expect(trouble(page)).toContainText('cannot be used from here')
+      expect(asked).toContain(corp.issuer + path)
+      expect(asked.filter((url) => url.startsWith(other))).toEqual([])
+    })
+  }
+}
+
+const NOTHING_KEPT = 'Your browser does not let this page keep anything.'
+
+test('a browser that keeps nothing: said where the provider is chosen', async ({ page, corp }) => {
+  // As where site data is blocked: the storage itself is refused.
+  await page.addInitScript(() =>
+    Object.defineProperty(window, 'sessionStorage', {
+      get: () => {
+        throw new DOMException('denied', 'SecurityError')
+      },
+    }),
+  )
+  await choose(page)
+  await press(page, GO)
+  await expect(trouble(page)).toContainText(NOTHING_KEPT)
+  await expect(page).toHaveURL(`${signInPage}/#acme`)
+  // And at the page that would read it.
+  await page.goto(RETURN)
+  await expect(trouble(page)).toContainText(NOTHING_KEPT)
+  expect(corp.query.size).toBe(0)
+})
+
+test('a storage that is full on the way: nobody is sent to the provider', async ({
+  page,
+  corp,
+}) => {
+  await page.addInitScript(() => {
+    if (!location.pathname.startsWith('/sso/')) return
+    Storage.prototype.setItem = () => {
+      throw new DOMException('full', 'QuotaExceededError')
+    }
+  })
+  await choose(page)
+  await press(page, GO)
+  await expect(trouble(page)).toContainText(NOTHING_KEPT)
+  await expect(page.getByRole('link', { name: 'Begin again' })).toBeVisible()
+  expect(corp.query.size).toBe(0)
+})
+
 for (const [title, set, words] of [
   [
     'a no at the provider',

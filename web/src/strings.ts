@@ -24,6 +24,8 @@ const problems: Record<Kind, (org: string) => string> = {
   cannot: () => 'This device cannot keep a passkey. If it is a security key, give it a PIN first.',
   noPasskeys: () => 'This browser cannot use a passkey. Use another browser.',
   notBegun: () => 'This sign-in was not begun here, or is over. Begin again.',
+  noStorage: () =>
+    'Your browser does not let this page keep anything. Allow site data for it, then begin again.',
   saidNo: () => "Your company's sign-in did not let you in. Begin again, or ask who runs it.",
   provider: () =>
     "Your company's sign-in cannot be used from here: it cannot be reached, or is not set up for a browser. Try again later, or tell your organization's administrator.",

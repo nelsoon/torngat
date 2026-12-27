@@ -4,6 +4,8 @@
  * page that arrives takes it away before it does anything else.
  */
 
+import { Problem } from './problem'
+
 /** `SignInProvider` of the API. */
 export interface Provider {
   name: string
@@ -43,19 +45,27 @@ const LONGEST = 10 * 60_000
  */
 export const pathOf = ({ org, provider }: Way) => `/sso/${org}/${provider.name}`
 
+/** `use` of the storage, which a browser can refuse to a site, or have full. */
+function kept<Result>(use: (storage: Storage) => Result): Result {
+  try {
+    return use(window.sessionStorage)
+  } catch {
+    throw new Problem('noStorage')
+  }
+}
+
 export function leave(step: Chosen | Sent) {
-  window.sessionStorage.setItem(KEY, JSON.stringify({ ...step, until: Date.now() + LONGEST }))
+  const text = JSON.stringify({ ...step, until: Date.now() + LONGEST })
+  kept((storage) => storage.setItem(KEY, text))
 }
 
 /** What the page before left; `null`: nothing, or too long ago. */
 export function take(): Chosen | Sent | null {
-  try {
-    const left = window.sessionStorage.getItem(KEY)
-    window.sessionStorage.removeItem(KEY)
-    const step = JSON.parse(left ?? 'null') as ((Chosen | Sent) & { until: number }) | null
-    return step && Date.now() < step.until ? step : null
-  } catch {
-    // The browser keeps nothing for this site.
-    return null
-  }
+  const left = kept((storage) => {
+    const left = storage.getItem(KEY)
+    storage.removeItem(KEY)
+    return left
+  })
+  const step = JSON.parse(left ?? 'null') as ((Chosen | Sent) & { until: number }) | null
+  return step && Date.now() < step.until ? step : null
 }

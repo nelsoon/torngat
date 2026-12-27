@@ -82,9 +82,9 @@ None of these was tried with a real provider yet. What an administrator register
 
 ## Sign in in a browser
 
-Open the address of the web interface that your operator gave you, write your organization's name and choose **Sign in with your
-company account**. The page shows the address of your identity provider: **it must be the one where you always sign in**. Go there, sign
-in, and you come back signed in.
+Open the link that your administrator gave you, or the address of the web interface, and write your organization's name if it is not there
+yet. Choose **Sign in with your company account**. The page shows the address of your identity provider: **it must be the one where you
+always sign in**. Go there, sign in, and you come back signed in.
 
 - Begin at the platform's page each time. An address that somebody sends you, or one that you kept from the way back, begins nothing.
 - You have 10 minutes at the identity provider. Keep to one tab: each has its own sign-in.
@@ -122,7 +122,6 @@ sign in again.
 
 In a browser, a session lasts 1 hour from the sign-in, or as long as your organization chose (15 minutes to 24 hours), and is not
 renewed: sign in again. It ends sooner when you sign out, and when your administrator changes or stops the identity provider.
-So far only the [emergency account](#the-emergency-account) signs in there.
 
 You can have 8 sessions in an organization, of the command line and in browsers together. One more:
 

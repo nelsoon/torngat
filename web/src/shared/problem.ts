@@ -29,6 +29,8 @@ export type Kind =
   | 'noPasskeys'
   /** What came back is no answer to a sign-in that this tab began, or came too late. */
   | 'notBegun'
+  /** The browser keeps nothing for this site. */
+  | 'noStorage'
   /** The identity provider did not let the person in. */
   | 'saidNo'
   /** The identity provider does not answer a page, or not as one does that signs people in. */

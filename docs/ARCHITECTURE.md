@@ -2673,7 +2673,8 @@ no socket to another program, no call outward, nothing of a person. A browser ta
   whose steps are not in the address: `/#acme` fills in the organization, and nothing else is taken from there. It asks the API by
   `emergency:*`, gets the session's cookie from it and goes to the application's page of that organization.
 - *The way to an identity provider and back* (`src/sso/`, at `/sso/<org>/<provider>`): a page of its own, as it alone may ask other
-  sites (`connect-src https:`) and it may use no passkeys.
+  sites (`connect-src https:`) and it may use no passkeys: a mistake in one page then does little in the other. It is no boundary, as
+  both are of one origin.
   1. On the first page the person presses for a company account; the page asks `GET /v1/orgs/<org>/signIn` and shows the providers. The press
      on one leaves word of it in the tab's `sessionStorage` (`src/shared/journey.ts`) and goes to that provider's page here.
   2. That page takes the word away, reads the provider's description, leaves the state, the nonce and the PKCE verifier in the same place, and
