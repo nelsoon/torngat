@@ -1503,6 +1503,10 @@ instance's link cleared (one transaction).
   none, which the gate takes as it is. One that cannot be read refuses these writes, but for the stop of a provider,
   which leaves it as it is. Each is made on the proof of its request (`crates/apiserver/src/auth/proof.rs`), as an
   organization's are.
+- A web sign-in at a provider that asks our client for a secret (#558, being built): `crates/keys` seals that
+  secret under the platform key as it wraps a project's key (`Secret::seal`, `Text`, `src/text.rs`), padded to one
+  length and bound to the organization, the provider and a hash of its issuer, web client id and certificate
+  (`ProviderBinding`). Nothing calls it yet.
 - `crates/fetch`: which addresses may be reached for a tenant or an organization, and one GET to a
   checked one. The node's image downloads and the fetch of sign-in keys both go through it.
 - Workload identity: every workload gets short-lived OIDC tokens; external identities are

@@ -3,24 +3,28 @@
 //! The platform key is a file on the controller's (sealed) root. Project keys never leave the
 //! control plane; volume keys go to the node that has the volume. The store only holds wrapped keys.
 //! Wrapping is AES-256-GCM with a random nonce. What a key is for is authenticated with it, so a
-//! wrapped key that was moved to another record does not unwrap.
+//! wrapped key that was moved to another record does not unwrap. A short text that a customer gave
+//! to keep is sealed the same way ([`Text`]).
 
 #![forbid(unsafe_code)]
 
 mod platform;
 mod recovery;
+mod text;
 
 use ring::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use serde::{Deserialize, Serialize};
 use torngat_pki::{hex, unhex};
 use uuid::Uuid;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 pub use platform::PlatformKey;
 pub use recovery::{Recovery, RecoveryCode, RecoveryError};
+pub use text::{MAX_TEXT_LEN, ProviderBinding, SealedText, Text};
 
 pub const KEY_LEN: usize = 32;
-const WRAPPED_LEN: usize = NONCE_LEN + KEY_LEN + 16;
+const TAG_LEN: usize = 16;
+const WRAPPED_LEN: usize = NONCE_LEN + KEY_LEN + TAG_LEN;
 
 #[derive(Debug, thiserror::Error)]
 pub enum KeyError {
@@ -29,6 +33,8 @@ pub enum KeyError {
     Unwrap,
     #[error("malformed key")]
     Malformed,
+    #[error("a text to seal has 1 to {MAX_TEXT_LEN} bytes")]
+    TextLength,
     #[error("randomness unavailable")]
     Random,
     #[error("io: {0}")]
@@ -53,6 +59,13 @@ pub enum Purpose<'a> {
     Volume { volume: Uuid },
     /// The authentication key of backups, under the platform key.
     Recovery { public: &'a str },
+    /// The secret of the client that an organization's web sign-in has at its provider (a
+    /// [`Text`]), under the platform key.
+    ProviderSecret {
+        organization: Uuid,
+        provider: Uuid,
+        binding: &'a ProviderBinding,
+    },
 }
 
 impl Purpose<'_> {
@@ -63,6 +76,15 @@ impl Purpose<'_> {
             }
             Purpose::Volume { volume } => format!("torngat/v1/volume-key/{volume}").into_bytes(),
             Purpose::Recovery { public } => format!("torngat/v1/recovery/{public}").into_bytes(),
+            Purpose::ProviderSecret {
+                organization,
+                provider,
+                binding,
+            } => {
+                let binding = binding.as_str();
+                format!("torngat/v1/provider-secret/{organization}/{provider}/{binding}")
+                    .into_bytes()
+            }
         }
     }
 }
@@ -95,38 +117,45 @@ impl Secret {
         Ok(LessSafeKey::new(k))
     }
 
-    /// Encrypts `key` under this key. Random nonces are safe up to 2^32 wraps under one key.
-    pub fn wrap(&self, key: &Secret, purpose: Purpose<'_>) -> Result<Wrapped, KeyError> {
-        let mut nonce = [0; NONCE_LEN];
-        getrandom::fill(&mut nonce).map_err(|_| KeyError::Random)?;
-        let mut buf = [0; WRAPPED_LEN];
-        buf[..NONCE_LEN].copy_from_slice(&nonce);
-        let body = &mut buf[NONCE_LEN..NONCE_LEN + KEY_LEN];
-        body.copy_from_slice(key.expose());
-        let sealed = self.cipher()?.seal_in_place_separate_tag(
-            Nonce::assume_unique_for_key(nonce),
-            Aad::from(purpose.aad()),
-            body,
-        );
-        let Ok(tag) = sealed else {
-            buf.zeroize();
-            return Err(KeyError::Malformed);
-        };
-        buf[NONCE_LEN + KEY_LEN..].copy_from_slice(tag.as_ref());
-        Ok(Wrapped(hex(&buf)))
+    /// Encrypts in place what `buf` holds between the room for the nonce and that for the tag, and
+    /// fills both. Random nonces are safe up to 2^32 uses of one key, for keys and texts together.
+    fn seal_in(&self, buf: &mut [u8], purpose: Purpose<'_>) -> Result<(), KeyError> {
+        let (nonce, rest) = buf.split_at_mut(NONCE_LEN);
+        let (body, tag) = rest.split_at_mut(rest.len() - TAG_LEN);
+        getrandom::fill(nonce).map_err(|_| KeyError::Random)?;
+        let nonce = Nonce::try_assume_unique_for_key(nonce).map_err(|_| KeyError::Malformed)?;
+        let made = self
+            .cipher()?
+            .seal_in_place_separate_tag(nonce, Aad::from(purpose.aad()), body)
+            .map_err(|_| KeyError::Malformed)?;
+        tag.copy_from_slice(made.as_ref());
+        Ok(())
     }
 
-    pub fn unwrap(&self, wrapped: &Wrapped, purpose: Purpose<'_>) -> Result<Secret, KeyError> {
-        // Holds the plain key after opening.
-        let mut buf = Zeroizing::new(unhex::<WRAPPED_LEN>(&wrapped.0).ok_or(KeyError::Malformed)?);
+    /// Decrypts in place what [`Secret::seal_in`] left in `buf`.
+    fn open_in<'b>(&self, buf: &'b mut [u8], purpose: Purpose<'_>) -> Result<&'b [u8], KeyError> {
         let (nonce, body) = buf.split_at_mut(NONCE_LEN);
         let nonce = Nonce::try_assume_unique_for_key(nonce).map_err(|_| KeyError::Malformed)?;
         let plain = self
             .cipher()?
             .open_in_place(nonce, Aad::from(purpose.aad()), body)
             .map_err(|_| KeyError::Unwrap)?;
+        Ok(plain)
+    }
+
+    /// Encrypts `key` under this key.
+    pub fn wrap(&self, key: &Secret, purpose: Purpose<'_>) -> Result<Wrapped, KeyError> {
+        let mut buf = Zeroizing::new([0; WRAPPED_LEN]);
+        buf[NONCE_LEN..NONCE_LEN + KEY_LEN].copy_from_slice(key.expose());
+        self.seal_in(buf.as_mut(), purpose)?;
+        Ok(Wrapped(hex(buf.as_ref())))
+    }
+
+    pub fn unwrap(&self, wrapped: &Wrapped, purpose: Purpose<'_>) -> Result<Secret, KeyError> {
+        // Holds the plain key after opening.
+        let mut buf = Zeroizing::new(unhex::<WRAPPED_LEN>(&wrapped.0).ok_or(KeyError::Malformed)?);
         let mut key = Zeroizing::new([0; KEY_LEN]);
-        key.copy_from_slice(plain);
+        key.copy_from_slice(self.open_in(buf.as_mut(), purpose)?);
         Ok(Secret(key))
     }
 }
