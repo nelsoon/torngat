@@ -9,6 +9,9 @@
 //!   that are not known are refused on both sides, and whole numbers are exact;
 //! - at most [`CONNECTIONS`] requests at once, and [`ANSWER_WITHIN`] for each ([`client`]).
 //!
+//! It is asked about custom limits (#561), and about the conditions of role bindings and deny rules
+//! (#559, #560). A program serves the views of the one or of the other, and a [`Formulas`] is of one.
+//!
 //! The program is not trusted beyond the truth of a formula: whatever it says that is not in the
 //! protocol fails the whole call, and only a clear `true` passes ([`Evaluated::passes`]). None of
 //! its words are for a customer: a failure is one of a closed list of reasons ([`Reason`]), and the name
@@ -17,8 +20,12 @@
 #![forbid(unsafe_code)]
 
 pub mod client;
+mod condition;
 pub mod frame;
 pub mod message;
 
 pub use client::{ANSWER_WITHIN, Answered, CONNECTIONS, CallError, Down, Formulas};
-pub use message::{Checked, Evaluated, MAX_FORMULAS, MAX_INPUT, PROTOCOL, Reason};
+pub use message::{
+    Checked, CheckedCondition, Evaluated, MAX_CONDITIONS, MAX_CONDITIONS_CHECKED, MAX_FORMULAS,
+    MAX_INPUT, MeasuredCondition, NamedTag, PROTOCOL, Reason,
+};

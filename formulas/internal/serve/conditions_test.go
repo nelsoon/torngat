@@ -12,8 +12,8 @@ import (
 	"github.com/nelsoon/torngat/formulas/internal/wire"
 )
 
-// conditions is a server for 96 formulas in a request on a view that is not released: what the
-// conditions of roles (#561) will ask. The protocol has 8.
+// conditions is a server for 96 formulas in a request on a view that is not released: more of the
+// language than condition/1 has, for the times that 96 take. condition_view_test.go has condition/1.
 func conditions(t testing.TB) started {
 	t.Helper()
 	text := map[string]any{"map": "string"}

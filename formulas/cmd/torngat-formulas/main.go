@@ -1,7 +1,8 @@
 // torngat-formulas checks and runs the formulas that customers write (#561), for the API and in a
 // process of its own without rights: docs/ARCHITECTURE.md.
 //
-//	torngat-formulas SOCKET
+//	torngat-formulas SOCKET             serves the views of the custom limits
+//	torngat-formulas SOCKET conditions  serves that of the conditions of access, and no other
 package main
 
 import (
@@ -18,6 +19,7 @@ import (
 	"github.com/nelsoon/torngat/formulas"
 	"github.com/nelsoon/torngat/formulas/internal/formula"
 	"github.com/nelsoon/torngat/formulas/internal/serve"
+	"github.com/nelsoon/torngat/formulas/internal/wire"
 )
 
 // memory is where Go begins to work hard at freeing memory: under the 256 MiB at which the kernel
@@ -29,14 +31,30 @@ func main() {
 	debug.SetMemoryLimit(memory)
 	// The end of the program shows no stack, which could hold a word of a formula.
 	debug.SetTraceback("none")
-	if len(os.Args) != 2 {
-		log.Fatal("usage: torngat-formulas SOCKET")
+	switch args := os.Args[1:]; {
+	case len(args) == 1:
+		log.Fatal(serveOn(args[0]))
+	case len(args) == 2 && args[1] == "conditions":
+		log.Fatal(serveConditionsOn(args[0]))
 	}
-	log.Fatal(serveOn(os.Args[1]))
+	log.Fatal("usage: torngat-formulas SOCKET [conditions]")
 }
 
 func serveOn(path string) error {
-	views, err := formula.LoadViews(formulas.Views)
+	return serveViews(path, formulas.Views, wire.MaxFormulas)
+}
+
+func serveConditionsOn(path string) error {
+	views, err := formulas.Conditions()
+	if err != nil {
+		return err
+	}
+	return serveViews(path, views, wire.MaxConditions)
+}
+
+// serveViews serves these views, with at most `most` formulas in a request.
+func serveViews(path string, declared fs.FS, most int) error {
+	views, err := formula.LoadViews(declared)
 	if err != nil {
 		return err
 	}
@@ -56,7 +74,9 @@ func serveOn(path string) error {
 		return err
 	}
 	log.Print("ready")
-	return serve.New(formula.NewEngine(views), formula.Implementation).Serve(l)
+	s := serve.New(formula.NewEngine(views), formula.Implementation)
+	s.MaxFormulas = most
+	return s.Serve(l)
 }
 
 // checkDirectory refuses a directory that is not as the controller program's unit makes it: the

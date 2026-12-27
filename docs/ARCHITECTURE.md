@@ -926,6 +926,18 @@ Only the API writes a type's record; the controller's passes read it, whether it
   runs on a controller and a standby controller ([the formula program](#the-formula-program)); nothing asks it yet.
   `formulas/README.md` has the rules for its tests and for another version of the library.
 
+  The same program judges the **conditions** of role bindings and deny rules (below) when it is started with the word
+  `conditions`: it then serves one view, `condition/1` (`formulas/conditions/views/`, made from
+  `crates/formula-client/src/condition.rs`), takes 96 formulas in a request instead of 8, and answers no limit. The view
+  has `resource.tags` and `request.time`. `resource` is the organization or the project that is asked about, and its tags
+  are its own and those that it inherits; another meaning of either is another view. Its part of the language is a list of its own
+  (`ofConditions`), shorter than that of the limits: no arithmetic, no function on texts or lists, no loop. A tag is asked for by its exact key and compared with exact values only
+  (`has(resource.tags.env)`, `'env' in resource.tags`, `==`, `!=` and `in ['a', 'b']`; `resource.tags['cost-center']` for a
+  key with a hyphen), and the check answers which keys and values those are. A time is compared with another, or with one
+  that is written (`timestamp('2027-03-01T00:00:00Z')`); there are no durations. The API gives the time: the program never
+  reads a clock for it. In the client that is `Formulas::for_conditions`, `check_conditions` (32 formulas at most, as its answer repeats the values) and `evaluate_conditions`. No
+  unit starts it for conditions yet, and nothing asks it.
+
   `GET /v1/roles` and `GET /v1/roles/{role}` (`crates/apiserver/src/roles.rs`) answer the predefined roles from
   the catalogue, the same for every caller; nothing is read.
 
@@ -979,7 +991,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   and for 16 KiB of them (`room_for`). A deny rule can have a condition of the same form, in its record and within its
   8 KiB. It refuses unless the formula is false: with no answer nothing is decided. A rule without a condition refuses
   whatever the others say. `formulas_asked` names the formulas of both. Every answer that has the binding or the rule shows
-  it as `spec.condition` (`api/src/condition.rs`). Nothing stores or runs one yet.
+  it as `spec.condition` (`api/src/condition.rs`). Nothing stores one yet, or asks the formula
+  program about one.
 
   Tag keys are made, listed, read and deleted at `/v1/orgs/{org}/tagKeys` (`crates/apiserver/src/tags.rs`), with
   `iam.tagKeys.create`, `list` and `delete` asked on the organization; a value is added to a key at

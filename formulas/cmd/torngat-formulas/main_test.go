@@ -36,7 +36,7 @@ type program struct {
 	said bytes.Buffer
 }
 
-func run(t *testing.T) *program {
+func run(t *testing.T, args ...string) *program {
 	t.Helper()
 	// Not t.TempDir: with the test's name in it a socket's path can be too long.
 	dir, err := os.MkdirTemp("", "")
@@ -59,7 +59,7 @@ func run(t *testing.T) *program {
 		l.SetUnlinkOnClose(false)
 		l.Close()
 	}
-	p.Cmd = exec.Command(bin, p.socket)
+	p.Cmd = exec.Command(bin, append([]string{p.socket}, args...)...)
 	p.Env = append(os.Environ(), "GOMAXPROCS="+ofUnit(t, "Environment=GOMAXPROCS"))
 	p.Stdout, p.Stderr = &p.said, &p.said
 	if err := p.Start(); err != nil {
@@ -317,6 +317,27 @@ func costlyRequests(t *testing.T, p *program) {
 	t.Logf("half of the requests within %s, all within %s", took[len(took)/2], took[len(took)-1])
 	if took[len(took)-1] > 5*time.Second {
 		t.Errorf("a request took %s", took[len(took)-1])
+	}
+}
+
+// One program serves the limits or the conditions, by its argument: neither answers the other's view.
+func TestAProgramServesLimitsOrConditions(t *testing.T) {
+	limits, conditions := run(t), run(t, "conditions")
+	onLimits := request("check", []string{"true"}, "")
+	onConditions := strings.Replace(onLimits, "limit/instance/1", "condition/1", 1)
+	for _, c := range []struct {
+		p        *program
+		asked    string
+		answered bool
+	}{{limits, onLimits, true}, {limits, onConditions, false}, {conditions, onConditions, true}, {conditions, onLimits, false}} {
+		if answer, err := c.p.ask(c.asked); (err == nil) != c.answered {
+			t.Errorf("%s: %q, %v", c.asked, answer, err)
+		}
+	}
+	for _, args := range [][]string{{}, {"s", "limits"}, {"s", ""}, {"s", "conditions", "limits"}} {
+		if out, err := exec.Command(limits.Path, args...).CombinedOutput(); err == nil || !strings.Contains(string(out), "usage: ") {
+			t.Errorf("%q: %s, %v", args, out, err)
+		}
 	}
 }
 

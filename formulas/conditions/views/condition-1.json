@@ -1,0 +1,15 @@
+{
+  "fields": {
+    "request": {
+      "object": {
+        "time": "time"
+      }
+    },
+    "resource": {
+      "object": {
+        "tags": "tags"
+      }
+    }
+  },
+  "view": "condition/1"
+}

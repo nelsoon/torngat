@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"regexp"
 	"strconv"
 
 	"cel.dev/cel-go/cel"
@@ -16,14 +17,20 @@ import (
 
 // View is what a formula can read: names, each with its type.
 type View struct {
-	Name   string
-	fields map[string]*kind
+	Name     string
+	fields   map[string]*kind
+	language language
+	// whether it has the tags of a node
+	tagged bool
 	env    *cel.Env
 }
 
-// kind is the type of a field: a truth value, a whole number, a text, or one of these made of them.
+// kind is the type of a field: a truth value, a whole number, a text, a time, or one of these made
+// of them.
 type kind struct {
 	t *cel.Type
+	// The tags of a node: a map of texts that a formula asks for exact keys and values alone.
+	tags bool
 	// of a list or a map (its keys are texts)
 	element *kind
 	// of an object
@@ -66,16 +73,19 @@ func LoadViews(dir fs.FS) (map[string]*View, error) {
 	return views, nil
 }
 
-// NewView declares a view from its fields, each "int", "bool", "string", {"list": type},
-// {"map": type} or {"object": {name: type}}.
+// NewView declares a view from its fields, each "int", "bool", "string", "time", "tags" (one at most),
+// {"list": type}, {"map": type} or {"object": {name: type}}.
 func NewView(name string, declared map[string]any) (*View, error) {
 	objects := provider{}
 	all, err := objects.declare(map[string]any{"object": declared})
 	if err != nil {
 		return nil, err
 	}
-	v := &View{Name: name, fields: all.fields}
-	options := append(language(), cel.CustomTypeProvider(objects))
+	v := &View{Name: name, fields: all.fields, language: ofLimits, tagged: all.holds(isTags)}
+	if v.tagged {
+		v.language = ofConditions
+	}
+	options := append(v.language.options(), cel.CustomTypeProvider(objects))
 	for name, k := range v.fields {
 		options = append(options, cel.Variable(name, k.t))
 	}
@@ -94,6 +104,11 @@ func (p provider) declare(said any) (*kind, error) {
 		return &kind{t: cel.BoolType}, nil
 	case "string":
 		return &kind{t: cel.StringType}, nil
+	case "time":
+		return &kind{t: cel.TimestampType}, nil
+	case "tags":
+		text := &kind{t: cel.StringType}
+		return &kind{t: cel.MapType(text.t, text.t), element: text, tags: true}, nil
 	}
 	of, ok := said.(map[string]any)
 	if !ok || len(of) != 1 {
@@ -174,9 +189,40 @@ func (v *View) Input(said map[string]any) (Input, bool) {
 
 func (k *kind) is(t types.Kind) bool { return k.t.Kind() == t }
 
+func isTags(k *kind) bool { return k.tags }
+
+// holds tells whether it, or one that is in it, is such a one.
+func (k *kind) holds(is func(*kind) bool) bool {
+	if is(k) || k.element != nil && k.element.holds(is) {
+		return true
+	}
+	for _, field := range k.fields {
+		if field.holds(is) {
+			return true
+		}
+	}
+	return false
+}
+
+// written is how a time is written, in a formula and in an input. It is less than cel-go takes, which
+// has small letters and any number of digits too: another implementation may not.
+var written = regexp.MustCompile(`^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?(Z|[+-]\d\d:\d\d)$`)
+
+// instant reads a time, from year 1 to year 9999.
+func instant(text string) (types.Timestamp, bool) {
+	if !written.MatchString(text) {
+		return types.Timestamp{}, false
+	}
+	t, ok := types.String(text).ConvertToType(types.TimestampType).(types.Timestamp)
+	return t, ok
+}
+
 func (k *kind) value(said any) (any, bool) {
 	switch said := said.(type) {
 	case string:
+		if k.is(types.TimestampKind) {
+			return instant(said)
+		}
 		return said, k.is(types.StringKind)
 	case bool:
 		return said, k.is(types.BoolKind)

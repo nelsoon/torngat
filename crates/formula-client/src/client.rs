@@ -5,6 +5,7 @@
 //! request's. A request that was sent is followed to its answer or its time limit also when its
 //! caller has gone away, and holds its place until then: the program is still at work on it.
 
+use std::collections::BTreeMap;
 use std::io::{self, ErrorKind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,14 +15,18 @@ use std::time::Duration;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::{RawValue, to_raw_value};
+use time::OffsetDateTime;
 use tokio::net::UnixStream;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
+use torngat_api::Name;
 use torngat_api::custom_limit::{LimitedKind, scan};
 
-use crate::frame::{read_frame, write_frame};
+use crate::condition::Input;
+use crate::frame::{MAX_FRAME, read_frame, write_frame};
 use crate::message::{
-    Answer, Checked, Evaluated, Hello, MAX_FORMULAS, MAX_INPUT, Of, Op, PROTOCOL, Request, decode,
+    Answer, Checked, CheckedCondition, Evaluated, Hello, MAX_INPUT, Of, Op, PROTOCOL, Request,
+    View, decode,
 };
 
 /// Most connections, so most requests at once.
@@ -33,8 +38,8 @@ pub const ANSWER_WITHIN: Duration = Duration::from_millis(250);
 /// Why a call has no answer. None of its formulas passes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum CallError {
-    /// More formulas or a larger input than a request holds, or a formula that the scan refuses:
-    /// nothing was sent.
+    /// More formulas or a larger input than a request holds, a formula that the scan refuses, or one
+    /// on a view that this client is not for: nothing was sent.
     #[error("a request that the formula program is not asked")]
     Unasked,
     /// Every connection was in use all along: nothing was sent.
@@ -101,6 +106,8 @@ type Idle = Arc<Mutex<Vec<Connection>>>;
 #[derive(Debug)]
 pub struct Formulas {
     socket: PathBuf,
+    /// All that its program must serve, and all that it is asked.
+    views: Vec<View>,
     within: Duration,
     places: Arc<Semaphore>,
     idle: Idle,
@@ -109,10 +116,20 @@ pub struct Formulas {
 }
 
 impl Formulas {
-    /// The program that serves `socket`. Nothing is asked yet.
+    /// The program that serves `socket`, for custom limits. Nothing is asked yet.
     pub fn new(socket: PathBuf) -> Self {
+        Self::on(socket, LimitedKind::ALL.map(View::Limit).into())
+    }
+
+    /// The program that serves `socket`, for conditions.
+    pub fn for_conditions(socket: PathBuf) -> Self {
+        Self::on(socket, vec![View::Condition])
+    }
+
+    fn on(socket: PathBuf, views: Vec<View>) -> Self {
         Self {
             socket,
+            views,
             within: ANSWER_WITHIN,
             places: Arc::new(Semaphore::new(CONNECTIONS)),
             idle: Idle::default(),
@@ -132,7 +149,8 @@ impl Formulas {
         kind: LimitedKind,
         formulas: &[&str],
     ) -> Result<Answered<Checked>, CallError> {
-        self.call(Op::Check, kind, formulas, None).await
+        self.call(Op::Check, View::Limit(kind), formulas, None)
+            .await
     }
 
     /// Runs each formula on `input`, which has the fields of the view of `kind`.
@@ -143,17 +161,41 @@ impl Formulas {
         input: &impl Serialize,
     ) -> Result<Answered<Evaluated>, CallError> {
         let input = to_raw_value(input).map_err(|_| CallError::Unasked)?;
-        self.call(Op::Evaluate, kind, formulas, Some(&input)).await
+        self.call(Op::Evaluate, View::Limit(kind), formulas, Some(&input))
+            .await
+    }
+
+    /// Whether each formula can be kept for a condition, and the tags that it names. Runs none.
+    /// At most [`MAX_CONDITIONS_CHECKED`](crate::MAX_CONDITIONS_CHECKED) of them.
+    pub async fn check_conditions(
+        &self,
+        formulas: &[&str],
+    ) -> Result<Answered<CheckedCondition>, CallError> {
+        self.call(Op::Check, View::Condition, formulas, None).await
+    }
+
+    /// Runs each formula for a node with `tags`, at `time`. A formula that asks for the value of a tag
+    /// that is not there has no answer ([`Reason::MissingKey`](crate::Reason::MissingKey)).
+    pub async fn evaluate_conditions(
+        &self,
+        formulas: &[&str],
+        tags: &BTreeMap<Name, String>,
+        time: OffsetDateTime,
+    ) -> Result<Answered<Evaluated>, CallError> {
+        let input = to_raw_value(&Input::new(tags, time)).map_err(|_| CallError::Unasked)?;
+        self.call(Op::Evaluate, View::Condition, formulas, Some(&input))
+            .await
     }
 
     async fn call<T: DeserializeOwned + Serialize + Of + Send + 'static>(
         &self,
         op: Op,
-        kind: LimitedKind,
+        view: View,
         formulas: &[&str],
         input: Option<&RawValue>,
     ) -> Result<Answered<T>, CallError> {
-        let fits = (1..=MAX_FORMULAS).contains(&formulas.len())
+        let fits = self.views.contains(&view)
+            && (1..=view.max_formulas(op)).contains(&formulas.len())
             && input.is_none_or(|i| i.get().len() <= MAX_INPUT)
             && formulas.iter().all(|f| scan(f).is_ok());
         if !fits {
@@ -163,11 +205,15 @@ impl Formulas {
         let request = Request {
             id,
             op,
-            env: kind.view(),
+            env: view.name(),
             formulas,
             input,
         };
         let request = serde_json::to_vec(&request).map_err(|_| CallError::Unasked)?;
+        // Conditions alone can be so many and so long.
+        if request.len() > MAX_FRAME {
+            return Err(CallError::Unasked);
+        }
 
         let within = self.within;
         let Ok(Ok(place)) = timeout(within, self.places.clone().acquire_owned()).await else {
@@ -185,7 +231,7 @@ impl Formulas {
         // A task of its own, which goes on when this call is dropped.
         let asked = tokio::spawn(async move {
             let _place = place;
-            let ask = ask(connection, &request, id, kind, &formulas);
+            let ask = ask(connection, &request, id, view, &formulas);
             let (connection, results) = timeout(within, ask).await.ok()??;
             let implementation = connection.implementation.clone();
             idle.lock()
@@ -210,14 +256,14 @@ impl Formulas {
         let mut stream = UnixStream::connect(&self.socket).await?;
         let hello = Hello {
             protocol: PROTOCOL,
-            views: LimitedKind::ALL.map(|k| k.view().to_owned()).into(),
+            views: self.views.iter().map(|v| v.name().to_owned()).collect(),
             implementation: concat!("torngat ", env!("CARGO_PKG_VERSION")).to_owned(),
         };
-        let hello = serde_json::to_vec(&hello).map_err(|_| Down::OtherVersion)?;
-        write_frame(&mut stream, &hello).await?;
+        let said = serde_json::to_vec(&hello).map_err(|_| Down::OtherVersion)?;
+        write_frame(&mut stream, &said).await?;
         let program = read_frame(&mut stream).await?;
         match decode::<Hello>(&program) {
-            Some(program) if program.serves_all() => Ok(Connection {
+            Some(program) if program.serves_all(&hello.views) => Ok(Connection {
                 stream,
                 implementation: program.implementation,
             }),
@@ -232,7 +278,7 @@ async fn ask<T: DeserializeOwned + Serialize + Of>(
     mut connection: Connection,
     request: &[u8],
     id: u64,
-    kind: LimitedKind,
+    view: View,
     formulas: &[String],
 ) -> Option<(Connection, Vec<T>)> {
     write_frame(&mut connection.stream, request).await.ok()?;
@@ -243,6 +289,6 @@ async fn ask<T: DeserializeOwned + Serialize + Of>(
         && results
             .iter()
             .zip(formulas)
-            .all(|(r, f)| r.can_be_of(f, kind));
+            .all(|(r, f)| r.can_be_of(f, view));
     right.then_some((connection, results))
 }
