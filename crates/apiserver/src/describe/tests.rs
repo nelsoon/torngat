@@ -1052,9 +1052,12 @@ async fn every_described_read_takes_the_parameters_of_a_read() {
     let store = crate::testing::open_store(dir.path()).await;
     // Without them a list is `404` before its query is looked at.
     crate::testing::write_project(&store, "x", "x").await;
-    let account = torngat_store::Key::new("iam", ["orgs", "x", "serviceaccounts", "x"]).unwrap();
-    let there = store.put(account, b"{}".to_vec(), torngat_store::Precondition::None);
-    there.await.unwrap();
+    for org in ["x", "system"] {
+        let account = ["orgs", org, "serviceaccounts", "x"];
+        let account = torngat_store::Key::new("iam", account).unwrap();
+        let there = store.put(account, b"{}".to_vec(), torngat_store::Precondition::None);
+        there.await.unwrap();
+    }
     crate::ensure_platform_organization(&store).await.unwrap();
     let made = Request::post("/v1/orgs/system/projects?project_id=x")
         .extension(crate::testing::admin())

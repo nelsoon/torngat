@@ -281,6 +281,7 @@ fn a_second_write_follows_its_first_commit() {
                 "self.operate(ask)",
                 "VOLUMES.create_in(",
                 "write_at(by, of, Some(at)",
+                "write_on(&by, &on.of, at",
             ];
             let first = writes.iter().filter_map(|w| body.rfind(w)).max();
             assert!(first.is_some(), "{file} {name}: nothing was written before");
@@ -291,6 +292,7 @@ fn a_second_write_follows_its_first_commit() {
     assert_eq!(
         found,
         [
+            "allowed.rs end_most",
             "auth/proof.rs operate_in_turn",
             "platform/nodes.rs remove_node",
             "platform/nodes.rs update_node",
