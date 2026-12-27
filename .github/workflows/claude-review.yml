@@ -21,21 +21,25 @@
 # `--body` text too, and the reviews here quote such options.
 # claude-code-action puts the base branch's .claude/ and CLAUDE.md in the working tree, so the
 # prompts read the PR's diff from the commits, not from the working tree.
+# `edited` is there for a changed base, which is another diff: until the security review of it has
+# ended, test-integrity fails on the label tests-weakened that approvals-reset adds (test-integrity.yml).
+# A changed title or description (the risk review writes one) runs no job, and has a concurrency group
+# of its own, so that it does not cancel a review.
 name: claude-review
 on:
   pull_request:
-    types: [opened, synchronize, ready_for_review, reopened]
+    types: [opened, synchronize, ready_for_review, reopened, edited]
 permissions:
   contents: read
   pull-requests: write
   issues: write
   id-token: write
 concurrency:
-  group: claude-review-${{ github.event.pull_request.number }}
+  group: claude-review-${{ github.event.pull_request.number }}${{ github.event.action == 'edited' && github.event.changes.base.ref.from == '' && format('-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 jobs:
   risk-review:
-    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
+    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && (github.event.action != 'edited' || github.event.changes.base.ref.from != '')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -96,9 +100,9 @@ jobs:
           fi
   security-review:
     # Prompt adapted from anthropics/claude-code-security-review (MIT); runs on the subscription
-    # token via claude-code-action. The prompt is read from the base branch so a PR cannot weaken
-    # its own review (falls back to the PR's copy only while the base has none).
-    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft
+    # token via claude-code-action. The prompt is read from main so a PR cannot weaken
+    # its own review (falls back to the PR's copy only while main has none).
+    if: github.event.pull_request.head.repo.full_name == github.repository && !github.event.pull_request.draft && (github.event.action != 'edited' || github.event.changes.base.ref.from != '')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -106,15 +110,22 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      # In a stack the review reads the PR's own changes, as the gates do (test-integrity.yml): else
+      # it would set tests-weakened on every PR above one that weakens a test. Where the gates fail
+      # (.github/pr-base.sh), it reads the whole diff against main.
       - id: prompt
         env:
-          BASE: ${{ github.base_ref }}
+          BASE: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR: ${{ github.event.pull_request.number }}
           REPO: ${{ github.repository }}
         run: |
           f=.github/prompts/security-review.md
-          body=$(git show "origin/$BASE:$f" 2>/dev/null || cat "$f")
-          body=${body//\{PR\}/$PR}; body=${body//\{REPO\}/$REPO}; body=${body//\{BASE\}/$BASE}
+          body=$(git show "refs/remotes/origin/$BASE:$f" 2>/dev/null || cat "$f")
+          script=$(git show "refs/remotes/origin/$BASE:.github/pr-base.sh" 2>/dev/null) || script='echo "$BASE"'
+          against=$(bash -c "$script") || against=$BASE
+          body=${body//\{PR\}/$PR}; body=${body//\{REPO\}/$REPO}; body=${body//\{BASE\}/$against}
           { echo "prompt<<__PROMPT_EOF__"; echo "$body"; echo "__PROMPT_EOF__"; } >> "$GITHUB_OUTPUT"
       - uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1
         with:
