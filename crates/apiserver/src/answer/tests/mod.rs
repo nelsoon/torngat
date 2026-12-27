@@ -492,6 +492,10 @@ impl Stored {
             put_stored(&stored);
             stored.uid = Uuid::from_u128(12);
             stored.role = RoleName::new("viewer").unwrap();
+            // To the organization's own person of the name, as a request can give it.
+            if let torngat_api::iam::Principal::User(who) = &mut stored.principal {
+                (who.organization, who.organization_uid) = (None, None);
+            }
             (stored.role_owner, stored.role_uid) = (None, None);
             stored.condition = None;
             put_stored(&stored);
