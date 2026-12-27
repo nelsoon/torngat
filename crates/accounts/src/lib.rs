@@ -34,6 +34,10 @@ mod code;
 mod passkey;
 mod seal;
 mod stored;
+#[cfg(any(test, feature = "test-util"))]
+#[path = "tests/device.rs"]
+#[allow(clippy::unwrap_used, missing_debug_implementations)]
+pub mod testing;
 #[cfg(test)]
 mod tests;
 

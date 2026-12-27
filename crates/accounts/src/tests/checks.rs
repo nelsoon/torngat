@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::json;
 use uuid::Uuid;
 
-use super::device::*;
+use crate::testing::*;
 use crate::{Asked, Enrolling, LIFETIME, Passkeys, Refused, SignInAnswer};
 
 #[test]
@@ -91,7 +91,7 @@ fn a_challenge_is_ours_whole_and_in_time() {
     let answer = d.signed(&asked);
     let at = |sealed: &str, org, seconds| {
         let when = now() + time::Duration::seconds(seconds);
-        let r = s.sign_in(org, sealed, &answer, who().account, &has, when);
+        let r = s.finish_sign_in(org, sealed, &answer, who().account, &has, when);
         r.err()
     };
     let end = LIFETIME.whole_seconds();
@@ -167,7 +167,7 @@ fn a_used_challenge_is_refused_after_a_later_request() {
     let has = [passkey(&s, &d)];
     let at = |asked: &Asked, when| {
         let answer = d.signed(asked);
-        s.sign_in(ORG, &asked.sealed, &answer, who().account, &has, when)
+        s.finish_sign_in(ORG, &asked.sealed, &answer, who().account, &has, when)
             .err()
     };
     let used = s.begin_sign_in(ORG, now()).unwrap();
@@ -191,7 +191,7 @@ fn challenges_cost_no_memory() {
     let later = now() + LIFETIME * 2;
     let asked = s.begin_sign_in(ORG, later).unwrap();
     let answer = d.signed(&asked);
-    s.sign_in(ORG, &asked.sealed, &answer, who().account, &has, later)
+    s.finish_sign_in(ORG, &asked.sealed, &answer, who().account, &has, later)
         .unwrap();
     assert_eq!(
         s.seal.used(),

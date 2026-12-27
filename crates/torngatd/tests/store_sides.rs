@@ -603,6 +603,11 @@ const FUNCTIONS: &[(&str, &str, &[Side])] = &[
 /// function, why).
 const KEYLESS: &[(&str, &str, &str)] = &[
     (
+        "crates/apiserver/src/auth/emergency.rs",
+        "commit",
+        "its callers': the emergency account's session, and its record with a passkey's counter",
+    ),
+    (
         "crates/apiserver/src/auth/proof.rs",
         "get",
         "the key of its caller: the handle that a request writes with, on the proof of its decision",
@@ -4270,6 +4275,7 @@ const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
     ("crates/apiserver/src/auth.rs", "asked_of"),
     ("crates/apiserver/src/auth.rs", "credential"),
     ("crates/apiserver/src/auth.rs", "is_a_customer_s"),
+    ("crates/apiserver/src/auth/emergency.rs", "let_in"),
     ("crates/apiserver/src/handlers.rs", "get_operation"),
     ("crates/apiserver/src/identity_providers.rs", "create_in"),
     ("crates/apiserver/src/routes.rs", "of_organization"),

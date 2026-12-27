@@ -54,6 +54,14 @@ impl As {
         )
     }
 
+    /// The emergency account `account` of the organization `org`.
+    fn emergency(org: Uuid, account: Uuid) -> Self {
+        let mut one = Self::of(org, "account");
+        (one.0.provider_uid, one.0.emergency) = (account, true);
+        one.0.groups = torngat_api::identity::Groups::Stated(Vec::new());
+        one
+    }
+
     /// `id` of the platform's provider.
     fn operator(id: &str) -> Self {
         Self(
@@ -639,6 +647,11 @@ async fn the_customers_side_answers_the_platform_organization_as_a_name_that_is_
         let system = keyless("system").await;
         assert_eq!(system.0, StatusCode::UNAUTHORIZED, "{r:?}");
         assert_eq!(system, keyless("nobody").await, "{r:?}");
+        // No credential is looked at: a key is told what nobody is.
+        if r.access == routes::Access::Stranger {
+            assert_eq!(ask("system", true, None).await, system, "{r:?}");
+            continue;
+        }
         // No role decides the exchange nor what is about one's own session: a key is told the same
         // of every organization, that it needs none. A person's token is another test's
         // (`a_side_reads_no_token_for_an_organization_of_the_other`).
@@ -1592,6 +1605,7 @@ mod accounts;
 mod constraints;
 mod custom;
 mod custom_routes;
+mod emergency;
 mod freeze;
 mod grants;
 mod proof;

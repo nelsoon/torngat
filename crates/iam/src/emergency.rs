@@ -3,6 +3,11 @@
 
 use torngat_api::Name;
 
+/// What stands for the provider in the name of an organization's emergency account, which has none
+/// (`user:orgs/acme/emergency/"account"`). No provider of an organization gets this name, so that nobody
+/// is taken for the account by it.
+pub const EMERGENCY_PROVIDER: &str = "emergency";
+
 /// The account, from the keyspace on. Its last uses are below it ([`emergency_use_path`]). The API that
 /// serves the sign-ins writes them.
 pub fn emergency_account_path(org: &Name) -> (&'static str, [&str; 5]) {
@@ -23,4 +28,10 @@ pub fn emergency_use_path<'a>(
 /// one it may only read (owner's decision Q799 b).
 pub fn emergency_code_path(org: &Name) -> (&'static str, [&str; 3]) {
     ("iam", ["emergency", "orgs", org.as_str()])
+}
+
+/// The one session of the account.
+pub fn emergency_session_path(org: &Name) -> (&'static str, [&str; 5]) {
+    let org = org.as_str();
+    ("iam", ["orgs", org, "local", "emergency", "session"])
 }

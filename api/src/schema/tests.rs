@@ -99,6 +99,7 @@ described! {
     crate::registration: CreateNodeRegistrationRequest, NodeRegistrationInfo;
     crate::scheduling: ResourceClaimSpec, DeviceRequest, Constraint, ResourceClaimStatus,
         Allocation, ResourceClaim;
+    crate::emergency: EmergencyChallenge, EmergencySignInRequest;
     crate::session: CreateSessionRequest, SessionInfo, CreateSessionResponse;
     crate::settings: TpmSettings, LevelSettings, LevelHold, BootSettings, NodeStreams,
         StreamsFrom, NodeStreamsSettings, BudgetMode, NodeWritesSettings, NodeWritesChange,

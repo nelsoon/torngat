@@ -23,6 +23,9 @@ pub const EXCHANGE: &str = "Asks no permission: for people of this organization,
 /// Of those about the caller's own session.
 pub const OWN_SESSION: &str = "Asks no permission: about the session that the request is made with. \
     An administrator's key has none.";
+/// Of a call that nobody has to be known for.
+pub const STRANGER: &str = "Asks for no credential, and looks at none: the sign-in of the \
+    organization's emergency account, which the web interface's sign-in pages alone may ask for.";
 /// Of one that also asks that they belong to the organization in the path.
 pub const BELONGS: &str = "Asks no permission: for people who are signed in to this organization, \
     whatever their roles, and for an administrator's key.";

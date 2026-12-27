@@ -277,9 +277,9 @@ impl<'a> Stored<'a> {
         let count_key = count_key(self.org)?;
         let state = state_key(&organization(self.org))?;
         let mut conditions = vec![
-            at(state, revision(&found.state)),
-            at(found.record.key.clone(), found.record.revision),
-            at(count_key.clone(), revision(&found.count)),
+            as_it_was(state, revision(&found.state)),
+            as_it_was(found.record.key.clone(), found.record.revision),
+            as_it_was(count_key.clone(), revision(&found.count)),
         ];
         let mut operations = vec![Operation::Put {
             key: count_key,
@@ -554,30 +554,41 @@ impl Exchange {
 
     fn answer(
         &self,
-        mut by: Principal,
+        by: Principal,
         token: SessionToken,
         session: &StoredSession,
     ) -> Result<NewSession, ApiError> {
         let (id, client) = (token.id().id(), session.client());
         let (person, source) = (by.name(), self.source);
         tracing::info!(%person, session = id, %client, ?source, "signed in: a session was made");
-        let told = session_info(id, session);
-        let mut text = token.encode();
-        let cookie = is_web(session)
-            .then(|| session_cookie(SignedInNow::of(&self.caller)?.org, &text, told.expires_in))
-            .transpose()?;
-        if let Principal::User(person) = &mut by {
-            person.until = told.expire_time;
-        }
-        Ok(NewSession {
-            told: CreateSessionResponse {
-                token: cookie.is_none().then(|| std::mem::take(&mut *text)),
-                session: told,
-                who: tokens::who(by),
-            },
-            cookie,
-        })
+        let org = SignedInNow::of(&self.caller)?.org;
+        told_once(by, org, &token, session)
     }
+}
+
+/// The answer that gives `by` their new session at `org`, whose text is in no other.
+pub(super) fn told_once(
+    mut by: Principal,
+    org: &Name,
+    token: &SessionToken,
+    session: &StoredSession,
+) -> Result<NewSession, ApiError> {
+    let told = session_info(token.id().id(), session);
+    let mut text = token.encode();
+    let cookie = is_web(session)
+        .then(|| session_cookie(org, &text, told.expires_in))
+        .transpose()?;
+    if let Principal::User(person) = &mut by {
+        person.until = told.expire_time;
+    }
+    Ok(NewSession {
+        told: CreateSessionResponse {
+            token: cookie.is_none().then(|| std::mem::take(&mut *text)),
+            session: told,
+            who: tokens::who(by),
+        },
+        cookie,
+    })
 }
 
 /// What its holder is told of a session.
@@ -613,7 +624,7 @@ fn count_key(org: &Name) -> Result<Key, ApiError> {
 }
 
 /// That `key` is as it was read.
-fn at(key: Key, revision: Option<u64>) -> Condition {
+pub(super) fn as_it_was(key: Key, revision: Option<u64>) -> Condition {
     match revision {
         Some(revision) => Condition::Revision { key, revision },
         None => Condition::Absent { key },

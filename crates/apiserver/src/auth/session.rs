@@ -16,7 +16,7 @@ use sha2::{Digest, Sha256};
 use torngat_api::Name;
 use torngat_api::session::{SessionInfo, WEB_CLIENT};
 use torngat_api::view::Empty;
-use torngat_iam::{Owner, StoredSession, session_path};
+use torngat_iam::{Owner, SessionDamage, StoredSession, session_path};
 use torngat_pki::SessionToken;
 use torngat_store::{Key, ReadSet, Versioned};
 
@@ -114,8 +114,12 @@ impl Sent {
     /// only such a one is: a text copied out of a browser is no bearer.
     pub(super) async fn check(&self, state: &AppState) -> Result<Caller, ApiError> {
         let token = self.token.as_ref().ok_or(ApiError::Unauthenticated)?;
-        let (keyspace, path) = session_path(&self.org, token.id());
-        let key = store_key(keyspace, &path)?;
+        let key = if emergency::is_its(token.id(), &self.org) {
+            emergency::session_key(&self.org)?
+        } else {
+            let (keyspace, path) = session_path(&self.org, token.id());
+            store_key(keyspace, &path)?
+        };
         let read = read(state, &self.org, key.clone(), self.by.session_read()).await;
         let (owner, found) = read.map_err(|e| match e {
             Unread::Busy => ApiError::SignInUnchecked,
@@ -129,7 +133,17 @@ impl Sent {
         let stored = owner.zip(found).and_then(|(owner, v)| {
             let owner = Owner::Organization(owner);
             let read = StoredSession::decode(owner, token.id(), &v.value);
-            read.map_err(|e| self.damaged(&e)).ok()
+            match read {
+                Ok(session) => Some(session),
+                // In the one place of the emergency account's session, another is a newer sign-in's.
+                Err(SessionDamage::AnotherHolder) if emergency::is_its(token.id(), &self.org) => {
+                    None
+                }
+                Err(e) => {
+                    self.damaged(&e);
+                    None
+                }
+            }
         });
         // The same work whether or not there is one.
         let proved = token.proves(stored.as_ref().map(StoredSession::secret_sha256));
@@ -137,7 +151,9 @@ impl Sent {
         let Some(stored) = stored else {
             return Err(ApiError::Unauthenticated);
         };
-        if stored.ended(now()) {
+        // One made in the future was not made here: with a time of its own it would last as long as it says.
+        let at = now();
+        if stored.ended(at) || stored.create_time() > at.saturating_add(torngat_oidc::LEEWAY) {
             return Err(ApiError::SessionEnded);
         }
         let person = stored.person().ok_or(ApiError::Unauthenticated)?;
@@ -167,7 +183,7 @@ impl Sent {
     }
 
     /// A stored session that lets nobody in. Whoever sent its name may not know its secret.
-    fn damaged(&self, why: &torngat_iam::SessionDamage) {
+    fn damaged(&self, why: &SessionDamage) {
         static LAST: Mutex<Option<Instant>> = Mutex::new(None);
         if due(&LAST) {
             tracing::warn!(org = %self.org, error = %why, "a stored session lets nobody in");
@@ -181,15 +197,19 @@ pub(super) fn is_web(session: &StoredSession) -> bool {
 }
 
 /// Refuses who came by a provider that has other settings now than they signed in under: stopped,
-/// everybody signed out, or gone. In the view of the decision that `read` is for; nothing to say where
-/// that read no provider.
+/// everybody signed out, or gone; and the emergency account unless it is open by the code that it had
+/// answered then ([`Loaded::opened_by`]). In the view of the decision that `read` is for; nothing to say where
+/// that read neither.
 pub(super) fn still_vouched(caller: &Caller, read: &Loaded) -> Result<(), ApiError> {
-    match caller.vouched {
-        Some(by) if !read.nodes.is_empty() && read.provider_generation != Some(by.generation) => {
-            Err(ApiError::SessionEnded)
-        }
-        _ => Ok(()),
-    }
+    let Some(by) = caller.vouched.filter(|_| !read.nodes.is_empty()) else {
+        return Ok(());
+    };
+    let session = caller.session.as_ref();
+    let holds = match session.and_then(|open| open.stored.answered_code()) {
+        Some(code) => read.opened_by.as_deref() == Some(code),
+        None => read.provider_generation == Some(by.generation),
+    };
+    holds.then_some(()).ok_or(ApiError::SessionEnded)
 }
 
 /// The caller's own session, for the routes about it.
@@ -224,6 +244,9 @@ impl Current {
     /// Removes it, with the organization's count. One that is gone already is ended too, and so is each
     /// one of an organization that is: what is left of those goes with it, and no count is written.
     async fn end(&self) -> Result<(), ApiError> {
+        if self.open.stored.answered_code().is_some() {
+            return emergency::end(&self.state, &self.record).await;
+        }
         let stored = Stored::new(&self.state, &self.org);
         for tried in 0..TRIES {
             if tried > 0 {

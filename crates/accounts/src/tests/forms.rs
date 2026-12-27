@@ -4,8 +4,8 @@ use aws_lc_rs::digest::{SHA256, digest};
 use aws_lc_rs::signature as sig;
 use serde_json::{Value, json};
 
-use super::device::*;
 use crate::stored::Key;
+use crate::testing::*;
 use crate::{EnrolmentCode, Passkey, Refused, base64url};
 
 /// The key of RFC 6979, A.2.5, as a passkey of the first form.

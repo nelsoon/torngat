@@ -55,6 +55,7 @@ use crate::{ApiError, AppState, Gate, Listener, body_time, places, query};
 
 pub(crate) mod account;
 pub(crate) mod bounds;
+pub(crate) mod emergency;
 pub mod exchange;
 pub(crate) mod proof;
 pub(crate) mod session;
@@ -402,6 +403,14 @@ pub async fn gate(
 ) -> Result<Response, ApiError> {
     let state = &gate.state;
     let admitted = admit(&gate, req.method(), req.extensions()).await?;
+    // A customer's organization is an unknown path on the operators' side, by the steps below.
+    let operators = gate.only == Some(Side::Platform);
+    if admitted.route.is_some_and(|r| r.access == Access::Stranger)
+        && !(operators && is_a_customer_s(&mut req).await)
+    {
+        req.extensions_mut().remove::<ClientKey>();
+        return emergency::let_in(&gate, admitted, req, next).await;
+    }
     let place = admitted.place;
     // The raw key goes no further than this, nor does a token: a handler reads the principal.
     let presented = credential(&gate, &admitted, &mut req);
@@ -1009,7 +1018,7 @@ async fn needs_of(route: Option<&routes::Route>, req: &mut Request) -> Result<As
         Access::Needs(needs) => needs.of(&params).map(|(p, scope)| (Some(p), scope)),
         Access::SignedIn { scope } => scope.and_then(named),
         Access::Session => named(ScopeFrom::Organization),
-        Access::AnyCaller | Access::Exchange => None,
+        Access::AnyCaller | Access::Exchange | Access::Stranger => None,
     };
     let (permission, scope) =
         asked.ok_or_else(|| ApiError::Internal(format!("{access:?}: no scope in its path")))?;
@@ -2870,6 +2879,9 @@ mod tests {
                     } else if matches!(r.access, Access::Exchange | Access::Session) {
                         // An administrator's key needs no session, and has none.
                         assert_eq!(answer.0.status(), StatusCode::BAD_REQUEST, "{r:?}");
+                    } else if r.access == Access::Stranger {
+                        // Nobody signs in so here, and no credential is looked at.
+                        assert_eq!(answer.0.status(), StatusCode::UNAUTHORIZED, "{r:?}");
                     } else {
                         assert_refused(evaluator, &answer, &format!("{r:?}"));
                     }

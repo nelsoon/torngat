@@ -120,6 +120,10 @@ const KNOWN: &[&str] = &[
     // sessions: on conditions of their own, the provider's record and the organization's state as the
     // token was checked against (`a_stop_during_an_exchange_wins`).
     "auth/exchange.rs commit: transact",
+    // The session of an organization's emergency account, by whoever holds its passkey or has that session,
+    // with what is recorded of the passkey: on the records that the passkey was checked against, or on the
+    // session's (`a_sign_in_is_written_only_over_the_records_it_was_checked_against`).
+    "auth/emergency.rs commit: transact",
     // The uid of what a create makes (#571): asking for one writes nothing.
     "creates.rs with_new_uid: fresh_uid",
     "creates.rs with_new_uid: new_uid",
@@ -308,7 +312,7 @@ fn every_create_and_resize_is_checked() {
         "platform/nodes.rs update_node: update_object",
         "tenancy.rs update: update_object",
     ];
-    const DIRECT: [&str; 61] = [
+    const DIRECT: [&str; 62] = [
         // What the ways above write with.
         "auth/proof.rs transact: .transact",
         "auth/proof.rs write_one: .transact",
@@ -353,6 +357,8 @@ fn every_create_and_resize_is_checked() {
         "tenancy/delete.rs put_back: write_at",
         // A person's session, what it takes the place of, and how many there are: no limit is on them.
         "auth/exchange.rs commit: .transact",
+        // The emergency account's one session, which is no resource either, and its own record.
+        "auth/emergency.rs commit: .transact",
         // An organization's service accounts and their keys: their numbers are bounded where they are
         // made, and none of the organization's limits is on them.
         "service_accounts.rs write: write_in",

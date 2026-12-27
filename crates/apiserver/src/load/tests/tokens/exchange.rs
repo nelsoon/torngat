@@ -542,8 +542,8 @@ async fn a_missing_count_is_made_from_the_rows() {
     s.end().await;
 }
 
-/// The read of a set, done, then held until it is let go: what changes meanwhile is after it.
-struct AfterRead(Arc<Held>);
+/// The read of a set with this key, done, then held until it is let go: what changes meanwhile is after it.
+struct AfterRead(Arc<Held>, &'static str);
 
 impl ReadIndexed for AfterRead {
     fn apply_read_index(&self, _: Instant) -> Answer<'_, u64> {
@@ -553,8 +553,7 @@ impl ReadIndexed for AfterRead {
     fn read_set(&self, set: ReadSet, _: Instant) -> Answer<'_, SetRead> {
         Box::pin(async move {
             let read = self.0.store.read_set(&set).await;
-            // Only the reads that an exchange and a sign-out write on have the count among their keys.
-            if set.keys().contains(&at(COUNT_KEY)) {
+            if set.keys().contains(&at(self.1)) {
                 self.0.entered.fetch_add(1, Ordering::SeqCst);
                 self.0.go.acquire().await?.forget();
             }
@@ -583,10 +582,17 @@ impl SignedIn {
 
     /// The same API, whose exchanges and sign-outs wait once they have read.
     pub(super) fn held_after_reading(&mut self) -> Arc<Held> {
-        let held = Held::new(&self.e.store);
-        let after = Arc::new(AfterRead(held.clone()));
-        self.e.st.seam = self.e.st.seam.clone().with_read_index(after);
+        // Only the reads that an exchange and a sign-out write on have the count among their keys.
+        let held = self.held_after_reading_of(COUNT_KEY);
         self.app = customers(&self.e.st, &self.keys);
+        held
+    }
+
+    /// Has the state of an API wait once it has read `key`.
+    pub(super) fn held_after_reading_of(&mut self, key: &'static str) -> Arc<Held> {
+        let held = Held::new(&self.e.store);
+        let after = Arc::new(AfterRead(held.clone(), key));
+        self.e.st.seam = self.e.st.seam.clone().with_read_index(after);
         held
     }
 }
@@ -873,12 +879,17 @@ async fn one_organization_s_exchanges_leave_places_to_others() {
 /// A request to exchange `token` whose body never ends, and gives `read` a permit when it is first read.
 fn stuck(token: &str, read: &Arc<Semaphore>) -> Request<Body> {
     let mut req = exchange(token);
+    *req.body_mut() = endless(read);
+    req
+}
+
+/// A body that never ends, and gives `read` a permit when it is first read.
+pub(super) fn endless(read: &Arc<Semaphore>) -> Body {
     let read = read.clone();
-    *req.body_mut() = Body::from_stream(futures_util::stream::once(async move {
+    Body::from_stream(futures_util::stream::once(async move {
         read.add_permits(1);
         std::future::pending::<Result<axum::body::Bytes, std::io::Error>>().await
-    }));
-    req
+    }))
 }
 
 /// N7: the exchange is the one route whose body somebody without any role may send. Bodies that never
@@ -1136,6 +1147,12 @@ async fn a_session_secret_never_reaches_the_log_or_an_error() {
 /// the file that makes a session's key, or the prefix of an organization's sessions, is the exchange
 /// alone, and each of its transactions has a count. What a deleted organization left goes all at once,
 /// its count too (`tenancy/delete.rs`), on the condition that it is gone.
+///
+/// The one exception is the session of an organization's emergency account (`auth/emergency.rs`,
+/// `emergency_session_path`). It is at one key, whose path is of the organization alone, so there is never
+/// more than one, whatever the number of sign-ins (`there_is_never_more_than_one_emergency_session`): there is
+/// nothing to count, and in the count it would take a place from the people, or be refused in a full
+/// organization, which it must not be. That file names no other session.
 #[test]
 fn every_writer_of_a_session_writes_the_count() {
     let mut dirs = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..")];
@@ -1168,14 +1185,25 @@ fn every_writer_of_a_session_writes_the_count() {
     assert!(read > 100, "{read} files");
     named.sort();
     let known = [
+        "apiserver/src/auth/emergency.rs",
         "apiserver/src/auth/exchange.rs",
         "apiserver/src/auth/session.rs",
+        "iam/src/emergency.rs",
         "torngatd/src/backup.rs",
     ];
     assert_eq!(named.len(), known.len(), "{named:?}");
     for (path, known) in named.iter().zip(known) {
         assert!(path.ends_with(known), "{path:?}");
     }
+    let emergency = include_str!("../../../auth/emergency.rs");
+    let where_it_is = include_str!("../../../../../iam/src/emergency.rs");
+    for text in [emergency, where_it_is] {
+        let others = text.replace("emergency_session_path(", "");
+        for name in ["session_path(", "\"sessions\"", "sessioncount"] {
+            assert!(!others.contains(name), "{name}");
+        }
+    }
+    assert!(where_it_is.contains("fn emergency_session_path(org: &Name) ->"));
     let session = include_str!("../../../auth/session.rs");
     assert!(!session.contains("Transaction::new(") && !session.contains(".transact("));
     let source = include_str!("../../../auth/exchange.rs");

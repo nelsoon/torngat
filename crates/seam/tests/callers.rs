@@ -112,6 +112,7 @@ fn the_callers_lists_known_answer() {
     let tenant_reads = [
         "compute/orgs",
         "holds/orgs",
+        "iam/emergency/orgs",
         "iam/gone/orgs",
         "iam/orgs",
         "images/orgs",

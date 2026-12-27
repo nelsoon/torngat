@@ -1549,6 +1549,76 @@
         ],
         "type": "object"
       },
+      "EmergencyChallenge": {
+        "description": "The answer to `POST /v1/orgs/{org}/emergency:challenge`: what a page gives to `navigator.credentials.get()`. It lists no passkey, and is the same whether there is such an organization or account.",
+        "properties": {
+          "challenge": {
+            "description": "The `challenge`.",
+            "type": "string"
+          },
+          "expires_in": {
+            "description": "The seconds it can be answered in.",
+            "format": "uint64",
+            "maximum": 18446744073709551615,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rp_id": {
+            "description": "The `rpId`: the name that the passkeys are bound to.",
+            "type": "string"
+          },
+          "sealed": {
+            "description": "Sent back with the answer, as it is.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "challenge",
+          "rp_id",
+          "sealed",
+          "expires_in"
+        ],
+        "type": "object"
+      },
+      "EmergencySignInRequest": {
+        "additionalProperties": false,
+        "description": "Body of `POST /v1/orgs/{org}/emergency:signIn`: the browser's answer, by its own names for the parts.",
+        "properties": {
+          "authenticator_data": {
+            "description": "`response.authenticatorData`.",
+            "type": "string"
+          },
+          "client_data_json": {
+            "description": "`response.clientDataJSON`.",
+            "type": "string"
+          },
+          "credential_id": {
+            "description": "`rawId`.",
+            "type": "string"
+          },
+          "sealed": {
+            "description": "Of the challenge.",
+            "type": "string"
+          },
+          "signature": {
+            "description": "`response.signature`.",
+            "type": "string"
+          },
+          "user_handle": {
+            "description": "`response.userHandle`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sealed",
+          "credential_id",
+          "client_data_json",
+          "authenticator_data",
+          "signature",
+          "user_handle"
+        ],
+        "type": "object"
+      },
       "Empty": {
         "description": "The answer of a call that has nothing to say: `{}`.",
         "type": "object"
@@ -6843,6 +6913,152 @@
           }
         ],
         "x-torngat-permission": "iam.denyRules.get",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/emergency:challenge": {
+      "post": {
+        "description": "Asks for no credential, and looks at none: the sign-in of the organization's emergency account, which the web interface's sign-in pages alone may ask for.",
+        "operationId": "iam.emergency.challenge",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/EmergencyChallenge"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [],
+        "x-torngat-access": "nobody-known",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/emergency:signIn": {
+      "post": {
+        "description": "Asks for no credential, and looks at none: the sign-in of the organization's emergency account, which the web interface's sign-in pages alone may ask for.",
+        "operationId": "iam.emergency.signIn",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/EmergencySignInRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateSessionResponse"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [],
+        "x-torngat-access": "nobody-known",
         "x-torngat-scope": "organization"
       }
     },

@@ -4,8 +4,8 @@ use time::{Duration, OffsetDateTime};
 use torngat_api::Name;
 use torngat_api::identity::Groups;
 use torngat_iam::{
-    MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN, NewSessionError, Owner, Person, PersonOwner,
-    SessionCount, SessionDamage, SignIn, StoredSession, Subject,
+    EMERGENCY_SESSION_LIFE, MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN, NewSessionError, Owner,
+    Person, PersonOwner, SessionCount, SessionDamage, SignIn, StoredSession, Subject,
 };
 use torngat_pki::{SessionId, SessionToken};
 use uuid::Uuid;
@@ -304,6 +304,79 @@ fn a_damaged_session_is_nobody_s_and_is_told_without_its_content() {
     for content in ["ann", "dev", SECRET_SHA256] {
         assert!(!shown.contains(content), "{shown}");
     }
+}
+
+/// The emergency account's, as stored: a format, so what it has here never changes.
+const EMERGENCY: &str = concat!(
+    r#"{"v":1,"secret_sha256":"8c0cc17a04942cc4f8e0fe0b302606d3108860c126428ba2ceeb5f9ed41c2b05","#,
+    r#""owner_uid":"00000000-0000-0000-0000-000000000001","principal":{"kind":"emergency","#,
+    r#""org":"acme","uid":"00000000-0000-0000-0000-000000000001","#,
+    r#""account":"00000000-0000-0000-0000-000000000007","code":"0011223344556677","#,
+    r#""id":"05050505050505050505050505050505"},"#,
+    r#""create_time":"2026-12-23T10:00:05Z","expire_time":"2026-12-23T11:00:05Z","#,
+    r#""client":"web","bound_key":null,"ceiling":"none","acting_for":null}"#
+);
+
+/// It is the organization's own by the holder in its key, lasts an hour, and gives a person with the
+/// mark, whom no provider vouches for.
+#[test]
+fn the_emergency_session_known_answer() {
+    let acme = Name::new("acme").unwrap();
+    let [home, account] = [1, 7].map(Uuid::from_u128);
+    let make = |account, code| {
+        let client = Name::new("web").unwrap();
+        StoredSession::make_emergency(&acme, home, account, code, client, at(5))
+    };
+    let code = "0011223344556677";
+    let (token, made) = make(account, code).unwrap();
+    let decode = |v: &str| StoredSession::decode(HOME, token.id(), v.as_bytes());
+    let value = String::from_utf8(made.encode().unwrap().unwrap()).unwrap();
+    let value = value.replace(&token.secret_sha256(), SECRET_SHA256);
+    assert_eq!(value.replace(token.id().id(), &"05".repeat(16)), EMERGENCY);
+    // Another session of the account has the same place, so the id is checked: it is what the log says.
+    assert_eq!(decode(EMERGENCY).err(), Some(SessionDamage::AnotherHolder));
+    let known = token
+        .encode()
+        .replacen(token.id().id(), &"05".repeat(16), 1);
+    let token = SessionToken::parse(&known).unwrap();
+    let decode = |v: &str| StoredSession::decode(HOME, token.id(), v.as_bytes());
+    let read = decode(EMERGENCY).unwrap();
+    assert_eq!(read.encode().unwrap().unwrap(), EMERGENCY.as_bytes());
+
+    assert_eq!(read.expire_time() - at(5), EMERGENCY_SESSION_LIFE);
+    assert_eq!(read.answered_code(), Some(code));
+    // What would let it in as somebody whom a provider vouches for.
+    assert_eq!(read.provider_generation(), 0);
+    let who = read.person().unwrap();
+    assert!(who.emergency);
+    assert_eq!((who.provider_uid, who.until), (account, read.expire_time()));
+    let owner = PersonOwner::Organization {
+        name: acme.clone(),
+        uid: home,
+    };
+    assert_eq!(who.owner, owner);
+    let ann = decode_at(HOME, STORED).unwrap();
+    assert!(!ann.person().unwrap().emergency && ann.answered_code().is_none());
+
+    use SessionDamage::{AnotherHolder, AnotherOwner, BadIdentity, BadTimes, Unreadable};
+    let with = |from: &str, to: &str| {
+        assert!(EMERGENCY.contains(from), "{from}");
+        decode(&EMERGENCY.replace(from, to)).err()
+    };
+    let nil = Uuid::nil().to_string();
+    assert_eq!(with(CORP, &nil), Some(BadIdentity));
+    assert_eq!(with(code, "00"), Some(BadIdentity));
+    assert_eq!(with(ACME, OTHER), Some(AnotherOwner));
+    assert_eq!(
+        with(r#""org":"acme""#, r#""org":"other""#),
+        Some(AnotherHolder)
+    );
+    assert_eq!(with("T11:00:05Z", "T11:00:06Z"), Some(BadTimes));
+    assert_eq!(with(r#""code""#, r#""x":1,"code""#), Some(Unreadable));
+    // Under a person's key, or a person's under its key.
+    assert_eq!(decode_at(HOME, EMERGENCY), Err(AnotherHolder));
+    assert_eq!(decode(STORED), Err(AnotherHolder));
+    assert!(make(Uuid::nil(), code).is_err() && make(account, "").is_err());
 }
 
 /// A session is written up to the length it is read at; the groups of the longest token fit.

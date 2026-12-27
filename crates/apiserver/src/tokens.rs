@@ -41,6 +41,7 @@ use crate::ApiError;
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::auth::bounds::{PROVIDER_READS_EACH, READS_EACH, ReadPlace, ReadPlaces};
+use crate::auth::emergency;
 use crate::auth::exchange::Exchanges;
 use crate::auth::{Source, account, session};
 use crate::handlers::{last_segment, now};
@@ -108,6 +109,7 @@ struct Inner {
     exchanges: Exchanges,
     sessions: ReadPlaces,
     account_keys: ReadPlaces,
+    strangers: ReadPlaces,
 }
 
 /// The providers of one organization, locked while they are read: the others who ask wait for it.
@@ -319,6 +321,7 @@ impl SignIn {
             exchanges: Exchanges::default(),
             sessions: ReadPlaces::new(session::READS, READS_EACH),
             account_keys: ReadPlaces::new(account::READS, READS_EACH),
+            strangers: ReadPlaces::new(emergency::AT_ONCE, emergency::AT_ONCE_EACH),
         };
         Self(Arc::new(inner), None)
     }
@@ -341,6 +344,11 @@ impl SignIn {
     /// A place for the read of a session; `None`: there is none now.
     pub(crate) fn session_read(&self) -> Option<ReadPlace> {
         self.0.sessions.take(self.1)
+    }
+
+    /// The place of a request of nobody known.
+    pub(crate) fn stranger(&self) -> Option<ReadPlace> {
+        self.0.strangers.take(self.1)
     }
 
     /// The places of the exchanges at once.

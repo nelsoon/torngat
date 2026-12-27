@@ -53,7 +53,10 @@ pub use decide::{
 pub use deny::{
     DenyRule, DenyRuleDamage, DenyRuleRecord, MAX_DENY_RULE_RECORD_LEN, StoredDenyRule,
 };
-pub use emergency::{emergency_account_path, emergency_code_path, emergency_use_path};
+pub use emergency::{
+    EMERGENCY_PROVIDER, emergency_account_path, emergency_code_path, emergency_session_path,
+    emergency_use_path,
+};
 pub use freeze::UnderFreeze;
 pub use grant::{BindingRecord, StoredBinding};
 pub use permission::Permission;
@@ -61,9 +64,9 @@ pub use person::{BadSubject, Person, PersonOwner, Subject};
 pub use record::Misread;
 pub use role::{Catalogue, CatalogueError, KEY_ONLY, Role};
 pub use session::{
-    MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN, NewSessionError, PLATFORM_SESSION_COUNT_PATH,
-    SessionCount, SessionDamage, SignIn, StoredSession, platform_session_path, session_count_path,
-    session_path,
+    EMERGENCY_SESSION_LIFE, MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN, NewSessionError,
+    PLATFORM_SESSION_COUNT_PATH, SessionCount, SessionDamage, SignIn, StoredSession,
+    platform_session_path, session_count_path, session_path,
 };
 pub use tag::{
     MAX_NODE_TAGS_RECORD_LEN, MAX_TAG_KEY_RECORD_LEN, StoredTagKey, StoredTagValue, TagDamage,

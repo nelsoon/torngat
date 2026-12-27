@@ -130,6 +130,13 @@ impl Passkeys {
         Ok(Asked { options, sealed })
     }
 
+    /// Whether `sealed` is a challenge for a sign-in at the organization `org` that is not over: what can
+    /// be said of an answer before anything is read for it.
+    pub fn is_asked(&self, org: Uuid, sealed: &str, now: OffsetDateTime) -> Result<(), Refused> {
+        let opened = self.seal.open(sealed, &sign_in(org), now);
+        opened.map(|_| ())
+    }
+
     /// Whether `account`, one of `organization` whose passkeys are `has`, signed in. The caller finds
     /// the account by the answer's `user_handle`. The passkey it gives is to be written over the one
     /// of the same credential id, on the condition that this is still as it was read: its counter may
@@ -137,7 +144,7 @@ impl Passkeys {
     ///
     /// An answer that is refused does not use its challenge up, so one with [`Refused::CounterBack`]
     /// can be sent again and again until the challenge ends: not one record for each.
-    pub fn sign_in(
+    pub fn finish_sign_in(
         &self,
         organization: Uuid,
         sealed: &str,

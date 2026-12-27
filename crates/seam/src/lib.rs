@@ -271,6 +271,7 @@ pub const SERVING_READS: List = List {
         "compute",
         "holds/ended",
         "holds/orgs",
+        "iam/emergency/orgs",
         "iam/gone/orgs",
         "iam/gone/platform",
         "iam/orgs",
@@ -393,6 +394,7 @@ pub const TENANT_READS: List = List {
     allowed: &[
         "compute/orgs",
         "holds/orgs",
+        "iam/emergency/orgs",
         "iam/gone/orgs",
         "iam/orgs",
         "images/orgs",

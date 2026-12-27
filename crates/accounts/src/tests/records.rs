@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use super::device::*;
+use crate::testing::*;
 use crate::{
     Account, CodeKind, CodeRecord, EnrolmentCode, Found, LIFETIME, MAX_LABEL, MAX_PASSKEYS,
     Passkey, Refused, Use, What,
@@ -246,7 +246,7 @@ fn a_code_leads_to_a_sign_in() {
     let (asked, has) = (s.begin_sign_in(ORG, now()), account.passkeys(Some(&record)));
     let (asked, has) = (asked.unwrap(), has.unwrap());
     let answer = d.signed(&asked);
-    let done = s.sign_in(ORG, &asked.sealed, &answer, account.uid(), &has, now());
+    let done = s.finish_sign_in(ORG, &asked.sealed, &answer, account.uid(), &has, now());
     let (account, used) = account.signed_in(done.unwrap(), after(5)).unwrap();
     assert_eq!((used.what(), used.number()), (What::SignIn, 0));
     let stored = serde_json::to_value(&account).unwrap();

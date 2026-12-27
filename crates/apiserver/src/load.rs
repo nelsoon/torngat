@@ -13,6 +13,9 @@
 //! passes it over. A deny rule that does not is given to it too, and refuses. The rules are left out
 //! for a permission that none can deny: what repairs them must not need them.
 //!
+//! For an organization's emergency account (#557), which is there for when the rest is wrong: the states,
+//! the freezes, the account and its newest code, and nothing that others of the organization write.
+//!
 //! At most [`SETS`] of these reads run at once in one program for users, and [`KEY_SETS`] for the
 //! administrator's keys, whose reads users therefore cannot hold up. The places of
 //! [`crate::places`] do not bound them, as a request that is sent on has none.
@@ -24,6 +27,7 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
+use torngat_accounts::{Account, CodeRecord};
 use torngat_api::deny::MAX_DENY_RULES_PER_ORGANIZATION;
 use torngat_api::iam::{MAX_CUSTOM_ROLES_PER_OWNER, Node, NotApplied};
 use torngat_api::identity::IdentityProvider;
@@ -32,14 +36,14 @@ use torngat_api::{Name, Scope};
 use torngat_iam::{
     CustomOwner, Facts, Frozen, NodeFacts, Owner, Permission, Provider, StoredBinding,
     StoredDenyRule, StoredRoles, Tags, Undecided, Who, decode_node_tags, decode_roles,
-    unusable_rules,
+    emergency_account_path, emergency_code_path, unusable_rules,
 };
 use torngat_seam::Seam;
 use torngat_seam::holds::{Hold, Terms};
 use torngat_store::{Key, Prefix, ReadSet, Rows, SetRead, StoreError, Versioned};
 use uuid::Uuid;
 
-use crate::handlers::last_segment;
+use crate::handlers::{last_segment, store_key};
 use crate::identity_providers::whole_record;
 use crate::platform::state;
 use crate::tags::tags_at;
@@ -132,6 +136,9 @@ pub(crate) struct Loaded {
     pub(crate) freezes: Vec<(Scope, Option<Hold>)>,
     /// The `metadata.generation` of the record of the caller's provider; `None`: there is none.
     pub(crate) provider_generation: Option<u64>,
+    /// For the emergency account, the id of the code that it has answered; `None`: it is not open, or
+    /// is not there.
+    pub(crate) opened_by: Option<String>,
     /// Given back with the facts: the memory they take is bounded too.
     _permit: Option<OwnedSemaphorePermit>,
 }
@@ -396,6 +403,10 @@ struct Plan {
     prefixes: Vec<Prefix>,
     /// Whether the deny rules of the organization are read.
     rules: bool,
+    /// For an organization's emergency account ([`torngat_iam::User::emergency`]), where it and its newest
+    /// code are stored. Of the rest that is read for a user it needs nothing, and nothing of that can
+    /// refuse it: no role binding, provider, tag or deny rule. Custom roles are read when it gives a role.
+    emergency: Option<[Key; 2]>,
 }
 
 impl Plan {
@@ -414,7 +425,17 @@ impl Plan {
                 uid.map(|uid| (Owner::Organization(uid), None))
             }
         };
-        let user = user_of.is_some();
+        let is_emergency = matches!(who, Who::User(user) if user.emergency);
+        let emergency = match on {
+            Scope::Organization { org } | Scope::Project { org, .. } if is_emergency => {
+                let (in_account, account) = emergency_account_path(org);
+                let (in_code, code) = emergency_code_path(org);
+                Some([store_key(in_account, &account)?, store_key(in_code, &code)?])
+            }
+            _ => None,
+        };
+        // What is read for a user, and not for the emergency account.
+        let user = user_of.is_some() && emergency.is_none();
         let mut plan = Self {
             user_of,
             nodes: Vec::new(),
@@ -425,6 +446,7 @@ impl Plan {
             checked_is_provider: false,
             prefixes: Vec::new(),
             rules: user && *on != Scope::Platform && asked.is_some_and(Permission::deniable),
+            emergency,
         };
         match on {
             Scope::Platform if user => {
@@ -446,11 +468,13 @@ impl Plan {
             let tags = plan.nodes.iter().map(|(of, _)| tags_at(of));
             plan.tags = tags.collect::<Result<_, _>>()?;
         }
+        let root = plan.nodes.iter().take(1);
+        let of_root = root.flat_map(|(r, _)| [given_on(r, "providers"), given_on(r, "roles")]);
         if user {
             let bindings = plan.nodes.iter().map(|(of, _)| given_on(of, "bindings"));
-            let root = plan.nodes.iter().take(1);
-            let of_root = root.flat_map(|(r, _)| [given_on(r, "providers"), given_on(r, "roles")]);
             plan.prefixes = bindings.chain(of_root).collect::<Result<_, _>>()?;
+        } else if plan.emergency.is_some() && asked.is_some_and(Permission::gives_a_role) {
+            plan.prefixes = of_root.skip(1).collect::<Result<_, _>>()?;
         }
         if let (Some(key), Some(providers)) = (&plan.checked, plan.prefixes.get(plan.nodes.len())) {
             let below = key.as_str().strip_prefix(providers.as_str());
@@ -467,7 +491,7 @@ impl Plan {
         let holds = self.holds.iter().map(|(_, key)| key);
         let keys = states.chain(&self.record).chain(&self.tags);
         let keys = keys.chain(self.checked.iter().filter(|_| !self.checked_is_provider));
-        let keys = keys.chain(holds);
+        let keys = keys.chain(holds).chain(self.emergency.iter().flatten());
         let keys = keys.cloned().collect();
         ReadSet::new(keys, self.prefixes.clone())
     }
@@ -540,7 +564,8 @@ impl Plan {
             found.checked = Some(Stamp { key, revision });
         }
         // A stranger is refused without it.
-        let frozen = self.holds.into_iter().zip(values).filter(|_| !stranger);
+        let holds: Vec<_> = self.holds.into_iter().zip(values.by_ref()).collect();
+        let frozen = holds.into_iter().filter(|_| !stranger);
         let frozen = frozen.filter_map(|((of, _), v)| Some((of, freezes::read(&v?))));
         found.freezes = frozen.collect();
         let mut says = found.freezes.iter().map(|(_, h)| terms_of(h.as_ref()));
@@ -554,14 +579,24 @@ impl Plan {
         if stranger {
             rows = Vec::new().into_iter();
         }
+        let is_emergency = self.emergency.is_some();
+        if let (true, Some(Owner::Organization(uid))) = (is_emergency && !stranger, owner) {
+            let mut stored = || values.next().flatten().map(|v| v.value);
+            let account = stored().and_then(|v| Account::decode(uid, &v));
+            let code = stored().and_then(|v| CodeRecord::decode(uid, &v));
+            let by = account.and_then(|a| a.opened_by(code.as_ref()).map(str::to_owned).ok());
+            found.opened_by = by;
+            found.roles = rows.next().unwrap_or_default();
+        }
         for n in &found.nodes {
             found.facts.chain.push(NodeFacts {
                 node: node(&n.of),
                 parent: None,
                 state: n.state,
                 bindings: decoded(rows.next().unwrap_or_default()),
-                // The platform has none. For the administrator's key they are not read.
-                tags: owner.map(|_| tags.next().unwrap_or_default()),
+                // The platform has none. For the administrator's key and the emergency account they are
+                // not read.
+                tags: (owner.filter(|_| !is_emergency)).map(|_| tags.next().unwrap_or_default()),
             });
         }
         for (key, v) in rows.next().unwrap_or_default() {
@@ -576,7 +611,9 @@ impl Plan {
             }
             found.facts.providers.push(Provider { uid, disabled });
         }
-        found.roles = rows.next().unwrap_or_default();
+        if !is_emergency {
+            found.roles = rows.next().unwrap_or_default();
+        }
         // One over the bound is enough to say so. Whoever does not belong there has nothing that a
         // rule could take, and "not read" says more than "none" of what was left out.
         if self.rules && !stranger {
