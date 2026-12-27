@@ -641,19 +641,12 @@ pub async fn list_service_accounts(
     let org = name("organization", &org)?;
     authorized.there()?;
     let key = |n: &Name| account_key(&org, n);
-    let (rows, next_page_token) = page(&st, q, &accounts(&org)?, key).await?;
+    let found = page(&st, q, &accounts(&org)?, key).await?;
     let read = |(key, v): (Key, Versioned)| {
         let a = AccountName::parse(org.as_str(), last_segment(&key))?;
         Ok(stored(&st, &a, &v))
     };
-    let items = rows
-        .into_iter()
-        .map(read)
-        .collect::<Result<_, ApiError>>()?;
-    Ok(Show(ListResponse {
-        items,
-        next_page_token,
-    }))
+    Ok(Show(found.map(read)?.page()))
 }
 
 pub async fn get_service_account(

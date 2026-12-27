@@ -14,9 +14,8 @@ use torngat_store::{Key, Prefix, Versioned};
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::crud::Params;
-use crate::handlers::{
-    DEFAULT_PAGE, ListQuery, ListResponse, MAX_PAGE, key_of_token, query, token_of,
-};
+use crate::handlers::{ListQuery, ListResponse, key_of_token, query, token_of};
+use crate::pages::{self, Found, MAX_PAGE};
 use crate::revision::etag;
 use crate::tenancy::delete::freeze_key;
 use crate::{ApiError, AppState};
@@ -104,26 +103,19 @@ pub(crate) fn read(v: &Versioned) -> Option<Hold> {
     Hold::decode(&v.value).ok()
 }
 
-/// One page of the freezes whose records are under `prefix`. A key that names no organization or
-/// project freezes nothing and is left out.
+/// The freezes of one page of those whose records are under `prefix`. A key that names no
+/// organization or project freezes nothing and is left out.
 pub(crate) async fn page(
     st: &AppState,
     prefix: &Prefix,
     size: Option<usize>,
     token: Option<&str>,
-) -> Result<ListResponse<Freeze>, ApiError> {
-    let size = size.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
+) -> Result<Found<Freeze>, ApiError> {
     let after = token.map(|t| key_of_token(prefix, t)).transpose()?;
-    let rows = st.seam.list(prefix, after.as_ref(), size).await?;
-    let last = rows.last().filter(|_| rows.len() == size);
-    let next_page_token = last.and_then(|(k, _)| token_of(k));
-    let items = rows
-        .into_iter()
-        .filter_map(|(key, v)| Some(shown(st, frozen_at(&key)?, read(&v), v.revision)))
-        .collect::<Result<_, _>>()?;
-    Ok(ListResponse {
-        items,
-        next_page_token,
+    let found = Found::read(st, prefix, after.as_ref(), size, token_of).await?;
+    found.filter_map(|(key, v)| {
+        let of = frozen_at(&key);
+        of.map(|of| shown(st, of, read(&v), v.revision)).transpose()
     })
 }
 
@@ -159,9 +151,6 @@ pub async fn list_freezes(
     let q = query(q)?;
     // A key is the prefix of itself, and of what is below it: the projects' freezes.
     let of_org = Prefix::from(&freeze_key(authorized.there()?)?);
-    let page = page(&st, &of_org, q.page_size, q.page_token.as_deref()).await?;
-    Ok(Show(ListResponse {
-        items: page.items.into_iter().map(Into::into).collect(),
-        next_page_token: page.next_page_token,
-    }))
+    let found = page(&st, &of_org, q.page_size, q.page_token.as_deref()).await?;
+    Ok(Show(pages::shown(found.page())))
 }

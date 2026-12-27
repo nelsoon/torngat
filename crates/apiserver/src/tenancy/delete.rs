@@ -57,8 +57,9 @@ use super::{
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
-use crate::handlers::{DEFAULT_PAGE, in_own_task, last_segment, now, project_scope, query};
+use crate::handlers::{in_own_task, last_segment, now, project_scope, query};
 use crate::load::given_on;
+use crate::pages::DEFAULT_PAGE;
 use crate::platform::organizations::CreateRequest;
 use crate::revision::check_etag;
 use crate::tag_bindings::as_read;

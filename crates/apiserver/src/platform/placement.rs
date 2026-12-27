@@ -6,8 +6,8 @@ use std::sync::{Mutex, PoisonError};
 
 use axum::Json;
 use axum::extract::State;
-use serde::Deserialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use torngat_api::compute::Instance;
 use torngat_api::image::Image;
 use torngat_api::placement::{PlacedImage, PlacedInstance, PlacedVolume};
@@ -18,10 +18,11 @@ use uuid::Uuid;
 
 use crate::crud::{Kind, Params, any, invalid};
 use crate::handlers::{
-    DEFAULT_PAGE, INSTANCES, ListResponse, MAX_PAGE, decode, key_of_token, name, node_uid,
-    project_scope, query, shown, token_of,
+    INSTANCES, ListResponse, decode, key_of_token, name, node_uid, project_scope, query, shown,
+    token_of,
 };
 use crate::images::IMAGES;
+use crate::pages::{self, MAX_PAGE, Page};
 use crate::platform::pools::POOLS;
 use crate::storage::VOLUMES;
 use crate::{ApiError, AppState};
@@ -118,6 +119,7 @@ async fn list<S, So, P>(
 where
     S: DeserializeOwned,
     So: DeserializeOwned + Default,
+    P: Serialize,
 {
     let prefix = match (&q.org, &q.project) {
         (None, None) => kind.all(),
@@ -130,39 +132,36 @@ where
         (Some(org), Some(project)) => kind.prefix(&project_scope(org, project)?),
     }?;
     let named = filter(kind.segment, q.name.as_ref())?;
-    let size = q.page_size.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
     let token = q.page_token.as_deref();
     let mut after = token.map(|t| key_of_token(&prefix, t)).transpose()?;
     // Small pages of a filter that takes little are not read in small steps.
-    let chunk = if q.filters() { reads.chunk } else { size };
-    let mut items = Vec::new();
+    let chunk = if q.filters() {
+        reads.chunk
+    } else {
+        pages::size(q.page_size)
+    };
+    let mut page = Page::new(q.page_size);
     let mut read = 0;
     let mut more = there.is_some();
-    while more && items.len() < size && read < reads.most {
-        let rows = st.seam.list(&prefix, after.as_ref(), chunk).await?;
-        read += rows.len();
-        more = rows.len() == chunk;
-        for (key, v) in rows {
-            if items.len() == size {
-                more = true;
-                break;
-            }
+    'full: while more && !page.has_all_it_asked() && read < reads.most {
+        let found = pages::rows(st, &prefix, after.as_ref(), chunk).await?;
+        read += found.rows.len();
+        more = found.more;
+        for (key, v) in found.rows {
             let object: Object<S, So> = decode(st, v)?;
             let meta = &object.metadata;
             if is(named.as_ref(), Some(&meta.name))
                 && is(q.uid.as_ref(), Some(&meta.uid))
                 && there.as_ref().is_some_and(|there| there(&object))
+                && !page.push(token_of(&key), placed(object))
             {
-                items.push(placed(object));
+                break 'full;
             }
             after = Some(key);
         }
     }
-    let next_page_token = after.filter(|_| more).as_ref().and_then(token_of);
-    Ok(Json(ListResponse {
-        items,
-        next_page_token,
-    }))
+    let next = after.filter(|_| more).as_ref().map(token_of);
+    Ok(Json(page.end(next)))
 }
 
 pub async fn list_instances(

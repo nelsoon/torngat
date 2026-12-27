@@ -366,7 +366,7 @@ For a role of your own, add `"role_owner": "organization"` beside `role`. To mak
 
 The list of roles takes `?permission=`. The list of grants takes `?role=`, and `&role_owner=organization` for a role of your
 own: without it, the grants are those of the role above of that name. A page can have fewer than `page_size`, or none,
-while there is a `next_page_token`.
+while there is a `next_page_token`: only an answer without one is the last.
 
 A `PATCH` takes `title`, `description` and `permissions`, the whole list; what is left out stays. You can also send the
 role back as you read it: its other fields are ignored when they are what the role has now, and refuse the change with

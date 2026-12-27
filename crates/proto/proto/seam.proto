@@ -372,6 +372,10 @@ message ListRequest {
   // The rows after this key. Unset: from the prefix's first.
   optional string start_after = 2;
   uint64 limit = 3;
+  // The listing ends before the row whose key and value would bring its rows' over this many bytes,
+  // but never before its first row. Above the store's `MAX_LIST_BYTES` it means that many. Unset: no
+  // bound of bytes.
+  optional uint64 max_bytes = 4;
 }
 
 message PrefixesRequest {
@@ -390,6 +394,10 @@ message RowsPage {
   optional uint64 index = 3;
   // Set: the read failed, and this page is the last. Unset: it did not fail.
   optional StoreFailure failed = 4;
+  // On the last page of a listing with `max_bytes`: whether a row follows the last one given. Unset on
+  // every other page: a client that asked with `max_bytes` takes a last page without it for a lost
+  // answer.
+  optional bool more = 5;
 }
 
 message Precondition {

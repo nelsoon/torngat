@@ -480,8 +480,13 @@ async fn the_customers_caller_reads_a_platform_image_cut() {
         let rows = seam.list(&images, None, 10).await.unwrap();
         assert_eq!((rows.len(), &rows[0].0), (1, &at));
         assert_eq!(read(&rows[0].1), cut);
+        let within = seam.list_within(&images, None, 10, 1).await.unwrap();
+        assert_eq!((within.rows, within.more), (rows, false));
         assert_eq!(seam.get(&key("images/images/none")).await.unwrap(), None);
         assert!(refused(seam.list(&prefix("images"), None, 10).await));
+        assert!(refused(
+            seam.list_within(&prefix("images"), None, 10, 1).await
+        ));
         assert!(refused(seam.watch_any(vec![images.clone()]).await));
         assert!(refused(
             seam.read_prefixes(std::slice::from_ref(&images)).await

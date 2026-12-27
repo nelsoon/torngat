@@ -31,7 +31,7 @@ async fn put(store: &Store, path: &str, value: Vec<u8>) -> u64 {
 }
 
 /// Both forms of the handle over `s`'s store: in one process and across the socket.
-async fn forms(s: &Served) -> [Seam; 2] {
+pub(super) async fn forms(s: &Served) -> [Seam; 2] {
     [s.here.clone(), Seam::connected(s.client().await)]
 }
 

@@ -37,11 +37,12 @@ use crate::answer::Show;
 use crate::auth::{Authorized, visit};
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::handlers::{
-    DeleteQuery, ListQuery, ListResponse, MAX_PAGE, body, in_own_task, last_segment, name, now,
-    page, query, store_key,
+    DeleteQuery, ListQuery, ListResponse, body, in_own_task, last_segment, name, now, page, query,
+    store_key,
 };
 use crate::identity_providers::{no_such_provider, uid_to_name, whole_record};
 use crate::merge::Flat;
+use crate::pages::MAX_PAGE;
 use crate::revision::{check_etag, etag};
 use crate::role_bindings::{still_there, write_on};
 use crate::tenancy::{
@@ -337,16 +338,16 @@ pub async fn list_outside_organizations(
     let org = name("organization", &org)?;
     authorized.there()?;
     let key = |other: &Name| stored_at(&org, other);
-    let (rows, next_page_token) = page(&st, q, &all_of(&org)?, key).await?;
-    let names = rows.iter().map(|(key, _)| name(KIND, last_segment(key)));
+    let found = page(&st, q, &all_of(&org)?, key).await?;
+    let names = found.items().iter();
+    let names = names.map(|(key, _)| name(KIND, last_segment(key)));
     let names = names.collect::<Result<Vec<_>, _>>()?;
-    let said = said_of(&st, &org, &names).await?;
-    let items = names.into_iter().zip(&rows).zip(&said);
-    let items = items.map(|((name, (_, v)), theirs)| shown(&st, name, v, theirs.as_ref()));
-    Ok(Show(ListResponse {
-        items: items.collect(),
-        next_page_token,
-    }))
+    let mut said = said_of(&st, &org, &names).await?.into_iter().zip(names);
+    let found = found.filter_map(|(_, v)| {
+        let said = said.next();
+        Ok(said.map(|(theirs, name)| shown(&st, name, &v, theirs.as_ref())))
+    })?;
+    Ok(Show(found.page()))
 }
 
 pub async fn get_outside_organization(

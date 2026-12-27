@@ -80,6 +80,14 @@ that shares a path (`POST {node}:<method>`) is a call of its own with a handler 
 the suffix. The API's description will be written from these. The body of every error is
 `torngat_api::error::ErrorBody`, and `ApiError::kinds` is the table of the errors there are, with their HTTP status.
 
+**Pages of lists** (`crates/apiserver/src/pages.rs`, #555, Q819 a). Every list of both sides is made there, and nowhere else
+(a test reads the code for it). A page has at most `page_size` items (100, at most 1,000) and 4 MiB of them as JSON,
+and what is read for it comes through `Seam::list_within`: the store ends a listing at 1,000 rows or 4 MiB of keys and values,
+caps what its caller asks for, and says whether more follows. The two are not one size, as an answer is not what is stored,
+so a page ends at whichever comes first, with the token of the last item given; what was read and not given is on
+the next page. The first item is given however large it is, so that a list always goes on. An item is
+complete (its status, notes, names) before it is counted. Clients go by the token alone: a short page is not the last.
+
 What the platform has for every tenant is read in the catalog of an organization,
 `GET /v1/orgs/{org}/catalog/{images,volumeTypes,networks}` (`crates/apiserver/src/catalog.rs`), by whoever may read the
 organization (`tenancy.organizations.get`, in every predefined role of a tenant), and is the same in each.
@@ -2002,7 +2010,7 @@ of S2-3a-1, the join's five of S2-3a-2, a voter's `Server.Certificate` (Q364 c),
 `Volume.Key` (S2-3b), and the six on member records, `AdminKeys.Replace` and `Level.Hold`
 (S2-3c) through it. Since S2-3c the handle gives the store to nothing: no method of `Seam`
 answers the store or Raft. The seam's contract exists since S2-5a
-(`crates/proto/proto/seam.proto`, protocol 17 since #571 (12 to 14 are #556 R3-5e's), with this member's peer address in `Describe`; its conversions are in
+(`crates/proto/proto/seam.proto`, protocol 18 since #555's pages (17 is #571's, 12 to 14 are #556 R3-5e's), with this member's peer address in `Describe`; its conversions are in
 `torngat_seam::wire`), and since S2-5b a server and a client of its store calls, since S2-5c of
 its operations and `Backup.Make`, since S2-5d of the eight of S2-3c (`torngat_seam::server`,
 `torngat_seam::client`); since S2-6d the controller program runs the server, and since S2-6e

@@ -32,13 +32,12 @@ use crate::conditions::save::Checked;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::custom_roles::as_read;
 use crate::handlers::{
-    DEFAULT_PAGE, DeleteQuery, ListQuery, ListResponse, MAX_PAGE, body, in_own_task, last_segment,
-    name, now, query,
+    DeleteQuery, ListQuery, ListResponse, body, in_own_task, last_segment, name, now, query,
 };
 use crate::identity_providers::nameable;
 use crate::load::{NodeRead, node};
 use crate::merge::Tagged;
-use crate::outside::{Agreed, Others, agreed_with, not_agreed};
+use crate::pages;
 use crate::revision::{check_etag, etag};
 use crate::role_bindings::{shown_author, some_of, still_there, write_on};
 use crate::tenancy::{Body, changed, log_change, path, resolved, state_key, state_now};
@@ -140,19 +139,22 @@ pub async fn list_deny_rules(
     let org = name("organization", &org)?;
     authorized.there()?;
     let after = q.page_token.map(|t| rule_key(&org, &t)).transpose()?;
-    let size = q.page_size.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
-    let rows = st.seam.list(&rules_of(&org)?, after.as_ref(), size).await?;
+    let read = pages::rows(
+        &st,
+        &rules_of(&org)?,
+        after.as_ref(),
+        pages::size(q.page_size),
+    )
+    .await?;
     let on = authorized.node()?;
-    let mut items = Vec::with_capacity(rows.len());
-    for (key, v) in &rows {
-        items.push(shown(&st, on, last_segment(key), v).await);
+    let mut items = Vec::with_capacity(read.rows.len());
+    for (key, v) in &read.rows {
+        let id = last_segment(key);
+        items.push((id.to_owned(), shown(&st, on, id, v).await));
     }
-    let last = rows.last().filter(|_| rows.len() == size);
-    let next_page_token = last.map(|(key, _)| last_segment(key).to_owned());
-    Ok(Show(ListResponse {
-        items,
-        next_page_token,
-    }))
+    let next = items.last().filter(|_| read.more);
+    let next = next.map(|(id, _)| id.clone());
+    Ok(Show(pages::of(q.page_size, items, next)))
 }
 
 pub async fn get_deny_rule(

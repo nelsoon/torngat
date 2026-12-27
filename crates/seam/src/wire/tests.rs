@@ -569,6 +569,7 @@ fn the_store_s_largest_messages_fit_their_bounds() {
         last: true,
         index: Some(u64::MAX),
         failed: None,
+        more: Some(true),
     };
     assert!(page.encoded_len() <= seam::max_bytes::<v1::RowsPage>().expect("bound"));
     let group = v1::WatchMessage {
@@ -581,6 +582,33 @@ fn the_store_s_largest_messages_fit_their_bounds() {
         })),
     };
     assert!(group.encoded_len() <= seam::max_bytes::<v1::WatchMessage>().expect("bound"));
+}
+
+/// Whether more follows is said on the last page of a listing within a bound, and there only: on no
+/// other page, and in no answer that was not asked for it.
+#[test]
+fn whether_more_follows_is_on_the_last_page() {
+    let value = Versioned {
+        revision: 1,
+        value: vec![7; MAX_VALUE_LEN],
+    };
+    let rows: Vec<_> = (0..5)
+        .map(|i| (key(&format!("compute/{i}")), value.clone()))
+        .collect();
+    assert!(
+        super::pages(rows.clone(), None)
+            .iter()
+            .all(|p| p.more.is_none())
+    );
+    for rows in [rows, vec![]] {
+        for more in [true, false] {
+            let rows = rows.clone();
+            let pages = super::listed_pages(torngat_store::Listed { rows, more });
+            let (last, others) = pages.split_last().expect("a page");
+            assert!(last.last && last.more == Some(more));
+            assert!(others.iter().all(|p| !p.last && p.more.is_none()));
+        }
+    }
 }
 
 #[test]

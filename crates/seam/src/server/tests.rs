@@ -29,6 +29,7 @@ use crate::client::{Client, Config, ConnectError, Fault};
 use crate::tests::open;
 use crate::{Fence, OpError, Run};
 
+mod list_within;
 mod read_set;
 mod serving;
 

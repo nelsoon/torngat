@@ -10,7 +10,7 @@
 
 use torngat_api::ObjectMeta;
 use torngat_api::image::{Image, ImageSource, ImageSpec, ImageStatus};
-use torngat_store::{Key, Versioned};
+use torngat_store::{Key, Rows, Versioned};
 
 use crate::record::Record;
 use crate::{Caller, List};
@@ -24,6 +24,15 @@ const IMAGES: List = List {
 /// Whether `caller` reads the key or the prefix `path` cut only ([`shown`]).
 pub(crate) fn cut(caller: Caller, path: &str) -> bool {
     caller == Caller::Tenant && IMAGES.holds_prefix(path)
+}
+
+/// Each row as [`shown`].
+pub(crate) fn all_shown(rows: Rows) -> Rows {
+    let shown = rows.into_iter().map(|(k, v)| {
+        let v = shown(&k, v);
+        (k, v)
+    });
+    shown.collect()
 }
 
 /// `v`, stored at `key`, with what the catalog shows of it, and the checksum and the volume type,

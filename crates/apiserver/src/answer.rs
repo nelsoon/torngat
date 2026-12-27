@@ -56,10 +56,7 @@ where
     View<S, V>: Shown,
 {
     fn from(Json(page): Json<List<Object<S, St>>>) -> Self {
-        Self(List {
-            items: page.items.into_iter().map(Into::into).collect(),
-            next_page_token: page.next_page_token,
-        })
+        Self(crate::pages::shown(page))
     }
 }
 

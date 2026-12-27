@@ -28,13 +28,11 @@ use crate::crud::{
     CAS_RETRIES, Change, Input, Kind, invalid, new_object, put_held, retry_wait, update_object,
 };
 use crate::merge::{Update, server_set_in};
+use crate::pages::{self, Found};
 use crate::revision::{check_etag, etag};
 use crate::tenancy::delete::is_stopped;
 use crate::tenancy::{Resolved, uid_now};
 use crate::{ApiError, AppState};
-
-pub(crate) const DEFAULT_PAGE: usize = 100;
-pub(crate) const MAX_PAGE: usize = 1000;
 
 pub(crate) fn name(kind: &str, s: &str) -> Result<Name, ApiError> {
     Name::new(s).map_err(|e| ApiError::InvalidArgument(format!("invalid {kind} name: {e}")))
@@ -422,35 +420,26 @@ pub async fn list_instances(
 ) -> Result<Show<ListResponse<InstanceView>>, ApiError> {
     let scope = authorized.there()?;
     let q = query(q)?;
-    let Json(mut page) = list(&st, q, &instances_prefix(scope)?, |n| {
-        instance_key(scope, n)
-    })
-    .await?;
-    page.items = page.items.into_iter().map(shown).collect();
-    say_frozen(&st, scope, &mut page.items).await?;
-    Ok(Json(page).into())
+    let key = |n: &Name| instance_key(scope, n);
+    let found = list(&st, q, &instances_prefix(scope)?, key).await?;
+    let mut found = found.map(|i| Ok(shown(i)))?;
+    say_frozen(&st, scope, found.items_mut()).await?;
+    Ok(Json(found.page()).into())
 }
 
-/// One page of the objects directly below `prefix`. `key` is the key of a name under it.
+/// The objects directly below `prefix` for one page of them. `key` is the key of a name under it.
 pub(crate) async fn list<S, So>(
     st: &AppState,
     q: ListQuery,
     prefix: &Prefix,
     key: impl Fn(&Name) -> Result<Key, ApiError>,
-) -> Result<Json<ListResponse<Object<S, So>>>, ApiError>
+) -> Result<Found<Object<S, So>>, ApiError>
 where
     S: serde::de::DeserializeOwned,
     So: serde::de::DeserializeOwned + Default,
 {
-    let (rows, next_page_token) = page(st, q, prefix, key).await?;
-    let items = rows
-        .into_iter()
-        .map(|(_, v)| decode(st, v))
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(Json(ListResponse {
-        items,
-        next_page_token,
-    }))
+    let rows = page(st, q, prefix, key).await?;
+    rows.map(|(_, v)| decode(st, v))
 }
 
 /// The name of the object at `key`.
@@ -458,32 +447,25 @@ pub(crate) fn last_segment(key: &Key) -> &str {
     key.as_str().rsplit('/').next().unwrap_or_default()
 }
 
-/// What [`list`] reads, not decoded: the page's keys and values, and the next page's token.
+/// The same, as the token of a page that ends at it.
+pub(crate) fn name_of(key: &Key) -> String {
+    last_segment(key).to_owned()
+}
+
+/// What [`list`] reads, not decoded: the page's keys and values.
 pub(crate) async fn page(
     st: &AppState,
     q: ListQuery,
     prefix: &Prefix,
     key: impl Fn(&Name) -> Result<Key, ApiError>,
-) -> Result<(Vec<(Key, Versioned)>, Option<String>), ApiError> {
+) -> Result<Found<(Key, Versioned)>, ApiError> {
     // The page token is the last returned name; it is validated like any name.
-    page_after(st, q, prefix, |t| key(&name("page_token", t)?)).await
-}
-
-/// [`page`] of objects with no name: `key` is the key of what a page token names, the last segment of
-/// a key under `prefix`, and refuses any other text.
-async fn page_after(
-    st: &AppState,
-    q: ListQuery,
-    prefix: &Prefix,
-    key: impl Fn(&str) -> Result<Key, ApiError>,
-) -> Result<(Vec<(Key, Versioned)>, Option<String>), ApiError> {
-    let size = q.page_size.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
-    let after = q.page_token.as_deref().map(key).transpose()?;
-    let rows = st.seam.list(prefix, after.as_ref(), size).await?;
-    let next_page_token = (rows.len() == size)
-        .then(|| rows.last().map(|(k, _)| last_segment(k).to_owned()))
-        .flatten();
-    Ok((rows, next_page_token))
+    let after = q
+        .page_token
+        .as_deref()
+        .map(|t| name("page_token", t).and_then(|n| key(&n)))
+        .transpose()?;
+    Found::read(st, prefix, after.as_ref(), q.page_size, name_of).await
 }
 
 /// The key that the page token `token` of a list across projects names: the last one before the page,
@@ -496,8 +478,9 @@ pub(crate) fn key_of_token(prefix: &Prefix, token: &str) -> Result<Key, ApiError
 }
 
 /// The page token to go on after `last` ([`key_of_token`]).
-pub(crate) fn token_of(last: &Key) -> Option<String> {
-    Some(last.as_str().split_once('/')?.1.to_owned())
+pub(crate) fn token_of(last: &Key) -> String {
+    let path = last.as_str().split_once('/');
+    path.map_or_else(String::new, |(_, path)| path.to_owned())
 }
 
 pub async fn update_instance(
@@ -802,13 +785,13 @@ pub async fn list_operations(
     let uid = authorized.uid()?;
     let prefix = Prefix::new("ops", [&["operations"][..], &of.segments()].concat())
         .map_err(|e| ApiError::Internal(e.to_string()))?;
-    let after = |token: &str| op_key(of, operation_id("page_token", token)?);
-    let (rows, next_page_token) = page_after(&st, query(q)?, &prefix, after).await?;
-    let mut items = Vec::with_capacity(rows.len());
-    for (_, v) in rows {
-        let op: Operation = serde_json::from_slice(&v.value)?;
-        if is_of(&op, uid) {
-            items.push(op);
+    let mut after = None;
+    loop {
+        let rows = st.seam.list(&all, after.as_ref(), pages::MAX_PAGE).await?;
+        after = Some(rows.last().ok_or_else(|| no_operation(id))?.0.clone());
+        let found = rows.iter().find(|(k, _)| last_segment(k) == segment);
+        if let Some((_, v)) = found.filter(|(k, _)| served(k)) {
+            return Ok(Show(serde_json::from_slice(&v.value)?));
         }
     }
     Ok(Show(ListResponse {

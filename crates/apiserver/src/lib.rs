@@ -58,6 +58,7 @@ pub mod load;
 mod merge;
 mod networks;
 mod outside;
+mod pages;
 pub mod places;
 mod platform;
 mod query;

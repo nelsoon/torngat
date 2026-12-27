@@ -13,12 +13,17 @@ use torngat_api::registration::{
     CreateNodeRegistrationRequest, NodeRegistration, NodeRegistrationInfo,
 };
 use torngat_api::view::Empty;
-use torngat_store::{Condition, Key, Operation, Precondition, Prefix, StoreError, Transaction};
+use torngat_store::{
+    Condition, Key, Operation, Precondition, Prefix, StoreError, Transaction, Versioned,
+};
 
 use super::nodes::identity_key;
 use crate::auth::Authorized;
-use crate::handlers::{ListQuery, ListResponse, body, name, node_key, query};
+use crate::handlers::{
+    ListQuery, ListResponse, body, last_segment, name, name_of, node_key, query,
+};
 use crate::merge::Only;
+use crate::pages::Found;
 use crate::{ApiError, AppState};
 
 /// Same layout as the controller's `keys::node_registration`, which the join reads.
@@ -99,37 +104,26 @@ pub async fn list_node_registrations(
     q: Result<Query<ListQuery>, QueryRejection>,
 ) -> Result<Json<ListResponse<NodeRegistrationInfo>>, ApiError> {
     let q = query(q)?;
-    let size = q.page_size.unwrap_or(100).clamp(1, 1000);
     let after = match q.page_token.as_deref() {
         Some(t) => Some(key(&name("page_token", t)?)?),
         None => None,
     };
     let prefix = Prefix::new("platform", ["noderegistrations"])
         .map_err(|e| ApiError::Internal(e.to_string()))?;
-    let rows = st.seam.list(&prefix, after.as_ref(), size).await?;
-    let last = |k: &Key| k.as_str().rsplit('/').next().unwrap_or_default().to_owned();
-    let next_page_token = (rows.len() == size)
-        .then(|| rows.last().map(|(k, _)| last(k)))
-        .flatten();
-    let items = rows
-        .into_iter()
-        .filter_map(|(k, v)| {
-            let n = Name::new(last(&k)).ok()?;
-            match NodeRegistration::decode(&v.value) {
-                Ok(r) => Some(NodeRegistrationInfo::new(n, &r)),
-                // Possibly written by a newer version: skipped rather than fail the whole list.
-                // Its `GET` answers why; its `DELETE` removes it.
-                Err(error) => {
-                    tracing::warn!(key = %k, %error, "skipping a node registration that cannot be read");
-                    None
-                }
+    let found = Found::read(&st, &prefix, after.as_ref(), q.page_size, name_of).await?;
+    let read = |(k, v): (Key, Versioned)| {
+        let n = Name::new(last_segment(&k)).ok()?;
+        match NodeRegistration::decode(&v.value) {
+            Ok(r) => Some(NodeRegistrationInfo::new(n, &r)),
+            // Possibly written by a newer version: skipped rather than fail the whole list.
+            // Its `GET` answers why; its `DELETE` removes it.
+            Err(error) => {
+                tracing::warn!(key = %k, %error, "skipping a node registration that cannot be read");
+                None
             }
-        })
-        .collect();
-    Ok(Json(ListResponse {
-        items,
-        next_page_token,
-    }))
+        }
+    };
+    Ok(Json(found.filter_map(|row| Ok(read(row)))?.page()))
 }
 
 /// One registration. One that cannot be read is an error (`500`), never read as a value.

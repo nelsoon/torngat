@@ -156,8 +156,8 @@ pub async fn list_freezes(
         (Which::Lifted, Some(org)) => holds::ended_of(&org, project.as_ref()),
     }
     .map_err(internal)?;
-    let mut page = page(&st, &prefix, q.page_size, q.page_token.as_deref()).await?;
-    let keys: Vec<_> = page.items.iter().map(|f| note_key(f.uid)).collect();
+    let mut found = page(&st, &prefix, q.page_size, q.page_token.as_deref()).await?;
+    let keys: Vec<_> = found.items().iter().map(|f| note_key(f.uid)).collect();
     let keys = keys.into_iter().collect::<Result<Vec<_>, _>>()?;
     let mut notes = BTreeMap::new();
     let all = holds::notes_prefix().map_err(internal)?;
@@ -168,10 +168,10 @@ pub async fn list_freezes(
         &mut notes,
     )
     .await?;
-    for (f, key) in page.items.iter_mut().zip(keys) {
+    for (f, key) in found.items_mut().iter_mut().zip(keys) {
         f.note = key.and_then(|k| note_in(&k, notes.get(&k)?));
     }
-    Ok(Json(page))
+    Ok(Json(found.page()))
 }
 
 /// The key of the note on the freeze `uid`; one whose record cannot be read has none.

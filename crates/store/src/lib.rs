@@ -60,6 +60,17 @@ pub type Rows = Vec<(Key, Versioned)>;
 /// Maximum number of keys returned by one [`Store::list`] call.
 pub const MAX_LIST: usize = 1000;
 
+/// Most bytes of keys and values of one [`Store::list_within`], unless its first row alone is larger.
+pub const MAX_LIST_BYTES: usize = 4 << 20;
+
+/// The rows of a [`Store::list_within`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Listed {
+    pub rows: Rows,
+    /// Another row follows the last one here: it stopped at one of its bounds.
+    pub more: bool,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
     #[error("value larger than {MAX_VALUE_LEN} bytes")]
@@ -1272,6 +1283,20 @@ impl Store {
         self.linearize().await?.list(prefix, start_after, limit)
     }
 
+    /// [`Store::list`], which also ends before the row whose key and value would bring its rows' over
+    /// `max_bytes` (capped at [`MAX_LIST_BYTES`]), but never before its first row, so that a reader
+    /// always goes on. It loads one row past its end at most, and says whether there is one.
+    pub async fn list_within(
+        &self,
+        prefix: &Prefix,
+        start_after: Option<&Key>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<Listed, StoreError> {
+        let read = self.linearize().await?;
+        read.list_within(prefix, start_after, limit, max_bytes)
+    }
+
     /// Every key, as of one moment.
     pub async fn export(&self) -> Result<Vec<(Key, Versioned)>, StoreError> {
         self.linearize().await?.export()
@@ -1815,6 +1840,18 @@ impl Linearized {
         limit: usize,
     ) -> Result<Rows, StoreError> {
         Ok(self.sm.list(prefix, start_after, limit.min(MAX_LIST))?)
+    }
+
+    /// As [`Store::list_within`].
+    pub fn list_within(
+        self,
+        prefix: &Prefix,
+        start_after: Option<&Key>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<Listed, StoreError> {
+        let bounds = (limit.min(MAX_LIST), max_bytes.min(MAX_LIST_BYTES));
+        Ok(self.sm.list_within(prefix, start_after, bounds)?)
     }
 
     /// Every key, from one view.

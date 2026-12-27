@@ -471,15 +471,9 @@ pub(crate) async fn list_of(
     q: ListQuery,
 ) -> Result<Show<ListResponse<IdentityProviderView>>, ApiError> {
     let key = |n: &Name| below(&owner.providers, n);
-    let (rows, next_page_token) = page(st, q, &owner.providers, key).await?;
-    let items = rows
-        .into_iter()
-        .map(|(key, v)| Ok(record(st, &at_key(owner, &key)?, v)?.into()))
-        .collect::<Result<_, ApiError>>()?;
-    Ok(Show(ListResponse {
-        items,
-        next_page_token,
-    }))
+    let found = page(st, q, &owner.providers, key).await?;
+    let found = found.map(|(key, v)| Ok(record(st, &at_key(owner, &key)?, v)?.into()))?;
+    Ok(Show(found.page()))
 }
 
 pub async fn get_identity_provider(

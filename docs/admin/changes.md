@@ -30,25 +30,15 @@ it again, under a new name. On a controller, [restore](backup.md) a backup.
 Keep the signing keys safe and backed up. Who has them can make an image that unlocks every
 node; without them no update can be made.
 
-## An operation is read under its project (breaking)
+## A page of a list ends at 4 MiB
 
-- `GET /v1/operations/{id}` is gone. An operation is read at its own name, which it has always said since it is kept
-  with its project: `GET /v1/orgs/{org}/projects/{project}/operations/{operation}`. `GET` on the same path without the
-  id lists the project's operations. Change scripts that use the old address: it answers `404`.
-- Until now only an administrator's key could read an operation. Now who has `viewer`, `editor` or `admin` on the
-  project or its organization can, people and service accounts too (permissions `ops.operations.get` and
-  `ops.operations.list`). A role of an organization's own has them only when somebody adds them.
-- An operation says what it does (`verb`: `create` or `delete`). One recorded before this version does not.
-- An operation of the platform has its own address, `GET /v1/platform/operations/{operation}`, for `platform.viewer`
-  and `platform.admin`. Nothing makes one yet.
-- An operation is removed 30 days after it ended, at the earliest, with the `request_id` of the create that it answered. One
-  that is not done is never removed for its age. The controller that leads removes up to 960 an hour, the first ones an hour
-  after it began to lead, by its clock: keep the controllers' clocks right, as one that is ahead shortens the 30 days. A create
-  sent again with its `request_id` after that is a new create, and makes a second instance if the first was deleted. The
-  log says how many were removed, and warns once an hour if some are kept because their records cannot be read.
-- `torngat operation list`, `get` and `wait` show a project's operations and wait for the end of one
-  ([how](cli.md#operations)). `torngat instance delete` prints the command that waits.
-- Update `torngat` with the controllers: the command that an earlier one prints to follow a delete asks the old address.
+A list of the API, the customers' and the operators', ends a page before its objects come to more than 4 MiB of JSON. A page
+can so have fewer objects than `page_size`, and still have a `next_page_token`. One object larger than that is given
+alone. With objects of up to 4 KiB nothing changes; instances with large user data come some 15 to a page.
+
+**If a script or a program of yours reads lists**, check that it goes on until an answer has no `next_page_token`, and never
+takes a page with few objects for the last. The API always asked for that, but a page was short only in some lists
+before. The command-line client does it.
 
 ## The metadata service reads a file for each instance
 

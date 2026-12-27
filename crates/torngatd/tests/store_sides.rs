@@ -640,24 +640,18 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "the key of its caller: the handle that a request writes with, on the proof of its decision",
     ),
     (
-        "crates/apiserver/src/catalog.rs",
-        "list",
-        "the prefix of the platform's objects of the `Kind` it is given (`IMAGES`, `TYPES`, `PROVIDER_NETWORKS`)",
-    ),
-    (
-        "crates/apiserver/src/platform/placement.rs",
-        "list",
-        "the prefix of the `Kind` it is given (`INSTANCES`, `VOLUMES`, `IMAGES`), or the part of it of one organization or project",
+        "crates/apiserver/src/pages.rs",
+        "rows",
+        "the prefix of its caller, a list: the one its function names (tag keys, deny rules, custom roles, join tokens, \
+         registrations), or the one it is given: `catalog.rs`'s the platform's objects of a `Kind` (`IMAGES`, `TYPES`, \
+         `PROVIDER_NETWORKS`); `placement.rs`'s a `Kind`'s (`INSTANCES`, `VOLUMES`, `IMAGES`), or the part of it of one \
+         organization or project; `freezes.rs`'s the freezes in force or those lifted, all or those of an organization \
+         or project; `handlers.rs`'s `page` a `Kind`'s, the instances', the nodes'",
     ),
     (
         "crates/apiserver/src/freezes.rs",
         "find_row",
         "the prefix of its caller: the freezes in force (`holds::prefix`), or the instances of an organization or project (`instances_of`)",
-    ),
-    (
-        "crates/apiserver/src/freezes.rs",
-        "page",
-        "the prefix of its caller, a list: the freezes in force or those lifted, all or those of an organization or project",
     ),
     (
         "crates/apiserver/src/crud.rs",
@@ -688,11 +682,6 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "crates/apiserver/src/crud.rs",
         "put_held",
         "the key in the `Change` its caller made: a `Kind`'s, named by the constant it is called on (`update`), or an instance's (`handlers.rs`); the limits' as a condition (`held`)",
-    ),
-    (
-        "crates/apiserver/src/handlers.rs",
-        "page_after",
-        "the prefix of its caller, `list`'s too: a `Kind`'s, the instances', the nodes', a project's operations",
     ),
     (
         "crates/apiserver/src/platform/nodes.rs",

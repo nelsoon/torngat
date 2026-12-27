@@ -30,11 +30,12 @@ use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::handlers::{
-    DEFAULT_PAGE, DeleteQuery, ListQuery, ListResponse, MAX_PAGE, body, in_own_task, last_segment,
-    name, now, query, store_key,
+    DeleteQuery, ListQuery, ListResponse, body, in_own_task, last_segment, name, name_of, now,
+    query, store_key,
 };
 use crate::load::NodeRead;
 use crate::merge::Only;
+use crate::pages::Found;
 use crate::revision::{check_etag, etag};
 use crate::role_bindings::{NAMED, SEARCH, named_to, still_there, turn, write_on};
 use crate::tenancy::{Body, changed, log_change, path, resolved, state_now};
@@ -186,18 +187,9 @@ pub async fn list_tag_keys(
         Named { org, key }.stored_at()
     });
     let after = after.transpose()?;
-    let size = q.page_size.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
-    let rows = st.seam.list(&keys_of(&org)?, after.as_ref(), size).await?;
-    let mut items = Vec::with_capacity(rows.len());
-    for (key, v) in &rows {
-        items.push(shown(&st, name("tag key", last_segment(key))?, v));
-    }
-    let last = items.last().filter(|_| items.len() == size);
-    let next_page_token = last.map(|k| k.name.to_string());
-    Ok(Show(ListResponse {
-        items,
-        next_page_token,
-    }))
+    let found = Found::read(&st, &keys_of(&org)?, after.as_ref(), q.page_size, name_of).await?;
+    let shown = |(key, v)| Ok(shown(&st, name("tag key", last_segment(&key))?, &v));
+    Ok(Show(found.map(shown)?.page()))
 }
 
 pub async fn get_tag_key(

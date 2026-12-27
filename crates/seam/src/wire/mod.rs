@@ -898,6 +898,15 @@ pub fn pages(rows: torngat_store::Rows, index: Option<u64>) -> Vec<v1::RowsPage>
     done
 }
 
+/// A listing within a bound of bytes, as [`pages`]; the last one says whether more follows.
+pub fn listed_pages(listed: torngat_store::Listed) -> Vec<v1::RowsPage> {
+    let mut done = pages(listed.rows, None);
+    if let Some(last) = done.last_mut() {
+        last.more = Some(listed.more);
+    }
+    done
+}
+
 /// A page of a read that failed: the last one, with its failure.
 pub fn failed_page(e: StoreError) -> v1::RowsPage {
     v1::RowsPage {

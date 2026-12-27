@@ -31,11 +31,11 @@ use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::handlers::{
-    DEFAULT_PAGE, DeleteQuery, ListResponse, MAX_PAGE, body, in_own_task, last_segment, name, now,
-    query, store_key,
+    DeleteQuery, ListResponse, body, in_own_task, last_segment, name, now, query, store_key,
 };
 use crate::load::NodeRead;
 use crate::merge::{Flat, Only};
+use crate::pages;
 use crate::revision::{check_etag, etag};
 use crate::role_bindings::{none_gives, still_there, write_on};
 use crate::tenancy::{Body, changed, log_change, path, resolved};
@@ -241,29 +241,27 @@ pub async fn list_custom_roles(
             left.drain(..=at.ok_or_else(|| invalid("page_token is no role"))?);
         }
     }
-    let size = q.page_size.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
+    let size = pages::size(q.page_size);
     left.truncate(size);
-    let mut items: Vec<_> = left.into_iter().map(crate::roles::shown).collect();
-    let mut next_page_token = items.last().map(|r| r.name.to_string());
+    let role = |r: &torngat_iam::Role| (r.name.to_string(), crate::roles::shown(r));
+    let mut items: Vec<_> = left.into_iter().map(role).collect();
+    let mut next = items.last().map(|(token, _)| token.clone());
     let room = size - items.len();
     if room > 0 {
-        let rows = st.seam.list(&roles_of(&org)?, after.as_ref(), room).await?;
-        for (key, v) in &rows {
+        let read = pages::rows(&st, &roles_of(&org)?, after.as_ref(), room).await?;
+        for (key, v) in &read.rows {
             let name = RoleName::new(last_segment(key)).map_err(invalid)?;
-            items.push(shown(&st, &org, name, v));
+            items.push((format!("{OWN}{name}"), shown(&st, &org, name, v)));
         }
-        let last = rows.last().filter(|_| rows.len() == room);
-        next_page_token = last.map(|(key, _)| format!("{OWN}{}", last_segment(key)));
+        let last = items.last().filter(|_| read.more);
+        next = last.map(|(token, _)| token.clone());
     }
     if let Some(asked) = &q.permission {
         // By what the role says that it holds. Once a permission is split (`torngat_iam`'s `IMPLIES`),
         // a role that holds a part by implication is missed here.
-        items.retain(|r| r.permissions.contains(asked));
+        items.retain(|(_, r)| r.permissions.contains(asked));
     }
-    Ok(Show(ListResponse {
-        items,
-        next_page_token,
-    }))
+    Ok(Show(pages::of(q.page_size, items, next)))
 }
 
 /// The organization's own role of this name, which is the one that a change or a delete here is of;

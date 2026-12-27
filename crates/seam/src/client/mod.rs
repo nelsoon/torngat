@@ -85,8 +85,8 @@ use torngat_proto::seam::{
     SEAM_RUN_HEADER, SEAM_STORE_HEADER, max_bytes, run_header, store_header, v1,
 };
 use torngat_store::{
-    ClusterUid, GroupView, Key, Kv, LeadToken, Leadership, NodeId, Precondition, Prefix, ReadSet,
-    Rows, SetRead, StoreError, Transaction, Unconfirmed, Versioned,
+    ClusterUid, GroupView, Key, Kv, LeadToken, Leadership, Listed, NodeId, Precondition, Prefix,
+    ReadSet, Rows, SetRead, StoreError, Transaction, Unconfirmed, Versioned,
 };
 use uuid::Uuid;
 
@@ -869,10 +869,19 @@ impl Client {
         &self,
         answer: Result<Response<tonic::Streaming<v1::RowsPage>>, Status>,
     ) -> Result<Read, StoreError> {
+        let (rows, last) = self.rows_and_last(answer).await?;
+        Ok((rows, last.index))
+    }
+
+    /// [`Self::rows`], with the last page, its rows taken out.
+    async fn rows_and_last(
+        &self,
+        answer: Result<Response<tonic::Streaming<v1::RowsPage>>, Status>,
+    ) -> Result<(Rows, v1::RowsPage), StoreError> {
         let mut pages = answer.map_err(|s| self.lost(&s))?.into_inner();
         let mut rows = vec![];
         let read = loop {
-            let page = match pages.message().await {
+            let mut page = match pages.message().await {
                 Ok(Some(p)) => p,
                 Ok(None) => return Err(StoreError::Unavailable),
                 Err(s) => return Err(self.lost(&s)),
@@ -880,17 +889,52 @@ impl Client {
             if let Some(f) = page.failed {
                 break Err(failure(f));
             }
-            for row in page.rows {
+            for row in std::mem::take(&mut page.rows) {
                 rows.extend([
                     <(Key, Versioned)>::from_wire(row).map_err(|_| StoreError::Unavailable)?
                 ]);
             }
             if page.last {
-                break Ok((rows, page.index));
+                break Ok((rows, page));
             }
         };
         let _ = pages.message().await;
         read
+    }
+
+    /// `List` with `max_bytes`, as [`Store::list_within`](torngat_store::Store::list_within).
+    pub async fn list_within(
+        &self,
+        prefix: &Prefix,
+        start_after: Option<&Key>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<Listed, StoreError> {
+        let answer = self.ask_list(prefix, start_after, limit, Some(max_bytes));
+        let (rows, last) = answer.await?;
+        // Taken for the end, a list would be cut without a word.
+        let more = last.more.ok_or(StoreError::Unavailable)?;
+        Ok(Listed { rows, more })
+    }
+
+    async fn ask_list(
+        &self,
+        prefix: &Prefix,
+        start_after: Option<&Key>,
+        limit: usize,
+        max_bytes: Option<usize>,
+    ) -> Result<(Rows, v1::RowsPage), StoreError> {
+        let _place = self.call_place().await?;
+        let answer = self
+            .rpc()
+            .list(v1::ListRequest {
+                prefix: prefix.as_str().to_owned(),
+                start_after: start_after.map(|k| k.as_str().to_owned()),
+                limit: u64::try_from(limit).unwrap_or(u64::MAX),
+                max_bytes: max_bytes.map(|b| u64::try_from(b).unwrap_or(u64::MAX)),
+            })
+            .await;
+        self.rows_and_last(answer).await
     }
 
     /// `ReadBehindLeader`, as `ReadIndexed::read_prefixes`; its failure is always `Unavailable`.
@@ -1130,16 +1174,7 @@ impl Kv for Client {
         start_after: Option<&Key>,
         limit: usize,
     ) -> Result<Rows, StoreError> {
-        let _place = self.call_place().await?;
-        let answer = self
-            .rpc()
-            .list(v1::ListRequest {
-                prefix: prefix.as_str().to_owned(),
-                start_after: start_after.map(|k| k.as_str().to_owned()),
-                limit: u64::try_from(limit).unwrap_or(u64::MAX),
-            })
-            .await;
-        Ok(self.rows(answer).await?.0)
+        Ok(self.ask_list(prefix, start_after, limit, None).await?.0)
     }
 
     async fn read_prefixes(&self, prefixes: &[Prefix]) -> Result<Read, StoreError> {
