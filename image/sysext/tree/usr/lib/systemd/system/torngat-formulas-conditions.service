@@ -1,0 +1,59 @@
+[Unit]
+# The formula program a second time, for the conditions of access alone (#559): a process, a user and a
+# socket of its own, so that what customers write in custom limits does not hold up or end the answers
+# that access rests on. Every setting is torngat-formulas.service's, whose comments say why, but for the
+# name, the user, the directory and the word "conditions": a test compares the two line by line
+# (the_unit_for_conditions_is_the_first_but_for_its_name_and_its_view).
+Description=Torngat formula program, for conditions
+Documentation=https://github.com/nelsoon/torngat
+After=torngat-controller.service systemd-sysext.service
+Before=torngat-controller-tenant.service
+PartOf=torngat-controller.service
+StartLimitIntervalSec=0
+
+[Service]
+User=torngat-formulas-conditions
+Group=torngat-formulas-conditions
+ExecStart=/usr/bin/torngat-formulas /run/torngat-formulas-conditions/s conditions
+Restart=always
+RestartPreventExitStatus=217
+RestartSec=200ms
+TimeoutStopSec=2s
+MemoryMax=256M
+MemorySwapMax=0
+OOMScoreAdjust=300
+CPUWeight=50
+TasksMax=64
+Environment=GOMAXPROCS=8
+LimitNOFILE=256
+LimitCORE=0
+UMask=0077
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+TemporaryFileSystem=/run:ro
+BindPaths=-/run/torngat-formulas-conditions
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+PrivateDevices=yes
+PrivateTmp=yes
+PrivateIPC=yes
+ProtectSystem=strict
+ReadWritePaths=-/run/torngat-formulas-conditions
+ProtectHome=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@default @basic-io @io-event @file-system @network-io @signal clone madvise prctl tgkill
+InaccessiblePaths=-/var -/etc -/efi -/boot -/dev/shm -/dev/mqueue

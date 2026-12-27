@@ -196,13 +196,14 @@ EOF
   ok "the four programs: their users, no capability, IPC namespaces and writable places of their own, the others' keys and state refused; no network for the scheduling program; the customers' listeners the customers' program's alone"
 }
 
-# The formula program (#561), where the extension has it: bounded as the four, and with no network, no
-# file of the node but its socket's directory, the kernel's limit on its memory, and a socket that the
-# customers' program alone reaches. image/test/formulas-unit.sh has it answer, be killed and come back.
-check_formulas() {
-  local unit=torngat-formulas run=/run/torngat-formulas host_ipc host_net user pid uid gid got
+# The formula program (#561), where the extension has it, in each of its two units (UNIT; OTHER, #559):
+# bounded as the four, and with no network, no file of the node but its socket's directory, the kernel's
+# limit on its memory, and a socket that the customers' program alone reaches.
+# image/test/formulas-unit.sh has it answer, be killed and come back.
+check_formulas() { # UNIT OTHER
+  local unit=$1 run=/run/$1 host_ipc host_net user pid uid gid got
   if [ "$(guest systemctl show -P LoadState $unit.service)" = not-found ]; then
-    note "no formula program in this extension (built without --formulas)"
+    note "no $unit in this extension (built without --formulas)"
     return
   fi
   host_ipc=$(guest readlink /proc/1/ns/ipc) && host_net=$(guest readlink /proc/1/ns/net) ||
@@ -218,7 +219,7 @@ check_formulas() {
   [ "$(guest stat -c '%F %U:%G %a' $run/s)" = "socket $unit:torngat-tenant 660" ] ||
     fail "$run/s is not a socket of $unit:torngat-tenant 0660"
   as_user torngat-tenant "test -S $run/s" || fail "torngat-tenant does not reach $run/s (the control)"
-  for user in torngat-controller torngat-serving torngat-scheduling torngat-platform; do
+  for user in torngat-controller torngat-serving torngat-scheduling torngat-platform "$2"; do
     guest id -u "$user" >/dev/null || fail "no user $user"
     ! as_user "$user" "test -e $run/s" || fail "$user reaches $run/s"
   done
@@ -230,8 +231,8 @@ check_formulas() {
   [ "$got" = "$run /tmp" ] || fail "$unit may write in: $got"
   got=$(guest "nsenter -t $pid -m -- setpriv --reuid $uid --regid $gid --clear-groups \
     ls /etc /var /run 2>/dev/null; true")
-  [ "$(xargs <<<"$got")" = "/run: systemd torngat-formulas" ] || fail "$unit lists files of the node: $(xargs <<<"$got")"
-  ok "the formula program: its user, no capability, no network, no file of the node, 256 MiB, its socket for the customers' program alone"
+  [ "$(xargs <<<"$got")" = "/run: systemd $unit" ] || fail "$unit lists files of the node: $(xargs <<<"$got")"
+  ok "the formula program, $unit: its user, no capability, no network, no file of the node, 256 MiB, its socket for the customers' program alone"
 }
 
 # N7: the agent's unit as shipped, and its process.
@@ -312,7 +313,8 @@ EOF
     fi
   done
   check_programs
-  check_formulas
+  check_formulas torngat-formulas torngat-formulas-conditions
+  check_formulas torngat-formulas-conditions torngat-formulas
   # S8-N2 (#144 S2-8b): the liveness stream's directory, made by the serving unit's root step, and
   # its socket, on a controller only.
   [ "$(guest stat -c '%U:%G %a' /run/torngat-controller/heard)" = "torngat-serving:torngat-scheduling 2750" ] ||

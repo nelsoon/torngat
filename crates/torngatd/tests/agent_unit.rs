@@ -681,6 +681,12 @@ fn only_the_controller_program_s_unit_starts_the_formula_program() {
     only_the_controller_program_s_unit_starts("torngat-formulas");
 }
 
+/// #559: the same of the unit in which that program judges the conditions of access.
+#[test]
+fn only_the_controller_program_s_unit_starts_the_program_for_conditions() {
+    only_the_controller_program_s_unit_starts("torngat-formulas-conditions");
+}
+
 /// The rule of `only_the_controller_program_s_unit_starts_the_serving_program` for the unit
 /// `<stem>.service`.
 fn only_the_controller_program_s_unit_starts(stem: &str) {

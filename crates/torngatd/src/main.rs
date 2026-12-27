@@ -4691,7 +4691,9 @@ mod tests {
             ),
         ];
         let tenant = timeout(units[0]).expect("an explicit TimeoutStopSec in seconds");
-        // The formula program's stop comes after the customers' program's, its only client (#561).
+        // The formula program's stop comes after the customers' program's, its only client (#561). Its
+        // unit for conditions has the same lines and does not name it
+        // (`the_unit_for_conditions_is_the_first_but_for_its_name_and_its_view`): both stop at once.
         let formulas = include_str!(
             "../../../image/sysext/tree/usr/lib/systemd/system/torngat-formulas.service"
         );
@@ -4782,6 +4784,10 @@ mod tests {
                 format!(
                     "-+/usr/bin/install -d -m {mode} -o torngat-formulas -g torngat-tenant /run/torngat-formulas"
                 ),
+                // That of its second unit, for conditions (#559), of that unit's own user.
+                format!(
+                    "-+/usr/bin/install -d -m {mode} -o torngat-formulas-conditions -g torngat-tenant /run/torngat-formulas-conditions"
+                ),
             ],
             "the root steps"
         );
@@ -4814,6 +4820,7 @@ mod tests {
             "torngat-scheduling",
             "torngat-tenant",
             "torngat-formulas",
+            "torngat-formulas-conditions",
             "torngat-controller",
         ] {
             assert!(

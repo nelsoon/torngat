@@ -341,6 +341,48 @@ func TestAProgramServesLimitsOrConditions(t *testing.T) {
 	}
 }
 
+// A smoke test: with four callers keeping the limits' program at its most costly requests, half of the
+// lone conditions asked of a program of their own are answered within the 250 ms that the API waits.
+// The log has the times. What holds the two apart is that each serves its own view alone
+// (TestAProgramServesLimitsOrConditions) and has a unit of its own (crates/torngatd).
+func TestAConditionIsAnsweredWhileTheLimitsAreBusy(t *testing.T) {
+	limits, conditions := run(t), run(t, "conditions")
+	const one = `{"id":1,"op":"evaluate","env":"condition/1","formulas":["resource.tags.env == 'prod'"],` +
+		`"input":{"resource":{"tags":{"env":"prod"}},"request":{"time":"2027-03-01T00:00:00Z"}}}`
+	var took []time.Duration
+	var asker sync.WaitGroup
+	end := make(chan struct{})
+	stop := sync.OnceFunc(func() {
+		close(end)
+		asker.Wait()
+	})
+	defer stop()
+	asker.Go(func() {
+		for {
+			select {
+			case <-end:
+				return
+			default:
+			}
+			start := time.Now()
+			answer, err := conditions.ask(one)
+			took = append(took, time.Since(start))
+			if err != nil || !strings.Contains(answer, `[{"value":true}]`) {
+				t.Errorf("%s, %v", answer, err)
+				return
+			}
+		}
+	})
+	costlyRequests(t, limits)
+	stop()
+	slices.Sort(took)
+	half := took[len(took)/2]
+	t.Logf("%d conditions, half within %s, all within %s", len(took), half, took[len(took)-1])
+	if half > 250*time.Millisecond {
+		t.Errorf("half of the conditions took %s or more", half)
+	}
+}
+
 func TestItDoesNotStartWithoutItsSocket(t *testing.T) {
 	if err := serveOn(filepath.Join(t.TempDir(), "nowhere", "s")); err == nil {
 		t.Error("it serves")

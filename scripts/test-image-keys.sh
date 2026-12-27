@@ -338,15 +338,17 @@ extension() {
   [[ $said == *"$part"* ]] || got="$got without the message: $said"
   report "$want" "$got" "extension, $label"
 }
-formula_files() { grep -cE '/torngat-formulas(\.service)?$|/doc/torngat-formulas/.*/LICENSE$' "$list" || true; }
+formula_files() { grep -cE '/torngat-formulas(-conditions)?(\.service)?$|/doc/torngat-formulas/.*/LICENSE$' "$list" || true; }
 formulas=x extension pass 'no formula program: built, and it says so' 'WITHOUT the formula program'
 ok 'extension, no formula program: neither it nor its unit nor its licences' test "$(formula_files)" = 0
 ok 'extension, no formula program: the other units are there' grep -q '/torngat-controller-tenant.service$' "$list"
 extension pass 'static formula program: built' '' --formulas "$tmp/static"
 ok 'extension, static formula program: it and its unit' \
   test "$(grep -cE '^\./usr/(bin/torngat-formulas|lib/systemd/system/torngat-formulas\.service)$' "$list")" = 2
+ok 'extension, static formula program: its unit for conditions (#559)' \
+  grep -qx './usr/lib/systemd/system/torngat-formulas-conditions.service' "$list"
 ok 'extension, static formula program: a licence for each module' \
-  test "$(formula_files)" = "$((2 + $(find formulas/vendor -name LICENSE | wc -l)))"
+  test "$(formula_files)" = "$((3 + $(find formulas/vendor -name LICENSE | wc -l)))"
 extension fail 'dynamic formula program: refused' 'is not a static program' --formulas "$tmp/dynamic"
 ok 'extension, dynamic formula program: nothing built' test ! -e "$list"
 extension fail 'formula program that is no program: refused' 'is not a static program' --formulas "$tmp/start.c"

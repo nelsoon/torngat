@@ -12,7 +12,8 @@ where it stands, docs/SECURITY-NOTES.md what it must hold.
 - `internal/serve`: connections, turns and time.
 - `cmd/torngat-formulas`: the program. With the word `conditions` after its socket it serves conditions,
   and otherwise limits, never both.
-- `../image/sysext/tree/usr/lib/systemd/system/torngat-formulas.service`: how it runs on a node;
+- `../image/sysext/tree/usr/lib/systemd/system/torngat-formulas.service` for limits and
+  `torngat-formulas-conditions.service` for conditions: how it runs on a node.
   `../image/test/formulas-unit.sh` looks at it there.
 - `internal/scancheck`: compares the API's scan of a formula with CEL's own reader. A check only.
 - `licences.toml`: the licence of each module (`scripts/formulas-licences.py`).
