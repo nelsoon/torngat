@@ -87,8 +87,11 @@ Each node runs Open vSwitch with one bridge, `br-int`, that only the agent's flo
   (address 169.254.169.254, leg `tgmeta` on the bridge). The flows of each instance port send its requests to
   169.254.169.254:80 there, with the port's own address in 169.254.192.0/18 (`external_ids:torngat-meta` on the
   port), and bring the replies back: the process knows each guest by its port. It serves what the agent fetched from
-  the controller for the node's instances (SSH keys, user data), from `/run/torngat-meta/table.json` (root and
-  `torngat-meta` only). `ip netns exec tg-meta nft list ruleset` shows that only port 80 is open there.
+  the controller for the node's instances (SSH keys, user data), from `/run/torngat-meta` (root and `torngat-meta`
+  only): a file for each instance, `<uid>.<generation>`, and `table.json`, which names the file of each port. An
+  instance's port has these flows only once its file is there; until then its guest's requests get no answer, and
+  the node's log says why (`cannot get the guest's SSH keys and user data`, `cannot write what the metadata service
+  gives the guest`). `ip netns exec tg-meta nft list ruleset` shows that only port 80 is open there.
 
 **Keep tenants out of your internal networks by network design.** The egress namespace only has a leg on the egress
 provider network: private networks reach what its gateway routes to, and nothing else. So the provider network's

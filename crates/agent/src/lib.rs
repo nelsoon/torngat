@@ -2825,8 +2825,6 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
             // [`reconcile`]).
             let mut taken = Some(BTreeSet::new());
             let mut runs = kept.0.runs.lock().await;
-            // What their guests get from the metadata service.
-            let mut guests = metadata::Guests::default();
             loop {
                 let retrying = current.as_ref().is_some_and(|v| v.assigned.is_some())
                     || waiting
@@ -2958,14 +2956,14 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                 // included) leaves the datapath.
                 // Not while it is not known whose an interface is: all stays as it is.
                 if let (Some(n), Some(taken)) = (&v.networks, &taken) {
-                    guests.refresh(&mut client, &v.instances).await;
+                    network.fetch_guests(&mut client, &v.instances).await;
                     let own = |i: &&Instance| !taken.contains(&i.metadata.uid);
                     let instances = if taken.is_empty() {
                         std::borrow::Cow::Borrowed(&v.instances)
                     } else {
                         std::borrow::Cow::Owned(v.instances.iter().filter(own).cloned().collect())
                     };
-                    if network.apply(&instances, n, &guests).await {
+                    if network.apply(&instances, n).await {
                         locked(&kept.0.ports).retain(|_, up| *up);
                     }
                 }

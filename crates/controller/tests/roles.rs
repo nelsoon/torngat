@@ -711,7 +711,6 @@ impl torngat_agent::net::Network for Recording {
         &mut self,
         instances: &[torngat_api::compute::Instance],
         _: &torngat_api::network::NodeNetworks,
-        _: &torngat_agent::metadata::Guests,
     ) -> bool {
         let mut seen = self.0.lock().unwrap();
         seen.last = Some(

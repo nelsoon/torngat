@@ -12,20 +12,27 @@
 //!   only the guest's own MAC and address, so a guest cannot pass for another, and overlapping
 //!   guest addresses never meet.
 //! - One process per node, `torngat-meta.service`, user `torngat-meta`, in that namespace and
-//!   sandboxed ([`confinement`]). It reads the table the agent writes ([`Table`]: an entry per
-//!   client address) and answers `GET /openstack/{VERSION}/{meta_data.json,user_data,...}`. User
-//!   data is served as the tenant gave it; the rest is made by a serializer. Requests that came
+//!   sandboxed ([`confinement`]). It answers `GET /openstack/{VERSION}/{meta_data.json,user_data,...}`.
+//!   User data is served as the tenant gave it; the rest is made by a serializer. Requests that came
 //!   through a proxy (`X-Forwarded-For`) are refused.
+//! - The agent writes what it serves: a file for each instance with its finished answers
+//!   ([`contents`]), never changed under its name ([`Guest`]) by the same agent, and an [`Index`] of
+//!   the client addresses. The service keeps the index alone in memory and sends each answer from
+//!   the file in pieces: what guests carry does not count for its memory. A file for each instance,
+//!   not one for all: a guest that does not read holds a file open after it was replaced, and holds
+//!   its own data only.
 //! - The namespace only takes TCP to port 80 from client addresses, and sends only replies.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{Ipv4Addr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
-use http_body_util::Full;
-use hyper::body::Bytes;
+use http_body_util::{Either, Full};
+use hyper::body::{Body, Bytes, Frame, SizeHint};
 use hyper::{Method, Request, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt as _;
@@ -33,6 +40,7 @@ use tonic::transport::Channel;
 
 use crate::net::mac_str;
 use torngat_api::compute::Instance;
+use torngat_api::guest::MAX_USER_DATA;
 use torngat_proto::v1::GuestConfig;
 use torngat_proto::v1::control_client::ControlClient;
 use uuid::Uuid;
@@ -73,9 +81,19 @@ pub fn client(i: u16) -> Ipv4Addr {
     Ipv4Addr::from(u32::from(Ipv4Addr::new(169, 254, 192, 0)) + 1 + u32::from(i))
 }
 
-/// Client numbers for `ports`: the one each has, the lowest free for the others. A port without
-/// one when all are taken is left out.
-pub fn clients(had: &BTreeMap<String, u16>, ports: &[String]) -> BTreeMap<String, u16> {
+/// How long a client number is given to no other port after its port is gone: longer than an answer
+/// to that port can be on its way ([`CONNECTION_TIMEOUT`]). It holds within one run of the agent; a
+/// new agent ends the service, and every connection with it, before it gives any number.
+pub const REST: Duration = Duration::from_secs(60);
+
+/// Client numbers for `ports`: the one each has, the lowest free for the others, but none of
+/// `resting` and none that another port had until now ([`REST`]). A port without one when all are
+/// taken is left out.
+pub fn clients(
+    had: &BTreeMap<String, u16>,
+    ports: &[String],
+    resting: &BTreeSet<u16>,
+) -> BTreeMap<String, u16> {
     let mut out = BTreeMap::new();
     let mut used = BTreeSet::new();
     for p in ports {
@@ -86,7 +104,8 @@ pub fn clients(had: &BTreeMap<String, u16>, ports: &[String]) -> BTreeMap<String
             out.insert(p.clone(), i);
         }
     }
-    let mut free = (0..MAX_CLIENTS).filter(|i| !used.contains(i));
+    used.extend(had.values());
+    let mut free = (0..MAX_CLIENTS).filter(|i| !used.contains(i) && !resting.contains(i));
     for p in ports {
         if !out.contains_key(p)
             && let Some(i) = free.next()
@@ -216,102 +235,188 @@ pub async fn reconcile_ns(host: &impl Host) -> Result<(), String> {
     crate::router::nft(host, META_NS, &rules()).await
 }
 
-/// What one instance's guest gets.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Entry {
-    pub instance_id: Uuid,
-    pub hostname: String,
-    #[serde(default)]
-    pub public_keys: Vec<String>,
-    #[serde(default)]
-    pub user_data: Option<String>,
+/// What an instance's guest gets, as of one generation of the instance. It names the file that holds
+/// it, beside the index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Guest {
+    pub uid: Uuid,
+    pub generation: u64,
 }
 
-impl std::fmt::Debug for Entry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Entry")
-            .field("instance_id", &self.instance_id)
-            .field("hostname", &self.hostname)
-            .field("public_keys", &self.public_keys.len())
-            .field("user_data", &self.user_data.as_ref().map(String::len))
-            .finish()
+impl Guest {
+    pub fn file(&self) -> String {
+        format!("{}.{}", self.uid, self.generation)
+    }
+
+    /// Whether `name` is one that [`Guest::file`] gives, or its temporary file's.
+    pub fn is_file(name: &str) -> bool {
+        name.split_once('.').is_some_and(|(uid, rest)| {
+            let uid = uid.parse::<Uuid>().is_ok_and(|u| u.to_string() == uid);
+            let generation = rest.parse::<u64>().is_ok_and(|g| g.to_string() == rest);
+            uid && (generation || rest == "tmp")
+        })
     }
 }
 
-/// What the service answers, by client address.
-pub type Table = BTreeMap<Ipv4Addr, Entry>;
+/// Which guest is behind each client address: all that the service keeps in memory.
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Index {
+    version: u32,
+    ports: BTreeMap<Ipv4Addr, Guest>,
+}
 
-/// The SSH keys and user data of the node's instances, fetched from the controller once per
-/// generation of each instance.
-#[derive(Default)]
-pub struct Guests(BTreeMap<Uuid, (u64, GuestConfig)>);
+impl Index {
+    const VERSION: u32 = 1;
 
-impl std::fmt::Debug for Guests {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "Guests({} instances)", self.0.len())
+    pub fn new(ports: BTreeMap<Ipv4Addr, Guest>) -> Self {
+        Self {
+            version: Self::VERSION,
+            ports,
+        }
+    }
+
+    fn read(path: &Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        let index: Self = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        if index.version != Self::VERSION {
+            return Err(format!("version {} is not known", index.version));
+        }
+        // Loopback's are for tests: from elsewhere no packet has one.
+        let ours =
+            |a: &Ipv4Addr| (client(0)..=client(MAX_CLIENTS - 1)).contains(a) || a.is_loopback();
+        if let Some(a) = index.ports.keys().find(|a| !ours(a)) {
+            return Err(format!("{a} is not a client address"));
+        }
+        Ok(index)
     }
 }
+
+/// The head of an instance's file: these bytes, its uid, the length of `meta_data.json` and of the
+/// user data ([`NONE`] without), both big-endian. The two follow, and nothing else.
+const MAGIC: &[u8; 8] = b"TGGUEST1";
+const HEAD: usize = 8 + 16 + 4 + 4;
+const NONE: u32 = u32::MAX;
+/// Largest `meta_data.json`: the most keys, each of the largest size with every character escaped,
+/// are half of it.
+const MAX_META: usize = 1024 * 1024;
+
+/// The file of instance `uid`: what its guest is answered. An error if it is larger than the service
+/// reads.
+pub fn contents(uid: Uuid, hostname: &str, config: &GuestConfig) -> Result<Vec<u8>, String> {
+    let keys: serde_json::Map<String, serde_json::Value> = config
+        .ssh_keys
+        .iter()
+        .enumerate()
+        .map(|(i, k)| (format!("key{i}"), k.clone().into()))
+        .collect();
+    let meta = serde_json::json!({
+        "uuid": uid.to_string(),
+        "name": hostname,
+        "hostname": hostname,
+        "launch_index": 0,
+        "public_keys": keys,
+    })
+    .to_string();
+    let user = config.user_data.as_deref();
+    let length = |part: &str, most: usize| {
+        u32::try_from(part.len())
+            .ok()
+            .filter(|_| part.len() <= most)
+            .ok_or_else(|| format!("{} bytes, over {most}", part.len()))
+    };
+    let mut out = Vec::with_capacity(HEAD + meta.len() + user.map_or(0, str::len));
+    out.extend(MAGIC);
+    out.extend(uid.as_bytes());
+    out.extend(length(&meta, MAX_META)?.to_be_bytes());
+    let user_length = user.map_or(Ok(NONE), |u| length(u, MAX_USER_DATA))?;
+    out.extend(user_length.to_be_bytes());
+    out.extend(meta.as_bytes());
+    out.extend(user.unwrap_or_default().as_bytes());
+    Ok(out)
+}
+
+/// The generation of each instance here whose file is written. Its SSH keys and user data are
+/// fetched from the controller once for each generation, written, and not kept.
+#[derive(Debug, Default)]
+pub struct Guests(BTreeMap<Uuid, u64>);
 
 impl Guests {
-    /// Fetches what instances with interfaces lack (or have from an older generation), forgets the
-    /// others. One that cannot be fetched now is tried again on the next pass.
-    pub async fn refresh(&mut self, client: &mut ControlClient<Channel>, instances: &[Instance]) {
-        let wanted: BTreeSet<Uuid> = instances
+    /// Forgets the instances without interfaces or not in `instances`, and returns those whose file is
+    /// to be written.
+    pub fn lacking<'a>(&mut self, instances: &'a [Instance]) -> Vec<&'a Instance> {
+        let wanted: BTreeMap<Uuid, &Instance> = instances
             .iter()
             .filter(|i| !i.spec.interfaces.is_empty() && i.metadata.delete_time.is_none())
-            .map(|i| i.metadata.uid)
+            .map(|i| (i.metadata.uid, i))
             .collect();
-        self.0.retain(|u, _| wanted.contains(u));
-        for i in instances
-            .iter()
-            .filter(|i| wanted.contains(&i.metadata.uid))
-        {
-            let generation = i.metadata.generation;
-            if self
-                .0
-                .get(&i.metadata.uid)
-                .is_some_and(|(g, _)| *g >= generation)
-            {
-                continue;
+        self.0.retain(|u, _| wanted.contains_key(u));
+        wanted
+            .into_values()
+            .filter(|i| self.ready(i).is_none())
+            .collect()
+    }
+
+    /// Has `write` make the file of `inst`, with `config` as fetched from the controller.
+    pub fn write(
+        &mut self,
+        inst: &Instance,
+        config: &GuestConfig,
+        write: impl FnOnce(&str, &[u8]) -> std::io::Result<()>,
+    ) {
+        let uid = inst.metadata.uid;
+        // Under the generation it was read at, which may be newer than the list's.
+        let guest = Guest {
+            uid,
+            generation: config.generation,
+        };
+        let written = contents(uid, inst.metadata.name.as_str(), config)
+            .and_then(|c| write(&guest.file(), &c).map_err(|e| e.to_string()));
+        match written {
+            Ok(()) => {
+                self.0.insert(uid, guest.generation);
             }
-            let torngat_api::Scope::Project { org, project } = &i.metadata.scope else {
-                continue;
-            };
-            let req = torngat_proto::v1::GuestConfigRequest {
-                org: org.to_string(),
-                project: project.to_string(),
-                name: i.metadata.name.to_string(),
-                uid: i.metadata.uid.to_string(),
-            };
-            match client.get_guest_config(req).await {
-                // Under the generation it was read at, which may be newer than the list's.
-                Ok(r) => {
-                    let r = r.into_inner();
-                    self.0.insert(i.metadata.uid, (r.generation, r));
-                }
-                Err(e) => {
-                    tracing::warn!(instance = %i.metadata.uid, error = %e.message(),
-                        "cannot get the guest's SSH keys and user data");
-                }
+            Err(e) => {
+                tracing::warn!(instance = %uid, error = %e,
+                    "cannot write what the metadata service gives the guest: it gets nothing");
+                self.0.remove(&uid);
             }
         }
     }
 
-    /// Sets what the guest of `inst` gets, as fetched from the controller.
-    pub fn insert(&mut self, inst: &Instance, config: GuestConfig) {
-        self.0
-            .insert(inst.metadata.uid, (inst.metadata.generation, config));
+    /// What the guest of `inst` gets, once its file is written: never one of an older generation,
+    /// which can hold a key that was removed since.
+    pub fn ready(&self, inst: &Instance) -> Option<Guest> {
+        let uid = inst.metadata.uid;
+        let generation = *self.0.get(&uid)?;
+        (generation >= inst.metadata.generation).then_some(Guest { uid, generation })
     }
 
-    /// What the guest of `inst` gets, once it is known.
-    pub fn entry(&self, inst: &Instance) -> Option<Entry> {
-        let (_, g) = self.0.get(&inst.metadata.uid)?;
-        Some(Entry {
-            instance_id: inst.metadata.uid,
-            hostname: inst.metadata.name.to_string(),
-            public_keys: g.ssh_keys.clone(),
-            user_data: g.user_data.clone(),
-        })
+    /// The names of the files written.
+    pub fn files(&self) -> BTreeSet<String> {
+        let file = |(&uid, &generation)| Guest { uid, generation }.file();
+        self.0.iter().map(file).collect()
+    }
+}
+
+/// What the guest of `inst` gets at its first boot, from the controller. `None` when it cannot be
+/// fetched now: tried again on the next pass.
+pub async fn fetch(client: &mut ControlClient<Channel>, inst: &Instance) -> Option<GuestConfig> {
+    let torngat_api::Scope::Project { org, project } = &inst.metadata.scope else {
+        return None;
+    };
+    let req = torngat_proto::v1::GuestConfigRequest {
+        org: org.to_string(),
+        project: project.to_string(),
+        name: inst.metadata.name.to_string(),
+        uid: inst.metadata.uid.to_string(),
+    };
+    match client.get_guest_config(req).await {
+        Ok(r) => Some(r.into_inner()),
+        Err(e) => {
+            tracing::warn!(instance = %inst.metadata.uid, error = %e.message(),
+                "cannot get the guest's SSH keys and user data");
+            None
+        }
     }
 }
 
@@ -345,48 +450,178 @@ const MAX_PER_CLIENT: usize = 8;
 const CONNECTION_TIMEOUT: Duration = Duration::from_secs(30);
 /// Connections that the kernel completed and [`serve`] has not taken yet, as `TcpListener::bind` has.
 const BACKLOG: u32 = 128;
+/// What the program holds of a connection's request, and of its answer, at most at once.
+const BUFFER: usize = 16 * 1024;
 
-/// The table as last read, and the file's inode and modification time then (each write is a new
-/// file, renamed over the old one).
-type Loaded = Arc<Mutex<(Option<(u64, SystemTime)>, Arc<Table>)>>;
-
-fn load(path: &Path, loaded: &Loaded) -> Arc<Table> {
-    use std::os::unix::fs::MetadataExt;
-    let modified = std::fs::metadata(path)
-        .and_then(|m| Ok((m.ino(), m.modified()?)))
-        .ok();
-    let mut l = loaded.lock().unwrap_or_else(PoisonError::into_inner);
-    if modified.is_some() && l.0 != modified {
-        match std::fs::read(path).map(|b| serde_json::from_slice::<Table>(&b)) {
-            Ok(Ok(t)) => *l = (modified, Arc::new(t)),
-            Ok(Err(e)) => tracing::warn!(error = %e, "unreadable metadata table"),
-            Err(e) => tracing::warn!(error = %e, "cannot read the metadata table"),
-        }
-    }
-    l.1.clone()
+/// What the service answers from: the index at `path`, the instances' files beside it.
+struct Served {
+    path: PathBuf,
+    last: Mutex<LastIndex>,
 }
 
-fn text(status: StatusCode, body: impl Into<Bytes>) -> Response<Full<Bytes>> {
-    let mut r = Response::new(Full::new(body.into()));
+/// The index as last read (`None`: it could not be), and the file's inode and modification time then
+/// (each write is a new file, renamed over the old one).
+#[derive(Default)]
+struct LastIndex {
+    modified: Option<(u64, SystemTime)>,
+    index: Option<Arc<Index>>,
+}
+
+impl Served {
+    fn new(path: &Path) -> Self {
+        Self {
+            path: path.to_owned(),
+            last: Mutex::default(),
+        }
+    }
+
+    /// The index as it is now. One that cannot be read, or is of a version not known, takes the last
+    /// good one's place: by that one, a client number given again since would get another's data.
+    fn index(&self) -> Option<Arc<Index>> {
+        use std::os::unix::fs::MetadataExt;
+        let modified = std::fs::metadata(&self.path)
+            .and_then(|m| Ok((m.ino(), m.modified()?)))
+            .ok();
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if modified.is_none() || last.modified != modified {
+            let read = Index::read(&self.path)
+                .inspect_err(|e| tracing::warn!(error = %e, "unreadable metadata index"));
+            let index = read.ok().map(Arc::new);
+            *last = LastIndex { modified, index };
+        }
+        last.index.clone()
+    }
+
+    /// The file of the guest at client address `peer`. `None` when there is none after some tries: it
+    /// is being replaced (an index names only files that are there, until the next one is), or
+    /// something is wrong with it.
+    async fn guest(&self, peer: Ipv4Addr) -> Option<GuestFile> {
+        for wait in [0, 10, 50, 200] {
+            tokio::time::sleep(Duration::from_millis(wait)).await;
+            let Some(guest) = self.index().and_then(|i| i.ports.get(&peer).copied()) else {
+                continue;
+            };
+            match GuestFile::open(&self.path.with_file_name(guest.file()), guest.uid) {
+                Ok(f) => return Some(f),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    tracing::warn!(instance = %guest.uid, error = %e, "unusable metadata file");
+                    return None;
+                }
+            }
+        }
+        None
+    }
+}
+
+/// An instance's file, open, its head checked.
+struct GuestFile {
+    file: std::fs::File,
+    meta: u64,
+    user: Option<u64>,
+}
+
+impl GuestFile {
+    /// Opens the file at `path`, which must say itself that it is of the instance `uid`: no guest is
+    /// ever sent another's.
+    fn open(path: &Path, uid: Uuid) -> std::io::Result<Self> {
+        use std::os::unix::fs::{FileExt, OpenOptionsExt};
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits().cast_signed())
+            .open(path)?;
+        let m = file.metadata()?;
+        let mut head = [0; HEAD];
+        file.read_exact_at(&mut head, 0)?;
+        let number = |at: usize| {
+            head[at..at + 4]
+                .iter()
+                .fold(0, |n, b| n << 8 | u32::from(*b))
+        };
+        let (meta, user) = (u64::from(number(24)), number(28));
+        let user = (user != NONE).then_some(u64::from(user));
+        let right = m.is_file()
+            && head[..8] == *MAGIC
+            && head[8..24] == *uid.as_bytes()
+            && meta <= MAX_META as u64
+            && user.is_none_or(|u| u <= MAX_USER_DATA as u64)
+            && m.len() == HEAD as u64 + meta + user.unwrap_or(0);
+        right
+            .then_some(Self { file, meta, user })
+            .ok_or_else(|| std::io::Error::other("its head is not as it should be"))
+    }
+
+    fn meta_data(self) -> Pieces {
+        let at = HEAD as u64;
+        let end = at + self.meta;
+        let file = self.file;
+        Pieces { file, at, end }
+    }
+
+    fn user_data(self) -> Option<Pieces> {
+        let at = HEAD as u64 + self.meta;
+        let end = at + self.user?;
+        let file = self.file;
+        Some(Pieces { file, at, end })
+    }
+}
+
+/// The bytes `at..end` of a file, read as they are sent. The file is memory (`/run`): reading it
+/// waits for nothing.
+struct Pieces {
+    file: std::fs::File,
+    at: u64,
+    end: u64,
+}
+
+impl Body for Pieces {
+    type Data = Bytes;
+    type Error = std::io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, std::io::Error>>> {
+        use std::os::unix::fs::FileExt;
+        let mut piece = vec![0; BUFFER.min(usize::try_from(self.end - self.at).unwrap_or(BUFFER))];
+        if piece.is_empty() {
+            return Poll::Ready(None);
+        }
+        let read = self.file.read_exact_at(&mut piece, self.at);
+        self.at += piece.len() as u64;
+        Poll::Ready(Some(read.map(|()| Frame::data(piece.into()))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.at >= self.end
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        SizeHint::with_exact(self.end - self.at)
+    }
+}
+
+type Answer = Response<Either<Full<Bytes>, Pieces>>;
+
+fn typed(status: StatusCode, kind: &'static str, body: Either<Full<Bytes>, Pieces>) -> Answer {
+    let mut r = Response::new(body);
     *r.status_mut() = status;
     r.headers_mut().insert(
         hyper::header::CONTENT_TYPE,
-        hyper::header::HeaderValue::from_static("text/plain; charset=utf-8"),
+        hyper::header::HeaderValue::from_static(kind),
     );
     r
 }
 
-fn json(v: serde_json::Value) -> Response<Full<Bytes>> {
-    let mut r = text(StatusCode::OK, v.to_string());
-    r.headers_mut().insert(
-        hyper::header::CONTENT_TYPE,
-        hyper::header::HeaderValue::from_static("application/json"),
-    );
-    r
+const TEXT: &str = "text/plain; charset=utf-8";
+const JSON: &str = "application/json";
+
+fn text(status: StatusCode, body: impl Into<Bytes>) -> Answer {
+    typed(status, TEXT, Either::Left(Full::new(body.into())))
 }
 
 /// The answer to `req` from client address `peer`.
-pub fn answer<B>(table: &Table, peer: Ipv4Addr, req: &Request<B>) -> Response<Full<Bytes>> {
+async fn answer<B>(served: &Served, peer: Ipv4Addr, req: &Request<B>) -> Answer {
     if req.method() != Method::GET {
         return text(StatusCode::METHOD_NOT_ALLOWED, "");
     }
@@ -394,46 +629,38 @@ pub fn answer<B>(table: &Table, peer: Ipv4Addr, req: &Request<B>) -> Response<Fu
     if req.headers().contains_key("x-forwarded-for") {
         return text(StatusCode::FORBIDDEN, "");
     }
-    let Some(e) = table.get(&peer) else {
-        return text(StatusCode::NOT_FOUND, "");
-    };
     let path = req.uri().path();
     if path == "/openstack" || path == "/openstack/" {
         return text(StatusCode::OK, VERSIONS.join("\n"));
     }
-    let Some((version, file)) = path
+    let file = path
         .strip_prefix("/openstack/")
         .and_then(|p| p.split_once('/'))
-    else {
+        .filter(|(version, _)| VERSIONS.contains(version));
+    let Some((_, file)) = file else {
         return text(StatusCode::NOT_FOUND, "");
     };
-    if !VERSIONS.contains(&version) {
-        return text(StatusCode::NOT_FOUND, "");
-    }
-    match file {
-        "meta_data.json" => {
-            let keys: serde_json::Map<String, serde_json::Value> = e
-                .public_keys
-                .iter()
-                .enumerate()
-                .map(|(i, k)| (format!("key{i}"), k.clone().into()))
-                .collect();
-            let m = serde_json::json!({
-                "uuid": e.instance_id.to_string(),
-                "name": e.hostname,
-                "hostname": e.hostname,
-                "launch_index": 0,
-                "public_keys": keys,
-            });
-            json(m)
+    let (user, kind) = match file {
+        "meta_data.json" => (false, JSON),
+        "user_data" => (true, TEXT),
+        "vendor_data.json" | "vendor_data2.json" => {
+            return typed(StatusCode::OK, JSON, Either::Left(Full::new("{}".into())));
         }
-        // None: not found, as cloud-init and cloudbase-init expect.
-        "user_data" => match &e.user_data {
-            Some(u) => text(StatusCode::OK, u.clone()),
-            None => text(StatusCode::NOT_FOUND, ""),
-        },
-        "vendor_data.json" | "vendor_data2.json" => json(serde_json::json!({})),
-        _ => text(StatusCode::NOT_FOUND, ""),
+        _ => return text(StatusCode::NOT_FOUND, ""),
+    };
+    // Not "not found": a guest takes that for "you have none", and never asks again.
+    let Some(guest) = served.guest(peer).await else {
+        return text(StatusCode::SERVICE_UNAVAILABLE, "");
+    };
+    let body = if user {
+        guest.user_data()
+    } else {
+        Some(guest.meta_data())
+    };
+    match body {
+        Some(b) => typed(StatusCode::OK, kind, Either::Right(b)),
+        // As cloud-init and cloudbase-init expect.
+        None => text(StatusCode::NOT_FOUND, ""),
     }
 }
 
@@ -490,18 +717,17 @@ fn listener(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
     socket.listen(BACKLOG)
 }
 
-/// Serves the table at `table` on `listen` until it cannot listen.
-pub async fn serve(listen: SocketAddr, table: &Path) -> std::io::Result<()> {
-    serve_on(listener(listen)?, table, CONNECTION_TIMEOUT).await;
+/// Serves the index at `index`, and the files beside it, on `listen` until it cannot listen.
+pub async fn serve(listen: SocketAddr, index: &Path) -> std::io::Result<()> {
+    serve_on(listener(listen)?, index, CONNECTION_TIMEOUT).await;
     Ok(())
 }
 
 /// [`serve`], each connection for at most `limit`.
-async fn serve_on(listener: tokio::net::TcpListener, table: &Path, limit: Duration) {
-    let loaded: Loaded = Arc::default();
+async fn serve_on(listener: tokio::net::TcpListener, index: &Path, limit: Duration) {
+    let served = Arc::new(Served::new(index));
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     let open = Open::default();
-    let path = Arc::new(table.to_owned());
     loop {
         let (mut connection, peer) = match listener.accept().await {
             Ok(a) => a,
@@ -522,18 +748,18 @@ async fn serve_on(listener: tokio::net::TcpListener, table: &Path, limit: Durati
         let Ok(slot) = slots.clone().try_acquire_owned() else {
             continue;
         };
-        let (loaded, path) = (loaded.clone(), path.clone());
+        let served = served.clone();
         tokio::spawn(async move {
             let service = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
-                let table = load(&path, &loaded);
-                async move { Ok::<_, std::convert::Infallible>(answer(&table, peer, &req)) }
+                let served = served.clone();
+                async move { Ok::<_, std::convert::Infallible>(answer(&served, peer, &req).await) }
             });
             let _ = tokio::time::timeout(limit, async {
                 let stream = &mut connection;
                 let conn = hyper::server::conn::http1::Builder::new()
                     .timer(hyper_util::rt::TokioTimer::new())
                     .header_read_timeout(Duration::from_secs(5))
-                    .max_buf_size(16 * 1024)
+                    .max_buf_size(BUFFER)
                     // One answer, so that no guest holds a place without asking.
                     .keep_alive(false)
                     // A guest may close its side as soon as it has asked.
@@ -596,111 +822,313 @@ mod tests {
             ("b".to_owned(), 3),
             ("x".to_owned(), 0),
         ]);
-        let got = clients(&had, &["a".into(), "b".into(), "c".into()]);
+        let got = clients(
+            &had,
+            &["a".into(), "b".into(), "c".into()],
+            &BTreeSet::from([2]),
+        );
         assert_eq!(got["a"], 3);
-        assert_eq!(got["b"], 0);
-        assert_eq!(got["c"], 1);
+        // Not 0, which x had until now, nor 2, which rests.
+        assert_eq!(got["b"], 1);
+        assert_eq!(got["c"], 4);
+        assert!(REST > CONNECTION_TIMEOUT);
     }
 
-    #[test]
-    fn answers() {
+    fn config(generation: u64, keys: &[&str], user_data: Option<&str>) -> GuestConfig {
+        GuestConfig {
+            ssh_keys: keys.iter().map(|k| (*k).to_owned()).collect(),
+            user_data: user_data.map(str::to_owned),
+            generation,
+        }
+    }
+
+    /// Writes the file of `guest` in `dir`, atomically as the agent does.
+    fn put(dir: &Path, guest: Guest, config: &GuestConfig) {
+        let c = contents(guest.uid, "vm-1", config).unwrap();
+        std::fs::write(dir.join("new"), c).unwrap();
+        std::fs::rename(dir.join("new"), dir.join(guest.file())).unwrap();
+    }
+
+    fn put_index(dir: &Path, bytes: &[u8]) {
+        std::fs::write(dir.join("new"), bytes).unwrap();
+        std::fs::rename(dir.join("new"), dir.join("table.json")).unwrap();
+    }
+
+    fn index(ports: &[(Ipv4Addr, Guest)]) -> Vec<u8> {
+        serde_json::to_vec(&Index::new(ports.iter().copied().collect())).unwrap()
+    }
+
+    fn guest(uid: u128, generation: u64) -> Guest {
+        let uid = Uuid::from_u128(uid);
+        Guest { uid, generation }
+    }
+
+    fn get(path: &str) -> Request<()> {
+        Request::get(path).body(()).unwrap()
+    }
+
+    async fn body(r: Answer) -> String {
+        use http_body_util::BodyExt;
+        let b = r.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8(b.to_vec()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn answers() {
         let peer = client(4);
-        let table = Table::from([(
-            peer,
-            Entry {
-                instance_id: Uuid::nil(),
-                hostname: "vm-1".into(),
-                public_keys: vec!["ssh-ed25519 AAAA x: y #z".into()],
-                user_data: Some("#cloud-config\n".into()),
-            },
-        )]);
-        let get = |path: &str| Request::get(path).body(()).unwrap();
-        let body = |r: Response<Full<Bytes>>| {
-            use http_body_util::BodyExt;
-            let b = futures_executor(r.into_body().collect());
-            String::from_utf8(b.unwrap().to_bytes().to_vec()).unwrap()
-        };
+        let dir = tempfile::tempdir().unwrap();
+        let served = Served::new(&dir.path().join("table.json"));
+        let g = guest(0, 1);
+        put(
+            dir.path(),
+            g,
+            &config(1, &["ssh-ed25519 AAAA x: y #z"], Some("#cloud-config\n")),
+        );
+        put_index(dir.path(), &index(&[(peer, g)]));
         assert_eq!(
-            body(answer(&table, peer, &get("/openstack/"))),
+            body(answer(&served, peer, &get("/openstack/")).await).await,
             "2018-08-27\nlatest"
         );
         for v in ["latest", "2018-08-27"] {
             let r = answer(
-                &table,
+                &served,
                 peer,
                 &get(&format!("/openstack/{v}/meta_data.json")),
-            );
+            )
+            .await;
             assert_eq!(r.status(), StatusCode::OK);
-            let m: serde_json::Value = serde_json::from_str(&body(r)).unwrap();
+            assert_eq!(r.headers()["content-type"], "application/json");
+            let m: serde_json::Value = serde_json::from_str(&body(r).await).unwrap();
             assert_eq!(m["uuid"], Uuid::nil().to_string());
             assert_eq!(m["hostname"], "vm-1");
             assert_eq!(m["public_keys"]["key0"], "ssh-ed25519 AAAA x: y #z");
         }
         assert_eq!(
-            body(answer(&table, peer, &get("/openstack/latest/user_data"))),
+            body(answer(&served, peer, &get("/openstack/latest/user_data")).await).await,
             "#cloud-config\n"
         );
         assert_eq!(
-            body(answer(
-                &table,
-                peer,
-                &get("/openstack/latest/vendor_data2.json")
-            )),
+            body(answer(&served, peer, &get("/openstack/latest/vendor_data2.json")).await).await,
             "{}"
         );
-        // No user data: not found.
-        let mut none = table.clone();
-        none.get_mut(&peer).unwrap().user_data = None;
-        assert_eq!(
-            answer(&none, peer, &get("/openstack/latest/user_data")).status(),
-            StatusCode::NOT_FOUND
-        );
-        // Another address, version or path, a proxied request, another method: nothing.
-        for (who, path) in [
-            (client(5), "/openstack/latest/meta_data.json"),
-            (peer, "/openstack/2012-08-10/meta_data.json"),
-            (peer, "/openstack/latest/../latest/meta_data.json"),
-            (peer, "/latest/meta-data"),
+        // Another version or path, a proxied request, another method: nothing.
+        for path in [
+            "/openstack/2012-08-10/meta_data.json",
+            "/openstack/latest/../latest/meta_data.json",
+            "/latest/meta-data",
         ] {
             assert_eq!(
-                answer(&table, who, &get(path)).status(),
+                answer(&served, peer, &get(path)).await.status(),
                 StatusCode::NOT_FOUND,
                 "{path}"
             );
         }
+        // Another address: nothing, and not "you have none".
+        let other = answer(&served, client(5), &get("/openstack/latest/meta_data.json")).await;
+        assert_eq!(other.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(body(other).await, "");
         let mut proxied = get("/openstack/latest/user_data");
         proxied
             .headers_mut()
             .insert("x-forwarded-for", "10.0.0.1".parse().unwrap());
         assert_eq!(
-            answer(&table, peer, &proxied).status(),
+            answer(&served, peer, &proxied).await.status(),
             StatusCode::FORBIDDEN
         );
-        let put = Request::put("/openstack/latest/user_data")
+        let put_request = Request::put("/openstack/latest/user_data")
             .body(())
             .unwrap();
         assert_eq!(
-            answer(&table, peer, &put).status(),
+            answer(&served, peer, &put_request).await.status(),
             StatusCode::METHOD_NOT_ALLOWED
         );
+        // No user data: not found.
+        put(dir.path(), g, &config(1, &[], None));
+        assert_eq!(
+            answer(&served, peer, &get("/openstack/latest/user_data"))
+                .await
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    /// An index that cannot be read takes the last good one's place, which would answer a client
+    /// number given again since with another's data. The table of an agent from before is one.
+    #[tokio::test]
+    async fn an_index_that_is_not_known_ends_the_answers() {
+        let peer = client(4);
+        let dir = tempfile::tempdir().unwrap();
+        let served = Served::new(&dir.path().join("table.json"));
+        let g = guest(7, 1);
+        put(dir.path(), g, &config(1, &[], Some("mine")));
+        let status = async || {
+            answer(&served, peer, &get("/openstack/latest/user_data"))
+                .await
+                .status()
+        };
+        assert_eq!(status().await, StatusCode::SERVICE_UNAVAILABLE, "none yet");
+        let good = index(&[(peer, g)]);
+        let text = String::from_utf8(good.clone()).unwrap();
+        for bad in [
+            text.replace("\"version\":1", "\"version\":2"),
+            text.replace("169.254.192.5", "10.0.0.5"),
+            text[..text.len() / 2].to_owned(),
+            format!(
+                r#"{{"{peer}":{{"instance_id":"{}","hostname":"a","public_keys":[],"user_data":"x"}}}}"#,
+                g.uid
+            ),
+        ] {
+            assert_ne!(bad, text);
+            put_index(dir.path(), &good);
+            assert_eq!(status().await, StatusCode::OK);
+            put_index(dir.path(), bad.as_bytes());
+            assert_eq!(status().await, StatusCode::SERVICE_UNAVAILABLE, "{bad}");
+        }
+        put_index(dir.path(), &good);
+        assert_eq!(status().await, StatusCode::OK);
+        std::fs::remove_file(dir.path().join("table.json")).unwrap();
+        assert_eq!(status().await, StatusCode::SERVICE_UNAVAILABLE, "gone");
+    }
+
+    /// Whatever is wrong with an instance's file, or whosever it is: not a byte of it is sent.
+    #[tokio::test]
+    async fn a_file_that_is_not_this_guest_s_is_not_sent() {
+        let peer = client(4);
+        let dir = tempfile::tempdir().unwrap();
+        let served = Served::new(&dir.path().join("table.json"));
+        let (mine, other) = (guest(7, 1), guest(8, 1));
+        put_index(dir.path(), &index(&[(peer, mine)]));
+        let good = contents(mine.uid, "vm-1", &config(1, &[], Some("mine"))).unwrap();
+        let theirs = contents(other.uid, "vm-2", &config(1, &[], Some("theirs"))).unwrap();
+        let with = |at: usize, b: u8| {
+            let mut c = good.clone();
+            c[at] = b;
+            c
+        };
+        let path = dir.path().join(mine.file());
+        let ask = async || {
+            let mut said = Vec::new();
+            for file in ["user_data", "meta_data.json"] {
+                let r = answer(&served, peer, &get(&format!("/openstack/latest/{file}"))).await;
+                said.push((r.status(), body(r).await));
+            }
+            said
+        };
+        std::fs::write(&path, &good).unwrap();
+        assert_eq!(ask().await[0], (StatusCode::OK, "mine".to_owned()));
+        let refused = (StatusCode::SERVICE_UNAVAILABLE, String::new());
+        for (what, bad) in [
+            ("another's", theirs.clone()),
+            ("of another version", with(7, b'2')),
+            ("a longer first part", with(27, good[27] + 1)),
+            ("a longer second part", with(31, good[31] + 1)),
+            ("a huge second part", with(28, 0x7f)),
+            ("cut", good[..good.len() - 1].to_vec()),
+            ("cut in its head", good[..HEAD - 1].to_vec()),
+            ("empty", vec![]),
+            ("with more after it", [&good[..], b"x"].concat()),
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert_eq!(ask().await, [refused.clone(), refused.clone()], "{what}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(dir.path().join("real"), &good).unwrap();
+        std::os::unix::fs::symlink("real", &path).unwrap();
+        assert_eq!(ask().await[0], refused, "a link");
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(ask().await[0], refused, "gone");
+    }
+
+    /// The index read just before the agent replaced it can name a file that is gone: it is read again.
+    #[tokio::test]
+    async fn a_file_replaced_between_the_index_and_its_opening_is_found() {
+        let peer = client(4);
+        let dir = tempfile::tempdir().unwrap();
+        let served = Served::new(&dir.path().join("table.json"));
+        let (old, new) = (guest(7, 1), guest(7, 2));
+        put_index(dir.path(), &index(&[(peer, old)]));
+        put(dir.path(), new, &config(2, &[], Some("new")));
+        let later = async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            put_index(dir.path(), &index(&[(peer, new)]));
+        };
+        let request = get("/openstack/latest/user_data");
+        let (r, ()) = tokio::join!(answer(&served, peer, &request), later);
+        assert_eq!(body(r).await, "new");
+    }
+
+    /// An answer that began before its file was replaced and removed goes on with that file.
+    #[tokio::test]
+    async fn an_answer_is_of_one_generation() {
+        use tokio::io::AsyncReadExt;
+        let (addr, dir) = served("x".repeat(64 * 1024), Duration::from_secs(60)).await;
+        let mut c = asked(addr).await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let (old, new) = (guest(7, 1), guest(7, 2));
+        put(
+            dir.path(),
+            new,
+            &config(2, &[], Some(&"y".repeat(64 * 1024))),
+        );
+        put_index(dir.path(), &index(&[(Ipv4Addr::LOCALHOST, new)]));
+        std::fs::remove_file(dir.path().join(old.file())).unwrap();
+        let mut got = Vec::new();
+        c.read_to_end(&mut got).await.unwrap();
+        assert!(got.ends_with(&[b'x'; 64 * 1024]), "{}", got.len());
+        let mut c = asked(addr).await;
+        let mut got = Vec::new();
+        c.read_to_end(&mut got).await.unwrap();
+        assert!(got.ends_with(&[b'y'; 64 * 1024]), "{}", got.len());
+    }
+
+    #[test]
+    fn the_names_of_the_instances_files() {
+        let g = guest(7, 12);
+        assert_eq!(g.file(), "00000000-0000-0000-0000-000000000007.12");
+        assert!(Guest::is_file(&g.file()));
+        assert!(Guest::is_file("00000000-0000-0000-0000-000000000007.tmp"));
+        for not in [
+            "table.json",
+            "table.tmp",
+            "00000000-0000-0000-0000-000000000007",
+            "00000000-0000-0000-0000-000000000007.",
+            "00000000-0000-0000-0000-000000000007.012",
+            "00000000-0000-0000-0000-000000000007.+1",
+            "00000000-0000-0000-0000-000000000007.1.2",
+            "00000000000000000000000000000007.1",
+            "7.1",
+        ] {
+            assert!(!Guest::is_file(not), "{not}");
+        }
+    }
+
+    /// What the agent writes, the service reads: at the most that an instance can have too.
+    #[test]
+    fn the_largest_guest_is_served() {
+        let dir = tempfile::tempdir().unwrap();
+        let (key, data) = (
+            // Escaped, each of its characters is two.
+            "\"".repeat(8192),
+            "x".repeat(MAX_USER_DATA),
+        );
+        let keys = [key.as_str(); torngat_api::guest::MAX_SSH_KEYS];
+        let g = guest(7, 1);
+        put(dir.path(), g, &config(1, &keys, Some(&data)));
+        let f = GuestFile::open(&dir.path().join(g.file()), g.uid).unwrap();
+        assert_eq!(f.user, Some(MAX_USER_DATA as u64));
+        // Over it: an error for the agent, not a file that the service refuses.
+        contents(g.uid, "a", &config(1, &[], Some(&format!("{data}x")))).unwrap_err();
     }
 
     /// The service on loopback with `user_data` for its clients, each connection for at most `limit`.
     async fn served(user_data: String, limit: Duration) -> (SocketAddr, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("table");
-        let table = Table::from([(
-            Ipv4Addr::LOCALHOST,
-            Entry {
-                instance_id: Uuid::nil(),
-                hostname: "vm-1".into(),
-                public_keys: vec![],
-                user_data: Some(user_data),
-            },
-        )]);
-        std::fs::write(&path, serde_json::to_vec(&table).unwrap()).unwrap();
+        let g = guest(7, 1);
+        put(dir.path(), g, &config(1, &[], Some(&user_data)));
+        put_index(dir.path(), &index(&[(Ipv4Addr::LOCALHOST, g)]));
         let l = listener((Ipv4Addr::LOCALHOST, 0).into()).unwrap();
         let addr = l.local_addr().unwrap();
+        let path = dir.path().join("table.json");
         tokio::spawn(async move { serve_on(l, &path, limit).await });
         (addr, dir)
     }
@@ -822,13 +1250,6 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
-    }
-
-    fn futures_executor<F: std::future::Future>(f: F) -> F::Output {
-        tokio::runtime::Builder::new_current_thread()
-            .build()
-            .unwrap()
-            .block_on(f)
     }
 
     #[test]

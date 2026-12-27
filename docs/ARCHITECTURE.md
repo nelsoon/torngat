@@ -454,7 +454,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   `roles::OnDisk::Unusable`) and only instances keep the guest paths, the agent starts none
   (`Kept::holds_starts`, `reconcile`'s `held`); a node with no roles file is not held. Roles that
   cannot be written only hold starts and never decide the guest paths. Before the agent ends to drop
-  them, the DHCP leases and the metadata table are emptied (`Network::clear`); if that fails, the
+  them, the DHCP leases and the metadata files are emptied (`Network::clear`); if that fails, the
   restart waits for a later pass.
 - The roles also carry the removals of the node's roles (`NodeRoles.removals`, #240 RR-5): the
   role, the removal's number and whether its force has started. Roles kept that carry a removal of
@@ -2860,7 +2860,7 @@ real test is an image booted on a machine:
   list, Yama and the other sysctls set in the initrd (`99-torngat-hardening.conf`),
   `lockdown=confidentiality`, the controller program not dumpable, and the inventory test of
   root services (`image/test/hardening.sh`). Without `CAP_CHOWN` or `CAP_DAC_OVERRIDE`, the agent's
-  local socket is made by systemd (`torngatd.socket`), the metadata table gets its group from a
+  local socket is made by systemd (`torngatd.socket`), the metadata files get their group from a
   set-group-id directory, and an instance's state directory is 0711 with its console log 0606, so
   that the agent reaches the log as "other" and a short unit as the instance's own user empties a
   deleted instance's state.

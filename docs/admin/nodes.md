@@ -538,14 +538,14 @@ node cannot read that state, it counts as having instances and keeps the instanc
 `compute` it then starts none, as below. **No instance is ever left without the instance side.** A node with neither
 manages no instance, and a console of an instance there fails (the node's log says `this node does not have the
 compute role`). When a node stops running the instance side (its last instance gone), it first empties the DHCP leases
-and the metadata table, so that no instance's data (user data included) stays there. If a table cannot be emptied,
+and the metadata files, so that no instance's data (user data included) stays there. If a table cannot be emptied,
 the log says `the instance network's tables cannot be emptied`: the node keeps the instance side, starts no instance,
 and tries again at each pass. While the node runs without the instance side, `torngatd` also empties any table it
 finds, tried again every 10 seconds until it succeeds (the log says `the instance network's tables cannot be emptied:
 tried again`, then `the instance network's tables are emptied`). Until a write succeeds, or the node restarts (`/run`
 is emptied at boot), that table keeps the last instance's data, readable by root and the metadata service only. The
 bridge and the DHCP and metadata processes (`torngat-dhcp`, `torngat-meta`) keep running, serving nothing, until the
-node restarts. The rest of the node works whatever its roles: storage pools, volumes and their keys, image imports,
+node restarts (a metadata process that an earlier run of `torngatd` started is stopped). The rest of the node works whatever its roles: storage pools, volumes and their keys, image imports,
 its certificate, its connection to the controllers and, on a controller or standby, its copy of the store.
 
 - **A node that joins** keeps no roles yet, so it runs no instance side until it is told it has `compute`.

@@ -4659,7 +4659,6 @@ mod tests {
                 &mut self,
                 _: &[torngat_api::compute::Instance],
                 _: &torngat_api::network::NodeNetworks,
-                _: &torngat_agent::metadata::Guests,
             ) -> bool {
                 true
             }
