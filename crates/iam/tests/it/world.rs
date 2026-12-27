@@ -7,7 +7,7 @@ use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
     BindingRecord, Catalogue, Condition, Facts, Format, Formula, FormulaEnv, NodeFacts, Outcome,
-    Permission, Person, PersonOwner, Principal as Caller, Provider, Scope, StoredBinding,
+    Outside, Permission, Person, PersonOwner, Principal as Caller, Provider, Scope, StoredBinding,
     StoredDenyRule, Subject, Undecided, Who, decide,
 };
 use uuid::Uuid;
@@ -97,10 +97,22 @@ pub fn principal(provider: u128, who: &str) -> Principal {
         None => (Principal::User, who),
     };
     kind(Identity {
+        organization: None,
+        organization_uid: None,
         provider: name("corp"),
         provider_uid: Some(uid(provider)),
         id: id.to_owned(),
     })
+}
+
+/// The same, of the organization `from`, whose uid is `from_uid`, for a grant in another one.
+pub fn outsider((from, from_uid): (&str, u128), provider: u128, who: &str) -> Principal {
+    let mut to = principal(provider, who);
+    if let Principal::User(who) | Principal::Group(who) = &mut to {
+        who.organization = Some(name(from));
+        who.organization_uid = Some(uid(from_uid));
+    }
+    to
 }
 
 /// The condition that `text` is true.
@@ -189,6 +201,8 @@ pub struct World {
     pub providers: Vec<(Node, Provider)>,
     /// The deny rules of the one organization that a test has any in.
     pub rules: Vec<StoredDenyRule>,
+    /// The organizations that agree, both, that people of the first come to the second.
+    pub agreed: Vec<(Node, Node)>,
 }
 
 impl World {
@@ -232,11 +246,24 @@ impl World {
             chain.push(self.read(&org(o.as_str())));
         }
         chain.reverse();
-        let ours = |p: &&(Node, Provider)| p.0 == chain[0].node;
-        let providers = self.providers.iter().filter(ours).map(|p| p.1).collect();
+        let of = |org: &Node| {
+            let ours = self.providers.iter().filter(|p| p.0 == *org);
+            ours.map(|p| p.1).collect()
+        };
+        let here = self.agreed.iter().filter(|a| a.1 == chain[0].node);
+        let outside = here.filter_map(|(from, _)| {
+            let there = |s: &StateKey| !matches!(s.state, State::Gone(_));
+            Some(Outside {
+                name: from.org()?.clone(),
+                uid: self.read(from).state.filter(there)?.uid,
+                providers: of(from),
+                frozen: torngat_iam::Frozen::No,
+            })
+        });
         Facts {
+            outside: outside.collect(),
+            providers: of(&chain[0].node),
             chain,
-            providers,
             frozen: torngat_iam::Frozen::No,
             rules: Some(self.rules.clone()),
             now: None,

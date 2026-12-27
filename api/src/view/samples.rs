@@ -243,6 +243,8 @@ pub const ROLE_BINDING_SHOWN: &[&str] = &[
     "spec.condition.title",
     "spec.principal.id",
     "spec.principal.kind",
+    "spec.principal.organization",
+    "spec.principal.organization_uid",
     "spec.principal.provider",
     "spec.principal.provider_uid",
     "spec.role",
@@ -270,6 +272,8 @@ pub const POLICY_SHOWN: &[&str] = &[
     "bindings[].spec.condition.title",
     "bindings[].spec.principal.id",
     "bindings[].spec.principal.kind",
+    "bindings[].spec.principal.organization",
+    "bindings[].spec.principal.organization_uid",
     "bindings[].spec.principal.provider",
     "bindings[].spec.principal.provider_uid",
     "bindings[].spec.role",
@@ -305,6 +309,8 @@ pub const DENY_RULE_SHOWN: &[&str] = &[
     "spec.except[].account_uid",
     "spec.except[].id",
     "spec.except[].kind",
+    "spec.except[].organization",
+    "spec.except[].organization_uid",
     "spec.except[].owner.kind",
     "spec.except[].owner.org",
     "spec.except[].owner.project",
@@ -315,6 +321,8 @@ pub const DENY_RULE_SHOWN: &[&str] = &[
     "spec.principals[].account_uid",
     "spec.principals[].id",
     "spec.principals[].kind",
+    "spec.principals[].organization",
+    "spec.principals[].organization_uid",
     "spec.principals[].owner.kind",
     "spec.principals[].owner.org",
     "spec.principals[].owner.project",
@@ -1134,6 +1142,8 @@ pub fn condition() -> Condition {
 pub fn deny_rule() -> DenyRule {
     let (org, project) = (name("acme"), name("web"));
     let group = DenyPrincipal::Group(Identity {
+        organization: Some(name("partner")),
+        organization_uid: Some(Uuid::from_u128(18)),
         provider: name("corp"),
         provider_uid: Some(Uuid::from_u128(9)),
         id: "ops".to_owned(),
@@ -1304,6 +1314,8 @@ pub fn role_binding() -> RoleBinding {
         project: name("web"),
     };
     let principal = Principal::User(Identity {
+        organization: Some(name("partner")),
+        organization_uid: Some(Uuid::from_u128(18)),
         provider: name("corp"),
         provider_uid: Some(Uuid::from_u128(9)),
         id: "ann".to_owned(),

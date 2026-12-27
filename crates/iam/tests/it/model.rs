@@ -16,8 +16,8 @@ use torngat_iam::{
 
 use crate::roles::net_ops;
 use crate::world::{
-    DAMAGES, World, active, condition, folder, name, of_org, org, person, person_of, principal,
-    project, role, scope, stored, uid,
+    DAMAGES, World, active, condition, folder, name, of_org, org, outsider, person, person_of,
+    principal, project, role, scope, stored, uid,
 };
 
 /// splitmix64: a failure is found again by its seed.
@@ -73,6 +73,8 @@ struct Grant {
     old: bool,
     role: &'static str,
     provider: usize,
+    /// Whether it says the organization of the provider, as one for a guest does.
+    outside: bool,
     to_group: bool,
     to: usize,
 }
@@ -82,6 +84,8 @@ struct Plan {
     /// Where the caller asks.
     asked: Spot,
     orgs: [Life; 2],
+    /// Whether the two let in each other's people.
+    agreed: bool,
     places: Vec<Place>,
     /// Whose each is, whether it is disabled, and whether it was deleted.
     providers: Vec<(Spot, bool, bool)>,
@@ -147,6 +151,7 @@ impl Plan {
         let providers = homes.map(|home| (home, r.one_in(6), r.one_in(8))).to_vec();
         let mut plan = Self {
             orgs: [life(r), life(r)],
+            agreed: false,
             asked: match r.below(3 + places.len()) {
                 0 => Spot::Platform,
                 n @ 1..=2 => Spot::Org(n - 1),
@@ -181,9 +186,34 @@ impl Plan {
                 } else {
                     r.below(plan.providers.len())
                 },
+                outside: false,
                 to_group: r.one_in(2),
                 to: r.below(2),
             });
+        }
+        plan
+    }
+
+    /// The same where people of the two organizations may be let into the other: mostly a caller of one
+    /// who asks in the other, and grants that say where who they are for is from.
+    fn with_guests(r: &mut Rng) -> Self {
+        let mut plan = Self::random(r);
+        plan.agreed = !r.one_in(4);
+        let here = plan.home(plan.asked);
+        if here != Spot::Platform && !r.one_in(4) {
+            let before = plan.provider;
+            while [here, Spot::Platform].contains(&plan.providers[plan.provider].0) {
+                plan.provider = r.below(plan.providers.len());
+            }
+            for g in plan.grants.iter_mut().filter(|g| g.provider == before) {
+                g.provider = plan.provider;
+            }
+        }
+        for n in 0..plan.grants.len() {
+            let from = plan.providers[plan.grants[n].provider].0;
+            let is_theirs = from != plan.home(plan.grants[n].spot);
+            // The platform has no name to say.
+            plan.grants[n].outside = from != Spot::Platform && is_theirs != r.one_in(6);
         }
         plan
     }
@@ -226,10 +256,18 @@ impl Plan {
         };
         // There is only ever one platform, so no grant is of an earlier one.
         let of_this_object = !g.old || g.spot == Spot::Platform;
+        // Of the organization that the grant is in; or of the other one, which it says, and both agree.
+        let here = self.home(g.spot);
+        let is_from_there = if g.outside {
+            let of_organizations = here != Spot::Platform && home != Spot::Platform;
+            self.agreed && of_organizations && home != here && self.is_there(home)
+        } else {
+            home == here
+        };
         self.reaches(g.spot, target)
             && self.is_there(g.spot)
             && of_this_object
-            && home == self.home(g.spot)
+            && is_from_there
             && !disabled
             && !deleted
             && g.provider == self.provider
@@ -261,6 +299,10 @@ impl Plan {
             Some(StateKey { uid: id, state })
         };
         let mut world = World::default();
+        if self.agreed {
+            let (acme, umbrella) = (self.node(Spot::Org(0)), self.node(Spot::Org(1)));
+            world.agreed = vec![(acme.clone(), umbrella.clone()), (umbrella, acme)];
+        }
         for (o, life) in self.orgs.iter().enumerate() {
             let state = state(*life, uid(100 + o as u128));
             world.nodes.push((self.node(Spot::Org(o)), None, state));
@@ -284,7 +326,13 @@ impl Plan {
         }
         for (i, g) in self.grants.iter().enumerate() {
             let to = format!("{}p{}", if g.to_group { "group:" } else { "" }, g.to);
-            let to = principal(300 + g.provider as u128, &to);
+            let provider = 300 + g.provider as u128;
+            let to = match self.providers[g.provider].0 {
+                Spot::Org(o) if g.outside => {
+                    outsider((["acme", "umbrella"][o], 100 + o as u128), provider, &to)
+                }
+                _ => principal(provider, &to),
+            };
             world.grant(1000 + i as u128, &self.node(g.spot), g.role, to);
             world.bindings[i].node_uid = match g.spot {
                 Spot::Platform => None,
@@ -371,10 +419,18 @@ const CASES: u64 = 20_000;
 
 /// Runs `check` on one question about each of many plans: what is read for it, the caller, the
 /// permission and the node.
-fn each_case(mut check: impl FnMut(&mut Rng, &Plan, Facts, &Who, Permission, Spot)) {
+fn each_case(check: impl FnMut(&mut Rng, &Plan, Facts, &Who, Permission, Spot)) {
+    each_case_of(Plan::random, check);
+}
+
+/// The same of plans that `plan` makes.
+fn each_case_of(
+    plan: fn(&mut Rng) -> Plan,
+    mut check: impl FnMut(&mut Rng, &Plan, Facts, &Who, Permission, Spot),
+) {
     for seed in 0..CASES {
         let mut r = Rng(seed);
-        let plan = Plan::random(&mut r);
+        let plan = plan(&mut r);
         let spot = plan.asked;
         // Mostly a permission that is asked on such a node.
         let p = loop {
@@ -433,6 +489,61 @@ fn the_evaluator_agrees_with_an_independent_model() {
     assert!(allowed > 500, "{allowed} allowed");
     assert!(refused > 5_000, "{refused} refused");
     assert!(to_operators > 100, "{to_operators} allowed on the platform");
+}
+
+/// I3: the same where each organization may let in the other's people: a guest has what the grants that
+/// name them with their organization give, conditional ones when their formula is true, and nobody else
+/// has anything of those.
+#[test]
+fn guests_have_what_the_model_says() {
+    let catalogue = catalogue();
+    let (mut guests, mut refused, mut asked_of) = (0, 0, 0);
+    each_case_of(Plan::with_guests, |r, plan, mut facts, who, p, spot| {
+        let node = plan.node(spot);
+        let gives = |g: &usize| plan.gives(&plan.grants[*g], p, spot);
+        let gives: Vec<_> = (0..plan.grants.len()).filter(gives).collect();
+        let got = decide(&catalogue, &facts, who, p, scope(&node)).unwrap();
+        let told = format!("{p} on {node}: {plan:?}: {got:?}");
+        let is_guest = plan.providers[plan.provider].0 != plan.home(spot);
+        match &got {
+            Outcome::Allow {
+                by: By::Binding { id, .. },
+            } => {
+                let g = id.as_u128() as usize - 1000;
+                assert!(gives.contains(&g), "{told}");
+                assert_eq!(plan.grants[g].outside, is_guest, "{told}");
+                guests += usize::from(is_guest);
+            }
+            Outcome::Deny { .. } => {
+                assert!(gives.is_empty(), "{told}");
+                refused += usize::from(is_guest);
+            }
+            other => panic!("{told}: {other:?}"),
+        }
+
+        // Each with a condition: the formulas asked are those of the grants that would give it.
+        let of = |b: &StoredBinding| b.binding.as_ref().unwrap().uid.as_u128() as usize - 1000;
+        for b in facts.chain.iter_mut().flat_map(|on| &mut on.bindings) {
+            let text = of(b).to_string();
+            b.binding.as_mut().unwrap().condition = Some(condition(&text));
+        }
+        let formulas = formulas_asked(&catalogue, &facts, who, p, None, scope(&node)).unwrap();
+        let asked: BTreeSet<_> = formulas.keys().map(|f| f.text.clone()).collect();
+        let want: BTreeSet<_> = gives.iter().map(ToString::to_string).collect();
+        assert_eq!(asked, want, "{told}");
+        asked_of += usize::from(is_guest && !asked.is_empty());
+        let answer = r.one_in(2);
+        let formulas: Vec<_> = formulas.into_keys().cloned().collect();
+        let answers = formulas.into_iter().map(|f| (f, answer.into()));
+        facts.answers.extend(answers);
+        let after = decide(&catalogue, &facts, who, p, scope(&node)).unwrap();
+        let allowed = matches!(after, Outcome::Allow { .. });
+        assert_eq!(allowed, answer && !gives.is_empty(), "{told}");
+    });
+    assert!(
+        guests > 500 && refused > 5_000 && asked_of > 500,
+        "{guests}, {refused}, {asked_of}"
+    );
 }
 
 /// One more grant, whatever it is, never takes away what the others give.
@@ -636,7 +747,7 @@ fn tags_and_the_time_change_no_decision() {
             let given = facts.chain.iter().flat_map(|on| {
                 let each = on.bindings.iter();
                 each.map(|b| {
-                    let why = standing(&catalogue, on, &facts.providers, b);
+                    let why = standing(&catalogue, on, &facts.providers, &facts.outside, b);
                     let last = is_last_administrator(&catalogue, on, &facts.providers, &b.id);
                     (why, last)
                 })

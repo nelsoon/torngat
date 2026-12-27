@@ -861,6 +861,13 @@ Only the API writes a type's record; the controller's passes read it, whether it
   `admin` to nobody, as it does not hold all of it. `may_give` says whether someone holds all of a role they want to
   give, and `standing` why a stored grant gives nothing.
 
+  A **guest** is a person of one organization in another that lets them in, once both organizations' administrators agree
+  (#559). `decide` is given those organizations as facts (`Facts::outside`: the uid, the providers, the freeze) and takes a
+  person of one as somebody, for whom only a role binding counts that says their organization, with its uid, beside the
+  provider. The role gives them what it gives anybody; docs/SECURITY-NOTES.md says what else holds. Only the types and the
+  decision are there: the gate gives no such organization yet, nothing is stored of an agreement, and the API refuses a role
+  binding or a deny rule that names another organization.
+
   A **deny rule** (`api/src/deny.rs`, `crates/iam/src/deny.rs`; #560) says what an organization's callers may not do in it, whatever their roles give. It is on the organization or
   on one of its projects and reaches all that is below; it names up to 4 principals (all, every user, every service
   account, or one user, group or account), up to 4 it lets through, and up to 16 permissions, or the set `changes` (each

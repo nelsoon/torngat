@@ -4327,6 +4327,7 @@ const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
     ("crates/cli/src/http.rs", "of"),
     ("crates/cli/src/login.rs", "refuse_the_platform_s"),
     ("crates/controller/src/local_channel.rs", "keeper"),
+    ("crates/iam/src/decide.rs", "outside_of"),
     (
         "crates/seam/src/operations/volume.rs",
         "is_a_platform_volume_s",
@@ -4474,6 +4475,7 @@ fn only_these_places_read_the_platform_organization_s_name() {
             ("crates/apiserver/src/tenancy.rs", 1),
             ("crates/apiserver/src/tenancy/delete.rs", 1),
             ("crates/apiserver/src/tenancy/platform.rs", 1),
+            ("crates/iam/src/decide.rs", 1),
             ("crates/seam/src/operations/volume.rs", 1),
             ("crates/seam/src/project_key.rs", 2),
         ]

@@ -26,6 +26,9 @@ const KNOWN: &str = r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","name
 /// The same with a condition. Only ever added to.
 const KNOWN_WITH_CONDITION: &str = r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","name":"no-prod-deletes","node":{"kind":"organization","org":"acme"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","spec":{"principals":[{"kind":"users"}],"except":[],"permissions":[],"sets":["changes"]},"create_time":"2026-12-24T10:00:00Z","created_by":"laptop","condition":{"title":"Production","formula":{"env":"condition/1","text":"resource.tags['env'] == 'prod'","tags":[{"key":"env","key_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","values":[{"name":"prod","uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e"}]}]}}}"#;
 
+/// One about another organization, but for a person and a group of it. Only ever added to.
+const KNOWN_OUTSIDE: &str = r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","name":"no-prod-deletes","node":{"kind":"organization","org":"acme"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","spec":{"principals":[{"kind":"outside","organization":"partner","organization_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d"}],"except":[{"kind":"user","organization":"partner","organization_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e","id":"ann"},{"kind":"group","organization":"partner","organization_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e","id":"ops"}],"permissions":[],"sets":["changes"]},"create_time":"2026-12-26T10:00:00Z","created_by":"laptop"}"#;
+
 const READ: Permission = Permission::ComputeInstancesGet;
 const WRITE: Permission = Permission::ComputeInstancesCreate;
 const DELETE: Permission = Permission::StorageVolumesDelete;
@@ -120,6 +123,50 @@ fn a_deny_rule_is_read_whole_or_refused() {
     let long = format!("{KNOWN}{}", " ".repeat(MAX_DENY_RULE_RECORD_LEN));
     let long = StoredDenyRule::decode("no-prod-deletes", long.as_bytes());
     assert_eq!(long.rule, Err(DenyRuleDamage::Misread(Misread::TooLong)));
+}
+
+/// Another organization is named with its uid and is never the rule's own; anything else is no rule,
+/// which stops the organization: it is not known whom it is about.
+#[test]
+fn a_rule_that_half_names_another_organization_is_not_read() {
+    let stored = StoredDenyRule::decode("no-prod-deletes", KNOWN_OUTSIDE.as_bytes());
+    let rule = stored.rule.unwrap();
+    assert_eq!(rule.record().encode().unwrap(), KNOWN_OUTSIDE.as_bytes());
+
+    let known: Value = serde_json::from_str(KNOWN_OUTSIDE).unwrap();
+    let unreadable = DenyRuleDamage::Misread(Misread::Unreadable);
+    let own = DenyRuleDamage::OutOfBounds(DenyRuleError::OwnOrganization);
+    for at in ["/spec/principals/0", "/spec/except/0", "/spec/except/1"] {
+        let with = |field: &str, value: Option<Value>| {
+            let mut v = known.clone();
+            let who = v.pointer_mut(at).unwrap().as_object_mut().unwrap();
+            match value {
+                Some(value) => who.insert(field.to_owned(), value),
+                None => who.remove(field),
+            };
+            read(&v)
+        };
+        for (field, value, damage) in [
+            ("organization", Some(json!("acme")), own),
+            ("organization", Some(json!(null)), unreadable),
+            ("organization_uid", None, DenyRuleDamage::Uid),
+            (
+                "organization_uid",
+                Some(json!(Uuid::nil())),
+                DenyRuleDamage::Uid,
+            ),
+            ("organization_uid", Some(json!(null)), unreadable),
+            ("until", Some(json!("x")), unreadable),
+        ] {
+            assert_eq!(with(field, value), Err(damage), "{field} at {at}");
+        }
+        // Of a person or a group: without its name, they would be the rule's own.
+        let nameless = match at {
+            "/spec/principals/0" => unreadable,
+            _ => DenyRuleDamage::Uid,
+        };
+        assert_eq!(with("organization", None), Err(nameless), "{at}");
+    }
 }
 
 /// A condition that is damaged is never read as none, nor passed over: the rule is not read, which
@@ -242,8 +289,11 @@ fn the_longest_deny_rule_fits_its_record() {
     let node = project(&longest, &longest);
     // Every character is two in JSON.
     let id = "\"".repeat(MAX_PRINCIPAL_ID_LEN);
+    // Of another organization, which is said beside the rest.
     let who = |n| {
         DenyPrincipal::User(Identity {
+            organization: Some(name(&"o".repeat(63))),
+            organization_uid: Some(uid(9)),
             provider: name(&longest),
             provider_uid: Some(uid(n)),
             id: id.clone(),
@@ -336,6 +386,8 @@ fn users() -> DenyPrincipal {
 
 fn ann_only() -> DenyPrincipal {
     DenyPrincipal::User(Identity {
+        organization: None,
+        organization_uid: None,
         provider: name("corp"),
         provider_uid: Some(uid(CORP)),
         id: "ann".to_owned(),
@@ -344,6 +396,8 @@ fn ann_only() -> DenyPrincipal {
 
 fn group(id: &str) -> DenyPrincipal {
     DenyPrincipal::Group(Identity {
+        organization: None,
+        organization_uid: None,
         provider: name("corp"),
         provider_uid: Some(uid(CORP)),
         id: id.to_owned(),

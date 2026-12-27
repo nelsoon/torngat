@@ -64,8 +64,10 @@ pub struct OrganizationAdministrator {
 /// What is wrong with a request that names an administrator. No message repeats a value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AdministratorError {
-    #[error("user.provider_uid is set by the server")]
+    #[error("user.provider_uid and user.organization_uid are set by the server")]
     ServerSet,
+    #[error("user.organization: the administrator is a person of the organization itself")]
+    Outside,
     #[error(
         "user.id must be 1 to {MAX_PRINCIPAL_ID_LEN} bytes, without control or hidden characters"
     )]
@@ -78,8 +80,11 @@ fn checked(
     user: &Identity,
     provider: Option<&IdentityProviderSpec>,
 ) -> Result<(), AdministratorError> {
-    if user.provider_uid.is_some() {
+    if user.provider_uid.or(user.organization_uid).is_some() {
         return Err(AdministratorError::ServerSet);
+    }
+    if user.organization.is_some() {
+        return Err(AdministratorError::Outside);
     }
     if !valid_principal_id(&user.id) {
         return Err(AdministratorError::UserId);
@@ -145,6 +150,23 @@ mod tests {
         with_uid["provider_uid"] = json!(uuid::Uuid::from_u128(1));
         let said = setup(with_uid, corp.clone()).unwrap();
         assert_eq!(said, Err(AdministratorError::ServerSet));
+        for (field, value, error) in [
+            (
+                "organization",
+                json!("partner"),
+                AdministratorError::Outside,
+            ),
+            (
+                "organization_uid",
+                json!(uuid::Uuid::from_u128(1)),
+                AdministratorError::ServerSet,
+            ),
+        ] {
+            let mut who = ann.clone();
+            who[field] = value;
+            let said = setup(who, corp.clone()).unwrap();
+            assert_eq!(said, Err(error), "{field}");
+        }
         let mut stopped = corp;
         stopped["disabled"] = json!(true);
         assert_eq!(setup(ann, stopped), Some(Err(AdministratorError::Disabled)));

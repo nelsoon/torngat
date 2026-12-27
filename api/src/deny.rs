@@ -15,9 +15,9 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::Etag;
 use crate::condition::{Condition, ConditionError, NewCondition};
 use crate::iam::{AccountRef, Identity, Node, NodeKind, present, valid_principal_id};
+use crate::{Etag, Name};
 
 /// Most deny rules of an organization, those on its projects among them.
 pub const MAX_DENY_RULES_PER_ORGANIZATION: usize = 32;
@@ -43,8 +43,12 @@ pub enum DenyRuleError {
     PrincipalId,
     #[error("a deny rule names service accounts of its own organization only")]
     ForeignAccount,
-    #[error("principals' provider_uid and account_uid are set by the server")]
+    #[error("principals' provider_uid, organization_uid and account_uid are set by the server")]
     ServerSet,
+    #[error("a principal's organization is another one than the rule's own")]
+    OwnOrganization,
+    #[error("a deny rule cannot name another organization yet")]
+    Outside,
     #[error(
         "a deny rule names a permission or a set, and at most {MAX_DENY_PERMISSIONS} permissions"
     )]
@@ -55,8 +59,8 @@ pub enum DenyRuleError {
     Condition(#[from] ConditionError),
 }
 
-/// Who a rule is about, or lets through. `all` means the organization's own callers: never an
-/// administrator's key, nor the people of the platform.
+/// Who a rule is about, or lets through. `all` means the organization's own callers and the people of
+/// another organization that come to it: never an administrator's key, nor the people of the platform.
 ///
 /// Of a user or a group the provider's uid and the identifier count, of a service account its uid:
 /// one deleted and made again under its name is another, which the rule does not name.
@@ -65,9 +69,11 @@ pub enum DenyRuleError {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum DenyPrincipal {
     // Braces, as serde lets a variant without them take any field.
-    /// Every caller of the organization.
+    /// Every caller of the organization, and of another one in it.
     All {},
-    /// Every person, of any provider of the organization.
+    /// Every person, of any provider of the organization or of another one. In `except`: the
+    /// organization's own people alone, as somebody of another one is let through only by name or by
+    /// `outside`.
     Users {},
     /// Every service account.
     ServiceAccounts {},
@@ -75,6 +81,25 @@ pub enum DenyPrincipal {
     /// Every user of a group. No service account is in one.
     Group(Identity),
     ServiceAccount(AccountRef),
+    /// Everybody who comes from another organization: its people and, once they can come, its services.
+    /// Refused in a request: not supported yet.
+    Outside(OutsideOrganization),
+}
+
+/// Another organization, as a deny rule names it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct OutsideOrganization {
+    pub organization: Name,
+    /// Set by the server, and refused in a request: the organization's uid.
+    #[cfg_attr(feature = "schema", schemars(with = "Uuid"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub organization_uid: Option<Uuid>,
 }
 
 /// Permissions by one name.
@@ -131,12 +156,19 @@ impl CreateDenyRuleRequest {
         for p in self.spec.principals.iter().chain(&self.spec.except) {
             match p {
                 DenyPrincipal::User(who) | DenyPrincipal::Group(who) => {
-                    of(who.provider_uid)?;
+                    of(who.provider_uid.or(who.organization_uid))?;
+                    if who.organization.is_some() {
+                        return Err(DenyRuleError::Outside);
+                    }
                     if !valid_principal_id(&who.id) {
                         return Err(DenyRuleError::PrincipalId);
                     }
                 }
                 DenyPrincipal::ServiceAccount(account) => of(account.account_uid)?,
+                DenyPrincipal::Outside(other) => {
+                    of(other.organization_uid)?;
+                    return Err(DenyRuleError::Outside);
+                }
                 DenyPrincipal::All {}
                 | DenyPrincipal::Users {}
                 | DenyPrincipal::ServiceAccounts {} => {}
@@ -164,10 +196,16 @@ impl NewDenyRuleSpec {
             return Err(DenyRuleError::ExceptAll);
         }
         for p in self.principals.iter().chain(&self.except) {
-            if let DenyPrincipal::ServiceAccount(account) = p
-                && account.owner.node().org() != node.org()
-            {
-                return Err(DenyRuleError::ForeignAccount);
+            let other = match p {
+                DenyPrincipal::ServiceAccount(a) if a.owner.node().org() != node.org() => {
+                    return Err(DenyRuleError::ForeignAccount);
+                }
+                DenyPrincipal::User(who) | DenyPrincipal::Group(who) => who.organization.as_ref(),
+                DenyPrincipal::Outside(other) => Some(&other.organization),
+                _ => None,
+            };
+            if other.is_some() && other == node.org() {
+                return Err(DenyRuleError::OwnOrganization);
             }
         }
         let (permissions, sets) = (&self.permissions, &self.sets);
@@ -429,6 +467,37 @@ mod tests {
             ),
         ] {
             assert_eq!(check(&v), want, "{v}");
+        }
+    }
+
+    /// Until people of another organization can come, no request names one, as who a rule is about or
+    /// as an exception; and a client never says that organization's uid. A rule names its own in no
+    /// other way than by leaving it out.
+    #[test]
+    fn a_deny_rule_s_request_names_no_other_organization_yet() {
+        let uid = json!(Uuid::from_u128(1));
+        let group =
+            json!({"kind": "group", "organization": "partner", "provider": "corp", "id": "g"});
+        let outside = json!({"kind": "outside", "organization": "partner"});
+        for mut who in [group, outside] {
+            for at in ["/spec/principals/1", "/spec/except/0"] {
+                assert_eq!(check(&with(at, who.clone())), Err(DenyRuleError::Outside));
+            }
+            who["organization_uid"] = uid.clone();
+            let said = check(&with("/spec/principals/1", who.clone()));
+            assert_eq!(said, Err(DenyRuleError::ServerSet));
+            // As stored, with the uids.
+            for (named, want) in [
+                ("partner", Ok(())),
+                ("acme", Err(DenyRuleError::OwnOrganization)),
+            ] {
+                who["organization"] = json!(named);
+                for at in ["/spec/principals/1", "/spec/except/0"] {
+                    let v = with(at, who.clone());
+                    let v: CreateDenyRuleRequest = serde_json::from_value(v).unwrap();
+                    assert_eq!(v.spec.check_on(&v.node), want, "{who} at {at}");
+                }
+            }
         }
     }
 

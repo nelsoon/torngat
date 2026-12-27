@@ -109,6 +109,8 @@ impl Rule {
     fn stored(&self, plan: &Plan, n: usize) -> StoredDenyRule {
         let principal = |n: &Named| {
             let of = |id: usize, provider: usize| Identity {
+                organization: None,
+                organization_uid: None,
                 provider: name("corp"),
                 provider_uid: Some(uid(300 + provider as u128)),
                 id: format!("p{id}"),

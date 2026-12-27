@@ -26,6 +26,9 @@ const KNOWN: [&str; 4] = [
     r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","node":{"kind":"organization","org":"acme"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","role":"editor","principal":{"kind":"group","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ops"},"create_time":"2026-12-24T10:00:00Z","created_by":"laptop","origin":"direct","condition":{"title":"Until March, not in production","formula":{"env":"condition/1","text":"resource.tags.env != 'prod' && request.time < timestamp('2027-03-01T00:00:00Z')","tags":[{"key":"env","key_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a70","values":[{"name":"prod","uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a71"}]}]}}}"#,
 ];
 
+/// Of a role to a person of another organization. Only ever added to.
+const KNOWN_OUTSIDE: &str = r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","node":{"kind":"project","org":"acme","project":"web"},"node_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6c","role":"viewer","principal":{"kind":"user","organization":"partner","organization_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6f","provider":"corp","provider_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6d","id":"ann"},"create_time":"2026-12-26T10:00:00Z","created_by":"laptop","origin":"direct"}"#;
+
 fn read(value: &[u8]) -> Option<BindingRecord> {
     StoredBinding::decode(ID, value).binding
 }
@@ -51,6 +54,58 @@ fn the_role_binding_record_known_answer() {
     assert_eq!(condition.title, "Until March, not in production");
     assert_eq!(condition.formula.env, FormulaEnv::Condition1);
     assert_eq!(condition.formula.tags[0].values[0].name, name("prod"));
+}
+
+/// One that names another organization by halves, or its own as another, gives nothing: read as if it
+/// named none, it would be for the organization's own user of that identifier.
+#[test]
+fn a_role_binding_names_another_organization_whole_or_gives_nothing() {
+    let known = read(KNOWN_OUTSIDE.as_bytes()).unwrap();
+    assert_eq!(encoded(&known).unwrap(), KNOWN_OUTSIDE.as_bytes());
+    let why = |known: &BindingRecord, change: fn(&mut torngat_api::iam::Identity)| {
+        let mut record = known.clone();
+        let Principal::User(who) = &mut record.principal else {
+            unreachable!()
+        };
+        change(who);
+        let provider = Provider {
+            uid: who.provider_uid.unwrap(),
+            disabled: false,
+        };
+        let on = torngat_iam::NodeFacts {
+            node: record.node.clone(),
+            parent: None,
+            state: active(record.node_uid.map_or(0, |u| u.as_u128())),
+            bindings: Vec::new(),
+            tags: None,
+        };
+        let stored = StoredBinding::decode(ID, &encoded(&record).unwrap());
+        let partner = torngat_iam::Outside {
+            name: name("partner"),
+            uid: Uuid::parse_str("0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6f").unwrap(),
+            providers: vec![provider],
+            frozen: torngat_iam::Frozen::No,
+        };
+        // The provider is there under the same uid here too, so that only the names tell them apart.
+        let catalogue = Catalogue::predefined();
+        standing(&catalogue, &on, &[provider], &[partner], &stored)
+    };
+    assert_eq!(why(&known, |_| {}), None);
+    for change in [
+        (|who| who.organization = None) as fn(&mut torngat_api::iam::Identity),
+        |who| who.organization_uid = None,
+        |who| who.organization_uid = Some(Uuid::nil()),
+        |who| who.organization = Some(name("acme")),
+    ] {
+        assert_eq!(why(&known, change), Some(NotApplied::Unreadable));
+    }
+    let another = why(&known, |who| who.organization_uid = Some(uid(7)));
+    assert_eq!(another, Some(NotApplied::OutsideNotAllowed));
+    let mut on_the_platform = known.clone();
+    on_the_platform.node = Node::Platform {};
+    on_the_platform.node_uid = None;
+    on_the_platform.role = role("platform.viewer");
+    assert_eq!(why(&on_the_platform, |_| {}), Some(NotApplied::Unreadable));
 }
 
 /// A field that is not known is refused, wherever it is: left out, a later release's condition
@@ -152,6 +207,7 @@ fn a_role_binding_under_another_id_is_damaged() {
             },
         )],
         rules: Vec::new(),
+        agreed: Vec::new(),
     };
     w.grant(100, &web, "viewer", principal(10, "ann"));
     let value = encoded(&w.bindings[0]).unwrap();
@@ -160,7 +216,7 @@ fn a_role_binding_under_another_id_is_damaged() {
         let stored = StoredBinding::decode(id, &value);
         assert_eq!(stored.id, id);
         let on = facts.chain.last().unwrap();
-        standing(&Catalogue::predefined(), on, &facts.providers, &stored)
+        standing(&Catalogue::predefined(), on, &facts.providers, &[], &stored)
     };
     assert_eq!(why(&uid(100).to_string()), None);
     let upper = uid(0xabc).to_string().to_uppercase();
@@ -226,7 +282,14 @@ fn the_longest_role_binding_of_plain_text_fits_its_record() {
     let by_person = |id: &str| person(1, id, Groups::NotStated);
     let id = "u".repeat(MAX_PRINCIPAL_ID_LEN);
     let accented = "\u{e9}".repeat(MAX_PRINCIPAL_ID_LEN / 2);
+    // Of another organization.
+    let mut outside = to_user(&id);
+    if let Principal::User(who) = &mut outside {
+        who.organization = Some(name(&"o".repeat(63)));
+        who.organization_uid = Some(Uuid::max());
+    }
     for (to, by) in [
+        (outside, by_person(&id)),
         (to_user(&id), by_person(&id)),
         (to_user(&accented), by_person(&accented)),
         (to_user(&id), by_account),

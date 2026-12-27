@@ -257,7 +257,7 @@ impl Given {
     /// or an account whose record cannot be read. An account that is disabled keeps its roles.
     /// Nor is it said of one that was not asked for ([`Given::show`]).
     fn status(&self, stored: &StoredBinding) -> RoleBindingStatus {
-        let mut reason = standing(&self.catalogue, &self.on, &self.providers(), stored);
+        let mut reason = standing(&self.catalogue, &self.on, &self.providers(), &[], stored);
         let to = stored.binding.as_ref().map(|b| &b.principal);
         if let (None, Some(to @ Grantee::ServiceAccount(a))) = (reason, to) {
             match self.account(to) {
@@ -367,7 +367,7 @@ impl Given {
         let providers = self.providers();
         let same = self.on.bindings.iter().find(|b| {
             b.binding.as_ref().is_some_and(|b| b.gives_as(new))
-                && standing(&self.catalogue, &self.on, &providers, b).is_none()
+                && standing(&self.catalogue, &self.on, &providers, &[], b).is_none()
         });
         if let Some(same) = same {
             return Err(ApiError::AlreadyGiven {
@@ -520,7 +520,7 @@ impl Administrator {
         let catalogue = Catalogue::predefined();
         let same = on.bindings.iter().find(|b| {
             b.binding.as_ref().is_some_and(|b| b.gives_as(&record))
-                && standing(&catalogue, &on, &providers, b).is_none()
+                && standing(&catalogue, &on, &providers, &[], b).is_none()
         });
         if let Some(same) = same {
             return Ok(Self {
@@ -898,9 +898,13 @@ pub(crate) async fn named_to(
 
 /// A user, a group or an account, for messages and the log: an identifier in quotes, and escaped.
 fn shown_as(who: &Grantee) -> String {
+    let of = |who: &Identity| match &who.organization {
+        Some(org) => format!("{:?} of {} of orgs/{org}", who.id, who.provider),
+        None => format!("{:?} of {}", who.id, who.provider),
+    };
     match who {
-        Grantee::User(who) => format!("user {:?} of {}", who.id, who.provider),
-        Grantee::Group(who) => format!("group {:?} of {}", who.id, who.provider),
+        Grantee::User(who) => format!("user {}", of(who)),
+        Grantee::Group(who) => format!("group {}", of(who)),
         Grantee::ServiceAccount(a) => a.owner.full_name(&a.account),
     }
 }
@@ -1237,6 +1241,25 @@ mod tests {
         let record = record.to_string().into_bytes();
         store.put(idp(), record, Precondition::None).await.unwrap();
         (testing::state(&store, dir.path()), store, dir)
+    }
+
+    /// A guest never reads as the organization's own person of the same identifier, in a message or in
+    /// the log.
+    #[test]
+    fn a_guest_is_shown_with_their_organization() {
+        let shown = |kind: &str, org: Option<&str>| {
+            let mut who = json!({"kind": kind, "provider": "corp", "id": "ann"});
+            if let Some(org) = org {
+                who["organization"] = json!(org);
+            }
+            shown_as(&serde_json::from_value(who).unwrap())
+        };
+        assert_eq!(shown("user", None), r#"user "ann" of corp"#);
+        assert_eq!(shown("group", None), r#"group "ann" of corp"#);
+        let theirs = shown("user", Some("partner"));
+        assert_eq!(theirs, r#"user "ann" of corp of orgs/partner"#);
+        let theirs = shown("group", Some("partner"));
+        assert_eq!(theirs, r#"group "ann" of corp of orgs/partner"#);
     }
 
     /// One that would be longer than a role binding is read is refused, and nothing is stored: a

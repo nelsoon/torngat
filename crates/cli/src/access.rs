@@ -117,6 +117,8 @@ pub(crate) fn parse_principal(s: &str) -> Result<Principal, &'static str> {
         return Err(FORM);
     }
     let who = Identity {
+        organization: None,
+        organization_uid: None,
         provider: Name::new(provider).map_err(|_| FORM)?,
         provider_uid: None,
         id: id.into(),
@@ -328,12 +330,14 @@ pub(crate) enum RoleCmd {
 
 /// How many role bindings make a user or a group administrator of the organization; `None` when the
 /// server could not tell whether one of them counts. One with a condition does not: it can stop giving
-/// its role with nobody left to change it.
+/// its role with nobody left to change it. Nor does one for people of another organization: they
+/// come only while that one lets them.
 fn administrators(bindings: &[Value]) -> Option<usize> {
     let is_one = |b: &&Value| {
         b["spec"]["role"] == "admin"
             && b["spec"]["role_owner"].is_null()
             && b["spec"]["condition"].is_null()
+            && b["spec"]["principal"]["organization"].is_null()
             && matches!(
                 b["spec"]["principal"]["kind"].as_str(),
                 Some("user" | "group")
@@ -760,7 +764,14 @@ mod tests {
         let mut viewer = admin("user", true);
         viewer["spec"]["role"] = json!("viewer");
         let unreadable = json!({"metadata": {"uid": "x"}, "status": {"applies": false}});
+        let guest = |kind| {
+            let mut guest = admin(kind, true);
+            guest["spec"]["principal"]["organization"] = json!("partner");
+            guest
+        };
         let others = [
+            guest("user"),
+            guest("group"),
             custom,
             viewer,
             unreadable,

@@ -10,13 +10,13 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_api::deny::{DenyPrincipal, DenyRuleError, NewDenyRuleSpec, PermissionSet};
-use torngat_api::iam::{Node, present};
+use torngat_api::iam::{Identity, Node, present};
 use torngat_api::identity::Groups;
 use uuid::Uuid;
 
 use crate::custom::{IMPLIES, Implies, imply};
 use crate::record::{Misread, exactly, written};
-use crate::{Condition, Format, Formula, Permission, Who};
+use crate::{Condition, Format, Formula, Permission, User, Who};
 
 /// Longest record of a deny rule as stored, in bytes, its condition too. Every rule without one that a
 /// request can ask for fits; one with a condition may not, and is then not stored.
@@ -98,9 +98,12 @@ impl DenyRuleRecord {
                 true
             }
             DenyPrincipal::User(who) | DenyPrincipal::Group(who) => {
-                who.provider_uid.is_some_and(|u| !u.is_nil()) && !who.id.is_empty()
+                who.provider_uid.is_some_and(|u| !u.is_nil())
+                    && !who.id.is_empty()
+                    && who.is_proper_in(self.node.org())
             }
             DenyPrincipal::ServiceAccount(a) => a.account_uid.is_some_and(|u| !u.is_nil()),
+            DenyPrincipal::Outside(o) => o.organization_uid.is_some_and(|u| !u.is_nil()),
         };
         let mut principals = self.spec.principals.iter().chain(&self.spec.except);
         if self.uid.is_nil() || self.node_uid.is_nil() || !principals.all(named) {
@@ -215,28 +218,33 @@ impl DenyRule {
 
     /// Whether it is about `who`: one of its principals names them, and no exception does. In doubt
     /// it is: whoever does not state their groups is in each group it is about, and in none that it
-    /// lets through; an account is let through only by its owner and its uid together.
-    pub(crate) fn binds(&self, who: &Who) -> bool {
+    /// lets through; an account is let through only by its owner and its uid together, and a person of
+    /// another organization only by that one's uid and all the rest, never as one of `users`. `from` is
+    /// that uid; `None` for everybody else.
+    pub(crate) fn binds(&self, who: &Who, from: Option<Uuid>) -> bool {
         let spec = &self.record.spec;
-        spec.principals.iter().any(|p| names(p, who, true))
-            && !spec.except.iter().any(|p| names(p, who, false))
+        spec.principals.iter().any(|p| names(p, who, from, true))
+            && !spec.except.iter().any(|p| names(p, who, from, false))
     }
 }
 
-/// Whether `principal` names `who`. `in_doubt`: the answer for someone who does not state their groups,
-/// of a group, and for an account of that uid, but of another owner.
-fn names(principal: &DenyPrincipal, who: &Who, in_doubt: bool) -> bool {
+/// Whether `principal` names `who`, a person of the organization `from` if that is another. `in_doubt`:
+/// the answer for someone who does not state their groups, of a group; for an account of that uid, but of
+/// another owner; for a person of that provider, but of another organization; and for one of another
+/// organization, of `users`.
+fn names(principal: &DenyPrincipal, who: &Who, from: Option<Uuid>, in_doubt: bool) -> bool {
+    let is_of = |to: &Identity, user: &User| {
+        to.provider_uid == Some(user.provider_uid) && (in_doubt || to.organization_uid == from)
+    };
     match (principal, who) {
         // No rule of an organization is about the platform's own key.
         (_, Who::Key) => false,
         (DenyPrincipal::All {}, Who::User(_) | Who::Account(_))
-        | (DenyPrincipal::Users {}, Who::User(_))
         | (DenyPrincipal::ServiceAccounts {}, Who::Account(_)) => true,
-        (DenyPrincipal::User(to), Who::User(user)) => {
-            to.provider_uid == Some(user.provider_uid) && to.id == user.id
-        }
+        (DenyPrincipal::Users {}, Who::User(_)) => in_doubt || from.is_none(),
+        (DenyPrincipal::User(to), Who::User(user)) => is_of(to, user) && to.id == user.id,
         (DenyPrincipal::Group(to), Who::User(user)) => {
-            to.provider_uid == Some(user.provider_uid)
+            is_of(to, user)
                 && match &user.groups {
                     Groups::NotStated => in_doubt,
                     Groups::Stated(groups) => groups.contains(&to.id),
@@ -245,8 +253,13 @@ fn names(principal: &DenyPrincipal, who: &Who, in_doubt: bool) -> bool {
         (DenyPrincipal::ServiceAccount(to), Who::Account(account)) => {
             to.account_uid == Some(account.uid) && (in_doubt || to.owner == account.owner)
         }
+        (DenyPrincipal::Outside(to), Who::User(_)) => from.is_some() && to.organization_uid == from,
+        // No service of another organization comes yet: once one does, `Outside` names it too.
         (
-            DenyPrincipal::Users {} | DenyPrincipal::User(_) | DenyPrincipal::Group(_),
+            DenyPrincipal::Users {}
+            | DenyPrincipal::User(_)
+            | DenyPrincipal::Group(_)
+            | DenyPrincipal::Outside(_),
             Who::Account(_),
         )
         | (DenyPrincipal::ServiceAccounts {} | DenyPrincipal::ServiceAccount(_), Who::User(_)) => {

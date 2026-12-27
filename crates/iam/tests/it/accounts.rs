@@ -39,6 +39,7 @@ fn world() -> World {
         ],
         bindings: Vec::new(),
         providers: vec![(org("acme"), corp)],
+        agreed: Vec::new(),
         rules: Vec::new(),
     }
 }
@@ -586,7 +587,7 @@ fn an_account_s_grant_needs_no_provider() {
     let mut w = world();
     w.grant(100, &acme, "viewer", to(&account(&acme, 50)));
     let on = &w.facts(&acme).chain[0];
-    let why = standing(&Catalogue::predefined(), on, &[], &on.bindings[0]);
+    let why = standing(&Catalogue::predefined(), on, &[], &[], &on.bindings[0]);
     assert_eq!(why, None);
 }
 

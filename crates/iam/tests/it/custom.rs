@@ -53,6 +53,7 @@ fn world() -> World {
             provider(Node::Platform {}, OPERATORS),
         ],
         rules: Vec::new(),
+        agreed: Vec::new(),
     }
 }
 
@@ -136,7 +137,7 @@ fn allows(w: &World, c: &Catalogue, who: &Who, p: Permission, on: &Node) -> bool
 fn why(w: &World, c: &Catalogue, on: &Node) -> Option<NotApplied> {
     let facts = w.facts(on);
     let node = facts.chain.last().unwrap();
-    standing(c, node, &facts.providers, &node.bindings[0])
+    standing(c, node, &facts.providers, &[], &node.bindings[0])
 }
 
 fn told(c: &Catalogue, facts: &Facts) -> Vec<NotApplied> {

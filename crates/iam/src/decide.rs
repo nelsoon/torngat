@@ -19,6 +19,11 @@
 //! could be about, and one with a condition refuses unless its formula was answered with false. A
 //! formula that needs a tag that the node does not have is an answer: it gives nothing, and does
 //! refuse, and the refusal says which tag (owner's decision Q810).
+//!
+//! A person is of the organization of their provider. In another one they are nobody, unless the gate
+//! read that the two agree ([`Facts::outside`]): then they are a *guest*, and have there what the role
+//! bindings give that name them with their organization, as anybody has (owner's decision Q818). The
+//! deny rules and the freeze hold a guest too, and so does a freeze of their own organization.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -26,11 +31,11 @@ use time::OffsetDateTime;
 use torngat_api::Name;
 use torngat_api::deny::MAX_DENY_RULES_PER_ORGANIZATION;
 use torngat_api::iam::{
-    MAX_ROLE_BINDINGS_PER_NODE, Node, NodeKind, NotApplied, Principal as Grantee, RoleName,
-    RoleOwner,
+    Identity, MAX_ROLE_BINDINGS_PER_NODE, Node, NodeKind, NotApplied, Principal as Grantee,
+    RoleName, RoleOwner,
 };
 use torngat_api::identity::Groups;
-use torngat_api::tenancy::{MAX_FOLDER_DEPTH, State, StateKey};
+use torngat_api::tenancy::{MAX_FOLDER_DEPTH, SYSTEM_ORGANIZATION, State, StateKey};
 use uuid::Uuid;
 
 use crate::custom::{IMPLIES, Implies, imply};
@@ -104,6 +109,10 @@ pub struct Facts {
     pub providers: Vec<Provider>,
     /// What the operator froze of the chain.
     pub frozen: Frozen,
+    /// The other organizations whose people may come to that one: each is there, and the administrators
+    /// of both agree. The people of one that is not here are nobody, so to leave one out allows nothing.
+    /// None counts for the platform and for its own organization.
+    pub outside: Vec<Outside>,
     /// Every deny rule stored for that organization, those on its projects and one that does not
     /// decode too. `None`: they were not read, which is not that there are none: nobody they could
     /// be about is allowed anything.
@@ -116,8 +125,19 @@ pub struct Facts {
     pub answers: BTreeMap<Formula, Answer>,
 }
 
-/// What the freezes on a chain refuse, by records that can be read or not.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Another organization whose people may come ([`Facts::outside`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Outside {
+    pub name: Name,
+    pub uid: Uuid,
+    /// Its identity providers, as far as they were read: one that is not here vouches for nobody.
+    pub providers: Vec<Provider>,
+    /// What the operator froze of it: its people are held to that wherever they are.
+    pub frozen: Frozen,
+}
+
+/// What the freezes on a chain refuse, by records that can be read or not: a later one refuses more.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Frozen {
     /// None is on it.
     #[default]
@@ -319,17 +339,21 @@ pub fn formulas_asked<'a>(
 /// Whether `who` belongs where `scope` is, for what asks them no permission: a user of the
 /// organization (or the platform) that it is or is in, through a provider that is there and is not
 /// disabled, its emergency account, a service account whose owner is there, or an administrator's key.
-/// It says nothing of whether they have a role there.
+/// It says nothing of whether they have a role there. A guest does not belong there.
 pub fn belongs(facts: &Facts, who: &Who, scope: Scope<'_>) -> Result<bool, Undecided> {
+    if *who == Who::Key {
+        return Ok(true);
+    }
+    let root = root(facts, scope)?;
     let vouched_for = match who {
-        Who::Key => return Ok(true),
+        Who::User(user) if !is_at_home(user, root) => false,
         // By the account's own record, which the gate looks at.
         Who::User(user) if user.emergency => true,
         Who::User(user) => is_disabled(&facts.providers, user.provider_uid) == Some(false),
         // By its key, which the gate looked at.
-        Who::Account(_) => true,
+        Who::Key | Who::Account(_) => true,
     };
-    Ok(is_somebody(who, root(facts, scope)?, &facts.chain) && vouched_for)
+    Ok(vouched_for && is_somebody(who, root, facts))
 }
 
 /// Whether someone may give a role to someone.
@@ -457,19 +481,23 @@ pub fn custom_roles_for(
 
 /// Why `stored`, read on `on`, gives nothing now; `None` when it gives its role, or does when its
 /// condition is true, which is for each request to ask and not said here. `providers` are those of the
-/// node's organization, or the platform's.
+/// node's organization, or the platform's, and `outside` is as in [`Facts::outside`].
 pub fn standing(
     catalogue: &Catalogue,
     on: &NodeFacts,
     providers: &[Provider],
+    outside: &[Outside],
     stored: &StoredBinding,
 ) -> Option<NotApplied> {
     let Some(binding) = &stored.binding else {
         return Some(NotApplied::Unreadable);
     };
-    let (principal_uid, is_named) = match &binding.principal {
-        Grantee::User(who) | Grantee::Group(who) => (who.provider_uid, !who.id.is_empty()),
-        Grantee::ServiceAccount(account) => (account.account_uid, true),
+    let (principal_uid, is_named, from) = match &binding.principal {
+        Grantee::User(who) | Grantee::Group(who) => {
+            let is_named = !who.id.is_empty() && who.is_proper_in(on.node.org());
+            (who.provider_uid, is_named, who.organization_uid)
+        }
+        Grantee::ServiceAccount(account) => (account.account_uid, true, None),
     };
     let principal_uid = principal_uid.unwrap_or_default();
     // Under another id than its own, it would go on giving once the id it states is revoked.
@@ -509,7 +537,18 @@ pub fn standing(
             .and_then(|()| (binding.role).check_to(binding.role_owner, &binding.principal));
         return granted.is_err().then_some(NotApplied::MisplacedAccount);
     }
-    match is_disabled(providers, principal_uid) {
+    let is_disabled = match from {
+        None => is_disabled(providers, principal_uid),
+        Some(from) => {
+            let mut theirs = outside_of(outside, on.node.org(), from).peekable();
+            if theirs.peek().is_none() {
+                return Some(NotApplied::OutsideNotAllowed);
+            }
+            let read = theirs.filter_map(|o| is_disabled(&o.providers, principal_uid));
+            read.max()
+        }
+    };
+    match is_disabled {
         None => Some(NotApplied::ProviderGone),
         Some(true) => Some(NotApplied::ProviderDisabled),
         Some(false) => None,
@@ -528,7 +567,7 @@ pub fn damaged<'a>(
         .iter()
         .flat_map(|on| on.bindings.iter().map(move |b| (on, b)));
     read.filter_map(|(on, b)| {
-        let why = standing(catalogue, on, &facts.providers, b)?;
+        let why = standing(catalogue, on, &facts.providers, &facts.outside, b)?;
         let owner = b.binding.as_ref().and_then(|b| b.role_owner);
         let told = match why {
             NotApplied::Unreadable | NotApplied::RoleUnreadable | NotApplied::MisplacedAccount => {
@@ -544,20 +583,22 @@ pub fn damaged<'a>(
 /// Whether the role binding `id` is the last that gives a person, or a group of them, the
 /// predefined `admin` role on the organization `on`: without it, nobody could administer the
 /// organization. A service account never counts: its keys end on a date. Nor does one with a
-/// condition: it can stop being true, and nobody could answer it.
+/// condition: it can stop being true, and nobody could answer it. Nor does a guest: another
+/// organization can end what lets them in.
 pub fn is_last_administrator(
     catalogue: &Catalogue,
     on: &NodeFacts,
     providers: &[Provider],
     id: &str,
 ) -> bool {
+    // With no other organization to come from, a guest's role gives nothing.
     let administers = |stored: &&StoredBinding| {
         stored.binding.as_ref().is_some_and(|b| {
             b.role.as_str() == "admin"
                 && b.role_owner.is_none()
                 && b.condition.is_none()
                 && matches!(b.principal, Grantee::User(_) | Grantee::Group(_))
-        }) && standing(catalogue, on, providers, stored).is_none()
+        }) && standing(catalogue, on, providers, &[], stored).is_none()
     };
     let mut administrators = on.bindings.iter().filter(administers).map(|b| &b.id);
     on.node.kind() == NodeKind::Organization
@@ -619,6 +660,43 @@ fn is_at_home(user: &User, root: &NodeFacts) -> bool {
     }
 }
 
+/// Those of `outside` with the uid `uid` whose people may come to the organization `to`. None may to
+/// the platform or to its own organization, nor its people anywhere.
+fn outside_of<'a>(
+    outside: &'a [Outside],
+    to: Option<&'a Name>,
+    uid: Uuid,
+) -> impl Iterator<Item = &'a Outside> {
+    let to = to.filter(|to| to.as_str() != SYSTEM_ORGANIZATION);
+    outside.iter().filter(move |o| {
+        o.uid == uid && o.name.as_str() != SYSTEM_ORGANIZATION && to.is_some_and(|to| *to != o.name)
+    })
+}
+
+/// The uid of the organization of `who`, a person, when it is not the one that `root` is. It does not
+/// say whether they may come there.
+fn from_outside(who: &Who, root: &NodeFacts) -> Option<Uuid> {
+    match who {
+        Who::User(user) if !is_at_home(user, root) => match user.owner {
+            Owner::Organization(uid) => Some(uid),
+            Owner::Platform => None,
+        },
+        _ => None,
+    }
+}
+
+/// What was read of the organization of `who`, if they are a guest where the first node is `root`; of
+/// anybody else, nothing. An emergency account is never a guest: it is there for its own organization.
+fn guest_of<'a>(
+    who: &Who,
+    root: &'a NodeFacts,
+    facts: &'a Facts,
+) -> impl Iterator<Item = &'a Outside> {
+    let from = from_outside(who, root).filter(|_| !is_emergency(who));
+    let theirs = move |uid| outside_of(&facts.outside, root.node.org(), uid);
+    from.into_iter().flat_map(theirs)
+}
+
 impl Account {
     /// Whether `chain` has its owner, the very object it belongs to: one made again under the name is
     /// another. A project's account is nobody where its project is not in the chain, as nothing
@@ -630,18 +708,18 @@ impl Account {
     }
 }
 
-/// Whether `who` belongs where `chain` is, whose first node is `root`. Never so the administrator's
-/// key, which needs no place.
-fn is_somebody(who: &Who, root: &NodeFacts, chain: &[NodeFacts]) -> bool {
-    let at_home = match who {
+/// Whether `who` belongs where the chain is, whose first node is `root`, or is a guest there. Never so
+/// the administrator's key, which needs no place.
+fn is_somebody(who: &Who, root: &NodeFacts, facts: &Facts) -> bool {
+    let has_a_place = match who {
         Who::Key => false,
-        Who::User(user) => is_at_home(user, root),
-        Who::Account(account) => account.is_at_home(chain),
+        Who::User(user) => is_at_home(user, root) || guest_of(who, root, facts).next().is_some(),
+        Who::Account(account) => account.is_at_home(&facts.chain),
     };
     // Whoever is asking has nothing in an organization that is gone, or not there: a project that
     // is still there does not keep its accounts. A folder that is not there is a broken chain.
     let root_is_there = root.node == Node::Platform {} || root.uid().is_some();
-    at_home && root_is_there
+    has_a_place && root_is_there
 }
 
 /// The deny rules that are about `who` on `scope`, whatever the permission: on a node of the chain,
@@ -660,9 +738,10 @@ fn rules_about<'a>(facts: &'a Facts, who: &Who, scope: Scope<'_>) -> About<'a> {
         return Ok(Vec::new());
     }
     let (root, chain) = (root(facts, scope)?, &facts.chain);
-    if !is_somebody(who, root, chain) {
+    if !is_somebody(who, root, facts) {
         return Ok(Vec::new());
     }
+    let from = from_outside(who, root);
     let stored = facts.rules.as_ref().ok_or(Undecided::DenyRulesNotRead)?;
     if stored.len() > MAX_DENY_RULES_PER_ORGANIZATION {
         return Err(Undecided::TooManyDenyRules);
@@ -674,7 +753,7 @@ fn rules_about<'a>(facts: &'a Facts, who: &Who, scope: Scope<'_>) -> About<'a> {
     let mut rules = rules.ok_or(Undecided::UnreadableDenyRule)?;
     rules.retain(|r| {
         let on = Some(r.record().node_uid);
-        chain.iter().any(|n| n.uid() == on) && r.binds(who)
+        chain.iter().any(|n| n.uid() == on) && r.binds(who, from)
     });
     Ok(rules)
 }
@@ -769,7 +848,7 @@ impl Steps {
         if let Some(refused) = q.refused_by(&rules)? {
             return Ok(refused);
         }
-        let stays = match (q.facts.frozen, q.permission.under_a_freeze()) {
+        let stays = match (q.frozen()?, q.permission.under_a_freeze()) {
             (Frozen::No, _)
             | (_, UnderFreeze::Stays)
             | (Frozen::ExceptDeletes, UnderFreeze::RefusedUnlessDeletes) => true,
@@ -780,6 +859,16 @@ impl Steps {
 }
 
 impl Question<'_> {
+    /// What the freezes refuse the caller: those here and, of a guest, those of their organization.
+    fn frozen(&self) -> Result<Frozen, Undecided> {
+        let here = self.facts.frozen;
+        if self.facts.outside.is_empty() {
+            return Ok(here);
+        }
+        let theirs = guest_of(self.who, root(self.facts, self.scope)?, self.facts);
+        Ok(theirs.map(|o| o.frozen).fold(here, Frozen::max))
+    }
+
     /// Whether the caller is a service account and this is what none has.
     fn is_withheld(&self) -> bool {
         matches!(self.who, Who::Account(_)) && WITHHELD_FROM_ACCOUNTS.contains(&self.permission)
@@ -838,7 +927,7 @@ impl Question<'_> {
         let root = root(self.facts, self.scope)?;
         let holding = kind(self.scope).map(|k| self.catalogue.holding(self.permission, k));
         let is_admin_s = holding.is_some_and(|h| h.iter().any(|r| r.as_str() == "admin"));
-        let is_ours = is_somebody(self.who, root, &self.facts.chain);
+        let is_ours = is_somebody(self.who, root, self.facts);
         Ok(match is_admin_s && is_ours {
             true => Outcome::Allow { by: By::Emergency },
             false => self.deny(),
@@ -897,7 +986,7 @@ fn giving<'a>(
         return Ok(Vec::new());
     }
     let (root, chain) = (root(facts, scope)?, &facts.chain);
-    if !is_somebody(who, root, chain) || is_emergency(who) {
+    if !is_somebody(who, root, facts) || is_emergency(who) {
         return Ok(Vec::new());
     }
     let over = |on: &&NodeFacts| on.bindings.len() > MAX_ROLE_BINDINGS_PER_NODE;
@@ -907,7 +996,7 @@ fn giving<'a>(
     let mut giving = Vec::new();
     for on in chain {
         let mut here: Vec<_> = (on.bindings.iter())
-            .filter_map(|b| gives(catalogue, facts, who, permission, on, b))
+            .filter_map(|b| gives(catalogue, facts, (who, root), permission, on, b))
             .collect();
         here.sort_by_key(|b| b.uid);
         if let Some(always) = here.iter().find(|b| b.condition.is_none()) {
@@ -919,29 +1008,29 @@ fn giving<'a>(
 }
 
 /// The role binding `stored`, read on `on`, if it gives the caller the permission, its condition
-/// aside.
+/// aside. The caller asks where the first node is `root`.
 fn gives<'a>(
     catalogue: &Catalogue,
     facts: &Facts,
-    who: &Who,
+    (who, root): (&Who, &NodeFacts),
     permission: Permission,
     on: &NodeFacts,
     stored: &'a StoredBinding,
 ) -> Option<&'a BindingRecord> {
-    if standing(catalogue, on, &facts.providers, stored).is_some() {
+    if standing(catalogue, on, &facts.providers, &facts.outside, stored).is_some() {
         return None;
     }
     let b = stored.binding.as_ref()?;
     let role = catalogue.find(&b.role, b.role_owner)?;
+    let is_of = |to: &Identity, user: &User| {
+        to.provider_uid == Some(user.provider_uid) && to.organization_uid == from_outside(who, root)
+    };
     // The caller last: a user can be in many groups.
     let gives = role.permissions.contains(&permission)
         && match (&b.principal, who) {
-            (Grantee::User(to), Who::User(user)) => {
-                to.provider_uid == Some(user.provider_uid) && to.id == user.id
-            }
+            (Grantee::User(to), Who::User(user)) => is_of(to, user) && to.id == user.id,
             (Grantee::Group(to), Who::User(user)) => {
-                to.provider_uid == Some(user.provider_uid)
-                    && matches!(&user.groups, Groups::Stated(g) if g.contains(&to.id))
+                is_of(to, user) && matches!(&user.groups, Groups::Stated(g) if g.contains(&to.id))
             }
             (Grantee::ServiceAccount(to), Who::Account(account)) => {
                 to.account_uid == Some(account.uid) && to.owner == account.owner
@@ -1026,7 +1115,9 @@ mod tests {
             role: RoleName::new("platform.admin").unwrap(),
             role_owner: None,
             role_uid: None,
-            principal: Grantee::User(torngat_api::iam::Identity {
+            principal: Grantee::User(Identity {
+                organization: None,
+                organization_uid: None,
                 provider: Name::new("operators").unwrap(),
                 provider_uid: Some(provider_uid),
                 id: "ann".into(),
@@ -1052,6 +1143,7 @@ mod tests {
                 disabled: false,
             }],
             frozen: Frozen::No,
+            outside: Vec::new(),
             rules: Some(Vec::new()),
             now: None,
             answers: BTreeMap::new(),
@@ -1179,6 +1271,7 @@ mod tests {
             }],
             rules: None,
             frozen: Frozen::No,
+            outside: Vec::new(),
             now: None,
             answers: BTreeMap::new(),
         };

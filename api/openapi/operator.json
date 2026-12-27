@@ -1838,7 +1838,7 @@
       "DenyPrincipal": {
         "anyOf": [
           {
-            "description": "Every caller of the organization.",
+            "description": "Every caller of the organization, and of another one in it.",
             "properties": {
               "kind": {
                 "const": "all",
@@ -1851,7 +1851,7 @@
             "type": "object"
           },
           {
-            "description": "Every person, of any provider of the organization.",
+            "description": "Every person, of any provider of the organization or of another one. In `except`: the organization's own people alone, as somebody of another one is let through only by name or by `outside`.",
             "properties": {
               "kind": {
                 "const": "users",
@@ -1887,6 +1887,15 @@
                 "const": "user",
                 "type": "string"
               },
+              "organization": {
+                "$ref": "#/components/schemas/Name",
+                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. Refused in a request: not supported yet."
+              },
+              "organization_uid": {
+                "description": "Set by the server, and refused in a request: that organization's uid. There exactly when `organization` is.",
+                "format": "uuid",
+                "type": "string"
+              },
               "provider": {
                 "$ref": "#/components/schemas/Name",
                 "description": "The provider's name when the role was granted. Shown, and never used to decide."
@@ -1913,6 +1922,15 @@
               },
               "kind": {
                 "const": "group",
+                "type": "string"
+              },
+              "organization": {
+                "$ref": "#/components/schemas/Name",
+                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. Refused in a request: not supported yet."
+              },
+              "organization_uid": {
+                "description": "Set by the server, and refused in a request: that organization's uid. There exactly when `organization` is.",
+                "format": "uuid",
                 "type": "string"
               },
               "provider": {
@@ -1961,17 +1979,39 @@
             "type": "object"
           },
           {
+            "description": "Everybody who comes from another organization: its people and, once they can come, its services. Refused in a request: not supported yet.",
+            "properties": {
+              "kind": {
+                "const": "outside",
+                "type": "string"
+              },
+              "organization": {
+                "$ref": "#/components/schemas/Name"
+              },
+              "organization_uid": {
+                "description": "Set by the server, and refused in a request: the organization's uid.",
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "organization"
+            ],
+            "type": "object"
+          },
+          {
             "type": "object"
           }
         ],
-        "description": "Who a rule is about, or lets through. `all` means the organization's own callers: never an administrator's key, nor the people of the platform."
+        "description": "Who a rule is about, or lets through. `all` means the organization's own callers and the people of another organization that come to it: never an administrator's key, nor the people of the platform."
       },
       "DenyPrincipalInput": {
-        "description": "Who a rule is about, or lets through. `all` means the organization's own callers: never an administrator's key, nor the people of the platform.",
+        "description": "Who a rule is about, or lets through. `all` means the organization's own callers and the people of another organization that come to it: never an administrator's key, nor the people of the platform.",
         "oneOf": [
           {
             "additionalProperties": false,
-            "description": "Every caller of the organization.",
+            "description": "Every caller of the organization, and of another one in it.",
             "properties": {
               "kind": {
                 "const": "all",
@@ -1985,7 +2025,7 @@
           },
           {
             "additionalProperties": false,
-            "description": "Every person, of any provider of the organization.",
+            "description": "Every person, of any provider of the organization or of another one. In `except`: the organization's own people alone, as somebody of another one is let through only by name or by `outside`.",
             "properties": {
               "kind": {
                 "const": "users",
@@ -2023,6 +2063,15 @@
                 "const": "user",
                 "type": "string"
               },
+              "organization": {
+                "$ref": "#/components/schemas/Name",
+                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. Refused in a request: not supported yet."
+              },
+              "organization_uid": {
+                "description": "Set by the server, and refused in a request: that organization's uid. There exactly when `organization` is.",
+                "format": "uuid",
+                "type": "string"
+              },
               "provider": {
                 "$ref": "#/components/schemas/Name",
                 "description": "The provider's name when the role was granted. Shown, and never used to decide."
@@ -2050,6 +2099,15 @@
               },
               "kind": {
                 "const": "group",
+                "type": "string"
+              },
+              "organization": {
+                "$ref": "#/components/schemas/Name",
+                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. Refused in a request: not supported yet."
+              },
+              "organization_uid": {
+                "description": "Set by the server, and refused in a request: that organization's uid. There exactly when `organization` is.",
+                "format": "uuid",
                 "type": "string"
               },
               "provider": {
@@ -2095,6 +2153,29 @@
               "kind",
               "owner",
               "account"
+            ],
+            "type": "object"
+          },
+          {
+            "additionalProperties": false,
+            "description": "Everybody who comes from another organization: its people and, once they can come, its services. Refused in a request: not supported yet.",
+            "properties": {
+              "kind": {
+                "const": "outside",
+                "type": "string"
+              },
+              "organization": {
+                "$ref": "#/components/schemas/Name"
+              },
+              "organization_uid": {
+                "description": "Set by the server, and refused in a request: the organization's uid.",
+                "format": "uuid",
+                "type": "string"
+              }
+            },
+            "required": [
+              "kind",
+              "organization"
             ],
             "type": "object"
           }
@@ -4252,6 +4333,15 @@
         "properties": {
           "id": {
             "description": "The user's or the group's identifier, exactly as the provider gives it: compared byte for byte. Never an e-mail address or a display name for a user.",
+            "type": "string"
+          },
+          "organization": {
+            "$ref": "#/components/schemas/Name",
+            "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. Refused in a request: not supported yet."
+          },
+          "organization_uid": {
+            "description": "Set by the server, and refused in a request: that organization's uid. There exactly when `organization` is.",
+            "format": "uuid",
             "type": "string"
           },
           "provider": {
@@ -7242,7 +7332,7 @@
         "type": "object"
       },
       "NotApplied": {
-        "description": "Why a role binding gives nothing. Known values: `provider_disabled`, `unreadable`, `another_incarnation`, `unknown_role`, `role_replaced`, `role_unreadable`, `misplaced_role`, `misplaced_account`, `account_gone`, `provider_gone`. A later release may add others.",
+        "description": "Why a role binding gives nothing. Known values: `provider_disabled`, `unreadable`, `another_incarnation`, `unknown_role`, `role_replaced`, `role_unreadable`, `misplaced_role`, `misplaced_account`, `account_gone`, `provider_gone`, `outside_not_allowed`. A later release may add others.",
         "type": "string"
       },
       "NumaNode": {
@@ -8453,6 +8543,15 @@
                 "const": "user",
                 "type": "string"
               },
+              "organization": {
+                "$ref": "#/components/schemas/Name",
+                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. Refused in a request: not supported yet."
+              },
+              "organization_uid": {
+                "description": "Set by the server, and refused in a request: that organization's uid. There exactly when `organization` is.",
+                "format": "uuid",
+                "type": "string"
+              },
               "provider": {
                 "$ref": "#/components/schemas/Name",
                 "description": "The provider's name when the role was granted. Shown, and never used to decide."
@@ -8479,6 +8578,15 @@
               },
               "kind": {
                 "const": "group",
+                "type": "string"
+              },
+              "organization": {
+                "$ref": "#/components/schemas/Name",
+                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. Refused in a request: not supported yet."
+              },
+              "organization_uid": {
+                "description": "Set by the server, and refused in a request: that organization's uid. There exactly when `organization` is.",
+                "format": "uuid",
                 "type": "string"
               },
               "provider": {
@@ -8547,6 +8655,15 @@
                 "const": "user",
                 "type": "string"
               },
+              "organization": {
+                "$ref": "#/components/schemas/Name",
+                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. Refused in a request: not supported yet."
+              },
+              "organization_uid": {
+                "description": "Set by the server, and refused in a request: that organization's uid. There exactly when `organization` is.",
+                "format": "uuid",
+                "type": "string"
+              },
               "provider": {
                 "$ref": "#/components/schemas/Name",
                 "description": "The provider's name when the role was granted. Shown, and never used to decide."
@@ -8574,6 +8691,15 @@
               },
               "kind": {
                 "const": "group",
+                "type": "string"
+              },
+              "organization": {
+                "$ref": "#/components/schemas/Name",
+                "description": "The organization they belong to, whose provider it is, when that is another than the one of the role or the rule. Left out: its own. Refused in a request: not supported yet."
+              },
+              "organization_uid": {
+                "description": "Set by the server, and refused in a request: that organization's uid. There exactly when `organization` is.",
+                "format": "uuid",
                 "type": "string"
               },
               "provider": {

@@ -9,6 +9,9 @@
 //! each of the others. Nothing is drawn by chance. Each test goes through all of its size and asserts
 //! how many questions that is, so that the world does not shrink unseen.
 //!
+//! Where `acme` lets in the people of `umbrella` they are guests there: those have tests of their own
+//! below, and in all the others no organization lets anybody in.
+//!
 //! Left out because another question is the same but for a name, each with the reason:
 //! - *What is asked in `umbrella`*: the two organizations differ in name and uid only, and rules compare
 //!   those and prefer none. Callers and grantees of `umbrella` are there.
@@ -44,7 +47,7 @@
 
 use time::OffsetDateTime;
 use torngat_api::Name;
-use torngat_api::deny::{DenyPrincipal, NewDenyRuleSpec, PermissionSet};
+use torngat_api::deny::{DenyPrincipal, NewDenyRuleSpec, OutsideOrganization, PermissionSet};
 use torngat_api::iam::{
     ACCOUNT_KEY_ROLE, AccountOwner, AccountRef, Identity, Node, Origin, Principal, RoleOwner,
 };
@@ -52,13 +55,15 @@ use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
     Account, Answer, BindingRecord, By, Catalogue, CustomOwner, DenyRuleRecord, Facts, Format,
-    FormulaOf, Give, Gives as Given, NodeFacts, Outcome, Owner, Permission, Provider,
+    FormulaOf, Give, Gives as Given, NodeFacts, Outcome, Outside, Owner, Permission, Provider,
     StoredBinding, StoredDenyRule, StoredRole, Tags, Undecided, User, Who, decide, decode_roles,
     formulas_asked, may_give,
 };
 
 use crate::model::means;
-use crate::world::{condition, folder, name, org, principal, project, role, scope, stored, uid};
+use crate::world::{
+    condition, folder, name, org, outsider, principal, project, role, scope, stored, uid,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Place {
@@ -95,6 +100,9 @@ enum To {
     /// A user or a group, of the provider of this uid.
     User(u128, &'static str),
     Group(u128, &'static str),
+    /// The same, said to be of the organization `umbrella`.
+    TheirUser(u128, &'static str),
+    TheirGroup(u128, &'static str),
     /// The account `app` of this owner, or the one there was before it.
     Account(Place, u128),
 }
@@ -171,6 +179,8 @@ enum Whom {
     All,
     Users,
     Accounts,
+    /// The people of `umbrella`.
+    Outside,
     One(To),
 }
 
@@ -202,6 +212,8 @@ const APP: u128 = 40;
 const APP_BEFORE: u128 = 41;
 const OPS: u128 = 70;
 const EMERGENCY: u128 = 50;
+/// `umbrella`, as a grant or a rule of `acme` names it.
+const UMBRELLA: (&str, u128) = ("umbrella", Umbrella as u128);
 
 /// What a viewer may do, and what takes an editor: on the platform, its own two.
 const READS: [Permission; 2] = [
@@ -220,6 +232,8 @@ const WITHHELD: &[Permission] = &[Permission::IamServiceAccountKeysCreate];
 #[derive(Debug, Clone)]
 struct Case {
     asked: Place,
+    /// Whether `acme` lets in the people of `umbrella`, and that one lets them go.
+    agreed: bool,
     /// The nodes that are not active, and the providers that are not enabled.
     lives: Vec<(Place, Life)>,
     healths: Vec<(u128, Health)>,
@@ -303,6 +317,7 @@ impl Case {
     fn new(asked: Place, grants: Vec<Grant>) -> Self {
         Self {
             asked,
+            agreed: false,
             lives: Vec::new(),
             healths: Vec::new(),
             grants,
@@ -356,7 +371,8 @@ impl Case {
             Caller::Key | Caller::AnnBefore => false,
             // I3: a person is somebody in the organization of their provider only.
             Caller::Ann(home, _) | Caller::AnnSilent(home) => {
-                home == self.asked.home() && self.is_there(home)
+                let is_home = home == self.asked.home() && self.is_there(home);
+                is_home || self.is_guest()
             }
             Caller::Emergency(home, before) => {
                 !before && home == self.asked.home() && self.is_there(home)
@@ -368,6 +384,15 @@ impl Case {
             }
         };
         belongs && is_in_something
+    }
+
+    /// I3: a person of `umbrella` is somebody in `acme` too, once both agree and while `acme` is there.
+    fn is_guest(&self) -> bool {
+        let of_umbrella = matches!(
+            self.caller,
+            Caller::Ann(Umbrella, _) | Caller::AnnSilent(Umbrella)
+        );
+        self.agreed && of_umbrella && self.asked.home() == Acme && self.is_there(Acme)
     }
 
     /// Whether the caller would be allowed if there was no deny rule.
@@ -491,17 +516,34 @@ impl Case {
     }
 
     /// Whether a rule's `whom` is the caller. `in_doubt`: whether who does not state their groups is
-    /// in one of their provider, and an account is the one of its uid and another owner.
+    /// in one of their provider, an account is the one of its uid and another owner, and a person the one
+    /// of their provider and another organization, or one of `users` from another organization.
     fn is_named(&self, whom: Whom, in_doubt: bool) -> bool {
         let is_account = matches!(self.caller, Caller::App(..));
+        // As the rule would name them were they of the organization that it says.
+        let whom = match (whom, self.caller) {
+            (Whom::One(to), Caller::Ann(home, _) | Caller::AnnSilent(home)) => {
+                let (to, is_theirs) = match to {
+                    To::TheirUser(p, id) => (To::User(p, id), true),
+                    To::TheirGroup(p, id) => (To::Group(p, id), true),
+                    own => (own, false),
+                };
+                if !in_doubt && is_theirs != (home == Umbrella) {
+                    return false;
+                }
+                Whom::One(to)
+            }
+            _ => whom,
+        };
         match (whom, self.caller) {
             // The key is the platform's: no customer's rule is about it.
             (_, Caller::Key) => false,
             // Q748: nor about the account that is there for when the rules are wrong.
             (_, Caller::Emergency(..)) => false,
             (Whom::All, _) => true,
-            (Whom::Users, _) => !is_account,
+            (Whom::Users, _) => !is_account && (in_doubt || !self.is_guest()),
             (Whom::Accounts, _) => is_account,
+            (Whom::Outside, _) => self.is_guest(),
             (Whom::One(To::User(p, id)), Caller::Ann(home, _) | Caller::AnnSilent(home)) => {
                 id == "ann" && p == home.first_provider()
             }
@@ -543,6 +585,11 @@ impl Case {
             }
             (To::Group(p, id), Caller::Ann(home, in_staff)) => {
                 in_staff && id == "staff" && p == home.first_provider() && vouches(p)
+            }
+            // I3: a guest by their own organization's provider, where the grant says that it is.
+            (To::TheirUser(20, "ann"), Caller::Ann(..) | Caller::AnnSilent(_))
+            | (To::TheirGroup(20, "staff"), Caller::Ann(_, true)) => {
+                self.is_guest() && self.health_of(20) == Health::Enabled
             }
             // S-R22: the platform's on the platform, an organization's in it, a project's in that
             // project only.
@@ -593,15 +640,26 @@ impl Case {
             bindings: Vec::new(),
             tags: self.tagged(place).stored(),
         };
-        let ours = PROVIDERS.iter().filter(|p| p.1 == self.asked.home());
-        let there = ours.filter(|p| self.health_of(p.0) != Health::Deleted);
-        let providers = there.map(|p| Provider {
-            uid: uid(p.0),
-            disabled: self.health_of(p.0) == Health::Disabled,
-        });
+        let providers = |of: Place| {
+            let theirs = PROVIDERS.iter().filter(|p| p.1 == of);
+            let there = theirs.filter(|p| self.health_of(p.0) != Health::Deleted);
+            let read = there.map(|p| Provider {
+                uid: uid(p.0),
+                disabled: self.health_of(p.0) == Health::Disabled,
+            });
+            read.collect::<Vec<_>>()
+        };
+        let umbrella = || Outside {
+            name: name("umbrella"),
+            uid: uid(Umbrella as u128),
+            providers: providers(Umbrella),
+            frozen: torngat_iam::Frozen::No,
+        };
+        let is_acme_s = self.agreed && self.asked.home() == Acme;
         let mut facts = Facts {
             chain: self.path().iter().copied().map(node).collect(),
-            providers: providers.collect(),
+            providers: providers(self.asked.home()),
+            outside: is_acme_s.then(umbrella).into_iter().collect(),
             rules: Some((0..).zip(&self.rules).map(|(n, r)| r.stored(n)).collect()),
             frozen: torngat_iam::Frozen::No,
             now: None,
@@ -724,6 +782,8 @@ impl Grant {
             principal: match self.to {
                 To::User(p, id) => principal(p, id),
                 To::Group(p, id) => principal(p, &format!("group:{id}")),
+                To::TheirUser(p, id) => outsider(UMBRELLA, p, id),
+                To::TheirGroup(p, id) => outsider(UMBRELLA, p, &format!("group:{id}")),
                 To::Account(owner, id) => Principal::ServiceAccount(AccountRef {
                     owner: owner.owner(),
                     account: name("app"),
@@ -747,11 +807,24 @@ impl Grant {
 impl Whom {
     fn principal(self) -> DenyPrincipal {
         let of = |provider, id: &str| Identity {
+            organization: None,
+            organization_uid: None,
             provider: name("corp"),
             provider_uid: Some(uid(provider)),
             id: id.to_owned(),
         };
+        let theirs = |provider, id: &str| Identity {
+            organization: Some(name("umbrella")),
+            organization_uid: Some(uid(UMBRELLA.1)),
+            ..of(provider, id)
+        };
         match self {
+            Self::Outside => DenyPrincipal::Outside(OutsideOrganization {
+                organization: name("umbrella"),
+                organization_uid: Some(uid(UMBRELLA.1)),
+            }),
+            Self::One(To::TheirUser(p, id)) => DenyPrincipal::User(theirs(p, id)),
+            Self::One(To::TheirGroup(p, id)) => DenyPrincipal::Group(theirs(p, id)),
             Self::All => DenyPrincipal::All {},
             Self::Users => DenyPrincipal::Users {},
             Self::Accounts => DenyPrincipal::ServiceAccounts {},
@@ -1600,6 +1673,131 @@ fn a_role_is_given_as_the_condition_of_a_rule_says() {
     compared.end(37_730, 8_125);
 }
 
+/// The people of `umbrella` and of `acme`, and those who are never guests.
+const GUESTS: &[Caller] = &[
+    Caller::Key,
+    Caller::Ann(Acme, true),
+    Caller::AnnBefore,
+    Caller::Ann(Umbrella, false),
+    Caller::Ann(Umbrella, true),
+    Caller::AnnSilent(Umbrella),
+    Caller::Ann(Platform, true),
+    Caller::Emergency(Umbrella, false),
+    Caller::App(Acme, false),
+    Caller::App(Umbrella, false),
+];
+
+/// I3: with one grant of every form to `ann` of either organization, to the group of the name or to
+/// somebody else, said to be of `umbrella` or not; where the two agree and where they do not. Without the
+/// agreement each answer is a stranger's.
+#[test]
+fn every_question_with_one_grant_and_guests() {
+    let of = Size {
+        to: &[
+            To::User(10, "ann"),
+            To::User(20, "ann"),
+            To::Group(20, "staff"),
+            To::TheirUser(20, "ann"),
+            To::TheirUser(20, "bob"),
+            To::TheirUser(20, "staff"),
+            To::TheirUser(10, "ann"),
+            To::TheirUser(30, "ann"),
+            To::TheirGroup(20, "staff"),
+            To::TheirGroup(20, "ann"),
+            To::TheirGroup(10, "staff"),
+        ],
+        callers: GUESTS,
+        ..ONE
+    };
+    let mut compared = Compared::default();
+    for asked in PLACES {
+        // At most one node that is not active, and the provider of `umbrella` as it should be, disabled
+        // and deleted; the others are enabled.
+        let lives = [states(asked, 0, 0), states(asked, 1, 0)].concat();
+        let states = lives.into_iter().flat_map(|(lives, _)| {
+            let theirs = [Health::Enabled, Health::Disabled, Health::Deleted];
+            theirs.map(|h| (lives.clone(), vec![(20, h)]))
+        });
+        let states: Vec<_> = states.collect();
+        for agreed in [false, true] {
+            let case = Case {
+                agreed,
+                ..Case::new(asked, Vec::new())
+            };
+            let one = of.grants(above(asked)).into_iter().map(|g| vec![g]);
+            let sets = one.map(|g| (g, vec![]));
+            of.ask_of(case, &states, sets, &mut compared);
+        }
+    }
+    compared.end(1_698_840, 171_624);
+}
+
+/// I15: with one rule about guests, about others or about both, and an exception of each kind.
+#[test]
+fn every_question_with_one_rule_and_guests() {
+    let abouts = [
+        Whom::All,
+        Whom::Users,
+        Whom::Accounts,
+        Whom::Outside,
+        ANN,
+        Whom::One(To::User(20, "ann")),
+        Whom::One(To::Group(20, "staff")),
+        Whom::One(To::TheirUser(20, "ann")),
+        Whom::One(To::TheirUser(20, "bob")),
+        Whom::One(To::TheirUser(10, "ann")),
+        Whom::One(To::TheirGroup(20, "staff")),
+        Whom::One(To::TheirGroup(20, "other")),
+    ];
+    let but_for = abouts[1..].iter().map(|a| Some(*a));
+    let excepts: Vec<_> = [None].into_iter().chain(but_for).collect();
+    let rules = rules(&[Acme, Web], &abouts, &excepts);
+    let of = Size {
+        callers: GUESTS,
+        ..RULED
+    };
+    let admin = |to| Grant {
+        to,
+        ..everybody()[0]
+    };
+    let mut compared = Compared::default();
+    for asked in [Acme, Web] {
+        for agreed in [false, true] {
+            for to in [To::TheirUser(20, "ann"), To::TheirGroup(20, "staff")] {
+                let grants = [&everybody()[..], &[admin(to)]].concat();
+                let sets = rules.iter().map(|r| (grants.clone(), vec![*r]));
+                let case = Case {
+                    agreed,
+                    ..Case::new(asked, Vec::new())
+                };
+                of.ask_of(case, &states(asked, 0, 0), sets, &mut compared);
+            }
+        }
+    }
+    compared.end(184_480, 56_896);
+}
+
+/// I10, Q818: a guest gives each role that they hold all of, and no other.
+#[test]
+fn a_guest_gives_the_roles_they_hold() {
+    let of = Size {
+        to: &[To::TheirUser(20, "ann"), To::TheirGroup(20, "staff")],
+        ..ONE
+    };
+    let mut compared = Compared::default();
+    for asked in [Acme, Web] {
+        for agreed in [false, true] {
+            let grants = of.grants(above(asked)).into_iter();
+            let cases = grants.map(|g| Case {
+                agreed,
+                ..Case::new(asked, vec![g])
+            });
+            ask_giving(asked, GUESTS, cases, &mut compared);
+        }
+    }
+    compared.end(29_120, 1_900);
+}
+
 /// Asks in each of these cases, about `asked`, of each caller whether they may give each role there.
 fn ask_giving(
     asked: Place,
@@ -1863,6 +2061,7 @@ fn every_chain_is_whole_or_an_error() {
             }],
             rules: Some(Vec::new()),
             frozen: torngat_iam::Frozen::No,
+            outside: Vec::new(),
             now: None,
             answers: Default::default(),
         };
