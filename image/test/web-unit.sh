@@ -48,7 +48,8 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
   -keyout "$own/etc/tls/pages/key.pem" -out "$own/etc/tls/pages/cert.pem" 2>/dev/null
 echo 'the key of the API' >"$own/etc/tls/api/key.pem"
 cp "${unit%/image/*}/web/sites.json" "$own/pages/sites.json"
-for site in sign-in application; do echo "$site __API__" >"$own/pages/$site/index.html"; done
+echo "sign-in __API__" >"$own/pages/sign-in/sign-in.html"
+echo "application __API__" >"$own/pages/application/index.html"
 # Of the size of the application's script, the largest file of the pages.
 head -c 400000 /dev/zero | tr '\0' a >"$own/pages/sign-in/assets/large-AAAAAAAA.js"
 chmod -R a+rX "$own"

@@ -1,8 +1,16 @@
 # Web interface
 
-The browser client of the public API (AGPL-3.0-or-later). So far: the toolchain and its rules,
-and one page with the product's name. React 19, TypeScript, Vite, TanStack Router and Query,
+The browser client of the public API (AGPL-3.0-or-later). React 19, TypeScript, Vite, TanStack Router and Query,
 React Aria Components, Tailwind CSS, pnpm.
+
+Two sites, each with a build and a name of its own, so that the one where people sign in runs none of the other's code:
+
+| Site        | Source                           | Pages                                                                                                                   |
+| ----------- | -------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
+| sign-in     | `sign-in.html`, `src/sign-in/`   | `/`: the emergency account's sign-in, its first passkey by a code, one more passkey. `/#acme` fills in the organization |
+| application | `index.html`, `src/application/` | `/` asks for the organization, `/orgs/<org>` shows who is signed in and until when                                      |
+
+`src/shared/` is of both: the request to the API, its failures, the parts of a page.
 
 ## Work on it
 
@@ -11,7 +19,7 @@ Node is the version in `.nvmrc`; corepack fetches the pnpm that `package.json` n
     cd web
     corepack pnpm install --frozen-lockfile
     corepack pnpm exec playwright install --only-shell chromium   # once
-    corepack pnpm run dev
+    corepack pnpm run dev                                          # / and /sign-in.html, without an API
     ../scripts/web-check.sh                                        # every check
 
 The dev server is not under the Content-Security-Policy; the browser tests are.
@@ -32,16 +40,24 @@ The dev server is not under the Content-Security-Policy; the browser tests are.
   imports only `src/` (no test file) and the packages under `dependencies`. The rules match names in
   the text of the code: a name put together at run time, `document.write` through a variable, and
   what a dependency does are not seen. Texts shown to the user are in `src/strings.ts`.
+- **Failures:** decided by the status and the reason of an answer, never by its text, which is not shown. A request is
+  sent again by itself only when the answer has `Retry-After`, as then nothing was done, and never one with a passkey's
+  answer in it, whose challenge can be spent by then. A browser may still repeat a `POST` that was cut. Each has 15 s.
+- **A device is asked for only after a press on a button,** and nothing is taken from the address but the organization's name.
+- **The oldest browsers:** Chrome and Edge 116, Firefox 128, Safari 17.4, by the documentation of what is used:
+  `AbortSignal.any` (MDN's compatibility data: 116, 124, 17.4) and Tailwind 4 (111, 128, 16.4). The build is for older ones than
+  that. The tests run in Chromium alone; the oldest Safari is a lab check.
 - **Tests:** `*.test.ts` or `*.test.tsx` anywhere (Vitest), `e2e/*.spec.ts` (Playwright).
+  The browser tests play the API (`e2e/played.ts`) and check every request against `api/openapi/customer.json`; a passkey is
+  made and used with Chromium's made-up security key. The run with a real API is of the step that ships the pages (S4).
   `scripts/test-integrity.sh` reports a test or a case that is removed, renamed or skipped.
 - **What the pages are served with on a controller:** `sites.json`, read by `torngatd web` (`crates/torngatd/src/web/files.rs`):
   the pages of each of the two names, by path, and every header. The build has to give one folder for each name
   (`sign-in/`, `application/`) with its pages and an `assets/` of files named `NAME-HASH.EXT` (a hash of 8 letters), and
   `sites.json` beside them. `__API__`, `__SIGN_IN__` and `__APPLICATION__` in it and in an HTML page become the operator's origins.
   Its headers are written out once more in `crates/torngatd/src/web/files/tests.rs`: change both.
-- **Headers of the tests here,** until the two pages are built: `headers.js` is what the build must be served with. Its Content-Security-Policy has
-  no `unsafe-inline` and no `unsafe-eval`, and allows no Trusted Types policy. `e2e/app.spec.ts` holds
-  the same values written out: change both.
+- **Headers of the tests here:** `scripts/serve.js` serves the build as `torngatd web` does, from the same `sites.json`, with
+  `signin.localhost` and `console.localhost` as the two names. `e2e/app.spec.ts` holds the headers written out: change both.
 
 ## Content-Security-Policy and the libraries
 
