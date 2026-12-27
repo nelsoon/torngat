@@ -6,7 +6,7 @@
 # RAW: a host image of image/build.sh, only read. TORNGATD: built on this machine (cargo build -p torngatd).
 # Without root. Needs KVM, qemu, busybox (static), cpio, zstd, xz, python3 with its library, and about 3 GB
 # of a temporary directory. The machine has the image's /usr, with python3 and TORNGATD of this one beside
-# it, no network and no disk that it can write. Some two minutes.
+# it, no network and no disk that it can write. Some six minutes.
 set -euo pipefail
 raw=$(realpath "${1:?RAW}") program=$(realpath "${2:?TORNGATD}")
 repo=$(cd "$(dirname "$0")/../.." && pwd)
@@ -82,7 +82,8 @@ cp "$repo/image/mkosi.extra/usr/lib/sysusers.d/torngat.conf" "$new/add/work/sysu
 cp "$repo/image/mkosi.extra/usr/lib/sysctl.d/80-torngat.conf" "$new/add/work/sysctl.conf"
 cat >"$new/add/work/run.sh" <<'EOF'
 export PATH=/usr/bin:/usr/sbin
-ip link set lo up
+# Packets as on a network: with loopback's of 64 KB, clients that send into a full window wait on timers.
+ip link set lo up mtu 1500
 echo "vm: $(systemctl --version | head -1), kernel $(uname -r), lockdown $(cat /sys/kernel/security/lockdown)"
 systemd-sysusers /work/sysusers.conf
 # The kernel's settings for the network alone.
@@ -137,7 +138,7 @@ EOF
 chmod 755 "$new/init"
 (cd "$new" && find . | cpio -o -H newc -R 0:0 --quiet | zstd -q -3 -T0 -o "$t/new.cpio.zst")
 rm -rf "$new"
-timeout 600 qemu-system-x86_64 -enable-kvm -cpu host -m 8G -smp 2 -nographic -no-reboot -nic none \
+timeout 2400 qemu-system-x86_64 -enable-kvm -cpu host -m 8G -smp 4 -nographic -no-reboot -nic none \
   -kernel "$t/linux" -initrd "$t/new.cpio.zst" -drive "file=$t/usr.img,if=virtio,format=raw,readonly=on" \
   -append "console=ttyS0 quiet lockdown=confidentiality systemd.unit=check.target systemd.show_status=no systemd.log_level=err systemd.gpt_auto=no" \
   </dev/null >"$t/log" 2>&1 || true
