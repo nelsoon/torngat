@@ -57,10 +57,10 @@ jobs:
         with:
           node-version-file: web/.nvmrc
           package-manager-cache: false
-      # Without the TPM's libraries: this node has none. The feature is for the test's identity provider.
-      - run: >-
-          cargo build -p torngatd -p torngat-cli -p torngat-oidc --bins --example provider --no-default-features
-          --features torngatd/test-util,torngat-oidc/test-util --locked
+      # Without the TPM's libraries: this node has none. The feature is for the test's identity provider, which is
+      # built by itself: an example brings what its tests need, and those of torngatd need the libraries.
+      - run: cargo build -p torngatd -p torngat-cli --no-default-features --features torngatd/test-util --locked
+      - run: cargo build -p torngat-oidc --example provider --features test-util --locked
       # As in web.yml.
       - run: corepack pnpm fetch
         working-directory: web
