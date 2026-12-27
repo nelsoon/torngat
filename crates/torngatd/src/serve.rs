@@ -1714,6 +1714,7 @@ mod tests {
                     "TcpListener::bind(",
                     ".listen(",
                     "tls::listen(",
+                    "tls::listen_for_browsers(",
                     "serve_tls(",
                     "serve_join(",
                     "JoinService::new(",
@@ -1740,7 +1741,7 @@ mod tests {
                 ("tenant.rs".to_owned(), "api_listener("),
                 ("tenant/browsers.rs".to_owned(), "api_listener("),
                 // The program of the web interface's pages (#558), which has no part of the API.
-                ("web.rs".to_owned(), "tls::listen("),
+                ("web.rs".to_owned(), "tls::listen_for_browsers("),
             ]
         );
     }

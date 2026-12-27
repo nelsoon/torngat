@@ -2839,9 +2839,15 @@ const CUSTOMERS_PROGRAM_NAMES: &[(&str, &str, &[&str])] = &[
         "incoming_diverted",
         &["TcpListener", "TcpStream"],
     ),
+    ("crates/controller/src/tls.rs", "listen", &["TcpListener"]),
     (
         "crates/controller/src/tls.rs",
-        "listen",
+        "listen_for_browsers",
+        &["TcpListener"],
+    ),
+    (
+        "crates/controller/src/tls.rs",
+        "listen_with",
         &["TcpListener", "TcpSocket", "bind"],
     ),
     ("crates/controller/src/tls.rs", "offer", &["TcpStream"]),
