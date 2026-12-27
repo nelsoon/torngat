@@ -367,6 +367,7 @@ impl Stored {
             except: shown.except,
             permissions: shown.permissions,
             sets: shown.sets,
+            condition: None,
         };
         let rule = DenyRuleRecord {
             v: Format,

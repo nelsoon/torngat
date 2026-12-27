@@ -57,7 +57,7 @@ described! {
     crate::admin: AdminKeyEntry, AdminKeyList, RemoveAdminKey;
     crate::compute: Capability, PowerState, BootDisk, ImageRef, DiskRef, InstanceSpec,
         InstancePhase, Runtime, InstanceStatus, Instance;
-    crate::condition: Condition, ConditionTag, ConditionTagValue;
+    crate::condition: Condition, ConditionTag, ConditionTagValue, NewCondition;
     crate::constraints: ConstraintsSpec, ComputeConstraints, ProjectImages, MaxInstance,
         StorageConstraints, NetworkConstraints, Constraints, PutConstraintsRequest,
         ConstraintViolated, Violation;

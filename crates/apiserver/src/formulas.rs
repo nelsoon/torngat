@@ -19,6 +19,9 @@
 //!
 //! 3 and 4 are waited for, until the decision's time is over ([`DECIDED_WITHIN`]): what has not been
 //! sent by then is not.
+//!
+//! The check of a condition that is to be saved ([`Formulas::check_condition`]) passes 3, as one on a
+//! project, and 4.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
@@ -31,7 +34,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 use torngat_api::Name;
 use torngat_formula_client::{
-    ANSWER_WITHIN, Answered, CONNECTIONS, CallError, Down, Evaluated, Formulas as Client,
+    ANSWER_WITHIN, Answered, CONNECTIONS, CallError, CheckedCondition, Down, Evaluated,
+    Formulas as Client,
 };
 
 use crate::ApiError;
@@ -211,6 +215,34 @@ impl Formulas {
             asked.await
         });
         asked.await.unwrap_or(Err(CallError::Lost))
+    }
+
+    /// Whether `formula` can be kept for a condition of `org`, and the tags that it names. It has one of
+    /// the turns of a condition on a project, wherever it is to be: whoever saves many leaves a turn for
+    /// the decisions on the organization's own. To be called in a task of its own, as [`Formulas::turn`].
+    pub(crate) async fn check_condition(
+        &self,
+        org: &Name,
+        formula: &str,
+    ) -> Result<CheckedCondition, ApiError> {
+        let Some(program) = &self.0 else {
+            return Err(ApiError::FailedPrecondition(format!(
+                "orgs/{org} is the platform's own: its role bindings and deny rules have no conditions"
+            )));
+        };
+        let turns = async {
+            let of_project = program.of_projects.of(org, OF_PROJECTS).await;
+            (
+                of_project,
+                program.of_conditions.of(org, PER_ORGANIZATION).await,
+            )
+        };
+        let Ok(_turns) = timeout(ANSWER_WITHIN, turns).await else {
+            return Err(unanswered(org, CallError::Busy));
+        };
+        let answer = program.conditions.check_conditions(&[formula]).await;
+        let mut answer = answer.map_err(|why| unanswered(org, why))?;
+        answer.results.pop().ok_or(ApiError::FormulasUnanswered)
     }
 }
 

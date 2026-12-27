@@ -15,7 +15,7 @@ use torngat_api::deny::{
 use torngat_api::iam::{Node, Principal};
 
 use crate::Cli;
-use crate::access::{names_groups_by_name, parse_permission, parse_principal};
+use crate::access::{Under, names_groups_by_name, parse_permission, parse_principal};
 use crate::common::{answer, list_all, org_and_project, parse, parse_name, print_json, show_items};
 use crate::http::Client;
 use crate::output;
@@ -107,6 +107,8 @@ pub(crate) enum DenyRuleCmd {
         /// Everything that is more than reading, consoles too
         #[arg(long)]
         changes: bool,
+        #[command(flatten)]
+        under: Under,
     },
     /// Delete a rule: what it kept from people is theirs again, as their roles give it, from the
     /// next request on
@@ -213,6 +215,7 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &DenyRuleCmd) -> Result<(), 
             except,
             permissions,
             changes,
+            under,
         } => {
             let RuleName { org, rule } = &one.name;
             let sets = changes.then_some(PermissionSet::Changes);
@@ -223,6 +226,7 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &DenyRuleCmd) -> Result<(), 
                     except: except.clone(),
                     permissions: permissions.clone(),
                     sets: sets.into_iter().collect(),
+                    condition: under.asked()?,
                 },
             };
             asked.validate().map_err(|e| e.to_string())?;

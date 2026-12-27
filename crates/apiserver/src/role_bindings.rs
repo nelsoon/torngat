@@ -28,8 +28,8 @@ use torngat_api::tenancy::{State as Life, StateKey};
 use torngat_api::view::Empty;
 use torngat_api::{Name, Scope};
 use torngat_iam::{
-    AccountRecord, BindingRecord, Catalogue, Format, Formula, Gives, NodeFacts, Permission,
-    Principal, Provider, StoredBinding, is_last_administrator, standing,
+    AccountRecord, BindingRecord, Catalogue, ConditionBound, Format, Formula, Gives, NodeFacts,
+    Permission, Principal, Provider, StoredBinding, is_last_administrator, room_for, standing,
 };
 use torngat_store::{
     Condition, Key, MAX_SET_KEYS, Operation, Prefix, ReadSet, Rows, StoreError, Versioned,
@@ -38,6 +38,7 @@ use uuid::Uuid;
 
 use crate::answer::Show;
 use crate::auth::{Authorized, Own, no_such_role};
+use crate::conditions::save::Checked;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::handlers::{
     DEFAULT_PAGE, ListResponse, MAX_PAGE, body, in_own_task, last_segment, now, query, store_key,
@@ -48,7 +49,9 @@ use crate::merge::Tagged;
 use crate::revision::etag;
 use crate::service_accounts::{account_key, no_such_account, unreadable_account};
 use crate::tenancy::delete::state_as;
-use crate::tenancy::{Body, changed, log_change, path, resolved, state_now, unreadable, write_at};
+use crate::tenancy::{
+    Body, changed, log_change, path, resolved, state_key, state_now, unreadable, write_at,
+};
 use crate::{ApiError, AppState};
 
 impl From<RoleBindingError> for ApiError {
@@ -369,9 +372,10 @@ impl Given {
         if let Some(same) = same {
             return Err(ApiError::AlreadyGiven {
                 what: format!(
-                    "the role {} of {}",
+                    "the role {} of {}{}",
                     role_as(&new.role, new.role_owner),
-                    shown_as(&new.principal)
+                    shown_as(&new.principal),
+                    conditional(new)
                 ),
                 id: Some(same.id.clone()),
             });
@@ -379,10 +383,19 @@ impl Given {
         if self.on.bindings.len() >= MAX_ROLE_BINDINGS_PER_NODE {
             return Err(full(&self.of));
         }
-        Ok(())
+        let Some(condition) = &new.condition else {
+            return Ok(());
+        };
+        room_for(&self.on.bindings, condition).map_err(|e| match e {
+            ConditionBound::Unfit => invalid(e),
+            ConditionBound::Count | ConditionBound::Bytes => ApiError::FailedPrecondition(format!(
+                "{e} on {}, the most there can be: remove one",
+                path(&self.of)
+            )),
+        })
     }
 
-    /// Writes `change`, on `more` and on the node's state key as it was read, which is put again as
+    /// Writes `changes`, on `more` and on the node's state key as it was read, which is put again as
     /// it is: active, or, of a project, `deleting`. Not done (`false`): something moved, to be read again.
     /// Its turn is given back first: the request can be decided again for this, and wait for the formula
     /// program.
@@ -390,14 +403,33 @@ impl Given {
         self,
         by: &Authorized,
         more: Vec<Condition>,
-        change: Operation,
+        changes: Vec<Operation>,
         log: impl FnOnce(&Result<u64, StoreError>),
     ) -> Result<bool, ApiError> {
         let (of, at) = (self.of.clone(), (self.state, self.at));
         drop(self);
-        let done = write_on(by, &of, at, more, change, log).await?;
+        let done = write_on(by, &of, at, more, changes, log).await?;
         Ok(done.is_some())
     }
+}
+
+/// The state key of the organization that the project `of` is in, for a condition on it: the condition
+/// that it is as read here, before the tags are, and the write that puts it again as it is. Who deletes
+/// a tag looks for what names it by that key alone, and a role binding on a project does not move it.
+/// `None`: `of` is the organization, whose own state key does both.
+async fn root_again(st: &AppState, of: &Scope) -> Result<Option<(Condition, Operation)>, ApiError> {
+    let Scope::Project { org, .. } = of else {
+        return Ok(None);
+    };
+    let root = Scope::Organization { org: org.clone() };
+    let now = state_now(st, &root).await?;
+    resolved(&root, now.map(|(state, _)| state))?;
+    let Some((state, revision)) = now else {
+        return Ok(None);
+    };
+    let key = state_key(&root)?;
+    let again = state_as(&root, state.uid, state.state)?;
+    Ok(Some((Condition::Revision { key, revision }, again)))
 }
 
 /// `stored`, on `node`, as it is answered with `status` ([`Given::shown`]).
@@ -566,7 +598,7 @@ pub(crate) async fn still_there(
     }
 }
 
-/// Writes `change` on `more` and on the state key of `of` as it was read at that revision, which is
+/// Writes `changes` on `more` and on the state key of `of` as it was read at that revision, which is
 /// put again as it is: what a decision reads changes with it. The revision written; `None`: something
 /// moved, to be read again.
 pub(crate) async fn write_on(
@@ -574,11 +606,11 @@ pub(crate) async fn write_on(
     of: &Scope,
     (state, at): (StateKey, u64),
     more: Vec<Condition>,
-    change: Operation,
+    mut changes: Vec<Operation>,
     log: impl FnOnce(&Result<u64, StoreError>),
 ) -> Result<Option<u64>, ApiError> {
-    let state = state_as(of, state.uid, state.state)?;
-    let done = write_at(by, of, Some(at), more, vec![change, state]).await?;
+    changes.push(state_as(of, state.uid, state.state)?);
+    let done = write_at(by, of, Some(at), more, changes).await?;
     log(&done);
     match done {
         Ok(revision) => Ok(Some(revision)),
@@ -873,6 +905,11 @@ fn shown_as(who: &Grantee) -> String {
     }
 }
 
+/// That `binding` has a condition, not what it says, for the end of a message and of a line of the log.
+fn conditional(binding: &BindingRecord) -> &'static str {
+    (binding.condition.as_ref()).map_or("", |_| ", with a condition")
+}
+
 /// Logs that `binding`, on `of`, was made or removed (`change`), or may have been.
 fn log(
     by: &Principal,
@@ -887,7 +924,7 @@ fn log(
             let (origin, node) = (b.origin, b.node_uid.unwrap_or_default());
             let (what, who) = (role_as(&b.role, b.role_owner), shown_as(&b.principal));
             let uid = b.role_uid.map(|u| format!(" ({u})")).unwrap_or_default();
-            let when = b.condition.as_ref().map_or("", |_| ", with a condition");
+            let when = conditional(b);
             let what = format!("{what}{uid} to {who} on {node}, {origin:?}{when}");
             (b.uid, what)
         }
@@ -1026,10 +1063,14 @@ async fn create_in(
     by: &Principal,
     authorized: &Authorized,
     on: &NodeRead,
-    CreateRoleBindingRequest { spec }: CreateRoleBindingRequest,
+    CreateRoleBindingRequest { mut spec }: CreateRoleBindingRequest,
 ) -> Result<Show<RoleBinding>, ApiError> {
     let gives = Gives::Role(spec.role.clone(), spec.role_owner);
     authorized.giving(gives.clone()).await?;
+    let root = node(&on.of);
+    let org = root.org();
+    let org = org.ok_or_else(|| ApiError::Internal("not of the platform".into()))?;
+    let asked = Checked::of(st, org, spec.condition.take()).await?;
     let uid = Uuid::now_v7();
     let key = binding_key(&on.of, &uid.to_string())?;
     for failed in 0..CAS_RETRIES {
@@ -1040,6 +1081,14 @@ async fn create_in(
         resolved(&on.of, Some(given.state))?;
         let (role_uid, role) = given.role(&spec.role, spec.role_owner)?;
         let (principal, there) = given.grantee(&spec.principal)?;
+        let (as_read, again, condition) = match &asked {
+            None => (None, None, None),
+            Some(asked) => {
+                // Before the tags are read.
+                let (as_read, again) = root_again(st, &on.of).await?.unzip();
+                (as_read, again, Some(asked.with_uids(st, org).await?))
+            }
+        };
         let record = BindingRecord {
             v: Format,
             uid,
@@ -1052,7 +1101,7 @@ async fn create_in(
             create_time: now(),
             created_by: by.author(),
             origin: Origin::Direct,
-            condition: None,
+            condition,
         };
         if let Err(mut refused) = given.takes(&record) {
             // Gives back its turn: what is asked now can wait for the formula program.
@@ -1078,18 +1127,23 @@ async fn create_in(
         }
         let value = record.encode()?.ok_or_else(too_long)?;
         let absent = Condition::Absent { key: key.clone() };
-        let conditions = [absent, there].into_iter().chain(role).collect();
+        let conditions = [absent, there]
+            .into_iter()
+            .chain(role)
+            .chain(as_read)
+            .collect();
         let put = Operation::Put {
             key: key.clone(),
             value,
         };
+        let changes = [put].into_iter().chain(again).collect();
         let made = StoredBinding {
             id: uid.to_string(),
             binding: Some(record),
         };
         let shown = given.shown(&made);
         let logged = |done: &_| log(by, &on.of, &made, "created", done);
-        if given.write(authorized, conditions, put, logged).await? {
+        if given.write(authorized, conditions, changes, logged).await? {
             return Ok(Show(shown));
         }
     }
@@ -1137,7 +1191,8 @@ async fn delete_in(
         let key = binding_key(&on.of, id)?;
         let logged = |done: &_| log(by, &on.of, &found, "removed", done);
         let gone = Operation::Delete { key };
-        if given.write(authorized, Vec::new(), gone, logged).await? {
+        let done = given.write(authorized, Vec::new(), vec![gone], logged);
+        if done.await? {
             return Ok(Show(Empty {}));
         }
     }
@@ -1243,7 +1298,8 @@ mod tests {
                     key: new.clone(),
                     value: b"{}".to_vec(),
                 };
-                let made = given.write(&by, vec![provider], made, |_| ()).await;
+                let made = given.write(&by, vec![provider], vec![made], |_| ());
+                let made = made.await;
                 assert_eq!(made.unwrap(), what == "nothing", "{what} on {on:?}");
                 let stored = store.get(&new).await.unwrap().is_some();
                 assert_eq!(stored, what == "nothing", "{what} on {on:?}");

@@ -16,7 +16,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::Etag;
-use crate::condition::Condition;
+use crate::condition::{Condition, ConditionError, NewCondition};
 use crate::iam::{AccountRef, Identity, Node, NodeKind, present, valid_principal_id};
 
 /// Most deny rules of an organization, those on its projects among them.
@@ -51,6 +51,8 @@ pub enum DenyRuleError {
     PermissionCount,
     #[error("a permission or a set is there twice")]
     Twice,
+    #[error(transparent)]
+    Condition(#[from] ConditionError),
 }
 
 /// Who a rule is about, or lets through. `all` means the organization's own callers: never an
@@ -87,7 +89,8 @@ pub enum PermissionSet {
 
 /// What a request asks of a deny rule.
 ///
-/// Stored as it is too: what an answer has beside it is in [`DenyRuleSpec`].
+/// Stored as it is too, but for the condition, which is stored beside it: the same field of an answer
+/// is in [`DenyRuleSpec`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(rename = "DenyRuleSpecInput"))]
@@ -102,6 +105,14 @@ pub struct NewDenyRuleSpec {
     pub permissions: Vec<String>,
     #[serde(default)]
     pub sets: Vec<PermissionSet>,
+    /// The rule refuses unless this is false; left out when it always refuses.
+    #[cfg_attr(feature = "schema", schemars(with = "NewCondition"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub condition: Option<NewCondition>,
 }
 
 /// Body of a `POST` on an organization's `denyRules`.
@@ -131,6 +142,7 @@ impl CreateDenyRuleRequest {
                 | DenyPrincipal::ServiceAccounts {} => {}
             }
         }
+        (self.spec.condition.as_ref()).map_or(Ok(()), NewCondition::validate)?;
         self.spec.check_on(&self.node)
     }
 }
@@ -236,7 +248,7 @@ pub struct DenyRuleStatus {
 
 /// What a deny rule says: what was asked, with the uids that the server set.
 ///
-/// The fields of [`NewDenyRuleSpec`], and the condition, which no request takes yet.
+/// The fields of [`NewDenyRuleSpec`], but for the condition, which has the tags that it names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -261,12 +273,14 @@ pub struct DenyRuleSpec {
 }
 
 impl DenyRuleSpec {
+    /// What `spec` says, with `condition` as it is stored, whatever `spec` asked for.
     pub fn new(spec: NewDenyRuleSpec, condition: Option<Condition>) -> Self {
         let NewDenyRuleSpec {
             principals,
             except,
             permissions,
             sets,
+            condition: _,
         } = spec;
         Self {
             principals,

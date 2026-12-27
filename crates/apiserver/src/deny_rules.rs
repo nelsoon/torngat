@@ -28,6 +28,7 @@ use uuid::Uuid;
 
 use crate::answer::Show;
 use crate::auth::Authorized;
+use crate::conditions::save::Checked;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::custom_roles::as_read;
 use crate::handlers::{
@@ -207,10 +208,11 @@ async fn create_in(
     authorized: &Authorized,
     on: &NodeRead,
     (org, id): (&Name, Name),
-    asked: CreateDenyRuleRequest,
+    mut asked: CreateDenyRuleRequest,
 ) -> Result<Show<DenyRule>, ApiError> {
     let (key, what) = (rule_key(org, id.as_str())?, rule_path(org, id.as_str()));
     let project = project_of(&asked.node);
+    let condition = Checked::of(st, org, asked.spec.condition.take()).await?;
     let mut record = DenyRuleRecord {
         v: Format,
         uid: Uuid::now_v7(),
@@ -248,13 +250,16 @@ async fn create_in(
             was.extend(now.map(|(_, at)| as_read(key, at)));
         }
         was.extend(with_uids(st, org, &mut record.spec).await?);
+        if let Some(condition) = &condition {
+            record.condition = Some(condition.with_uids(st, org).await?);
+        }
         let value = record.encode().map_err(invalid)?;
         let put = Operation::Put {
             key: key.clone(),
             value: value.clone(),
         };
         let log = |done: &_| log_change(by, KIND, &what, record.uid, "made", done);
-        if let Some(revision) = write_on(authorized, &on.of, at, was, put, log).await? {
+        if let Some(revision) = write_on(authorized, &on.of, at, was, vec![put], log).await? {
             let made = Versioned { value, revision };
             return Ok(Show(shown(st, on, record.name.as_str(), &made).await));
         }
@@ -335,7 +340,7 @@ async fn delete_in(
         let was = vec![as_read(key.clone(), old.revision)];
         let gone = Operation::Delete { key: key.clone() };
         let log = |done: &_| log_change(by, KIND, &what, uid, "deleted", done);
-        let done = write_on(authorized, &on.of, at, was, gone, log).await?;
+        let done = write_on(authorized, &on.of, at, was, vec![gone], log).await?;
         if done.is_some() {
             return Ok(Show(Empty {}));
         }

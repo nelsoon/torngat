@@ -1,5 +1,5 @@
 //! Decisions that rest on conditions ([`crate::conditions`]), judged by a stand-in for the formula
-//! program. No request stores a condition yet (#559): these write the records themselves.
+//! program. These write the records themselves; those that a request makes are in `saved`.
 
 use std::sync::atomic::AtomicBool;
 use std::sync::{Condvar, Mutex};
@@ -15,6 +15,8 @@ use super::tags::{KEYS, env_key};
 use super::*;
 use crate::formulas::WAITING_OF_ONE;
 use crate::testing::FormulaProgram;
+
+mod saved;
 
 const UNANSWERED: &str = "CONDITION_UNANSWERED";
 

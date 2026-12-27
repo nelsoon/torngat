@@ -168,6 +168,13 @@ fn a_rule_with_a_damaged_condition_is_not_read() {
     ] {
         assert_eq!(decode(&with(at, value)), Err(damage), "{at}");
     }
+    // Where a request has it, it says no tag's uid: that is no record's.
+    let mut asked = known.clone();
+    asked["spec"]["condition"] = json!({"title": "", "formula": "true"});
+    assert_eq!(decode(&asked), Err(DenyRuleDamage::Condition));
+    asked.as_object_mut().unwrap().remove("condition");
+    assert_eq!(decode(&asked), Err(DenyRuleDamage::Condition));
+
     let mut blank = rule.record().clone();
     blank.condition.as_mut().unwrap().title.clear();
     let read = decode(&with("/condition/title", json!("a\nb"))).unwrap();
@@ -203,6 +210,7 @@ fn the_longest_deny_rule_fits_its_record() {
             except: (5..=8).map(who).collect(),
             permissions: names[..16].iter().map(|p| p.name().to_owned()).collect(),
             sets: vec![PermissionSet::Changes],
+            condition: None,
         },
         create_time: time::OffsetDateTime::UNIX_EPOCH,
         created_by: format!("user:orgs/{longest}/{longest}/{id} ({})", uid(1)),
@@ -309,6 +317,7 @@ fn rule(
             except: except.to_vec(),
             permissions: Vec::new(),
             sets: vec![PermissionSet::Changes],
+            condition: None,
         },
         create_time: time::OffsetDateTime::UNIX_EPOCH,
         created_by: "laptop".to_owned(),

@@ -1,5 +1,5 @@
 //! The tag keys of an organization and their values (#559): their routes and their writes. Those that
-//! attach one are in [`crate::tag_bindings`]. No rule reads one yet.
+//! attach one are in [`crate::tag_bindings`]. Conditions read them ([`crate::conditions`]).
 //!
 //! In the keyspace `iam`, `orgs/<org>/tag-keys/<name>` ([`StoredTagKey`]): a key with its values, in
 //! one record. They are the organization's administrator's: each permission is asked on the
@@ -283,7 +283,7 @@ async fn create_in(
             value: value.clone(),
         };
         let log = |done: &_| log_change(by, KIND, &named.path(), new.uid, "made", done);
-        if let Some(revision) = write_on(authorized, &on.of, at, was, put, log).await? {
+        if let Some(revision) = write_on(authorized, &on.of, at, was, vec![put], log).await? {
             let made = Versioned { value, revision };
             return Ok(Show(shown(st, named.key, &made)));
         }
@@ -393,7 +393,7 @@ async fn change(
                 None => Operation::Delete { key },
             };
             let log = |done: &_| log_change(&by, KIND, &named.path(), uid, &change, done);
-            if let Some(revision) = write_on(&within.by, &on.of, at, was, write, log).await? {
+            if let Some(revision) = write_on(&within.by, &on.of, at, was, vec![write], log).await? {
                 return Ok(value.map(|value| Versioned { value, revision }));
             }
         }

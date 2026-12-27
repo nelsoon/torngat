@@ -136,6 +136,7 @@ NetworkSpecSample
 NetworkStatusView
 NetworkView
 NetworkViewList
+NewCondition
 NewRoleBindingSpec
 NotApplied
 Operation

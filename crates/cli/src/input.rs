@@ -602,6 +602,8 @@ mod tests {
         "description",
         "display-name",
         "source",
+        "condition",
+        "condition-title",
         "title",
         "uplink",
         "reason",

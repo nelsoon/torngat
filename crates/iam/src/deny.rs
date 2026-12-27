@@ -51,7 +51,8 @@ pub struct DenyRuleRecord {
     pub node: Node,
     /// The uid of the object that had the node's name.
     pub node_uid: Uuid,
-    /// Each principal with the uid of its provider's record, or of the account.
+    /// Each principal with the uid of its provider's record, or of the account; never with a condition,
+    /// which is beside it.
     pub spec: NewDenyRuleSpec,
     #[serde(with = "time::serde::rfc3339")]
     pub create_time: OffsetDateTime,
@@ -98,7 +99,9 @@ impl DenyRuleRecord {
         if self.uid.is_nil() || self.node_uid.is_nil() || !principals.all(named) {
             return Err(DenyRuleDamage::Uid);
         }
-        if (self.condition.as_ref()).is_some_and(|c| c.stored_len().is_none()) {
+        // One as a request has it, without the uids of its tags, is in no record.
+        let is_unfit = (self.condition.as_ref()).is_some_and(|c| c.stored_len().is_none());
+        if is_unfit || self.spec.condition.is_some() {
             return Err(DenyRuleDamage::Condition);
         }
         let mut denied = BTreeSet::new();

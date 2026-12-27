@@ -1,5 +1,5 @@
 //! The tags attached to an organization and to its projects (#559): their routes and their writes.
-//! No rule reads one yet.
+//! Conditions read them ([`crate::conditions`]).
 //!
 //! A node's tags are one record in the keyspace `iam` ([`tags_at`]). Whoever attaches or takes off
 //! one is asked for it on the organization, for a project's tags too: its own administrator could
@@ -295,7 +295,7 @@ async fn change(
             };
             let object = format!("{}/tagBindings", path(&of));
             let log = |done: &_| log_change(&by, "tags", &object, uid, &made.change, done);
-            let done = write_on(&within.by, &on.of, at, more, write, log).await?;
+            let done = write_on(&within.by, &on.of, at, more, vec![write], log).await?;
             if done.is_some() {
                 return Ok(made.attached);
             }

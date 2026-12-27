@@ -125,6 +125,17 @@ What else changes:
   disable a provider.
 - Update every controller before you tell people: one of an earlier release refuses a sign-in with `401`.
 
+## Roles and deny rules can have a condition
+
+- A role, and a deny rule, can be made with a [condition](../user/access.md#conditions-when-a-role-or-a-deny-rule-counts): a formula on
+  the project's tags and on the time. None is made by itself, and what is stored counts as before.
+- **Update every `torngat` client before customers use conditions.** One of an earlier release shows a deny rule with a condition as one
+  that always refuses, and does not warn when the only `admin` left has a condition.
+- **Update every controller before.** One of an earlier release refuses a request that has a condition with `400`.
+- They need the formula program for conditions, `torngat-formulas-conditions.service`. While it is away none is made (`503`), and who one could let
+  in or hold back is answered `503`. All others go on.
+- The operators' API takes no condition: `400`.
+
 ## An organization gets its first administrator in one step
 
 - `torngat org setup` (`POST /v1/platform/organizations/{org}:setup`) records the first identity provider of an empty

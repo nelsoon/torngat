@@ -1633,6 +1633,10 @@
         "additionalProperties": false,
         "description": "What a request asks of a deny rule.",
         "properties": {
+          "condition": {
+            "$ref": "#/components/schemas/NewCondition",
+            "description": "The rule refuses unless this is false; left out when it always refuses."
+          },
           "except": {
             "description": "Those of them that it lets through.",
             "items": {
@@ -4114,10 +4118,32 @@
         ],
         "type": "object"
       },
+      "NewCondition": {
+        "additionalProperties": false,
+        "description": "When a role binding is to give its role, or a deny rule to refuse.",
+        "properties": {
+          "formula": {
+            "description": "A formula in CEL that is true or false, of at most 1,024 bytes, kept as it is sent. It reads `resource.tags`, the tags of the organization or the project asked about, and `request.time`. Each tag key and value that it names must be one of the organization's.",
+            "type": "string"
+          },
+          "title": {
+            "description": "A name for people, which decides nothing: at most 64 bytes. It can be left out.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "formula"
+        ],
+        "type": "object"
+      },
       "NewRoleBindingSpec": {
         "additionalProperties": false,
         "description": "The role that a role binding is to give, and to whom.",
         "properties": {
+          "condition": {
+            "$ref": "#/components/schemas/NewCondition",
+            "description": "The binding gives its role only while this is true; left out when it always gives it."
+          },
           "principal": {
             "$ref": "#/components/schemas/PrincipalInput"
           },

@@ -132,7 +132,7 @@ async fn checked(
 }
 
 /// `why`, and where in the formula.
-fn at_character(why: &str, at: Option<u32>) -> String {
+pub(crate) fn at_character(why: &str, at: Option<u32>) -> String {
     match at {
         Some(at) => format!("{why}, at character {}", at + 1),
         None => why.to_owned(),

@@ -144,6 +144,7 @@ impl Rule {
                     .then_some(PermissionSet::Changes)
                     .into_iter()
                     .collect(),
+                condition: None,
             },
             create_time: time::OffsetDateTime::UNIX_EPOCH,
             created_by: "laptop".to_owned(),

@@ -185,7 +185,7 @@ async fn write(
     change: Operation,
     log: impl FnOnce(&Result<u64, StoreError>),
 ) -> Result<Option<u64>, ApiError> {
-    write_on(by, &on.of, at, vec![was], change, log).await
+    write_on(by, &on.of, at, vec![was], vec![change], log).await
 }
 
 pub(crate) fn as_read(key: Key, revision: u64) -> Condition {
