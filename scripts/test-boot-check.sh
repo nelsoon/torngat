@@ -129,11 +129,12 @@ waits() { (CLOCK=0; healthy_for_30s); echo $?; }
 healthy_at() { (CLOCK=0; healthy_for_30s && echo "$CLOCK"); }
 
 mkdir -p "$T/run/torngat" "$T/var/lib/torngat" "$T/usr/lib/extension-release.d"
-# The formula program's socket, as a run of it that got to serve left it.
-socket=$T/run/torngat-formulas/s
-served() { python3 -I -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$socket"; }
-mkdir "$T/run/torngat-formulas"
+# The formula program's socket, as a run of it that got to serve left it, and that of its unit for conditions.
+socket=$T/run/torngat-formulas/s conditions_socket=$T/run/torngat-formulas-conditions/s
+served() { python3 -I -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "${1:-$socket}"; }
+mkdir "$T/run/torngat-formulas" "$T/run/torngat-formulas-conditions"
 served
+served "$conditions_socket"
 touch "$T/usr/lib/extension-release.d/extension-release.torngat-platform"
 # The node's hardening as a hardened kernel shows it (#144 step 1).
 mkdir -p "$T/proc/sys/kernel/yama" "$T/sys/kernel/security"
@@ -354,6 +355,13 @@ FORMULAS=seldom CONDITIONS=last
 report 35 "$(healthy_at)" "member, each of the two between two runs at another look: waits for the last look alone"
 FORMULAS=active CONDITIONS=ended
 report 3 "$(waits)" "member, the unit for conditions active at the first sample only: never healthy"
+rm "$conditions_socket"
+for CONDITIONS in active restarting; do
+  report "torngat-formulas-conditions to be active" "$(waiting_for)" "member, the unit for conditions $CONDITIONS without its socket, the first unit's there: not healthy"
+  report 3 "$(waits)" "member, the unit for conditions $CONDITIONS at the two looks, never a socket: never healthy"
+done
+served "$conditions_socket"
+report 0 "$(waits)" "member, the unit for conditions restarting, its socket made: healthy"
 CONDITIONS=seldom CTL=again
 report 55 "$(healthy_at)" "member, controller program restarted while the unit for conditions was not active: 30 s anew"
 CTL=active CONDITIONS=missing

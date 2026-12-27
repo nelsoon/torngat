@@ -73,12 +73,14 @@ waiting_for() {
     # the services both wait for them, active), started again without a limit too. The last is
     # asked for only where the platform extension has it: this image is installed first, and
     # torngatd of the extension before it goes on without that program. The formula program (#561) and
-    # its second unit, for conditions (#559), likewise, as an extension can be without them.
+    # its second unit, for conditions (#559), likewise, as an extension can be without them. Each is active
+    # as soon as it was started, also one that fails at each start: so its socket, in the directory of its
+    # name, is asked for too, which it makes once it is ready to serve.
     if grep -q '^  "member": {' /var/lib/torngat/node.json 2>/dev/null; then
       for u in torngat-controller torngat-controller-serve torngat-controller-schedule torngat-controller-tenant torngat-formulas torngat-formulas-conditions; do
         [[ $u != @(torngat-controller-tenant|torngat-formulas*) ]] ||
           [ "$(systemctl show -P LoadState "$u.service")" != not-found ] || continue
-        systemctl -q is-active "$u.service" && { [ "$u" != torngat-formulas ] || [ -S /run/torngat-formulas/s ]; } ||
+        systemctl -q is-active "$u.service" && { [[ $u != torngat-formulas* ]] || [ -S "/run/torngat${u#torngat}/s" ]; } ||
           { echo "$u to be active"; return; }
       done
     else
