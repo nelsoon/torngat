@@ -65,6 +65,7 @@ pub mod revision;
 mod role_bindings;
 mod roles;
 pub mod routes;
+mod sending;
 mod service_accounts;
 mod shape;
 mod storage;
@@ -77,9 +78,7 @@ pub mod tokens;
 pub mod web;
 
 use std::net::{IpAddr, SocketAddr};
-use std::pin::Pin;
 use std::sync::Arc;
-use std::task::{Context, Poll};
 use std::time::Duration;
 
 use axum::Router;
@@ -87,7 +86,6 @@ use axum::extract::DefaultBodyLimit;
 use axum::middleware;
 use futures_util::{Stream, StreamExt};
 use hyper_util::rt::{TokioIo, TokioTimer};
-use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use torngat_iam::{Evaluator, Roles};
@@ -502,6 +500,8 @@ struct Connections {
     open: Arc<Semaphore>,
     listener: Listener,
     limit: Option<auth::RefusalLimit>,
+    /// How long a client may take nothing of an answer.
+    unread_at_most: Duration,
     stopping: tokio::sync::watch::Sender<Stopping>,
 }
 
@@ -532,6 +532,7 @@ impl Connections {
             open: Arc::new(Semaphore::new(max)),
             listener,
             limit: listener.is_limited().then(auth::RefusalLimit::default),
+            unread_at_most: sending::UNREAD_AT_MOST,
             stopping: tokio::sync::watch::Sender::new(Stopping::No),
         }
     }
@@ -541,7 +542,7 @@ impl Connections {
     /// where they are counted, for [`auth`].
     fn serve<IO>(&self, io: IO, peer: SocketAddr, key: ClientKey)
     where
-        IO: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        IO: sending::Wire,
     {
         let Ok(permit) = self.open.clone().try_acquire_owned() else {
             tracing::debug!(%peer, "too many API connections: connection dropped");
@@ -552,6 +553,16 @@ impl Connections {
             source: auth::Source::of(peer.ip()),
         });
         let (listener, from) = (self.listener, auth::Peer::of(peer.ip()));
+        let answers = sending::Answers::default();
+        // The permit goes with the connection's IO, so it is held as long as the connection is
+        // open, also once it is upgraded (a WebSocket console takes the IO with it).
+        let io = match sending::OnWire::new(io, answers.clone(), self.unread_at_most, permit) {
+            Ok(io) => io,
+            Err(e) => {
+                tracing::debug!(%peer, error = %e, "API connection dropped");
+                return;
+            }
+        };
         // Told at each request: one is enough for the stop below.
         let asked = Arc::new(tokio::sync::Notify::new());
         let asks = asked.clone();
@@ -564,15 +575,10 @@ impl Connections {
                 req.extensions_mut().insert(key);
                 req.extensions_mut().insert(listener);
                 req.extensions_mut().insert(from);
+                req.extensions_mut().insert(answers.clone());
                 req
             },
         );
-        // The permit goes with the connection's IO, so it is held as long as the connection is
-        // open, also once it is upgraded (a WebSocket console takes the IO with it).
-        let io = Counted {
-            io,
-            _permit: permit,
-        };
         let mut stopping = self.stopping.subscribe();
         tokio::spawn(async move {
             let mut http = hyper::server::conn::http1::Builder::new();
@@ -634,52 +640,6 @@ impl Connections {
 async fn reached(stopping: &mut tokio::sync::watch::Receiver<Stopping>, step: Stopping) {
     if stopping.wait_for(|s| *s >= step).await.is_err() {
         std::future::pending::<()>().await;
-    }
-}
-
-/// A connection's IO and its place among the open connections, released when the IO is dropped.
-struct Counted<IO> {
-    io: IO,
-    _permit: tokio::sync::OwnedSemaphorePermit,
-}
-
-impl<IO: AsyncRead + Unpin> AsyncRead for Counted<IO> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.io).poll_read(cx, buf)
-    }
-}
-
-impl<IO: AsyncWrite + Unpin> AsyncWrite for Counted<IO> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write(cx, buf)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.io).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
-        Pin::new(&mut self.io).poll_shutdown(cx)
-    }
-
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        bufs: &[std::io::IoSlice<'_>],
-    ) -> Poll<std::io::Result<usize>> {
-        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.io.is_write_vectored()
     }
 }
 
