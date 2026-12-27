@@ -31,7 +31,6 @@ use torngat_iam::{Person, PersonOwner, Principal, Subject};
 use torngat_oidc::{
     Algorithm, KeySet, KeySource, ProviderKeys, Record, Refusal, Signed, Unverified,
 };
-use torngat_pki::SessionToken;
 use torngat_seam::Seam;
 use torngat_store::{ReadSet, SetRead};
 use uuid::Uuid;
@@ -43,7 +42,8 @@ use crate::auth::Authorized;
 use crate::auth::bounds::{PROVIDER_READS_EACH, READS_EACH, ReadPlace, ReadPlaces};
 use crate::auth::emergency;
 use crate::auth::exchange::Exchanges;
-use crate::auth::{Check, Peer, RefusalLimit, Source, account, session};
+use crate::auth::session::SentToken;
+use crate::auth::{Peer, Source, account, session};
 use crate::handlers::{last_segment, now};
 use crate::identity_providers::whole_record;
 use crate::load::{LOAD_WITHIN, Stamp, given_on};
@@ -70,8 +70,8 @@ impl fmt::Debug for Token {
 
 impl Token {
     /// It as a session of Torngat's own; `None`: it is none.
-    pub(crate) fn session(&self) -> Option<SessionToken> {
-        SessionToken::parse(std::str::from_utf8(&self.0).ok()?).ok()
+    pub(crate) fn session(&self) -> Option<SentToken> {
+        SentToken::parse(std::str::from_utf8(&self.0).ok()?)
     }
 }
 
@@ -611,16 +611,20 @@ pub(crate) async fn whoami(
     Extension(authorized): Extension<Authorized>,
     from: Option<Extension<Peer>>,
 ) -> Result<Show<WhoAmI>, ApiError> {
-    authorized.there()?;
-    let mut is = who(authorized.principal().clone());
+    let (Scope::Organization { org } | Scope::Project { org, .. }) = authorized.there()? else {
+        return Err(ApiError::Internal(
+            "nobody is asked who they are there".into(),
+        ));
+    };
+    let mut is = who(authorized.principal().clone(), org);
     if let WhoAmI::ServiceAccount { source, .. } = &mut is {
         *source = from.map(|Extension(Peer(address))| address);
     }
     Ok(Show(is))
 }
 
-/// What a caller is told of itself.
-pub(crate) fn who(by: Principal) -> WhoAmI {
+/// What a caller is told of itself, at the organization `at`.
+pub(crate) fn who(by: Principal, at: &Name) -> WhoAmI {
     match by {
         Principal::AdminKey { name, .. } => WhoAmI::AdminKey { name },
         Principal::ServiceAccount { account, .. } => WhoAmI::ServiceAccount {
@@ -629,6 +633,7 @@ pub(crate) fn who(by: Principal) -> WhoAmI {
             source: None,
         },
         Principal::User(person) => WhoAmI::User {
+            guest: matches!(&person.owner, PersonOwner::Organization { name, .. } if name != at),
             organization: match person.owner {
                 PersonOwner::Platform => None,
                 PersonOwner::Organization { name, .. } => Some(name),

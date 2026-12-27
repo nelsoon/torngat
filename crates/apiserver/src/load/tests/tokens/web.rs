@@ -116,7 +116,7 @@ impl SignedIn {
     }
 
     /// The cookie of a new session of `subject`.
-    async fn cookie(&self, subject: &str) -> String {
+    pub(super) async fn cookie(&self, subject: &str) -> String {
         self.web_made(subject).await.1
     }
 

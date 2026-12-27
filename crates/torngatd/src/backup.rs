@@ -247,16 +247,18 @@ pub(crate) enum OfSessions {
 /// Whether `key` is that of a session, or of a count of them, of an organization or of the platform
 /// (`torngat_iam::session_path` and those beside it).
 ///
-/// The one of an organization's emergency account (#557) is apart from the others, and not counted.
+/// The one of an organization's emergency account (#557) is apart from the others, and not counted. Those of
+/// another organization's people (#559, `torngat_iam::visit_path`) have a count for each of these.
 pub(crate) fn of_sessions(key: &Key) -> Option<OfSessions> {
     let segs: Vec<&str> = key.as_str().split('/').collect();
     match segs[..] {
         ["iam", "orgs", _, "sessions", ..]
+        | ["iam", "orgs", _, "visits", _, "sessions", ..]
         | ["iam", "platform", "sessions", ..]
         | ["iam", "orgs", _, "local", "emergency", "session"] => Some(OfSessions::Session),
-        ["iam", "orgs", _, "sessioncount"] | ["iam", "platform", "sessioncount"] => {
-            Some(OfSessions::Count)
-        }
+        ["iam", "orgs", _, "sessioncount"]
+        | ["iam", "orgs", _, "visits", _, "count"]
+        | ["iam", "platform", "sessioncount"] => Some(OfSessions::Count),
         _ => None,
     }
 }
@@ -1323,6 +1325,13 @@ mod tests {
             (vec!["orgs", "acme", "sessioncount"], false),
             ([&["platform"][..], &session].concat(), false),
             (vec!["platform", "sessioncount"], false),
+            (
+                [&["orgs", "acme", "visits", "beta"][..], &session].concat(),
+                false,
+            ),
+            (vec!["orgs", "acme", "visits", "beta", "count"], false),
+            (vec!["orgs", "acme", "outside", "visits"], true),
+            ([&["orgs", "visits"][..], &binding].concat(), true),
             ([&["orgs", "acme"][..], &binding].concat(), true),
             ([&["orgs", "sessions"][..], &binding].concat(), true),
             (

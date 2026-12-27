@@ -34,8 +34,8 @@ use torngat_api::iam::{AccountOwner, RoleName, RoleOwner};
 use torngat_api::tenancy::State as Life;
 use torngat_api::{Name, Scope};
 use torngat_iam::{
-    By, CatalogueError, Evaluator, Facts, Frozen, Give, Gives, Outcome, Permission, Principal,
-    StoredRoles, Undecided, UnderFreeze, Who,
+    By, CatalogueError, Evaluator, Facts, Give, Gives, Outcome, Permission, Principal, StoredRoles,
+    Undecided, UnderFreeze, Who,
 };
 use torngat_members::leader::{Follow, Leading};
 use torngat_pki::admin::AdminFingerprint;
@@ -46,8 +46,8 @@ use crate::admin_keys::admin_keys_key;
 use crate::conditions::{Question, judge};
 use crate::error::WouldDo;
 use crate::handlers::{name, project_scope};
-use crate::load::{AskedFor, Loaded, Loads, NodeRead, Stamp};
-use crate::places::Held;
+use crate::load::visitor::{CheckedBy, Visitor};
+use crate::load::{Loaded, Loads, NodeRead, Stamp};
 use crate::role_bindings::role_as;
 use crate::routes::{self, Access, Place, ScopeFrom, Side};
 use crate::sending::Answers;
@@ -62,10 +62,12 @@ pub(crate) mod emergency;
 pub mod exchange;
 pub(crate) mod proof;
 pub(crate) mod session;
+pub(crate) mod visit;
 
 use bounds::{UnknownKey, UnknownKeys};
 use exchange::Exchange;
 use proof::{Again, Proof};
+use visit::Visit;
 
 /// Refused requests a source may have in one [`REFUSAL_WINDOW`]; past it, it gets `429`.
 pub const MAX_REFUSALS: u32 = 10;
@@ -527,7 +529,7 @@ async fn known(
             // vanished, must not keep the place.
             let in_all = match admitted.route {
                 Some(r) if r.group == routes::Group::Upload => None,
-                Some(r) if r.access == Access::Exchange => Some(body_time::SIGN_IN_BODY_TIME),
+                Some(r) if makes_a_session(r) => Some(body_time::SIGN_IN_BODY_TIME),
                 _ => Some(body_time::BODY_TIME),
             };
             let (head, body) = req.into_parts();
@@ -561,13 +563,29 @@ fn is_console(route: &routes::Route) -> bool {
     route.path.ends_with("/console")
 }
 
+/// Whether `route` takes a body from somebody who may have no role at all: that of a sign-in, or of a
+/// visit.
+fn makes_a_session(route: &routes::Route) -> bool {
+    route.access == Access::Exchange || is_visit(route)
+}
+
+fn is_visit(route: &routes::Route) -> bool {
+    route.access == Access::Session && route.verb == routes::Verb::Post
+}
+
+/// Whether a guest may call `route`, which asks no permission, as whoever belongs there may: about their
+/// own session, and who they are. Everything else that is for whoever belongs there is not for them.
+fn is_for_guests(route: &routes::Route) -> bool {
+    route.access == Access::Session || route.path == routes::WHOAMI
+}
+
 /// Says in the log, once for a request, that it goes to its handler, and by whom: an administrator
 /// key's name, a service account with its uid and its key's name, or a person with the id of their
 /// session. Not that it changed anything: the handler may still refuse it. The names are those the
 /// handler reads: in the path, and in that of what a create makes (never that name alone: S-R23), where
 /// the route has a parameter for it.
 async fn log_let_through(caller: &Caller, route: &routes::Route, req: &mut Request) {
-    let session = caller.session.as_ref().map(|open| &open.id);
+    let session = caller.session_id();
     let (account_uid, key) = account_of(&caller.principal);
     let path = path_for_the_log(route.path, req).await;
     let mut takes = route.query.iter();
@@ -754,6 +772,24 @@ impl Caller {
         match &self.principal {
             Principal::User(person) => Some(person.until),
             Principal::AdminKey { .. } | Principal::ServiceAccount { .. } => self.key_ends,
+        }
+    }
+
+    /// Of a person, the id of their session, for the log.
+    fn session_id(&self) -> Option<&str> {
+        self.session.as_ref().map(|open| open.id.id())
+    }
+
+    /// Of a guest, what their session rests on in their own organization.
+    fn visitor(&self) -> Option<&Arc<Visitor>> {
+        self.session.as_ref()?.visitor.as_ref()
+    }
+
+    /// What a decision about them looks at again.
+    fn checked_by(&self) -> CheckedBy<'_> {
+        CheckedBy {
+            record: self.checked.as_ref(),
+            visitor: self.visitor(),
         }
     }
 
@@ -998,9 +1034,8 @@ enum On {
     /// The same, by a method that a freeze does not refuse though it does refuse its permission
     /// ([`routes::Needs::past_a_freeze`]).
     PastAFreeze(Scope),
-    /// The same, by the stop of an identity provider of the organization: nor does another one's record
-    /// that cannot be read refuse it ([`routes::Needs::stops_a_provider`]).
-    Stop(Scope),
+    /// The same, on a route for whoever belongs there that is for guests too ([`is_for_guests`]).
+    WithGuests(Scope),
     /// A node that the operators' side serves, asked of the customers' (#553): answered as one that
     /// is not there, and nothing of it is read. An administrator's key alone is told where it is.
     Elsewhere(Scope),
@@ -1034,7 +1069,7 @@ impl On {
             Scope::Platform => false,
         };
         match self {
-            Self::Node(of) | Self::PastAFreeze(of) | Self::Stop(of) if elsewhere(&of) => {
+            Self::Node(of) | Self::PastAFreeze(of) | Self::WithGuests(of) if elsewhere(&of) => {
                 Self::Elsewhere(of)
             }
             on => on,
@@ -1045,7 +1080,7 @@ impl On {
         use torngat_iam::Scope as InPath;
         match self {
             Self::Operation(id) => InPath::Operation { id },
-            Self::Node(of) | Self::PastAFreeze(of) | Self::Stop(of) | Self::Elsewhere(of) => {
+            Self::Node(of) | Self::PastAFreeze(of) | Self::WithGuests(of) | Self::Elsewhere(of) => {
                 match of {
                     Scope::Platform => InPath::Platform,
                     Scope::Organization { org } => InPath::Organization { org: org.as_str() },
@@ -1100,12 +1135,11 @@ async fn needs_of(route: Option<&routes::Route>, req: &mut Request) -> Result<As
     };
     let (permission, scope) =
         asked.ok_or_else(|| ApiError::Internal(format!("{access:?}: no scope in its path")))?;
-    let on = match (On::new(scope)?, access) {
-        (On::Node(on), Access::Needs(needs)) if needs.stops_a_provider(&params) => On::Stop(on),
-        (On::Node(on), Access::Needs(needs)) if needs.passes_a_freeze(&params) => {
-            On::PastAFreeze(on)
-        }
-        (on, _) => on,
+    let past_a_freeze = matches!(access, Access::Needs(needs) if needs.passes_a_freeze(&params));
+    let on = match On::new(scope)? {
+        On::Node(on) if past_a_freeze => On::PastAFreeze(on),
+        On::Node(on) if route.is_some_and(is_for_guests) => On::WithGuests(on),
+        on => on,
     };
     Ok(match access {
         Access::Session => Asked::Session(on),
@@ -1178,8 +1212,14 @@ async fn permit(
                 ));
             }
             let on = on.asked_of(gate.only);
-            let caller = authorize(gate, caller, || again.check(), None, &on, None).await?;
-            let caller = caller.caller;
+            let decided = authorize(gate, caller, || again.check(), None, &on, None).await?;
+            let caller = decided.caller.clone();
+            if route.is_some_and(is_visit) {
+                let source = req.extensions().get::<Limited>().map(|l| l.source);
+                let visit = Visit::new(gate, again, on, decided, source)?;
+                req.extensions_mut().insert(visit);
+                return Ok((caller, None));
+            }
             let current = session::Current::of(&gate.state, &caller);
             let current = current.ok_or(ApiError::Unauthenticated)?;
             req.extensions_mut().insert(current);
@@ -1258,7 +1298,7 @@ async fn belongs(
         ApiError::NotOf(on.scope().to_string())
     };
     let node = match on {
-        On::Node(node) | On::PastAFreeze(node) | On::Stop(node) => node,
+        On::Node(node) | On::PastAFreeze(node) | On::WithGuests(node) => node,
         On::Elsewhere(_) if who == Who::Key => return Err(ApiError::OnOperatorsSide),
         On::Elsewhere(_) => return Err(refused()),
         On::Operation(_) => {
@@ -1272,15 +1312,20 @@ async fn belongs(
     let checked = caller.checked.as_ref();
     let read = state
         .loads
-        .read(&state.seam, &who, node, checked, false, None);
+        .read(&state.seam, &who, node, caller.checked_by(), false, None);
     let read = read.await?;
     if read.checked.is_some() && read.checked.as_ref() != checked {
         return Ok(None);
     }
     session::still_vouched(caller, &read)?;
-    match torngat_iam::belongs(&read.facts, &who, on.scope()) {
+    let is_let_in = match on {
+        On::WithGuests(_) if caller.visitor().is_some() => torngat_iam::is_guest,
+        _ => torngat_iam::belongs,
+    };
+    match is_let_in(&read.facts, &who, on.scope()) {
         Ok(true) => Ok(Some(Decided {
             caller: caller.clone(),
+            at_home: read.stamps_at_home(),
             nodes: read.nodes,
             asked_at: None,
         })),
@@ -1323,14 +1368,14 @@ async fn decide(
     }
     let checked = caller.checked.as_ref();
     let mut read = match on {
-        On::Node(of) | On::PastAFreeze(of) | On::Stop(of) => {
+        On::Node(on) | On::PastAFreeze(on) | On::WithGuests(on) => {
             let loads = &state.loads;
             let asked = AskedFor {
                 permission: Some(permission),
                 stops_a_provider: matches!(on, On::Stop(_)),
             };
             loads
-                .read(&state.seam, &who, of, checked, later, asked)
+                .read(&state.seam, &who, on, caller.checked_by(), later, asked)
                 .await?
         }
         On::Elsewhere(on) => Loads::absent(&who, on, permission)?,
@@ -1344,8 +1389,8 @@ async fn decide(
         return Ok(None);
     }
     session::still_vouched(caller, &read)?;
-    if let On::PastAFreeze(_) | On::Stop(_) = on {
-        read.facts.frozen = Frozen::No;
+    if let On::PastAFreeze(_) = on {
+        read.pass_freezes();
     }
     let scope = on.scope();
     let unchecked = |e: &dyn std::fmt::Display| {
@@ -1471,13 +1516,14 @@ async fn decide(
                     return Err(ApiError::AdminKeyOnly);
                 }
             }
-            let session = caller.session.as_ref().map(|open| &open.id);
+            let session = caller.session_id();
             let (account_uid, key) = account_of(&caller.principal);
             tracing::debug!(caller = %caller.principal.name(), account_uid, key, session,
                 %permission, ?scope,
                 by = allowed_by(by, facts), "allowed");
             Ok(Some(Decided {
                 caller: caller.clone(),
+                at_home: read.stamps_at_home(),
                 nodes: read.nodes,
                 asked_at: judged.asked_at,
             }))
@@ -1570,6 +1616,8 @@ struct Decided {
     caller: Caller,
     /// From the root down; none for the administrator's key on the platform.
     nodes: Vec<NodeRead>,
+    /// Of a guest, what else it rests on in their own organization: its state and their session there.
+    at_home: Option<[Stamp; 2]>,
     /// When it was decided, if a formula had a say in it ([`Judged::asked_at`]).
     asked_at: Option<tokio::time::Instant>,
 }

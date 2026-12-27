@@ -331,7 +331,8 @@ pub(crate) mod tests {
     /// limits (an instance's; their conditions are the third, #623, and the fourth and the fifth,
     /// #561), leaves two conditions and two writes of a transaction free, the seven at most of the
     /// proof of its request counted (`crate::auth::proof` adds them): room for a quota. A custom limit
-    /// that reads the project's tags goes by the organization's state key, which is one of the seven.
+    /// that reads the project's tags goes by the organization's state key, which is one of the seven. A
+    /// guest's proof has two more, of their own organization (#559): then none is left.
     #[test]
     fn the_largest_create_leaves_room_for_a_quota() {
         let key = |n: &str| Key::new("ops", [n]).unwrap();
@@ -349,6 +350,8 @@ pub(crate) mod tests {
         );
         assert_eq!((conditions.len(), writes.len()), (5, 3));
         assert!(conditions.len() + 7 + 2 <= MAX_CONDITIONS);
+        const OF_A_GUEST: usize = 2;
+        assert_eq!(conditions.len() + 7 + 2 + OF_A_GUEST, MAX_CONDITIONS);
         assert!(writes.len() + 2 <= MAX_OPERATIONS);
     }
 

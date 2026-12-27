@@ -1680,7 +1680,7 @@
         ]
       },
       "CreateSessionResponse": {
-        "description": "The answer to `POST /v1/orgs/{org}/sessions`. Only the token's hash is stored: it is shown this once.",
+        "description": "The answer to `POST /v1/orgs/{org}/sessions`, and to `POST /v1/orgs/{org}/visits`. Only the token's hash is stored: it is shown this once.",
         "properties": {
           "session": {
             "$ref": "#/components/schemas/SessionInfo"
@@ -1755,6 +1755,20 @@
         },
         "required": [
           "name"
+        ],
+        "type": "object"
+      },
+      "CreateVisitRequest": {
+        "additionalProperties": false,
+        "description": "Body of `POST /v1/orgs/{org}/visits`: a session for the caller at another organization, by their session at their own, which is the one in the path. Both must have agreed to it (`outsideOrganizations`), and then the session alone gives nothing there: a role does.",
+        "properties": {
+          "organization": {
+            "$ref": "#/components/schemas/Name",
+            "description": "The name of the other organization."
+          }
+        },
+        "required": [
+          "organization"
         ],
         "type": "object"
       },
@@ -10163,7 +10177,7 @@
         "type": "object"
       },
       "SessionInfo": {
-        "description": "A session as the API shows it. It never lasts longer than the token it was made from; one of the web interface lasts as long as its organization says (`web_session_seconds`), and at most a day from that token's issue.",
+        "description": "A session as the API shows it. It never lasts longer than the token it was made from; one of the web interface lasts as long as its organization says (`web_session_seconds`), and at most a day from that token's issue. A visit never lasts longer than the session that it was made with.",
         "properties": {
           "client": {
             "$ref": "#/components/schemas/Name"
@@ -11844,6 +11858,10 @@
                 "description": "Whether the provider names groups by a name that another group can have later, not by an id.",
                 "type": "boolean"
               },
+              "guest": {
+                "description": "Whether they are of another organization than the one that was asked: `organization` is theirs. Left out when they are not.",
+                "type": "boolean"
+              },
               "kind": {
                 "const": "user",
                 "type": "string"
@@ -11956,7 +11974,7 @@
         "type": "http"
       },
       "session": {
-        "description": "The session of a person who signed in, as its token was given when it was made. For the calls of the person's own organization alone. Only the customers' API takes one.",
+        "description": "The session of a person who signed in, as its token was given when it was made. For the calls of one organization alone: the person's own, or the other one that it was made for. Only the customers' API takes one.",
         "scheme": "bearer",
         "type": "http"
       }
@@ -23561,6 +23579,88 @@
           }
         ],
         "x-torngat-permission": "iam.tagKeys.delete",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/visits": {
+      "post": {
+        "description": "Asks no permission: about the session that the request is made with. An administrator's key has none.",
+        "operationId": "iam.visits.create",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateVisitRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CreateSessionResponse"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-access": "own-session",
         "x-torngat-scope": "organization"
       }
     },

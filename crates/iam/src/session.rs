@@ -4,6 +4,10 @@
 //!
 //! A record that is damaged, of another version, or states something that nothing enforces yet is
 //! nobody's session: it gives nothing, and stops no other.
+//!
+//! A visit (#559) is the session that a person of one organization has at another, made of their session
+//! at home: the same record, which names that session and has a place of its own. Neither is ever read
+//! as the other.
 
 use std::fmt;
 
@@ -49,6 +53,30 @@ pub fn session_count_path(org: &Name) -> (&'static str, [&str; 3]) {
 /// Where the platform's is.
 pub const PLATFORM_SESSION_COUNT_PATH: (&str, [&str; 2]) = ("iam", ["platform", "sessioncount"]);
 
+/// Where a visit is stored: the session at `at` of a person of the organization `home`. Apart from
+/// `at`'s own sessions, so that those of one organization can be counted, and found, by themselves:
+/// `iam/orgs/<at>/visits/<home>/sessions/<2 digits>/<62 digits>/<id>`.
+pub fn visit_path<'a>(
+    at: &'a Name,
+    home: &'a Name,
+    session: &'a SessionId,
+) -> (&'static str, [&'a str; 8]) {
+    let ((part, rest), id) = (session.holder().parts(), session.id());
+    let (at, home) = (at.as_str(), home.as_str());
+    (
+        "iam",
+        ["orgs", at, "visits", home, "sessions", part, rest, id],
+    )
+}
+
+/// Where the [`SessionCount`] of the visits at `at` of the people of `home` is stored.
+pub fn visit_count_path<'a>(at: &'a Name, home: &'a Name) -> (&'static str, [&'a str; 5]) {
+    (
+        "iam",
+        ["orgs", at.as_str(), "visits", home.as_str(), "count"],
+    )
+}
+
 /// A session that was made or read here, so one that holds together. Nothing changes one: its
 /// end is set when it is made.
 #[derive(Clone, PartialEq, Eq)]
@@ -78,11 +106,23 @@ struct Record {
     bound_key: Value,
     ceiling: Value,
     acting_for: Value,
+    /// Of a visit alone, and always there: the id of the session at home that it was made of. Its
+    /// holder is the visit's own.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    home_session: Option<String>,
 }
 
-/// The uid of a field that is there: `null` is not the same as left out.
-fn present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Uuid>, D::Error> {
-    Uuid::deserialize(d).map(Some)
+/// What a field that is there has: `null` is not the same as left out.
+fn present<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
 }
 
 /// Whose session it is. Another kind of caller is another `kind`.
@@ -134,6 +174,15 @@ enum ProviderOwner {
     },
 }
 
+impl ProviderOwner {
+    fn name(&self) -> Option<&Name> {
+        match self {
+            Self::Platform {} => None,
+            Self::Organization { org, .. } => Some(org),
+        }
+    }
+}
+
 /// Why a stored session or count cannot be used. For the log: it repeats nothing of what is stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum SessionDamage {
@@ -158,6 +207,8 @@ pub enum SessionDamage {
 pub enum NewSessionError {
     #[error("what the person signed in with has ended")]
     Ended,
+    #[error("no visit is made of this kind of session")]
+    NoVisitor,
     #[error("the session cannot be stored: {0}")]
     Damage(#[from] SessionDamage),
     #[error(transparent)]
@@ -240,6 +291,42 @@ impl StoredSession {
         Self::new(token, Owner::Organization(uid), principal, times, client)
     }
 
+    /// A visit: a session of this one's person at another organization, whose uid is `at`, and its token.
+    /// `id` is this session's own. It never outlasts this one, nor `lasts`. A visit makes none, nor
+    /// does the emergency account's session or an operator's.
+    pub fn visit(
+        &self,
+        id: &SessionId,
+        at: Uuid,
+        lasts: Option<Duration>,
+        now: OffsetDateTime,
+    ) -> Result<(SessionToken, Self), NewSessionError> {
+        let home = &self.0;
+        let is_visitor = matches!(&home.principal, SessionPrincipal::User(_))
+            && home.home_session.is_none()
+            && home.owner_uid.is_some_and(|uid| uid != at);
+        if !is_visitor {
+            return Err(NewSessionError::NoVisitor);
+        }
+        if self.ended(now) {
+            return Err(NewSessionError::Ended);
+        }
+        let end = lasts.map_or(home.expire_time, |lasts| {
+            now.saturating_add(lasts).min(home.expire_time)
+        });
+        let token = SessionToken::generate(id.holder().clone())?;
+        let record = Record {
+            secret_sha256: token.secret_sha256(),
+            owner_uid: Some(at),
+            create_time: now,
+            expire_time: end,
+            home_session: Some(id.id().to_owned()),
+            ..home.clone()
+        };
+        let visit = Self::checked(record, Owner::Organization(at), token.id())?;
+        Ok((token, visit))
+    }
+
     fn new(
         token: SessionToken,
         at: Owner,
@@ -261,15 +348,35 @@ impl StoredSession {
             bound_key: Value::Null,
             ceiling: "none".into(),
             acting_for: Value::Null,
+            home_session: None,
         };
         let session = Self::checked(record, at, token.id())?;
         Ok((token, session))
     }
 
     /// The session stored under `id` of `owner`: the organization there is now, by its uid, or the
-    /// platform.
+    /// platform. Never a visit.
     pub fn decode(owner: Owner, id: &SessionId, value: &[u8]) -> Result<Self, SessionDamage> {
-        Self::checked(read(value)?, owner, id)
+        let session = Self::checked(read(value)?, owner, id)?;
+        match session.0.home_session {
+            None => Ok(session),
+            Some(_) => Err(SessionDamage::AnotherOwner),
+        }
+    }
+
+    /// The visit stored under `id` at the organization there is now with the uid `at`, below the name
+    /// `home`: of a person of an organization of that name, and nothing else.
+    pub fn decode_visit(
+        at: Uuid,
+        home: &Name,
+        id: &SessionId,
+        value: &[u8],
+    ) -> Result<Self, SessionDamage> {
+        let visit = Self::checked(read(value)?, Owner::Organization(at), id)?;
+        match (visit.home(), &visit.0.principal) {
+            (Some(_), SessionPrincipal::User(user)) if user.owner.name() == Some(home) => Ok(visit),
+            _ => Err(SessionDamage::AnotherOwner),
+        }
     }
 
     /// As stored; `None` when that would be longer than a session is read.
@@ -303,9 +410,21 @@ impl StoredSession {
             },
             SessionPrincipal::Emergency(of) => Owner::Organization(of.uid),
         };
-        // A guest: a person of one organization with a session at another.
-        if owner != home {
-            return Err(SessionDamage::NotEnforced("principal's owner"));
+        // A person of one organization with a session at another: a visit, which says so.
+        match &record.home_session {
+            None if owner != home => {
+                return Err(SessionDamage::NotEnforced("principal's owner"));
+            }
+            None => {}
+            Some(session) => {
+                let is_visit = owner != home
+                    && ![owner, home].contains(&Owner::Platform)
+                    && matches!(record.principal, SessionPrincipal::User(_))
+                    && torngat_pki::unhex::<16>(session).is_some();
+                if !is_visit {
+                    return Err(SessionDamage::BadIdentity);
+                }
+            }
         }
         let is_one = match &record.principal {
             SessionPrincipal::User(user) => {
@@ -346,6 +465,16 @@ impl StoredSession {
             return Err(SessionDamage::BadTimes);
         }
         Ok(Self(record))
+    }
+
+    /// Of a visit, the session at home that it was made of: it holds only while that one does.
+    pub fn home(&self) -> Option<SessionId> {
+        let (SessionPrincipal::User(user), Some(id)) = (&self.0.principal, &self.0.home_session)
+        else {
+            return None;
+        };
+        let holder = Holder::person(user.provider_uid, &user.subject);
+        holder.session(id).ok()
     }
 
     /// What [`SessionToken::proves`] compares with.

@@ -46,6 +46,7 @@ CreateSessionResponse
 CreateTagBindingRequest
 CreateTagKeyRequest
 CreateTagValueRequest
+CreateVisitRequest
 CustomLimitView
 CustomLimitViewList
 Deleted

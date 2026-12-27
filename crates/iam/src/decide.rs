@@ -356,6 +356,18 @@ pub fn belongs(facts: &Facts, who: &Who, scope: Scope<'_>) -> Result<bool, Undec
     Ok(vouched_for && is_somebody(who, root, facts))
 }
 
+/// Whether `who` is a guest where `scope` is: a person of another organization whose people may come
+/// ([`Facts::outside`]), through a provider of theirs that is there and is not disabled. As
+/// [`belongs`], it says nothing of a role.
+pub fn is_guest(facts: &Facts, who: &Who, scope: Scope<'_>) -> Result<bool, Undecided> {
+    let root = root(facts, scope)?;
+    let Who::User(user) = who else {
+        return Ok(false);
+    };
+    let is_vouched_for = |o: &Outside| is_disabled(&o.providers, user.provider_uid) == Some(false);
+    Ok(is_somebody(who, root, facts) && guest_of(who, root, facts).any(is_vouched_for))
+}
+
 /// Whether someone may give a role to someone.
 #[must_use]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

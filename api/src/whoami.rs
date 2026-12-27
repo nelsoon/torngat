@@ -18,6 +18,10 @@ pub enum WhoAmI {
     AdminKey { name: Name },
     /// A person who signed in with an identity provider of an organization, or of the platform.
     User {
+        /// Whether they are of another organization than the one that was asked: `organization` is
+        /// theirs. Left out when they are not.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        guest: bool,
         /// `null` for a person of the platform. Never left out.
         ///
         /// An answer without it is refused, which `Option` alone would read as `null`.
@@ -62,6 +66,7 @@ mod tests {
     fn the_whoami_answer_known_answer() {
         let name = |s| Name::new(s).unwrap();
         let user = |groups| WhoAmI::User {
+            guest: false,
             organization: Some(name("acme")),
             provider: name("corp"),
             provider_uid: Uuid::from_u128(7),
@@ -107,6 +112,15 @@ mod tests {
         }
         let silent = known_user("null").replace(r#""groups":null,"#, "");
         assert!(serde_json::from_str::<WhoAmI>(&silent).is_err());
+
+        // Of somebody of another organization, and of nobody else, it says so.
+        let mut visitor = user(Groups::NotStated);
+        if let WhoAmI::User { guest, .. } = &mut visitor {
+            *guest = true;
+        }
+        let known = known_user("null").replacen(r#""user","#, r#""user","guest":true,"#, 1);
+        assert_eq!(serde_json::to_string(&visitor).unwrap(), known);
+        assert_eq!(serde_json::from_str::<WhoAmI>(&known).unwrap(), visitor);
     }
 
     /// An operator who signed in is of no organization, and the answer says so: one that does not
@@ -114,6 +128,7 @@ mod tests {
     #[test]
     fn a_platform_person_has_no_organization() {
         let answer = WhoAmI::User {
+            guest: false,
             organization: None,
             provider: Name::new("staff").unwrap(),
             provider_uid: Uuid::from_u128(7),

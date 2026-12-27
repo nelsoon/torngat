@@ -828,7 +828,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
      (`torngat_iam::belongs`: its own users through a provider that is not disabled, its
      service accounts, and the administrator's key; `GET /v1/orgs/{org}/whoami`, and its custom roles), or a person with a
      provider's token, for a session (`Exchange`: `POST /v1/orgs/{org}/sessions`), or a person about
-     the session they came with (`Session`: `GET` and `DELETE /v1/orgs/{org}/sessions/current`). A
+     the session they came with (`Session`: `GET` and `DELETE /v1/orgs/{org}/sessions/current`, `POST /v1/orgs/{org}/visits`). A
      person, or a service account, calls the routes of an organization and of what is in it, and no other, so not `GET /v1/roles`. The gate
      reads what the decision needs (`load.rs`, below) and the evaluator (`torngat_iam::Evaluator`) decides; only
      an allow goes on, a denial is `403`, a read or an evaluation that fails `503`. Where a role binding or a deny
@@ -864,9 +864,18 @@ Only the API writes a type's record; the controller's passes read it, whether it
   A **guest** is a person of one organization in another that lets them in, once both organizations' administrators agree
   (#559). `decide` is given those organizations as facts (`Facts::outside`: the uid, the providers, the freeze) and takes a
   person of one as somebody, for whom only a role binding counts that says their organization, with its uid, beside the
-  provider. The role gives them what it gives anybody; docs/SECURITY-NOTES.md says what else holds. Only the types, the
-  decision and the agreements are there: the gate gives no such organization yet, and the API refuses a role binding or a deny
-  rule that names another organization.
+  provider. The role gives them what it gives anybody; docs/SECURITY-NOTES.md says what else holds. The API still refuses a
+  role binding or a deny rule that names another organization, so a guest can come and may do nothing yet.
+
+  They come by a **visit**, a session at the other organization made of the one that they have at their own
+  (`POST /v1/orgs/{org}/visits`, `crates/apiserver/src/auth/visit.rs`), without the provider's token. It is stored by the code
+  of the exchange, in places of its own, `iam/orgs/<at>/visits/<home>/sessions/<2>/<62>/<id>` with `.../visits/<home>/count`
+  beside them, and names the session at home. Its token begins with `torngatv1.<home>.`, which tells the gate where to look.
+  A decision about a guest reads six keys more, in the same view (`load/visitor.rs`): their organization's state and freeze,
+  the session at home, their provider, and what each organization says of the other. Any of them that is not as it was ends the
+  visit. The first two of a write's conditions for it are the state and the session at home, as whoever changes the others
+  puts the state again. It is 14 of the 16 keys that one read can have, and with two for quotas the largest create has 16 of
+  16 conditions. When what one says of the other changes, the visits from before go (`visit::clear`, after the write).
 
   What each organization says of others (`crates/apiserver/src/outside.rs`, `/v1/orgs/{org}/outsideOrganizations`) is one record
   a side, `iam/orgs/<org>/outside/<other>` (`crates/iam/src/agreement.rs`), written by that organization alone: whether it lets
@@ -1467,6 +1476,8 @@ instance's link cleared (one transaction).
   and any port too, unlike `crates/fetch`, of which it uses the TLS setup and roots.
   `torngat login` (`login.rs`) makes a session: discovery, the browser, a listener on loopback for its
   answer, the code exchanged, the ID token checked by `torngat_oidc` and its nonce, the exchange for a session, the file.
+  `torngat visit` makes one at another organization of a session kept beside it, whose name its file holds (`home`): it is
+  renewed by another visit, after that session is renewed if it must be, and holds nothing of the provider's.
 - The platform's identity providers, those that operators will sign in through (`/v1/platform/identityProviders`,
   on the operators' side only; `crates/apiserver/src/platform/identity_providers.rs`): the same records, rules and code, for
   another `Owner`, at `iam/platform/providers/<name>`, `iam/gone/platform/providers/<name>` and

@@ -5,6 +5,9 @@
 //! - `id`: 16 random bytes (32 hex). With `holder`, the lookup key; not secret.
 //! - `secret`: 32 random bytes (64 hex). Only its SHA-256 is stored.
 //!
+//! A person's session at another organization than their own has a text of its own, which names their
+//! organization too ([`VisitToken`], #559).
+//!
 //! The secret's size, hash at rest and constant-time comparison are a join token's
 //! ([`crate::token`]). The customers' API makes and takes them (#558).
 
@@ -18,6 +21,8 @@ use crate::{PkiError, digest_eq, hex, hex_sha256, random, unhex};
 
 /// Another than the join and the renewal tokens', so that none is taken for another.
 pub const SESSION_PREFIX: &str = "torngatu1";
+/// Another again: a session at home is never taken for one at another organization, nor the reverse.
+pub const VISIT_PREFIX: &str = "torngatv1";
 
 /// Whose session it is: a label of the person, the same for all their sessions, and no secret.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +53,13 @@ impl Holder {
     pub fn parts(&self) -> (&str, &str) {
         self.0.split_at(2)
     }
+
+    /// Its session `id`.
+    pub fn session(self, id: &str) -> Result<SessionId, PkiError> {
+        unhex::<16>(id).ok_or(PkiError::BadSessionToken)?;
+        let id = id.to_owned();
+        Ok(SessionId { holder: self, id })
+    }
 }
 
 /// Which session: what its record is looked up with. Shown as `<holder>.<id>`.
@@ -59,13 +71,8 @@ pub struct SessionId {
 
 impl SessionId {
     pub fn parse(holder: &str, id: &str) -> Result<Self, PkiError> {
-        if unhex::<32>(holder).is_none() || unhex::<16>(id).is_none() {
-            return Err(PkiError::BadSessionToken);
-        }
-        Ok(Self {
-            holder: Holder(holder.to_owned()),
-            id: id.to_owned(),
-        })
+        unhex::<32>(holder).ok_or(PkiError::BadSessionToken)?;
+        Holder(holder.to_owned()).session(id)
     }
 
     pub fn holder(&self) -> &Holder {
@@ -116,15 +123,27 @@ impl SessionToken {
 
     /// The text its holder sends, erased when dropped.
     pub fn encode(&self) -> Zeroizing<String> {
-        let secret = Zeroizing::new(hex(self.secret.as_ref()));
+        let secret = self.secret_hex();
         dotted(&[SESSION_PREFIX, &self.id.holder.0, &self.id.id, &secret])
+    }
+
+    fn secret_hex(&self) -> Zeroizing<String> {
+        Zeroizing::new(hex(self.secret.as_ref()))
     }
 
     /// Parses the text form, exactly: no space around it.
     pub fn parse(s: &str) -> Result<Self, PkiError> {
         let mut it = s.split('.');
-        let (Some(SESSION_PREFIX), Some(holder), Some(id), Some(secret), None) =
-            (it.next(), it.next(), it.next(), it.next(), it.next())
+        if it.next() != Some(SESSION_PREFIX) {
+            return Err(PkiError::BadSessionToken);
+        }
+        Self::of_parts(it)
+    }
+
+    /// Of what follows the prefix: the holder, the id and the secret, and nothing more.
+    fn of_parts<'a>(mut it: impl Iterator<Item = &'a str>) -> Result<Self, PkiError> {
+        let (Some(holder), Some(id), Some(secret), None) =
+            (it.next(), it.next(), it.next(), it.next())
         else {
             return Err(PkiError::BadSessionToken);
         };
@@ -143,6 +162,40 @@ impl SessionToken {
     pub fn proves(&self, stored: Option<&str>) -> bool {
         const NONE: &str = "0000000000000000000000000000000000000000000000000000000000000000";
         digest_eq(stored.unwrap_or(NONE), &self.secret_sha256()) & stored.is_some()
+    }
+}
+
+/// The token of a visit: a session that a person of the organization `home` has at another one, which
+/// their session at home made. Text form: `torngatv1.<home>.<holder>.<id>.<secret>`, the last three as
+/// in a [`SessionToken`].
+///
+/// `home` is where the record is looked up, and proves nothing: the secret does.
+#[derive(Debug)]
+pub struct VisitToken {
+    pub home: torngat_api::Name,
+    pub session: SessionToken,
+}
+
+impl VisitToken {
+    /// The text its holder sends, erased when dropped.
+    pub fn encode(&self) -> Zeroizing<String> {
+        let (id, secret) = (&self.session.id, self.session.secret_hex());
+        let home = self.home.as_str();
+        dotted(&[VISIT_PREFIX, home, &id.holder.0, &id.id, &secret])
+    }
+
+    /// Parses the text form, exactly: no space around it.
+    pub fn parse(s: &str) -> Result<Self, PkiError> {
+        let rest = s
+            .strip_prefix(VISIT_PREFIX)
+            .and_then(|s| s.strip_prefix('.'));
+        let (home, session) = rest
+            .and_then(|rest| rest.split_once('.'))
+            .ok_or(PkiError::BadSessionToken)?;
+        Ok(Self {
+            home: torngat_api::Name::new(home).map_err(|_| PkiError::BadSessionToken)?,
+            session: SessionToken::of_parts(session.split('.'))?,
+        })
     }
 }
 
@@ -231,6 +284,54 @@ mod tests {
         }
         let cut = SessionToken::parse(&token.encode()[1..]).unwrap_err();
         assert_eq!(cut.to_string(), "malformed session token");
+    }
+
+    /// A format that clients hold: vectors are only ever added.
+    #[test]
+    fn the_visit_token_known_answer() {
+        let (id, secret) = ("05".repeat(16), "09".repeat(32));
+        let text = format!("torngatv1.acme.{HOLDER}.{id}.{secret}");
+        let token = VisitToken::parse(&text).unwrap();
+        assert_eq!(token.encode().as_str(), text);
+        assert_eq!(token.home.as_str(), "acme");
+        let own = SessionToken::parse(&format!("torngatu1.{HOLDER}.{id}.{secret}")).unwrap();
+        assert_eq!(token.session.id(), own.id());
+        assert!(token.session.proves(Some(&own.secret_sha256())));
+    }
+
+    /// Nor is it taken for a session at home, or a session at home for it.
+    #[test]
+    fn a_visit_token_is_taken_in_its_exact_form_alone() {
+        let home = torngat_api::Name::new("acme").unwrap();
+        let session = SessionToken::generate(ann()).unwrap();
+        let own = session.encode();
+        let s = VisitToken { home, session }.encode();
+        assert_eq!(VisitToken::parse(&s).unwrap().encode(), s);
+        assert!(SessionToken::parse(&s).is_err());
+        for bad in [
+            "",
+            "torngatv1",
+            "torngatv1.acme",
+            &own,
+            &own.replacen("torngatu1", "torngatv1", 1),
+            &s.replacen("torngatv1", "torngatu1", 1),
+            &s.replacen("torngatv1.", "torngatv1", 1),
+            &s.replacen("acme", "", 1),
+            &s.replacen("acme", "ac/me", 1),
+            &s.replacen("acme", "ac.me", 1),
+            &s.replacen("acme", "Acme", 1),
+            &s.replacen("acme", &"a".repeat(64), 1),
+            &format!("{}.x", s.as_str()),
+            &format!("{}\n", s.as_str()),
+            &format!(" {}", s.as_str()),
+            &s[..s.len() - 1],
+        ] {
+            assert!(VisitToken::parse(bad).is_err(), "{bad}");
+        }
+        let token = VisitToken::parse(&s).unwrap();
+        let shown = format!("{token:?} {token:#?}");
+        assert!(shown.contains("acme") && !shown.contains(&*token.session.secret_hex()));
+        assert!(!shown.contains(&token.session.secret_sha256()));
     }
 
     #[test]

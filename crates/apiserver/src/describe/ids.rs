@@ -222,7 +222,7 @@ pub(super) const SHARED: [(&str, &str); 74] = [
         "DELETE /v1/orgs/{org}/sessions/current",
         "iam.sessions.deleteCurrent",
     ),
-    ("GET /v1/orgs/{org}/signIn", "iam.signIn.listProviders"),
+    ("POST /v1/orgs/{org}/visits", "iam.visits.create"),
     (
         "POST /v1/orgs/{org}/emergency:challenge",
         "iam.emergency.challenge",

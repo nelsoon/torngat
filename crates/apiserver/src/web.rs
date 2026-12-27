@@ -22,14 +22,10 @@ use axum::response::{IntoResponse, Response};
 use torngat_accounts::Passkeys;
 use torngat_api::Name;
 use torngat_oidc::ProviderKeys;
-use torngat_pki::SessionToken;
 use zeroize::Zeroizing;
 
-use crate::{ApiError, Listener};
-
-/// A browser that was here comes back over TLS alone, for a year. The names beside this one are not
-/// spoken for.
-const TLS_ONLY: HeaderValue = HeaderValue::from_static("max-age=31536000");
+use crate::ApiError;
+use crate::auth::session::SentToken;
 
 /// How long a browser keeps the answer to its question whether it may send a request, in seconds.
 const PREFLIGHT_KEPT: HeaderValue = HeaderValue::from_static("600");
@@ -230,7 +226,7 @@ pub(crate) fn take_cookies(headers: &mut HeaderMap) -> Cookies {
 impl Cookies {
     /// The session of the cookie at `org`; `None`: there is no such cookie. `Some(None)`: it is no
     /// session, or its name is there twice, as when another host of the domain sent one more.
-    pub(crate) fn session_at(&self, org: &Name) -> Option<Option<SessionToken>> {
+    pub(crate) fn session_at(&self, org: &Name) -> Option<Option<SentToken>> {
         let name = cookie_name(org);
         let mut values = self
             .0
@@ -243,7 +239,7 @@ impl Cookies {
         let first = values.next()?;
         let alone = values.next().is_none();
         let text = std::str::from_utf8(first).ok().filter(|_| alone);
-        Some(text.and_then(|text| SessionToken::parse(text).ok()))
+        Some(text.and_then(|text| SentToken::parse(text)))
     }
 }
 

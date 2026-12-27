@@ -75,6 +75,7 @@ use outside::OutsideCmd;
 use placement::PlacementCmd;
 use provider::ProviderCmd;
 use service_account::ServiceAccountCmd;
+use session::VisitArgs;
 use settings::{
     BOOT_SETTING, BootCmd, LevelCmd, NewNodesCmd, NodeWritesCmd, StreamsCmd, cert_sha256,
     change_boot, change_signer, level, new_nodes, node_writes, print_boot, signer_sha256, streams,
@@ -294,6 +295,10 @@ enum Command {
         #[arg(long, value_parser = common::parse_name)]
         organization: Option<torngat_api::Name>,
     },
+    /// Go to another organization whose administrator and yours both allow it (`torngat outside`), and
+    /// keep the session there. It is made of your session at your own (--session, or the one there is),
+    /// renewed with it and over with it; what you may do there is what a role there gives
+    Visit(VisitArgs),
     /// Remove a session from this machine (--session, or the one there is). The identity provider
     /// is not told
     Logout,
@@ -704,6 +709,7 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
         }
         Command::Backup(BackupCmd::Save { file }) => backup::save(c, file).await,
         Command::Whoami { organization } => session::whoami(c, organization.as_ref()).await,
+        Command::Visit(a) => session::visit(c, a).await,
         Command::Version
         | Command::Login(_)
         | Command::Logout

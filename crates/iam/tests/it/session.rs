@@ -220,6 +220,109 @@ fn a_session_with_a_field_that_nothing_enforces_is_refused() {
     }
 }
 
+/// The visit of `ann` at `other`, as stored: a format, so what it has here never changes.
+const VISIT: &str = concat!(
+    r#"{"v":1,"secret_sha256":"8c0cc17a04942cc4f8e0fe0b302606d3108860c126428ba2ceeb5f9ed41c2b05","#,
+    r#""owner_uid":"00000000-0000-0000-0000-000000000002","principal":{"kind":"user","#,
+    r#""owner":{"kind":"organization","org":"acme","uid":"00000000-0000-0000-0000-000000000001"},"#,
+    r#""provider":"corp","provider_uid":"00000000-0000-0000-0000-000000000007","#,
+    r#""provider_generation":3,"token_iat":"2026-12-23T10:00:00Z","#,
+    r#""subject":"ann","groups":["dev"],"groups_are_names":true},"create_time":"2026-12-23T10:00:10Z","#,
+    r#""expire_time":"2026-12-23T11:00:00Z","#,
+    r#""client":"cli","bound_key":null,"ceiling":"none","acting_for":null,"#,
+    r#""home_session":"05050505050505050505050505050505"}"#
+);
+
+fn visit_at(at: u128, home: &str, value: &str) -> Result<StoredSession, SessionDamage> {
+    let home = Name::new(home).unwrap();
+    StoredSession::decode_visit(Uuid::from_u128(at), &home, &id(), value.as_bytes())
+}
+
+/// A visit is the person that the session at home is, at another organization, and names that session.
+#[test]
+fn the_visit_record_known_answer() {
+    let read = visit_at(2, "acme", VISIT).unwrap();
+    assert_eq!(read.encode().unwrap().unwrap(), VISIT.as_bytes());
+    assert_eq!(read.home(), Some(id()));
+
+    let home = decode(STORED).unwrap();
+    let make = |lasts, now| home.visit(&id(), Uuid::from_u128(2), lasts, now);
+    let (token, made) = make(None, at(10)).unwrap();
+    assert_eq!(token.id().holder(), id().holder());
+    assert_ne!(token.id(), &id());
+    let value = String::from_utf8(made.encode().unwrap().unwrap()).unwrap();
+    assert_eq!(value.replace(&token.secret_sha256(), SECRET_SHA256), VISIT);
+    assert!(made.person() == home.person() && home.home().is_none());
+    // It lasts what it is told to, and never longer than the one at home.
+    for (lasts, end) in [(900, 910), (3590, 3600), (86_400, 3600)] {
+        let (_, visit) = make(Some(Duration::seconds(lasts)), at(10)).unwrap();
+        assert_eq!(visit.expire_time(), at(end), "{lasts}");
+    }
+    let late = make(None, at(3600)).unwrap_err();
+    assert!(matches!(late, NewSessionError::Ended));
+}
+
+/// Nobody goes on from a visit to a third organization, nor visits their own; and neither an operator
+/// nor the emergency account visits.
+#[test]
+fn a_visit_is_made_of_a_person_s_session_at_home_alone() {
+    let visit = visit_at(2, "acme", VISIT).unwrap();
+    let home = decode(STORED).unwrap();
+    let operator = decode_at(Owner::Platform, &operator()).unwrap();
+    let (acme, web) = (Name::new("acme").unwrap(), Name::new("web").unwrap());
+    let [uid, account] = [1, 7].map(Uuid::from_u128);
+    let emergency =
+        StoredSession::make_emergency(&acme, uid, account, "0011223344556677", web, at(5));
+    let (token, emergency) = emergency.unwrap();
+    for (session, id, to) in [
+        (&visit, &id(), 3),
+        (&visit, &id(), 1),
+        (&home, &id(), 1),
+        (&operator, &id(), 2),
+        (&emergency, token.id(), 2),
+    ] {
+        let refused = session.visit(id, Uuid::from_u128(to), None, at(10));
+        assert!(matches!(refused, Err(NewSessionError::NoVisitor)), "{to}");
+    }
+}
+
+/// A visit is never read as a session at home, a session at home never as a visit, and a visit only at
+/// the organization it is at and below the name of the one its person comes from.
+#[test]
+fn a_visit_is_read_only_as_one_and_in_its_place() {
+    use SessionDamage::{AnotherOwner, BadIdentity, NotEnforced, Unreadable};
+    let other = Owner::Organization(Uuid::from_u128(2));
+    assert_eq!(decode_at(other, VISIT), Err(AnotherOwner));
+    assert_eq!(decode(VISIT), Err(AnotherOwner));
+    assert_eq!(visit_at(1, "acme", STORED), Err(AnotherOwner));
+    assert_eq!(visit_at(3, "acme", VISIT), Err(AnotherOwner));
+    assert_eq!(visit_at(2, "corp", VISIT), Err(AnotherOwner));
+
+    let with = |from: &str, to: &str| {
+        assert!(VISIT.contains(from), "{from}");
+        visit_at(2, "acme", &VISIT.replace(from, to)).err()
+    };
+    let home = r#","home_session":"05050505050505050505050505050505""#;
+    // Without the session at home nothing would say that it ended.
+    assert_eq!(with(home, ""), Some(NotEnforced("principal's owner")));
+    assert_eq!(with(home, r#","home_session":null"#), Some(Unreadable));
+    assert_eq!(with(home, r#","home_session":"05""#), Some(BadIdentity));
+    let nil = Uuid::nil().to_string();
+    assert_eq!(with(ACME, &nil), Some(BadIdentity));
+    // One that is at home and says it is a visit is neither.
+    let own = STORED.replace(
+        r#""acting_for":null"#,
+        &format!(r#""acting_for":null{home}"#),
+    );
+    assert_eq!(decode(&own), Err(BadIdentity));
+    assert_eq!(visit_at(1, "acme", &own), Err(BadIdentity));
+    let platform = format!(r#"{{"kind":"organization","org":"acme","uid":"{ACME}"}}"#);
+    let refused = with(&platform, r#"{"kind":"platform"}"#);
+    assert_eq!(refused, Some(BadIdentity));
+    let shown = format!("{:?}", visit_at(2, "acme", VISIT).unwrap());
+    assert!(!shown.contains("0505") && !shown.contains("ann"));
+}
+
 /// A session is nobody's at another organization, at one made again under the name, and across to
 /// the platform and back.
 #[test]

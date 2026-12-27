@@ -49,8 +49,8 @@ pub use custom::{
 pub use decide::{
     By, Facts, Frozen, Give, NodeFacts, Outcome, Outside, Owner, Provider, Undecided, User,
     WITHHELD_FROM_ACCOUNTS, Who, belongs, custom_roles_for, damaged, decide, decide_for_giving,
-    first_lacking, formulas_asked, is_last_administrator, may_give, may_give_role, standing,
-    unusable_rules,
+    first_lacking, formulas_asked, is_guest, is_last_administrator, may_give, may_give_role,
+    standing, unusable_rules,
 };
 pub use deny::{
     DenyRule, DenyRuleDamage, DenyRuleRecord, MAX_DENY_RULE_RECORD_LEN, StoredDenyRule,
@@ -68,7 +68,7 @@ pub use role::{Catalogue, CatalogueError, KEY_ONLY, Role};
 pub use session::{
     EMERGENCY_SESSION_LIFE, MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN, NewSessionError,
     PLATFORM_SESSION_COUNT_PATH, SessionCount, SessionDamage, SignIn, StoredSession,
-    platform_session_path, session_count_path, session_path,
+    platform_session_path, session_count_path, session_path, visit_count_path, visit_path,
 };
 pub use tag::{
     MAX_NODE_TAGS_RECORD_LEN, MAX_TAG_KEY_RECORD_LEN, StoredTagKey, StoredTagValue, TagDamage,

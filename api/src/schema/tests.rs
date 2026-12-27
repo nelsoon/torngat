@@ -109,7 +109,7 @@ described! {
     crate::emergency: ChallengePurpose, EmergencyChallenge, EmergencySignInRequest, NewEmergencyCode, EmergencyCode,
         BeginEmergencyEnrolment, EmergencyEnrolment, EnrolEmergencyPasskey,
         ConfirmEmergencyEnrolment, RemoveEmergencyPasskey, EmergencyAccount, EmergencyState, EmergencyPasskey;
-    crate::session: CreateSessionRequest, SessionInfo, CreateSessionResponse;
+    crate::session: CreateSessionRequest, CreateVisitRequest, SessionInfo, CreateSessionResponse;
     crate::settings: TpmSettings, LevelSettings, LevelHold, BootSettings, NodeStreams,
         StreamsFrom, NodeStreamsSettings, BudgetMode, NodeWritesSettings, NodeWritesChange,
         NewNodesSettings, ImageSettings;

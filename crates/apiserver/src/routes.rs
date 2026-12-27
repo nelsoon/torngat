@@ -875,6 +875,9 @@ impl Routes {
     }
 }
 
+/// Who the caller is.
+pub(crate) const WHOAMI: &str = "/v1/orgs/{org}/whoami";
+
 /// Every route of the API, or those of the side `only`, without the layers ([`crate::router`] adds
 /// them), and their table.
 pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
@@ -934,9 +937,9 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const ORGANIZATION: &str = "/v1/orgs/{org}";
     const PLATFORM_PROVIDERS: &str = "/v1/platform/identityProviders";
     const PLATFORM_PROVIDER: &str = "/v1/platform/identityProviders/{provider}";
-    const WHOAMI: &str = "/v1/orgs/{org}/whoami";
     const SESSIONS: &str = "/v1/orgs/{org}/sessions";
     const OWN_SESSION: &str = "/v1/orgs/{org}/sessions/current";
+    const VISITS: &str = "/v1/orgs/{org}/visits";
     const EMERGENCY_CHALLENGE: &str = "/v1/orgs/{org}/emergency:challenge";
     const EMERGENCY_SIGN_IN: &str = "/v1/orgs/{org}/emergency:signIn";
     const EMERGENCY_ACCOUNT: &str = "/v1/orgs/{org}/emergency";
@@ -1811,6 +1814,13 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         Reads,
         Access::Stranger,
         providers::list,
+    )
+    .add(
+        Post,
+        VISITS,
+        Writes,
+        Access::Session,
+        crate::auth::visit::create_visit,
     )
     .add(
         Post,
@@ -2700,7 +2710,8 @@ mod tests {
         );
         assert_eq!(exchange, [(Verb::Post, "/v1/orgs/{org}/sessions")]);
         let own = "/v1/orgs/{org}/sessions/current";
-        assert_eq!(session, [(Verb::Get, own), (Verb::Delete, own)]);
+        let visits = (Verb::Post, "/v1/orgs/{org}/visits");
+        assert_eq!(session, [(Verb::Get, own), (Verb::Delete, own), visits]);
         // The whole of what is asked by nobody known.
         let of_nobody_known = [
             // Where a page can send somebody to sign in.
@@ -2849,6 +2860,7 @@ mod tests {
 /v1/orgs/{org}/projects/{project}/volumes/{volume}
 /v1/orgs/{org}/sessions
 /v1/orgs/{org}/sessions/current
+/v1/orgs/{org}/visits
 /v1/orgs/{org}/whoami
 /v1/orgs/{org}/policy
 /v1/orgs/{org}/roleBindings
@@ -2976,8 +2988,8 @@ mod tests {
         ];
         // Of no permission, so no class says it: the gate looks for no freeze there, and each of them
         // passes. A change that comes here is decided as one of `KNOWN`: those that are here make a
-        // session, as a frozen customer's people still sign in and read, its emergency account too, and
-        // end one's own.
+        // session, as a frozen customer's people still sign in and read, its emergency account too, also
+        // at another organization that agreed, where they change nothing either, and end one's own.
         const NO_PERMISSION: [&str; 15] = [
             "GET /v1/version",
             "GET /v1/roles",
@@ -2986,7 +2998,7 @@ mod tests {
             "POST /v1/orgs/{org}/sessions",
             "GET /v1/orgs/{org}/sessions/current",
             "DELETE /v1/orgs/{org}/sessions/current",
-            "GET /v1/orgs/{org}/signIn",
+            "POST /v1/orgs/{org}/visits",
             "POST /v1/orgs/{org}/emergency:challenge",
             "POST /v1/orgs/{org}/emergency:signIn",
             // The use of a code of the operator. Its handler refuses a first one while the organization is
@@ -3722,7 +3734,7 @@ GET /v1/orgs/{org}/whoami signed-in
 POST /v1/orgs/{org}/sessions exchange
 GET /v1/orgs/{org}/sessions/current own-session
 DELETE /v1/orgs/{org}/sessions/current own-session
-GET /v1/orgs/{org}/signIn nobody-known
+POST /v1/orgs/{org}/visits own-session
 POST /v1/orgs/{org}/emergency:challenge nobody-known
 POST /v1/orgs/{org}/emergency:signIn nobody-known
 POST /v1/orgs/{org}/emergency:beginEnrolment nobody-known
@@ -4067,7 +4079,7 @@ GET /v1/orgs/{org}/whoami: who belongs
 POST /v1/orgs/{org}/sessions: a provider's token
 GET /v1/orgs/{org}/sessions/current: whose session it is
 DELETE /v1/orgs/{org}/sessions/current: whose session it is
-GET /v1/orgs/{org}/signIn: nobody known
+POST /v1/orgs/{org}/visits: whose session it is
 POST /v1/orgs/{org}/emergency:challenge: nobody known
 POST /v1/orgs/{org}/emergency:signIn: nobody known
 POST /v1/orgs/{org}/emergency:beginEnrolment: nobody known

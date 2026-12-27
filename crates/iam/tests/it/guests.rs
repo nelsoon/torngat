@@ -9,7 +9,7 @@ use torngat_api::identity::Groups;
 use torngat_api::tenancy::State;
 use torngat_iam::{
     Account, Answer, Catalogue, DenyRuleRecord, Format, Frozen, Give, Outcome, Owner, Permission,
-    Provider, StoredDenyRule, Undecided, User, Who, belongs, damaged, decide,
+    Provider, StoredDenyRule, Undecided, User, Who, belongs, damaged, decide, is_guest,
     is_last_administrator, may_give, standing,
 };
 
@@ -458,6 +458,42 @@ fn a_guest_does_not_belong() {
     assert_eq!(belongs(&facts, &guest(), scope(&web)), Ok(false));
     let own = Who::User(ann_of(1, CORP));
     assert_eq!(belongs(&facts, &own, scope(&web)), Ok(true));
+}
+
+/// Who is told who they are at `acme` as a guest: a person of an organization that it lets in, through a
+/// provider that is there and not disabled; not its own people, and nobody else.
+#[test]
+fn who_is_a_guest() {
+    let web = project("acme", "web");
+    let is_guest_at =
+        |w: &World, who: &Who, node: &Node| is_guest(&w.facts(node), who, scope(node));
+    let w = world();
+    let acme = [org("acme"), web.clone()];
+    for node in &acme {
+        assert_eq!(is_guest_at(&w, &guest(), node), Ok(true), "{node:?}");
+    }
+    let mut emergency = ann_of(2, THEIRS);
+    emergency.emergency = true;
+    for who in [
+        Who::User(ann_of(1, CORP)),
+        Who::User(ann_of(2, CORP)),
+        Who::User(ann_of(3, OTHER)),
+        Who::User(emergency),
+        Who::Key,
+    ] {
+        assert_eq!(is_guest_at(&w, &who, &web), Ok(false), "{who:?}");
+    }
+    let home = org("partner");
+    assert_eq!(is_guest_at(&w, &guest(), &home), Ok(false), "at their own");
+    for change in [
+        (|w| w.providers[1].1.disabled = true) as fn(&mut World),
+        |w| w.providers.retain(|p| p.1.uid != uid(THEIRS)),
+        |w| w.agreed.clear(),
+    ] {
+        let mut w = world();
+        change(&mut w);
+        assert_eq!(is_guest_at(&w, &guest(), &web), Ok(false));
+    }
 }
 
 /// A rule on `acme` about `principals` but `except`, on what changes something.

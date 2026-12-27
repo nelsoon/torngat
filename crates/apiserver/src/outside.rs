@@ -1,5 +1,5 @@
 //! What an organization says of others: whose people it lets in, and to whom it lets its own out
-//! (#559). Nobody comes in by it yet: no decision reads it.
+//! (#559). A decision about a guest reads it ([`agreed_since`]), and so does what makes a visit.
 //!
 //! In the keyspace `iam`, `orgs/<org>/outside/<other>` ([`StoredAgreement`]), one record on each side,
 //! each written by its own organization alone. Two agree when one lets in and the other lets out.
@@ -27,7 +27,7 @@ use torngat_iam::{Format, Principal, StoredAgreement};
 use torngat_store::{Condition, Key, MAX_SET_KEYS, Operation, Prefix, ReadSet, Versioned};
 
 use crate::answer::Show;
-use crate::auth::Authorized;
+use crate::auth::{Authorized, visit};
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, MAX_PAGE, body, in_own_task, last_segment, name, now,
@@ -74,6 +74,27 @@ impl Named {
 /// program may touch (`crates/torngatd/tests/store_sides.rs`).
 fn stored_at(org: &Name, other: &Name) -> Result<Key, ApiError> {
     store_key("iam", &["orgs", org.as_str(), "outside", other.as_str()])
+}
+
+/// Where what lets the people of `home` in at `at` is: what `at` says of `home`, and the reverse.
+pub(crate) fn both(at: &Name, home: &Name) -> Result<[Key; 2], ApiError> {
+    Ok([stored_at(at, home)?, stored_at(home, at)?])
+}
+
+/// Since when the people of `home` may come to `at`, by what is stored at the keys of [`both`]: the
+/// newer revision of the two records. `None`: they may not. A record that cannot be read, or is of
+/// another organization than its key's, lets nobody in or out.
+///
+/// A visit made before that is over, though they agree again: nothing else says that the agreement had
+/// ended in between.
+pub(crate) fn agreed_since(
+    (at, lets_in): (&Name, Option<&Versioned>),
+    (home, lets_out): (&Name, Option<&Versioned>),
+) -> Option<u64> {
+    let says = |of: &Name, v: &Versioned| StoredAgreement::decode(of.as_str(), &v.value).ok();
+    let (lets_in, lets_out) = (lets_in?, lets_out?);
+    let agreed = says(home, lets_in)?.lets_in && says(at, lets_out)?.lets_out;
+    agreed.then_some(lets_in.revision.max(lets_out.revision))
 }
 
 fn all_of(org: &Name) -> Result<Prefix, ApiError> {
@@ -315,9 +336,8 @@ async fn change(
             None => Operation::Delete { key },
         };
         let log = |done: &_| log_change(by, KIND, &named.path(), uid, &how, done);
-        if let Some(revision) =
-            write_on(&within.by, &on.of, at, vec![was], vec![write], log).await?
-        {
+        if let Some(revision) = write_on(&within.by, &on.of, at, vec![was], write, log).await? {
+            visit::clear(st, &named.org, &named.other, revision).await;
             return Ok(value.map(|value| Versioned { value, revision }));
         }
     }

@@ -26,6 +26,10 @@ const WHOAMI: &str = "/v1/orgs/acme/whoami";
 /// Where a provider's token is handed in for a session, and where a session is ended.
 const EXCHANGE: &str = "POST /v1/orgs/acme/sessions";
 const END: &str = "DELETE /v1/orgs/acme/sessions/current";
+/// Where that session is handed in for one at `partner`, and where that one is ended.
+const VISIT: &str = "POST /v1/orgs/acme/visits";
+const LEAVE: &str = "DELETE /v1/orgs/partner/sessions/current";
+const THERE: &str = "/v1/orgs/partner/projects";
 /// What the API answers to anything but `whoami`.
 const OBJECT: &str = r#"{"metadata": {"etag": "1"}, "spec": {}}"#;
 /// A command of two requests: it reads the object, then changes it on the etag read.
@@ -42,6 +46,8 @@ struct State {
     takes: HashMap<String, OffsetDateTime>,
     /// The sessions, by their token, and until when.
     sessions: HashMap<String, OffsetDateTime>,
+    /// The visits, by their token, with that of the session each was made of.
+    visits: HashMap<String, String>,
     /// What the API answers to the next sign-ins handed in, before it makes a session of one: a
     /// status, with a `Retry-After` or, for [`FULL`], a reason; 0 for no answer, and 201 for one that is cut.
     not_yet: VecDeque<(u16, Option<&'static str>)>,
@@ -197,6 +203,14 @@ impl Signed {
         serde_json::from_slice(&std::fs::read(self.path("acme.json")).unwrap()).unwrap()
     }
 
+    /// The session kept as `partner`.
+    fn visit_kept(&self) -> Value {
+        let file = self.path("partner.json");
+        let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap()
+    }
+
     /// Runs the binary with the session, no key file, and the provider's CA as the system's.
     async fn run(&self, args: &[&str]) -> Out {
         self.run_at(&self.api, args).await
@@ -232,11 +246,17 @@ fn session_token(n: usize) -> String {
     format!("torngatu1.{0:064x}.{0:032x}.{0:064x}", n)
 }
 
+/// The token of its visit `n`.
+fn visit_token(n: usize) -> String {
+    format!("torngatv1.acme.{0:064x}.{0:032x}.{0:064x}", n)
+}
+
 /// `o`, whose output holds no token: a JWT's header begins `eyJ`.
 fn checked_output(o: Out) -> Out {
     for text in [&o.stdout, &o.stderr] {
         assert!(!text.contains("eyJ") && !text.contains("secret"), "{text}");
         assert!(!text.contains("torngatu1"), "{text}");
+        assert!(!text.contains("torngatv1"), "{text}");
     }
     o
 }
@@ -262,7 +282,15 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
             s.takes.clear();
             s.sessions.clear();
         }
-        if asked == EXCHANGE
+        // A visit is of the other organization alone, and over when the session it was made of is.
+        if token.starts_with("torngatv1") {
+            let home = s.visits.get(&token);
+            let holds = home.is_some_and(|home| s.sessions.contains_key(home));
+            if !holds || !req.uri.path().starts_with("/v1/orgs/partner/") {
+                s.sessions.remove(&token);
+            }
+        }
+        if [EXCHANGE, VISIT].contains(&asked.as_str())
             && let Some((status, after)) = s.not_yet.pop_front()
         {
             let code = StatusCode::from_u16(status).unwrap_or_default();
@@ -294,11 +322,18 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
         };
         let at = |t: OffsetDateTime| t.format(&Rfc3339).unwrap();
         let who = json!({"kind": "user", "subject": "ada", "until": at(until)});
-        if asked == EXCHANGE {
+        if [EXCHANGE, VISIT].contains(&asked.as_str()) {
             let body: Value = serde_json::from_slice(body).unwrap();
-            assert_eq!(body, json!({"grant": "provider_token", "client": "cli"}));
             s.made += 1;
-            let made = session_token(s.made);
+            let made = if asked == VISIT {
+                assert_eq!(body, json!({"organization": "partner"}));
+                let made = visit_token(s.made);
+                s.visits.insert(made.clone(), token);
+                made
+            } else {
+                assert_eq!(body, json!({"grant": "provider_token", "client": "cli"}));
+                session_token(s.made)
+            };
             s.sessions.insert(made.clone(), until);
             let left = (until - ahead(0)).whole_seconds().max(0);
             let session = json!({"id": "1", "client": "cli", "create_time": at(ahead(0)),
@@ -306,7 +341,7 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
             let made = json!({"token": made, "session": session, "who": who});
             return (StatusCode::CREATED, axum::Json(made)).into_response();
         }
-        if asked == END {
+        if asked == END || asked == LEAVE {
             s.sessions.remove(&token);
             return StatusCode::NO_CONTENT.into_response();
         }
@@ -1000,6 +1035,136 @@ async fn logout_ends_the_session_at_the_api() {
         assert_eq!(s.sent(), [(END.to_owned(), session_token(0), false)]);
     }
     assert_eq!(s.state().forms.len(), 0);
+}
+
+/// With the session of a person's own organization, one at another: kept beside it, used there alone, and
+/// left without leaving the other. It holds nothing of the provider's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_goes_to_another_organization() {
+    let s = Signed::new(3600).await;
+    let o = s.run(&["visit", "partner"]).await;
+    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+    let said = ["partner", "ada", "session partner"];
+    assert!(said.iter().all(|w| o.stdout.contains(w)), "{}", o.stdout);
+    let sent = |what: &str, token| (what.to_owned(), token, false);
+    assert_eq!(s.sent(), [sent(VISIT, session_token(0))]);
+    let kept = s.visit_kept();
+    assert_eq!(kept["organization"], "partner");
+    assert_eq!(
+        kept["home"],
+        json!({"session": "acme", "organization": "acme"})
+    );
+    assert_eq!(kept["refresh"], Value::Null);
+
+    let get = format!("GET {THERE}");
+    let there = ["--session", "partner", "api", "GET", THERE];
+    let o = s.run(&there).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(s.sent(), [sent(&get, visit_token(1))]);
+    let o = s
+        .run(&["--session", "partner", "api", "GET", PROJECTS])
+        .await;
+    assert_eq!(o.code, 1, "it reaches nothing at home");
+    assert_eq!(s.sent(), []);
+
+    // Again, in its place: the one before is ended.
+    let o = s.run(&["--session", "acme", "visit", "partner"]).await;
+    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+    let again = [sent(VISIT, session_token(0)), sent(LEAVE, visit_token(1))];
+    assert_eq!(s.sent(), again);
+    let o = s.run(&["--session", "partner", "logout"]).await;
+    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+    assert_eq!(s.sent(), [sent(LEAVE, visit_token(2))]);
+    assert!(!s.path("partner.json").exists() && s.path("acme.json").exists());
+    assert!(s.state().sessions.contains_key(&session_token(0)));
+}
+
+/// It is renewed by another visit: before its end, for which the session at home is renewed first, and
+/// when that one was renewed by another command, which ended it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_visit_is_renewed_with_the_session_at_home() {
+    let s = Signed::new(3600).await;
+    assert_eq!(s.run(&["visit", "partner"]).await.code, 0);
+    let there = ["--session", "partner", "api", "GET", THERE];
+    let paths = |sent: Vec<(String, String, bool)>| -> Vec<_> {
+        sent.into_iter()
+            .map(|(what, token, _)| (what, token))
+            .collect()
+    };
+    let get = format!("GET {THERE}");
+    let step = |what: &str, token: String| (what.to_owned(), token);
+
+    // Another command renewed the session at home, which ended the one that the visit is of.
+    s.state().sessions.remove(&session_token(0));
+    s.state().sessions.insert(session_token(9), ahead(3600));
+    s.keep(&s.session(&session_token(9), ahead(3600)));
+    s.sent();
+    let o = s.run(&there).await;
+    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+    let want = [
+        step(&get, visit_token(1)),
+        step(VISIT, session_token(9)),
+        step(&get, visit_token(2)),
+    ];
+    assert_eq!(paths(s.sent()), want);
+
+    // Both are near their end.
+    let soon = ahead(30);
+    s.state().sessions.insert(session_token(9), soon);
+    s.keep(&s.session(&session_token(9), soon));
+    let mut kept = s.visit_kept();
+    kept["until"] = json!(soon.format(&Rfc3339).unwrap());
+    write_private(&s.path("partner.json"), kept.to_string().as_bytes());
+    let id = s.renews();
+    let o = s.run(&there).await;
+    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+    let want = [
+        step(EXCHANGE, id),
+        step(END, session_token(9)),
+        step(VISIT, session_token(3)),
+        step(LEAVE, visit_token(2)),
+        step(&get, visit_token(4)),
+    ];
+    assert_eq!(paths(s.sent()), want);
+}
+
+/// A visit is of one session at home: what is another person's under its name now makes none, nor does a
+/// session that is a visit itself; and it takes the name of nothing else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_visit_is_made_of_one_s_own_session_alone() {
+    let s = Signed::new(3600).await;
+    let refused = async |args: &[&str], why: &str| {
+        let o = s.run(args).await;
+        assert_eq!(o.code, 1, "{args:?}: {}", o.stdout);
+        assert!(o.stderr.contains(why), "{args:?}: {}", o.stderr);
+    };
+    refused(&["visit", "partner", "--as", "acme"], "--as").await;
+    assert_eq!(s.sent(), []);
+    let mut own = s.session(&session_token(7), ahead(3600));
+    own["organization"] = json!("partner");
+    write_private(&s.path("partner.json"), own.to_string().as_bytes());
+    let args = ["--session", "acme", "visit", "partner"];
+    refused(&args, "--as").await;
+    assert_eq!(s.sent(), []);
+    std::fs::remove_file(s.path("partner.json")).unwrap();
+
+    // The API's own words say why.
+    s.state().not_yet.push_back((403, None));
+    refused(&args, "not this one").await;
+    assert!(!s.path("partner.json").exists());
+    assert_eq!(s.run(&args).await.code, 0);
+    s.sent();
+    refused(&["--session", "partner", "visit", "third"], "--session").await;
+    let mut other = s.session(&session_token(0), ahead(3600));
+    other["subject"] = json!("bob");
+    s.keep(&other);
+    let made = s.state().visits.len();
+    s.state()
+        .sessions
+        .retain(|token, _| !token.starts_with("torngatv1"));
+    let there = ["--session", "partner", "api", "GET", THERE];
+    refused(&there, "another one now").await;
+    assert_eq!(s.state().visits.len(), made);
 }
 
 /// The file goes whatever the API says; the person is told what a copy of it is still good for.

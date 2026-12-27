@@ -1,5 +1,6 @@
 //! A session (`torngatu1.…`), which a person has of the exchange ([`super::exchange`], #558), as the
-//! credential of every other request, and the two routes about the caller's own.
+//! credential of every other request, and the two routes about the caller's own. So is a visit
+//! (`torngatv1.…`, [`super::visit`], #559), a session at another organization than the person's own.
 //!
 //! It is looked up under the organization in the path, by one read of its record and of that
 //! organization's state, before anything is read for a decision: so nobody without a session's secret
@@ -8,7 +9,8 @@
 //!
 //! The record is what the caller's check rests on: when it is gone, whatever was let in with it writes
 //! nothing more ([`super::proof`]). A change of the provider's settings, its stop among them, is
-//! found by the decision, whose read has the provider's record too ([`still_vouched`]).
+//! found by the decision, whose read has the provider's record too ([`still_vouched`]). So is, of a
+//! visit, all that it rests on in the person's own organization ([`crate::load::visitor`]).
 
 use axum::extract::Extension;
 use axum::http::header::SET_COOKIE;
@@ -16,30 +18,66 @@ use sha2::{Digest, Sha256};
 use torngat_api::Name;
 use torngat_api::session::{SessionInfo, WEB_CLIENT};
 use torngat_api::view::Empty;
-use torngat_iam::{Owner, SessionDamage, StoredSession, session_path};
-use torngat_pki::SessionToken;
+use torngat_iam::{
+    Owner, Person, PersonOwner, SessionDamage, StoredSession, session_path, visit_path,
+};
+use torngat_pki::{SessionId, SessionToken, VisitToken};
 use torngat_store::{Key, ReadSet, Versioned};
 
 use super::bounds::{Kept, ReadPlace, UnknownKey};
-use super::exchange::{Stored, TRIES, organization, session_info};
+use super::exchange::{At, Stored, TRIES, organization, session_info};
 use super::*;
 use crate::answer::{Answer, Answered, Show};
 use crate::crud::retry_wait;
 use crate::handlers::{now, store_key};
+use crate::load::visitor::Visitor;
 use crate::load::{LOAD_WITHIN, Loaded};
 use crate::shape::Form;
 use crate::tenancy::{read_state, state_key};
 use crate::tokens::{SignIn, SignedInBy};
 use crate::web::no_cookie;
+use zeroize::Zeroizing;
 
 /// Reads of sessions at once in one program: past them, `503` to come again. Chosen, not measured.
 pub const READS: usize = 64;
+
+/// The text of a session, as a bearer or a cookie has it.
+#[derive(Debug)]
+pub(crate) enum SentToken {
+    /// Of a session of the organization's own people.
+    Own(SessionToken),
+    /// Of a visit.
+    Visit(VisitToken),
+}
+
+impl SentToken {
+    /// `None`: it is neither.
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        let own = SessionToken::parse(text).map(Self::Own);
+        own.or_else(|_| VisitToken::parse(text).map(Self::Visit))
+            .ok()
+    }
+
+    fn session(&self) -> &SessionToken {
+        match self {
+            Self::Own(session) => session,
+            Self::Visit(visit) => &visit.session,
+        }
+    }
+
+    fn encode(&self) -> Zeroizing<String> {
+        match self {
+            Self::Own(session) => session.encode(),
+            Self::Visit(visit) => visit.encode(),
+        }
+    }
+}
 
 /// The bearer of a request or the session's cookie, and the organization in its path.
 #[derive(Debug, Clone)]
 pub(super) struct Sent {
     /// `None`: it is no session, so nobody's.
-    token: Option<Arc<SessionToken>>,
+    token: Option<Arc<SentToken>>,
     /// Whether it came in a cookie.
     cookie: bool,
     org: Name,
@@ -50,8 +88,10 @@ pub(super) struct Sent {
 #[derive(Debug)]
 pub(super) struct Open {
     /// Its name, which is no secret.
-    pub(super) id: String,
-    stored: StoredSession,
+    pub(super) id: SessionId,
+    pub(super) stored: StoredSession,
+    /// Of a visit, what it rests on elsewhere.
+    pub(super) visitor: Option<Arc<Visitor>>,
 }
 
 /// Why nothing was found of a credential.
@@ -90,7 +130,7 @@ pub(super) async fn read(
 }
 
 impl Sent {
-    pub(super) fn new(token: Option<SessionToken>, cookie: bool, org: Name, by: SignIn) -> Self {
+    pub(super) fn new(token: Option<SentToken>, cookie: bool, org: Name, by: SignIn) -> Self {
         let token = token.map(Arc::new);
         Self {
             token,
@@ -113,12 +153,20 @@ impl Sent {
     /// `503` while that cannot be told. A session of the web interface is one in its cookie alone, and
     /// only such a one is: a text copied out of a browser is no bearer.
     pub(super) async fn check(&self, state: &AppState) -> Result<Caller, ApiError> {
-        let token = self.token.as_ref().ok_or(ApiError::Unauthenticated)?;
-        let key = if emergency::is_its(token.id(), &self.org) {
-            emergency::session_key(&self.org)?
-        } else {
-            let (keyspace, path) = session_path(&self.org, token.id());
-            store_key(keyspace, &path)?
+        let sent = self.token.as_deref().ok_or(ApiError::Unauthenticated)?;
+        let token = sent.session();
+        let of_emergency =
+            matches!(sent, SentToken::Own(_)) && emergency::is_its(token.id(), &self.org);
+        let key = match sent {
+            SentToken::Own(_) if of_emergency => emergency::session_key(&self.org)?,
+            SentToken::Own(_) => {
+                let (keyspace, path) = session_path(&self.org, token.id());
+                store_key(keyspace, &path)?
+            }
+            SentToken::Visit(visit) => {
+                let (keyspace, path) = visit_path(&self.org, &visit.home, token.id());
+                store_key(keyspace, &path)?
+            }
         };
         let read = read(state, &self.org, key.clone(), self.by.session_read()).await;
         let (owner, found) = read.map_err(|e| match e {
@@ -130,15 +178,16 @@ impl Sent {
             }
         })?;
         let revision = found.as_ref().map(|v| v.revision);
-        let stored = owner.zip(found).and_then(|(owner, v)| {
-            let owner = Owner::Organization(owner);
-            let read = StoredSession::decode(owner, token.id(), &v.value);
+        let stored = owner.zip(found).and_then(|(uid, v)| {
+            let (id, value) = (token.id(), &v.value);
+            let read = match sent {
+                SentToken::Own(_) => StoredSession::decode(Owner::Organization(uid), id, value),
+                SentToken::Visit(visit) => StoredSession::decode_visit(uid, &visit.home, id, value),
+            };
             match read {
                 Ok(session) => Some(session),
                 // In the one place of the emergency account's session, another is a newer sign-in's.
-                Err(SessionDamage::AnotherHolder) if emergency::is_its(token.id(), &self.org) => {
-                    None
-                }
+                Err(SessionDamage::AnotherHolder) if of_emergency => None,
                 Err(e) => {
                     self.damaged(&e);
                     None
@@ -157,6 +206,11 @@ impl Sent {
             return Err(ApiError::SessionEnded);
         }
         let person = stored.person().ok_or(ApiError::Unauthenticated)?;
+        let at = owner.zip(revision);
+        let visitor = at.and_then(|(uid, revision)| self.visitor(&stored, &person, uid, revision));
+        if visitor.is_none() && matches!(sent, SentToken::Visit(_)) {
+            return Err(ApiError::Unauthenticated);
+        }
         Ok(Caller {
             principal: Principal::User(person),
             checked: Some(Stamp { key, revision }),
@@ -166,10 +220,36 @@ impl Sent {
                 by: SignedInBy::asked(self.cookie),
             }),
             session: Some(Arc::new(Open {
-                id: token.id().id().to_owned(),
+                id: token.id().clone(),
                 stored,
+                visitor: visitor.map(Arc::new),
             })),
             key_ends: None,
+        })
+    }
+
+    /// Of the visit `stored`, whose record has the `revision`, by `person` at the organization with the uid
+    /// `at_uid`: what the decision reads of their own. `None`: it is no visit.
+    fn visitor(
+        &self,
+        stored: &StoredSession,
+        person: &Person,
+        at_uid: Uuid,
+        revision: u64,
+    ) -> Option<Visitor> {
+        let PersonOwner::Organization { name, uid } = &person.owner else {
+            return None;
+        };
+        Some(Visitor {
+            session: stored.home()?,
+            home: name.clone(),
+            home_uid: *uid,
+            at: self.org.clone(),
+            at_uid,
+            provider: person.provider.clone(),
+            provider_uid: person.provider_uid,
+            provider_generation: stored.provider_generation(),
+            revision,
         })
     }
 
@@ -198,7 +278,8 @@ pub(super) fn is_web(session: &StoredSession) -> bool {
 
 /// Refuses who came by a provider that has other settings now than they signed in under: stopped,
 /// everybody signed out, or gone; and the emergency account unless it is open by the code that it had
-/// answered then ([`Loaded::opened_by`]). In the view of the decision that `read` is for; nothing to say where
+/// answered then ([`Loaded::opened_by`]); and a guest unless all that their visit rests on in their own
+/// organization, and between the two, is as it was ([`Loaded::at_home`]). In the view of the decision that `read` is for; nothing to say where
 /// that read neither.
 pub(super) fn still_vouched(caller: &Caller, read: &Loaded) -> Result<(), ApiError> {
     let Some(by) = caller.vouched.filter(|_| !read.nodes.is_empty()) else {
@@ -207,6 +288,7 @@ pub(super) fn still_vouched(caller: &Caller, read: &Loaded) -> Result<(), ApiErr
     let session = caller.session.as_ref();
     let holds = match session.and_then(|open| open.stored.answered_code()) {
         Some(code) => read.opened_by.as_deref() == Some(code),
+        None if caller.visitor().is_some() => read.at_home.as_ref().is_some_and(|h| h.holds),
         None => read.provider_generation == Some(by.generation),
     };
     holds.then_some(()).ok_or(ApiError::SessionEnded)
@@ -229,14 +311,17 @@ impl Current {
         let Principal::User(person) = &caller.principal else {
             return None;
         };
-        let torngat_iam::PersonOwner::Organization { name, uid } = &person.owner else {
-            return None;
+        let open = caller.session.clone()?;
+        let (org, org_uid) = match (&open.visitor, &person.owner) {
+            (Some(visitor), _) => (&visitor.at, visitor.at_uid),
+            (None, PersonOwner::Organization { name, uid }) => (name, *uid),
+            (None, PersonOwner::Platform) => return None,
         };
         Some(Self {
             state: state.clone(),
-            open: caller.session.clone()?,
-            org: name.clone(),
-            org_uid: *uid,
+            org: org.clone(),
+            org_uid,
+            open,
             record: caller.checked.clone()?,
         })
     }
@@ -247,12 +332,21 @@ impl Current {
         if self.open.stored.answered_code().is_some() {
             return emergency::end(&self.state, &self.record).await;
         }
-        let stored = Stored::new(&self.state, &self.org);
+        let visitor = self.open.visitor.as_deref();
+        let at = At {
+            org: &self.org,
+            uid: self.org_uid,
+            // Which of the others are over is not asked.
+            visits: visitor.map(|visitor| (&visitor.home, 0)),
+        };
+        let stored = Stored::new(&self.state, at);
         for tried in 0..TRIES {
             if tried > 0 {
                 retry_wait(tried).await;
             }
-            let (found, _) = stored.read(&self.record.key, Vec::new()).await?;
+            let (found, _) = stored
+                .read(vec![self.record.key.clone()], Vec::new())
+                .await?;
             if !found.has(&self.record) || !found.is_of(&self.org, self.org_uid) {
                 return Ok(());
             }
@@ -260,7 +354,7 @@ impl Current {
                 Some(left) => {
                     let gone = vec![self.record.key.clone()];
                     if stored.commit(&found, left, None, gone).await? {
-                        let (session, org) = (&self.open.id, &self.org);
+                        let (session, org) = (self.open.id.id(), &self.org);
                         tracing::info!(session, %org, "a session was ended by its holder");
                         return Ok(());
                     }
@@ -274,7 +368,7 @@ impl Current {
 
 /// `GET /v1/orgs/{org}/sessions/current`: the session that the request came with.
 pub(crate) async fn get_current(Extension(current): Extension<Current>) -> Show<SessionInfo> {
-    Show(session_info(&current.open.id, &current.open.stored))
+    Show(session_info(current.open.id.id(), &current.open.stored))
 }
 
 /// `DELETE /v1/orgs/{org}/sessions/current`: ends it. No request is let in with it from the commit
