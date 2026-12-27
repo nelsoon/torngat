@@ -33,7 +33,6 @@ use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, MAX_PAGE, body, in_own_task, last_segment, name, now,
     page, query, store_key,
 };
-use crate::load::given_on;
 use crate::merge::Flat;
 use crate::revision::{check_etag, etag};
 use crate::role_bindings::{still_there, write_on};
@@ -78,7 +77,8 @@ fn stored_at(org: &Name, other: &Name) -> Result<Key, ApiError> {
 }
 
 fn all_of(org: &Name) -> Result<Prefix, ApiError> {
-    given_on(&Scope::Organization { org: org.clone() }, "outside")
+    Prefix::new("iam", ["orgs", org.as_str(), "outside"])
+        .map_err(|e| ApiError::Internal(e.to_string()))
 }
 
 /// What each of `others` says of `org`, in their order. `None`: nothing that counts, whatever the

@@ -1,7 +1,7 @@
 //! The routes of what an organization says of others ([`crate::outside`]).
 
 use torngat_api::outside::{MAX_LET_IN, MAX_LET_OUT};
-use torngat_store::{MAX_OPERATIONS, Operation, Transaction};
+use torngat_store::{MAX_OPERATIONS, Operation};
 
 use super::custom_routes::refused;
 use super::freeze::LEVELS;
@@ -332,9 +332,9 @@ async fn the_agreements_of_an_organization_are_bounded() {
             value: record(&other, false, true).to_string().into_bytes(),
         })
         .collect();
-    for some in puts.chunks(MAX_OPERATIONS) {
-        let put = Transaction::new(Vec::new(), some.to_vec());
-        e.store.transact(put).await.unwrap();
+    // Beside the state key's.
+    for some in puts.chunks(MAX_OPERATIONS - 1) {
+        e.moves(&org(), some.to_vec()).await;
     }
     e.done("PUT", &of("last"), says(true, true)).await;
     let full = "lets its people out to 1024 others";
@@ -375,6 +375,19 @@ async fn an_agreement_is_written_on_what_was_read() {
     assert_ne!(made, before);
     e.done("DELETE", &format!("{ALL}/first"), json!({})).await;
     assert_ne!(state().await, made);
+
+    let (reached, go) = e.store.pause_after_next_get(at(ACME_STATE));
+    let meanwhile = async {
+        reached.await.unwrap();
+        let freeze = e.freeze_to(&org(), "changes").await;
+        drop(go);
+        freeze
+    };
+    let asked = e.by_key("PUT", OURS, says(true, false));
+    let ((status, v), freeze) = tokio::join!(asked, meanwhile);
+    assert_eq!(status, 403, "{v}");
+    assert_eq!(v["error"]["details"][0]["reason"], "FROZEN", "{v}");
+    e.lift(&freeze).await;
 
     let (reached, go) = e.store.pause_after_next_get(at(ACME_STATE));
     let meanwhile = async {

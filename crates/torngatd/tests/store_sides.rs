@@ -3318,7 +3318,7 @@ const SHARED: &str = "routes of the platform use it";
 const OF_SYSTEM: &str = "the routes in the platform's own organization (#553)";
 
 /// The files outside `platform/` whose functions the operators' side runs too, each with why.
-const OPERATORS_TOO: [(&str, &str); 19] = [
+const OPERATORS_TOO: [(&str, &str); 20] = [
     ("admin_keys.rs", SHARED),
     ("auth.rs", SHARED),
     ("creates.rs", SHARED),
@@ -3331,6 +3331,7 @@ const OPERATORS_TOO: [(&str, &str); 19] = [
     ("images.rs", SHARED),
     ("load.rs", SHARED),
     ("networks.rs", OF_SYSTEM),
+    ("outside.rs", OF_SYSTEM),
     ("role_bindings.rs", SHARED),
     ("storage.rs", SHARED),
     ("tag_bindings.rs", OF_SYSTEM),
@@ -4305,6 +4306,8 @@ const NAMES_AN_ORGANIZATION: &[(&str, &str, usize, &str)] = &[(
 /// calls the one that refuses something for it. A new one is one more thing in which that
 /// organization is not like any other: it is said in docs/SECURITY-NOTES.md (tenancy).
 const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
+    // It lets nobody in or out, and no organization says so of it.
+    ("api/src/outside.rs", "validate_between"),
     ("api/src/tenancy.rs", "is_on_operators_side"),
     ("crates/apiserver/src/auth.rs", "asked_of"),
     ("crates/apiserver/src/auth.rs", "credential"),
@@ -4468,6 +4471,7 @@ fn only_these_places_read_the_platform_organization_s_name() {
     assert_eq!(
         outside,
         [
+            ("api/src/outside.rs", 1),
             ("api/src/tenancy.rs", 2),
             ("crates/apiserver/src/identity_providers.rs", 1),
             ("crates/apiserver/src/platform/administrators.rs", 1),
