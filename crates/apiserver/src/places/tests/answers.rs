@@ -14,7 +14,7 @@ use torngat_pki::{Ca, ServerRole};
 use torngat_store::Store;
 
 use super::*;
-use crate::{Backup, ClientKey, Connections, testing};
+use crate::{Backup, Connections, testing};
 
 const NODES: &str = "/v1/platform/nodes";
 /// Answered with [`LARGE`] bytes.
@@ -74,8 +74,7 @@ impl Env {
             connector.connect(name, client.unwrap()),
             acceptor.accept(served)
         );
-        let key = ClientKey(Some(testing::admin_key().1));
-        self.conns.serve(served.unwrap(), peer, key);
+        self.conns.serve(served.unwrap(), peer, testing::admin());
         Client(client.unwrap())
     }
 
