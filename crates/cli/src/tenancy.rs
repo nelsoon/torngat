@@ -609,6 +609,7 @@ pub(crate) async fn project(c: &Client, cli: &Cli, cmd: &ProjectCmd) -> Result<(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

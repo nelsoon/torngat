@@ -200,7 +200,7 @@ async fn who_is_named_of_another_organization_must_be_let_in() {
 
     for (org, why) in [
         ("partner", "not its own"),
-        ("system", "its own organization, system,"),
+        ("system", "the platform's own organization, system,"),
     ] {
         let who = who_of(org, "user", "idp", "ann");
         let told = s.not_named(ON_SITE, role("viewer", who)).await.1;
