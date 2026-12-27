@@ -61,7 +61,8 @@ pub enum CodeError {
     /// This code, its verifier or its return address (`invalid_grant`, RFC 6749, 5.2).
     #[error("the provider refused the code")]
     Refused,
-    /// Our client or its request: its secret was deleted there, say. No other code would do.
+    /// Our client or its request, its secret deleted there, say; or a refusal that does not say. No
+    /// other code would do.
     #[error("the provider refused the client")]
     Client,
     #[error("the provider answered something else than an ID token")]
@@ -89,12 +90,6 @@ struct Given {
 #[derive(Deserialize)]
 struct Refusal<'a> {
     error: &'a str,
-}
-
-/// Whether a refusal is of the code. Without a word that says so it is not: beginning again would
-/// help nobody.
-fn of_the_code(refusal: &[u8]) -> bool {
-    serde_json::from_slice::<Refusal<'_>>(refusal).is_ok_and(|r| r.error == "invalid_grant")
 }
 
 impl Fetcher {
@@ -131,17 +126,31 @@ impl Fetcher {
         let answer = self.dial(&tls).post(endpoint, form, place).await;
         let answer = answer.map_err(|e| unreachable(e.kind()))?;
         let failed = |error, why| Err(Failed { error, why });
-        let refused = match answer.status() {
-            StatusCode::OK => false,
-            StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED => true,
-            _ => return failed(CodeError::NoToken, "a status other than 200, 400 and 401"),
+        // What a refusal is unless it says that the code is at fault. A 403 is none of RFC 6749's, but
+        // a provider is reported to answer a used code so.
+        let refusal = match answer.status() {
+            StatusCode::OK => None,
+            StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED => Some(CodeError::Client),
+            StatusCode::FORBIDDEN => Some(CodeError::NoToken),
+            _ => {
+                return failed(
+                    CodeError::NoToken,
+                    "a status other than 200, 400, 401 and 403",
+                );
+            }
         };
         let answer = read(answer, MAX_DOCUMENT_BYTES).await;
-        if refused {
-            return match answer {
-                Ok(answer) if of_the_code(&answer) => failed(CodeError::Refused, "invalid_grant"),
-                Err(cut) if cut.error == FetchError::Unreachable => Err(cut.into()),
-                _ => failed(CodeError::Client, "a refusal other than invalid_grant"),
+        if let Some(otherwise) = refusal {
+            let answer = match answer {
+                Err(cut) if cut.error == FetchError::Unreachable => return Err(cut.into()),
+                read => read.unwrap_or_default(),
+            };
+            return match serde_json::from_slice::<Refusal<'_>>(&answer) {
+                Ok(Refusal {
+                    error: "invalid_grant",
+                }) => failed(CodeError::Refused, "invalid_grant"),
+                Ok(_) => failed(otherwise, "a refusal other than invalid_grant"),
+                Err(_) => failed(otherwise, "a refusal that does not say why"),
             };
         }
         let answer = answer?;

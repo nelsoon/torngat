@@ -133,7 +133,19 @@ async fn a_code_is_tried_once() {
             )),
             Err(Unreachable),
         ),
-        (raw("403 Forbidden", grant), Err(NoToken)),
+        (
+            raw("400 Bad Request\r\nContent-Encoding: gzip", grant),
+            Err(Client),
+        ),
+        // Not one of the RFC's: only its word for the code is taken.
+        (raw("403 Forbidden", grant), Err(Refused)),
+        (
+            raw("403 Forbidden", r#"{"error": "invalid_client"}"#),
+            Err(NoToken),
+        ),
+        (raw("403 Forbidden", ""), Err(NoToken)),
+        (raw("403 Forbidden", good), Err(NoToken)),
+        (raw("404 Not Found", grant), Err(NoToken)),
         (raw("429 Too Many Requests", good), Err(NoToken)),
         (raw("503 Service Unavailable", good), Err(NoToken)),
         (raw("200 OK\r\nContent-Encoding: gzip", good), Err(NoToken)),
@@ -347,6 +359,14 @@ async fn a_failed_exchange_is_logged_with_nothing_of_the_form_or_the_answer() {
         (
             raw("400 Canary", &echo.replacen("canary", "invalid_grant", 1)),
             "why=\"invalid_grant\"",
+        ),
+        (
+            raw("400 Canary", r#"{"canary": 1}"#),
+            "a refusal that does not say why",
+        ),
+        (
+            raw("403 Canary\r\nContent-Encoding: canary", echo),
+            "a refusal that does not say why",
         ),
         (raw("418 Canary", echo), "a status other than 200"),
         (raw("200 OK", echo), "no ID token in the answer"),
