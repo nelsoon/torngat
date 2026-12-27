@@ -1322,9 +1322,10 @@ async fn burst(s: &Served, dir: &str, n: usize) {
     }
 }
 
-/// H4: an answer the client does not read keeps its place until it is sent: with every full
-/// reading left unread (each more than HTTP/2 holds unread), one more is refused; once they are
-/// dropped, one is served. A connection that is cut gives the places of its unread answers back.
+/// H4: an answer the client does not read keeps its place while HTTP/2 has not taken all of it:
+/// with every full reading left unread (each more than HTTP/2 holds unread), one more is refused;
+/// once they are dropped, one is served. A connection that is cut gives the places of its unread
+/// answers back.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_answer_not_read_keeps_its_place() {
     let s = serve(With::default()).await;
@@ -1575,7 +1576,8 @@ async fn a_client_s_write_holds_its_place_until_it_ends() {
 
 /// The seam's client queues where its server would refuse: a call that waited for a place finds one,
 /// also when many end together and as many wait. Full readings and calls in flight, each at many
-/// times or twice its bound.
+/// times or twice its bound. It passes on the code before too, unless the server gives its places
+/// back late (30 ms): the guard is `an_answer_s_place_is_free_before_its_end_is_sent`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_call_that_waited_for_a_place_is_not_refused() {
     let s = serve(With::default()).await;

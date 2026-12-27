@@ -6,10 +6,10 @@
 //! (`the_server_holds_no_list_and_no_rule`). What it adds is the socket's: the caller made at the
 //! edge (the socket, the kernel's credentials: [`Socket`]); the protocol number, the calls the
 //! caller may make and the store the client was described, all checked before a body is decoded
-//! ([`Gate`]); the bounds per caller ([`crate::bounds`]), each call's place held until its answer
-//! is sent ([`Place`]); the watch's ordering ([`watch`]); and the rule for a call whose caller went
-//! away (owner's decision Q413 a): a write or an operation runs to its end and holds its place
-//! until then; a read stops.
+//! ([`Gate`]); the bounds per caller ([`crate::bounds`]), each call's place held until HTTP/2 has
+//! taken its answer ([`Place`]); the watch's ordering ([`watch`]); and the rule for a call whose
+//! caller went away (owner's decision Q413 a): a write or an operation runs to its end and holds
+//! its place until then; a read stops.
 //!
 //! A server serves one caller, the one of the handle it is given: the serving program's, a side's
 //! of the API (#571: [`TENANT_CALLS`], [`PLATFORM_CALLS`]; the second has no socket yet) or, since
@@ -303,18 +303,18 @@ fn place(places: &Arc<Semaphore>, what: &str) -> Result<OwnedSemaphorePermit, St
         .map_err(|_| Status::resource_exhausted(format!("too many {what} at once")))
 }
 
-/// A call's place (or places), held until its answer is sent: a handler puts it in its
+/// A call's place (or places), held until HTTP/2 has taken its answer: a handler puts it in its
 /// response's extensions ([`holding`]) and [`Gated`] moves it into the answer's body ([`Held`]),
-/// which drops it as it gives its trailers, or when it is dropped. HTTP/2 takes the trailers only
-/// after all the data: so an answer the client does not read keeps its place, and no more answers
-/// than the bounds wait to be sent; and a client that has seen an answer's end finds its place
-/// free.
+/// which drops it as it gives its trailers, or when it is dropped. The trailers go behind all the
+/// data, so a client that has seen an answer's end finds its place free. An answer keeps its place
+/// until HTTP/2 has taken its last chunk, which can then still wait for the client; such answers
+/// are bounded by the connection's streams ([`Bounds::streams`]).
 #[derive(Clone)]
 struct Place {
     _held: Arc<dyn Send + Sync>,
 }
 
-/// `message`, its answer holding `place` until it is sent.
+/// `message`, its answer holding `place` ([`Place`]).
 fn holding<T>(message: T, place: impl Send + Sync + 'static) -> Response<T> {
     let mut response = Response::new(message);
     response.extensions_mut().insert(Place {
