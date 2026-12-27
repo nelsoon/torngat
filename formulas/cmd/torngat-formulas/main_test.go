@@ -348,7 +348,7 @@ func TestAProgramServesLimitsOrConditions(t *testing.T) {
 func TestAConditionIsAnsweredWhileTheLimitsAreBusy(t *testing.T) {
 	limits, conditions := run(t), run(t, "conditions")
 	const one = `{"id":1,"op":"evaluate","env":"condition/1","formulas":["resource.tags.env == 'prod'"],` +
-		`"input":{"resource":{"tags":{"env":"prod"}},"request":{"time":"2027-03-01T00:00:00Z"}}}`
+		`"keep":true,"input":{"resource":{"tags":{"env":"prod"}},"request":{"time":"2027-03-01T00:00:00Z"}}}`
 	var took []time.Duration
 	var asker sync.WaitGroup
 	end := make(chan struct{})
