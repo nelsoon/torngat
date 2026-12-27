@@ -79,6 +79,7 @@ fn has_format(name: &str, s: &str) -> Result<bool, Invalid> {
         "ipv4" => s.parse::<std::net::Ipv4Addr>().is_ok(),
         "ip" => s.parse::<std::net::IpAddr>().is_ok(),
         "ip-port" => s.parse::<std::net::SocketAddr>().is_ok(),
+        "ip-range" => crate::network::IpRange::parse(s).is_ok(),
         other => return bad(format!("no format of a string is known as {other:?}")),
     })
 }

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
 use torngat_api::Name;
-use torngat_api::iam::{AccountOwner, MAX_ACCOUNT_KEYS};
+use torngat_api::iam::{AccountOwner, MAX_ACCOUNT_KEYS, UsableFrom};
 use torngat_pki::admin::AdminFingerprint;
 use uuid::Uuid;
 
@@ -49,6 +49,9 @@ pub struct AccountRecord {
     #[serde(with = "time::serde::rfc3339")]
     pub create_time: OffsetDateTime,
     pub created_by: String,
+    /// Where its keys work; left out for everywhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usable_from: Option<UsableFrom>,
 }
 
 impl AccountRecord {
@@ -63,6 +66,7 @@ impl AccountRecord {
             AdminFingerprint::parse(&k.fingerprint).is_ok() && !read.keys[..at].iter().any(same)
         };
         let can_be = read.keys.len() <= MAX_ACCOUNT_KEYS && read.keys.iter().enumerate().all(good);
+        let can_be = can_be && good_from(read.usable_from.as_ref());
         (its_own && can_be).then_some(read)
     }
 
@@ -77,8 +81,14 @@ impl AccountRecord {
             key: key.name.clone(),
             expire_time: key.expire_time,
             disabled: self.disabled,
+            usable_from: self.usable_from.clone(),
         }
     }
+}
+
+/// Whether an account can have it: one without a range, or with too many, is of no version.
+fn good_from(from: Option<&UsableFrom>) -> bool {
+    from.is_none_or(|from| from.validate().is_ok())
 }
 
 /// Whose account a key is of, among those of the organization that its record is in. A project's
@@ -108,12 +118,15 @@ pub struct AccountKeyRecord {
     pub expire_time: OffsetDateTime,
     /// As the account's.
     pub disabled: bool,
+    /// As the account's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usable_from: Option<UsableFrom>,
 }
 
 impl AccountKeyRecord {
     /// The record in `value`; `None` when it is not one that this version writes.
     pub fn decode(value: &[u8]) -> Option<Self> {
-        exact(value)
+        exact(value).filter(|read: &Self| good_from(read.usable_from.as_ref()))
     }
 
     /// Whether `value` says that it is a key of the organization's own account `name`, in whatever
@@ -158,6 +171,9 @@ mod tests {
     const HEX: &str = "0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f";
     const ACCOUNT: &str = r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","owner":{"kind":"organization","org":"acme"},"owner_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e","name":"app","disabled":false,"keys":[{"name":"ci","fingerprint":"torngatk1-sha256:0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f","create_time":"2026-12-23T10:00:00Z","expire_time":"2027-03-23T10:00:00Z","created_by":"laptop"}],"create_time":"2026-12-23T09:00:00Z","created_by":"laptop"}"#;
     const KEY: &str = r#"{"v":1,"owner":{"kind":"organization"},"organization_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e","account":"app","account_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","key":"ci","expire_time":"2027-03-23T10:00:00Z","disabled":false}"#;
+    /// With the addresses that its keys work from.
+    const RANGED: &str = r#"{"v":1,"uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","owner":{"kind":"organization","org":"acme"},"owner_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e","name":"app","disabled":false,"keys":[{"name":"ci","fingerprint":"torngatk1-sha256:0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f0f","create_time":"2026-12-23T10:00:00Z","expire_time":"2027-03-23T10:00:00Z","created_by":"laptop"}],"create_time":"2026-12-23T09:00:00Z","created_by":"laptop","usable_from":{"addresses":["203.0.113.0/24","2001:db8:12::/48"]}}"#;
+    const RANGED_KEY: &str = r#"{"v":1,"owner":{"kind":"organization"},"organization_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6e","account":"app","account_uid":"0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b","key":"ci","expire_time":"2027-03-23T10:00:00Z","disabled":false,"usable_from":{"addresses":["203.0.113.0/24","2001:db8:12::/48"]}}"#;
     const COUNT: &str = r#"{"v":1,"keys":3}"#;
 
     /// Times are stored to the nanosecond.
@@ -194,6 +210,36 @@ mod tests {
         let read = account(FRACTIONS.as_bytes()).unwrap();
         assert_eq!(serde_json::to_string(&read).unwrap(), FRACTIONS);
         assert_eq!(read.keys[0].expire_time.nanosecond(), 123_456_789);
+    }
+
+    /// So with the addresses. A range that no request can set, and a field that this version does not
+    /// know, refuse the record whole: it would say that a key is good for less.
+    #[test]
+    fn the_stored_addresses_known_answer() {
+        let read = account(RANGED.as_bytes()).unwrap();
+        assert_eq!(serde_json::to_string(&read).unwrap(), RANGED);
+        let key = read.key_record(&read.keys[0]);
+        assert_eq!(serde_json::to_string(&key).unwrap(), RANGED_KEY);
+        assert_eq!(AccountKeyRecord::decode(RANGED_KEY.as_bytes()), Some(key));
+        let range = "203.0.113.0/24";
+        for bad in [
+            json!(null),
+            json!({}),
+            json!({"addresses": []}),
+            json!({"addresses": vec![range; 17]}),
+            json!({"addresses": ["203.0.113.7/24"]}),
+            json!({"addresses": ["0.0.0.0/0"]}),
+            json!({"addresses": [range], "networks": []}),
+            json!([[range]]),
+        ] {
+            let with = |text: &str| {
+                let mut record: Value = serde_json::from_str(text).unwrap();
+                record["usable_from"] = bad.clone();
+                record.to_string().into_bytes()
+            };
+            assert_eq!(account(&with(ACCOUNT)), None, "{bad}");
+            assert_eq!(AccountKeyRecord::decode(&with(KEY)), None, "{bad}");
+        }
     }
 
     /// Another version, a field too many or too few, another form and another one's record are

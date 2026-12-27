@@ -469,8 +469,9 @@ pub fn standing(
         return Some(NotApplied::RoleReplaced);
     }
     if let Grantee::ServiceAccount(account) = &binding.principal {
-        let refused = account.owner.check_on(&on.node).is_err();
-        return refused.then_some(NotApplied::MisplacedAccount);
+        let granted = (account.owner.check_on(&on.node))
+            .and_then(|()| (binding.role).check_to(binding.role_owner, &binding.principal));
+        return granted.is_err().then_some(NotApplied::MisplacedAccount);
     }
     match is_disabled(providers, principal_uid) {
         None => Some(NotApplied::ProviderGone),
@@ -750,9 +751,14 @@ impl Question<'_> {
 
     fn deny(&self) -> Outcome {
         let kind = kind(self.scope).filter(|_| !self.is_withheld());
-        let held_by = kind.map(|k| self.catalogue.holding(self.permission, k));
+        let mut held_by = kind
+            .map(|k| self.catalogue.holding(self.permission, k))
+            .unwrap_or_default();
+        if matches!(self.who, Who::Account(_)) {
+            held_by.retain(|role| role.is_for_accounts(None));
+        }
         Outcome::Deny {
-            held_by: held_by.unwrap_or_default(),
+            held_by,
             rules: Vec::new(),
         }
     }

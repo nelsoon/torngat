@@ -6,7 +6,7 @@ mod deny;
 
 use std::collections::BTreeSet;
 
-use torngat_api::iam::Node;
+use torngat_api::iam::{ACCOUNT_KEY_ROLE, Node, NodeKind};
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
@@ -92,11 +92,12 @@ struct Plan {
     groups: Vec<usize>,
 }
 
-const ROLES: [&str; 7] = [
+const ROLES: [&str; 8] = [
     "viewer",
     "editor",
     "admin",
     "auditor",
+    ACCOUNT_KEY_ROLE,
     "net-ops",
     "platform.viewer",
     "platform.admin",
@@ -233,7 +234,7 @@ impl Plan {
             && !deleted
             && g.provider == self.provider
             && to_caller
-            && means(g.role, p.name(), g.spot == Spot::Platform)
+            && means(g.role, p.name(), self.node(g.spot).kind())
     }
 
     fn node(&self, spot: Spot) -> Node {
@@ -308,12 +309,19 @@ impl Plan {
 }
 
 /// What each role means, in words: from the permission's name, not from the catalogue.
-pub fn means(role: &str, permission: &str, on_platform: bool) -> bool {
+pub fn means(role: &str, permission: &str, on: NodeKind) -> bool {
+    let on_platform = on == NodeKind::Platform;
     let platform = permission.starts_with("platform.");
     let reads = permission.ends_with(".get") || permission.ends_with(".list");
     let any = |words: &[&str]| words.iter().any(|w| permission.contains(w));
     if platform != on_platform {
         return false;
+    }
+    // The accounts and their keys, where the accounts are, but not to change them.
+    if role == ACCOUNT_KEY_ROLE {
+        let of_accounts = permission.starts_with("iam.serviceAccounts.") && reads;
+        let of_keys = permission.starts_with("iam.serviceAccountKeys.");
+        return on == NodeKind::Organization && (of_accounts || of_keys);
     }
     // Who can sign in and who may do what.
     let access = permission.starts_with("iam.");
@@ -407,8 +415,7 @@ fn the_evaluator_agrees_with_an_independent_model() {
             Outcome::Deny { held_by, rules } => {
                 assert!(rules.is_empty());
                 assert!(gives.is_empty(), "{p} on {node}: {plan:?}");
-                let on_platform = spot == Spot::Platform;
-                let holds = |r: &&str| means(r, p.name(), on_platform);
+                let holds = |r: &&str| means(r, p.name(), node.kind());
                 let known: Vec<_> = ROLES.into_iter().filter(holds).collect();
                 let held_by: Vec<_> = held_by.iter().map(|r| r.as_str()).collect();
                 assert_eq!(held_by, known, "{p} on {node}");

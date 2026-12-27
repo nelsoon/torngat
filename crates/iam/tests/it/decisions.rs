@@ -1,6 +1,6 @@
 //! Decisions, case by case.
 
-use torngat_api::iam::{MAX_ROLE_BINDINGS_PER_NODE, Node, NodeKind, NotApplied};
+use torngat_api::iam::{ACCOUNT_KEY_ROLE, MAX_ROLE_BINDINGS_PER_NODE, Node, NodeKind, NotApplied};
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
@@ -166,8 +166,13 @@ fn a_grant_reaches_what_is_below_it_and_nothing_else() {
             w.grant(100, &at, r.name.as_str(), principal(CORP, "ann"));
             for on in everywhere() {
                 for p in Permission::ALL {
-                    let want =
-                        !r.name.is_platform() && reached.contains(&on) && r.permissions.contains(p);
+                    // The role for service accounts' keys is given on an organization alone.
+                    let is_given =
+                        r.name.as_str() != ACCOUNT_KEY_ROLE || at.kind() == NodeKind::Organization;
+                    let want = !r.name.is_platform()
+                        && is_given
+                        && reached.contains(&on)
+                        && r.permissions.contains(p);
                     let got = w.allows(&ann(), *p, &on);
                     assert_eq!(got, want, "{} on {at}: {p} on {on}", r.name);
                 }
@@ -879,7 +884,8 @@ fn no_one_grants_a_role_they_do_not_hold() {
     }
 }
 
-/// I10: an administrator gives the tenant roles, and no platform role.
+/// I10: an administrator gives the tenant roles, and no platform role; the one for service accounts'
+/// keys on the organization alone.
 #[test]
 fn an_admin_grants_the_four_tenant_roles() {
     let catalogue = Catalogue::predefined();
@@ -897,7 +903,10 @@ fn an_admin_grants_the_four_tenant_roles() {
         for r in catalogue.roles() {
             let ask = |who: &Who| give(&w, &catalogue, who, r.name.as_str(), &on);
             let what = format!("{} on {on}", r.name);
-            if r.name.is_platform() != (on == Node::Platform {}) {
+            let for_the_organization = r.name.as_str() == ACCOUNT_KEY_ROLE;
+            let below = matches!(on.kind(), NodeKind::Folder | NodeKind::Project);
+            if r.name.is_platform() != (on == Node::Platform {}) || (for_the_organization && below)
+            {
                 assert_eq!(ask(&Who::Key), Give::NoSuchRole, "{what}");
                 assert_eq!(ask(&ann()), Give::NoSuchRole, "{what}");
                 continue;

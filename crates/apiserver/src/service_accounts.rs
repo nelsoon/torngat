@@ -24,11 +24,14 @@ use torngat_api::iam::{
     AccountOwner, AccountRef, CreateServiceAccountKeyRequest, CreateServiceAccountRequest,
     KeyLifetimeError, MAX_ACCOUNT_KEYS, MAX_ACCOUNT_KEYS_PER_ORGANIZATION,
     MAX_ACCOUNTS_PER_ORGANIZATION, ServiceAccount, ServiceAccountKey, ServiceAccountMeta,
-    ServiceAccountSpec, ServiceAccountStatus,
+    ServiceAccountSpec, ServiceAccountStatus, UsableFrom,
 };
+use torngat_api::network::IpRange;
 use torngat_api::view::Empty;
 use torngat_api::{Etag, Name};
-use torngat_iam::{AccountKey, AccountKeyCount, AccountKeyRecord, AccountRecord, Format};
+use torngat_iam::{
+    AccountKey, AccountKeyCount, AccountKeyRecord, AccountRecord, Format, Principal,
+};
 use torngat_pki::admin::AdminFingerprint;
 use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Versioned};
 use uuid::Uuid;
@@ -315,6 +318,7 @@ async fn create(
             keys: Vec::new(),
             create_time: now(),
             created_by: by.principal().author(),
+            usable_from: spec.usable_from.clone(),
         }),
         uid,
         said: "created".into(),
@@ -359,30 +363,45 @@ async fn decide(
     let (said, conditions, writes) = match change {
         Change::Create(_) => return Err(ApiError::AlreadyExists(a.path())),
         Change::Update(sent) => {
-            let disabled = account.disabled;
-            let Some(spec) = sent.spec_on(&ServiceAccountSpec { disabled })? else {
+            let is = spec_of(&account);
+            let Some(spec) = sent.spec_on(&is)?.filter(|spec| *spec != is) else {
                 return Ok(None);
             };
-            if spec.disabled == disabled {
-                return Ok(None);
-            }
-            account.disabled = spec.disabled;
-            // An older copy, sent late, would make its keys work again.
-            if !account.disabled && sent.etag().is_none() {
+            spec.validate().map_err(invalid)?;
+            let moved = spec.usable_from != is.usable_from;
+            // What bounds its keys is not theirs to take away. By the uid: a name can be another's.
+            let itself = matches!(by.principal(),
+                Principal::ServiceAccount { account, .. } if account.uid == uid);
+            if moved && itself {
                 return Err(ApiError::FailedPrecondition(format!(
-                    "{}: enabling it needs the etag that it was read with",
+                    "{}: a service account cannot change its own usable_from",
                     a.path()
                 )));
             }
+            // An older copy, sent late, would make its keys work again.
+            let enabled = is.disabled && !spec.disabled;
+            if (enabled || moved) && sent.etag().is_none() {
+                let what = if moved {
+                    "a change of usable_from"
+                } else {
+                    "enabling it"
+                };
+                return Err(ApiError::FailedPrecondition(format!(
+                    "{}: {what} needs the etag that it was read with",
+                    a.path()
+                )));
+            }
+            (account.disabled, account.usable_from) = (spec.disabled, spec.usable_from);
             let each = account.keys.iter();
             let each = each.map(|k| put(key_of(k)?, &account.key_record(k)));
             let writes = each.collect::<Result<_, _>>()?;
-            let said = if account.disabled {
-                "disabled"
-            } else {
-                "enabled"
+            let mut said = match (is.disabled, account.disabled) {
+                (false, true) => vec!["disabled".to_owned()],
+                (true, false) => vec!["enabled".to_owned()],
+                _ => Vec::new(),
             };
-            (said.to_owned(), Vec::new(), writes)
+            said.extend(moved.then(|| from_said(account.usable_from.as_ref())));
+            (said.join(", "), Vec::new(), writes)
         }
         Change::Delete(_) => {
             let mut writes: Vec<_> = account.keys.iter().map(gone).collect::<Result<_, _>>()?;
@@ -414,6 +433,22 @@ async fn decide(
         conditions,
         writes,
     }))
+}
+
+/// What a client says of `account`.
+fn spec_of(account: &AccountRecord) -> ServiceAccountSpec {
+    ServiceAccountSpec {
+        disabled: account.disabled,
+        usable_from: account.usable_from.clone(),
+    }
+}
+
+fn from_said(from: Option<&UsableFrom>) -> String {
+    let Some(from) = from else {
+        return "usable from every address".into();
+    };
+    let ranges: Vec<_> = from.addresses.iter().map(IpRange::to_string).collect();
+    format!("usable from {} alone", ranges.join(", "))
 }
 
 fn key_said(change: &str, key: &AccountKey) -> String {
@@ -543,13 +578,15 @@ fn stored(st: &AppState, a: &AccountName, v: &Versioned) -> ServiceAccount {
 
 /// `account` as a tenant is shown it, its record stored at `revision`.
 fn shown(st: &AppState, account: AccountRecord, revision: u64) -> ServiceAccount {
+    let spec = spec_of(&account);
     let AccountRecord {
         v: _,
         uid,
         owner,
         owner_uid,
         name,
-        disabled,
+        disabled: _,
+        usable_from: _,
         keys,
         create_time,
         created_by,
@@ -564,7 +601,7 @@ fn shown(st: &AppState, account: AccountRecord, revision: u64) -> ServiceAccount
             create_time: Some(create_time),
             created_by: Some(shown_author(created_by)),
         },
-        spec: Some(ServiceAccountSpec { disabled }),
+        spec: Some(spec),
         status: ServiceAccountStatus {
             keys: keys.into_iter().map(shown_key).collect(),
             unreadable: false,
@@ -646,6 +683,7 @@ pub async fn create_service_account(
 ) -> Result<Show<ServiceAccount>, ApiError> {
     let a = AccountName::parse(&org, &query(q)?.service_account_id)?;
     let Only(asked) = body(b)?;
+    asked.spec.validate().map_err(invalid)?;
     let change = Change::Create(asked);
     let (account, revision) = write(&st, by, a, change).await?;
     Ok(Show(shown(&st, kept(account)?, revision)))

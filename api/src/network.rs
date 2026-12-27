@@ -63,7 +63,7 @@ pub struct NetworkInterfaceStatus {
 // ---------- M1 networks ----------
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
 
 /// Largest network: its allocations are kept in its status.
 pub const MAX_PREFIX_ADDRESSES: u32 = 4096;
@@ -284,6 +284,76 @@ impl<'de> Deserialize<'de> for Cidr {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
         Cidr::parse(&s).map_err(serde::de::Error::custom)
+    }
+}
+
+/// The addresses that begin with the same bits, IPv4 or IPv6: `203.0.113.0/24`, `2001:db8:12::/48`.
+/// Not every address there is, and not IPv4 addresses written as IPv6 ones: a caller by one of those
+/// is known by its IPv4 address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct IpRange {
+    addr: IpAddr,
+    prefix: u8,
+}
+
+/// What is wrong with an [`IpRange`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "a range of addresses is 203.0.113.0/24 or 2001:db8:12::/48: at least /1, with every bit after the prefix 0"
+)]
+pub struct IpRangeError;
+
+impl IpRange {
+    pub fn parse(s: &str) -> Result<Self, IpRangeError> {
+        let (addr, prefix) = s.split_once('/').ok_or(IpRangeError)?;
+        let addr: IpAddr = addr.parse().map_err(|_| IpRangeError)?;
+        if !prefix.bytes().all(|b| b.is_ascii_digit()) || prefix.starts_with('0') {
+            return Err(IpRangeError);
+        }
+        let prefix: u8 = prefix.parse().map_err(|_| IpRangeError)?;
+        let (bits, most) = Self::bits(addr);
+        if prefix > most || bits & !Self::mask(prefix) != 0 || addr.to_canonical() != addr {
+            return Err(IpRangeError);
+        }
+        Ok(Self { addr, prefix })
+    }
+
+    /// The bits of an address, the first one the highest, and how many it has.
+    fn bits(addr: IpAddr) -> (u128, u8) {
+        match addr {
+            IpAddr::V4(a) => (u128::from(a.to_bits()) << 96, 32),
+            IpAddr::V6(a) => (a.to_bits(), 128),
+        }
+    }
+
+    /// Of a prefix of 1 to 128.
+    fn mask(prefix: u8) -> u128 {
+        u128::MAX << (128 - u32::from(prefix))
+    }
+
+    pub fn contains(&self, addr: IpAddr) -> bool {
+        let addr = addr.to_canonical();
+        let ((its, _), (first, _)) = (Self::bits(addr), Self::bits(self.addr));
+        addr.is_ipv4() == self.addr.is_ipv4() && its & Self::mask(self.prefix) == first
+    }
+}
+
+impl std::fmt::Display for IpRange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}/{}", self.addr, self.prefix)
+    }
+}
+
+impl Serialize for IpRange {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for IpRange {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        Self::parse(&s).map_err(serde::de::Error::custom)
     }
 }
 

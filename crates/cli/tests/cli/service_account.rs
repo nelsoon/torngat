@@ -203,6 +203,42 @@ async fn a_service_account_is_made_stopped_and_deleted() {
     }
 }
 
+/// The ranges are set whole, with the etag as read, and `--anywhere` takes them away.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_addresses_of_a_service_account_are_set_and_taken_away() {
+    let a = Accounts::new().await;
+    let (four, six) = ("203.0.113.0/24", "2001:db8:12::/48");
+    let from = |v: &Value| v["spec"]["usable_from"]["addresses"].clone();
+    let create = [
+        "create",
+        "acme/ci",
+        "--usable-from",
+        four,
+        "--usable-from",
+        six,
+    ];
+    assert_eq!(from(&a.ok(&create).await.json()), json!([four, six]));
+
+    let o = a.ok(&["usable-from", "acme/app", six]).await;
+    assert_eq!(from(&o.json()), json!([six]));
+    assert!(o.stderr.contains("refused with 401"), "{}", o.stderr);
+    let sent = a.bodies.lock().unwrap().last().unwrap().clone();
+    assert!(serde_json::from_str::<Value>(&sent).unwrap()["etag"].is_string());
+
+    let o = a.ok(&["usable-from", "acme/app", "--anywhere"]).await;
+    assert_eq!(o.json()["spec"], json!({"disabled": false}));
+    assert_eq!(o.stderr, "");
+    for bad in [
+        &["0.0.0.0/0"][..],
+        &["203.0.113.7/24"],
+        &[],
+        &[four, "--anywhere"],
+    ] {
+        let o = a.run(&[&["usable-from", "acme/app"], bad].concat()).await;
+        assert_eq!(o.code, 2, "{bad:?}: {}", o.stderr);
+    }
+}
+
 /// By the name that the list shows. One of another owner is refused with the reason, and gets nothing.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_service_account_is_given_a_role_and_loses_it() {

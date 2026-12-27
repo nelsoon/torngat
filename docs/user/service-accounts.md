@@ -63,6 +63,25 @@ torngat --project acme/web instance list
 - Any other HTTPS client can present the file as its client certificate: see [the user guide](README.md).
 - The key works in your organization alone, at the address where people sign in too.
 
+## Let its keys work from your addresses only
+
+A key that is stolen is of no use elsewhere when the account has the addresses that its program calls from:
+
+```sh
+torngat service-account usable-from acme/deploy 203.0.113.0/24 2001:db8:12::/48
+torngat service-account usable-from acme/deploy --anywhere      # from every address again
+```
+
+- **First ask for the address that the platform sees**, with the program's key and on its machine: `torngat whoami --organization
+  acme` answers it as `source`. Behind address translation it is not the machine's own. If it is the same from two places that
+  should differ, something before the platform hides the addresses: ask your administrator.
+- Give all the ranges each time, at most 16: they take the place of those set before. One address alone is `/32`, or `/128` for
+  IPv6. `create` takes them too, as `--usable-from`.
+- They count at once, for every key of the account. **From any other address a key is refused with `401`, without a reason**, as one
+  that nobody knows.
+- Another program on the same machine, or behind the same translation, has the same address.
+- A service account cannot change its own, also with `admin`. A person with `admin` can, from anywhere.
+
 ## Put a new key in place of an old one
 
 An account can have two keys, ended ones among them:
@@ -70,6 +89,23 @@ An account can have two keys, ended ones among them:
 1. Add a second key (`key create`, with another name).
 2. Give the program the new file.
 3. When it works, remove the old key: `torngat service-account key delete acme/deploy ci`.
+
+## Let somebody replace keys, and nothing else
+
+```sh
+torngat access grant service-account-key-admin user:corp/00u1ab2cd --org acme
+```
+
+- They see the service accounts, and make and delete keys. They give no role, and make, change and delete no account.
+- **They can act as any service account of the organization**: whoever makes a key can use it. So give no service account `admin`
+  on the organization, or this role is a way to become an administrator.
+- They can also stop any program, by deleting its keys.
+- They cannot change the [addresses](#let-its-keys-work-from-your-addresses-only) that an account's keys work from. So with
+  addresses set, a key that they make is of no use to them elsewhere.
+- **When you take the role away, the keys that they made stay**, until each one's end, up to 366 days. Look at the keys of every account
+  (`torngat service-account list --org acme`, then `get`: `created_by` says who made a key), and delete theirs. A deny rule
+  about the person does not help there: with such a key they are the account, not themselves.
+- It cannot be given to a service account: a program that replaces keys by itself is not possible yet.
 
 ## If a key is stolen
 
@@ -82,8 +118,8 @@ torngat service-account enable acme/deploy
 
 - **Delete the stolen key before `enable`, or both keys when you are not sure which one it is**: `enable` makes every key that is
   still there work again. Then make new keys.
-- While your organization is [frozen](projects.md), you can disable the account and delete its keys. `enable` and new keys are
-  refused until the freeze is lifted.
+- While your organization is [frozen](projects.md), you can disable the account and delete its keys. `enable`, new keys and a change of
+  its addresses are refused until the freeze is lifted.
 
 ## All commands
 
@@ -91,6 +127,7 @@ torngat service-account enable acme/deploy
 |---|---|
 | See the accounts of an organization, and when their keys end | `torngat service-account list --org acme` |
 | See one | `torngat service-account get acme/deploy` |
+| Set the addresses that its keys work from | `torngat service-account usable-from acme/deploy 203.0.113.0/24` |
 | Delete one, with its keys | `torngat service-account delete acme/deploy` |
 
 - `delete` asks you to type the account's name (`--confirm NAME` without a terminal). An account that you make later under the same
@@ -108,7 +145,9 @@ torngat service-account enable acme/deploy
   that **only if you made the file**. In a folder that others can write to it can be somebody else's key, who would then be the
   service account. Else give another `--out`.
 - **`401` with a key that should work.** The key ended or was removed, or its account is disabled: `torngat service-account get`
-  shows which. Or the address is wrong: a service account's key is taken at port 8443 of the controllers only, not at
+  shows which. Or the program calls from an address that the account does not have (`usable_from`): set the
+  [addresses](#let-its-keys-work-from-your-addresses-only) right, and wait a minute if it is still refused. Or the address of the
+  platform is wrong: a service account's key is taken at port 8443 of the controllers only, not at
   `127.0.0.1:8080`, where the client goes when it is given no address. A program that goes on with a removed key is told
   `429` after a while: give it the new one, or stop it.
 - **`403`.** The account has no role that allows it there.

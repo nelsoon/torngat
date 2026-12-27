@@ -43,7 +43,7 @@ use crate::auth::Authorized;
 use crate::auth::bounds::{PROVIDER_READS_EACH, READS_EACH, ReadPlace, ReadPlaces};
 use crate::auth::emergency;
 use crate::auth::exchange::Exchanges;
-use crate::auth::{Source, account, session};
+use crate::auth::{Peer, Source, account, session};
 use crate::handlers::{last_segment, now};
 use crate::identity_providers::whole_record;
 use crate::load::{LOAD_WITHIN, Stamp, given_on};
@@ -524,9 +524,14 @@ pub(crate) fn checks(record: &IdentityProvider) -> torngat_oidc::Provider {
 /// administrator's key where there is no such organization.
 pub(crate) async fn whoami(
     Extension(authorized): Extension<Authorized>,
+    from: Option<Extension<Peer>>,
 ) -> Result<Show<WhoAmI>, ApiError> {
     authorized.there()?;
-    Ok(Show(who(authorized.principal().clone())))
+    let mut is = who(authorized.principal().clone());
+    if let WhoAmI::ServiceAccount { source, .. } = &mut is {
+        *source = from.map(|Extension(Peer(address))| address);
+    }
+    Ok(Show(is))
 }
 
 /// What a caller is told of itself.
@@ -536,6 +541,7 @@ pub(crate) fn who(by: Principal) -> WhoAmI {
         Principal::ServiceAccount { account, .. } => WhoAmI::ServiceAccount {
             name: account.owner.full_name(&account.name),
             uid: account.uid,
+            source: None,
         },
         Principal::User(person) => WhoAmI::User {
             organization: match person.owner {

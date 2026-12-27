@@ -69,7 +69,7 @@ described! {
         NewRoleBindingSpec, RoleName, RoleOwner, CreateRoleBindingRequest, Origin,
         RoleBindingMeta, NotApplied, RoleBindingStatus, RoleBinding, Policy, Role,
         CreateRoleRequest, UpdateRoleRequest, PermissionDenied, ServiceAccountMeta,
-        ServiceAccountSpec, ServiceAccountKey, ServiceAccountStatus, ServiceAccount,
+        UsableFrom, ServiceAccountSpec, ServiceAccountKey, ServiceAccountStatus, ServiceAccount,
         CreateServiceAccountRequest, CreateServiceAccountKeyRequest;
     crate::identity: SubjectClaim, TokenAlgorithm, IdentityProviderSpec, IdentityProviderStatus,
         IdentityProvider, DisableIdentityProvider, EnableIdentityProvider, Groups;
@@ -78,7 +78,7 @@ described! {
         JoinTokenInfo;
     crate::meta: Etag, Cell, ObjectMeta, Object<S, St>;
     crate::name: Name, Scope;
-    crate::network: Cidr, Binding, NetworkInterfaceSpec, NetworkInterfaceStatus, TrafficRole,
+    crate::network: Cidr, IpRange, Binding, NetworkInterfaceSpec, NetworkInterfaceStatus, TrafficRole,
         HostNetworkSpec, HostNetworkStatus, PoolScope, IpPool, ProviderNetworkSpec, NodeEgress,
         NodeNetworks, NetworkSpec, NetworkStatus, InterfaceRef, InterfaceStatus, NetworkInterface,
         HostNetwork, ProviderNetwork, Network;
@@ -481,6 +481,27 @@ fn what_a_name_s_reader_refuses_its_schema_refuses() {
                 json!("010.0.0.0/8"),
                 json!("::/0"),
                 json!(" 10.0.0.0/8"),
+            ],
+        ),
+        (
+            "network::IpRange",
+            vec![
+                json!("203.0.113.0/24"),
+                json!("128.0.0.0/1"),
+                json!("2001:db8:12::/48"),
+                json!("2001:db8::7/128"),
+            ],
+            vec![
+                json!("0.0.0.0/0"),
+                json!("::/0"),
+                json!("203.0.113.0"),
+                json!("203.0.113.0/024"),
+                json!("203.0.113.0/33"),
+                json!("203.0.113.7/24"),
+                json!("::ffff:203.0.113.0/120"),
+                json!("app/24"),
+                json!(24),
+                json!(null),
             ],
         ),
         (

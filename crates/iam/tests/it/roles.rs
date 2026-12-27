@@ -2,7 +2,7 @@
 
 use std::collections::BTreeSet;
 
-use torngat_api::iam::NodeKind;
+use torngat_api::iam::{ACCOUNT_KEY_ROLE, NodeKind};
 use torngat_iam::{Catalogue, CatalogueError, KEY_ONLY, Permission, Role};
 
 use crate::world::role;
@@ -90,13 +90,13 @@ iam.tagKeys.create: admin
 iam.tagKeys.delete: admin
 iam.tagBindings.create: admin
 iam.tagBindings.delete: admin
-iam.serviceAccounts.list: admin, auditor
+iam.serviceAccounts.list: admin, auditor, service-account-key-admin
 iam.serviceAccounts.create: admin
-iam.serviceAccounts.get: admin, auditor
+iam.serviceAccounts.get: admin, auditor, service-account-key-admin
 iam.serviceAccounts.update: admin
 iam.serviceAccounts.delete: admin
-iam.serviceAccountKeys.create: admin
-iam.serviceAccountKeys.delete: admin
+iam.serviceAccountKeys.create: admin, service-account-key-admin
+iam.serviceAccountKeys.delete: admin, service-account-key-admin
 platform.organizations.list: platform.viewer, platform.admin
 platform.organizations.create: platform.admin
 platform.organizations.get: platform.viewer, platform.admin
@@ -195,7 +195,23 @@ platform.placement.list: platform.admin
     assert_eq!(found, KNOWN);
 }
 
-/// I1: the six roles, their titles, and where each is granted.
+/// S-R25 (Q733 b): the role for service accounts' keys holds four permissions and no other, none of
+/// which gives a role or changes an account. Whoever is `admin` holds them all, and so gives it.
+#[test]
+fn the_key_role_is_exactly_four_permissions() {
+    let names: Vec<_> = holds(ACCOUNT_KEY_ROLE).iter().map(|p| p.name()).collect();
+    let mut known = [
+        "iam.serviceAccounts.list",
+        "iam.serviceAccounts.get",
+        "iam.serviceAccountKeys.create",
+        "iam.serviceAccountKeys.delete",
+    ];
+    known.sort_by_key(|n| names.iter().position(|name| name == n));
+    assert_eq!(names, known);
+    assert!(holds(ACCOUNT_KEY_ROLE).is_subset(&holds("admin")));
+}
+
+/// I1: the seven roles, their titles, and where each is granted.
 #[test]
 fn the_predefined_roles_known_answer() {
     let known = [
@@ -203,6 +219,7 @@ fn the_predefined_roles_known_answer() {
         ("editor", "Editor"),
         ("admin", "Administrator"),
         ("auditor", "Auditor"),
+        (ACCOUNT_KEY_ROLE, "Service account key administrator"),
         ("platform.viewer", "Platform viewer"),
         ("platform.admin", "Platform administrator"),
     ];
@@ -214,8 +231,11 @@ fn the_predefined_roles_known_answer() {
         let on = |kind| r.is_for(kind);
         let platform = PLATFORM_ROLES.contains(&r.name.as_str());
         assert_eq!(on(NodeKind::Platform), platform, "{}", r.name);
-        for kind in [NodeKind::Organization, NodeKind::Folder, NodeKind::Project] {
-            assert_eq!(on(kind), !platform, "{}", r.name);
+        assert_eq!(on(NodeKind::Organization), !platform, "{}", r.name);
+        // The accounts there are belong to an organization.
+        let below = !platform && r.name.as_str() != ACCOUNT_KEY_ROLE;
+        for kind in [NodeKind::Folder, NodeKind::Project] {
+            assert_eq!(on(kind), below, "{}", r.name);
         }
         assert!(!r.description.is_empty());
     }
@@ -299,8 +319,8 @@ fn no_role_reaches_a_key_only_permission() {
         Permission::ComputeInstancesGet,
         Permission::PlatformNodesGet,
     );
-    assert_eq!(with("mine", tenant), Ok(7));
-    assert_eq!(with("platform.mine", platform), Ok(7));
+    assert_eq!(with("mine", tenant), Ok(8));
+    assert_eq!(with("platform.mine", platform), Ok(8));
     for (name, p) in [("mine", platform), ("platform.mine", tenant)] {
         assert_eq!(with(name, p), Err(CatalogueError::Misplaced(role(name), p)));
     }

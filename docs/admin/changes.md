@@ -546,7 +546,8 @@ of its reads, lists, creates and changes:
 
 - The API gives a user or a group of an organization's identity provider a role, on the organization or on one project:
   `POST` to `/v1/orgs/{org}/roleBindings` or `/v1/orgs/{org}/projects/{project}/roleBindings`. `GET` lists what was given,
-  `DELETE` with the id takes it away, from the next request on. The roles are `viewer`, `editor`, `auditor` and `admin`.
+  `DELETE` with the id takes it away, from the next request on. The roles are `viewer`, `editor`, `auditor` and `admin`,
+  and on an organization `service-account-key-admin`, for the keys of its service accounts alone.
 - `torngat access grant`, `list` and `revoke` do the same ([Roles and access](cli.md#roles-and-access)). `torngat role list`
   and `GET /v1/roles` list the roles, and `GET /v1/roles/{role}` all that one allows, to every caller that is let in. The two `platform.` roles there are for
   those who run the platform, and cannot be given yet.
@@ -557,7 +558,7 @@ of its reads, lists, creates and changes:
   `description` and a list of `permissions`; `GET` lists them, and `GET`, `PATCH` and `DELETE` on
   `/v1/orgs/{org}/roles/{role}` read, change and delete one. Whoever makes one, or adds to one, holds each of its
   permissions on the organization. Some permissions are only in the roles above: the answer names the one that is.
-  Everyone of the organization can read them; the list has the four roles above too, with no `owner`. `admin` holds the
+  Everyone of the organization can read them; the list has the five roles above too, with no `owner`. `admin` holds the
   permissions for this: `iam.roles.create`, `iam.roles.update` and `iam.roles.delete`. To give one, send
   `"role_owner": "organization"` beside `role` in the `spec` of the role binding.
 - `torngat role create`, `update` and `delete` do the same, `torngat role list --org` lists them, and `torngat access grant`
@@ -613,7 +614,19 @@ of its reads, lists, creates and changes:
   new one in the old one's place, then remove the old one.
 - Under a [freeze](organizations.md#freeze-a-customer), an account can still be turned off and a key removed. Nothing else of
   an account is changed, and none is turned on, before the lift.
-- One that cannot be read is in the list with `unreadable`. None of its keys works; delete it and make it again.
+- An account can have the addresses that its keys work from (`usable_from`): see
+  [service accounts](../user/service-accounts.md#let-its-keys-work-from-your-addresses-only). **The API compares the address of the
+  connection.** With a balancer, a proxy or address translation before port 8443 that puts its own address in place of the
+  caller's, every caller has that one address, and customers cannot tell their programs apart by it: have it pass connections on
+  with the caller's address, or tell your customers. `X-Forwarded-For` and the PROXY protocol are not read.
+- **Update every controller, and every `torngat` client, before an account is given addresses.** One of an earlier release does not know
+  them:
+  - while an earlier controller leads, it shows such an account as `unreadable`. None of its keys works, the account cannot be
+    disabled there, and none of its keys can be removed. **Do not delete the account for that**: it is whole again once an
+    updated controller leads;
+  - an earlier client cannot read such an account: `list`, `get`, `enable` and `key delete` fail.
+- Once every controller is updated, one that cannot be read is in the list with `unreadable`. None of its keys works; delete it
+  and make it again.
 - `torngat service-account` makes, lists, stops and deletes them, and adds and removes their keys. `key create --out FILE` makes the key on
   the machine it runs on ([Service accounts](../user/service-accounts.md)).
 

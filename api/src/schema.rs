@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use crate::iam::{PLATFORM_ROLE_PREFIX, RoleName};
 use crate::meta::ObjectMeta;
 use crate::name::MAX_NAME_LEN;
-use crate::network::Cidr;
+use crate::network::{Cidr, IpRange};
 use crate::node::{Role, UNKNOWN_PARTS, UnknownParts};
 use crate::view::{View, ViewMeta};
 use crate::{Name, Object};
@@ -173,6 +173,9 @@ text! {
     Cidr:
         "pattern" = format!("^({OCTET}\\.){{3}}{OCTET}/(3[0-2]|[12]?[0-9])$"),
         "description" = "An IPv4 network, `a.b.c.d/n`; the bits after the first `n` are zero.";
+    IpRange:
+        "format" = "ip-range",
+        "description" = "A range of addresses, IPv4 or IPv6, as `203.0.113.0/24`: the number is 1 or more, and the bits after that many are zero.";
 }
 
 /// A map from a role to a `V`: no key but a role's name.

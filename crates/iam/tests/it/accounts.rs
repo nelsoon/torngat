@@ -2,7 +2,8 @@
 
 use time::OffsetDateTime;
 use torngat_api::iam::{
-    AccountOwner, AccountRef, MAX_ROLE_BINDINGS_PER_NODE, Node, NotApplied, Principal, RoleOwner,
+    ACCOUNT_KEY_ROLE, AccountOwner, AccountRef, MAX_ROLE_BINDINGS_PER_NODE, Node, NotApplied,
+    Principal, RoleOwner,
 };
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
@@ -448,6 +449,74 @@ fn an_account_adds_no_key_and_gives_no_role_that_does() {
         for r in ["viewer", "editor", "auditor"] {
             assert_eq!(give(&app, r), Give::Yes, "{r} on {on}");
         }
+    }
+}
+
+/// S-R25: a stored grant of the key role to an account gives nothing, neither the keys nor the read of
+/// the accounts, and is told to the log. A person has the role on the organization. On a project it
+/// gives nothing: no project has accounts of its own yet. An account that is `admin` gives the role
+/// to nobody, as it lacks a permission of it; a person who is `admin` does.
+#[test]
+fn a_key_role_grant_to_an_account_gives_nothing() {
+    let catalogue = Catalogue::predefined();
+    let (acme, dev) = (org("acme"), project("acme", "dev"));
+    let (app, boss) = (account(&acme, 50), account(&acme, 51));
+    let of_role = &catalogue.role(&role(ACCOUNT_KEY_ROLE)).unwrap().permissions;
+    let mut w = world();
+    w.grant(100, &acme, ACCOUNT_KEY_ROLE, to(&app));
+    w.grant(101, &acme, ACCOUNT_KEY_ROLE, principal(CORP, "ann"));
+    w.grant(102, &dev, ACCOUNT_KEY_ROLE, principal(CORP, "bob"));
+    w.grant(103, &acme, "admin", to(&boss));
+    w.grant(104, &acme, "admin", principal(CORP, "ada"));
+    let person = |id: &str| {
+        Who::User(User {
+            owner: Owner::Organization(uid(1)),
+            provider_uid: uid(CORP),
+            id: id.to_owned(),
+            groups: Groups::NotStated,
+            emergency: false,
+        })
+    };
+    for p in Permission::ALL {
+        assert!(!w.allows(&who(&app), *p, &acme), "{p}");
+        assert!(!w.allows(&person("bob"), *p, &dev), "{p}");
+        let held = of_role.contains(p);
+        assert_eq!(w.allows(&person("ann"), *p, &acme), held, "{p}");
+    }
+    let facts = w.facts(&dev);
+    let told: Vec<_> = damaged(&catalogue, &facts)
+        .map(|(on, _, why)| (on, why))
+        .collect();
+    assert_eq!(told, [(&acme, NotApplied::MisplacedAccount)]);
+    let give = |who: &Who| {
+        let key_role = role(ACCOUNT_KEY_ROLE);
+        may_give(&catalogue, &w.facts(&acme), who, &key_role, scope(&acme)).unwrap()
+    };
+    let add_key = Permission::IamServiceAccountKeysCreate;
+    assert_eq!(give(&who(&boss)), Give::NotHeld(Some(add_key)));
+    assert_eq!(give(&person("ada")), Give::Yes);
+}
+
+/// An account that is refused is told of no role that it can never hold; a person is told of it.
+#[test]
+fn a_refused_account_is_not_told_of_the_key_role() {
+    let (w, acme) = (world(), org("acme"));
+    let app = who(&account(&acme, 50));
+    let told = |who: &Who, p| match w.ask(who, p, &acme) {
+        Ok(Outcome::Deny { held_by, .. }) => held_by,
+        other => panic!("{other:?}"),
+    };
+    let key_role = role(ACCOUNT_KEY_ROLE);
+    for p in [
+        Permission::IamServiceAccountsList,
+        Permission::IamServiceAccountsGet,
+        Permission::IamServiceAccountKeysDelete,
+    ] {
+        let mut to_ann = told(&ann(), p);
+        assert!(to_ann.contains(&key_role), "{p}: {to_ann:?}");
+        to_ann.retain(|r| *r != key_role);
+        assert_eq!(told(&app, p), to_ann, "{p}");
+        assert!(to_ann.contains(&role("admin")), "{p}");
     }
 }
 

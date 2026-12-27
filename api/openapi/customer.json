@@ -3194,6 +3194,11 @@
         ],
         "type": "object"
       },
+      "IpRange": {
+        "description": "A range of addresses, IPv4 or IPv6, as `203.0.113.0/24`: the number is 1 or more, and the bits after that many are zero.",
+        "format": "ip-range",
+        "type": "string"
+      },
       "Limit": {
         "description": "One limit: the same for every volume (`value`), or by the volume's size (`per_gib`, within `min` and `max`).",
         "properties": {
@@ -4535,6 +4540,17 @@
           "disabled": {
             "description": "While it is set, its keys do not work.",
             "type": "boolean"
+          },
+          "usable_from": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UsableFrom"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where its keys work; everywhere if absent. A change of it needs the account's etag, and an account cannot change its own."
           }
         },
         "required": [
@@ -4549,6 +4565,17 @@
           "disabled": {
             "description": "While it is set, its keys do not work.",
             "type": "boolean"
+          },
+          "usable_from": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/UsableFromInput"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where its keys work; everywhere if absent. A change of it needs the account's etag, and an account cannot change its own."
           }
         },
         "type": "object"
@@ -4560,6 +4587,28 @@
           "disabled": {
             "description": "While it is set, its keys do not work.",
             "type": "boolean"
+          },
+          "usable_from": {
+            "anyOf": [
+              {
+                "additionalProperties": false,
+                "description": "Where the keys of a service account work. Elsewhere they are refused as keys that nobody has.",
+                "properties": {
+                  "addresses": {
+                    "description": "The ranges that the caller's address is in one of, 1 to 16: the address that the API sees, which is a balancer's when one stands before it and puts its own in place.",
+                    "items": {
+                      "$ref": "#/components/schemas/IpRange"
+                    },
+                    "type": "array"
+                  }
+                },
+                "type": "object"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Where its keys work; everywhere if absent. A change of it needs the account's etag, and an account cannot change its own."
           }
         },
         "type": "object"
@@ -4900,6 +4949,39 @@
         "required": [
           "part",
           "bytes"
+        ],
+        "type": "object"
+      },
+      "UsableFrom": {
+        "description": "Where the keys of a service account work. Elsewhere they are refused as keys that nobody has.",
+        "properties": {
+          "addresses": {
+            "description": "The ranges that the caller's address is in one of, 1 to 16: the address that the API sees, which is a balancer's when one stands before it and puts its own in place.",
+            "items": {
+              "$ref": "#/components/schemas/IpRange"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "addresses"
+        ],
+        "type": "object"
+      },
+      "UsableFromInput": {
+        "additionalProperties": false,
+        "description": "Where the keys of a service account work. Elsewhere they are refused as keys that nobody has.",
+        "properties": {
+          "addresses": {
+            "description": "The ranges that the caller's address is in one of, 1 to 16: the address that the API sees, which is a balancer's when one stands before it and puts its own in place.",
+            "items": {
+              "$ref": "#/components/schemas/IpRange"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "addresses"
         ],
         "type": "object"
       },
@@ -5325,6 +5407,14 @@
               "name": {
                 "description": "Its full name, its owner in it: `orgs/acme/projects/dev/serviceAccounts/app`.",
                 "type": "string"
+              },
+              "source": {
+                "description": "The address that the API sees the caller at: what `usable_from` of the account is compared with.",
+                "format": "ip",
+                "type": [
+                  "string",
+                  "null"
+                ]
               },
               "uid": {
                 "format": "uuid",

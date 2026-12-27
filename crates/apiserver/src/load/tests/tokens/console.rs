@@ -126,6 +126,9 @@ struct Open {
 pub(super) async fn serve(app: axum::Router, from: &Limited) -> std::net::SocketAddr {
     let app = app
         .layer(axum::Extension(Listener::Network))
+        .layer(axum::Extension(crate::auth::Peer::of(
+            [127, 0, 0, 1].into(),
+        )))
         .layer(axum::Extension(from.clone()));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = listener.local_addr().unwrap();
@@ -701,6 +704,29 @@ async fn an_open_console_ends_with_a_service_account_s_key() {
     assert_eq!(open.end().await, (1008, SIGNED_OUT.to_owned()));
     let late = (now() - ends).whole_seconds();
     assert!(now() >= ends && late <= 2, "{late}");
+    a.s.end().await;
+}
+
+/// S-R27: an open console goes on while its caller's address is in the ranges of the account, and ends at
+/// the look after they are set to others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_open_console_ends_as_its_address_is_taken_out() {
+    let app = format!("{ALL}/app");
+    let a = Served::new(SOON, LONG).await;
+    with_app(&a).await;
+    let ranges = async |range: &str| {
+        let read = a.s.e.done("GET", &app, json!({})).await;
+        let spec = json!({"usable_from": {"addresses": [range]}});
+        let body = json!({"etag": read["metadata"]["etag"], "spec": spec});
+        a.s.e.done("PATCH", &app, body).await;
+    };
+    let mut open = a.console_by_key(1).await;
+    ranges("127.0.0.0/8").await;
+    open.stays_open(SOON * 4).await;
+    ranges("192.0.2.0/24").await;
+    assert_eq!(open.end().await, (1008, SIGNED_OUT.to_owned()));
+    let refused = a.asked_by_key(1).await.err();
+    assert_eq!(refused, Some(StatusCode::UNAUTHORIZED));
     a.s.end().await;
 }
 

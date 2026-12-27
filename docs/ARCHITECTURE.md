@@ -841,7 +841,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
 
   **Roles** are in the same crate. A role is a named list of
   permissions; the roles there are (`Catalogue`: `viewer`, `editor`, `admin`, `auditor` on an
-  organization, a folder or a project; `platform.viewer`, `platform.admin` on the platform) are a
+  organization, a folder or a project; `service-account-key-admin` on an organization, for people alone
+  (`RoleName::check_on`, `check_to`); `platform.viewer`, `platform.admin` on the platform) are a
   value given to each decision, so that customers' own roles are more entries of it. A role
   binding (`api/src/iam.rs`; people say *grant*) gives one role to one user, group or service account on one node,
   and reaches everything below that node. As stored (`iam/<the node's path>/bindings/<id>`, `BindingRecord` in
@@ -933,8 +934,10 @@ Only the API writes a type's record; the controller's passes read it, whether it
   `.../{account}/keys`. The gate of the customers' network listener takes a recorded key (`customers_router`), and no other. A key is recorded by the fingerprint of its public half alone. Stored in `iam`, each value
   with its version (`crates/iam/src/account.rs`): the account (`orgs/<org>/serviceaccounts/<name>`), each key under
   its fingerprint (`orgs/<org>/accountkeys/<fingerprint>`, its 64 hex digits in two halves:
-  whose it is, by the uid of the account and of the organization (`organization_uid`), its end, and whether the
-  account is disabled), and how many there are (`orgs/<org>/accountkeycount`).
+  whose it is, by the uid of the account and of the organization (`organization_uid`), its end, whether the
+  account is disabled, and the addresses that it works from), and how many there are (`orgs/<org>/accountkeycount`).
+  Those addresses (`usable_from`, up to 16 ranges) are compared with the connection's own, which each listener puts on its
+  requests (`auth::Peer`), when the key is checked: outside them it is a key that nobody has. No header is asked.
   Every write is one transaction on the organization's state key, active, and puts it again; a key's record is
   written only with its account's. So the limits are exact: 256 accounts and 2,048 keys an organization, 2 keys an
   account, ended ones among them. An account whose record cannot be read is listed as `unreadable`, and takes no
