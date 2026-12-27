@@ -1259,6 +1259,7 @@ async fn belongs(
         Ok(true) => Ok(Some(Decided {
             caller: caller.clone(),
             nodes: read.nodes,
+            asked_at: None,
         })),
         Ok(false) => Err(refused()),
         Err(e) => {
@@ -1455,6 +1456,7 @@ async fn decide(
             Ok(Some(Decided {
                 caller: caller.clone(),
                 nodes: read.nodes,
+                asked_at: judged.asked_at,
             }))
         }
         Ok(refused @ Outcome::Deny { .. }) => Err(denied(would_do(permission, refused)?)),
@@ -1545,6 +1547,8 @@ struct Decided {
     caller: Caller,
     /// From the root down; none for the administrator's key on the platform.
     nodes: Vec<NodeRead>,
+    /// When it was decided, if a formula had a say in it ([`Judged::asked_at`]).
+    asked_at: Option<tokio::time::Instant>,
 }
 
 /// A request that was let in, for its handler: who makes it, the organization and the project in its

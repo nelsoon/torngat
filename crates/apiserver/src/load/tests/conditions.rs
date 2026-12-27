@@ -9,7 +9,7 @@ use futures_util::stream::FuturesUnordered;
 use torngat_api::deny::MAX_DENY_RULES_PER_ORGANIZATION;
 use torngat_iam::{MAX_CONDITIONS_PER_NODE, MAX_FORMULA_LEN};
 
-use super::grants::{ACME, give, parsed};
+use super::grants::{ACME, give, parsed, with_granter};
 use super::tags::named::naming;
 use super::tags::{KEYS, env_key};
 use super::*;
@@ -19,7 +19,7 @@ use crate::testing::FormulaProgram;
 const UNANSWERED: &str = "CONDITION_UNANSWERED";
 
 /// A condition with the formula `text`, which names no tag.
-fn cond(text: &str) -> Value {
+pub(super) fn cond(text: &str) -> Value {
     json!({"title": "", "formula": {"env": "condition/1", "text": text, "tags": []}})
 }
 
@@ -85,7 +85,7 @@ impl Drop for Opens {
 
 impl Env {
     /// The conditions of this API are judged by a program that `says` this.
-    fn judged_by(
+    pub(super) fn judged_by(
         &mut self,
         says: impl Fn(&Value) -> Option<Value> + Send + Sync + 'static,
     ) -> FormulaProgram {
@@ -95,7 +95,13 @@ impl Env {
     }
 
     /// Gives `role` on `on` to `id` under `condition`: the uid of the role binding.
-    async fn grant_under(&self, on: &Scope, role: &str, id: &str, condition: Value) -> Uuid {
+    pub(super) async fn grant_under(
+        &self,
+        on: &Scope,
+        role: &str,
+        id: &str,
+        condition: Value,
+    ) -> Uuid {
         let binding = Uuid::now_v7();
         let node_uid = uid(&self.store, on).await;
         let mut record = grant(binding, on, Some(node_uid), role, id);
@@ -118,8 +124,32 @@ impl Env {
     }
 }
 
+/// A program that says of every formula what it was told to last: its first answer is true.
+#[derive(Clone)]
+pub(super) struct Says(Arc<AtomicUsize>);
+
+impl Says {
+    pub(super) fn new() -> Self {
+        Self(Arc::new(AtomicUsize::new(1)))
+    }
+
+    /// From now on: true, false or, for `None`, nothing.
+    pub(super) fn now(&self, answer: Option<bool>) {
+        self.0
+            .store(answer.map_or(2, usize::from), Ordering::SeqCst);
+    }
+
+    pub(super) fn of(&self, request: &Value) -> Option<Value> {
+        let one = match self.0.load(Ordering::SeqCst) {
+            2 => json!({"failed": "other"}),
+            answer => json!({"value": answer == 1}),
+        };
+        Some(texts(request).iter().map(|_| one.clone()).collect())
+    }
+}
+
 /// That it was refused for want of an answer, to come again.
-fn open((status, v): &(u16, Value)) {
+pub(super) fn open((status, v): &(u16, Value)) {
     let reason = &v["error"]["details"][0]["reason"];
     assert_eq!((*status, reason), (503, &json!(UNANSWERED)), "{v}");
 }
@@ -641,6 +671,92 @@ async fn a_rule_on_what_a_role_has_is_asked_when_it_is_given() {
         assert_eq!(got.0, 200, "{text}: {}", got.1);
         assert_eq!(program.asked().len(), before);
         e.no_rule("r").await;
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// What a handler asks besides, when it has no answer. The policy of a project is answered with its own
+/// role bindings, and those above it are said to be hidden, as from who may not list them. A role that
+/// somebody has already is refused as that, without saying which role binding gives it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_is_told_besides_does_not_wait_for_an_answer() {
+    let mut e = Env::new().await;
+    let _program = e.judged_by(all_said);
+    e.grant(&org(), "viewer", "vic").await;
+    let policy = "/v1/orgs/acme/projects/web/policy";
+    for (who, text, shown) in [
+        ("pat", "yes", true),
+        ("pit", "no", false),
+        ("pol", "costly", false),
+    ] {
+        e.grant(&web(), "auditor", who).await;
+        e.grant_under(&org(), "auditor", who, cond(text)).await;
+        let (status, v) = e.sends_as(who, "GET", policy, json!(null)).await;
+        assert_eq!(status, 200, "{text}: {v}");
+        let all = v["bindings"].as_array().unwrap();
+        let is_above = |b: &Value| b["metadata"]["node"] == json!(node(&org()));
+        assert_eq!(all.iter().any(is_above), shown, "{text}: {v}");
+        assert_eq!(v["inherited_hidden"], json!(!shown), "{text}");
+    }
+
+    e.grant(&org(), "granter", "ann").await;
+    e.grant(&org(), "viewer", "ann").await;
+    let ann = As(e.user("ann").0, with_granter());
+    let body = give("viewer", "user", "vic");
+    for (text, says_which) in [("costly", false), ("yes", true)] {
+        e.grant_under(&org(), "auditor", "ann", cond(text)).await;
+        let (status, _, v) = e.call(ann.clone(), "POST", ACME, body.clone()).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{text}: {v}");
+        let which = &parsed(&v)["error"]["details"][0]["metadata"]["role_binding"];
+        assert_eq!(which.is_string(), says_which, "{text}: {v}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// The list of an organization's freezes, which no deny rule can keep from anybody, still needs a role:
+/// whose only one has a condition without an answer is told to come again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_freezes_are_shown_when_the_only_role_is_known_to_count() {
+    let mut e = Env::new().await;
+    let _program = e.judged_by(all_said);
+    for (text, want) in [("yes", 200), ("no", 403), ("costly", 503)] {
+        e.grant_under(&org(), "viewer", text, cond(text)).await;
+        let got = e
+            .sends_as(text, "GET", "/v1/orgs/acme/freezes", json!(null))
+            .await;
+        assert_eq!(got.0, want, "{text}: {}", got.1);
+        if want == 503 {
+            open(&got);
+        }
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// A change that says what only the server sets is compared with what is there, for who may read it:
+/// while it is not known whether they may, it is to come again, and nothing is changed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_change_waits_to_know_whether_its_caller_may_read() {
+    let mut e = Env::new().await;
+    let _program = e.judged_by(all_said);
+    let made = e.status(Roles::default(), "POST", NEW_NETWORK).await;
+    assert_eq!(made, 200);
+    let one = format!("{NETWORKS}/n1");
+    let stored = async || {
+        let key = at("network/orgs/acme/projects/web/networks/n1");
+        e.store.get(&key).await.unwrap().unwrap()
+    };
+    let before = stored().await;
+    e.role("changer", 1, &["network.networks.update"]).await;
+    let change = json!({"labels": {"a": "b"}, "metadata": {"name": "n1"}});
+    for (who, want) in [("no", 400), ("costly", 503), ("yes", 200)] {
+        e.give_own(ACME, "changer", who).await;
+        e.grant_under(&web(), "viewer", who, cond(who)).await;
+        let got = e.sends_as(who, "PATCH", &one, change.clone()).await;
+        assert_eq!(got.0, want, "{who}: {}", got.1);
+        if want == 503 {
+            open(&got);
+        }
+        assert_eq!(stored().await != before, want == 200, "{who}");
     }
     e.store.shutdown().await.unwrap();
 }

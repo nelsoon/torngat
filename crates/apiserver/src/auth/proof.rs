@@ -17,7 +17,8 @@
 //!
 //! A person's session and a service account's key can end by their own time while the request's body
 //! arrives, which changes nothing in the store: once that time is over, the caller is checked again
-//! before the write is sent.
+//! before the write is sent. So can what a formula says of the time (#559): a decision that rests on one is
+//! made again before the write when it is older than [`ANSWERS_HOLD`].
 //!
 //! Only the first commit of a request is proved. A later write that ends what that commit began is
 //! made with [`Authorized::finishing`], or on the store itself: a role taken away in between must
@@ -35,6 +36,11 @@ use torngat_store::{
 use super::*;
 use crate::crud::{CAS_RETRIES, retry_wait};
 use crate::tenancy::{Resolved, changed, resolved};
+
+/// How long what a formula said lets a write be made (owner's decision Q807). Of what it reads only the
+/// time can change without failing the proof: every write of a tag puts a state key that is in it. A body
+/// takes longer to arrive only when it is large or slow, so nearly no request is decided twice for it.
+const ANSWERS_HOLD: Duration = Duration::from_secs(5);
 
 type Checking = Pin<Box<dyn Future<Output = Result<Caller, ApiError>> + Send>>;
 
@@ -112,8 +118,8 @@ pub(super) struct Proof {
 #[derive(Debug)]
 struct Now {
     decided: Decided,
-    /// What [`Authorized::also`] was asked, with what was read for it.
-    also: Vec<(Permission, On, Vec<NodeRead>)>,
+    /// What [`Authorized::also`] was asked, and the decision on it once there is one.
+    also: Vec<(Permission, On, Option<Decided>)>,
     /// What the request gives ([`Authorized::giving`]).
     gives: Option<Gives>,
     /// How often the request was decided.
@@ -122,6 +128,20 @@ struct Now {
     refused: bool,
     /// A write was made for the request, or may have been.
     wrote: bool,
+}
+
+impl Now {
+    /// The decision on the request, and those on what else it was asked.
+    fn decisions(&self) -> impl Iterator<Item = &Decided> {
+        let also = self.also.iter().filter_map(|(_, _, d)| d.as_ref());
+        std::iter::once(&self.decided).chain(also)
+    }
+
+    /// Whether one of them rests on what a formula said longer ago than that is good for.
+    fn is_stale(&self) -> bool {
+        let mut asked = self.decisions().filter_map(|d| d.asked_at);
+        asked.any(|at| at.elapsed() >= ANSWERS_HOLD)
+    }
 }
 
 impl Proof {
@@ -135,8 +155,7 @@ impl Proof {
             return Vec::new();
         }
         let now = self.now();
-        let also = now.also.iter().flat_map(|(_, _, nodes)| nodes);
-        let nodes = now.decided.nodes.iter().chain(also).map(|n| &n.stamp);
+        let nodes = now.decisions().flat_map(|d| &d.nodes).map(|n| &n.stamp);
         let mut stamps: Vec<&Stamp> = Vec::new();
         for stamp in nodes.chain(&now.decided.caller.checked) {
             if !stamps.contains(&stamp) {
@@ -161,7 +180,7 @@ impl Authorized {
         asked: (Option<Permission>, On),
         decided: Decided,
     ) -> Self {
-        let Decided { caller, nodes } = decided.clone();
+        let Decided { caller, nodes, .. } = decided.clone();
         let now = Now {
             decided,
             also: Vec::new(),
@@ -252,10 +271,10 @@ impl Authorized {
     async fn also_as_decided(&self, permission: Permission, on: &Scope) -> Result<(), ApiError> {
         let on = On::Node(on.clone());
         let decided = self.proof.now().decided.clone();
-        let nodes = self.second(&decided, permission, &on).await?;
+        let too = self.second(&decided, permission, &on).await?;
         let mut now = self.proof.now();
         now.also.retain(|(p, o, _)| (p, o) != (&permission, &on));
-        now.also.push((permission, on, nodes));
+        now.also.push((permission, on, Some(too)));
         Ok(())
     }
 
@@ -275,7 +294,7 @@ impl Authorized {
         {
             let mut now = by.proof.now();
             now.also.retain(|(p, o, _)| (p, o) != (&permission, &on));
-            now.also.push((permission, on, Vec::new()));
+            now.also.push((permission, on, None));
         }
         by.decide_again().await?;
         Ok(by)
@@ -338,13 +357,13 @@ impl Authorized {
         self.decide_again().await
     }
 
-    /// What was read to allow `permission` too, in one view with `first`.
+    /// The decision that allows `permission` too, in one view with `first`.
     async fn second(
         &self,
         first: &Decided,
         permission: Permission,
         on: &On,
-    ) -> Result<Vec<NodeRead>, ApiError> {
+    ) -> Result<Decided, ApiError> {
         let (state, evaluator) = (&self.gate.state, &self.gate.evaluator);
         let decided = decide(state, evaluator, &first.caller, permission, on, None, true).await?;
         let moved = |was: &NodeRead, now: &NodeRead| {
@@ -352,11 +371,7 @@ impl Authorized {
         };
         let mut were = first.nodes.iter();
         match decided {
-            Some(Decided { nodes, .. })
-                if !were.any(|was| nodes.iter().any(|now| moved(was, now))) =>
-            {
-                Ok(nodes)
-            }
+            Some(too) if !were.any(|was| too.nodes.iter().any(|now| moved(was, now))) => Ok(too),
             _ => Err(ApiError::PermissionUnchecked),
         }
     }
@@ -382,17 +397,28 @@ impl Authorized {
         self.decide_now().await.map_err(|e| self.as_answer(e))
     }
 
-    /// Refuses a write by somebody whose session or key has ended since it was checked.
+    /// Refuses a write by somebody who may not make it any more by the time alone, which no condition of
+    /// the write sees: their session or key has ended since it was checked, or a formula that let them in
+    /// says something else now. A decision that rests on one is made again when it is older than
+    /// [`ANSWERS_HOLD`]. That is none of the request's tries ([`Authorized::decide_again`]): what it was
+    /// decided on need not have changed.
     async fn not_over(&self) -> Result<(), ApiError> {
-        let over = self.proof.now().decided.caller.is_over();
-        if self.proof.needs != Needs::NoProof
-            && over
-            && let Err(e) = self.caller_again().await
-        {
-            self.proof.now().refused = true;
-            return Err(self.as_answer(e));
+        if self.proof.needs == Needs::NoProof {
+            return Ok(());
         }
-        Ok(())
+        let (over, stale) = {
+            let now = self.proof.now();
+            (now.decided.caller.is_over(), now.is_stale())
+        };
+        let still = match (over, stale) {
+            (_, true) => self.decide_now().await,
+            (true, false) => self.caller_again().await.map(drop),
+            (false, false) => Ok(()),
+        };
+        still.map_err(|e| {
+            self.proof.now().refused = true;
+            self.as_answer(e)
+        })
     }
 
     /// `e`, which refuses a write, as the request is answered: one that says that nothing was done
@@ -440,8 +466,8 @@ impl Authorized {
         self.meets(&decided.nodes)?;
         let mut also = Vec::new();
         for (permission, on, _) in asked_too {
-            let nodes = self.second(&decided, permission, &on).await?;
-            also.push((permission, on, nodes));
+            let too = self.second(&decided, permission, &on).await?;
+            also.push((permission, on, Some(too)));
         }
         let mut now = self.proof.now();
         (now.decided, now.also) = (decided, also);
@@ -519,13 +545,14 @@ impl Authorized {
     {
         let mut failures = 0;
         loop {
+            // Before the proof is taken: another decision makes another one.
+            self.not_over().await?;
             let conditions = self.proof.conditions();
             if conditions.is_empty() {
                 return Err(ApiError::Internal(
                     "an operation asked without a proof".into(),
                 ));
             }
-            self.not_over().await?;
             match ask(torngat_seam::Proof::new(conditions)).await {
                 Err(OpError::ProofMoved) => {}
                 // An error is taken for one that may have written.
@@ -722,6 +749,7 @@ impl Authorized {
                 stamp: nothing,
                 state: None,
             }],
+            asked_at: None,
         };
         Self::new(test_gate(st), again, asked, decided)
     }

@@ -57,6 +57,8 @@ pub(crate) struct Judged<'a> {
     pub(crate) outcome: Result<Outcome, Undecided>,
     /// Whether they hold all of what they give; `None` for who gives nothing or is not allowed.
     pub(crate) gives: Option<Result<Give, Undecided>>,
+    /// When it was decided, if on what a formula says: at another time that can be something else.
+    pub(crate) asked_at: Option<Instant>,
 }
 
 /// Decides `question` from what was read for it, `facts`, into which the time and the answers go.
@@ -68,10 +70,13 @@ pub(crate) async fn judge<'a>(
     places: &mut Vec<OwnedSemaphorePermit>,
     question: &'a Question<'a>,
 ) -> Judged<'a> {
+    let start = Instant::now();
     facts.now = Some(crate::handlers::now());
     let mut decision = Decision::of(evaluator, facts, question);
+    let mut asked_at = None;
     if decision.is_open() {
-        let asked = answer(state, evaluator, facts, places, question).await;
+        asked_at = Some(start);
+        let asked = answer(state, evaluator, facts, question).await;
         decision = Decision::of(evaluator, facts, question);
         if let Err(e) = asked {
             decision.outcome = Err(e);
@@ -83,6 +88,7 @@ pub(crate) async fn judge<'a>(
         question,
         outcome: decision.outcome,
         gives: decision.gives,
+        asked_at,
     }
 }
 

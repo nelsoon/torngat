@@ -11,7 +11,7 @@ mod bounds;
 mod console;
 mod emergency;
 mod exchange;
-mod providers;
+mod judged;
 mod session;
 mod web;
 

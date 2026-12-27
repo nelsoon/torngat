@@ -568,7 +568,8 @@ mod stored {
             .unwrap();
         let read = {
             let now = by.proof.now();
-            (now.times, now.also[0].2[0].stamp.revision)
+            let too = now.also[0].2.as_ref().unwrap();
+            (now.times, too.nodes[0].stamp.revision)
         };
         assert_eq!(read, (2, Some(moved)));
         store.shutdown().await.unwrap();
@@ -745,6 +746,74 @@ mod stored {
             by.proof.again = Again::answering(|| Err(ApiError::Unauthenticated));
             let told = by.decide_again().await.unwrap_err();
             assert_eq!(told.says_nothing_was_done(), asks == 0);
+        }
+        store.shutdown().await.unwrap();
+    }
+
+    /// A decision that rests on what a formula said is made again before a write and before an operation
+    /// once that is too old, and so is one that was asked besides: with a new proof, for none of the
+    /// request's tries, and a refusal then is final. What ends what a first commit began is not held to it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_decision_on_an_old_answer_is_made_again_before_a_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        crate::testing::write_project(&store, "acme", "web").await;
+        let st = crate::testing::state(&store, dir.path());
+        let acme = Scope::Organization {
+            org: torngat_api::Name::new("acme").unwrap(),
+        };
+        let key = Key::new("platform", ["settings", "images"]).unwrap();
+        let old = tokio::time::Instant::now().checked_sub(ANSWERS_HOLD);
+        assert!(old.is_some());
+        let new = Some(tokio::time::Instant::now() + Duration::from_secs(60));
+        let times_and_refused = |by: &Authorized| {
+            let now = by.proof.now();
+            (now.times, now.refused)
+        };
+        for (is_also, asked_at, again) in [
+            (false, old, true),
+            (true, old, true),
+            (false, new, false),
+            (true, new, false),
+            (false, None, false),
+        ] {
+            let let_in = async |accepted: bool| {
+                let mut by = let_in(&st, &Scope::Platform).await.unwrap();
+                let list = Permission::TenancyOrganizationsGet;
+                by.also(list, &acme).await.unwrap();
+                {
+                    let mut now = by.proof.now();
+                    match is_also {
+                        true => now.also[0].2.as_mut().unwrap().asked_at = asked_at,
+                        false => now.decided.asked_at = asked_at,
+                    }
+                }
+                if !accepted {
+                    by.proof.again = Again::answering(|| Err(ApiError::ConditionUnanswered));
+                }
+                by
+            };
+            let put = async |by: &Authorized| {
+                let put = by.put(key.clone(), b"{}".to_vec(), Precondition::None);
+                put.await.map_err(ApiError::from)
+            };
+            let told = format!("{is_also} {asked_at:?}");
+            let by = let_in(true).await;
+            put(&by).await.unwrap();
+            assert!(!by.proof.now().is_stale(), "{told}");
+            assert_eq!(times_and_refused(&by), (1, false), "{told}");
+
+            let by = let_in(false).await;
+            let done = put(&by).await;
+            assert_eq!(done.is_err(), again, "{told}: {done:?}");
+            assert_eq!(times_and_refused(&by), (1, again), "{told}");
+            if let Err(e) = done {
+                assert!(matches!(e, ApiError::ConditionUnanswered), "{e:?}");
+            }
+            let by = let_in(false).await;
+            let ask = |_| std::future::ready(Ok::<_, torngat_seam::OpError>(()));
+            assert_eq!(by.operate(ask).await.is_err(), again, "{told}");
+            put(&let_in(false).await.finishing()).await.unwrap();
         }
         store.shutdown().await.unwrap();
     }

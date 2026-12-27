@@ -983,7 +983,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   with its number, in the order that a decision passes them: 64 decisions wait at once, 16 of one organization, and two requests of
   one organization are with the program, one of them for its projects. An answer is true, false, or that the formula needs a tag
   that the node does not have, which gives nothing and does refuse. Without one the request is answered `503`, reason
-  `CONDITION_UNANSWERED`.
+  `CONDITION_UNANSWERED`. A write does not rest on such a decision for more than 5 s: `Authorized` makes it again before
+  the commit (`ANSWERS_HOLD` in `auth/proof.rs`).
 
   `GET /v1/roles` and `GET /v1/roles/{role}` (`crates/apiserver/src/roles.rs`) answer the predefined roles from
   the catalogue, the same for every caller; nothing is read.
