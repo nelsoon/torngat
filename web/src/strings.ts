@@ -79,6 +79,8 @@ export const strings = {
       'This code does not work, or no longer. Check the organization, then ask for a new code.',
     /** One answer of the API has several causes: those that a step can have. */
     over: {
+      /** With a code: nothing was asked of a device yet, and it takes the place of all passkeys. */
+      code: 'Something changed meanwhile. Begin again.',
       begin: 'That took too long, or the account has four passkeys already. Begin again.',
       enrol: 'That took too long, or the device was not accepted. Begin again.',
       confirm:
@@ -100,7 +102,7 @@ export const strings = {
       `Your session ends in ${minutes === 1 ? 'a minute' : `${minutes} minutes`}. Finish what you do, then sign in again.`,
     nothingHere: 'Nothing can be changed here yet: use the torngat command.',
     emergencyCannot:
-      'So far this account can only sign in, which shows that its passkey works. To change something, use the torngat command with another account, or ask who runs the platform.',
+      'So far this account can only sign in and add a passkey. To change something, use the torngat command with another account, or ask who runs the platform.',
     signOut: 'Sign out',
     notSignedOut: 'You may still be signed in.',
     looking: 'Looking who is signed in…',

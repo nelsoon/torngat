@@ -241,6 +241,7 @@ test('a browser without passkeys', async ({ page }) => {
 
 for (const [title, act, answer, words] of [
   ['a code that is over', 'beginEnrolment', refused, 'This code does not work, or no longer.'],
+  ['a change beside it', 'beginEnrolment', over, 'Something changed meanwhile. Begin again.'],
   ['an organization in use', 'beginEnrolment', failure(409, 'ALREADY_EXISTS'), 'is in use already'],
   [
     'a frozen organization',

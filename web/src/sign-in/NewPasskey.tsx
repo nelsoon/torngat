@@ -98,7 +98,7 @@ export function NewPasskey({
   }
 
   const words = (kind: Kind) => {
-    if (kind === 'over') return text.over[act]
+    if (kind === 'over') return text.over[act === 'begin' && own !== undefined ? 'code' : act]
     if (kind === 'refused' && own !== undefined) return text.codeRefused
     return strings.problems[kind](org)
   }

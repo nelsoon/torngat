@@ -52,6 +52,8 @@ const problems: Record<string, Problem['kind']> = {
   // For reasons that a browser does not tell apart: no device, no touch in time, a no.
   NotAllowedError: 'untouched',
   AbortError: 'untouched',
+  // By the browser's own timer, which can be ahead of the clock, or the clock was set back.
+  TimeoutError: 'over',
   InvalidStateError: 'there',
   ConstraintError: 'cannot',
   NotSupportedError: 'cannot',

@@ -44,6 +44,9 @@ The dev server is not under the Content-Security-Policy; the browser tests are.
   sent again by itself only when the answer has `Retry-After`, as then nothing was done, and never one with a passkey's
   answer in it, whose challenge can be spent by then. A browser may still repeat a `POST` that was cut. Each has 15 s.
 - **A device is asked for only after a press on a button,** and nothing is taken from the address but the organization's name.
+- **The oldest browsers:** Chrome and Edge 116, Firefox 128, Safari 17.4, by the documentation of what is used:
+  `AbortSignal.any` (MDN's compatibility data: 116, 124, 17.4) and Tailwind 4 (111, 128, 16.4). The build is for older ones than
+  that. The tests run in Chromium alone; the oldest Safari is a lab check.
 - **Tests:** `*.test.ts` or `*.test.tsx` anywhere (Vitest), `e2e/*.spec.ts` (Playwright).
   The browser tests play the API (`e2e/played.ts`) and check every request against `api/openapi/customer.json`; a passkey is
   made and used with Chromium's made-up security key. The run with a real API is of the step that ships the pages (S4).
