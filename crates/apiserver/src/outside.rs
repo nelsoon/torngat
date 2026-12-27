@@ -315,7 +315,9 @@ async fn change(
             None => Operation::Delete { key },
         };
         let log = |done: &_| log_change(by, KIND, &named.path(), uid, &how, done);
-        if let Some(revision) = write_on(&within.by, &on.of, at, vec![was], write, log).await? {
+        if let Some(revision) =
+            write_on(&within.by, &on.of, at, vec![was], vec![write], log).await?
+        {
             return Ok(value.map(|value| Versioned { value, revision }));
         }
     }
