@@ -22,7 +22,7 @@ use torngat_api::iam::{AccountOwner, Node};
 use torngat_api::tenancy::State as Life;
 use torngat_api::view::Empty;
 use torngat_api::{Etag, Name, Scope};
-use torngat_iam::{DenyRuleRecord, Format, Permission, Principal, StoredDenyRule};
+use torngat_iam::{DenyRuleRecord, Format, Formula, Permission, Principal, StoredDenyRule};
 use torngat_store::{Condition, Key, Operation, Prefix, Versioned};
 use uuid::Uuid;
 
@@ -396,30 +396,53 @@ async fn none_is_about(
     is_it: impl Fn(&DenyPrincipal) -> bool,
     names: &str,
 ) -> Result<(), ApiError> {
-    let most = MAX_DENY_RULES_PER_ORGANIZATION;
-    let rows = st.seam.list(&rules_of(org)?, None, most + 1).await?;
-    let refused = |why| Err(ApiError::FailedPrecondition(why));
-    if rows.len() > most {
-        return refused(format!(
-            "orgs/{org} has more than {most} deny rules: delete some first"
-        ));
-    }
-    let mut found = Vec::new();
-    for (key, v) in &rows {
-        let rule = last_segment(key);
-        let Ok(read) = StoredDenyRule::decode(rule, &v.value).rule else {
-            let rule = rule_path(org, rule);
-            return refused(format!("{rule} cannot be read: delete it first"));
-        };
-        if read.record().spec.principals.iter().any(&is_it) {
-            found.push(rule_path(org, rule));
-        }
-    }
+    let rules = all_of(st, org).await?;
+    let rules = rules.map_err(ApiError::FailedPrecondition)?;
+    let named = rules.iter().map(torngat_iam::DenyRule::record);
+    let found = named.filter(|r| r.spec.principals.iter().any(&is_it));
+    let found: Vec<_> = found.map(|r| rule_path(org, r.name.as_str())).collect();
     if found.is_empty() {
         return Ok(());
     }
-    refused(format!(
+    Err(ApiError::FailedPrecondition(format!(
         "{names}, delete these rules first: {}",
         some_of(found)
-    ))
+    )))
+}
+
+/// The deny rules of `org` with a condition whose formula `reads`, for the delete of what it reads;
+/// refused when one cannot be read, as it could too. One on a project that is gone counts, as it can
+/// be deleted. The write that this is for is made on the organization's state key as it was read
+/// before, as that of an account ([`none_names_account`]).
+pub(crate) async fn that_read(
+    st: &AppState,
+    org: &Name,
+    reads: impl Fn(&Formula) -> bool,
+) -> Result<Vec<String>, ApiError> {
+    let rules = all_of(st, org).await?;
+    let rules = rules.map_err(ApiError::FailedPrecondition)?;
+    let found = rules.iter().filter(|r| r.formula().is_some_and(&reads));
+    let found = found.map(|r| rule_path(org, r.record().name.as_str()));
+    Ok(found.collect())
+}
+
+/// Every deny rule of `org`. The inner error says why nobody can tell what they name: one cannot be
+/// read, or there are more than there can be.
+pub(crate) async fn all_of(
+    st: &AppState,
+    org: &Name,
+) -> Result<Result<Vec<torngat_iam::DenyRule>, String>, ApiError> {
+    let most = MAX_DENY_RULES_PER_ORGANIZATION;
+    let rows = st.seam.list(&rules_of(org)?, None, most + 1).await?;
+    if rows.len() > most {
+        return Ok(Err(format!(
+            "orgs/{org} has more than {most} deny rules: delete some first"
+        )));
+    }
+    let read = rows.iter().map(|(key, v)| {
+        let rule = last_segment(key);
+        let read = StoredDenyRule::decode(rule, &v.value).rule;
+        read.map_err(|_| format!("{} cannot be read: delete it first", rule_path(org, rule)))
+    });
+    Ok(read.collect())
 }

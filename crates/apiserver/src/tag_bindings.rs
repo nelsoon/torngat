@@ -183,7 +183,8 @@ pub async fn delete_tag_bindings(
     Ok(Show(Empty {}))
 }
 
-fn as_read(key: Key, stored: Option<u64>) -> Condition {
+/// That `key` is as it was read.
+pub(crate) fn as_read(key: Key, stored: Option<u64>) -> Condition {
     match stored {
         Some(revision) => Condition::Revision { key, revision },
         None => Condition::Absent { key },

@@ -24,6 +24,8 @@ torngat tag key delete acme/env
 - Names and descriptions do not change. A key or a value that is deleted and made again is a new one.
 - **A key or a value that is attached cannot be deleted**: take it off first. The answer names the first ten places, if you
   may read the tags.
+- A key or a value that the condition of a deny rule or of a grant names cannot be deleted either: delete the deny rule, or
+  take back the grant, first. No condition can be set yet. A deny rule that cannot be read could name any: delete it first.
 - `tag key list` can say that a key **cannot be read**. It cannot be deleted either while something has its tag, or may have
   it: `list` the tags of the places the answer names, take off those that show an identifier in place of a key (below), then
   delete the key.
@@ -43,7 +45,8 @@ torngat tag detach env --project acme/web
 - A key has one value in one place: `attach` replaces the one that was there.
 - An organization or a project can have 16 tags of its own.
 - Who is `admin` of a project only can read its tags, not change them: ask an `admin` of the organization.
-- The tags of a project go with it. One that is made again under the same name has none of its own.
+- The tags of a project go with it. One that is made again under the same name has none of its own. So **a project with a
+  tag of its own that a deny rule reads cannot be deleted**: see [delete a project](projects.md#delete-a-project).
 - When `list` shows a long identifier in place of a key, the key is gone or cannot be read. Take the tag off with
   `torngat tag detach --key-uid IDENTIFIER`.
 

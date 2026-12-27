@@ -27,8 +27,8 @@ use torngat_api::tenancy::{State as Life, StateKey};
 use torngat_api::view::Empty;
 use torngat_api::{Name, Scope};
 use torngat_iam::{
-    AccountRecord, BindingRecord, Catalogue, Format, NodeFacts, Permission, Principal, Provider,
-    StoredBinding, is_last_administrator, standing,
+    AccountRecord, BindingRecord, Catalogue, Format, Formula, NodeFacts, Permission, Principal,
+    Provider, StoredBinding, is_last_administrator, standing,
 };
 use torngat_store::{
     Condition, Key, MAX_SET_KEYS, Operation, Prefix, ReadSet, Rows, StoreError, Versioned,
@@ -709,6 +709,17 @@ pub(crate) async fn none_gives(
     Err(ApiError::FailedPrecondition(format!(
         "{what} is given to someone, remove the role bindings that give it first{these}"
     )))
+}
+
+/// The role bindings of `org` and its projects with a condition whose formula `reads`, for the delete
+/// of what it reads. One that cannot be read does not count, as it gives nothing.
+pub(crate) async fn that_read(
+    st: &AppState,
+    org: &Name,
+    reads: impl Fn(&Formula) -> bool,
+) -> Result<Vec<String>, ApiError> {
+    let root = Scope::Organization { org: org.clone() };
+    searched(st, &root, |b| b.formula().is_some_and(&reads)).await
 }
 
 /// What was `found` to rest on what is therefore not deleted, for the end of the refusal: named to a

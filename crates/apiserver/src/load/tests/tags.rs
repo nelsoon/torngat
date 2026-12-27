@@ -12,6 +12,8 @@ use super::*;
 use crate::auth::proof::let_in;
 use crate::tenancy::race_tests::{Meanwhile, change_state};
 
+mod named;
+
 const KEYS: &str = "/v1/orgs/acme/tagKeys";
 const ENV: &str = "/v1/orgs/acme/tagKeys/env";
 const VALUES: &str = "/v1/orgs/acme/tagKeys/env/values";

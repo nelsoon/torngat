@@ -989,7 +989,14 @@ Only the API writes a type's record; the controller's passes read it, whether it
   (`iam/orgs/<org>/tags`, `iam/orgs/<org>/projects/<project>/tags`). A delete of a key or a value looks through them
   first, in the turn that it shares with the deletes of providers and custom roles, and is refused while one has it.
   It reads all the role bindings of the organization's projects on the way, as they are under the same prefix, and starts
-  again when the state key moved meanwhile, ten times at most, then `409 ABORTED`.
+  again when the state key moved meanwhile, ten times at most, then `409 ABORTED`. So it is while the condition of a deny
+  rule or of a role binding names the key or the value (`none_reads`), which is a second pass over the role bindings.
+  Whatever stores a condition must therefore put the organization's state key again, for a role binding on a project too.
+
+  A project is not deleted while a deny rule on it or on its organization reads a tag of its own (`kept_by_a_rule` in
+  `tenancy/delete.rs`). The mark is made on the organization's state key too, as read before the tags and the rules, so
+  what is written before the mark is seen. A rule made after the mark does not stop that delete; one that was cut and is
+  sent again looks again, and puts the project back.
 
   A tag is attached, listed and taken off at `/v1/orgs/{org}/tagBindings` and
   `/v1/orgs/{org}/projects/{project}/tagBindings` (`crates/apiserver/src/tag_bindings.rs`). `GET` answers the tags that
