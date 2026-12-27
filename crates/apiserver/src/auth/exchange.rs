@@ -167,7 +167,7 @@ pub(crate) struct Exchange {
     /// Where the request came from, for the log.
     source: Option<Source>,
     /// Whether the web interface's pages of the sign-in sent it.
-    of_sign_in: bool,
+    of_browser: bool,
     /// Held until the request is over.
     _arriving: Arc<Taken>,
 }
@@ -328,7 +328,7 @@ impl Exchange {
         caller: Caller,
         again: Again,
         source: Option<Source>,
-        of_sign_in: bool,
+        of_browser: bool,
     ) -> Result<Self, ApiError> {
         if matches!(caller.principal, Principal::AdminKey { .. }) {
             return Err(ApiError::FailedPrecondition(
@@ -344,7 +344,7 @@ impl Exchange {
             caller,
             again,
             source,
-            of_sign_in,
+            of_browser,
             _arriving: arriving,
         })
     }
@@ -355,11 +355,12 @@ impl Exchange {
         let tokens = tokens.ok_or(ApiError::Unauthenticated)?;
         let by = SignedInNow::of(&self.caller)?;
         let web = client.as_str() == WEB_CLIENT;
-        if web && !self.of_sign_in {
+        if web && !self.of_browser {
             return Err(ApiError::OtherOrigin);
         }
-        // A provider's token of one kind of sign-in is worth nothing to a thief at the other.
-        if web != by.vouched.web {
+        // A provider's token of one kind of sign-in is worth nothing to a thief at the other, and a
+        // browser gets no session that a script could read.
+        if web != by.vouched.web || web != self.of_browser {
             return Err(ApiError::FailedPrecondition(
                 "this sign-in is of another kind of client: sign in again".into(),
             ));

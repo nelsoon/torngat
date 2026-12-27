@@ -6,7 +6,7 @@
 //!   `401`, whether there is such an organization or not. What else keeps it from being used is said, as
 //!   whoever asks has it.
 //! - The passkey is bound to the code and the page: each challenge is sealed for the organization, the
-//!   account and the code, and an answer from another origin than `--sign-in-origin` is refused.
+//!   account and the code, and an answer from another origin than the sign-in's pages is refused.
 //! - With a code nothing is written before the last request, in which the new passkey signed in once.
 //!   Without one, the first records that a passkey was shown for this. The last write is on the records of
 //!   the account and of the organization's state as they were read. With a code it puts that state again,

@@ -44,7 +44,7 @@ CPUWeight=100
 TasksMax=1024
 LimitCORE=0
 # Open files (soft and hard), as the serving program's: 256 TLS handshakes and 1024 connections on
-# each of its two listeners.
+# each of its three listeners.
 LimitNOFILE=65536
 MemorySwapMax=0
 UMask=0077

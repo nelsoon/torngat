@@ -131,7 +131,7 @@ You make a code, and somebody of the organization uses it, once, to make their p
 The pages where a code is used and where the account signs in come with the web interface, which is not there yet: a code
 that you make today cannot be used in a browser.
 
-**Before the first code, be sure of the name in [`--sign-in-origin`](install.md).** Every passkey is bound to it for ever: under
+**Before the first code, be sure of the name in [`SIGN_IN`](install.md#browsers).** Every passkey is bound to it for ever: under
 another name none signs in, and each organization needs a recovery.
 
 ```sh

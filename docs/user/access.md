@@ -237,6 +237,7 @@ the passkey of a phone or a computer.
   `torngat org emergency ORG`, or `GET /v1/orgs/ORG/emergency`. Look at it now and then: a use that nobody can explain is a reason to call the operator.
 - **Have a second passkey, kept in another place.** The account can have four. On the sign-in's page, use the one that you have, then
   add the other. While the platform's operator has frozen the organization, none can be added.
+- When the platform changes the controller that leads just while you sign in, the page asks you to touch your key once more.
 - **When one is lost and you have another**, an `admin` takes it away by its name, and the account's session ends:
   `torngat org remove-emergency-passkey ORG NAME`, or `POST /v1/orgs/ORG/emergency:removePasskey`. The last one stays.
 - **When one was stolen, look at the whole list**: whoever has a passkey can add another.

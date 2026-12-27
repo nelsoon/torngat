@@ -811,11 +811,12 @@ Only the API writes a type's record; the controller's passes read it, whether it
      identity providers of the organization in the path. A `ServiceAccount` (#558) is a program:
      `auth/account.rs` makes one of the key that the connection proved, when it is no administrator's,
      by its record in the organization in the path. Only a gate that was given the keys to check a
-     token with does any of this (`customers_router`): that of the customers' program's listener on the network
+     token with does any of this (`customers_router`): that of the customers' program's listeners on the network
      (`serve_customers_until`). Where that program has a web interface (`SignIns::web`,
-     `crates/apiserver/src/web.rs`: the origins of its pages), a session also comes in a cookie, one name for each
-     organization, looked at last and only with the application's own `Origin`; a layer outside the gate answers a
-     browser's preflight and lets those pages read the answers. What one address can make it
+     `crates/apiserver/src/web.rs`: the origins of its pages), there is one for browsers (`Listener::Browsers`), and there
+     alone a session comes in a cookie, one name for each
+     organization, only with the application's own `Origin`; a layer outside the gate answers a
+     browser's preflight and lets those pages read the answers. A key and a bearer are nothing on it. What one address can make it
      read for these credentials is bounded by two rules (`auth/bounds.rs`): a share of the places of such reads,
      past which it is told to come again (`503`), and a key that nobody recorded counts against the address
      once in a minute, and is held back alone after 120 refusals in it (`429`). A controller that does not lead looks at no session: `503`.
@@ -2649,6 +2650,11 @@ the scheduler's state, which are the operators'.
   new place. As the operators' side does, it follows the leader (`follow_leader`) to say where to send a request.
   On the leader it asks a confirmation of the lead each second itself (`torngat_members::leader::confirm_lead`), which in the
   serving program the node index does: a console of a leader cut off from its quorum ends by it.
+- *Its listener for browsers* (`tenant/browsers.rs`, #558), 8446 by default (`--api-browsers`), is there only where the operator wrote
+  the names of a web interface (`sites.rs`: `/etc/torngat/names`), and presents the certificate that they put beside them, not
+  the cluster's. It asks for no client certificate and is open only while this controller leads (`is_open`), since a browser goes on to
+  another address of a name after a refused connection and not after an answer. The lead lost, it closes with every
+  connection within `STOP_GRACE`. A certificate or an address that cannot be used is said and tried again, and ends nothing.
 - *Its consoles* it asks of the serving program (`Consoles::by_channel`, the local channel, above).
 
 - *Its socket* is `/run/torngat-controller/tenant/seam.sock`, bound by the controller program with the other two

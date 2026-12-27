@@ -242,8 +242,9 @@ pub(crate) fn router_with(state: AppState, evaluator: Arc<dyn Evaluator>) -> Rou
 /// their provider's token ([`tokens`]), checked with `keys`. It takes the keys of organizations'
 /// service accounts there too.
 ///
-/// Where there is a web interface, its pages read the answers, and its sessions are taken in their
-/// cookie ([`web`]).
+/// Where there is a web interface, its pages read the answers on the listener for browsers, and its
+/// sessions are taken there in their cookie ([`web`]). One router for all these listeners, so that
+/// what bounds its reads bounds those of all of them.
 pub fn customers_router(state: AppState, keys: impl Into<SignIns>) -> Router {
     let with = keys.into();
     let web = with.web.clone().map(Arc::new);
@@ -313,7 +314,7 @@ pub enum ServeError {
     Stopped,
 }
 
-/// Which of the API's two listeners connections come to. Both take TLS connections only.
+/// Which of the API's listeners connections come to. All take TLS connections only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Listener {
     /// On the network: refused requests, and requests whose key is being checked at once, are
@@ -323,16 +324,25 @@ pub enum Listener {
     /// and no cap on key checks in flight, and a connection from any other address is closed at
     /// once.
     Loopback,
+    /// The customers' on the network for browsers (#558): limited as [`Listener::Network`]. The only
+    /// one that takes a session's cookie and the requests of the sign-in's pages, and it takes no
+    /// other credential ([`web`]).
+    Browsers,
 }
 
 impl Listener {
     /// Whether a connection from `peer` is served.
     fn admits(self, peer: IpAddr) -> bool {
         match self {
-            Self::Network => true,
+            Self::Network | Self::Browsers => true,
             // An IPv4 client of a dual-stack socket is `::ffff:a.b.c.d`.
             Self::Loopback => peer.to_canonical().is_loopback(),
         }
+    }
+
+    /// Whether anybody can reach it, so that what one address and one caller take is limited.
+    fn is_limited(self) -> bool {
+        self != Self::Loopback
     }
 }
 
@@ -378,20 +388,32 @@ where
     serve_app(incoming, side_of(side, state), listener, (stop, grace)).await
 }
 
-/// [`serve_tls_until`] on the customers' listener on the network, whose gate takes the credentials of
-/// organizations too ([`customers_router`]), checked with what is in `keys`.
+/// What the customers' listeners on the network serve ([`customers_router`]), shared by its clones.
+#[derive(Clone, Debug)]
+pub struct CustomersApi(Router);
+
+impl CustomersApi {
+    /// Of `state`, the credentials of organizations checked with what is in `keys`.
+    pub fn new(state: AppState, keys: SignIns) -> Self {
+        let app = customers_router(state, keys);
+        Self(app)
+    }
+}
+
+/// [`serve_tls_until`] of `customers` on `listener`, one of the customers' on the network, whose gate
+/// takes the credentials of organizations too. What is left of the connections of
+/// [`Listener::Browsers`] once this has ended, or is dropped, is closed, answered or not.
 pub async fn serve_customers_until<S>(
     incoming: S,
-    state: AppState,
-    keys: impl Into<SignIns>,
+    customers: CustomersApi,
+    listener: Listener,
     stop: impl Future<Output = ()>,
     grace: Duration,
 ) -> Result<(), ServeError>
 where
     S: Stream<Item = std::io::Result<tokio_rustls::server::TlsStream<TcpStream>>>,
 {
-    let app = customers_router(state, keys);
-    serve_app(incoming, app, Listener::Network, (stop, grace)).await
+    serve_app(incoming, customers.0, listener, (stop, grace)).await
 }
 
 /// The router a listener of `side` serves.
@@ -432,7 +454,7 @@ where
         conns.serve(tls, peer, key);
     };
     drop(incoming);
-    conns.stopping.send_replace(true);
+    conns.stopping.send_replace(Stopping::Answering);
     // Each connection's task holds a receiver until it ends.
     let _ = tokio::time::timeout(grace, conns.stopping.closed()).await;
     ended
@@ -455,8 +477,27 @@ struct Connections {
     open: Arc<Semaphore>,
     listener: Listener,
     limit: Option<auth::RefusalLimit>,
-    /// Whether they are to end once their request under way is answered.
-    stopping: tokio::sync::watch::Sender<bool>,
+    stopping: tokio::sync::watch::Sender<Stopping>,
+}
+
+/// How far the stop of a listener's connections is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Stopping {
+    No,
+    /// They end once their request under way is answered.
+    Answering,
+    /// They end now.
+    Closed,
+}
+
+/// The program goes on without the lead, and a browser asks the new leader only once its connection to
+/// this one is closed: none outlives the serving of [`Listener::Browsers`], however that ends.
+impl Drop for Connections {
+    fn drop(&mut self) {
+        if self.listener == Listener::Browsers {
+            self.stopping.send_replace(Stopping::Closed);
+        }
+    }
 }
 
 impl Connections {
@@ -465,8 +506,8 @@ impl Connections {
             router,
             open: Arc::new(Semaphore::new(max)),
             listener,
-            limit: (listener == Listener::Network).then(auth::RefusalLimit::default),
-            stopping: tokio::sync::watch::Sender::new(false),
+            limit: listener.is_limited().then(auth::RefusalLimit::default),
+            stopping: tokio::sync::watch::Sender::new(Stopping::No),
         }
     }
 
@@ -520,35 +561,43 @@ impl Connections {
                 // WebSocket consoles.
                 .with_upgrades();
             let mut conn = std::pin::pin!(conn);
-            // Held until the connection's end: a stop waits for its drop. (A sender dropped is no
-            // stop: the connection goes on.)
-            let stop = async {
-                if stopping.wait_for(|s| *s).await.is_err() {
-                    std::future::pending::<()>().await;
-                }
-            };
-            // The connection first: a request that came by now is read before it is told to end.
-            let ended = tokio::select! {
-                biased;
-                r = &mut conn => r,
-                () = stop => {
-                    // hyper closes a connection it has read nothing from yet: its first request may
-                    // be on its way, sent as soon as the client's side of the handshake ended.
-                    let first = tokio::time::timeout(STOP_FIRST_REQUEST, asked.notified());
-                    tokio::select! {
-                        biased;
-                        r = &mut conn => r,
-                        _ = first => {
-                            conn.as_mut().graceful_shutdown();
-                            conn.await
+            // Held until the connection's end: a stop waits for its drop.
+            let mut closed = stopping.clone();
+            let ended = async {
+                // The connection first: a request that came by now is read before it is told to end.
+                tokio::select! {
+                    biased;
+                    r = &mut conn => r,
+                    () = reached(&mut stopping, Stopping::Answering) => {
+                        // hyper closes a connection it has read nothing from yet: its first request may
+                        // be on its way, sent as soon as the client's side of the handshake ended.
+                        let first = tokio::time::timeout(STOP_FIRST_REQUEST, asked.notified());
+                        tokio::select! {
+                            biased;
+                            r = &mut conn => r,
+                            _ = first => {
+                                conn.as_mut().graceful_shutdown();
+                                conn.await
+                            }
                         }
                     }
                 }
+            };
+            let ended = tokio::select! {
+                r = ended => r,
+                () = reached(&mut closed, Stopping::Closed) => return,
             };
             if let Err(e) = ended {
                 tracing::debug!(%peer, error = %e, "API connection ended");
             }
         });
+    }
+}
+
+/// Once the stop is at `step`. A sender dropped is no stop: the connection goes on.
+async fn reached(stopping: &mut tokio::sync::watch::Receiver<Stopping>, step: Stopping) {
+    if stopping.wait_for(|s| *s >= step).await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 

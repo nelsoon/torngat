@@ -6,6 +6,10 @@
 //! only with the `Origin` of the application's own pages (`auth::credential`), and the exchange makes
 //! such a session only for the pages of the sign-in ([`crate::auth::exchange`]). Without the two
 //! origins there is no session of the web interface, and no cookie is looked at.
+//!
+//! All of it is on a listener of its own ([`Listener::Browsers`]), which asks a browser for no
+//! certificate and is open only where the API is led from. On every other listener the pages are
+//! answered nothing that they could read, and a cookie is no credential.
 
 use std::str::FromStr;
 use std::sync::Arc;
@@ -21,7 +25,11 @@ use torngat_oidc::ProviderKeys;
 use torngat_pki::SessionToken;
 use zeroize::Zeroizing;
 
-use crate::ApiError;
+use crate::{ApiError, Listener};
+
+/// A browser that was here comes back over TLS alone, for a year. The names beside this one are not
+/// spoken for.
+const TLS_ONLY: HeaderValue = HeaderValue::from_static("max-age=31536000");
 
 /// How long a browser keeps the answer to its question whether it may send a request, in seconds.
 const PREFLIGHT_KEPT: HeaderValue = HeaderValue::from_static("600");
@@ -35,9 +43,15 @@ const METHODS: HeaderValue = HeaderValue::from_static("GET, POST, PUT, PATCH, DE
 pub struct Origin(HeaderValue);
 
 impl Origin {
+    fn as_str(&self) -> &str {
+        // Made of a text ([`Origin::from_str`]).
+        self.0.to_str().unwrap_or_default()
+    }
+
     /// Its name, without the port.
-    fn name(&self) -> Option<&[u8]> {
-        self.0.as_bytes().split(|c| *c == b':').nth(1)
+    pub fn host_name(&self) -> &str {
+        let at = self.as_str().strip_prefix("https://").unwrap_or_default();
+        at.split(':').next().unwrap_or_default()
     }
 }
 
@@ -69,7 +83,8 @@ impl FromStr for Origin {
 pub struct SignIns {
     /// The keys that a provider's tokens are signed with.
     pub keys: ProviderKeys,
-    /// `None`: nobody signs in in a browser, and no cookie is a credential.
+    /// `None`: nobody signs in in a browser, and no cookie is a credential. Else on the listener for
+    /// browsers alone.
     pub web: Option<WebInterface>,
 }
 
@@ -94,16 +109,14 @@ pub struct WebInterface {
 impl WebInterface {
     pub fn new(application: Origin, login: Origin) -> Result<Self, &'static str> {
         // Nor another port of it: a browser does not keep the cookies of two ports apart.
-        if application.name() == login.name() {
+        if application.host_name() == login.host_name() {
             return Err(
                 "the pages of the sign-in are on a name of their own, not on the application's",
             );
         }
         let bad = "the pages of the sign-in need a domain name, not an address, for passkeys";
-        let origin = login.0.to_str().map_err(|_| bad)?;
-        let host = origin.strip_prefix("https://").unwrap_or_default();
-        let host = host.split(':').next().unwrap_or_default();
-        let passkeys = Arc::new(Passkeys::new(host, origin).map_err(|_| bad)?);
+        let passkeys = Passkeys::new(login.host_name(), login.as_str()).map_err(|_| bad)?;
+        let passkeys = Arc::new(passkeys);
         Ok(Self {
             application,
             login,
@@ -132,7 +145,7 @@ fn origin(headers: &HeaderMap) -> Option<&HeaderValue> {
     all.next().filter(|_| all.next().is_none())
 }
 
-/// The layer outside the gate that lets the pages read what is answered to them, a refusal too. The
+/// On the listener for browsers, the layer outside the gate that lets the pages read what is answered to them, a refusal too. The
 /// question of a browser whether it may send a request is answered here, before who asks is known, and
 /// the same for every path.
 pub(crate) async fn across_origins(
@@ -140,6 +153,9 @@ pub(crate) async fn across_origins(
     req: Request,
     next: Next,
 ) -> Response {
+    if req.extensions().get::<Listener>() != Some(&Listener::Browsers) {
+        return next.run(req).await;
+    }
     let headers = req.headers();
     let ours = web.is_application(headers) || web.is_sign_in(headers);
     let from = origin(headers).filter(|_| ours).cloned();
@@ -152,6 +168,7 @@ pub(crate) async fn across_origins(
         next.run(req).await
     };
     let told = answer.headers_mut();
+    told.insert(header::STRICT_TRANSPORT_SECURITY, TLS_ONLY);
     told.append(header::VARY, HeaderValue::from_static("origin"));
     if preflight {
         // Else the router says here what the path takes, so whether it is there.

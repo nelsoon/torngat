@@ -330,7 +330,7 @@ impl Places {
         let key = Caller::from(principal);
         let bounds = &self.0.bounds;
         let mut st = self.lock();
-        let counted = (from == Listener::Network).then_some(key);
+        let counted = from.is_limited().then_some(key);
         let own = counted
             .as_ref()
             .map_or(0, |k| st.by_key.get(k).copied().unwrap_or(0));

@@ -1476,7 +1476,7 @@ fn the_api_is_served_only_over_tls() {
     assert_eq!(
         mounts,
         [
-            // The customers' listener's on the network.
+            // The customers' listeners' on the network.
             "apiserver/src/lib.rs: let app = customers_router(state, keys);",
             // Of both sides, for tests alone (`cfg`).
             "apiserver/src/lib.rs: router_for(None, state, evaluator)",
@@ -1508,8 +1508,10 @@ fn the_api_is_served_only_over_tls() {
         let gated = format!("#[cfg(any(test, feature = \"test-util\"))]\n{f}");
         assert!(lib.contains(&gated), "{f}");
     }
-    let network = "serve_app(incoming, app, Listener::Network, ";
-    assert_eq!(lib.matches(network).count(), 1);
+    // The customers' router is mounted by that one function alone, on the listener it is told.
+    let customers = "serve_app(incoming, customers.0, listener, ";
+    assert_eq!(lib.matches(customers).count(), 1);
+    assert_eq!(lib.matches("customers.0").count(), 1);
     for f in [
         "serve_tls",
         "serve_tls_until",

@@ -66,7 +66,7 @@ pub(crate) struct Stranger {
 
 /// The gate for a route that takes nobody known ([`Access::Stranger`]): no credential is looked at,
 /// and each is taken off the request (its key by [`gate`]). `401` where nobody can sign in so: on another
-/// listener than the customers' on the network, without a web interface, and for an organization of the
+/// listener than the customers' for browsers, without a web interface, and for an organization of the
 /// other side. The body is read before a place is taken, so that a slow one holds none.
 pub(super) async fn let_in(
     gate: &Gate,
@@ -78,13 +78,13 @@ pub(super) async fn let_in(
     drop(take_cookies(req.headers_mut()));
     read_params(req.uri(), gate.state.cluster)?;
     query::check(req.uri(), admitted.route.map_or(&[], |r| r.query))?;
-    let network = req.extensions().get::<Listener>() == Some(&Listener::Network);
+    let browsers = req.extensions().get::<Listener>() == Some(&Listener::Browsers);
     // One whose name is written another way is of no side.
     let ours = organization_in(req.uri().path()).is_some_and(|org| {
         let side = Side::of_organization(org.as_str());
         gate.only.is_none_or(|only| only == side)
     });
-    let tokens = gate.tokens.as_ref().filter(|_| network && ours);
+    let tokens = gate.tokens.as_ref().filter(|_| browsers && ours);
     let tokens = tokens.ok_or(ApiError::Unauthenticated)?;
     let web = tokens.web().ok_or(ApiError::Unauthenticated)?;
     if !web.is_sign_in(req.headers()) {

@@ -70,6 +70,7 @@ mod schedule;
 mod seam_sockets;
 mod serve;
 mod serve_wipe;
+mod sites;
 mod standby_api;
 mod tenant;
 use node_key::{DEFAULT_TCTI, KeyConfig, TpmMode};
@@ -79,6 +80,9 @@ use node_key::{DEFAULT_TCTI, KeyConfig, TpmMode};
 const CONTROL_PORT: u16 = 7443;
 const JOIN_PORT: u16 = torngat_members::JOIN_PORT;
 const API_TLS_PORT: u16 = 8443;
+
+/// Where browsers reach the customers' API by default, on the controller that leads.
+const API_BROWSERS_PORT: u16 = 8446;
 const PLATFORM_TLS_PORT: u16 = torngat_members::PLATFORM_PORT;
 
 /// `run --api` and `--platform-api`: the API's loopback listeners, which have no refusal limit; any other address is
@@ -561,15 +565,15 @@ enum Cmd {
         #[arg(long, value_name = "ADDR",
               default_value_t = SocketAddr::from(([0, 0, 0, 0], API_TLS_PORT)))]
         api_tls: SocketAddr,
-        /// Where the web interface's application is, such as `https://console.example.com`: only its
-        /// pages may use the session of a browser. With --sign-in-origin; without both, nobody signs
-        /// in in a browser.
-        #[arg(long, value_name = "ORIGIN", requires = "sign_in_origin")]
-        web_origin: Option<torngat_apiserver::web::Origin>,
-        /// Where the web interface's pages of the sign-in are, on a name of their own: only they may
-        /// ask for such a session.
-        #[arg(long, value_name = "ORIGIN", requires = "web_origin")]
-        sign_in_origin: Option<torngat_apiserver::web::Origin>,
+        /// The customers' API's listener for browsers, with TLS, open while this controller leads. It
+        /// presents the operator's certificate; there is none without the file `names` (--sites).
+        #[arg(long, value_name = "ADDR",
+              default_value_t = SocketAddr::from(([0, 0, 0, 0], API_BROWSERS_PORT)))]
+        api_browsers: SocketAddr,
+        /// Where the operator puts the names of the web interface (`names`) and the certificate of the
+        /// API's name (`tls/api/cert.pem`, `key.pem`). Without `names` nobody signs in in a browser.
+        #[arg(long, value_name = "DIR", default_value = sites::DIR)]
+        sites: PathBuf,
         /// Ends when its standard input closes (the agent that started it as a child is gone).
         #[arg(long, hide = true)]
         with_parent: bool,
@@ -3667,8 +3671,8 @@ async fn main_async() -> Res<()> {
             data,
             api,
             api_tls,
-            web_origin,
-            sign_in_origin,
+            api_browsers,
+            sites,
             with_parent,
             seam_dir,
             #[cfg(feature = "test-util")]
@@ -3678,8 +3682,8 @@ async fn main_async() -> Res<()> {
                 data,
                 api,
                 api_tls,
-                web_origin,
-                sign_in_origin,
+                api_browsers,
+                sites,
                 with_parent,
                 seam_dir,
                 #[cfg(feature = "test-util")]
@@ -4906,8 +4910,8 @@ mod tests {
             "data",
             "api",
             "api_tls",
-            "web_origin",
-            "sign_in_origin",
+            "api_browsers",
+            "sites",
             "with_parent",
             "seam_dir",
         ];
@@ -4933,24 +4937,28 @@ mod tests {
         assert_eq!(flags, want);
     }
 
-    /// The two origins of the web interface come together, each as a browser writes it. The program
-    /// itself refuses one that is both.
+    /// Where browsers are served, and what the operator gives for it: every address at port 8446, and
+    /// `/etc/torngat`, unless a drop-in says otherwise.
     #[test]
-    fn the_web_interface_has_two_origins_or_none() {
-        let start = |args: &[&str]| Cli::try_parse_from([&["torngatd", "tenant"], args].concat());
-        let (web, sign_in) = ("https://console.example", "https://login.example");
-        assert!(start(&[]).is_ok());
-        assert!(start(&["--web-origin", web, "--sign-in-origin", sign_in]).is_ok());
-        assert!(start(&["--web-origin", web]).is_err());
-        assert!(start(&["--sign-in-origin", sign_in]).is_err());
-        for bad in [
-            "*",
-            "null",
-            "http://console.example",
-            "https://console.example/",
-        ] {
-            let args = ["--web-origin", bad, "--sign-in-origin", sign_in];
-            assert!(start(&args).is_err(), "{bad}");
+    fn browsers_have_a_listener_of_their_own() {
+        let given = |args: &[&str]| {
+            let cli = Cli::try_parse_from([&["torngatd", "tenant"], args].concat()).ok()?;
+            let Cmd::Tenant {
+                api_browsers,
+                sites,
+                ..
+            } = cli.cmd
+            else {
+                unreachable!()
+            };
+            Some((api_browsers.to_string(), sites.display().to_string()))
+        };
+        let of = |at: &str, dir: &str| Some((at.to_owned(), dir.to_owned()));
+        assert_eq!(given(&[]), of("0.0.0.0:8446", "/etc/torngat"));
+        let own = ["--api-browsers", "192.0.2.11:443", "--sites", "/srv/sites"];
+        assert_eq!(given(&own), of("192.0.2.11:443", "/srv/sites"));
+        for v in ["off", "8446", ""] {
+            assert_eq!(given(&["--api-browsers", v]), None, "{v:?}");
         }
     }
 

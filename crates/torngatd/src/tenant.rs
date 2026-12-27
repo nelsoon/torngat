@@ -10,8 +10,9 @@
 //! it asks of the serving program, which holds the nodes' links ([`Consoles::by_channel`]). Its wipe
 //! is [`crate::serve_wipe::wipe_tenant`].
 //!
-//! Its network listener alone takes the credentials of organizations: people's sessions, a provider's
-//! token for one, and service accounts' keys. It fetches the keys of organizations' identity providers
+//! Its network listeners alone take the credentials of organizations: people's sessions, a provider's
+//! token for one, and service accounts' keys; the one for browsers ([`browsers`]), which is there with a
+//! web interface alone, a session in its cookie and nothing else of them. It fetches the keys of organizations' identity providers
 //! itself, from public addresses alone ([`ProviderKeys`]). The one on loopback takes administrators'
 //! keys, as the operators' do.
 //!
@@ -29,8 +30,8 @@ use std::time::Duration;
 use tokio::task::JoinSet;
 use torngat_apiserver::places::Places;
 use torngat_apiserver::routes::Side;
-use torngat_apiserver::web::{Origin, WebInterface};
-use torngat_apiserver::{AppState, Consoles, Customers, Formulas, Listener, SignIns};
+use torngat_apiserver::web::WebInterface;
+use torngat_apiserver::{AppState, Consoles, Customers, CustomersApi, Formulas, Listener, SignIns};
 use torngat_controller::uploads::{UPLOADS_EVERY, run_for_projects};
 use torngat_controller::{CertSlot, Stop};
 use torngat_members::leader::{
@@ -47,7 +48,11 @@ use crate::seam_sockets::{
     CONSOLES, Reach, SERVING_USER, TENANT, TENANT_USER, bind_uploads, channel, fault,
 };
 use crate::serve::{Running, Serves, TLS_DIR, api_listener, live, log_places};
+use crate::sites::{Certificate, Names};
 use crate::{Res, certs};
+
+mod browsers;
+use browsers::Browsers;
 
 /// Its state directory on a node.
 pub(crate) const DATA: &str = "/var/lib/torngat-controller-tenant";
@@ -74,9 +79,10 @@ pub(crate) struct Args {
     /// The customers' API's two listeners: on loopback and on the network.
     pub api: SocketAddr,
     pub api_tls: SocketAddr,
-    /// Where the web interface's pages are, both or none: of the application, and of the sign-in.
-    pub web_origin: Option<Origin>,
-    pub sign_in_origin: Option<Origin>,
+    /// Its listener for browsers.
+    pub api_browsers: SocketAddr,
+    /// What the operator gives for browsers ([`crate::sites`]).
+    pub sites: PathBuf,
     /// Child form (tests): it ends when its standard input closes, the agent that started it
     /// gone.
     pub with_parent: bool,
@@ -87,6 +93,8 @@ pub(crate) struct Args {
     #[cfg(feature = "test-util")]
     pub providers_at: Option<SocketAddr>,
 }
+
+type Web = (WebInterface, Certificate);
 
 impl Args {
     /// What fetches the keys of organizations' identity providers: from public addresses alone.
@@ -105,15 +113,14 @@ impl Args {
         child.unwrap_or_else(|| FORMULAS.into())
     }
 
-    /// The web interface, if this installation has one.
-    fn web(&self) -> Res<Option<WebInterface>> {
-        match (&self.web_origin, &self.sign_in_origin) {
-            (Some(web), Some(sign_in)) => {
-                Ok(Some(WebInterface::new(web.clone(), sign_in.clone())?))
-            }
-            (None, None) => Ok(None),
-            _ => Err("give both --web-origin and --sign-in-origin, or none".into()),
-        }
+    /// The web interface, if this installation has one, and the certificate of its API.
+    fn web(&self) -> Res<Option<Web>> {
+        let Some(names) = Names::read(&self.sites)? else {
+            return Ok(None);
+        };
+        let certificate = Certificate::of_the_api(&self.sites, &names);
+        let pages = WebInterface::new(names.application, names.sign_in)?;
+        Ok(Some((pages, certificate)))
     }
 }
 
@@ -126,7 +133,11 @@ fn refuse_root() -> Res<()> {
 /// `torngatd tenant`.
 pub(crate) async fn tenant(a: Args) -> Res<()> {
     refuse_root()?;
-    let web = a.web()?;
+    // A mistake of the operator's in what is for browsers alone does not take the API from programs.
+    let web = a.web().unwrap_or_else(|error| {
+        tracing::error!(%error, "browsers are not served: put it right and start this program again");
+        None
+    });
     if a.with_parent {
         crate::program::exit_with_parent();
     }
@@ -137,7 +148,7 @@ pub(crate) async fn tenant(a: Args) -> Res<()> {
 }
 
 /// Waits for its controller program, then starts what that program's run is for.
-async fn start(a: Args, web: Option<WebInterface>) -> Res<Running> {
+async fn start(a: Args, web: Option<Web>) -> Res<Running> {
     let reach = Reach::of(a.seam_dir.clone())?;
     let client = reach
         .connect(TENANT, Caller::Tenant, WAIT_SAID_EVERY)
@@ -149,7 +160,7 @@ async fn start(a: Args, web: Option<WebInterface>) -> Res<Running> {
 }
 
 /// The customers' API on `client`'s store. An error is why it could not start.
-async fn services(a: &Args, web: Option<WebInterface>, client: Client) -> Res<Running> {
+async fn services(a: &Args, web: Option<Web>, client: Client) -> Res<Running> {
     let test = a.seam_dir.as_deref();
     let ca_der = certs::leaf(client.ca_certificate_pem().as_bytes())?;
     let tls = a.data.join(TLS_DIR);
@@ -186,12 +197,27 @@ async fn services(a: &Args, web: Option<WebInterface>, client: Client) -> Res<Ru
     })?;
     let (stop, stopped) = Stop::new();
     let keys = a.provider_keys();
-    let keys = SignIns { keys, web };
-    let api = api_listeners((a.api, a.api_tls), keys, &slot, &state, &stopped)?;
+    let (web, certificate) = web.unzip();
+    let customers = CustomersApi::new(state.clone(), SignIns { keys, web });
+    let api = api_listeners((a.api, a.api_tls), &customers, &slot, &state, &stopped)?;
 
     let mut listeners = JoinSet::new();
     let mut tasks = JoinSet::new();
     listeners.spawn(async move { format!("API stopped: {:?}", api.await) });
+    if let Some(certificate) = certificate {
+        let browsers = Browsers {
+            at: a.api_browsers,
+            api: customers,
+            certificate,
+            state: state.clone(),
+            current: current.clone(),
+        };
+        let stopped = stopped.clone();
+        listeners.spawn(async move {
+            browsers.run(stopped).await;
+            "the listener for browsers stopped".into()
+        });
+    }
     let finished = Server::new(uploads.clone()).serve(finished, stopped.requested());
     listeners.spawn(async move { format!("the uploads' socket stopped: {:?}", finished.await) });
     tasks.spawn(log_places(places));
@@ -241,7 +267,7 @@ async fn follow(client: Client, current: Current) -> String {
 /// them ends, `Ok` after `stop`, once the requests under way are answered or `STOP_GRACE` later.
 fn api_listeners(
     (loopback, network): (SocketAddr, SocketAddr),
-    keys: SignIns,
+    customers: &CustomersApi,
     slot: &Arc<CertSlot>,
     state: &AppState,
     stop: &Stop,
@@ -249,7 +275,7 @@ fn api_listeners(
     let open = |addr, serves| api_listener(addr, serves, slot.clone(), state.clone(), stop.clone());
     let by_admin_key = Serves::AdministratorKeys(Side::Tenant, Listener::Loopback);
     let local = open(loopback, by_admin_key)?;
-    let network = open(network, Serves::Customers(keys))?;
+    let network = open(network, Serves::Customers(customers.clone()))?;
     Ok(async move { tokio::try_join!(local, network).map(drop) })
 }
 

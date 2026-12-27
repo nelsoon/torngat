@@ -53,8 +53,10 @@ use torngat_apiserver::load::Loads;
 use torngat_apiserver::places::Places;
 use torngat_apiserver::routes::Side;
 use torngat_apiserver::{
-    AppState, Formulas, Listener, Runs, ServeError, serve_customers_until, serve_tls_until,
+    AppState, CustomersApi, Formulas, Listener, Runs, ServeError, serve_customers_until,
+    serve_tls_until,
 };
+use torngat_controller::tls::{Clients, api_incoming_of};
 use torngat_controller::{CertSlot, Liveness, STOP_GRACE, Serving, Stop, local_channel};
 use torngat_members::leader::{Current, Leader, Leading};
 use torngat_pki::ServerRole;
@@ -793,9 +795,10 @@ impl Members {
 pub(crate) enum Serves {
     /// This side, to the holders of administrators' keys.
     AdministratorKeys(Side, Listener),
-    /// The customers' side on the network, to people and service accounts of organizations too,
-    /// checked with these.
-    Customers(torngat_apiserver::SignIns),
+    /// The customers' side on the network, to people and service accounts of organizations too.
+    Customers(CustomersApi),
+    /// The same to browsers, which are asked for no certificate. Its connections end with it.
+    Browsers(CustomersApi),
 }
 
 /// One listener of a side of the API: each with handshakes and connections of its own, so that a
@@ -809,7 +812,11 @@ pub(crate) fn api_listener(
 ) -> Res<impl Future<Output = Result<(), String>> + Send + 'static> {
     let l = torngat_controller::tls::listen(addr, torngat_controller::tls::API_BACKLOG)
         .map_err(|e| format!("API on {addr}: {e}"))?;
-    let conns = torngat_controller::tls::api_incoming(l, slot, stop.clone())?;
+    let clients = match serves {
+        Serves::Browsers(_) => Clients::Browsers,
+        Serves::Customers(_) | Serves::AdministratorKeys(..) => Clients::Programs,
+    };
+    let conns = api_incoming_of(clients, l, slot, stop.clone())?;
     Ok(async move {
         let over = stop.clone().handshakes_over();
         let served = async {
@@ -817,8 +824,13 @@ pub(crate) fn api_listener(
                 Serves::AdministratorKeys(side, which) => {
                     serve_tls_until(conns, side, state, which, over, STOP_GRACE).await
                 }
-                Serves::Customers(keys) => {
-                    serve_customers_until(conns, state, keys, over, STOP_GRACE).await
+                Serves::Customers(api) => {
+                    let which = Listener::Network;
+                    serve_customers_until(conns, api, which, over, STOP_GRACE).await
+                }
+                Serves::Browsers(api) => {
+                    let which = Listener::Browsers;
+                    serve_customers_until(conns, api, which, over, STOP_GRACE).await
                 }
             }
         };
@@ -1724,6 +1736,7 @@ mod tests {
                 ("member.rs".to_owned(), "TcpListener::bind("),
                 // The customers' program's (#571), never the controller program's.
                 ("tenant.rs".to_owned(), "api_listener("),
+                ("tenant/browsers.rs".to_owned(), "api_listener("),
             ]
         );
     }
