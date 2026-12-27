@@ -121,7 +121,8 @@ What else changes:
   `--acknowledge-lock-out`: it locks them out too. A script with an administrator's key is not asked. While a controller of an earlier
   release leads, it disables without asking.
 - While the record of one identity provider is [damaged](identity-providers.md#when-something-is-wrong), nobody of the organization is
-  let in, but an `admin` who is signed in with another provider can still disable one.
+  let in but its emergency account. An `admin` who is signed in with another provider, or a service account that is `admin`, can still
+  disable a provider.
 - Update every controller before you tell people: one of an earlier release refuses a sign-in with `401`.
 
 ## An organization gets its first administrator in one step

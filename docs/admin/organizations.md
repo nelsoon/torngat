@@ -111,7 +111,7 @@ If somebody hostile is in the organization, keep them out before you let anybody
 | "is disabled" | somebody stopped this provider, maybe as its keys were stolen. If it is safe to use, `torngat org recover` enables it once you confirm; every role that its people have counts again. A program sends its `metadata.etag` as `identity_provider_etag` |
 | "is there and is not as identity_provider says" | leave out `--issuer` and what goes with it, to use the provider that is there, or give another name |
 | "has 4 identity providers" | use one of them, or disable one, take back its roles and delete it |
-| "the record of ... cannot be read: delete it first" | a damaged provider keeps every person out, but for the stop of another provider. `torngat provider delete acme/corp` says how; its name cannot be used again |
+| "the record of ... cannot be read: delete it first" | a damaged provider keeps every person out but the emergency account; all that an `admin` can still do is stop another provider. `torngat provider delete acme/corp` says how; its name cannot be used again |
 | "has 256 role bindings" | `torngat access revoke` one that is not needed |
 | "retry in 60 s" | a provider is recorded a minute after the last was recorded or deleted, and enabled a minute after its keys were last thrown away, as a stop does. If somebody hostile causes it again and again, do steps 1 and 2 first |
 | "changed: read it again" | something in the organization changes all the time. Do steps 1 and 2 first |

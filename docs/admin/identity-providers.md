@@ -196,15 +196,16 @@ fetched again as long as the provider lists it.
   change that signs them out for good, such as other client ids. The
   [emergency account](organizations.md#its-emergency-account) of an organization is not asked either, and can enable the provider
   again once the sign-in pages exist.
-- **A damaged record.** When a provider's record cannot be read, reading it and listing the organization's providers
-  answer `UNAVAILABLE`, and recording another one is refused with a message that names it. `torngat provider delete
-  acme/corp` then refuses too, and gives an etag: give it back with `--etag` to delete the record all the same. The name
+- **A damaged record.** While a provider's record cannot be read, the organization's people and service accounts are answered
+  `UNAVAILABLE`, and nobody signs in with a provider. One thing still works: an `admin` who signed in before, with another provider,
+  or a service account that is `admin`, can stop a provider that is not damaged: `torngat provider disable` with its name, as `list`
+  does not answer. The [emergency account](organizations.md#its-emergency-account) is not held back at all, once the
+  sign-in pages exist. The repair needs it or an administrator's key, and even for them reading the record and listing the
+  organization's providers answer `UNAVAILABLE`, and recording another one is refused with a message that names it. `torngat provider
+  delete acme/corp` then refuses too, and gives an etag: give it back with `--etag` to delete the record all the same. The name
   stays taken: record the provider again under another one. While a deny rule is about a user or a group of it, the delete is
-  refused with the rule's name: keep a copy of the rule, delete it, and make it again for the new provider. All of this needs an
-  administrator's key, as nobody of the organization is let in meanwhile. **They can still stop another provider**: an `admin` who
-  signed in before, with a provider whose record can be read, runs `torngat provider disable` with its name (`list` does not answer).
-  A service account cannot. Then give its users and groups their roles again: those they
-  had were for the deleted one, and count for nothing.
+  refused with the rule's name: keep a copy of the rule, delete it, and make it again for the new provider. Then give its users
+  and groups their roles again: those they had were for the deleted one, and count for nothing.
 - **The platform's state cannot be read.** Every change of a platform provider then answers `UNAVAILABLE`, and the log
   (`journalctl -u torngat-controller-serve`) names `iam/platform/state`. **`disable` still works**, and so do `get`,
   `list` and the providers of organizations. If a controller went back to an older version, start the newer one again.

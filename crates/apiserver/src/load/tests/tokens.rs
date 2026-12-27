@@ -1343,6 +1343,8 @@ async fn a_provider_is_stopped_beside_one_that_cannot_be_read() {
     let damaged = async || s.damage(DAMAGED_KEY).await;
     let (status, v) = s.write(req, CORP_KEY, damaged).await;
     assert_eq!((status, &v["spec"]["disabled"]), (200, &json!(true)), "{v}");
+    let again = s.e.st.loads.first_seen(format!("provider {DAMAGED_KEY}"));
+    assert!(!again, "decided once, or not logged");
     s.put_corp().await;
 
     // Each of these is allowed to her when all is well.
@@ -1418,16 +1420,17 @@ async fn a_person_of_a_provider_that_cannot_be_read_stops_nothing() {
     s.put_corp().await;
     s.damage(DAMAGED_KEY).await;
     s.e.put(IDP_KEY, s.record(&org(), Uuid::now_v7())).await;
-    assert_ne!(s.stop(STOP_CORP, &ada, json!({})).await.0, 200);
+    assert_eq!(s.stop(STOP_CORP, &ada, json!({})).await.0, 503);
     assert!(!s.is_stopped(CORP_KEY).await);
     s.end().await;
 }
 
 /// Q762 a leaves the deny rules as they are (Q748): one that denies the stop holds it back, and so
-/// does one that cannot be read.
+/// does one that cannot be read. The log names the record that was passed over, once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deny_rule_holds_back_a_stop_beside_a_damaged_provider() {
     let (s, ada) = SignedIn::with_corp().await;
+    let (_set, passed_over) = crate::places::tests::logged("passed over");
     s.damage(DAMAGED_KEY).await;
     s.e.rule(&org(), "hold").await;
     let (status, v) = s.stop(STOP_CORP, &ada, json!({})).await;
@@ -1439,6 +1442,11 @@ async fn a_deny_rule_holds_back_a_stop_beside_a_damaged_provider() {
     assert!(!s.is_stopped(CORP_KEY).await);
     s.e.no_rule("hold").await;
     assert_eq!(s.stop(STOP_CORP, &ada, json!({})).await.0, 200);
+    let lines = passed_over();
+    assert!(
+        matches!(&lines[..], [l] if l.contains("WARN") && l.contains(DAMAGED_KEY)),
+        "{lines:?}"
+    );
     s.end().await;
 }
 
