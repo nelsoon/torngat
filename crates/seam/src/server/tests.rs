@@ -1007,8 +1007,10 @@ async fn the_calls_in_flight_are_bounded() {
     };
     let mut held = hold(CALLS_IN_FLIGHT - 1);
     eventually(async || s.entered() == CALLS_IN_FLIGHT - 1).await;
-    // The last place.
+    // The last place. The client can have the answer a moment before the server gives its place
+    // back: a call sent in that moment is refused (#139).
     assert!(r.clone().get(get("compute/a")).await.is_ok());
+    eventually(async || free_calls(&s) == [1]).await;
     held.extend(hold(1));
     eventually(async || s.entered() == CALLS_IN_FLIGHT).await;
     let status = r.clone().get(get("compute/a")).await.unwrap_err();
@@ -1017,6 +1019,7 @@ async fn the_calls_in_flight_are_bounded() {
     for h in held {
         assert!(h.await.unwrap().is_ok());
     }
+    eventually(async || free_calls(&s) == [CALLS_IN_FLIGHT]).await;
     assert!(r.clone().get(get("compute/a")).await.is_ok());
     s.stop().await;
 }
@@ -1058,6 +1061,8 @@ async fn the_full_readings_are_bounded() {
         }
     };
     assert!(read(&b).await.is_ok());
+    // As in `the_calls_in_flight_are_bounded`: its place comes back a moment later.
+    eventually(async || s.readings.available_permits() == 1).await;
     held.extend([read_behind(&a)]);
     eventually(async || s.entered() == FULL_READINGS).await;
     let status = read(&b).await.unwrap_err();
@@ -1066,6 +1071,7 @@ async fn the_full_readings_are_bounded() {
     for h in held {
         assert!(h.await.unwrap().is_ok());
     }
+    eventually(async || s.readings.available_permits() == FULL_READINGS).await;
     assert!(read(&b).await.is_ok());
     s.stop().await;
 }

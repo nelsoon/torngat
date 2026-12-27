@@ -170,7 +170,8 @@ async fn a_freeze_is_made_read_and_lifted() {
         assert!(e.items(&format!("{FREEZES}?org=acme-2")).await.is_empty());
         let theirs = e.items(OF_ACME).await;
         assert_eq!((theirs.len(), &theirs[0]["reason"]), (1, &json!("unpaid")));
-        for hidden in ["4711", "admin"] {
+        // Words that no id and no time can hold by chance, as `4711` could (#139).
+        for hidden in ["ticket", "admin"] {
             assert!(!theirs[0].to_string().contains(hidden), "{theirs:?}");
         }
 
@@ -706,7 +707,8 @@ async fn a_freeze_is_changed() {
         (&theirs[0]["deletes"], &theirs[0]["reason"]),
         (&json!("allowed"), &json!("unpaid"))
     );
-    for hidden in ["4711", "4712", "admin", "etag"] {
+    // `ticket`: of the note and of the change's reason.
+    for hidden in ["ticket", "admin", "etag"] {
         assert!(!theirs[0].to_string().contains(hidden), "{theirs:?}");
     }
 
