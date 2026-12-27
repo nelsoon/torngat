@@ -20,6 +20,9 @@ log() { journalctl "${user[@]}" -u "$name" -n 30 --no-pager -o cat; }
 fail() {
   echo "web-unit: $*" >&2
   log >&2 || true
+  echo "web-unit: who has port $port:" >&2
+  ss -Htanp "sport = :$port" >&2 || true
+  ss -Htnp --bound-inactive "sport = :$port" >&2 || true
   exit 1
 }
 if [ ${#user[@]} = 0 ]; then
