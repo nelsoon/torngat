@@ -228,10 +228,13 @@ held back`, every 10 seconds at most.
 
 | In the log | `reason` in the answer | What it means | What to do |
 |---|---|---|---|
-| `uploads leave the rest of the disk free`, with `free` and `kept_free` in bytes | `UPLOADS_FULL` | less than a fifth of the disk (50 GiB at most) would be left for the cluster's store | `df -h /var/lib` and `du -xsh /var/lib/* /var/log` show what fills it. Free some, or use a controller with a larger disk. With nobody uploading, look for finished uploads that wait: images that stay `pending` for want of a node with room; delete them |
-| `the uploads of the organization take their whole share of the disk` | `ORGANIZATION_UPLOADS_FULL` | the organization that `of` names holds as much as is left for all others | the customer finishes or deletes images; what is not finished goes after a day without a change. If it is one image, it is too large for this disk: import it by its URL. See [the room an upload needs](storage.md#room-for-uploads) |
+| `uploads leave the rest of the disk free`, with `free` and `kept_free` in bytes | `UPLOADS_FULL` | less than a fifth of the disk (at least 5 GiB, at most 50) would be left for the cluster's store | `df -h /var/lib` and `du -xsh /var/lib/* /var/log` show what fills it. Free some, or use a controller with a larger disk. With nobody uploading, look for finished uploads that wait: images that stay `pending` for want of a node with room; delete them |
+| `the uploads of the organization take their whole share of the disk` | `ORGANIZATION_UPLOADS_FULL` | the organization that `of` names holds as much as is left for all others | the customer finishes or deletes images; what is not finished goes after a day without a change, what is finished once its image is imported or deleted. If it is one image, it is too large for this disk: import it by its URL. See [the room an upload needs](storage.md#room-for-uploads) |
 | `the organization uploads too many parts at once` | `ORGANIZATION_IN_FLIGHT` | it sends 4 parts already | nothing: its client sends fewer at a time |
 | `too many parts are being uploaded at once` | `API_BUSY`, `place` is `upload` | all organizations together send 32 | wait; if it stays, somebody's clients send very slowly |
+
+With `ORGANIZATION_IN_FLIGHT` and the `place` `upload_finish`, the organization finishes another upload: it does them one
+after the other. This is not in the log.
 
 A console that is refused with `ORGANIZATION_IN_FLIGHT` is one more than the 16 sessions, or the 4 reads of an output, that
 an organization has at once. The log of the customers' program names the organization.

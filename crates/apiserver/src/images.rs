@@ -5,8 +5,10 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 use axum::Json;
+use axum::body::Bytes;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Path, State};
+use futures_util::Stream;
 use serde::{Deserialize, Serialize};
 use torngat_api::Scope;
 use torngat_api::image::{Image, ImageError, ImagePhase, ImageSpec, image_volume, staging_volume};
@@ -17,7 +19,7 @@ use torngat_store::Key;
 use torngat_uploads::{Target, UploadError};
 
 use crate::answer::Show;
-use crate::auth::{Authorized, due};
+use crate::auth::{Authorized, drain, due};
 use crate::crud::{CAS_RETRIES, Input, Kind, Params, any, invalid, retry_wait};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, body, decode, name, project_scope, query,
@@ -199,7 +201,9 @@ impl From<UploadError> for ApiError {
             U::ShareBusy => ApiError::OrganizationInFlight(Place::Upload),
             U::DiskFull(_) => ApiError::UploadsFull,
             U::ShareFull => ApiError::OrganizationUploadsFull,
-            U::Joining => ApiError::Aborted(format!("{e}: ask again later")),
+            U::Finishing => ApiError::Aborted(format!("{e}: ask again later")),
+            U::ShareFinishing => ApiError::OrganizationInFlight(Place::UploadFinish),
+            U::NotOurs => ApiError::Internal(e.to_string()),
             U::Finished | U::NotFinished => ApiError::FailedPrecondition(e.to_string()),
             e => invalid(e),
         }
@@ -264,24 +268,38 @@ pub(crate) async fn put(
     part: u32,
     body: axum::body::Body,
 ) -> Result<UploadPart, ApiError> {
-    use axum::body::HttpBody;
+    use axum::body::{Body, HttpBody};
     use futures_util::TryStreamExt;
+    let len = body.size_hint().exact();
+    let mut data = body.into_data_stream().map_err(std::io::Error::other);
+    let received = receive(st, scope, image, part, len, &mut data).await;
+    if received.is_err() {
+        // Else a client that is still sending may see its connection reset, and no answer.
+        drain(Body::from_stream(data));
+    }
+    received
+}
+
+async fn receive(
+    st: &AppState,
+    scope: Scope,
+    image: &str,
+    part: u32,
+    len: Option<u64>,
+    data: impl Stream<Item = std::io::Result<Bytes>> + Unpin,
+) -> Result<UploadPart, ApiError> {
     let uploads = store_of(st)?;
     let (i, _) = uploading(st, &scope, image).await?;
-    let max = image_settings(st).await?.max_image_bytes();
     let to = Target {
         image: i.metadata.uid,
         org: match &scope {
             Scope::Platform => None,
             Scope::Organization { org } | Scope::Project { org, .. } => Some(org.clone()),
         },
-        max,
     };
-    let len = body.size_hint().exact();
-    let stream = body.into_data_stream().map_err(std::io::Error::other);
-    let body = tokio_util::io::StreamReader::new(stream);
-    let put = uploads.receive(to, part, len, body).await;
-    let bytes = put.inspect_err(|e| log_refused(e, &scope))?;
+    let data = tokio_util::io::StreamReader::new(data);
+    let received = uploads.receive(to, part, len, data).await;
+    let bytes = received.inspect_err(|e| log_refused(e, &scope))?;
     Ok(UploadPart { part, bytes })
 }
 
@@ -314,8 +332,7 @@ pub(crate) async fn finish(
             &i.spec.source.checksum,
             settings.max_image_bytes(),
         )
-        .await
-        .inspect_err(|e| log_refused(e, &scope))?;
+        .await?;
     // Server-set: the controller gives it a node now.
     let n = i.metadata.name.clone();
     let uid = i.metadata.uid;

@@ -257,17 +257,25 @@ PUT /v1/platform/settings/images
 ### Room for uploads
 
 Uploads share the controller's disk with the cluster's store, which stops without room. So they leave a fifth of the disk
-free, 50 GiB at most, whatever else fills it, and one organization's uploads take at most half of what is above that when
-it is the only one, less when others upload too. Putting an upload together needs its size once more for a while.
+free (at least 5 GiB, at most 50), whatever else fills it, and one organization's uploads take at most half of what is above
+that when it is the only one, less when others upload too. An upload takes its size once: finishing it copies nothing.
 
-So with nobody else uploading, a controller's disk needs twice the largest image above what is in use and what is left
-free. An example: a root file system of 100 GiB with 10 GiB in use takes a project's image of up to about 32 GiB, whatever
-`max_image_gib` says (the file system keeps 5 GiB for `root`). A larger one is imported by its URL, which takes nothing of a
-controller's disk.
+So the largest image that a project can upload is half of what is above the part left free, with nobody else uploading,
+whatever `max_image_gib` says. A larger one is imported by its URL, which takes nothing of a controller's disk. Examples (a
+root file system also keeps a twentieth for `root`):
 
-- A part, or `upload:finish`, that finds no room is answered `429` with the reason `UPLOADS_FULL` or
-  `ORGANIZATION_UPLOADS_FULL`: [what to do](troubleshooting.md#uploads-are-refused).
-- At most 32 parts are written at once, 4 of them of one organization.
+| Root file system | In use | Left free | Largest image of a project |
+|---|---|---|---|
+| 20 GiB | 5 GiB | 5 GiB | about 4 GiB |
+| 40 GiB | 5 GiB | 8 GiB | about 12 GiB |
+| 100 GiB | 10 GiB | 20 GiB | about 32 GiB |
+| 500 GiB | 20 GiB | 50 GiB | about 200 GiB |
+
+- A disk of 5 GiB or less takes no upload.
+- A part that finds no room is answered `429` with the reason `UPLOADS_FULL` or `ORGANIZATION_UPLOADS_FULL`:
+  [what to do](troubleshooting.md#uploads-are-refused). `upload:finish` is never refused for want of room.
+- At most 32 parts are written at once, 4 of them of one organization, and an organization finishes one upload at a time, as
+  that reads all of it.
 - None of this can be set.
 
 ## On the node

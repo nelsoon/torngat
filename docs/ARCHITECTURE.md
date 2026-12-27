@@ -1390,9 +1390,11 @@ instance's link cleared (one transaction).
   unfinished one after 24 hours without a change, which a freeze makes begin again. The scheduler's
   image pass touches no upload.
 - Uploads leave the store room (`crates/uploads/src/space.rs`, #571): the program that writes them refuses a byte that would
-  leave less than a fifth of the disk free (50 GiB at most), or give an organization more than is then left for the others,
-  and writes 32 parts at once, 4 of one organization. It counts in memory, from what it finds on its disk at its first upload:
-  an upload's directory holds a file with its organization's name beside the parts.
+  leave less than a fifth of the disk free (at least 5 GiB, at most 50), or give an organization more than is then left for the
+  others, and writes 32 parts at once, 4 of one organization. It counts in memory, from what it finds on its disk at its first
+  upload: an upload's directory holds a file with its organization's name beside the parts.
+- A finished upload is its parts and a small file that lists their sizes and the checksum (`crates/uploads/src/finished.rs`):
+  the parts are read for the checksum, never copied, and read from part to part by the image's node.
 
 ## Identity and security
 

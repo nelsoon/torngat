@@ -1,22 +1,22 @@
 //! What the uploads of this directory may take of the disk, and how many parts come at once.
 //!
 //! The disk is also the store's, and a full one stops every write of the cluster. So no byte is
-//! written that would leave less than a floor free ([`Disk::floor`]), what the parts under way still
-//! bring counted. An organization's uploads take at most as much as is then left above the floor:
+//! written that would leave less than a floor free ([`Disk::floor`]), what the parts under way here
+//! still bring counted. An organization's uploads take at most as much as is then left above the floor:
 //! alone it gets half of the room there is, and the others always find some.
 //!
 //! All is counted in memory, by the program that writes the files: what is kept is measured from the
 //! disk at the first upload, with the organization that each upload's directory names, so the bounds
 //! hold again after a restart.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use torngat_api::Name;
 use uuid::Uuid;
 
-use crate::{FILE, UploadError, part_number, upload_uid};
+use crate::{Target, UploadError, part_number, upload_uid, write_whole};
 
 /// Parts written at once, each with a buffer of 1 MiB. This figure and the ones below are a starting
 /// judgement, to be set by a load run.
@@ -25,6 +25,8 @@ pub const PARTS_AT_ONCE: usize = 32;
 pub const PARTS_AT_ONCE_OF_ONE: usize = 4;
 /// The part of the disk that uploads leave free: one in this many bytes, and files.
 const FLOOR_PART: u64 = 5;
+/// The least that they leave free: the journal and an update take as much on a small disk too.
+const FLOOR_AT_LEAST: u64 = 5 << 30;
 /// The most that they leave free. The other writers do not grow with the disk: the largest, the
 /// system's journal, keeps to 4 GiB.
 const FLOOR_AT_MOST: u64 = 50 << 30;
@@ -58,7 +60,7 @@ impl Disk {
 
     /// The bytes that uploads leave free.
     pub fn floor(&self) -> u64 {
-        (self.bytes / FLOOR_PART).min(FLOOR_AT_MOST)
+        (self.bytes / FLOOR_PART).clamp(FLOOR_AT_LEAST, FLOOR_AT_MOST)
     }
 
     /// What is free above the floor: nothing when too few files are left.
@@ -76,10 +78,8 @@ type Read = Arc<dyn Fn(&Path) -> std::io::Result<Disk> + Send + Sync>;
 /// One upload's files on the disk.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub(crate) struct Kept {
-    pub org: Option<Name>,
-    /// Its parts together.
-    parts: u64,
-    /// What all of it counts for its organization.
+    org: Option<Name>,
+    /// What its parts count for its organization.
     counts: u64,
 }
 
@@ -105,9 +105,6 @@ impl Kept {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
             if part_number(name).is_some() {
-                kept.parts += len;
-                kept.counts += counted(len);
-            } else if name == FILE {
                 kept.counts += counted(len);
             } else if name == ORG {
                 let org = std::fs::read_to_string(entry.path())?;
@@ -118,33 +115,14 @@ impl Kept {
     }
 }
 
-/// Writes in `dir` that its upload is of `org`: whole, or not at all.
+/// Writes in `dir` that its upload is of `org`.
 pub(crate) fn name_org(dir: &Path, org: &Name) -> std::io::Result<()> {
-    let tmp = dir.join(format!("{ORG}.{}.tmp", Uuid::now_v7()));
-    let named =
-        std::fs::write(&tmp, org.as_str()).and_then(|()| std::fs::rename(&tmp, dir.join(ORG)));
-    if named.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    named
-}
-
-/// What is being written to an upload: a part, or its parts put together.
-#[derive(Debug)]
-pub(crate) struct Writing {
-    pub image: Uuid,
-    pub org: Option<Name>,
-    /// `None`: the parts put together.
-    pub part: Option<u32>,
-    /// The bytes of the part of this number that is there.
-    pub replaces: u64,
-    /// The most that the image's parts may be together.
-    pub max: u64,
+    write_whole(dir, ORG, org.as_str().as_bytes())
 }
 
 #[derive(Debug)]
 struct UnderWay {
-    of: Writing,
+    of: Target,
     /// What it was let write, and what it has written.
     may: u64,
     written: u64,
@@ -155,52 +133,33 @@ struct State {
     kept: HashMap<Uuid, Kept>,
     under_way: HashMap<u64, UnderWay>,
     last: u64,
+    /// The uploads whose parts are read to finish them, each with its organization.
+    finishing: HashMap<Uuid, Option<Name>>,
 }
 
 impl State {
-    fn parts(&self) -> impl Iterator<Item = &UnderWay> {
-        self.under_way.values().filter(|w| w.of.part.is_some())
-    }
-
-    /// The parts of `image` together once all that are under way are there, of two that are the same
-    /// part the larger.
-    fn whole(&self, image: Uuid) -> u64 {
-        let mut coming = BTreeMap::new();
-        for w in self.parts().filter(|w| w.of.image == image) {
-            let (replaces, may) = coming.entry(w.of.part).or_insert((0, 0));
-            *replaces = w.of.replaces;
-            *may = w.may.max(*may);
-        }
-        let replaced: u64 = coming.values().map(|(replaces, _)| replaces).sum();
-        let kept = self.kept.get(&image).map_or(0, |k| k.parts);
-        kept.saturating_sub(replaced) + coming.values().map(|(_, may)| may).sum::<u64>()
-    }
-
     /// Whether what is under way may be written, `id` among it.
-    fn check(&self, id: u64, disk: Option<Disk>) -> Result<(), UploadError> {
-        let Some(UnderWay { of, .. }) = self.under_way.get(&id) else {
-            return Ok(());
-        };
-        if of.part.is_some() && self.whole(of.image) > of.max {
-            return Err(UploadError::TooLarge(of.max));
-        }
-        let Some(disk) = disk else { return Ok(()) };
+    fn check(&self, id: u64, disk: Disk) -> Result<(), UploadError> {
         let to_come = self.under_way.values();
         let to_come: u64 = to_come.map(|w| w.may.saturating_sub(w.written)).sum();
         let Some(left) = disk.above().checked_sub(to_come) else {
             return Err(UploadError::DiskFull(disk));
         };
-        // Its parts put together stand beside them for a while, then in their place.
-        let (Some(org), Some(_)) = (&of.org, of.part) else {
+        let org = self.under_way.get(&id).and_then(|w| w.of.org.as_ref());
+        if org.is_none() {
             return Ok(());
-        };
-        let kept = self.kept.values().filter(|k| k.org.as_ref() == Some(org));
-        let coming = self.parts().filter(|w| w.of.org.as_ref() == Some(org));
-        let own = kept.map(|k| k.counts).sum::<u64>() + coming.map(|w| counted(w.may)).sum::<u64>();
-        if own > left {
-            return Err(UploadError::ShareFull);
         }
-        Ok(())
+        let kept = self.kept.values().filter(|k| k.org.as_ref() == org);
+        let coming = self.under_way.values().filter(|w| w.of.org.as_ref() == org);
+        let own = kept.map(|k| k.counts).sum::<u64>() + coming.map(|w| counted(w.may)).sum::<u64>();
+        if own <= left {
+            return Ok(());
+        }
+        // With nothing left it is not the organization's own that is too much.
+        Err(match left {
+            0 => UploadError::DiskFull(disk),
+            _ => UploadError::ShareFull,
+        })
     }
 }
 
@@ -270,28 +229,44 @@ impl Space {
         self.lock().kept.remove(&image);
     }
 
-    /// Lets `of` begin, with `len` bytes to come if that is known, or refuses it before a byte is
-    /// read.
+    /// Whether `image`'s parts are read to finish it: none may change meanwhile.
+    pub fn is_finishing(&self, image: Uuid) -> bool {
+        self.lock().finishing.contains_key(&image)
+    }
+
+    /// Lets the parts of `image` be read to finish it, until what this gives is dropped: once at a
+    /// time, and one image of an organization, as that reads all of it from the disk.
+    pub fn finish(self: &Arc<Self>, image: Uuid) -> Result<Finishing, UploadError> {
+        let mut st = self.lock();
+        let org = st.kept.get(&image).and_then(|k| k.org.clone());
+        if st.finishing.contains_key(&image) {
+            return Err(UploadError::Finishing);
+        }
+        if org.is_some() && st.finishing.values().any(|o| *o == org) {
+            return Err(UploadError::ShareFinishing);
+        }
+        st.finishing.insert(image, org);
+        Ok(Finishing {
+            space: self.clone(),
+            image,
+        })
+    }
+
+    /// Lets a part of `of` begin, with `len` bytes to come if that is known, or refuses it before a
+    /// byte is read.
     pub fn begin(
         self: &Arc<Self>,
         root: &Path,
-        of: Writing,
+        of: Target,
         len: u64,
     ) -> Result<Under, UploadError> {
         let mut st = self.lock();
-        if of.part.is_none() {
-            let same = |w: &UnderWay| w.of.part.is_none() && w.of.image == of.image;
-            if st.under_way.values().any(same) {
-                return Err(UploadError::Joining);
-            }
-        } else {
-            let own = |w: &&UnderWay| of.org.is_some() && w.of.org == of.org;
-            if st.parts().filter(own).count() >= PARTS_AT_ONCE_OF_ONE {
-                return Err(UploadError::ShareBusy);
-            }
-            if st.parts().count() >= PARTS_AT_ONCE {
-                return Err(UploadError::Busy);
-            }
+        let own = |w: &&UnderWay| of.org.is_some() && w.of.org == of.org;
+        if st.under_way.values().filter(own).count() >= PARTS_AT_ONCE_OF_ONE {
+            return Err(UploadError::ShareBusy);
+        }
+        if st.under_way.len() >= PARTS_AT_ONCE {
+            return Err(UploadError::Busy);
         }
         st.last += 1;
         let id = st.last;
@@ -307,7 +282,20 @@ impl Space {
     }
 }
 
-/// Something that is being written, until it is dropped.
+/// An upload whose parts are read to finish it, until this is dropped.
+#[derive(Debug)]
+pub(crate) struct Finishing {
+    space: Arc<Space>,
+    image: Uuid,
+}
+
+impl Drop for Finishing {
+    fn drop(&mut self) {
+        self.space.lock().finishing.remove(&self.image);
+    }
+}
+
+/// A part that is being written, until it is dropped.
 #[derive(Debug)]
 pub(crate) struct Under {
     space: Arc<Space>,
@@ -317,6 +305,9 @@ pub(crate) struct Under {
 impl Under {
     /// Lets it write `len` bytes in all, or refuses that. What it was let write before stands.
     pub fn may_write(&self, root: &Path, len: u64) -> Result<(), UploadError> {
+        let Some(read) = &self.space.disk else {
+            return Ok(());
+        };
         let mut st = self.space.lock();
         let Some(this) = st.under_way.get_mut(&self.id) else {
             return Ok(());
@@ -327,8 +318,7 @@ impl Under {
         }
         this.may = len;
         // Read with the count held, so that no byte is in neither.
-        let disk = self.space.disk.as_ref().map(|read| read(root)).transpose();
-        let checked = disk
+        let checked = read(root)
             .map_err(UploadError::from)
             .and_then(|disk| st.check(self.id, disk));
         if checked.is_err()
@@ -352,13 +342,7 @@ impl Under {
             return;
         };
         let kept = st.kept.entry(of.image).or_default();
-        let old = replaced.unwrap_or(0);
-        kept.parts = kept.parts.saturating_sub(old) + len;
         kept.counts = kept.counts.saturating_sub(replaced.map_or(0, counted)) + counted(len);
-        let same = |w: &&mut UnderWay| w.of.image == of.image && w.of.part == of.part;
-        for w in st.under_way.values_mut().filter(same) {
-            w.of.replaces = len;
-        }
     }
 }
 

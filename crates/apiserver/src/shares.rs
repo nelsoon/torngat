@@ -27,6 +27,8 @@ pub const OUTPUTS_OF_ONE: u32 = 4;
 pub enum Place {
     /// A part of an image's upload, while it comes.
     Upload,
+    /// An upload that is being finished: all of it is read.
+    UploadFinish,
     /// A console session, while it is open.
     Console,
     /// A read of a console's output.
@@ -37,6 +39,7 @@ impl Place {
     pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Upload => "upload",
+            Self::UploadFinish => "upload_finish",
             Self::Console => "console",
             Self::ConsoleOutput => "console_output",
         }
@@ -46,6 +49,7 @@ impl Place {
     pub(crate) fn plural(self) -> &'static str {
         match self {
             Self::Upload => "parts of uploads",
+            Self::UploadFinish => "uploads being finished",
             Self::Console => "consoles",
             Self::ConsoleOutput => "console outputs",
         }

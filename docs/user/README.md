@@ -413,21 +413,26 @@ POST /v1/orgs/acme/projects/web/images?image_id=debian-13
   ```
   PUT  .../images/{image}/upload/parts/{n}     the bytes of part n (1 to 10000, at most 64 MiB each)
   GET  .../images/{image}/upload               the parts received
-  POST .../images/{image}/upload:finish        puts parts 1 to the last together
+  POST .../images/{image}/upload:finish        checks that parts 1 to the last are the image
   ```
 
   Parts can come in any order, and a part sent again replaces it. `upload:finish` refuses missing parts, an upload larger
   than the limit, or one that does not match `checksum`; it can then be sent again. Once finished the image is
   imported like a downloaded one. An unfinished upload in which nothing changed for a day is removed.
 
-  Say the length of each part (`Content-Length`): one that cannot be taken is then refused at once, not in its middle. A part
-  that would make the image larger than the operator's limit is refused with `400 INVALID_ARGUMENT`. Uploads share the
-  service's space with everybody's, so a part, or `upload:finish`, can also be answered `429 RESOURCE_EXHAUSTED`. Nothing
-  was done, and the parts that you sent stay. Send it again after the seconds in `Retry-After`; `error.details[0].reason` says why:
+  `upload:finish` reads the whole image, which takes minutes for a large one. Meanwhile a second `upload:finish` of the same
+  image, and a part of it, are answered `409 ABORTED`: ask again later. If the connection breaks before the answer, send it
+  again.
+
+  Say the length of each part (`Content-Length`): one that cannot be taken is then refused at once, not in its middle.
+  Uploads share the service's space with everybody's, so a part, or `upload:finish`, can also be answered
+  `429 RESOURCE_EXHAUSTED`. Nothing was done, and the parts that you sent stay. Send it again after the seconds in
+  `Retry-After`; `error.details[0].reason` says why:
 
   | `reason` | Why | What helps |
   |---|---|---|
-  | `ORGANIZATION_IN_FLIGHT` | your organization is sending 4 parts already | send fewer at a time |
+  | `ORGANIZATION_IN_FLIGHT`, `metadata.place` is `upload` | your organization is sending 4 parts already | send fewer at a time |
+  | `ORGANIZATION_IN_FLIGHT`, `metadata.place` is `upload_finish` | another image of your organization is being finished | finish them one after the other |
   | `API_BUSY` | everybody together sends as many parts as the service takes | wait |
   | `ORGANIZATION_UPLOADS_FULL` | the uploads of your organization hold their share of the space | finish them, or delete images whose upload you gave up. If this is your only one, the image is too large to upload now: give it by a URL, or ask the operator |
   | `UPLOADS_FULL` | there is no space for uploads now | wait, or tell the operator |

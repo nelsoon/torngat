@@ -16,14 +16,16 @@ use torngat_uploads::{
 };
 use uuid::Uuid;
 
-/// The disk of the tests is a hundred of these, so that they keep 20 free.
+/// The disk of the tests has 80 of these above what uploads leave free.
 const UNIT: u64 = 100 << 10;
+/// Its size, and what they leave of it.
+const DISK: u64 = 25 << 30;
+const LEFT: u64 = 5 << 30;
 
 fn target(org: Option<&str>) -> Target {
     Target {
         image: Uuid::now_v7(),
         org: org.map(|n| Name::new(n).unwrap()),
-        max: u64::MAX,
     }
 }
 
@@ -31,23 +33,35 @@ fn zeros(units: u64) -> impl AsyncRead + Unpin {
     tokio::io::repeat(0).take(units * UNIT)
 }
 
-/// The bytes of all files under `dir`.
+/// The bytes of all files under `dir`. One may go while this looks.
 fn used(dir: &Path) -> u64 {
-    let entries = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap());
+    let entries = std::fs::read_dir(dir).into_iter().flatten().flatten();
     let each = entries.map(|e| match e.file_type().unwrap().is_dir() {
         true => used(&e.path()),
-        false => e.metadata().unwrap().len(),
+        false => e.metadata().map_or(0, |m| m.len()),
     });
     each.sum()
 }
 
-/// Uploads in `dir` on a disk of a hundred units, of which others take `others`.
+/// The checksum of an upload of so many units of [`zeros`].
+fn sum_of(units: u64) -> Checksum {
+    let all = vec![0; usize::try_from(units * UNIT).unwrap()];
+    Checksum::Sha256(torngat_pki::hex_sha256(&all))
+}
+
+/// Uploads in `dir` on the disk of the tests, of which others take `others`.
 fn on_a_small_disk(dir: &Path, others: &Arc<AtomicU64>) -> Uploads {
-    let others = others.clone();
-    Uploads::new(dir).keeping_free_of(move |root| {
+    on_the_disk(dir, dir, others)
+}
+
+/// Uploads in `dir`, on the disk of the tests that holds all under `disk`.
+fn on_the_disk(disk: &Path, dir: &Path, others: &Arc<AtomicU64>) -> Uploads {
+    let (disk, others) = (disk.to_owned(), others.clone());
+    Uploads::new(dir).keeping_free_of(move |_| {
+        let taken = used(&disk) + others.load(Ordering::SeqCst);
         Ok(Disk {
-            bytes: 100 * UNIT,
-            free: (100 * UNIT - used(root)).saturating_sub(others.load(Ordering::SeqCst)),
+            bytes: DISK,
+            free: (LEFT + 80 * UNIT).saturating_sub(taken),
             files: 1000,
             files_free: 1000,
         })
@@ -94,55 +108,20 @@ impl AsyncRead for Untouched {
     }
 }
 
-/// A part that takes its image over its size is refused at the part: before a byte is read when its
-/// length is known, else at the byte that is too much. What it would replace does not count, what is
-/// under way does, and the parts that were there stay.
+/// A part that is announced as larger than a part may be is refused before a byte is read, and a
+/// refused one leaves nothing but its organization's name.
 #[tokio::test]
-async fn a_part_over_the_size_of_its_image_is_refused_at_the_part() {
+async fn a_refused_part_leaves_nothing() {
     let dir = tempfile::TempDir::new().unwrap();
-    let u = Uploads::new(dir.path());
-    let to = Target {
-        max: 10 * UNIT,
-        ..target(Some("acme"))
-    };
-    u.receive(to.clone(), 1, Some(6 * UNIT), zeros(6))
-        .await
-        .unwrap();
-    let parts = async || u.parts(to.image).await.unwrap();
-    let over = |r: Result<u64, UploadError>| {
-        assert!(
-            matches!(r, Err(UploadError::TooLarge(m)) if m == to.max),
-            "{r:?}"
-        );
-    };
-    over(u.receive(to.clone(), 2, Some(5 * UNIT), Untouched).await);
-    over(u.receive(to.clone(), 2, None, zeros(5)).await);
-    assert_eq!(parts().await, [(1, 6 * UNIT)]);
-    // Nothing of it but the organization's name.
-    assert_eq!(used(dir.path()), 6 * UNIT + "acme".len() as u64);
-
-    // As large as it may be: in place of the part that is there.
-    u.receive(to.clone(), 1, Some(10 * UNIT), zeros(10))
-        .await
-        .unwrap();
-    over(u.receive(to.clone(), 2, Some(1), Untouched).await);
-    u.receive(to.clone(), 1, None, zeros(3)).await.unwrap();
-
-    let (data, coming) = begun(&u, &to, 2, Some(6 * UNIT)).await;
-    over(u.receive(to.clone(), 3, Some(2 * UNIT), Untouched).await);
-    u.receive(to.clone(), 3, Some(UNIT), zeros(1))
-        .await
-        .unwrap();
-    // It was shorter than announced: the rest is free again.
-    drop(data);
-    coming.await.unwrap().unwrap();
-    u.receive(to.clone(), 2, Some(6 * UNIT), zeros(6))
-        .await
-        .unwrap();
-    assert_eq!(parts().await, [(1, 3 * UNIT), (2, 6 * UNIT), (3, UNIT)]);
-
-    let r = u.receive(to.clone(), 2, Some(MAX_PART_BYTES + 1), Untouched);
+    let u = on_a_small_disk(dir.path(), &Arc::default());
+    let to = target(Some("acme"));
+    let r = u.receive(to.clone(), 1, Some(MAX_PART_BYTES + 1), Untouched);
     assert!(matches!(r.await, Err(UploadError::PartTooLarge)));
+    // Seen in its middle: its length was not said.
+    let r = u.receive(to.clone(), 1, None, zeros(41)).await;
+    assert!(matches!(r, Err(UploadError::ShareFull)), "{r:?}");
+    assert_eq!(used(dir.path()), "acme".len() as u64);
+    assert!(u.parts(to.image).await.unwrap().is_empty());
 }
 
 /// One organization sends so many parts at once and no more, while another one goes on; all together
@@ -249,14 +228,12 @@ async fn the_share_holds_after_a_restart() {
     let acme = target(Some("acme"));
     let u = on_a_small_disk(dir.path(), &others);
     u.receive(acme.clone(), 1, None, zeros(35)).await.unwrap();
-    // Sent again it counts once, and once it is put together too.
+    // Sent again it counts once, and once it is finished too.
     let small = target(Some("acme"));
     for _ in 0..3 {
         u.receive(small.clone(), 1, None, zeros(1)).await.unwrap();
     }
-    let sum = torngat_pki::hex_sha256(&vec![0; usize::try_from(UNIT).unwrap()]);
-    let sum = Checksum::Sha256(sum);
-    u.finish(small.image, &sum, u64::MAX).await.unwrap();
+    u.finish(small.image, &sum_of(1), u64::MAX).await.unwrap();
     for u in [u, on_a_small_disk(dir.path(), &others)] {
         let r = u.receive(acme.clone(), 2, None, zeros(9)).await;
         assert!(matches!(r, Err(UploadError::ShareFull)), "{r:?}");
@@ -268,30 +245,96 @@ async fn the_share_holds_after_a_restart() {
     }
 }
 
-/// An upload is put together beside its parts: that needs its size again, above the floor. Without it
-/// nothing is lost, and it is put together once there is room.
+/// To finish an upload takes no room: what was taken within its share is finished also once others
+/// have filled the disk past what uploads leave free.
 #[tokio::test]
-async fn an_upload_is_put_together_only_where_there_is_room() {
+async fn an_upload_is_finished_whatever_came_later() {
     let dir = tempfile::TempDir::new().unwrap();
     let others: Arc<AtomicU64> = Arc::default();
     let u = on_a_small_disk(dir.path(), &others);
     let to = target(Some("acme"));
     u.receive(to.clone(), 1, None, zeros(30)).await.unwrap();
-    others.store(21 * UNIT, Ordering::SeqCst);
-    let sum = torngat_pki::hex_sha256(&vec![0; usize::try_from(30 * UNIT).unwrap()]);
-    let sum = Checksum::Sha256(sum);
-    let r = u.finish(to.image, &sum, u64::MAX).await;
+    let beta = target(Some("beta"));
+    u.receive(beta, 1, None, zeros(24)).await.unwrap();
+    others.store(DISK, Ordering::SeqCst);
+    let r = u.receive(to.clone(), 2, None, zeros(1)).await;
     assert!(matches!(r, Err(UploadError::DiskFull(_))), "{r:?}");
-    assert_eq!(u.parts(to.image).await.unwrap(), [(1, 30 * UNIT)]);
-    others.store(19 * UNIT, Ordering::SeqCst);
-    assert_eq!(u.finish(to.image, &sum, u64::MAX).await.unwrap(), 30 * UNIT);
-    assert_eq!(used(dir.path()), 30 * UNIT + "acme".len() as u64);
+    let done = u.finish(to.image, &sum_of(30), u64::MAX).await;
+    assert_eq!(done.unwrap(), 30 * UNIT);
 }
 
-/// A part that is still coming when its upload is put together is refused at its end, and leaves
-/// nothing beside the file.
+/// Two programs on one disk, with parts and finishes at once: together they leave it free, but for
+/// what the parts of the other still bring.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_programs_on_one_disk_leave_it_free() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let others = Arc::default();
+    let program = |name| on_the_disk(dir.path(), &dir.path().join(name), &others);
+    let (tenant, serve) = (program("tenant"), program("serve"));
+    // Of no organization, so that the disk alone is what refuses.
+    let (first, second) = (target(None), target(None));
+    for (u, to) in [(&tenant, &first), (&serve, &second)] {
+        u.receive(to.clone(), 1, None, zeros(38)).await.unwrap();
+    }
+    // Each finishes again and again (a wrong checksum lists nothing) while the other sends.
+    let wrong = sum_of(1);
+    let busy = async |u: &Uploads, to: &Target| {
+        for _ in 0..10 {
+            let r = u.finish(to.image, &wrong, u64::MAX).await;
+            assert!(matches!(r, Err(UploadError::Checksum)), "{r:?}");
+            // 4 are left: one of the two fits, both when each asks before the other writes.
+            let one_more = target(None);
+            let _ = u
+                .receive(one_more.clone(), 1, Some(3 * UNIT), zeros(3))
+                .await;
+            assert!(used(dir.path()) <= 83 * UNIT);
+            u.remove(one_more.image).await.unwrap();
+        }
+    };
+    tokio::join!(busy(&tenant, &first), busy(&serve, &second));
+    let before = used(dir.path());
+    let whole = sum_of(38);
+    let (a, b) = tokio::join!(
+        tenant.finish(first.image, &whole, u64::MAX),
+        serve.finish(second.image, &whole, u64::MAX)
+    );
+    assert_eq!((a.unwrap(), b.unwrap()), (38 * UNIT, 38 * UNIT));
+    // The two lists.
+    assert!(used(dir.path()) < before + 1024);
+}
+
+/// An organization that finishes its largest upload again and again, with a wrong checksum, takes
+/// nothing from the others.
+#[tokio::test(flavor = "multi_thread")]
+async fn finishing_again_and_again_takes_nothing_from_others() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let others = Arc::default();
+    let u = on_a_small_disk(dir.path(), &others);
+    let (acme, beta) = (target(Some("acme")), target(Some("beta")));
+    u.receive(acme.clone(), 1, None, zeros(39)).await.unwrap();
+    let again = tokio::spawn({
+        let (u, wrong) = (u.clone(), sum_of(1));
+        async move {
+            loop {
+                let r = u.finish(acme.image, &wrong, u64::MAX).await;
+                assert!(matches!(r, Err(UploadError::Checksum)), "{r:?}");
+            }
+        }
+    });
+    for _ in 0..30 {
+        u.receive(beta.clone(), 1, Some(10 * UNIT), zeros(10))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(!again.is_finished());
+    again.abort();
+}
+
+/// A part that is still coming when its upload is finished is refused at its end, and leaves
+/// nothing beside what was listed.
 #[tokio::test]
-async fn a_part_that_ends_after_the_upload_was_put_together_leaves_nothing() {
+async fn a_part_that_ends_after_the_finish_leaves_nothing() {
     let dir = tempfile::TempDir::new().unwrap();
     let u = Uploads::new(dir.path());
     let to = target(None);
@@ -302,7 +345,13 @@ async fn a_part_that_ends_after_the_upload_was_put_together_leaves_nothing() {
     drop(data);
     let r = late.await.unwrap();
     assert!(matches!(r, Err(UploadError::Finished)), "{r:?}");
-    until(async || used(dir.path()) == 3).await;
+    until(async || {
+        let there = std::fs::read_dir(dir.path().join(to.image.to_string())).unwrap();
+        let mut names: Vec<_> = there.map(|e| e.unwrap().file_name()).collect();
+        names.sort();
+        names == ["file", "part-00001"]
+    })
+    .await;
 }
 
 /// Parts without a byte count for something, so that nobody fills the disk's table of files; and when
@@ -311,8 +360,8 @@ async fn a_part_that_ends_after_the_upload_was_put_together_leaves_nothing() {
 async fn tiny_parts_are_not_free() {
     let dir = tempfile::TempDir::new().unwrap();
     let disk = |files_free| Disk {
-        bytes: 20 * UNIT,
-        free: 20 * UNIT,
+        bytes: DISK,
+        free: LEFT + 16 * UNIT,
         files: 1000,
         files_free,
     };
@@ -346,7 +395,7 @@ async fn what_uploads_leave_free_is_pinned() {
         };
         disk.floor() >> 30
     };
-    assert_eq!([40, 250, 2000].map(floor), [8, 50, 50]);
+    assert_eq!([4, 25, 40, 250, 2000].map(floor), [5, 5, 8, 50, 50]);
     let dir = tempfile::TempDir::new().unwrap();
     let disk = Disk::of(dir.path()).unwrap();
     assert!(disk.free > 0 && disk.free <= disk.bytes, "{disk:?}");
