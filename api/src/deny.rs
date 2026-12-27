@@ -71,7 +71,9 @@ pub enum DenyPrincipal {
     // Braces, as serde lets a variant without them take any field.
     /// Every caller of the organization, and of another one in it.
     All {},
-    /// Every person, of any provider of the organization or of another one.
+    /// Every person, of any provider of the organization or of another one. In `except`: the
+    /// organization's own people alone, as somebody of another one is let through only by name or by
+    /// `outside`.
     Users {},
     /// Every service account.
     ServiceAccounts {},
@@ -79,7 +81,8 @@ pub enum DenyPrincipal {
     /// Every user of a group. No service account is in one.
     Group(Identity),
     ServiceAccount(AccountRef),
-    /// Every person of another organization. Refused in a request: not supported yet.
+    /// Everybody who comes from another organization: its people and, once they can come, its services.
+    /// Refused in a request: not supported yet.
     Outside(OutsideOrganization),
 }
 

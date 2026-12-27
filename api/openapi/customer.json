@@ -1224,7 +1224,7 @@
             "type": "object"
           },
           {
-            "description": "Every person, of any provider of the organization or of another one.",
+            "description": "Every person, of any provider of the organization or of another one. In `except`: the organization's own people alone, as somebody of another one is let through only by name or by `outside`.",
             "properties": {
               "kind": {
                 "const": "users",
@@ -1352,7 +1352,7 @@
             "type": "object"
           },
           {
-            "description": "Every person of another organization. Refused in a request: not supported yet.",
+            "description": "Everybody who comes from another organization: its people and, once they can come, its services. Refused in a request: not supported yet.",
             "properties": {
               "kind": {
                 "const": "outside",
@@ -1398,7 +1398,7 @@
           },
           {
             "additionalProperties": false,
-            "description": "Every person, of any provider of the organization or of another one.",
+            "description": "Every person, of any provider of the organization or of another one. In `except`: the organization's own people alone, as somebody of another one is let through only by name or by `outside`.",
             "properties": {
               "kind": {
                 "const": "users",
@@ -1531,7 +1531,7 @@
           },
           {
             "additionalProperties": false,
-            "description": "Every person of another organization. Refused in a request: not supported yet.",
+            "description": "Everybody who comes from another organization: its people and, once they can come, its services. Refused in a request: not supported yet.",
             "properties": {
               "kind": {
                 "const": "outside",

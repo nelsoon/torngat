@@ -515,7 +515,7 @@ impl Case {
 
     /// Whether a rule's `whom` is the caller. `in_doubt`: whether who does not state their groups is
     /// in one of their provider, an account is the one of its uid and another owner, and a person the one
-    /// of their provider and another organization.
+    /// of their provider and another organization, or one of `users` from another organization.
     fn is_named(&self, whom: Whom, in_doubt: bool) -> bool {
         let is_account = matches!(self.caller, Caller::App(..));
         // As the rule would name them were they of the organization that it says.
@@ -539,7 +539,7 @@ impl Case {
             // Q748: nor about the account that is there for when the rules are wrong.
             (_, Caller::Emergency(..)) => false,
             (Whom::All, _) => true,
-            (Whom::Users, _) => !is_account,
+            (Whom::Users, _) => !is_account && (in_doubt || !self.is_guest()),
             (Whom::Accounts, _) => is_account,
             (Whom::Outside, _) => self.is_guest(),
             (Whom::One(To::User(p, id)), Caller::Ann(home, _) | Caller::AnnSilent(home)) => {
@@ -1772,7 +1772,7 @@ fn every_question_with_one_rule_and_guests() {
             }
         }
     }
-    compared.end(184_480, 57_058);
+    compared.end(184_480, 56_896);
 }
 
 /// I10, Q818: a guest gives each role that they hold all of, and no other.

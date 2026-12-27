@@ -504,6 +504,42 @@ async fn a_provider_that_a_deny_rule_names_is_not_deleted() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A rule about a user or a group of another organization's provider is not about the organization's own
+/// of that name. No request makes one yet: it is stored here as a later release would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rule_about_another_organization_s_provider_does_not_keep_one_of_that_name() {
+    let e = Env::new().await;
+    let mut rule = e.rule_on(&org(), "guests").await;
+    let of_theirs = |kind| {
+        json!({
+            "kind": kind, "provider": "idp", "provider_uid": Uuid::from_u128(9), "id": "ops",
+            "organization": "partner", "organization_uid": Uuid::from_u128(8),
+        })
+    };
+    rule["spec"]["principals"] = json!([of_theirs("user"), of_theirs("group")]);
+    e.put_rule("guests", rule.to_string().into_bytes()).await;
+    let shown = e.key_gets(get(&of("guests")), 200).await;
+    assert_eq!(shown["status"]["state"], "active", "{shown}");
+    let mut off = provider(&org(), IDP);
+    off["spec"]["disabled"] = json!(true);
+    e.put(IDP_KEY, off).await;
+    let delete = "/v1/orgs/acme/identityProviders/idp";
+    // The same rule about the organization's own holds it back.
+    let mut own = rule.clone();
+    own["name"] = json!("own");
+    for who in own["spec"]["principals"].as_array_mut().unwrap() {
+        let who = who.as_object_mut().unwrap();
+        who.remove("organization");
+        who.remove("organization_uid");
+    }
+    e.put_rule("own", own.to_string().into_bytes()).await;
+    let v = e.key_gets(("DELETE", delete, json!({})), 400).await;
+    assert!(why(&v).ends_with("first: orgs/acme/denyRules/own"), "{v}");
+    e.no_rule("own").await;
+    e.key_gets(("DELETE", delete, json!({})), 200).await;
+    e.store.shutdown().await.unwrap();
+}
+
 /// A provider whose record is damaged keeps every user of the organization out. The administrator's
 /// key deletes it, but the rule about its people first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -392,7 +392,7 @@ fn denied(to: Grantee) -> DenyPrincipal {
 
 /// A rule holds a guest as it holds the organization's own people, also one with `admin`; one about
 /// their organization holds each of them and nobody else. In doubt it holds: an exception lets a guest
-/// through only when it says their organization too.
+/// through only when it says their organization too, and `users` there does not.
 #[test]
 fn a_deny_rule_holds_a_guest() {
     let web = project("acme", "web");
@@ -427,6 +427,13 @@ fn a_deny_rule_holds_a_guest() {
             [true, true, true],
         ),
         (outside("partner", 2), Some(theirs("ann")), [false; 3]),
+        // `users` lets through the organization's own people alone, whoever the rule is about.
+        (all(), Some(DenyPrincipal::Users {}), [true, true, false]),
+        (
+            outside("partner", 2),
+            Some(DenyPrincipal::Users {}),
+            [true, true, false],
+        ),
     ] {
         let mut w = world();
         for to in [outsider(PARTNER, THEIRS, "ann"), principal(CORP, "ann")] {
