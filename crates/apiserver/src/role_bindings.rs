@@ -858,7 +858,8 @@ pub(crate) async fn named_to(
     // What was found may have come after the decision: a refusal must not leave it out by chance.
     match by.also_now(permission, &root).await {
         Ok(()) => Ok(format!(": {}", some_of(found))),
-        Err(ApiError::PermissionDenied { .. }) => Ok(String::new()),
+        // Nor is it told while it is not known whether they may.
+        Err(ApiError::PermissionDenied { .. } | ApiError::ConditionUnanswered) => Ok(String::new()),
         Err(e) => Err(e),
     }
 }

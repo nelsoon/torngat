@@ -713,6 +713,27 @@ async fn what_is_told_besides_does_not_wait_for_an_answer() {
     e.store.shutdown().await.unwrap();
 }
 
+/// What holds a delete back is not named while it is not known whether the caller may see it, and the
+/// delete is refused as ever, not to come again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_holds_a_delete_back_is_not_named_without_an_answer() {
+    let mut e = Env::new().await;
+    let _program = e.judged_by(all_said);
+    e.role("ops", 1, &["network.networks.list"]).await;
+    e.role("remover", 2, &["iam.roles.delete"]).await;
+    let id = e.give_own(ACME, "ops", "ann").await;
+    for (text, named) in [("costly", false), ("no", false), ("yes", true)] {
+        e.give_own(ACME, "remover", text).await;
+        e.grant_under(&org(), "auditor", text, cond(text)).await;
+        let ops = "/v1/orgs/acme/roles/ops";
+        let (status, v) = e.sends_as(text, "DELETE", ops, json!({})).await;
+        assert_eq!(status, 400, "{text}: {v}");
+        assert!(v.to_string().contains("is given to someone"), "{text}: {v}");
+        assert_eq!(v.to_string().contains(&id), named, "{text}: {v}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// The list of an organization's freezes, which no deny rule can keep from anybody, still needs a role:
 /// whose only one has a condition without an answer is told to come again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
