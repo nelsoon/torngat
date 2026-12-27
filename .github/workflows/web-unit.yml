@@ -1,0 +1,55 @@
+name: web-unit
+# The program of the web interface's pages under its unit, as root on the runner's systemd
+# (image/test/web-unit.sh): that it gets port 443 and no other, makes no connection, and reads no key but
+# its own. For a change to it. Not a required check, for the reason that web.yml gives.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - crates/torngatd/src/web.rs
+      - crates/torngatd/src/web/**
+      - crates/torngatd/src/sites.rs
+      - crates/controller/src/tls.rs
+      - web/sites.json
+      - image/test/web-unit.sh
+      - image/sysext/tree/usr/lib/systemd/system/torngat-web.service
+      - image/mkosi.extra/usr/lib/sysusers.d/torngat.conf
+      - .github/workflows/web-unit.yml
+  push:
+    branches: [main]
+    paths:
+      - crates/torngatd/src/web.rs
+      - crates/torngatd/src/web/**
+      - crates/torngatd/src/sites.rs
+      - crates/controller/src/tls.rs
+      - web/sites.json
+      - image/test/web-unit.sh
+      - image/sysext/tree/usr/lib/systemd/system/torngat-web.service
+      - image/mkosi.extra/usr/lib/sysusers.d/torngat.conf
+      - .github/workflows/web-unit.yml
+permissions:
+  contents: read
+concurrency:
+  group: web-unit-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  web-unit:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      AWS_LC_SYS_USE_SYSTEM: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.98"
+      # Without the TPM's libraries, which this program does not use.
+      - run: cargo build -p torngatd --no-default-features --locked
+      - run: |
+          sudo install -m 0755 target/debug/torngatd /usr/local/bin/torngatd
+          sudo systemd-sysusers "$PWD/image/mkosi.extra/usr/lib/sysusers.d/torngat.conf"
+          sudo image/test/web-unit.sh image/sysext/tree/usr/lib/systemd/system/torngat-web.service /usr/local/bin/torngatd

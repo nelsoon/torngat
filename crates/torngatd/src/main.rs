@@ -73,6 +73,7 @@ mod serve_wipe;
 mod sites;
 mod standby_api;
 mod tenant;
+mod web;
 use node_key::{DEFAULT_TCTI, KeyConfig, TpmMode};
 
 /// Default ports: control (mTLS, agents), join (server-only TLS, enrollment) and, on the network
@@ -83,6 +84,8 @@ const API_TLS_PORT: u16 = 8443;
 
 /// Where browsers reach the customers' API by default, on the controller that leads.
 const API_BROWSERS_PORT: u16 = 8446;
+/// Port of the web interface's pages.
+const PAGES_PORT: u16 = 443;
 const PLATFORM_TLS_PORT: u16 = torngat_members::PLATFORM_PORT;
 
 /// `run --api` and `--platform-api`: the API's loopback listeners, which have no refusal limit; any other address is
@@ -584,6 +587,23 @@ enum Cmd {
         #[cfg(feature = "test-util")]
         #[arg(long, value_name = "ADDR", hide = true)]
         providers_at: Option<SocketAddr>,
+    },
+    /// The program of the web interface's pages (#558): gives browsers its files under the two names
+    /// that the operator wrote, and nothing else. Run by `torngat-web.service` as the user torngat-web,
+    /// never as root.
+    Web {
+        /// Where it listens, with TLS. Its unit lets it have port 443 alone: another one goes into
+        /// `SocketBindAllow=` too.
+        #[arg(long, value_name = "ADDR",
+              default_value_t = SocketAddr::from(([0, 0, 0, 0], PAGES_PORT)))]
+        listen: SocketAddr,
+        /// Where the operator puts the names of the web interface (`names`) and the certificate of its
+        /// pages (`tls/pages/cert.pem`, `key.pem`).
+        #[arg(long, value_name = "DIR", default_value = sites::DIR)]
+        sites: PathBuf,
+        /// The built pages, with the headers that they are given with (`sites.json`).
+        #[arg(long, value_name = "DIR", default_value = web::PAGES)]
+        pages: PathBuf,
     },
     /// Empties what an ended membership left in the controller program's directory (its store,
     /// member directory and key, the keys a leader needs), once the agent says the node holds no
@@ -3691,6 +3711,18 @@ async fn main_async() -> Res<()> {
             })
             .await
         }
+        Cmd::Web {
+            listen,
+            sites,
+            pages,
+        } => {
+            web::web(web::Args {
+                listen,
+                sites,
+                pages,
+            })
+            .await
+        }
         Cmd::TenantWipe { data } => serve_wipe::wipe_tenant(&data),
         Cmd::ControllerHalf { data } => offline::controller_half::main(data).await,
     }
@@ -4705,6 +4737,11 @@ mod tests {
         assert!(formulas.lines().any(|l| l == order), "{order}");
         let formulas = timeout(formulas).expect("an explicit TimeoutStopSec in seconds");
         assert!(tenant + formulas <= scheduling, "{tenant:?} {formulas:?}");
+        // The program of the pages stops beside them (#558).
+        let web =
+            include_str!("../../../image/sysext/tree/usr/lib/systemd/system/torngat-web.service");
+        let web = timeout(web).expect("an explicit TimeoutStopSec in seconds");
+        assert!(web <= scheduling, "{web:?}");
         for (unit, other) in units.iter().zip(["schedule", "tenant"]) {
             let named = format!("torngat-controller-{other}.service");
             let names = |l: &str| !l.starts_with('#') && l.contains(&named);
@@ -4825,6 +4862,7 @@ mod tests {
             "torngat-tenant",
             "torngat-formulas",
             "torngat-formulas-conditions",
+            "torngat-web",
             "torngat-controller",
         ] {
             assert!(

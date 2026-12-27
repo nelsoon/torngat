@@ -43,7 +43,7 @@ const METHODS: HeaderValue = HeaderValue::from_static("GET, POST, PUT, PATCH, DE
 pub struct Origin(HeaderValue);
 
 impl Origin {
-    fn as_str(&self) -> &str {
+    pub fn as_str(&self) -> &str {
         // Made of a text ([`Origin::from_str`]).
         self.0.to_str().unwrap_or_default()
     }

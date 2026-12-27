@@ -1737,6 +1737,8 @@ mod tests {
                 // The customers' program's (#571), never the controller program's.
                 ("tenant.rs".to_owned(), "api_listener("),
                 ("tenant/browsers.rs".to_owned(), "api_listener("),
+                // The program of the web interface's pages (#558), which has no part of the API.
+                ("web.rs".to_owned(), "tls::listen("),
             ]
         );
     }

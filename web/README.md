@@ -34,7 +34,12 @@ The dev server is not under the Content-Security-Policy; the browser tests are.
   what a dependency does are not seen. Texts shown to the user are in `src/strings.ts`.
 - **Tests:** `*.test.ts` or `*.test.tsx` anywhere (Vitest), `e2e/*.spec.ts` (Playwright).
   `scripts/test-integrity.sh` reports a test or a case that is removed, renamed or skipped.
-- **Headers:** `headers.js` is what the build must be served with. Its Content-Security-Policy has
+- **What the pages are served with on a controller:** `sites.json`, read by `torngatd web` (`crates/torngatd/src/web/files.rs`):
+  the pages of each of the two names, by path, and every header. The build has to give one folder for each name
+  (`sign-in/`, `application/`) with its pages and an `assets/` of files named `NAME-HASH.EXT` (a hash of 8 letters), and
+  `sites.json` beside them. `__API__`, `__SIGN_IN__` and `__APPLICATION__` in it and in an HTML page become the operator's origins.
+  Its headers are written out once more in `crates/torngatd/src/web/files/tests.rs`: change both.
+- **Headers of the tests here,** until the two pages are built: `headers.js` is what the build must be served with. Its Content-Security-Policy has
   no `unsafe-inline` and no `unsafe-eval`, and allows no Trusted Types policy. `e2e/app.spec.ts` holds
   the same values written out: change both.
 

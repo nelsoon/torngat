@@ -4,6 +4,7 @@
 //! ```text
 //! /etc/torngat/names                    SIGN_IN=, APPLICATION= and API=, each an origin
 //! /etc/torngat/tls/api/{cert,key}.pem   for the API's name; the key root:torngat-tenant 0640
+//! /etc/torngat/tls/pages/{cert,key}.pem for the two names of the pages; the key root:torngat-web 0640
 //! ```
 //!
 //! Without the file of names there is no web interface. Each program has a certificate of its own, and
@@ -125,11 +126,22 @@ type Pair = (Vec<u8>, Zeroizing<Vec<u8>>);
 impl Certificate {
     /// The one that the customers' program shows to browsers.
     pub(crate) fn of_the_api(dir: &Path, names: &Names) -> Self {
+        let pages = [&names.sign_in, &names.application];
+        Self::new(dir.join("tls/api"), &[&names.api], &pages)
+    }
+
+    /// The one of the program of the pages ([`crate::web`]).
+    pub(crate) fn of_the_pages(dir: &Path, names: &Names) -> Self {
+        let pages = [&names.sign_in, &names.application];
+        Self::new(dir.join("tls/pages"), &pages, &[&names.api])
+    }
+
+    fn new(dir: PathBuf, of: &[&Origin], not_of: &[&Origin]) -> Self {
         let named = |all: &[&Origin]| all.iter().map(|o| o.host_name().to_owned()).collect();
         Self {
-            dir: dir.join("tls/api"),
-            of: named(&[&names.api]),
-            not_of: named(&[&names.sign_in, &names.application]),
+            dir,
+            of: named(of),
+            not_of: named(not_of),
             presented: None,
             read: None,
             read_every: READ_AGAIN,

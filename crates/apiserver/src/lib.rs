@@ -103,6 +103,9 @@ pub use tenancy::{
 };
 pub use web::SignIns;
 
+/// How long a connection to the web interface's pages lives ([`serve_pages_until`]): they are fetched
+/// in seconds, and a browser makes another connection by itself.
+pub const PAGES_CONNECTION: Duration = Duration::from_secs(120);
 /// Largest accepted request body.
 pub const MAX_BODY: usize = 256 * 1024;
 /// Connections open at once on one listener; more are closed at once.
@@ -328,21 +331,23 @@ pub enum Listener {
     /// one that takes a session's cookie and the requests of the sign-in's pages, and it takes no
     /// other credential ([`web`]).
     Browsers,
+    /// None of the API's: the web interface's pages, given to anybody ([`serve_pages_until`]).
+    Pages,
 }
 
 impl Listener {
     /// Whether a connection from `peer` is served.
     fn admits(self, peer: IpAddr) -> bool {
         match self {
-            Self::Network | Self::Browsers => true,
+            Self::Network | Self::Browsers | Self::Pages => true,
             // An IPv4 client of a dual-stack socket is `::ffff:a.b.c.d`.
             Self::Loopback => peer.to_canonical().is_loopback(),
         }
     }
 
-    /// Whether anybody can reach it, so that what one address and one caller take is limited.
+    /// Whether anybody can reach the API there, so that what one address and one caller take is limited.
     fn is_limited(self) -> bool {
-        self != Self::Loopback
+        matches!(self, Self::Network | Self::Browsers)
     }
 }
 
@@ -414,6 +419,21 @@ where
     S: Stream<Item = std::io::Result<tokio_rustls::server::TlsStream<TcpStream>>>,
 {
     serve_app(incoming, customers.0, listener, (stop, grace)).await
+}
+
+/// Serves `pages`, which are no part of the API, as [`serve_tls_until`] does a side of it: with the
+/// same bounds, and each connection closed after [`PAGES_CONNECTION`], whatever is under way. So who
+/// asks for a large file and does not read it holds a place for that long, not for ever.
+pub async fn serve_pages_until<S>(
+    incoming: S,
+    pages: Router,
+    stop: impl Future<Output = ()>,
+    grace: Duration,
+) -> Result<(), ServeError>
+where
+    S: Stream<Item = std::io::Result<tokio_rustls::server::TlsStream<TcpStream>>>,
+{
+    serve_app(incoming, pages, Listener::Pages, (stop, grace)).await
 }
 
 /// The router a listener of `side` serves.
@@ -583,9 +603,16 @@ impl Connections {
                     }
                 }
             };
+            let life = async {
+                match listener {
+                    Listener::Pages => tokio::time::sleep(PAGES_CONNECTION).await,
+                    _ => std::future::pending().await,
+                }
+            };
             let ended = tokio::select! {
                 r = ended => r,
                 () = reached(&mut closed, Stopping::Closed) => return,
+                () = life => return,
             };
             if let Err(e) = ended {
                 tracing::debug!(%peer, error = %e, "API connection ended");
@@ -699,6 +726,25 @@ mod tests {
         assert_eq!(MAX_CONNECTIONS, 1024);
         assert_eq!(MAX_HEAD, 64 * 1024);
         assert_eq!(HEAD_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(PAGES_CONNECTION, Duration::from_secs(120));
+    }
+
+    /// Who asks the pages for more than they read holds a place for a time, not for ever.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_to_the_pages_ends() {
+        for (listener, ends) in [(Listener::Pages, true), (Listener::Network, false)] {
+            let large = || async { vec![b'x'; 1 << 20] };
+            let conns = Connections::new(Router::new().route("/", get(large)), 1, listener);
+            let mut c = connect(&conns);
+            c.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(PAGES_CONNECTION - Duration::from_secs(1)).await;
+            assert_eq!(conns.open.available_permits(), 0, "{listener:?}");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let free = conns.open.available_permits() == 1;
+            assert_eq!(free, ends, "{listener:?}");
+        }
     }
 
     /// A WebSocket keeps its connection's place until it is closed.

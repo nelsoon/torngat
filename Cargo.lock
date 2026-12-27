@@ -4530,6 +4530,7 @@ dependencies = [
 name = "torngatd"
 version = "2026.1.0"
 dependencies = [
+ "axum",
  "clap",
  "openraft",
  "rcgen",

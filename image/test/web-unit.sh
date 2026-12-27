@@ -1,0 +1,209 @@
+#!/usr/bin/env bash
+# Runs the program of the web interface's pages (torngatd web) under its unit file and looks at what the
+# kernel holds it to: that it can take port 443 and no other (SocketBindAllow=, SocketBindDeny=, which
+# systemd leaves out without a word but in its log where the kernel cannot hold them), that a connection
+# outward ends it, that it reaches no local socket, no key but its own and writes nowhere.
+#   web-unit.sh UNIT PROGRAM          as root, on systemd, port 443 free: the whole check, with the user of
+#                                     sysusers.d; PROGRAM not in /home, /root or /tmp, which the unit hides
+#   web-unit.sh --user UNIT PROGRAM   without root: a part, and it says what is left out
+# It runs a copy under another name, with files of its own. It fails for what it cannot look at. Needs
+# python3 and openssl, and nsenter as root.
+set -euo pipefail
+user=()
+if [ "${1:-}" = --user ]; then user=(--user); shift; fi
+unit=$(realpath "${1:?UNIT}") program=$(realpath "${2:?PROGRAM}")
+real=torngat-web name=torngat-web-check port=443
+tmp=$(mktemp -d)
+ctl() { systemctl "${user[@]}" "$@"; }
+prop() { ctl show "$name" -p "$1" --value; }
+log() { journalctl "${user[@]}" -u "$name" -n 30 --no-pager -o cat; }
+fail() {
+  echo "web-unit: $*" >&2
+  log >&2 || true
+  exit 1
+}
+if [ ${#user[@]} = 0 ]; then
+  [ "$(id -u)" = 0 ] || { echo "web-unit: needs root (or --user, for a part)" >&2; exit 1; }
+  dir=/run/systemd/system own=/run/$name
+else
+  dir=${XDG_RUNTIME_DIR:?}/systemd/user own=$tmp/run port=18443
+fi
+drop=$dir/$name.service.d
+end() {
+  ctl stop "$name" 2>/dev/null || true
+  rm -f "${dir:?}/$name.service" "${drop:?}/try.conf"
+  rmdir "$drop" 2>/dev/null || true
+  ctl daemon-reload || true
+  rm -rf "${own:?}" "${tmp:?}"
+}
+trap end EXIT
+mkdir -p "$dir" "$own"/etc/tls/{pages,api} "$own"/pages/{sign-in,application}/assets
+
+# What the operator puts there, and pages.
+printf '%s\n' SIGN_IN=https://signin.example.com APPLICATION=https://console.example.com \
+  API=https://api.example.com:8446 >"$own/etc/names"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 2 -subj /CN=check \
+  -addext 'subjectAltName=DNS:signin.example.com,DNS:console.example.com' \
+  -keyout "$own/etc/tls/pages/key.pem" -out "$own/etc/tls/pages/cert.pem" 2>/dev/null
+echo 'the key of the API' >"$own/etc/tls/api/key.pem"
+cp "${unit%/image/*}/web/sites.json" "$own/pages/sites.json"
+for site in sign-in application; do echo "$site __API__" >"$own/pages/$site/index.html"; done
+chmod -R a+rX "$own"
+chmod 0640 "$own/etc/tls/pages/key.pem"
+[ ${#user[@]} != 0 ] || chgrp "$real" "$own/etc/tls/pages/key.pem"
+
+# The unit as it is but for the paths; without root, also without what only root can set up (systemd would
+# go on without some of it), and on another port.
+sed -e "s|/etc/torngat|$own/etc|g" -e "s|/usr/share/torngat/web|$own/pages|g" \
+  -e "s|^ExecStart=/usr/bin/torngatd web\$|ExecStart=$program web --sites $own/etc --pages $own/pages|" "$unit" >"$tmp/unit"
+if [ ${#user[@]} != 0 ]; then
+  sed -i -E -e '/^(User|Group|PartOf|After|OOMScoreAdjust|CapabilityBoundingSet|AmbientCapabilities|SocketBind[A-Za-z]+|Private[A-Za-z]+|Protect[A-Za-z]+|ProcSubset|ReadOnlyPaths|InaccessiblePaths)=/d' \
+    -e "s|^ExecStart=.*|& --listen 127.0.0.1:$port|" "$tmp/unit"
+fi
+grep -q "^ExecStart=$program web --sites $own/etc --pages $own/pages" "$tmp/unit" || fail "the unit does not start the program"
+install -m 0644 "$tmp/unit" "$dir/$name.service"
+
+cat >"$tmp/get.py" <<'PY'
+import http.client, socket, ssl, sys
+port, ca = int(sys.argv[1]), sys.argv[2]
+def get(name, path):
+    tls = ssl.create_default_context(cafile=ca)
+    c = http.client.HTTPSConnection("127.0.0.1", port, timeout=5, context=tls)
+    c.sock = tls.wrap_socket(socket.create_connection(("127.0.0.1", port), 5), server_hostname=name)
+    c.request("GET", path, headers={"Host": name})
+    r = c.getresponse()
+    return r.status, r.read().decode().strip(), r.headers["content-security-policy"]
+status, body, policy = get("signin.example.com", "/")
+if (status, body) != (200, "sign-in https://api.example.com:8446"): sys.exit(f"{status} {body}")
+if "connect-src https://api.example.com:8446;" not in policy: sys.exit(policy)
+status, body, _ = get("console.example.com", "/orgs/acme")
+if (status, body) != (200, "application https://api.example.com:8446"): sys.exit(f"{status} {body}")
+if get("signin.example.com", "/orgs/acme")[0] != 404: sys.exit("a page of the other name")
+PY
+answers() {
+  for _ in $(seq 150); do
+    python3 -I "$tmp/get.py" "$port" "$own/etc/tls/pages/cert.pem" 2>"$tmp/got" && return
+    sleep 0.1
+  done
+  tail -3 "$tmp/got" >&2
+  return 1
+}
+
+ctl daemon-reload
+ctl start "$name"
+answers || fail "it does not answer under its unit"
+pid=$(prop MainPID)
+status() { sed -n "s/^$1:[[:space:]]*//p" "/proc/$pid/status"; }
+[ "$(status Seccomp)" = 2 ] || fail "no system-call filter"
+[ "$(status NoNewPrivs)" = 1 ] || fail "it can get privileges"
+[ "$(cat "/sys/fs/cgroup$(prop ControlGroup)/memory.max")" = 268435456 ] || fail "the kernel's memory limit is not 256 MiB"
+# A figure for its memory limit: about as many connections as it takes, each with a page asked for and
+# kept. It ends one that does nothing for 10 s, so on a slow machine they are not all open at once.
+began=$SECONDS
+python3 -I - "$port" "$own/etc/tls/pages/cert.pem" <<'PY' || fail "it does not answer on 1000 connections in a minute"
+import asyncio, resource, ssl, sys
+resource.setrlimit(resource.RLIMIT_NOFILE, (4096, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+tls = ssl.create_default_context(cafile=sys.argv[2])
+async def main():
+    turn, kept = asyncio.Semaphore(50), []
+    async def one():
+        async with turn:
+            r, w = await asyncio.open_connection("127.0.0.1", int(sys.argv[1]), ssl=tls, server_hostname="signin.example.com")
+            w.write(b"GET / HTTP/1.1\r\nHost: signin.example.com\r\n\r\n")
+            kept.append((r, w, await r.readexactly(12)))
+    await asyncio.wait_for(asyncio.gather(*(one() for _ in range(1000))), 60)
+    if any(k[2] != b"HTTP/1.1 200" for k in kept): sys.exit("another answer")
+    for k in kept: k[1].transport.abort()
+asyncio.run(main())
+PY
+echo "web-unit: NOTE: $(($(prop MemoryPeak) >> 20)) MiB of memory at most, with 1000 connections in $((SECONDS - began)) s"
+
+if [ ${#user[@]} = 0 ]; then
+  for c in CapInh CapPrm CapEff CapBnd CapAmb; do
+    [ "$(status $c)" = 0000000000000400 ] || fail "$c is $(status $c), not CAP_NET_BIND_SERVICE alone"
+  done
+  [ "$(stat -c %U "/proc/$pid")" = "$real" ] || fail "it runs as another user"
+  as() { setpriv --reuid "$(id -u "$real")" --regid "$(id -g "$real")" --clear-groups "$@"; }
+  # The ports that a process of the running service gets, one that has its user and capability and is put
+  # among its processes: its own is taken already, every other is refused. That the same are free for that
+  # user outside of the service is the control.
+  binds() { as --inh-caps +net_bind_service --ambient-caps +net_bind_service python3 -I -c "$script"; }
+  cat >"$tmp/bind.py" <<'PY'
+import errno, socket
+for what, family, kind, port in [
+    ("tcp4 443", socket.AF_INET, socket.SOCK_STREAM, 443),
+    ("tcp4 8446", socket.AF_INET, socket.SOCK_STREAM, 8446),
+    ("tcp6 8446", socket.AF_INET6, socket.SOCK_STREAM, 8446),
+    ("tcp4 8443", socket.AF_INET, socket.SOCK_STREAM, 8443),
+    ("tcp4 50443", socket.AF_INET, socket.SOCK_STREAM, 50443),
+    ("udp4 8446", socket.AF_INET, socket.SOCK_DGRAM, 8446),
+    ("udp6 50443", socket.AF_INET6, socket.SOCK_DGRAM, 50443),
+]:
+    s = socket.socket(family, kind)
+    try:
+        s.bind(("::" if family == socket.AF_INET6 else "0.0.0.0", port))
+        print(what, "free")
+    except OSError as e:
+        print(what, errno.errorcode[e.errno])
+PY
+  script=$(cat "$tmp/bind.py")
+  got=$(binds | grep -v '^tcp4 443 ')
+  ! grep -qv ' free$' <<<"$got" || fail "a port is not free outside of the service either: $(xargs <<<"$got")"
+  procs=/sys/fs/cgroup$(prop ControlGroup)/cgroup.procs
+  got=$(
+    echo "$BASHPID" >"$procs"
+    binds
+  )
+  want="tcp4 443 EADDRINUSE
+tcp4 8446 EPERM
+tcp6 8446 EPERM
+tcp4 8443 EPERM
+tcp4 50443 EPERM
+udp4 8446 EPERM
+udp6 50443 EPERM"
+  [ "$got" = "$want" ] || fail "the ports that it gets are not 443 alone: $(xargs <<<"$got")"
+  # Its own view of the files: where it may write, and the key of the API's name, which every user can read
+  # here.
+  inside() { nsenter -t "$pid" -m -- setpriv --reuid "$(id -u "$real")" --regid "$(id -g "$real")" --clear-groups "$@" 2>/dev/null || true; }
+  got=$(inside find / \( -path /proc -o -path /sys \) -prune -o -type d -writable -print | sort | xargs)
+  [ "$got" = /tmp ] || fail "it may write in: $got"
+  [ -n "$(as cat "$own/etc/tls/api/key.pem")" ] || fail "the key of the API cannot be read (the control)"
+  [ -n "$(inside cat "$own/etc/names")" ] || fail "cannot look at its files"
+  [ -z "$(inside cat "$own/etc/tls/api/key.pem")" ] || fail "it reads the key of the API's name"
+  [ -z "$(inside ls /var /run/torngat-controller | grep -v '^/')" ] || fail "it lists files of the node"
+fi
+
+kill -9 "$pid"
+answers || fail "it does not come back when it is killed"
+[ "$(prop NRestarts)" = 1 ] || fail "started again $(prop NRestarts) times"
+ctl stop "$name"
+
+# Another program under the same lines: what it may do with a socket.
+mkdir -p "$drop"
+under() { # CODE: how the unit ended
+  printf '%s\n' '[Service]' Restart=no ExecStart= "ExecStart=$(command -v python3) -I $own/try.py" >"$drop/try.conf"
+  printf '%s\n' 'import socket' "$1" >"$own/try.py"
+  chmod a+r "$own/try.py"
+  ctl daemon-reload
+  ctl start "$name"
+  for _ in $(seq 100); do
+    [ "$(prop ActiveState)" = active ] || break
+    sleep 0.1
+  done
+  echo "$(prop Result) $(prop ExecMainStatus)"
+  ctl reset-failed "$name" 2>/dev/null || true
+}
+got=$(under 'socket.socket(socket.AF_INET).close()')
+[ "$got" = "success 0" ] || fail "another program does not run under its unit (the control): $got"
+got=$(under 'socket.socket(socket.AF_INET).connect_ex(("127.0.0.1", 9))')
+[ "$got" = "signal 31" ] || [ "$got" = "core-dump 31" ] || fail "a connection outward does not end it: $got"
+got=$(under '
+try: socket.socket(socket.AF_UNIX)
+except OSError: raise SystemExit(7)')
+[ "$got" = "exit-code 7" ] || fail "it gets a local socket: $got"
+
+if [ ${#user[@]} != 0 ]; then
+  echo "web-unit: a part holds. NOT looked at (needs root): the ports, capabilities, user, the file system"
+else
+  echo "web-unit: all checks passed"
+fi

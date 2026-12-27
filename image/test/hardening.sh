@@ -235,6 +235,37 @@ check_formulas() { # UNIT OTHER
   ok "the formula program, $unit: its user, no capability, no network, no file of the node, 256 MiB, its socket for the customers' program alone"
 }
 
+# The program of the web interface's pages (#558): inactive where its operator wrote no names or the extension
+# has no pages; else its user, the one capability, port 443 alone, and no key of another program.
+# image/test/web-unit.sh tries the ports, a connection outward and a local socket.
+check_web() {
+  local pid uid gid got
+  guest id -u torngat-web >/dev/null || fail "no user torngat-web"
+  if ! guest test -e /etc/torngat/names || ! guest test -e /usr/share/torngat/web/sites.json; then
+    [ "$(guest systemctl show -P ActiveState torngat-web.service)" = inactive ] ||
+      fail "torngat-web is not inactive without names or pages"
+    note "torngat-web is inactive: no names of a web interface, or no pages in this extension"
+    return
+  fi
+  pid=$(guest systemctl show -P MainPID torngat-web.service)
+  [ "$pid" != 0 ] || fail "torngat-web is not running"
+  uid=$(guest id -u torngat-web) && gid=$(guest id -g torngat-web)
+  [ "$(guest "awk '/^Uid:/ { print \$2, \$3, \$4, \$5 }' /proc/$pid/status")" = "$uid $uid $uid $uid" ] ||
+    fail "torngat-web does not run as its user"
+  [ "$(guest "awk '/^Cap(Inh|Prm|Eff|Bnd|Amb):/ && \$2 == \"0000000000000400\"' /proc/$pid/status | wc -l")" = 5 ] ||
+    fail "torngat-web has other capabilities than CAP_NET_BIND_SERVICE"
+  got=$(guest "ss -Hltunp") || fail "cannot read the node's listeners"
+  got=$(awk -v p="pid=$pid," 'index($0, p) { sub(/.*:/, "", $5); print $5 }' <<<"$got" | sort -u | xargs)
+  [ "$got" = 443 ] || fail "torngat-web listens on ports '$got'"
+  got=$(guest "nsenter -t $pid -m -- setpriv --reuid $uid --regid $gid --clear-groups \
+    find / \( -path /proc -o -path /sys \) -prune -o -type d -writable -print 2>/dev/null; true" | sort | xargs)
+  [ "$got" = /tmp ] || fail "torngat-web may write in: $got"
+  for f in /etc/torngat/tls/api/key.pem /var/lib/torngat-controller-tenant/tls/api.key; do
+    ! as_user torngat-web ": <$f" 2>/dev/null || fail "torngat-web opens $f"
+  done
+  ok "the program of the pages: its user, port 443 and its capability alone, no key of another program"
+}
+
 # N7: the agent's unit as shipped, and its process.
 scenario_unit() {
   local got pid
@@ -315,6 +346,7 @@ EOF
   check_programs
   check_formulas torngat-formulas torngat-formulas-conditions
   check_formulas torngat-formulas-conditions torngat-formulas
+  check_web
   # S8-N2 (#144 S2-8b): the liveness stream's directory, made by the serving unit's root step, and
   # its socket, on a controller only.
   [ "$(guest stat -c '%U:%G %a' /run/torngat-controller/heard)" = "torngat-serving:torngat-scheduling 2750" ] ||

@@ -632,7 +632,9 @@ which runs twice: `torngat-formulas.service`, as the user `torngat-formulas`, ch
 custom limits, and `torngat-formulas-conditions.service`, as the user `torngat-formulas-conditions`, is for the conditions of roles
 and deny rules, and nothing uses it yet. While the first does not run on a controller, customers with such limits get
 `503` there for what these are on. Neither has files or a network. They start and stop with the controller program too; do not
-enable or start them yourself. Their logs are `journalctl -u torngat-formulas` and `journalctl -u
+enable or start them yourself. So does the **web program**, `torngat-web.service` (`torngatd web`), as the user `torngat-web`, which
+gives browsers the pages of the web interface: it is inactive until you wrote [the names](install.md#browsers) and a release has
+the pages. Its log is `journalctl -u torngat-web`. Their logs are `journalctl -u torngat-formulas` and `journalctl -u
 torngat-formulas-conditions`.
 
 - Start a node with `systemctl start torngatd`: the agent starts the controller program when the node holds a copy of

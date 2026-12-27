@@ -80,6 +80,9 @@ done
 for u in torngat-apparmor.service torngat-apparmor-root.service; do
   ! grep -qE '^[[:space:]]*(Condition|Assert)' "$dir/lib/systemd/system/$u" || die "$u has a Condition or Assert line"
 done
+# systemd loads it by itself for SocketBindDeny= of torngat-web.service (#558) and goes on without that
+# setting when it is not there.
+[ -n "$(find "$dir" -name 'libbpf.so.1*' -type f -size +0 -print -quit)" ] || die "no libbpf.so.1 in /usr"
 [ ! -e "$dir/lib/torngat/apparmor.d/torngat-agent" ] && [ ! -L "$dir/lib/torngat/apparmor.d/torngat-agent" ] ||
   die "the agent's AppArmor profile is in the base's /usr (it belongs to the platform extension)"
 # The loader runs on every node (the agent's unit Requires= it), and nothing changes either unit on

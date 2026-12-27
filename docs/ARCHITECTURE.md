@@ -2635,6 +2635,30 @@ This unit serves the custom limits. A second one, `torngat-formulas-conditions.s
 - *What looks at it*: `image/test/formulas-unit.sh` runs it under each unit as root, in CI (workflow `formulas`),
   and for conditions prints how long the largest requests take; `image/test/hardening.sh` looks at both on a node.
 
+#### The program of the web interface's pages
+
+`torngatd web` (`crates/torngatd/src/web.rs`, #558), unit `torngat-web.service`, user `torngat-web`, no directory. It gives
+browsers the files of the sign-in's pages and of the application's on port 443, each under its own name, and nothing else: no store,
+no socket to another program, no call outward, nothing of a person. A browser takes the API itself from the customers' program.
+
+- *A command of `torngatd`*, as its rights are the unit's. It moves into the API's microVM later as it is.
+- *What it gives* is made at its start (`web/files.rs`): `/usr/share/torngat/web/sites.json` lists the pages of each name and every
+  header, and each name has its own `assets/`, whose files have a hash in their names. Each path is looked up in that list; none
+  reaches the file system. A page is asked for again each time, an asset is kept for a year. `web/sites.json` is the source of
+  that list, for the pages' build and their tests too. `__SIGN_IN__`, `__APPLICATION__` and `__API__` in it and in a page are the names
+  in `/etc/torngat/names`.
+- *Which name* is asked comes from `Host`, exactly; for any other the answer is `421`. `GET` and `HEAD` alone.
+- *Its listener* has the bounds of the API's (`serve_pages_until`), and a connection ends after two minutes, so that nobody holds a
+  place by not reading. There is no bound for one address.
+- *Its certificate* is the operator's (`sites.rs`), of the two names and not good for the API's. Until there is one no port is open, and
+  it is looked for each minute.
+- *Its unit* lets it take port 443 and no other (`SocketBindAllow=`), make no connection (`connect` ends it) and no local socket. Two
+  conditions keep it inactive: the operator's names, and pages in the extension, which no release has yet.
+- *Its life* is as the formula program's: only the controller program's unit starts it, and it stops and restarts with it. Every
+  controller runs it, a standby too. The boot check does not wait for it, as a mistake of the operator's in the names, or a certificate that
+  is over, says nothing about an image.
+- *What looks at it*: `image/test/web-unit.sh`, as root in CI (workflow `web-unit`); `image/test/hardening.sh` on a node.
+
 #### The customers' program
 
 `torngatd tenant` (`crates/torngatd/src/tenant.rs`, #571), unit `torngat-controller-tenant.service`, user
