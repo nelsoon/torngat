@@ -5,6 +5,8 @@ use torngat_iam::SessionCount;
 use torngat_pki::{SessionToken, VisitToken};
 use torngat_store::Prefix;
 
+use super::super::conditions::cond;
+use super::super::tags::{env_key, named::naming};
 use super::session::key_of;
 use super::web::{APP, cooked, from, web_app_at};
 use super::*;
@@ -83,16 +85,41 @@ impl SignedIn {
     }
 
     /// Gives `role` on `on` to the user `id` of `acme`'s provider, as a guest.
-    async fn grant_guest(&self, on: &Scope, role: &str, id: &str) -> String {
+    async fn grant_guest(&self, on: &Scope, role: &str, id: &str) {
+        self.grant_guest_under(on, role, id, None).await;
+    }
+
+    async fn grant_guest_under(&self, on: &Scope, role: &str, id: &str, condition: Option<Value>) {
         let (binding, of) = (Uuid::now_v7(), uid(&self.e.store, on).await);
         let mut record = grant(binding, on, Some(of), role, id);
         record["principal"]["organization"] = json!("acme");
         record["principal"]["organization_uid"] = json!(self.e.acme);
-        let key = format!("iam/{}/bindings/{binding}", on.segments().join("/"));
-        let (at, value) = (at(&key), record.to_string().into_bytes());
-        let put = Operation::Put { key: at, value };
+        if let Some(condition) = condition {
+            record["condition"] = condition;
+        }
+        let key = at(&format!(
+            "iam/{}/bindings/{binding}",
+            on.segments().join("/")
+        ));
+        let value = record.to_string().into_bytes();
+        let put = Operation::Put { key, value };
         self.e.moves(on, vec![put]).await;
-        key
+    }
+
+    /// The rule `r` of `partner` on its project, under `condition`: whoever comes from the organization
+    /// `from` with the `uid` changes nothing.
+    async fn rule_there(&self, (from, from_uid): (&str, Uuid), condition: Value) {
+        let mut rule = self.e.rule_on(&site(), "r").await;
+        let outside = json!({
+            "kind": "outside", "organization": from, "organization_uid": from_uid,
+        });
+        rule["spec"]["principals"] = json!([outside]);
+        rule["condition"] = condition;
+        let key = at("iam/orgs/partner/denyrules/r");
+        let value = rule.to_string().into_bytes();
+        let org = Name::new("partner").unwrap();
+        let put = Operation::Put { key, value };
+        self.e.moves(&Scope::Organization { org }, vec![put]).await;
     }
 
     /// The answer to the guest `token`'s change of the network, with `meanwhile` before its write.
@@ -248,11 +275,9 @@ async fn who_may_not_visit_is_told_one_thing() {
     s.e.put_raw(LETS_IN_KEY, agreed).await;
     for life in ["deleting", "gone"] {
         let mut other: Value = serde_json::from_slice(&was).unwrap();
-        other["state"] = json!(life);
-        other["time"] = json!("2026-12-26T00:00:00Z");
+        other[life] = json!("2026-12-26T00:00:00Z");
         s.e.put(state, other).await;
-        let told = ask("partner").await;
-        assert!(told == nowhere || told.0 == 503, "{life}: {}", told.1);
+        assert_eq!(ask("partner").await, nowhere, "{life}");
     }
     s.e.put_raw(state, was).await;
     assert_eq!(ask("partner").await.0, 201);
@@ -403,6 +428,88 @@ async fn a_freeze_of_either_organization_holds_a_guest_s_visit() {
         s.visits(&ann).await;
         s.end().await;
     }
+}
+
+/// A condition counts for a guest as for anybody: on their role, and on a rule about everybody of their
+/// organization. A freeze at home holds them though the condition of their role is true.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_condition_holds_a_guest_as_anybody() {
+    let mut s = SignedIn::agreed().await;
+    let _program = s.e.judged_by(|r| {
+        let texts = r["formulas"].as_array().unwrap().iter();
+        let said = texts.map(|text| match text.as_str().unwrap() {
+            "yes" => json!({"value": true}),
+            "no" => json!({"value": false}),
+            "tagless" => json!({"failed": "missing_key"}),
+            _ => json!({"failed": "other"}),
+        });
+        Some(said.collect())
+    });
+    s.app = customers(&s.e.st, &s.keys);
+    testing::write_project(&s.e.store, "third", "web").await;
+    let third = Name::new("third").unwrap();
+    let third = uid(&s.e.store, &Scope::Organization { org: third }).await;
+    let env =
+        s.e.done("POST", "/v1/orgs/partner/tagKeys", env_key())
+            .await;
+    let under = |text: &str| {
+        // One that names a tag, which the project does not have.
+        let mut condition = naming(&env, Some("prod"));
+        condition["formula"]["text"] = json!(text);
+        if text == "tagless" {
+            condition
+        } else {
+            cond(text)
+        }
+    };
+    let told = |(status, v): &(u16, Value), want: u16, what: &str| {
+        assert_eq!(*status, want, "{what}: {v}");
+        if want == 503 {
+            assert_eq!(reason(v), "CONDITION_UNANSWERED", "{what}: {v}");
+        }
+    };
+    let names_the_tag = |v: &Value| v.to_string().contains("a condition needs the tag env");
+
+    for (text, want) in [("yes", 200), ("no", 403), ("tagless", 403), ("silent", 503)] {
+        let person = format!("of-{text}");
+        s.grant_guest_under(&site(), "viewer", &person, Some(under(text)))
+            .await;
+        let visit = s.visits(&s.signed(&person).await).await;
+        let (status, _, v) = s.get(SITE, &visit).await;
+        assert!(!names_the_tag(&v), "{text}, to who may not read tags: {v}");
+        told(&(status.as_u16(), v), want, text);
+    }
+
+    s.grant_guest_under(&site(), "editor", "ann", Some(under("yes")))
+        .await;
+    let ann = s.signed("ann").await;
+    let visit = s.visits(&ann).await;
+    let change = async || {
+        let body = json!({"labels": {"at": Uuid::now_v7()}});
+        let (status, _, v) = s.send(request("PATCH", SITE, &visit, body)).await;
+        (status.as_u16(), v)
+    };
+    for (text, want) in [("yes", 403), ("no", 200), ("tagless", 403), ("silent", 503)] {
+        s.rule_there(("acme", s.e.acme), under(text)).await;
+        let (status, v) = change().await;
+        if want == 403 {
+            let by = &v["error"]["details"][0]["decided_by"];
+            assert_eq!(by, &json!(["orgs/partner/denyRules/r"]), "{text}: {v}");
+        }
+        // An editor may read tags.
+        assert_eq!(names_the_tag(&v), text == "tagless", "{text}: {v}");
+        told(&(status, v), want, text);
+        s.rule_there(("third", third), under(text)).await;
+        let (status, v) = change().await;
+        assert_eq!(status, 200, "{text}, about another one: {v}");
+    }
+
+    let freeze = json!({"organization": "acme", "level": "stopped", "reason": "unpaid"});
+    s.e.done("POST", "/v1/platform/freezes", freeze).await;
+    let (status, v) = change().await;
+    assert_eq!((status, reason(&v)), (403, &json!("FROZEN")), "{v}");
+    assert_eq!(s.get(SITE, &visit).await.0, 200);
+    s.end().await;
 }
 
 /// A guest without a role is told of every route what a stranger there is, but for who they are and the
