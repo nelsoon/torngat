@@ -153,19 +153,8 @@ pub(crate) fn print_json(v: &Value) {
 /// Percent-encodes a query value, or one part of a path.
 pub(crate) fn encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    encode_to(&mut out, s);
+    torngat_fetch::encode_to(&mut out, s);
     out
-}
-
-/// [`encode`], added to `out`.
-pub(crate) fn encode_to(out: &mut String, s: &str) {
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-            out.push(char::from(b));
-        } else {
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
 }
 
 pub(crate) async fn list_all(c: &Client, path: &str) -> Result<Vec<Value>, String> {

@@ -11,6 +11,8 @@ use super::*;
 use crate::testing::{Answer, DISCOVERY, Double, ISSUER, KEYS};
 use crate::{Algorithm, Refusal, SubjectClaim, Unverified};
 
+mod code;
+
 const ORGANIZATION: Uuid = Uuid::from_u128(7);
 
 fn provider(uid: u128, generation: u64) -> Provider {
@@ -623,20 +625,27 @@ impl std::io::Write for Log {
     }
 }
 
+impl Log {
+    /// The log of this thread, at every level, while what comes with it is held.
+    fn begin() -> (Self, (tracing::Dispatch, tracing::subscriber::DefaultGuard)) {
+        let log = Self::default();
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer(move || writer.clone())
+            .finish();
+        // With one subscriber in the process, `tracing` asks only the thread that first reaches a log
+        // line whether the line is wanted, and keeps the answer for all. With two it asks both.
+        let second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
+        (log, (second, tracing::subscriber::set_default(subscriber)))
+    }
+}
+
 /// The log says which step failed; neither it nor the error's text has anything of an answer.
 #[tokio::test]
 async fn a_failed_fetch_is_logged_by_its_step_and_with_nothing_of_the_answer() {
-    let log = Log::default();
-    let writer = log.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_ansi(false)
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(move || writer.clone())
-        .finish();
-    // With one subscriber in the process, `tracing` asks only the thread that first reaches a log line
-    // whether the line is wanted, and keeps the answer for all. With two it asks both.
-    let _second = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
-    let _logged = tracing::subscriber::set_default(subscriber);
+    let (log, _logged) = Log::begin();
     // Another test's failed fetch, on a thread without a subscriber, reaches the log line first.
     let elsewhere = || {
         let runtime = tokio::runtime::Builder::new_current_thread()

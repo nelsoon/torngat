@@ -19,12 +19,12 @@ use hyper::body::Bytes;
 use hyper_util::rt::TokioIo;
 use rustls::pki_types::{CertificateDer, ServerName};
 use serde::Deserialize;
+use torngat_fetch::form;
 use torngat_oidc::{
     Algorithm, KeySet, KeySource, MAX_KEY_SET_BYTES, Provider, SubjectClaim, Unverified,
 };
 use zeroize::Zeroizing;
 
-use crate::common::encode_to;
 use crate::http::dial;
 use crate::session::{Secret, Session};
 
@@ -316,22 +316,6 @@ fn tls(ca: Option<&str>) -> Result<Arc<rustls::ClientConfig>, String> {
         }
     };
     torngat_fetch::client_config(roots).map_err(|e| e.to_string())
-}
-
-/// `fields` as a form, erased when dropped.
-fn form(fields: &[(&str, &str)]) -> Zeroizing<String> {
-    // Room for every byte encoded: a buffer that grows leaves copies behind.
-    let room = fields.iter().map(|(k, v)| 3 * (k.len() + v.len()) + 2);
-    let mut form = Zeroizing::new(String::with_capacity(room.sum()));
-    for (name, value) in fields {
-        if !form.is_empty() {
-            form.push('&');
-        }
-        form.push_str(name);
-        form.push('=');
-        encode_to(&mut form, value);
-    }
-    form
 }
 
 /// `url` as an `https://` address without credentials, in printable ASCII. A `#` would cut off what

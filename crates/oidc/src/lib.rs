@@ -1,5 +1,6 @@
 //! Sign-in with an OpenID Connect provider: the checks of its key set and of its ID tokens, and the
-//! fetch of the key set ([`ProviderKeys`]).
+//! fetch of the key set ([`ProviderKeys`]), and the exchange of a code for an ID token at a provider
+//! that asks our client for a secret ([`ProviderKeys::id_token`]).
 //!
 //! A stranger's bytes reach this code before anything else of the API looks at them. So the
 //! checks do no I/O, read no clock (the time is an argument), bound every input before they parse it, and name
@@ -26,6 +27,7 @@
 #![forbid(unsafe_code)]
 
 mod algorithm;
+mod code;
 mod fetch;
 mod held;
 mod json;
@@ -37,6 +39,7 @@ pub mod testing;
 mod token;
 
 pub use algorithm::Algorithm;
+pub use code::{Code, CodeError, IdToken};
 pub use held::{ProviderKeys, Record};
 pub use keys::{KeySet, KeySetError, MAX_KEY_SET_BYTES, MAX_KEYS};
 pub use provider::{KeySource, Provider, SubjectClaim};

@@ -1490,7 +1490,7 @@ instance's link cleared (one transaction).
   command after a `401`, it renews under a lock on `<name>.lock`: a new ID token from the provider, handed to
   `POST /v1/orgs/{org}/sessions` for a new session, and the old one is ended (`DELETE .../sessions/current`). `issuer.rs` is the client for the provider's
   documents and token endpoint: the system's certificate authorities or one given, and private addresses
-  and any port too, unlike `crates/fetch`, of which it uses the TLS setup and roots.
+  and any port too, unlike `crates/fetch`, of which it uses the TLS setup, the roots and the writing of a form.
   `torngat login` (`login.rs`) makes a session: discovery, the browser, a listener on loopback for its
   answer, the code exchanged, the ID token checked by `torngat_oidc` and its nonce, the exchange for a session, the file.
   `torngat visit` makes one at another organization of a session kept beside it, whose name its file holds (`home`): it is
@@ -1506,9 +1506,13 @@ instance's link cleared (one transaction).
 - A web sign-in at a provider that asks our client for a secret (#558, being built): `crates/keys` seals that
   secret under the platform key as it wraps a project's key (`Secret::seal`, `Text`, `src/text.rs`), padded to one
   length and bound to the organization, the provider and a hash of its issuer, web client id and certificate
-  (`ProviderBinding`). Nothing calls it yet.
-- `crates/fetch`: which addresses may be reached for a tenant or an organization, and one GET to a
-  checked one. The node's image downloads and the fetch of sign-in keys both go through it.
+  (`ProviderBinding`). `crates/oidc` keeps the token endpoint of the discovery document with the keys that it
+  fetches (`KeySet::exchanges_codes` says whether there is one that takes a secret in the form), and exchanges a
+  code there for an ID token (`ProviderKeys::id_token`, `src/code.rs`): one request, one try, and the token alone is
+  kept, which the caller then checks as any other. Nothing calls either yet.
+- `crates/fetch`: which addresses may be reached for a tenant or an organization, and one request (a GET, or a form
+  posted) to a checked one. The node's image downloads, the fetch of sign-in keys and the exchange of a code go
+  through it.
 - Workload identity: every workload gets short-lived OIDC tokens; external identities are
   federated through token exchange (RFC 8693).
 - Secrets in OpenBao. Volumes encrypted by default with per-project keys.

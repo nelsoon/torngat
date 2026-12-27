@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 use aws_lc_rs::signature::ParsedPublicKey;
+use hyper::Uri;
 
 use crate::algorithm::Algorithm;
 use crate::fits;
@@ -24,6 +25,9 @@ pub struct KeySet {
     pub(crate) source: KeySource,
     keys: Vec<Key>,
     unnamed: usize,
+    /// Where the provider exchanges a code, from the discovery document that named this set, if it
+    /// takes the client's secret in the form. A set that was only parsed has none.
+    pub(crate) token_endpoint: Option<Uri>,
 }
 
 pub(crate) struct Key {
@@ -83,6 +87,7 @@ impl KeySet {
             source,
             keys: Vec::new(),
             unnamed: 0,
+            token_endpoint: None,
         };
         let mut seen = BTreeMap::new();
         for (entry, material) in &entries {
@@ -124,6 +129,13 @@ impl KeySet {
     /// How many keys were skipped only because they have no key id of 1 to 255 bytes.
     pub fn unnamed(&self) -> usize {
         self.unnamed
+    }
+
+    /// Whether the provider exchanges a code of a client with a secret in a way that is spoken here:
+    /// its document names a token endpoint that a request may go to, and `client_secret_post` among
+    /// the ways in which that takes a secret.
+    pub fn exchanges_codes(&self) -> bool {
+        self.token_endpoint.is_some()
     }
 
     pub(crate) fn get(&self, kid: &str) -> Option<&Key> {

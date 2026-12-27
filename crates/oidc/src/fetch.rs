@@ -10,20 +10,22 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use http_body_util::BodyExt as _;
-use hyper::{StatusCode, Uri, header};
+use hyper::body::Incoming;
+use hyper::{Response, StatusCode, Uri, header};
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject as _;
 use tokio::time::timeout;
 use torngat_api::identity::valid_issuer;
 use torngat_api::image::valid_provider_url;
 use torngat_fetch::{Dial, Names, Reach, client_config, system_roots};
+use zeroize::Zeroizing;
 
-use crate::json::Object;
+use crate::json::{Json, Object};
 use crate::keys::{KeySet, MAX_KEY_SET_BYTES};
 use crate::provider::KeySource;
 
-/// Largest discovery document.
-const MAX_DOCUMENT_BYTES: usize = 64 << 10;
+/// Largest discovery document, and answer of a token endpoint.
+pub(crate) const MAX_DOCUMENT_BYTES: usize = 64 << 10;
 
 /// Why a provider's keys could not be fetched: all that its organization is told.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -36,11 +38,11 @@ pub enum FetchError {
     NotADocument,
 }
 
-/// A failed fetch: what the organization may be told, and `why`, which is for the program's log
+/// A failed request: what the caller may be told, and `why`, which is for the program's log
 /// alone. A text fixed in the source, so that nothing of an answer can be in it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Failed {
-    pub(crate) error: FetchError,
+pub(crate) struct Failed<E = FetchError> {
+    pub(crate) error: E,
     pub(crate) why: &'static str,
 }
 
@@ -107,25 +109,37 @@ impl Fetcher {
         target: &Target,
         place: &Arc<P>,
     ) -> Result<KeySet, Failed> {
-        let tls = match &target.ca {
+        let tls = self.tls(target.ca.as_deref())?;
+        let dial = self.dial(&tls);
+        let document = discovery(&target.issuer).ok_or(unreachable("the issuer's address"))?;
+        let document = get(&dial, &document, MAX_DOCUMENT_BYTES, place.clone()).await?;
+        let (jwks_uri, token_endpoint) = addresses(&document, &target.issuer)
+            .ok_or(not_a_document("not the issuer's discovery document"))?;
+        let address = address(&jwks_uri).ok_or(not_a_document("the key set's address"))?;
+        let keys = get(&dial, &address, MAX_KEY_SET_BYTES, place.clone()).await?;
+        let mut keys = KeySet::parse(target.source, &keys)
+            .map_err(|_| not_a_document("the key set is refused"))?;
+        keys.token_endpoint = token_endpoint;
+        Ok(keys)
+    }
+
+    /// TLS that trusts the one certificate `ca` (PEM), or the system's authorities.
+    pub(crate) fn tls(&self, ca: Option<&str>) -> Result<Arc<rustls::ClientConfig>, Failed> {
+        match ca {
             Some(ca) => trusting(ca),
             None => self.system.clone(),
         }
-        .ok_or(unreachable("no usable certificate authority"))?;
-        let dial = Dial {
-            tls: &tls,
+        .ok_or(unreachable("no usable certificate authority"))
+    }
+
+    pub(crate) fn dial<'a>(&'a self, tls: &'a Arc<rustls::ClientConfig>) -> Dial<'a> {
+        Dial {
+            tls,
             reach: self.reach,
             connect: self.step,
             answer: self.step,
             names: &self.names,
-        };
-        let document = discovery(&target.issuer).ok_or(unreachable("the issuer's address"))?;
-        let document = get(&dial, &document, MAX_DOCUMENT_BYTES, place.clone()).await?;
-        let jwks_uri = keys_address(&document, &target.issuer)
-            .ok_or(not_a_document("not the issuer's discovery document"))?;
-        let address = address(&jwks_uri).ok_or(not_a_document("the key set's address"))?;
-        let keys = get(&dial, &address, MAX_KEY_SET_BYTES, place.clone()).await?;
-        KeySet::parse(target.source, &keys).map_err(|_| not_a_document("the key set is refused"))
+        }
     }
 }
 
@@ -153,13 +167,30 @@ fn discovery(issuer: &str) -> Option<Uri> {
     address(&format!("{issuer}/.well-known/openid-configuration"))
 }
 
-/// The key set's address, if `document` is the discovery document of `issuer`.
-fn keys_address(document: &[u8], issuer: &str) -> Option<String> {
+/// The key set's address and the token endpoint, if `document` is the discovery document of
+/// `issuer`. A provider without an endpoint that can be used here still has its keys.
+fn addresses(document: &[u8], issuer: &str) -> Option<(String, Option<Uri>)> {
     let document = Object::parse(document).ok()?;
     if document.text("issuer") != Some(issuer) {
         return None;
     }
-    document.text("jwks_uri").map(str::to_owned)
+    let jwks_uri = document.text("jwks_uri")?.to_owned();
+    Some((jwks_uri, token_endpoint(&document)))
+}
+
+/// Where a code is exchanged, if the client's secret is taken there in the form. A document that does
+/// not say how it takes one means another way (OpenID Connect Discovery, 3).
+fn token_endpoint(document: &Object) -> Option<Uri> {
+    let Json::List(ways) = document.get("token_endpoint_auth_methods_supported")? else {
+        return None;
+    };
+    if !ways
+        .iter()
+        .any(|way| way.text() == Some("client_secret_post"))
+    {
+        return None;
+    }
+    address(document.text("token_endpoint")?)
 }
 
 /// The document at `uri`: a plain `200`, unencoded, of at most `max` bytes.
@@ -168,18 +199,28 @@ async fn get(
     uri: &Uri,
     max: usize,
     place: impl Send + 'static,
-) -> Result<Vec<u8>, Failed> {
+) -> Result<Zeroizing<Vec<u8>>, Failed> {
     let answer = dial.get(uri, place).await;
     let answer = answer.map_err(|e| unreachable(e.kind()))?;
-    let mut encodings = answer.headers().get_all(header::CONTENT_ENCODING).iter();
     if answer.status() != StatusCode::OK {
         return Err(not_a_document("a status other than 200"));
     }
+    read(answer, max).await
+}
+
+/// The body of `answer`, unencoded and of at most `max` bytes. Erased when dropped, as one can hold a
+/// token.
+pub(crate) async fn read(
+    answer: Response<Incoming>,
+    max: usize,
+) -> Result<Zeroizing<Vec<u8>>, Failed> {
+    let mut encodings = answer.headers().get_all(header::CONTENT_ENCODING).iter();
     if encodings.any(|e| !e.as_bytes().eq_ignore_ascii_case(b"identity")) {
         return Err(not_a_document("an encoded document"));
     }
     let mut body = answer.into_body();
-    let mut document = Vec::new();
+    // Room for all of it: a buffer that grows leaves copies behind.
+    let mut document = Zeroizing::new(Vec::with_capacity(max));
     while let Some(frame) = body.frame().await {
         let frame = frame.map_err(|_| unreachable("the document was cut"))?;
         let Ok(data) = frame.into_data() else {
