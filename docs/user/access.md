@@ -57,7 +57,7 @@ torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --project acme/web
 - **COUNTS** is `no` with a reason when a grant gives nothing: `provider_disabled` or `provider_gone` for its identity
   provider, `account_gone` for a service account that was deleted, `unreadable` when what is stored is
   damaged. Revoke a damaged one, and give the role again. `unknown` means that it cannot be told now, and `conditional`
-  that it has a [condition](#when-a-condition-is-shown): it gives its role at most while that is true.
+  that it has a [condition](#conditions-when-a-role-or-a-deny-rule-counts): it gives its role at most while that is true.
 - What you take back is gone from the next request on.
 
 ## Roles of your own
@@ -112,7 +112,7 @@ torngat role delete acme/night-shift
 - **Who gave a role is not always one of you.** The platform's operator can make somebody `admin` of your organization: the
   first one, when it is set up, and one more when nobody administers it any more. Such a role has `metadata.origin` `setup` or
   `recovery`, and you can take it back as any other.
-- The same role given twice to the same user or group in one place (`ALREADY_EXISTS`, with the ID of the first).
+- The same role given twice to the same user or group in one place, under the same formula or both without one (`ALREADY_EXISTS`, with the ID of the first).
 
 ## Deny rules: what nobody may do, whatever their roles
 
@@ -189,20 +189,87 @@ torngat deny-rule delete acme/no-prod-deletes
 A request that is refused for such a damaged rule answers `503` with the reason `DENY_RULES_UNREADABLE`. An `admin` deletes the one that is
 `unreadable`, by its name (`torngat deny-rule delete`), and makes it again. Nothing of what it said is shown: keep a copy of your rules. The same answer comes when there are more than 32: delete some.
 
-## When a condition is shown
+## Conditions: when a role or a deny rule counts
 
-A role that was given, or a deny rule, can be shown with a **condition**: a formula that decides whether it counts. **You cannot make one**:
-a request with a `condition` is refused with `400`. This is only how to read one, should you see it.
+A role that you give, and a deny rule, can have a **condition**: a formula that is asked at each request. It can read two things: the
+[tags](tags.md) of the project (or organization) that the request is about, and the time.
 
-- **A role with a condition is given only while the formula is true.** COUNTS then says `conditional`, also when it cannot be told now
-  whether the rest of it counts; `no` with a reason still means that it gives nothing, whatever the formula says. It never counts as the last `admin` of the organization, nor for giving a role to others.
-- **A deny rule with a condition refuses unless the formula is false.** STATE says `active`.
-- When the formula has no answer, a request that depends on it is refused with `503`: it is not let through.
-- `torngat access list` and `torngat deny-rule list` have a column CONDITION when something they list has one: the formula, after
-  its title in quotes. `-` is no condition; `unknown` means that it cannot be told, which is not the same.
-- **The title is only a name, and decides nothing.** Read the formula. The title can be empty.
+- **A role with a condition is given only while the formula is true.**
+- **A deny rule with a condition refuses unless the formula is false.**
 
-In the API it is `spec.condition`; without the field, there is no condition. When `spec` itself is not there, what is stored is damaged,
+Ann can change what is in the projects with the tag `env=dev`, until the end of March:
+
+```sh
+torngat access grant editor user:corp/00u1ab2cd --org acme \
+  --condition "resource.tags['env'] == 'dev' && request.time < timestamp('2027-04-01T00:00:00Z')" \
+  --condition-title "Development, until March"
+```
+
+What Ann asks of the organization itself, as the list of its projects, reads the organization's own tags, not those of a project: without
+`env=dev` there, she is refused it. She opens a project by its name.
+
+Nobody but the operations team deletes disks and instances in a project with the tag `env=prod`, or with no tag `env`:
+
+```sh
+torngat deny-rule create acme/no-prod-deletes --whole-org --for all \
+  --except group:corp/3f0c9a4e-6d1b-4c55-9f1e-2f6a1b7c8d90 \
+  --permission storage.volumes.delete --permission compute.instances.delete \
+  --condition "resource.tags['env'] == 'prod'"
+```
+
+An instance's delete takes its boot disk with it, so the rule has both permissions. In a shell, put single quotes around a formula that
+has a `!`, and write its texts in double quotes: `--condition 'resource.tags["env"] != "prod"'`.
+
+What a formula can say, in the language CEL:
+
+| Formula | It is true when |
+|---|---|
+| `resource.tags['env'] == 'prod'`, or `resource.tags.env == 'prod'` | the tag `env` has this value |
+| `resource.tags['env'] != 'prod'` | it has another value |
+| `resource.tags['env'] in ['dev', 'test']` | it has one of these |
+| `has(resource.tags.env)`, or `'env' in resource.tags` | there is a tag `env`, with any value |
+| `request.time < timestamp('2027-04-01T00:00:00Z')` | it is before that time, here in UTC |
+
+Join them with `&&` (and), `||` (or), `!` (not) and brackets. Nothing else can be used: no part of a name, no name of a person or of an object.
+
+- **A project without the tag is on the safe side.** `resource.tags['env'] == 'prod'`, and `!=` too, has no answer there: a role with
+  it gives nothing, and a deny rule with it refuses. The answer is `403`, and names the missing tag to who may read the tags. A project that is
+  deleted and made again starts without tags.
+- **So do not ask whether the tag is there to protect something.** `has(resource.tags.env) && resource.tags.env == 'prod'` is false in a
+  project without the tag, and a deny rule with it lets everybody through. `'env' in resource.tags && ...` does the same. In the same way, `!has(resource.tags.env)`
+  and `!('env' in resource.tags)` give a role in every project that nobody has tagged yet.
+- To say what holds for projects that have no tag of their own, attach one to the organization: `torngat tag attach env=dev --org acme`.
+- **You cannot change a condition**, as nothing else of a grant or a rule: make another one, then delete the first.
+- A role that somebody has without a condition is theirs, whatever the conditions of the same role say. Revoke it first.
+- **A role with a condition never counts as the last `admin` of the organization, nor for giving a role to others.**
+- Access that ends at a time ends from the next request on. A change that was on its way can still be made in the first seconds, and an open
+  console closes about a minute later.
+- A key or a value that a formula names must be there, and cannot be deleted while the formula names it.
+- The title is only a name, and decides nothing. Everybody who may list the roles or the rules reads it and the formula: put nothing secret there.
+- A formula has 1,024 bytes at most and is on one line. An organization or a project can have 32 grants with a condition, and 16 KiB of
+  conditions. One condition, or a deny rule with its condition, takes 8 KiB at most with the tag values that it names: about a hundred values.
+- `503` with the reason `CONDITION_UNANSWERED` means that a condition could not be asked now: it is not taken as true or as false. Send the
+  request again. When making a condition is refused with `503`, nothing was made: send it again too.
+- **When the `503` goes on**, one of the formulas may be too slow: an `admin` deletes that grant or rule, and makes it again with a
+  shorter formula. When you do not know which one it is, ask the platform's operator: their log names it.
+
+`torngat access list` and `torngat deny-rule list` have a column CONDITION when something they list has one: the formula, after its title in
+quotes. `-` is no condition; `unknown` means that it cannot be told, which is not the same. For a role, COUNTS says `conditional`, also when it
+cannot be told now whether the rest of it counts; `no` with a reason means that it gives nothing, whatever the formula says. For a deny rule,
+STATE says `active`. **An older `torngat` shows a deny rule with a condition as one that always refuses, and can miss that the only `admin` left has one**: update every one that you use first.
+
+To make one in the API, add it to `spec`; the title can be left out:
+
+```json
+{
+  "spec": {
+    "role": "editor", "principal": {"kind": "user", "provider": "corp", "id": "00u1ab2cd"},
+    "condition": {"title": "Development", "formula": "resource.tags['env'] == 'dev'"}
+  }
+}
+```
+
+An answer has it in `spec.condition` too; without the field, there is no condition. When `spec` itself is not there, what is stored is damaged,
 and nothing is known of a condition. A role with a condition has no `status.applies`, unless that is `false`.
 
 ```json
@@ -219,7 +286,7 @@ and nothing is known of a condition. A role with a condition has no `status.appl
 ```
 
 `tags` are the [tag](tags.md) keys and values that the formula names, with the identifiers they had when the condition was saved: one
-deleted and made again under the same name has another.
+deleted and made again under the same name has another. They are set for you: a request that has `tags` is refused.
 
 ## The emergency account
 
@@ -255,6 +322,15 @@ the passkey of a phone or a computer.
   later is then kept out too. `--for all` is people and service accounts; `--for users` leaves the service accounts out.
 - **A rule that names one person is weak when that person may give roles.** Stopped in one project, they can still give a role on the whole
   organization, if they hold it there, to somebody else whom the rule does not name.
+- **To protect production with a condition, write the rule for everyone, except the people who may change it.** A rule with a condition that
+  names one person can be got around when that person may give roles: they give one where, or while, the condition does not hold them.
+- **When tags decide, protect the tags too.** Who may change a tag, or delete a rule, is not held by a rule that reads the tag. Make a second
+  rule, without a condition, on the changes of tags, for everyone except those who manage them:
+  `torngat deny-rule create acme/tags --whole-org --for all --except group:corp/... --permission iam.tagBindings.create --permission
+  iam.tagBindings.delete --permission iam.tagKeys.delete`. An `admin` can still delete the rules.
+- **Do not give `admin` on the organization under a condition on tags.** Who has it can change the tags, and so where they are `admin`.
+- **When access ends at a date, look at the keys.** A [service account](service-accounts.md)'s key that somebody made before the date works
+  after it, with the roles of the account. Delete those that are not needed.
 
 ## The API
 

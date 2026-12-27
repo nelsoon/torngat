@@ -43,6 +43,9 @@ Go is the version in `go.mod`. Nothing is fetched: every module is in `vendor/`.
   and conditions have a list each (`ofLimits`, `ofConditions`), and nothing goes from one to the other
   by itself. A view with a field of the type `tags` has that of conditions, and its tags are used in
   the forms of `exact` alone.
+- **What `condition/1` takes may only grow.** Conditions are stored with that name, and one that the
+  program refuses later has no answer: its holder is not let in, and a deny rule with it stops everybody
+  it is about. A narrower language is a view of its own, `condition/2`, and `/1` is still served.
 - **Vectors** (`internal/formula/testdata/vectors/`, and `testdata/conditions/vectors/`) are only added, in a new file, and name no
   implementation. A case that the fuzzer finds becomes one.
 - **Another version of cel-go** has a pull request of its own: `go.mod`, `vendor/`, `licences.toml`

@@ -786,6 +786,7 @@ impl Rule {
                 except: self.except.iter().map(|e| e.principal()).collect(),
                 permissions,
                 sets,
+                condition: None,
             },
             create_time: OffsetDateTime::UNIX_EPOCH,
             created_by: "laptop".to_owned(),

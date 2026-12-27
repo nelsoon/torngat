@@ -2394,6 +2394,52 @@ async fn changing_provider(
     (serve_app(app, Listener::Loopback, chain, key).await, sent)
 }
 
+/// The condition is sent as it was typed: without it the role would count always, and the answer
+/// would look like a success.
+#[tokio::test(flavor = "multi_thread")]
+async fn access_grant_sends_its_condition() {
+    let e = Env::new().await;
+    let (api, sent) = changing_provider(&e, vec![json!({})], 0, 200).await;
+    let formula = "resource.tags['env']  == \"dev\"";
+    let grant = ["access", "grant", "editor", "user:corp/ann"];
+    let grant = [&grant[..], &["--project=acme/web"]].concat();
+    let titled = ["--condition", formula, "--condition-title", "Dev"];
+    for under in [&[][..], &titled[..2], &titled] {
+        let o = e.exec(&[&grant[..], under].concat(), "key", &api).await;
+        assert_eq!(o.code, 0, "{}", o.stderr);
+    }
+    let ann = json!({"kind": "user", "provider": "corp", "id": "ann"});
+    let mut want = vec![json!({"spec": {"role": "editor", "principal": ann}}); 3];
+    want[1]["spec"]["condition"] = json!({"title": "", "formula": formula});
+    want[2]["spec"]["condition"] = json!({"title": "Dev", "formula": formula});
+    assert_eq!(*sent.lock().unwrap(), want);
+    e.store.shutdown().await.unwrap();
+}
+
+/// As [`access_grant_sends_its_condition`]: without it the rule would refuse always.
+#[tokio::test(flavor = "multi_thread")]
+async fn deny_rule_create_sends_its_condition() {
+    let e = Env::new().await;
+    let (api, sent) = changing_provider(&e, vec![json!({})], 0, 200).await;
+    let formula = "resource.tags['env']  == \"prod\"";
+    let create = ["deny-rule", "create", "acme/r", "--whole-org", "--for=all"];
+    let create = [&create[..], &["--changes"]].concat();
+    let titled = ["--condition", formula, "--condition-title", "Prod"];
+    for under in [&[][..], &titled[..2], &titled] {
+        let o = e.exec(&[&create[..], under].concat(), "key", &api).await;
+        assert_eq!(o.code, 0, "{}", o.stderr);
+    }
+    let sent = std::mem::take(&mut *sent.lock().unwrap());
+    let conditions: Vec<_> = sent.iter().map(|b| b["spec"].get("condition")).collect();
+    let untitled = json!({"title": "", "formula": formula});
+    let titled = json!({"title": "Prod", "formula": formula});
+    assert_eq!(conditions, [None, Some(&untitled), Some(&titled)]);
+    for body in &sent {
+        assert_eq!(body["spec"]["sets"], json!(["changes"]), "{body}");
+    }
+    e.store.shutdown().await.unwrap();
+}
+
 /// `enable` is of the provider as it was read: one that changed meanwhile is not enabled, and is to
 /// be looked at first.
 #[tokio::test(flavor = "multi_thread")]

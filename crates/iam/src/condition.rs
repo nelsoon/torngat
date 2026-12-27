@@ -173,7 +173,11 @@ fn one_of_each<'a>(max: usize, named: impl Iterator<Item = (&'a Name, Uuid)>) ->
 /// Why a role binding with a condition is not added to those of a node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum ConditionBound {
-    #[error("the condition cannot be stored")]
+    /// Of what a request can have saved, only its size is left to be wrong.
+    #[error(
+        "condition.formula names too many tag values: with them the condition takes more than \
+         {MAX_CONDITION_LEN} bytes"
+    )]
     Unfit,
     #[error("there are {MAX_CONDITIONS_PER_NODE} role bindings with a condition")]
     Count,

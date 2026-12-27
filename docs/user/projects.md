@@ -252,7 +252,7 @@ cannot be read, or that the project's key "still wraps the key of a volume": the
 
 - "has tags that deny rules read" means that the project has a [tag](tags.md) of its own that a deny rule of your
   organization depends on: a new project of the name would not have it. Whoever may take the tags named off does so first,
-  then you delete. No deny rule can read a tag yet. A tag of the organization does not matter here.
+  then you delete. A tag of the organization does not matter here.
   - A deny rule that cannot be read could depend on any tag: a project with a tag of its own is then kept until an `admin`
     deletes that rule.
   - A rule made once the delete began does not stop it. If the delete was cut short and you send it again, such a rule

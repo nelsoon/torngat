@@ -1392,8 +1392,8 @@ async fn a_removed_role_binding_s_condition_is_in_the_log() {
     e.store.shutdown().await.unwrap();
 }
 
-/// Nobody can save a condition yet: a request that has one, `null` too, is refused, and no role is
-/// given without it.
+/// On a side without the formula program, as the operators' is (owner's decision Q808 a), a request with
+/// a condition, of any form and `null` too, is refused, and no role is given without it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_role_binding_is_not_made_with_a_condition() {
     let e = Env::new().await;

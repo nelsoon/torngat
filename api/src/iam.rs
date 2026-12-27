@@ -25,7 +25,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use crate::condition::Condition;
+use crate::condition::{Condition, ConditionError, NewCondition};
 use crate::network::IpRange;
 use crate::{Etag, Name};
 
@@ -106,6 +106,8 @@ pub enum RoleBindingError {
     AccountKeyRolePlace,
     #[error("{ACCOUNT_KEY_ROLE} is granted to a user or a group, not to a service account")]
     AccountKeyRoleHolder,
+    #[error(transparent)]
+    Condition(#[from] ConditionError),
 }
 
 /// A role's name: a [`Name`], or `platform.` and a [`Name`] for a role of the platform.
@@ -395,8 +397,8 @@ impl AccountOwner {
 
 /// The role that a role binding gives, and who has it.
 ///
-/// In an answer. In a request it is [`NewRoleBindingSpec`], which has the same fields but the
-/// condition, and takes no other.
+/// In an answer. In a request it is [`NewRoleBindingSpec`], which has the same fields and takes no
+/// other; its condition is without the tags that it names.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct RoleBindingSpec {
@@ -455,6 +457,14 @@ pub struct NewRoleBindingSpec {
     )]
     pub role_uid: Option<Uuid>,
     pub principal: Principal,
+    /// The binding gives its role only while this is true; left out when it always gives it.
+    #[cfg_attr(feature = "schema", schemars(with = "NewCondition"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub condition: Option<NewCondition>,
 }
 
 /// Whether `id` can be a user's or a group's identifier: 1 to [`MAX_PRINCIPAL_ID_LEN`] bytes,
@@ -491,6 +501,7 @@ impl CreateRoleBindingRequest {
             role_owner,
             role_uid,
             principal,
+            condition,
         } = &self.spec;
         match role_owner {
             None => role.check_on(on)?,
@@ -507,7 +518,7 @@ impl CreateRoleBindingRequest {
         if id.is_some_and(|id| !valid_principal_id(id)) {
             return Err(RoleBindingError::PrincipalId);
         }
-        Ok(())
+        Ok((condition.as_ref()).map_or(Ok(()), NewCondition::validate)?)
     }
 }
 

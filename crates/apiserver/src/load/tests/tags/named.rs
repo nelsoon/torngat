@@ -1,5 +1,5 @@
-//! What the condition of a deny rule or of a role binding names is not deleted under it (#559). No
-//! request stores a condition yet: these write the records themselves, as a writer of one is to.
+//! What the condition of a deny rule or of a role binding names is not deleted under it (#559). These
+//! write the records themselves; the same with a request that saves one is in `conditions/saved.rs`.
 
 use torngat_api::deny::MAX_DENY_RULES_PER_ORGANIZATION;
 use torngat_api::tenancy::State as Life;

@@ -1027,7 +1027,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   rules to read: defined on an organization, attached to it or to a project, which has the
   organization's tags too and its own value first (`Facts::tags`). It is not a label, which no decision
   reads. `NodeFacts.tags` is filled for a user's decisions, and the time (`Facts.now`) for none (`None`). Nothing here
-  decides on either: a condition does.
+  decides on either by itself: a condition does.
 
   A **condition** (`crates/iam/src/condition.rs`) is a formula (CEL) on a role binding, which gives its role only when it is
   true, for the tags of the node asked about and the time. `crates/iam` runs none. `formulas_asked` names those that could make the
@@ -1039,8 +1039,13 @@ Only the API writes a type's record; the controller's passes read it, whether it
   and for 16 KiB of them (`room_for`). A deny rule can have a condition of the same form, in its record and within its
   8 KiB. It refuses unless the formula is false: with no answer nothing is decided. A rule without a condition refuses
   whatever the others say. `formulas_asked` names the formulas of both. Every answer that has the binding or the rule shows
-  it as `spec.condition` (`api/src/condition.rs`). Nothing stores one yet, or asks the formula
-  program about one.
+  it as `spec.condition` (`api/src/condition.rs`).
+
+  A request for a role binding or a deny rule can ask for a condition, as a title and a formula (`crates/apiserver/src/conditions/save.rs`).
+  The formula program checks the formula once, before the write is tried, and names the tags in it; without its answer
+  nothing is stored (`503`). Each try of the write then looks those names up in the organization's tag keys and stores the uids that they
+  have. The checks have one turn of an organization's two, the one that its projects share, so that they leave one for its
+  decisions. The platform's side has no program for conditions, so there is none on its own organizations.
 
   Tag keys are made, listed, read and deleted at `/v1/orgs/{org}/tagKeys` (`crates/apiserver/src/tags.rs`), with
   `iam.tagKeys.create`, `list` and `delete` asked on the organization; a value is added to a key at
@@ -1053,7 +1058,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   It reads all the role bindings of the organization's projects on the way, as they are under the same prefix, and starts
   again when the state key moved meanwhile, ten times at most, then `409 ABORTED`. So it is while the condition of a deny
   rule or of a role binding names the key or the value (`none_reads`), which is a second pass over the role bindings.
-  Whatever stores a condition must therefore put the organization's state key again, for a role binding on a project too.
+  What stores a condition therefore puts the organization's state key again, for a role binding on a project too.
 
   A project is not deleted while a deny rule on it or on its organization reads a tag of its own (`kept_by_a_rule` in
   `tenancy/delete.rs`). The mark is made on the organization's state key too, as read before the tags and the rules, so

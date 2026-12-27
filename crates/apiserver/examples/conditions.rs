@@ -15,7 +15,7 @@ use torngat_apiserver::routes::Side;
 use torngat_apiserver::{AppState, Formulas, Listener, customers_router, testing};
 use torngat_oidc::ProviderKeys;
 use torngat_pki::admin::AdminFingerprint;
-use torngat_store::{Key, Precondition, Store};
+use torngat_store::Store;
 use tower::ServiceExt;
 
 type Failure = Box<dyn std::error::Error>;
@@ -72,16 +72,31 @@ impl Api {
         }
     }
 
-    /// Gives what is stored at `path` the condition `condition`: no request takes one yet.
-    async fn put_under(&self, path: &str, condition: Value) -> Result<(), Failure> {
-        let mut segments = path.split('/');
-        let key = Key::new(segments.next().unwrap_or_default(), segments)?;
-        let stored = self.store.get(&key).await?.ok_or("not stored")?;
-        let mut stored: Value = serde_json::from_slice(&stored.value)?;
-        stored["condition"] = condition;
-        let value = stored.to_string().into_bytes();
-        self.store.put(key, value, Precondition::None).await?;
-        Ok(())
+    /// [`Api::made`] with the condition `formula`, asked again until the program has checked it.
+    async fn made_under(
+        &self,
+        uri: &str,
+        mut body: Value,
+        formula: &str,
+    ) -> Result<Value, Failure> {
+        body["spec"]["condition"] = json!({ "formula": formula });
+        let by = testing::admin_key().1;
+        for _ in 0..100 {
+            match self.send(by, "POST", uri, &body).await? {
+                (200, made) => return Ok(made),
+                (503, _) => tokio::time::sleep(Duration::from_millis(100)).await,
+                (status, said) => return Err(format!("{formula}: {status} {said}").into()),
+            }
+        }
+        Err(format!("{formula}: the program does not check it").into())
+    }
+
+    async fn gone(&self, uri: &str) -> Result<(), Failure> {
+        let by = testing::admin_key().1;
+        match self.send(by, "DELETE", uri, &json!({})).await? {
+            (200, _) => Ok(()),
+            (status, said) => Err(format!("{uri}: {status} {said}").into()),
+        }
     }
 
     /// Asks as the service account until the program has answered, as a client does on a loaded machine.
@@ -137,19 +152,27 @@ async fn main() -> Result<(), Failure> {
     let env = api.made(&format!("{ACME}/tagKeys"), env).await?;
     let tag = json!({"key": "env", "value": "prod"});
     api.made(&format!("{WEB}/tagBindings"), tag).await?;
-    let gives = async |role: &str| -> Result<String, Failure> {
+    let bindings = format!("{WEB}/roleBindings");
+    let role = |role: &str| {
         let owner = json!({"kind": "organization", "org": "acme"});
         let app = json!({"kind": "service_account", "owner": owner, "account": "app"});
-        let spec = json!({"spec": {"role": role, "principal": app}});
-        let made = api.made(&format!("{WEB}/roleBindings"), spec).await?;
-        let uid = made["metadata"]["uid"].as_str().ok_or("no uid")?;
-        Ok(format!("iam/orgs/acme/projects/web/bindings/{uid}"))
+        json!({"spec": {"role": role, "principal": app}})
     };
-    let condition = |formula: &str| {
-        json!({"title": "", "formula": {"env": "condition/1", "text": formula, "tags": [{
-            "key": "env", "key_uid": env["uid"],
-            "values": [{"name": "prod", "uid": env["values"][0]["uid"]}],
-        }]}})
+    // What the formulas below name of the tags, with the uids that these have.
+    let prod = json!({"name": "prod", "uid": env["values"][0]["uid"]});
+    let named = |formula: &str| match formula {
+        f if f.contains("'prod'") => {
+            json!([{"key": "env", "key_uid": env["uid"], "values": [prod]}])
+        }
+        f if f.contains("'env'") => json!([{"key": "env", "key_uid": env["uid"], "values": []}]),
+        _ => json!([]),
+    };
+    let names = |formula: &str, made: &Value| -> Result<(), Failure> {
+        let tags = &made["spec"]["condition"]["tags"];
+        match *tags == named(formula) {
+            true => Ok(()),
+            false => Err(format!("{formula}: saved as naming {tags}").into()),
+        }
     };
 
     let mut run = Command::new(program);
@@ -161,27 +184,44 @@ async fn main() -> Result<(), Failure> {
         ("request.time < timestamp('2200-01-01T00:00:00Z')", true),
         ("request.time < timestamp('2020-01-01T00:00:00Z')", false),
     ];
-    let viewer = gives("viewer").await?;
     for (formula, holds) in formulas {
-        api.put_under(&viewer, condition(formula)).await?;
+        let made = api.made_under(&bindings, role("viewer"), formula).await?;
+        names(formula, &made)?;
         let want = if holds { 200 } else { 403 };
         api.expect("GET", formula, want).await?;
+        let uid = made["metadata"]["uid"].as_str().ok_or("no uid")?;
+        api.gone(&format!("{bindings}/{uid}")).await?;
+    }
+    // What the program refuses to have saved.
+    for formula in ["resource.tags['env'] ==", "resource.name == 'a'", "1 + 1"] {
+        let mut body = role("viewer");
+        body["spec"]["condition"] = json!({ "formula": formula });
+        let by = testing::admin_key().1;
+        let (status, said) = api.send(by, "POST", &bindings, &body).await?;
+        let message = said["error"]["message"].as_str().unwrap_or_default();
+        if status != 400 || !message.contains("condition.formula ") {
+            return Err(format!("{formula}: {status} {said}").into());
+        }
     }
     // Refused by the rule, else let in and then told what is wrong with the empty body.
-    gives("editor").await?;
+    api.made(&bindings, role("editor")).await?;
+    let always = "request.time < timestamp('2200-01-01T00:00:00Z')";
+    api.made_under(&bindings, role("viewer"), always).await?;
     let on = json!({"kind": "organization", "org": "acme"});
     let rule = json!({"node": on, "spec": {
         "principals": [{"kind": "service_accounts"}], "except": [], "permissions": [],
         "sets": ["changes"],
     }});
-    api.made(&format!("{ACME}/denyRules?deny_rule_id=r"), rule)
-        .await?;
+    let rules = format!("{ACME}/denyRules");
+    let new = format!("{rules}?deny_rule_id=r");
     for (formula, holds) in formulas {
-        let rule = "iam/orgs/acme/denyrules/r";
-        api.put_under(rule, condition(formula)).await?;
+        let made = api.made_under(&new, rule.clone(), formula).await?;
+        names(formula, &made)?;
         let want = if holds { 403 } else { 400 };
         api.expect("POST", formula, want).await?;
+        api.gone(&format!("{rules}/r")).await?;
     }
+    api.made_under(&new, rule, always).await?;
     drop(running);
     api.expect("POST", "without the program", 503).await?;
     api.expect("GET", "without the program", 200).await?;

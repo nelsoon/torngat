@@ -173,8 +173,8 @@ async fn a_condition_is_in_every_answer_about_its_deny_rule() {
     e.store.shutdown().await.unwrap();
 }
 
-/// Nobody can save a condition yet: a request that has one, `null` too, is refused, and no rule is made
-/// without it.
+/// On a side without the formula program, as the operators' is (owner's decision Q808 a), a request with
+/// a condition, of any form and `null` too, is refused, and no rule is made without it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deny_rule_is_not_made_with_a_condition() {
     let e = Env::new().await;

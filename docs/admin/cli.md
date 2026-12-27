@@ -640,6 +640,8 @@ torngat access revoke 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme
 - `role create`, `update` and `delete` are for the roles that an organization makes for itself, written `ORG/ROLE`.
   `--permission` can be repeated, or take several with commas. In an `update` it is the whole list; `--add` and `--remove`
   change the one there is, and read it again if somebody else changed it meanwhile.
+- `grant --condition FORMULA` gives the role only while the formula is true; `--condition-title TITLE` names it. `deny-rule create` takes the
+  same two. See [conditions](../user/access.md#conditions-when-a-role-or-a-deny-rule-counts).
 - `grant` gives the predefined role of a name. For one of the organization's own, add `--role-owner organization`.
 - `access list --role ROLE` shows only the grants of that role: the predefined one of the name, or with
   `--role-owner organization` the organization's own; a note says so when there is none. With `--project` alone they are

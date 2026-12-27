@@ -1,7 +1,8 @@
 # Tags
 
 A **tag** says something about your organization or one of its projects: a **key** and one of the **values** that the key
-has, as `env` and `prod`. **Nothing depends on a tag yet**: they are there for rules about who may do what.
+has, as `env` and `prod`. The [condition](access.md#conditions-when-a-role-or-a-deny-rule-counts) of a role or of a deny rule can depend on it:
+say, a role that counts only in the projects with `env=dev`. **So who changes a tag can change who may do what.**
 
 What this page says of roles is about people who [signed in](sign-in.md) and service accounts: see
 [who may do what](access.md). Your operator's administrator key can do everything.
@@ -25,7 +26,7 @@ torngat tag key delete acme/env
 - **A key or a value that is attached cannot be deleted**: take it off first. The answer names the first ten places, if you
   may read the tags.
 - A key or a value that the condition of a deny rule or of a grant names cannot be deleted either: delete the deny rule, or
-  take back the grant, first. No condition can be set yet. A deny rule that cannot be read could name any: delete it first.
+  take back the grant, first. A deny rule that cannot be read could name any: delete it first.
 - `tag key list` can say that a key **cannot be read**. It cannot be deleted either while something has its tag, or may have
   it: `list` the tags of the places the answer names, take off those that show an identifier in place of a key (below), then
   delete the key.

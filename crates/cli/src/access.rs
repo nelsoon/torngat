@@ -4,6 +4,7 @@
 use clap::{Args, Subcommand};
 use serde_json::{Value, json};
 use torngat_api::Name;
+use torngat_api::condition::NewCondition;
 use torngat_api::iam::{AccountOwner, AccountRef, Identity, Principal, RoleBindingError, RoleName};
 
 use crate::Cli;
@@ -53,6 +54,31 @@ impl On {
             );
         }
         self.path(cli)
+    }
+}
+
+/// The condition of a role that is given, or of a deny rule.
+#[derive(Args, Debug)]
+pub(crate) struct Under {
+    /// A formula in CEL, asked at each request, on the tags of the organization or the project and on the
+    /// time: "resource.tags['env'] == 'dev' && request.time < timestamp('2027-03-01T00:00:00Z')". A role is
+    /// given only while it is true, a deny rule refuses unless it is false
+    #[arg(long, value_name = "FORMULA")]
+    condition: Option<String>,
+    /// A name for the condition, which decides nothing
+    #[arg(long, value_name = "TITLE", requires = "condition")]
+    condition_title: Option<String>,
+}
+
+impl Under {
+    pub(crate) fn asked(&self) -> Result<Option<NewCondition>, String> {
+        let asked = self.condition.clone().map(|formula| NewCondition {
+            title: self.condition_title.clone().unwrap_or_default(),
+            formula,
+        });
+        let checked = asked.as_ref().map_or(Ok(()), NewCondition::validate);
+        checked.map_err(|e| e.to_string())?;
+        Ok(asked)
     }
 }
 
@@ -223,6 +249,8 @@ pub(crate) enum AccessCmd {
         principal: Principal,
         #[command(flatten)]
         on: On,
+        #[command(flatten)]
+        under: Under,
         /// Confirm without a terminal, for a group of a provider that names groups by a name: the
         /// provider's name again
         #[arg(long, value_parser = parse_name)]
@@ -443,9 +471,11 @@ pub(crate) async fn access(c: &Client, cli: &Cli, cmd: &AccessCmd) -> Result<(),
             role_owner,
             principal,
             on,
+            under,
             confirm,
         } => {
             let path = on.path(cli)?;
+            let condition = under.asked()?;
             if let Principal::Group(who) = principal {
                 ask_of_group(c, &path, who, confirm.as_ref()).await?;
             }
@@ -453,6 +483,9 @@ pub(crate) async fn access(c: &Client, cli: &Cli, cmd: &AccessCmd) -> Result<(),
             let mut body = json!({"spec": {"role": role, "principal": principal}});
             if let Some(owner) = role_owner {
                 body["spec"]["role_owner"] = json!(owner);
+            }
+            if let Some(condition) = condition {
+                body["spec"]["condition"] = json!(condition);
             }
             let body = body.to_string().into_bytes();
             answer(&c.request("POST", &roles, Some(body)).await?);
@@ -592,6 +625,31 @@ async fn update_role(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// A condition is sent as it was typed, with an empty title when none was; one that the server would
+    /// refuse without reading it as CEL is refused here, and a title is nothing without a formula.
+    #[test]
+    fn a_condition_is_asked_for_as_it_was_typed() {
+        #[derive(clap::Parser)]
+        struct Typed {
+            #[command(flatten)]
+            under: Under,
+        }
+        let asked = |args: &[&str]| {
+            let args = ["x"].iter().chain(args);
+            let typed = <Typed as clap::Parser>::try_parse_from(args);
+            typed.map_err(|e| e.to_string())?.under.asked()
+        };
+        assert_eq!(asked(&[]), Ok(None));
+        let formula = "resource.tags['env'] == 'dev'";
+        let got = asked(&["--condition", formula]).unwrap();
+        assert_eq!(json!(got), json!({"title": "", "formula": formula}));
+        let got = asked(&["--condition", formula, "--condition-title", "Dev"]).unwrap();
+        assert_eq!(json!(got), json!({"title": "Dev", "formula": formula}));
+        assert!(asked(&["--condition-title", "Dev"]).is_err());
+        let why = asked(&["--condition", "a\n|| b"]).unwrap_err();
+        assert!(why.contains("one line"), "{why}");
+    }
 
     /// The identifier is all after the first `/`, byte for byte.
     #[test]
