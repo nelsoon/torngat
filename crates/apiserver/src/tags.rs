@@ -347,8 +347,8 @@ pub async fn delete_tag_value(
 /// What is attached is not deleted ([`none_has`]), nor what a condition names ([`none_reads`]). Those
 /// searches are safe only after [`still_there`], and if every attach, a project's too, and whatever
 /// stores a condition put the organization's state key again: one made after the search then fails
-/// this write, and it looks again. A role binding on a project puts the project's key alone: that is
-/// enough only while none is made with a condition.
+/// this write, and it looks again. A role binding on a project puts the project's key, and one with a
+/// condition the organization's too.
 async fn change(
     st: &AppState,
     by: Principal,

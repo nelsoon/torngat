@@ -35,7 +35,10 @@ pub enum DenyRuleDamage {
     Permission,
     #[error(transparent)]
     OutOfBounds(#[from] DenyRuleError),
-    #[error("its condition is not one that can be stored")]
+    #[error(
+        "its condition is not one that can be stored, as when its formula names too many tag values: \
+         with them the rule takes more than {MAX_DENY_RULE_RECORD_LEN} bytes"
+    )]
     Condition,
 }
 
@@ -75,7 +78,11 @@ impl DenyRuleRecord {
         if !self.condition.as_ref().is_none_or(Condition::has_title) {
             return Err(DenyRuleDamage::Condition);
         }
-        Ok(written(self, MAX_DENY_RULE_RECORD_LEN)?)
+        match written(self, MAX_DENY_RULE_RECORD_LEN) {
+            // Without one, the longest rule that can be asked for is within the bound.
+            Err(Misread::TooLong) if self.condition.is_some() => Err(DenyRuleDamage::Condition),
+            done => Ok(done?),
+        }
     }
 
     /// The permissions it denies, once all it says is known to be what a rule can say.

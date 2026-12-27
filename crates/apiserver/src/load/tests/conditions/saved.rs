@@ -496,6 +496,59 @@ async fn a_saved_condition_counts_and_a_project_without_the_tag_is_kept_safe() {
     e.store.shutdown().await.unwrap();
 }
 
+/// Who may not make role bindings or rules, and who may make role bindings but does not hold what the
+/// role gives, is refused before the program is asked anything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn who_may_not_save_is_refused_before_any_check() {
+    let (e, program, _) = env().await;
+    e.grant(&org(), "viewer", "vic").await;
+    e.grant(&org(), "granter", "greg").await;
+    for (on, is_rule) in PLACES {
+        for who in ["vic", "greg"] {
+            let (uri, body) = new_under(&on(), is_rule, formula("fails syntax"));
+            let who = As(e.user(who).0, with_granter());
+            let (status, v) = e.says(who, ("POST", uri, body)).await;
+            assert_eq!(status, 403, "{uri}: {v}");
+        }
+    }
+    assert_eq!(program.asked(), Vec::<Value>::new());
+    // It is asked for who may.
+    for (on, is_rule) in PLACES {
+        let asked = new_under(&on(), is_rule, formula("fails syntax"));
+        refused(e.by_admin(asked).await, 400, "is not a formula in CEL");
+    }
+    assert_eq!(program.asked().len(), PLACES.len());
+    assert_eq!(e.stored().await, 2);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Of two saves that both found the last place of a node free, one has it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_saves_do_not_both_get_the_last_place() {
+    for on in [org(), web()] {
+        let (e, _program, _) = env().await;
+        for i in 1..MAX_CONDITIONS_PER_NODE {
+            let condition = formula(&format!("yes {i}"));
+            e.saves(new_under(&on, false, condition)).await;
+        }
+        let (uri, body) = new_under(&on, false, formula(IS_PROD));
+        // Read after the node's role bindings.
+        let (reached, go) = e.store.pause_after_next_get(at(ENV_KEY));
+        let other = async {
+            reached.await.unwrap();
+            e.saves(new_under(&on, false, formula("yes 0"))).await;
+            drop(go);
+        };
+        let asked = ("POST", uri, body);
+        let (status, v) = e.call_beside(Roles::default(), asked, other).await;
+        assert_eq!(status, 400, "{v}");
+        let why = "there are 32 role bindings with a condition";
+        assert!(v.contains(why), "{v}");
+        assert_eq!(e.ids(&on).await.len(), MAX_CONDITIONS_PER_NODE);
+        e.store.shutdown().await.unwrap();
+    }
+}
+
 /// However many conditions an organization saves at once, it goes on having its own judged: their
 /// checks have one turn between them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]

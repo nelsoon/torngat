@@ -9,9 +9,10 @@ use torngat_api::iam::{
 };
 use torngat_api::identity::Groups;
 use torngat_iam::{
-    Account, By, Catalogue, DenyRuleDamage, DenyRuleRecord, Format, FormulaOf, Give, Gives,
-    MAX_DENY_RULE_RECORD_LEN, Misread, Outcome, Owner, Permission, Provider, Scope, StoredDenyRule,
-    Undecided, User, Who, decide, first_lacking, formulas_asked, may_give, unusable_rules,
+    Account, By, Catalogue, ConditionBound, DenyRuleDamage, DenyRuleRecord, Format, FormulaOf,
+    Give, Gives, MAX_DENY_RULE_RECORD_LEN, Misread, Outcome, Owner, Permission, Provider, Scope,
+    StoredDenyRule, Undecided, User, Who, decide, first_lacking, formulas_asked, may_give,
+    room_for, unusable_rules,
 };
 use uuid::Uuid;
 
@@ -181,6 +182,57 @@ fn a_rule_with_a_damaged_condition_is_not_read() {
     assert_eq!(read.record(), &blank);
     blank.condition.as_mut().unwrap().title = "a\nb".to_owned();
     assert_eq!(blank.encode(), Err(DenyRuleDamage::Condition));
+}
+
+/// A condition that names so many tag values that it, or the rule with it, is over the bound is said to
+/// be what is too long.
+#[test]
+fn too_many_tag_values_are_said_to_be_the_condition_s() {
+    let decoded = StoredDenyRule::decode("no-prod-deletes", KNOWN_WITH_CONDITION.as_bytes());
+    let mut record = decoded.rule.unwrap().record().clone();
+    let known = record.condition.clone().unwrap();
+    let with_values = |n: usize| {
+        let mut condition = known.clone();
+        let tag = condition.formula.tags[0].clone();
+        let value = |i: usize| {
+            let mut value = tag.values[0].clone();
+            value.name = name(&format!("v{i}"));
+            value.uid = Uuid::from_u128(1000 + i as u128);
+            value
+        };
+        let ns: Vec<_> = (0..n).collect();
+        let tags = ns.chunks(16).enumerate().map(|(k, of_key)| {
+            let mut tag = tag.clone();
+            tag.key = name(&format!("k{k}"));
+            tag.key_uid = Uuid::from_u128(1 + k as u128);
+            tag.values = of_key.iter().map(|i| value(*i)).collect();
+            tag
+        });
+        condition.formula.tags = tags.collect();
+        condition
+    };
+    record.condition = Some(with_values(100));
+    assert!(record.encode().is_ok());
+    let first = (100..256).find(|n| {
+        record.condition = Some(with_values(*n));
+        record.encode().is_err()
+    });
+    let first = first.unwrap();
+    // The rule is over the bound before its condition alone is.
+    assert_eq!(room_for(&[], &with_values(first)), Ok(()));
+    assert_eq!(room_for(&[], &with_values(255)), Err(ConditionBound::Unfit));
+    for n in [first, 255] {
+        record.condition = Some(with_values(n));
+        assert_eq!(record.encode(), Err(DenyRuleDamage::Condition), "{n}");
+    }
+    let said = [
+        DenyRuleDamage::Condition.to_string(),
+        ConditionBound::Unfit.to_string(),
+    ];
+    for said in said {
+        assert!(said.contains("names too many tag values"), "{said}");
+        assert!(said.contains("more than 8192 bytes"), "{said}");
+    }
 }
 
 /// The longest rule that can be asked for is stored, whoever makes it, and read again.
