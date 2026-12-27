@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the signed `torngat-platform` system extension: torngatd plus its systemd units and its
-# AppArmor profiles, the formula program (formulas/, #561) and the pages of the web interface (web/, #558). Needs systemd-repart, readelf (binutils)
-# and apparmor_parser (Debian's apparmor package).
+# AppArmor profiles, the formula program (formulas/, #561) and the pages of the web interface (web/,
+# #558). Needs systemd-repart, readelf (binutils) and apparmor_parser (Debian's apparmor package).
 #
 #   sysext/build.sh --torngatd PATH --formulas PATH [--pages TAR] --version V --key KEY --cert CERT [--out DIR]
 #
