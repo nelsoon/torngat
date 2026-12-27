@@ -503,7 +503,7 @@ async fn serve_on(listener: tokio::net::TcpListener, table: &Path, limit: Durati
     let open = Open::default();
     let path = Arc::new(table.to_owned());
     loop {
-        let (mut stream, peer) = match listener.accept().await {
+        let (mut connection, peer) = match listener.accept().await {
             Ok(a) => a,
             // Out of descriptors, a connection reset before it was taken: go on.
             Err(e) => {
@@ -529,7 +529,8 @@ async fn serve_on(listener: tokio::net::TcpListener, table: &Path, limit: Durati
                 async move { Ok::<_, std::convert::Infallible>(answer(&table, peer, &req)) }
             });
             let _ = tokio::time::timeout(limit, async {
-                let _ = hyper::server::conn::http1::Builder::new()
+                let stream = &mut connection;
+                let conn = hyper::server::conn::http1::Builder::new()
                     .timer(hyper_util::rt::TokioTimer::new())
                     .header_read_timeout(Duration::from_secs(5))
                     .max_buf_size(16 * 1024)
@@ -537,12 +538,12 @@ async fn serve_on(listener: tokio::net::TcpListener, table: &Path, limit: Durati
                     .keep_alive(false)
                     // A guest may close its side as soon as it has asked.
                     .half_close(true)
-                    .serve_connection(hyper_util::rt::TokioIo::new(&mut stream), service)
-                    .await;
-                taken(&mut stream).await;
+                    .serve_connection(hyper_util::rt::TokioIo::new(stream), service);
+                let _ = conn.await;
+                taken(&mut connection).await;
             })
             .await;
-            drop(stream);
+            drop(connection);
             drop((slot, counted));
         });
     }
