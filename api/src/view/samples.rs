@@ -23,6 +23,7 @@ use crate::constraints::{
     ComputeConstraints, Constraints, ConstraintsSpec, MaxInstance, NetworkConstraints,
     ProjectImages, StorageConstraints,
 };
+use crate::custom_limit::{CustomLimitView, LimitedKind, LimitedMethod};
 use crate::deny::{
     DenyPrincipal, DenyRule, DenyRuleMeta, DenyRuleSpec, DenyRuleState, DenyRuleStatus,
     PermissionSet,
@@ -331,6 +332,18 @@ pub const CONSTRAINTS_SHOWN: &[&str] = &[
     "spec.network.external_networks",
     "spec.storage.max_volume_gib",
     "unreadable",
+    "update_time",
+];
+
+/// The fields of a custom limit ([`custom_limit`]), all shown.
+pub const CUSTOM_LIMIT_SHOWN: &[&str] = &[
+    "create_time",
+    "etag",
+    "expression",
+    "kind",
+    "message",
+    "name",
+    "on[]",
     "update_time",
 ];
 
@@ -1148,6 +1161,20 @@ pub fn constraints() -> Constraints {
         etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),
         update_time: Some(time(1)),
         unreadable: true,
+    }
+}
+
+/// A custom limit with every field.
+pub fn custom_limit() -> CustomLimitView {
+    CustomLimitView {
+        name: name("prod-size"),
+        kind: LimitedKind::Instance,
+        on: [LimitedMethod::Create, LimitedMethod::Update].into(),
+        expression: "resource.spec.vcpus <= 8".to_owned(),
+        message: "At most 8 vCPUs.".to_owned(),
+        etag: serde_json::from_str(r#""opaque""#).unwrap_or_else(|e| unreachable!("{e}")),
+        create_time: time(1),
+        update_time: time(1),
     }
 }
 

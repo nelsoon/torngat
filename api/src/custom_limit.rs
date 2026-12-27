@@ -7,16 +7,22 @@
 //! Nothing here reads a formula as CEL: that is done in a program of its own. [`scan`] only bounds
 //! the text before any parser gets it.
 //!
-//! This module has the types and their bounds; no route takes one yet.
+//! They will be written at `/v1/orgs/{org}/constraints/custom`, and stored together, in one record
+//! ([`CustomLimitsRecord`]). Nothing asks them yet: no request is refused for one.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
 
-use crate::Name;
 use crate::constraints::Violation;
+use crate::iam::present;
+use crate::{Etag, Name};
 
+mod record;
 pub mod views;
+
+pub use record::{CustomLimitsRecord, LANGUAGE, MAX_RECORD_LEN, StoredCustomLimit, Unwritable};
 
 /// Longest formula, in bytes.
 pub const MAX_EXPRESSION_LEN: usize = 1024;
@@ -26,6 +32,10 @@ pub const MAX_MESSAGE_CHARS: usize = 256;
 pub const MAX_NESTING: usize = 24;
 /// Most operators, separators and opened brackets in a formula.
 pub const MAX_OPERATORS: usize = 128;
+/// Deepest and largest formula once parsed, as the formula program counts, which has the same bounds
+/// (`formulas/internal/formula/language.go`).
+pub const MAX_DEPTH: u32 = 32;
+pub const MAX_NODES: u32 = 256;
 /// Most custom limits of an organization on one kind: all of them are looked at for one request.
 pub const MAX_PER_KIND: usize = 8;
 /// Most custom limits of an organization.
@@ -56,7 +66,8 @@ pub enum LimitedMethod {
     Update,
 }
 
-/// A custom limit, as it is written. It is not changed: it is deleted and made again.
+/// A custom limit, as it is written. It is changed in one step ([`UpdateCustomLimitRequest`]), so
+/// that there is no moment without it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -68,6 +79,118 @@ pub struct CustomLimit {
     pub expression: String,
     /// What the person whose request is refused reads.
     pub message: String,
+}
+
+/// The body that makes a custom limit. Its name is in the address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CreateCustomLimitRequest {
+    pub kind: LimitedKind,
+    pub on: BTreeSet<LimitedMethod>,
+    /// The formula, in CEL. The request passes when it is true.
+    pub expression: String,
+    /// What the person whose request is refused reads.
+    pub message: String,
+}
+
+impl CreateCustomLimitRequest {
+    /// The limit it makes under `name`.
+    pub fn named(self, name: Name) -> CustomLimit {
+        CustomLimit {
+            name,
+            kind: self.kind,
+            on: self.on,
+            expression: self.expression,
+            message: self.message,
+        }
+    }
+}
+
+/// The body that changes a custom limit. What is left out stays as it is; `null` is refused. The
+/// limit is there all along: as it was until the change is made, and as it is from then on. Its
+/// `kind` does not change. The other fields may be sent as the limit has them: they change nothing,
+/// and refuse the change if they are not.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct UpdateCustomLimitRequest {
+    /// The whole new list.
+    #[cfg_attr(feature = "schema", schemars(with = "BTreeSet<LimitedMethod>"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub on: Option<BTreeSet<LimitedMethod>>,
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub expression: Option<String>,
+    #[cfg_attr(feature = "schema", schemars(with = "String"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub message: Option<String>,
+    /// Refuses the change when a custom limit of the organization changed since this etag was read.
+    #[cfg_attr(feature = "schema", schemars(with = "Etag"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub etag: Option<Etag>,
+}
+
+impl UpdateCustomLimitRequest {
+    /// As [`CustomLimit::validate`], of what is there.
+    pub fn validate(&self) -> Result<(), CustomLimitError> {
+        self.on.as_ref().map_or(Ok(()), check_on)?;
+        self.expression.as_deref().map_or(Ok(()), scan)?;
+        self.message.as_deref().map_or(Ok(()), check_message)
+    }
+
+    /// `limit` as it is after the change.
+    pub fn applied_to(&self, limit: &CustomLimit) -> CustomLimit {
+        let mut limit = limit.clone();
+        if let Some(on) = &self.on {
+            limit.on.clone_from(on);
+        }
+        if let Some(expression) = &self.expression {
+            limit.expression.clone_from(expression);
+        }
+        if let Some(message) = &self.message {
+            limit.message.clone_from(message);
+        }
+        limit
+    }
+}
+
+/// A custom limit, as it is answered. Who made or changed it is in the record alone: every member
+/// reads this answer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CustomLimitView {
+    pub name: Name,
+    pub kind: LimitedKind,
+    pub on: BTreeSet<LimitedMethod>,
+    /// The formula, in CEL. The request passes when it is true.
+    pub expression: String,
+    /// What the person whose request is refused reads.
+    pub message: String,
+    /// Of all the custom limits of the organization together: a change of another one makes it old.
+    pub etag: Etag,
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
+    #[serde(with = "time::serde::rfc3339")]
+    pub create_time: OffsetDateTime,
+    #[cfg_attr(feature = "schema", schemars(with = "crate::schema::Time"))]
+    #[serde(with = "time::serde::rfc3339")]
+    pub update_time: OffsetDateTime,
 }
 
 /// What is wrong with a custom limit. No message repeats a text.
@@ -113,18 +236,9 @@ pub enum CustomLimitError {
 impl CustomLimit {
     /// All that can be said of it without reading its formula as CEL.
     pub fn validate(&self) -> Result<(), CustomLimitError> {
-        if self.on.is_empty() {
-            return Err(CustomLimitError::On);
-        }
+        check_on(&self.on)?;
         scan(&self.expression)?;
-        let message = &self.message;
-        if message.trim().is_empty()
-            || message.chars().count() > MAX_MESSAGE_CHARS
-            || message.chars().any(crate::is_hidden)
-        {
-            return Err(CustomLimitError::Message);
-        }
-        Ok(())
+        check_message(&self.message)
     }
 
     /// The refusal of a request for which the formula is false.
@@ -137,6 +251,21 @@ impl CustomLimit {
             set_on: format!("orgs/{org}"),
         }
     }
+}
+
+fn check_on(on: &BTreeSet<LimitedMethod>) -> Result<(), CustomLimitError> {
+    if on.is_empty() {
+        return Err(CustomLimitError::On);
+    }
+    Ok(())
+}
+
+fn check_message(message: &str) -> Result<(), CustomLimitError> {
+    let fits = !message.trim().is_empty() && message.chars().count() <= MAX_MESSAGE_CHARS;
+    if !fits || message.chars().any(crate::is_hidden) {
+        return Err(CustomLimitError::Message);
+    }
+    Ok(())
 }
 
 /// The name of a custom limit in a refusal, which no fixed limit can have.
@@ -392,6 +521,67 @@ mod tests {
             ..limit("a", LimitedKind::Volume)
         };
         assert_eq!(never.validate(), Err(CustomLimitError::On));
+    }
+
+    /// What makes a limit is the whole of it but its name, which the request's address has; what
+    /// changes one says only what changes, and never its kind.
+    #[test]
+    fn the_requests_for_a_custom_limit_known_answer() {
+        let prod = limit("prod-size", LimitedKind::Instance);
+        let mut body = serde_json::to_value(&prod).unwrap();
+        body.as_object_mut().unwrap().remove("name");
+        let make = |v| serde_json::from_value::<CreateCustomLimitRequest>(v);
+        assert_eq!(make(body.clone()).unwrap().named(prod.name.clone()), prod);
+        body["name"] = json!("other");
+        assert!(make(body).is_err());
+
+        let change = |v| serde_json::from_value::<UpdateCustomLimitRequest>(v);
+        let nothing = change(json!({})).unwrap();
+        assert_eq!(
+            (nothing.validate(), nothing.applied_to(&prod)),
+            (Ok(()), prod.clone())
+        );
+        let every = json!({"on": ["update"], "expression": "false", "message": "No.", "etag": "a"});
+        let every = change(every).unwrap();
+        assert_eq!(every.validate(), Ok(()));
+        let changed = CustomLimit {
+            on: BTreeSet::from([LimitedMethod::Update]),
+            expression: "false".into(),
+            message: "No.".into(),
+            ..prod.clone()
+        };
+        assert_eq!(every.applied_to(&prod), changed);
+        for (field, bad, refused) in [
+            ("on", json!([]), CustomLimitError::On),
+            (
+                "expression",
+                json!("("),
+                CustomLimitError::ExpressionBrackets,
+            ),
+            ("message", json!(" "), CustomLimitError::Message),
+        ] {
+            let asked = change(json!({ field: bad })).unwrap();
+            assert_eq!(asked.validate(), Err(refused));
+            assert_eq!(asked.applied_to(&prod).validate(), Err(refused));
+            assert!(change(json!({ field: null })).is_err(), "{field}");
+        }
+        for field in ["kind", "name", "language"] {
+            assert!(change(json!({ field: "instance" })).is_err(), "{field}");
+        }
+    }
+
+    /// The program that runs the formulas has the bounds in its own words.
+    #[test]
+    fn the_formula_program_has_the_same_bounds() {
+        let language = include_str!("../../formulas/internal/formula/language.go");
+        for (name, bound) in [
+            ("MaxBytes", MAX_EXPRESSION_LEN),
+            ("MaxDepth", MAX_DEPTH as usize),
+            ("MaxNodes", MAX_NODES as usize),
+        ] {
+            let line = format!("\t{name} = {bound}");
+            assert!(language.lines().any(|l| l == line), "{line}");
+        }
     }
 
     #[test]
