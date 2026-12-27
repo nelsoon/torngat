@@ -1312,6 +1312,12 @@ instance's link cleared (one transaction).
   challenge as a sealed text that comes back with the answer, so the server keeps nothing for it; an
   enrolment is two steps, and counts after one sign-in with the new passkey. `Passkey` is what is stored, in
   a form of our own. The library that does the check (`webauthn-rs`) is named in `src/passkey.rs` alone.
+  An account is two records (`src/account.rs`): the newest code that lets somebody enrol, which the
+  operators' side writes, and the account with its passkeys, which the customers' API writes and which is
+  open only while it has answered that code. The one there will be first is an organization's emergency
+  account: `crates/iam/src/emergency.rs` says where both are stored (`iam/emergency/orgs/<org>` and
+  `iam/orgs/<org>/local/emergency/...`), and `decide` gives a `Person` with the mark `emergency` what
+  `admin` has in its organization.
 - An organization's identity providers (`api/src/identity.rs`, `crates/apiserver/src/identity_providers.rs`):
   recorded, changed and deleted at `/v1/orgs/{org}/identityProviders`. In the
   keyspace `iam`:
@@ -2494,6 +2500,7 @@ the planned seam are the step 2 spec's; the scan shows where the code differs fr
 | `holds/orgs/` (the operator's freezes, #552) | read, write | read, write | read | read |
 | `holds/ended/`, `platform/holdnotes/` (freezes lifted, the operator's notes) | read, write | read, write | no | no |
 | `iam/orgs/`, `iam/gone/orgs/` | read, write | read, write (#557) | no | no |
+| `iam/emergency/orgs/` (the codes of emergency accounts, #557; the customers' API is to read it, never to write it) | read, write | no, nothing uses it yet | no | no |
 | `iam/platform/`, `iam/gone/platform/` | read, write | read, for the gate's decisions (#556); write of its `providers`, `providerchange` and `state`, for the platform's identity providers (#557) | no | no |
 | `platform/providernetworks/` | read, write | read, write | read | read (since S2-4n an address is given in the network's allocation record, under `network/`; the network's key is only in the transaction's condition) |
 | `platform/volumetypes/` | read, write | read, write | read | read (the scan also counts it written) |

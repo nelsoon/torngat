@@ -32,10 +32,10 @@ impl Passkey {
     }
 }
 
-fn version<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
+pub(crate) fn version<'de, D: Deserializer<'de>>(d: D) -> Result<u32, D::Error> {
     match u32::deserialize(d)? {
         VERSION => Ok(VERSION),
-        _ => Err(D::Error::custom("a passkey of an unknown version")),
+        _ => Err(D::Error::custom("of an unknown version")),
     }
 }
 

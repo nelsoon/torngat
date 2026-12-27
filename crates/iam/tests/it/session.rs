@@ -78,6 +78,7 @@ fn ann(groups: Groups) -> Person {
         groups,
         groups_are_names: true,
         until: at(3600),
+        emergency: false,
     }
 }
 

@@ -127,8 +127,10 @@ fn an_enrolment_code_known_answer() {
     let code = EnrolmentCode::parse(&format!(" {text}\n")).unwrap();
     assert_eq!((code.id(), &*code.encode()), ("0011223344556677", &text));
     let hash = "630dcd2966c4336691125448bbb25b4ff412a49c732db2c8abc1b8581bd710dd";
-    assert_eq!(code.hash(), hash);
-    assert!(code.matches(hash));
+    assert_eq!(*code.answer(), hash);
+    let lock = "b477624674bd0de2085b798e85e717ae36be0bb82de4e6c1adc480655701cf76";
+    assert_eq!(code.lock(), lock);
+    assert!(code.matches(lock) && !code.matches(hash));
 }
 
 #[test]
@@ -136,8 +138,8 @@ fn only_a_whole_enrolment_code_is_one() {
     let (code, other) = (EnrolmentCode::generate(), EnrolmentCode::generate());
     let (code, other) = (code.unwrap(), other.unwrap());
     let text = code.encode();
-    assert!(EnrolmentCode::parse(&text).unwrap().matches(&code.hash()));
-    assert!(!other.matches(&code.hash()) && other.id() != code.id());
+    assert!(EnrolmentCode::parse(&text).unwrap().matches(&code.lock()));
+    assert!(!other.matches(&code.lock()) && other.id() != code.id());
     for bad in [
         "",
         &text[1..],

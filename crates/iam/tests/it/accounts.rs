@@ -83,6 +83,7 @@ fn ann() -> Who {
         provider_uid: uid(CORP),
         id: "ann".to_owned(),
         groups: Groups::NotStated,
+        emergency: false,
     })
 }
 
@@ -194,6 +195,7 @@ fn an_account_holds_nothing_where_its_organization_is_not_there() {
         provider_uid: uid(CORP),
         id: "ann".to_owned(),
         groups: Groups::NotStated,
+        emergency: false,
     });
     let mut w = world();
     w.grant(100, &dev, "viewer", to(&app));
@@ -535,6 +537,7 @@ fn a_freeze_holds_for_every_caller() {
             provider_uid: uid(CORP),
             id: id.to_owned(),
             groups: Groups::Stated(Vec::new()),
+            emergency: false,
         })
     };
     // Of `umbrella`, with the identifier that `acme` has as its administrator.

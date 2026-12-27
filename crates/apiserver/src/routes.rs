@@ -3590,6 +3590,7 @@ GET /v1/orgs/{org}/catalog/networks/{network} tenancy.organizations.get
             provider_uid: own,
             id: "ann".to_owned(),
             groups: torngat_api::identity::Groups::NotStated,
+            emergency: false,
         });
         let catalogue = Catalogue::predefined();
         let mut may = Vec::new();

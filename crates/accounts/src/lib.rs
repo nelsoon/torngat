@@ -8,6 +8,8 @@
 //! - [`Passkeys`]: the challenges and the checks of a sign-in and of the two steps of an enrolment.
 //! - [`Passkey`]: what is stored of a passkey, in a form of our own.
 //! - [`EnrolmentCode`]: the one-time code that lets somebody enrol.
+//! - [`Account`] and [`CodeRecord`]: what is stored of an account by whoever serves the sign-ins, and by
+//!   whoever may let somebody enrol; [`Use`]: what was done with it.
 //!
 //! A stranger's bytes reach this code first. Every input is bounded before it is read, a refusal is
 //! one of a closed list with no field ([`Refused`]), and no `Debug` shows what somebody sent.
@@ -25,6 +27,7 @@ macro_rules! shows_nothing {
     )+};
 }
 
+mod account;
 mod answer;
 mod ceremony;
 mod code;
@@ -34,6 +37,10 @@ mod stored;
 #[cfg(test)]
 mod tests;
 
+pub use account::{
+    Account, CHANGES_KEPT, CodeKind, CodeRecord, Found, MAX_LABEL, MAX_PASSKEYS, MAX_RECORD_LEN,
+    SIGN_INS_KEPT, Use, What,
+};
 pub use answer::{EnrolmentAnswer, SignInAnswer};
 pub use ceremony::{Asked, Enrolling, Passkeys};
 pub use code::EnrolmentCode;
@@ -64,6 +71,10 @@ pub enum Refused {
     /// The passkey is not one of the account's, or it names another account.
     NotTheAccounts,
     Signature,
+    /// The account waits for a code to be used, or was never opened by one.
+    Blocked,
+    /// Not the newest code of the account, past its end, or used.
+    Code,
     /// The signature holds and the counter did not rise: the passkey may have been copied.
     CounterBack,
     /// The name or origin of the site cannot be used, or the system gave no random bytes.

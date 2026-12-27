@@ -14,6 +14,7 @@ fn a_person_s_own_sessions_are_not_among_the_others() {
         groups: torngat_api::identity::Groups::NotStated,
         groups_are_names: true,
         until: OffsetDateTime::UNIX_EPOCH,
+        emergency: false,
     };
     let org = Name::new("acme").unwrap();
     let record = Stamp {

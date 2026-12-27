@@ -261,6 +261,7 @@ impl Presented {
             groups: identity.groups().clone(),
             groups_are_names: by.groups_are_names,
             until: identity.until(),
+            emergency: false,
         };
         Ok(Checked {
             person,

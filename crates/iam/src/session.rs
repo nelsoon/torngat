@@ -301,6 +301,8 @@ impl StoredSession {
             groups: user.groups.clone(),
             groups_are_names: user.groups_are_names,
             until: self.0.expire_time,
+            // No session is the emergency account's yet (#557).
+            emergency: false,
         })
     }
 

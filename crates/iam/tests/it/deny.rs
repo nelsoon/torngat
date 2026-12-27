@@ -251,6 +251,7 @@ fn user(id: &str, groups: Groups) -> Who {
         provider_uid: uid(CORP),
         id: id.to_owned(),
         groups,
+        emergency: false,
     })
 }
 
@@ -529,6 +530,7 @@ fn rules_that_cannot_be_read_stop_the_organization_and_not_the_key() {
         provider_uid: uid(OPERATORS),
         id: "ann".to_owned(),
         groups: Groups::NotStated,
+        emergency: false,
     });
     let nodes = [org("acme"), folder("acme", "eng"), project("acme", "prod")];
     for (rules, why) in damaged() {

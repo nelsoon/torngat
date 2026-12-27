@@ -15,6 +15,7 @@ mod condition;
 mod custom;
 mod decide;
 mod deny;
+mod emergency;
 mod freeze;
 mod grant;
 mod permission;
@@ -52,6 +53,7 @@ pub use decide::{
 pub use deny::{
     DenyRule, DenyRuleDamage, DenyRuleRecord, MAX_DENY_RULE_RECORD_LEN, StoredDenyRule,
 };
+pub use emergency::{emergency_account_path, emergency_code_path, emergency_use_path};
 pub use freeze::UnderFreeze;
 pub use grant::{BindingRecord, StoredBinding};
 pub use permission::Permission;
@@ -503,6 +505,7 @@ mod tests {
             groups: Groups::Stated(vec!["secret-group".into()]),
             groups_are_names: false,
             until: time::OffsetDateTime::UNIX_EPOCH,
+            emergency: false,
         })
     }
 
