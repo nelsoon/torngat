@@ -609,6 +609,12 @@ const KEYLESS: &[(&str, &str, &str)] = &[
          as a code's use makes it, with the organization's state",
     ),
     (
+        "crates/apiserver/src/auth/exchange.rs",
+        "commit",
+        "its `At`'s: sessions of an organization or visits there (`torngat_iam`'s paths) and their count, on what \
+         its callers read with them",
+    ),
+    (
         "crates/apiserver/src/platform/emergency_codes.rs",
         "make",
         "`torngat_iam`'s paths of the emergency account and of its code, of the organization in the path",
@@ -4306,8 +4312,8 @@ const NAMES_AN_ORGANIZATION: &[(&str, &str, usize, &str)] = &[(
 /// calls the one that refuses something for it. A new one is one more thing in which that
 /// organization is not like any other: it is said in docs/SECURITY-NOTES.md (tenancy).
 const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
-    // It lets nobody in or out, and no organization says so of it.
-    ("api/src/outside.rs", "validate_between"),
+    // It lets nobody in or out, no organization says so of it, and nobody visits it or from it.
+    ("api/src/outside.rs", "two_customers"),
     ("api/src/tenancy.rs", "is_on_operators_side"),
     ("crates/apiserver/src/auth.rs", "asked_of"),
     ("crates/apiserver/src/auth.rs", "credential"),

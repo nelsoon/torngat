@@ -251,10 +251,12 @@ impl At<'_> {
         let below = below.iter().copied();
         let under = match self.visits {
             None => Prefix::new("iam", ["orgs", org, "sessions"].into_iter().chain(below)),
-            Some((home, _)) => {
-                let all = ["orgs", org, "visits", home.as_str(), "sessions"];
-                Prefix::new("iam", all.into_iter().chain(below))
-            }
+            Some((home, _)) => Prefix::new(
+                "iam",
+                ["orgs", org, "visits", home.as_str(), "sessions"]
+                    .into_iter()
+                    .chain(below),
+            ),
         };
         under.map_err(|e| ApiError::Internal(e.to_string()))
     }
