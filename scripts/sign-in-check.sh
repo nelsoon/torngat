@@ -105,16 +105,18 @@ until_done "the operators' API does not answer" "$torngat" org list
 # What the operator does (docs/admin/organizations.md, "Its emergency account").
 "$torngat" org create acme >/dev/null
 "$torngat" org emergency-code acme --out "$tmp/acme-code" >/dev/null
-# And its administrator (docs/admin/identity-providers.md, "For the web interface").
-"$torngat" provider create acme/corp --issuer https://idp.test --client-id torngat --web-client-id torngat-web \
-  --provider-ca "$tmp/provider/ca.pem" >/dev/null
 until_done "the API is not open to browsers" python3 -I -c "import socket; socket.create_connection(('$at', $browsers), 1)"
 until_done "the pages are not served" python3 -I -c "import socket; socket.create_connection(('$at', $pages), 1)"
 
-cd web
-env TRUSTED="$trusted" CODE_FILE="$tmp/acme-code" RESULTS="$tmp/results" \
-  WHERE="MAP signin.example.com:443 $at:$pages,MAP console.example.com:443 $at:$pages,MAP api.example.com:8446 $at:$browsers,MAP idp.test:443 $providers" \
-  corepack pnpm exec playwright test --config real/playwright.config.ts
+export TRUSTED=$trusted CODE_FILE=$tmp/acme-code RESULTS=$tmp/results
+export WHERE="MAP signin.example.com:443 $at:$pages,MAP console.example.com:443 $at:$pages,MAP api.example.com:8446 $at:$browsers,MAP idp.test:443 $providers"
+browse() { (cd web && corepack pnpm exec playwright test --config real/playwright.config.ts "$1"); }
+browse real/sign-in.spec.ts
+# And its administrator (docs/admin/identity-providers.md, "For the web interface"). After the account has its
+# passkey: a first code does nothing in an organization that has a provider.
+"$torngat" provider create acme/corp --issuer https://idp.test --client-id torngat --web-client-id torngat-web \
+  --provider-ca "$tmp/provider/ca.pem" >/dev/null
+browse real/sso.spec.ts
 # What the operator sees then.
 "$torngat" org emergency acme >"$tmp/account"
 grep -q '"state": "open"' "$tmp/account" || { cat "$tmp/account" >&2; echo "sign-in-check: the account does not open" >&2; exit 1; }

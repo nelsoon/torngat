@@ -120,7 +120,7 @@ export const strings = {
     beginAgain: 'Begin again',
     problem: (kind: Kind, org: string) => (companyProblems[kind] ?? problems[kind])(org),
     toRegister: (address: string) =>
-      `For the administrator: the return address registered at the identity provider is exactly ${address}, of a public client for a web page.`,
+      `For the administrator: at the identity provider, a public client for a web page needs exactly this return address: ${address}`,
   },
 
   application: {

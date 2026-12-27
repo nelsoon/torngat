@@ -228,7 +228,7 @@ test('what a provider says of itself has to fit', async ({ page, corp }) => {
     const title = JSON.stringify(described)
     await expect(trouble(page), title).toHaveText(/cannot be used from here/)
     // What its administrator has to set.
-    await expect(page.getByText(`is exactly ${RETURN},`)).toBeVisible()
+    await expect(page.getByText(`exactly this return address: ${RETURN}`)).toBeVisible()
   }
   expect(corp.query.size).toBe(0)
 })

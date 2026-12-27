@@ -157,11 +157,12 @@ test('one file keeps something, for its tab alone', async () => {
   }
 })
 
-test.each([
-  ['index.html', '/src/main.tsx'],
-  ['sign-in.html', '/src/sign-in/main.tsx'],
-  ['sso.html', '/src/sso/main.tsx'],
-])('the page %s loads one script, of src/', (page, script) => {
-  const scripts = readFileSync(page, 'utf8').match(/<script[^>]*>/g)
-  expect(scripts).toEqual([`<script type="module" src="${script}">`])
+test('the page loads one script, of src/', () => {
+  const scripts = readFileSync('index.html', 'utf8').match(/<script[^>]*>/g)
+  expect(scripts).toEqual(['<script type="module" src="/src/main.tsx">'])
+})
+
+test.each(['sign-in', 'sso'])('the page %s.html loads one script, of src/', (page) => {
+  const scripts = readFileSync(`${page}.html`, 'utf8').match(/<script[^>]*>/g)
+  expect(scripts).toEqual([`<script type="module" src="/src/${page}/main.tsx">`])
 })
