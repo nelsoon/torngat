@@ -2660,6 +2660,20 @@ no socket to another program, no call outward, nothing of a person. A browser ta
   is over, says nothing about an image.
 - *What looks at it*: `image/test/web-unit.sh`, as root in CI (workflow `web-unit`); `image/test/hardening.sh` on a node.
 
+#### The web interface's pages
+
+`web/` (#558), two builds of one source, as each name has pages of its own and shares no file with the other.
+
+- *Sign-in* (`src/sign-in/`): the emergency account's sign-in, its first passkey with a code, one more with one that it has. One page,
+  whose steps are not in the address: `/#acme` fills in the organization, and nothing else is taken from there. It asks the API by
+  `emergency:*`, gets the session's cookie from it and goes to the application's page of that organization.
+- *Application* (`src/application/`): `/orgs/<org>`, who is signed in and until when, by `whoami` and `sessions/current`. The end is
+  counted from the seconds that were left, not from the computer's clock.
+- *Failures* (`src/shared/request.ts`, `problem.ts`, `src/strings.ts`): each by the answer's status and reason, with a sentence of the
+  page's own. Sent again by itself only with `Retry-After`, which says that nothing was done.
+- *Tests*: the built files as `torngatd web` serves them, an API that the test plays and holds to `api/openapi/customer.json`, and
+  Chromium's made-up security key. No release has the pages yet.
+
 #### The customers' program
 
 `torngatd tenant` (`crates/torngatd/src/tenant.rs`, #571), unit `torngat-controller-tenant.service`, user

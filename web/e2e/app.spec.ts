@@ -3,21 +3,38 @@ import { readdirSync, readFileSync } from 'node:fs'
 import AxeBuilder from '@axe-core/playwright'
 import { expect, test, type Page } from '@playwright/test'
 
-import { securityHeaders } from '../headers.js'
-
-// Written out, not taken from headers.js: a change there must be made here too.
-const expectedHeaders = {
-  'Content-Security-Policy':
-    "default-src 'none'; script-src 'self'; " +
-    "style-src 'self' 'sha256-38RhXrc7EdReTKsOm23ZPOCUgniTUUcjky8QOOrQx6o='; " +
-    "img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; " +
-    "base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; " +
-    "trusted-types 'none'",
+// Written out, not taken from sites.json: a change there must be made here too.
+const everywhere = {
+  'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
   'Cross-Origin-Opener-Policy': 'same-origin',
+  'Permissions-Policy': 'publickey-credentials-create=(), publickey-credentials-get=()',
   'Referrer-Policy': 'no-referrer',
+  'Strict-Transport-Security': 'max-age=31536000',
   'X-Content-Type-Options': 'nosniff',
   'X-Frame-Options': 'DENY',
 }
+const ofAPage = {
+  ...everywhere,
+  'Content-Security-Policy':
+    "default-src 'none'; script-src 'self'; " +
+    "style-src 'self' 'sha256-38RhXrc7EdReTKsOm23ZPOCUgniTUUcjky8QOOrQx6o='; " +
+    "img-src 'self' data:; font-src 'self'; connect-src http://api.localhost:4173; " +
+    "frame-ancestors 'none'; base-uri 'none'; form-action 'none'; " +
+    "require-trusted-types-for 'script'; trusted-types 'none'",
+}
+const ofTheSignIn = {
+  ...ofAPage,
+  'Permissions-Policy': 'publickey-credentials-create=(self), publickey-credentials-get=(self)',
+}
+/** What a server sends of itself. */
+const ofTheServer = [
+  'connection',
+  'content-length',
+  'content-type',
+  'date',
+  'keep-alive',
+  'transfer-encoding',
+]
 
 declare global {
   interface Window {
@@ -49,14 +66,18 @@ async function open(page: Page, baseURL: string) {
 }
 
 test('the build is served with exactly the expected security headers', async ({ request }) => {
-  // No header more either: one that opens the page to other origins would be one more.
-  expect(securityHeaders).toEqual(expectedHeaders)
-  for (const path of ['/', '/missing.js']) {
-    const sent = (await request.get(path)).headers()
-    for (const [name, value] of Object.entries(expectedHeaders)) {
-      expect(sent[name.toLowerCase()], `${name} of ${path}`).toBe(value)
-    }
+  const check = async (host: string, path: string, expected: object) => {
+    const sent = (await request.get(path, { headers: { host } })).headers()
+    const wanted = Object.entries(expected).map(([name, value]) => [name.toLowerCase(), value])
+    // No header more either: one that opens the page to other origins would be one more.
+    for (const name of ofTheServer) delete sent[name]
+    expect(sent, `${host}${path}`).toEqual(Object.fromEntries(wanted))
   }
+  for (const path of ['/', '/missing.js']) {
+    await check('signin.localhost', path, path === '/' ? ofTheSignIn : everywhere)
+    await check('console.localhost', path, path === '/' ? ofAPage : everywhere)
+  }
+  await check('console.localhost', '/orgs/acme', ofAPage)
 })
 
 test('the build works under the Content-Security-Policy', async ({ page, baseURL }) => {
@@ -126,14 +147,16 @@ for (const colorScheme of ['light', 'dark'] as const) {
 }
 
 test('the built files hold no inline script or style and name no other origin', () => {
-  const html = readFileSync('dist/index.html', 'utf8')
-  expect(html).not.toMatch(/<style|\sstyle=|\son[a-z]+=|<script(?![^>]*\ssrc=)/i)
-  const css = readdirSync('dist/assets')
-    .filter((name) => name.endsWith('.css'))
-    .map((name) => readFileSync(`dist/assets/${name}`, 'utf8'))
-  expect(css.length).toBeGreaterThan(0)
-  for (const file of [html, ...css]) {
-    // Comments aside (Tailwind's licence line has its address).
-    expect(file.replace(/\/\*[\s\S]*?\*\//g, '')).not.toMatch(/(https?:)?\/\/[\w-]+\./)
+  for (const site of ['dist/sign-in', 'dist/application']) {
+    const html = readFileSync(`${site}/index.html`, 'utf8')
+    expect(html).not.toMatch(/<style|\sstyle=|\son[a-z]+=|<script(?![^>]*\ssrc=)/i)
+    const css = readdirSync(`${site}/assets`)
+      .filter((name) => name.endsWith('.css'))
+      .map((name) => readFileSync(`${site}/assets/${name}`, 'utf8'))
+    expect(css.length).toBeGreaterThan(0)
+    for (const file of [html, ...css]) {
+      // Comments aside (Tailwind's licence line has its address).
+      expect(file.replace(/\/\*[\s\S]*?\*\//g, '')).not.toMatch(/(https?:)?\/\/[\w-]+\./)
+    }
   }
 })
