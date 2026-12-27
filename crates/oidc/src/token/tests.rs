@@ -100,3 +100,52 @@ fn wycheproof_s_signatures_hold_or_are_refused_as_it_says() {
     }
     assert_eq!((good, bad), (5, 190));
 }
+
+/// The JOSE examples of RFC 9964, appendix A.1. Their payload is a sentence and no claims.
+#[test]
+fn the_examples_of_rfc_9964_hold_and_no_changed_one_does() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+    let changed = |encoded: &str, at: usize| {
+        let mut bytes = base64url(encoded).unwrap();
+        bytes[at] ^= 1;
+        URL_SAFE_NO_PAD.encode(bytes)
+    };
+    for example in [
+        include_str!("../../tests/vectors-add-only/rfc9964-ml-dsa-44.json"),
+        include_str!("../../tests/vectors-add-only/rfc9964-ml-dsa-65.json"),
+        include_str!("../../tests/vectors-add-only/rfc9964-ml-dsa-87.json"),
+    ] {
+        let example: Value = serde_json::from_str(example).unwrap();
+        let token = example["jws"].as_str().unwrap();
+        // The example's JWK is a private key (a published one, of a seed of zeros), and a key set
+        // that lists a private key has it used by nobody. A provider publishes it without `priv`.
+        let private = &example["jwk"];
+        let name = private["alg"].as_str().unwrap();
+        assert!(!holds(private, token), "{name}");
+        let mut public = private.clone();
+        public.as_object_mut().unwrap().remove("priv").unwrap();
+        assert!(holds(&public, token), "{name}");
+
+        let mut unnamed = public.clone();
+        unnamed.as_object_mut().unwrap().remove("alg").unwrap();
+        assert!(!holds(&unnamed, token), "{name}");
+        let mut other_key = public.clone();
+        other_key["pub"] = changed(public["pub"].as_str().unwrap(), 0).into();
+        assert!(!holds(&other_key, token), "{name}");
+
+        let parts: Vec<_> = token.split('.').collect();
+        let [header, _, signature] = [0, 1, 2].map(|part| base64url(parts[part]).unwrap().len());
+        // One bit of the header (the last character of its `kid`, so that it stays a header of this
+        // algorithm), of the payload, and of both ends of the signature.
+        for (part, at) in [(0, header - 3), (1, 0), (2, 0), (2, signature - 1)] {
+            let bad = changed(parts[part], at);
+            let mut bad_parts = parts.clone();
+            bad_parts[part] = &bad;
+            let bad = bad_parts.join(".");
+            assert!(Compact::parse(bad.as_bytes()).is_ok(), "{name}: {part}");
+            assert!(!holds(&public, &bad), "{name}: {part}, {at}");
+        }
+    }
+}
