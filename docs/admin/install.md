@@ -77,8 +77,8 @@ Put them on a management network.
 On the controller, `torngatd` serves the API with TLS only, in two parts. There is no plain HTTP. What is in an
 organization (`/v1/orgs/...`: projects, instances, volumes, networks, images) is the **customers' API**. What runs the
 platform (`/v1/platform/...`: nodes, members, settings, administrator keys, join tokens, pools, volume types, organizations,
-backups) is the **operators' API**. Each has its own two listeners and answers `404` to the paths of the other; both take
-`/v1/version`.
+backups) is the **operators' API**. Each has its own two listeners, and the customers' API a third [for browsers](#browsers)
+if you want a web interface. Each answers `404` to the paths of the other; both take `/v1/version`.
 
 | | Customers' API | Operators' API |
 |---|---|---|

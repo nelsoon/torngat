@@ -49,7 +49,7 @@ impl Origin {
     }
 
     /// Its name, without the port.
-    pub fn host(&self) -> &str {
+    pub fn host_name(&self) -> &str {
         let at = self.as_str().strip_prefix("https://").unwrap_or_default();
         at.split(':').next().unwrap_or_default()
     }
@@ -109,13 +109,13 @@ pub struct WebInterface {
 impl WebInterface {
     pub fn new(application: Origin, login: Origin) -> Result<Self, &'static str> {
         // Nor another port of it: a browser does not keep the cookies of two ports apart.
-        if application.host() == login.host() {
+        if application.host_name() == login.host_name() {
             return Err(
                 "the pages of the sign-in are on a name of their own, not on the application's",
             );
         }
         let bad = "the pages of the sign-in need a domain name, not an address, for passkeys";
-        let passkeys = Passkeys::new(login.host(), login.as_str()).map_err(|_| bad)?;
+        let passkeys = Passkeys::new(login.host_name(), login.as_str()).map_err(|_| bad)?;
         let passkeys = Arc::new(passkeys);
         Ok(Self {
             application,

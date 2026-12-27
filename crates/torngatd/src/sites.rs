@@ -92,7 +92,7 @@ impl Names {
         let (Some(sign_in), Some(application), Some(api)) = (sign_in, application, api) else {
             return Err("SIGN_IN=, APPLICATION= and API= are needed, all three".into());
         };
-        let [a, b, c] = [&sign_in, &application, &api].map(Origin::host);
+        let [a, b, c] = [&sign_in, &application, &api].map(Origin::host_name);
         if a == b || b == c || a == c {
             return Err("three different names are needed: a port does not make one".into());
         }
@@ -124,7 +124,7 @@ type Pair = (Vec<u8>, Zeroizing<Vec<u8>>);
 impl Certificate {
     /// The one that the customers' program shows to browsers.
     pub(crate) fn of_the_api(dir: &Path, names: &Names) -> Self {
-        let named = |all: &[&Origin]| all.iter().map(|o| o.host().to_owned()).collect();
+        let named = |all: &[&Origin]| all.iter().map(|o| o.host_name().to_owned()).collect();
         Self {
             dir: dir.join("tls/api"),
             of: named(&[&names.api]),

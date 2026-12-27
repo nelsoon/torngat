@@ -11,7 +11,7 @@ fn names() -> Names {
 #[test]
 fn the_names_are_three_origins_with_three_names() {
     let n = Names::parse(&format!("# ours\n\n{NAMES}")).unwrap();
-    let hosts = [&n.sign_in, &n.application, &n.api].map(Origin::host);
+    let hosts = [&n.sign_in, &n.application, &n.api].map(Origin::host_name);
     assert_eq!(
         hosts,
         [
