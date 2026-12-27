@@ -88,8 +88,12 @@ pub enum RoleBindingError {
         "principal.id must be 1 to {MAX_PRINCIPAL_ID_LEN} bytes without control or hidden characters"
     )]
     PrincipalId,
-    #[error("principal.provider_uid, principal.account_uid and role_uid are set by the server")]
+    #[error(
+        "principal.provider_uid, principal.organization_uid, principal.account_uid and role_uid are set by the server"
+    )]
     ServerSet,
+    #[error("principal.organization: people of another organization cannot be given a role yet")]
+    Outside,
     #[error("role_owner is \"organization\" or \"platform\", or left out for a predefined role")]
     RoleOwner,
     #[error("a role with a role_owner is named as other objects are, without a \".\"")]
@@ -311,6 +315,26 @@ pub enum Principal {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Identity {
+    /// The organization they belong to, whose provider it is, when that is another than the one of the
+    /// role or the rule. Left out: its own. Refused in a request: not supported yet.
+    ///
+    /// Never the organization itself: such a record is not read.
+    #[cfg_attr(feature = "schema", schemars(with = "Name"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub organization: Option<Name>,
+    /// Set by the server, and refused in a request: that organization's uid. There exactly when
+    /// `organization` is.
+    #[cfg_attr(feature = "schema", schemars(with = "Uuid"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub organization_uid: Option<Uuid>,
     /// The provider's name when the role was granted. Shown, and never used to decide.
     pub provider: Name,
     /// Set by the server, and refused in a request: the provider's uid. A provider deleted and made
@@ -325,6 +349,18 @@ pub struct Identity {
     /// The user's or the group's identifier, exactly as the provider gives it: compared byte for
     /// byte. Never an e-mail address or a display name for a user.
     pub id: String,
+}
+
+impl Identity {
+    /// Whether what it says of another organization can be so in `own`, which is absent on the
+    /// platform: nothing, or its name and its uid, of another one than `own`.
+    pub fn is_proper_in(&self, own: Option<&Name>) -> bool {
+        match (&self.organization, self.organization_uid) {
+            (None, None) => true,
+            (Some(other), Some(uid)) => own.is_some_and(|own| own != other) && !uid.is_nil(),
+            _ => false,
+        }
+    }
 }
 
 /// A service account, as a role binding names it.
@@ -508,14 +544,19 @@ impl CreateRoleBindingRequest {
             Some(owner) => owner.check_on(role, on)?,
         }
         role.check_to(*role_owner, principal)?;
-        let (principal_uid, id) = match principal {
-            Principal::User(who) | Principal::Group(who) => (who.provider_uid, Some(&who.id)),
+        let (principal_uid, who) = match principal {
+            Principal::User(who) | Principal::Group(who) => {
+                (who.provider_uid.or(who.organization_uid), Some(who))
+            }
             Principal::ServiceAccount(account) => (account.account_uid, None),
         };
         if role_uid.is_some() || principal_uid.is_some() {
             return Err(RoleBindingError::ServerSet);
         }
-        if id.is_some_and(|id| !valid_principal_id(id)) {
+        if who.is_some_and(|who| who.organization.is_some()) {
+            return Err(RoleBindingError::Outside);
+        }
+        if who.is_some_and(|who| !valid_principal_id(&who.id)) {
             return Err(RoleBindingError::PrincipalId);
         }
         Ok((condition.as_ref()).map_or(Ok(()), NewCondition::validate)?)
@@ -600,6 +641,9 @@ pub enum NotApplied {
     /// The identity provider was deleted.
     ProviderGone,
     ProviderDisabled,
+    /// It is for people of another organization, and the two do not agree that they come here. Not
+    /// told apart from an organization that was deleted.
+    OutsideNotAllowed,
     /// Any word this version does not know, one of a later release: in an answer alone.
     #[serde(other)]
     #[cfg_attr(feature = "schema", schemars(skip))]
@@ -1161,6 +1205,68 @@ mod tests {
             r.validate(NodeKind::Project),
             Err(RoleBindingError::ServerSet)
         );
+    }
+
+    /// Until people of another organization can come, no request names one; and a client never says
+    /// that organization's uid.
+    #[test]
+    fn a_request_that_names_another_organization_is_refused() {
+        for kind in ["user", "group"] {
+            let ask = |more: serde_json::Value| {
+                let mut who = json!({"kind": kind, "provider": "corp", "id": "u"});
+                let fields = who.as_object_mut().unwrap();
+                fields.extend(more.as_object().unwrap().clone());
+                let body = json!({"spec": {"role": "viewer", "principal": who}});
+                let read = serde_json::from_value::<CreateRoleBindingRequest>(body);
+                read.map(|r| r.validate(NodeKind::Project))
+            };
+            let named = json!({"organization": "partner"});
+            assert_eq!(ask(json!({})).unwrap(), Ok(()));
+            assert_eq!(ask(named).unwrap(), Err(RoleBindingError::Outside));
+            for with_uid in [
+                json!({"organization_uid": UID}),
+                json!({"organization": "partner", "organization_uid": UID}),
+            ] {
+                assert_eq!(ask(with_uid).unwrap(), Err(RoleBindingError::ServerSet));
+            }
+            // Read as left out, it would be this organization's own user.
+            assert!(ask(json!({"organization": null})).is_err());
+            assert!(ask(json!({"organization": "Not a name"})).is_err());
+        }
+    }
+
+    /// A person of another organization, as stored and answered: only ever added to. Their
+    /// organization is named with its uid, and is never the one the role is in.
+    #[test]
+    fn a_principal_of_another_organization_known_answer() {
+        for kind in ["user", "group"] {
+            let known = format!(
+                r#"{{"kind":"{kind}","organization":"partner","organization_uid":"{UID}","provider":"corp","provider_uid":"{UID}","id":"u"}}"#
+            );
+            let read: Principal = serde_json::from_str(&known).unwrap();
+            assert_eq!(serde_json::to_string(&read).unwrap(), known);
+            let (Principal::User(who) | Principal::Group(who)) = read else {
+                unreachable!()
+            };
+            let name = |s: &str| Name::new(s).unwrap();
+            assert!(who.is_proper_in(Some(&name("acme"))));
+            assert!(!who.is_proper_in(Some(&name("partner"))));
+            assert!(!who.is_proper_in(None));
+            for (organization, organization_uid) in [
+                (None, who.organization_uid),
+                (who.organization.clone(), None),
+                (who.organization.clone(), Some(Uuid::nil())),
+            ] {
+                let half = Identity {
+                    organization,
+                    organization_uid,
+                    ..who.clone()
+                };
+                assert!(!half.is_proper_in(Some(&name("acme"))), "{half:?}");
+            }
+        }
+        let reason = serde_json::to_value(NotApplied::OutsideNotAllowed).unwrap();
+        assert_eq!(reason, json!("outside_not_allowed"));
     }
 
     /// The binding as answered. A field of a later release does not keep a client from reading it,

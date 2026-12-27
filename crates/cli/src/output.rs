@@ -7,7 +7,7 @@ use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use torngat_api::condition::Condition;
 use torngat_api::deny::DenyPrincipal;
-use torngat_api::iam::{Node, Principal};
+use torngat_api::iam::{Identity, Node, Principal};
 
 /// A file as a message names it. One the user gave is named by the option it was given to, never
 /// by its path: what was given there could be key text pasted by mistake, which is never printed.
@@ -933,11 +933,17 @@ pub fn lifted_line(lifted: &Value, left: Option<&[Value]>) -> String {
     sanitize(line.as_bytes())
 }
 
-/// Who a role is given to, as `torngat access grant` takes it.
+/// Who a role is given to, as `torngat access grant` takes it, but for one of another organization,
+/// which it does not take yet.
 fn given_to(who: Principal) -> String {
+    // No provider's name has a `:`, so one of another organization is not taken for one's own.
+    let of = |who: Identity| match who.organization {
+        Some(org) => format!("{org}:{}/{}", who.provider, who.id),
+        None => format!("{}/{}", who.provider, who.id),
+    };
     match who {
-        Principal::User(who) => format!("user:{}/{}", who.provider, who.id),
-        Principal::Group(who) => format!("group:{}/{}", who.provider, who.id),
+        Principal::User(who) => format!("user:{}", of(who)),
+        Principal::Group(who) => format!("group:{}", of(who)),
         Principal::ServiceAccount(a) => a.owner.full_name(&a.account),
     }
 }
@@ -977,6 +983,7 @@ fn denied(who: DenyPrincipal) -> String {
         DenyPrincipal::User(who) => given_to(Principal::User(who)),
         DenyPrincipal::Group(who) => given_to(Principal::Group(who)),
         DenyPrincipal::ServiceAccount(a) => given_to(Principal::ServiceAccount(a)),
+        DenyPrincipal::Outside(other) => format!("outside:{}", other.organization),
     }
 }
 
@@ -1396,6 +1403,30 @@ mod tests {
             let t = render(cols, &[plain.clone(), unreadable.clone()]);
             assert!(!t.contains("CONDITION"), "{t}");
         }
+    }
+
+    /// Who is of another organization is never shown as the organization's own user of that name.
+    #[test]
+    fn a_person_of_another_organization_is_shown_with_it() {
+        let who = |kind: &str| {
+            json!({"kind": kind, "organization": "partner", "organization_uid": uuid::Uuid::max(),
+                "provider": "corp", "provider_uid": uuid::Uuid::max(), "id": "ann"})
+        };
+        let own = json!({"kind": "user", "provider": "corp", "id": "ann"});
+        for (who, shown) in [
+            (who("user"), "user:partner:corp/ann"),
+            (who("group"), "group:partner:corp/ann"),
+            (own, "user:corp/ann"),
+        ] {
+            let v = json!({"spec": {"role": "viewer", "principal": who}, "status": {}});
+            let line = render(&ROLE_BINDINGS, &[v]);
+            assert!(line.contains(&format!("  {shown}  ")), "{line}");
+            let of = |cell: String| assert_eq!(cell, shown);
+            of(denied(serde_json::from_value(who).unwrap()));
+        }
+        let outside = json!({"kind": "outside", "organization": "partner"});
+        let outside = denied(serde_json::from_value(outside).unwrap());
+        assert_eq!(outside, "outside:partner");
     }
 
     /// #167 PR 6: one line per role of `status.roles`, from the view the server built: the

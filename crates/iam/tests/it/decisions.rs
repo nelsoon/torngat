@@ -52,6 +52,7 @@ fn world() -> World {
             provider(Node::Platform {}, OPERATORS),
         ],
         rules: Vec::new(),
+        agreed: Vec::new(),
     }
 }
 
@@ -519,7 +520,7 @@ fn a_grant_that_gives_nothing_says_why() {
     let of = |change: fn(&mut torngat_iam::BindingRecord), providers: &[Provider]| {
         let mut b = on.bindings[0].clone();
         change(b.binding.as_mut().unwrap());
-        standing(&catalogue, on, providers, &b)
+        standing(&catalogue, on, providers, &[], &b)
     };
     let disabled = [Provider {
         uid: uid(CORP),
@@ -545,7 +546,7 @@ fn a_grant_that_gives_nothing_says_why() {
     w.providers[0].1.disabled = true;
     let facts = w.facts(&web);
     let on = facts.chain.last().unwrap();
-    let why = standing(&catalogue, on, &facts.providers, &on.bindings[0]);
+    let why = standing(&catalogue, on, &facts.providers, &[], &on.bindings[0]);
     assert_eq!(why, Some(NotApplied::ProviderDisabled));
     assert_eq!(damaged(&catalogue, &facts).count(), 0);
 }

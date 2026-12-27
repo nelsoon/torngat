@@ -117,6 +117,8 @@ pub(crate) fn parse_principal(s: &str) -> Result<Principal, &'static str> {
         return Err(FORM);
     }
     let who = Identity {
+        organization: None,
+        organization_uid: None,
         provider: Name::new(provider).map_err(|_| FORM)?,
         provider_uid: None,
         id: id.into(),

@@ -66,7 +66,7 @@ described! {
         TestCustomLimitRequest, SampleObject, Sample<S>, SampleProject, ExistingObject,
         TestCustomLimitResult, FormulaResult;
     crate::deny: DenyPrincipal, PermissionSet, NewDenyRuleSpec, CreateDenyRuleRequest,
-        DenyRuleMeta, DenyRuleSpec, DenyRuleState, DenyRuleStatus, DenyRule;
+        DenyRuleMeta, DenyRuleSpec, DenyRuleState, DenyRuleStatus, DenyRule, OutsideOrganization;
     crate::error: ErrorBody, ErrorInfo, Status, ErrorDetail;
     crate::freeze: FreezeLevel, FreezeDeletes, NewFreeze, ChangeFreeze, LiftFreeze, LiftFreezeOf,
         Freeze, FreezeChange, FreezeTerms, Lifted, FrozenInstances;
@@ -670,6 +670,7 @@ const OPEN: [(&str, &[&str]); 10] = [
             "misplaced_account",
             "account_gone",
             "provider_gone",
+            "outside_not_allowed",
         ],
     ),
     ("Origin", &["direct", "setup", "setup_code", "recovery"]),

@@ -315,6 +315,7 @@ mod tests {
         );
         let grant: BindingRecord = serde_json::from_str(&grant).unwrap();
         let facts = Facts {
+            outside: Vec::new(),
             chain: vec![NodeFacts {
                 node: grant.node.clone(),
                 parent: None,

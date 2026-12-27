@@ -257,7 +257,7 @@ impl Given {
     /// or an account whose record cannot be read. An account that is disabled keeps its roles.
     /// Nor is it said of one that was not asked for ([`Given::show`]).
     fn status(&self, stored: &StoredBinding) -> RoleBindingStatus {
-        let mut reason = standing(&self.catalogue, &self.on, &self.providers(), stored);
+        let mut reason = standing(&self.catalogue, &self.on, &self.providers(), &[], stored);
         let to = stored.binding.as_ref().map(|b| &b.principal);
         if let (None, Some(to @ Grantee::ServiceAccount(a))) = (reason, to) {
             match self.account(to) {
@@ -367,7 +367,7 @@ impl Given {
         let providers = self.providers();
         let same = self.on.bindings.iter().find(|b| {
             b.binding.as_ref().is_some_and(|b| b.gives_as(new))
-                && standing(&self.catalogue, &self.on, &providers, b).is_none()
+                && standing(&self.catalogue, &self.on, &providers, &[], b).is_none()
         });
         if let Some(same) = same {
             return Err(ApiError::AlreadyGiven {
@@ -520,7 +520,7 @@ impl Administrator {
         let catalogue = Catalogue::predefined();
         let same = on.bindings.iter().find(|b| {
             b.binding.as_ref().is_some_and(|b| b.gives_as(&record))
-                && standing(&catalogue, &on, &providers, b).is_none()
+                && standing(&catalogue, &on, &providers, &[], b).is_none()
         });
         if let Some(same) = same {
             return Ok(Self {

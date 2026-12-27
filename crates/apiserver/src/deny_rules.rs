@@ -293,6 +293,8 @@ async fn with_uids(
                 }
                 a.account_uid = accounts.get(&name).map(|(uid, _)| *uid);
             }
+            // No request names one yet (`CreateDenyRuleRequest::validate`).
+            DenyPrincipal::Outside(_) => return Err(DenyRuleError::Outside.into()),
             DenyPrincipal::All {} | DenyPrincipal::Users {} | DenyPrincipal::ServiceAccounts {} => {
             }
         }
@@ -362,9 +364,11 @@ pub(crate) async fn none_names(
     name: &Name,
     what: &str,
 ) -> Result<(), ApiError> {
-    // A provider's name is never another one's in the organization.
+    // A provider's name is never another one's in the organization, but can be one of another's.
     let of_it = |p: &DenyPrincipal| match p {
-        DenyPrincipal::User(who) | DenyPrincipal::Group(who) => who.provider == *name,
+        DenyPrincipal::User(who) | DenyPrincipal::Group(who) => {
+            who.organization.is_none() && who.provider == *name
+        }
         _ => false,
     };
     let names = format!("{what} has users or groups that deny rules name");

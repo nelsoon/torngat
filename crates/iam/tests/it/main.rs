@@ -6,6 +6,7 @@ mod custom;
 mod decisions;
 mod deny;
 mod grants;
+mod guests;
 mod model;
 mod roles;
 mod session;
