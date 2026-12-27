@@ -57,6 +57,7 @@ network.networks.create: editor, admin
 network.networks.get: viewer, editor, admin
 network.networks.update: editor, admin
 network.networks.delete: editor, admin
+ops.operations.list: viewer, editor, admin
 ops.operations.get: viewer, editor, admin
 tenancy.organizations.get: viewer, editor, admin, auditor
 tenancy.organizations.update: admin
@@ -120,6 +121,7 @@ platform.freezes.create: platform.admin
 platform.freezes.get: platform.viewer, platform.admin
 platform.freezes.update: platform.admin
 platform.freezes.lift: platform.admin
+platform.operations.get: platform.viewer, platform.admin
 platform.nodes.list: platform.viewer, platform.admin
 platform.nodes.get: platform.viewer, platform.admin
 platform.nodes.update: platform.admin

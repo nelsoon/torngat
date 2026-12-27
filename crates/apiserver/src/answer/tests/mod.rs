@@ -74,7 +74,7 @@ const NAMES: [(&str, &str); 18] = [
     ("{key}", "env"),
     ("{value}", "prod"),
     // `Operation::sample`'s.
-    ("{id}", "00000000-0000-0000-0000-000000000005"),
+    ("{operation}", "00000000-0000-0000-0000-000000000005"),
 ];
 
 /// The sample's, in the path of a service account.
@@ -551,7 +551,8 @@ impl Stored {
         );
         let count = AccountKeyCount { v: Format, keys: 1 };
         put_iam("accountkeycount", &[], json_of(&count));
-        let op = Operation::sample();
+        let mut op = Operation::sample();
+        op.project_uid = Some(self.project.metadata.uid);
         let id = op.id.to_string();
         put(
             "ops",
@@ -1141,7 +1142,11 @@ fn row(route: &Route) -> Option<Row> {
             row.all = Some(row.shown.iter().map(empty).collect());
             row
         }
-        (Verb::Get, "/v1/operations/{id}") => {
+        (
+            Verb::Get,
+            "/v1/orgs/{org}/projects/{project}/operations"
+            | "/v1/orgs/{org}/projects/{project}/operations/{operation}",
+        ) => {
             let mut row = operation(ask(live(), "", ""));
             row.all = Some(row.shown.clone());
             row
@@ -1411,7 +1416,8 @@ async fn no_tenant_route_shows_an_operator_field() {
         if let Some(last) = params.rfind(|p| !is_any(p)) {
             let mut elsewhere = names.clone();
             let nil = Uuid::nil().to_string();
-            elsewhere.insert(last, if last == "{id}" { &nil } else { "none" });
+            let is_id = last == "{operation}";
+            elsewhere.insert(last, if is_id { &nil } else { "none" });
             let nowhere = uri(route.path, &elsewhere) + method;
             is_refused(&what, 404, e.send(route, &nowhere, &ask, false).await);
         } else {

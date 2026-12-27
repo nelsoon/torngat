@@ -237,6 +237,7 @@ NumaNode
 ObjectMeta
 Operation
 OperationError
+OperationList
 Organization
 OrganizationAdministrator
 OrganizationList

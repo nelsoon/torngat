@@ -325,6 +325,7 @@ network.networks.create: changes
 network.networks.get: deniable
 network.networks.update: changes
 network.networks.delete: changes
+ops.operations.list: deniable
 ops.operations.get: deniable
 tenancy.organizations.get: deniable
 tenancy.organizations.update: changes

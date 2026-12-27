@@ -49,7 +49,7 @@ pub enum Group {
     /// Gets and lists of resources: current by default, later `local` or `min_revision` on
     /// request (8d); then any controller.
     Reads,
-    /// `GET /v1/operations/{id}`: as reads, current or behind the write's revision.
+    /// Gets and lists of operations: as reads, current or behind the write's revision.
     Operations,
     /// An instance's console and console output: the node's request stream, held by the
     /// controller the node is connected to (the leader).
@@ -158,9 +158,7 @@ pub fn sides_of(path: &str) -> &'static [Side] {
         &[Side::Tenant, Side::Platform]
     } else if path.starts_with("/v1/platform/") {
         &[Side::Platform]
-    } else if one_or_below("/v1/orgs/{org}") || path == "/v1/operations/{id}" {
-        // An operation is of a project, which its path does not say until R3-4b: each side finds
-        // those of its own organizations.
+    } else if one_or_below("/v1/orgs/{org}") {
         &[Side::Tenant, Side::Platform]
     } else {
         &[]
@@ -253,8 +251,6 @@ pub enum ScopeFrom {
     Folder,
     /// `{org}` and `{project}`.
     Project,
-    /// In the record of the operation `{id}`, not in the path ([`Scope::Operation`]).
-    Operation,
 }
 
 impl ScopeFrom {
@@ -271,7 +267,6 @@ impl ScopeFrom {
                 org: param("org")?,
                 project: param("project")?,
             },
-            Self::Operation => Scope::Operation { id: param("id")? },
         })
     }
 }
@@ -313,10 +308,6 @@ impl Access {
 
     const fn project(permission: Permission) -> Self {
         Self::needs(ScopeFrom::Project, permission)
-    }
-
-    const fn operation(permission: Permission) -> Self {
-        Self::needs(ScopeFrom::Operation, permission)
     }
 
     /// The same for one call alone: a custom method with `permission` of its own (`None`: the
@@ -449,7 +440,7 @@ impl Route {
     }
 
     /// Who may call it: an organization's and a project's routes take a person's session too, every
-    /// other the administrator's key only (an operation's and the predefined roles', whose paths
+    /// other the administrator's key only (the predefined roles', whose paths
     /// name no organization, and for now a folder's). The gate asks it of every person.
     pub fn credential(&self) -> Credential {
         self.access.credential()
@@ -884,9 +875,9 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     use crate::handlers::*;
     use crate::platform::{
         self, admin_keys, administrators, backup, emergency_codes, freezes as platform_freezes,
-        host_networks, identity_providers as operators, join_tokens, members, nodes, organizations,
-        placement, pools, provider_networks, registrations, removals, renewal_tokens, settings,
-        volume_types,
+        host_networks, identity_providers as operators, join_tokens, members, nodes, operations,
+        organizations, placement, pools, provider_networks, registrations, removals,
+        renewal_tokens, settings, volume_types,
     };
     use crate::{
         auth::emergency::{enrolment, providers},
@@ -897,7 +888,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     use Group::*;
     use Verb::*;
     use torngat_iam::Permission::*;
-    let (platform, project, operation) = (Access::platform, Access::project, Access::operation);
+    let (platform, project) = (Access::platform, Access::project);
     let organization = Access::organization;
     let signed_in = Access::SignedIn { scope: None };
     let signed_in_to_it = Access::SignedIn {
@@ -1035,10 +1026,24 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     .add(Get, "/v1/roles/{role}", Reads, signed_in, roles::get_role)
     .add(
         Get,
-        "/v1/operations/{id}",
+        "/v1/orgs/{org}/projects/{project}/operations",
         Operations,
-        operation(OpsOperationsGet),
+        project(OpsOperationsList),
+        list_operations,
+    )
+    .add(
+        Get,
+        "/v1/orgs/{org}/projects/{project}/operations/{operation}",
+        Operations,
+        project(OpsOperationsGet),
         get_operation,
+    )
+    .add(
+        Get,
+        "/v1/platform/operations/{operation}",
+        Operations,
+        platform(PlatformOperationsGet),
+        operations::get_platform_operation,
     )
     .add(
         Get,
@@ -2527,12 +2532,11 @@ mod tests {
             ScopeFrom::Organization => "/{org}",
             ScopeFrom::Folder => "/{folder}",
             ScopeFrom::Project => "/{project}",
-            ScopeFrom::Operation => "/{id}",
         };
         r.verb == Verb::Post && r.path.ends_with(object) && needs.methods.is_empty()
     }
 
-    /// The table has no `POST` on an organization, a folder, a project or an operation yet: what
+    /// The table has no `POST` on an organization, a folder or a project yet: what
     /// [`lacks_methods`] refuses, on routes made here.
     #[test]
     fn a_post_on_a_scope_s_own_object_lists_its_methods() {
@@ -2556,11 +2560,6 @@ mod tests {
         assert!(lacks(Verb::Post, "/v1/orgs/{org}", organization));
         assert!(lacks(Verb::Post, "/v1/orgs/{org}/folders/{folder}", folder));
         assert!(lacks(Verb::Post, PROJECT, project));
-        assert!(lacks(
-            Verb::Post,
-            "/v1/operations/{id}",
-            Access::operation(MOVE)
-        ));
         let listed = project.with_methods(&[(":move", MOVE)]);
         assert!(!lacks(Verb::Post, PROJECT, listed));
         // Another verb, and a create in one of the object's collections, have no custom method.
@@ -2569,14 +2568,13 @@ mod tests {
     }
 
     /// A person's token is taken on the routes of an organization and of a project: a folder's take
-    /// the administrator's key alone until they are there, and so does an operation's.
+    /// the administrator's key alone until they are there.
     #[test]
     fn the_credential_of_each_scope_known_answer() {
         for (scope, want) in [
             (ScopeFrom::Platform, Credential::Administrator),
             (ScopeFrom::Organization, Credential::TenantOrAdministrator),
             (ScopeFrom::Folder, Credential::Administrator),
-            (ScopeFrom::Operation, Credential::Administrator),
             (ScopeFrom::Project, Credential::TenantOrAdministrator),
         ] {
             let route = Route {
@@ -2670,16 +2668,14 @@ mod tests {
                 // bindings on it, its service accounts, what it says of other organizations, the catalog
                 // as it is read in it.
                 Scope::Organization { org: "a-org" }
-            } else if r.path == "/v1/orgs/{org}/projects/{project}"
-                || r.path.starts_with("/v1/orgs/{org}/projects/{project}/")
-            {
+            } else {
+                let below = r.path.strip_prefix("/v1/orgs/{org}/projects/{project}");
+                let in_it = below.is_some_and(|b| b.is_empty() || b.starts_with('/'));
+                assert!(in_it, "a scope of its own: {r:?}");
                 Scope::Project {
                     org: "a-org",
                     project: "a-project",
                 }
-            } else {
-                assert_eq!(r.path, "/v1/operations/{id}", "a scope of its own");
-                Scope::Operation { id: "a-id" }
             };
             assert_eq!(needs.of(&params), Some((needs.permission, want)), "{r:?}");
             // The permission's service agrees: `platform` for the platform's, and no other's.
@@ -2746,10 +2742,9 @@ mod tests {
         let side = |scope| -> &[Side] {
             match scope {
                 ScopeFrom::Platform => &[Side::Platform],
-                ScopeFrom::Organization
-                | ScopeFrom::Folder
-                | ScopeFrom::Project
-                | ScopeFrom::Operation => &[Side::Tenant, Side::Platform],
+                ScopeFrom::Organization | ScopeFrom::Folder | ScopeFrom::Project => {
+                    &[Side::Tenant, Side::Platform]
+                }
             }
         };
         for r in table().routes() {
@@ -2807,6 +2802,7 @@ mod tests {
             "/v1/orgs/{other}",
             "/v1/orgs/{org}s",
             "/v1/operations",
+            "/v1/operations/{id}",
             "/v1/operations/{id}/x",
             "/v1/version/x",
             "/v1/catalog/images",
@@ -2825,7 +2821,6 @@ mod tests {
     #[test]
     fn the_paths_of_each_side_known_answer() {
         const TENANT: &str = "\
-/v1/operations/{id}
 /v1/orgs/{org}
 /v1/orgs/{org}/catalog/images
 /v1/orgs/{org}/catalog/images/{image}
@@ -2853,6 +2848,8 @@ mod tests {
 /v1/orgs/{org}/projects/{project}/instances/{instance}/consoleOutput
 /v1/orgs/{org}/projects/{project}/networks
 /v1/orgs/{org}/projects/{project}/networks/{network}
+/v1/orgs/{org}/projects/{project}/operations
+/v1/orgs/{org}/projects/{project}/operations/{operation}
 /v1/orgs/{org}/projects/{project}/policy
 /v1/orgs/{org}/projects/{project}/roleBindings
 /v1/orgs/{org}/projects/{project}/roleBindings/{binding}
@@ -2922,6 +2919,7 @@ mod tests {
 /v1/platform/nodeRegistrations/{node}
 /v1/platform/nodes
 /v1/platform/nodes/{node}
+/v1/platform/operations/{operation}
 /v1/platform/organizations
 /v1/platform/organizations/{org}
 /v1/platform/placement/images
@@ -3549,7 +3547,7 @@ mod tests {
                 .collect();
             needs.of(&params).map(|(p, s)| (p, s.to_string()))
         };
-        use ScopeFrom::{Folder, Operation, Organization, Project};
+        use ScopeFrom::{Folder, Organization, Project};
         for (scope, last, permission, want) in [
             (Organization, ("org", "acme"), GET, "orgs/acme"),
             (Organization, ("org", "acme:move"), MOVE, "orgs/acme"),
@@ -3578,7 +3576,6 @@ mod tests {
                 MOVE,
                 "orgs/acme/projects/web:move",
             ),
-            (Operation, ("id", "7:move"), MOVE, "operations/7"),
         ] {
             let path = [("org", "acme"), last];
             let path = if last.0 == "org" {
@@ -3746,7 +3743,9 @@ GET /v1/orgs/{org}/emergency iam.emergency.get
 POST /v1/orgs/{org}/emergency:removePasskey iam.emergency.removePasskey
 GET /v1/roles signed-in
 GET /v1/roles/{role} signed-in
-GET /v1/operations/{id} ops.operations.get
+GET /v1/orgs/{org}/projects/{project}/operations ops.operations.list
+GET /v1/orgs/{org}/projects/{project}/operations/{operation} ops.operations.get
+GET /v1/platform/operations/{operation} platform.operations.get
 GET /v1/platform/nodes platform.nodes.list
 GET /v1/platform/nodes/{node} platform.nodes.get
 PATCH /v1/platform/nodes/{node} platform.nodes.update
@@ -3872,8 +3871,6 @@ GET /v1/orgs/{org}/catalog/networks/{network} tenancy.organizations.get
                 },
                 vec![(organization, Some(home)), (project, Some(own))],
             ),
-            // It says nothing of where the operation is: nothing can be read for it.
-            ScopeFrom::Operation => (Scope::Operation { id: "1" }, vec![]),
         };
         let facts = |role: &RoleName| {
             let mut chain: Vec<_> = chain
@@ -4090,7 +4087,9 @@ POST /v1/orgs/{org}/emergency:enrol: nobody known
 POST /v1/orgs/{org}/emergency:confirmEnrolment: nobody known
 GET /v1/roles: who signed in
 GET /v1/roles/{role}: who signed in
-GET /v1/operations/{id}: the administrator's key only
+GET /v1/orgs/{org}/projects/{project}/operations: viewer, editor, admin
+GET /v1/orgs/{org}/projects/{project}/operations/{operation}: viewer, editor, admin
+GET /v1/platform/operations/{operation}: platform.viewer, platform.admin
 GET /v1/platform/nodes: platform.viewer, platform.admin
 GET /v1/platform/nodes/{node}: platform.viewer, platform.admin
 PATCH /v1/platform/nodes/{node}: platform.admin

@@ -85,8 +85,8 @@ fn deny(held_by: &[&str]) -> Outcome {
     }
 }
 
-/// N18: with no grant a user has nothing anywhere, and the key everything, an operation and a
-/// node nothing was read of included.
+/// N18: with no grant a user has nothing anywhere, and the key everything, a node
+/// nothing was read of included.
 #[test]
 fn nothing_is_allowed_without_a_grant_but_to_the_key() {
     let key = Who::from(&Principal::AdminKey {
@@ -95,16 +95,12 @@ fn nothing_is_allowed_without_a_grant_but_to_the_key() {
     });
     let w = world();
     let catalogue = Catalogue::predefined();
-    let operation = Scope::Operation { id: "7" };
     for p in Permission::ALL {
         for on in everywhere() {
             assert!(!w.allows(&ann(), *p, &on), "{p} on {on}");
             let unread = decide(&catalogue, &Facts::default(), &key, *p, scope(&on));
             assert_eq!(unread, Ok(Outcome::Allow { by: By::AdminKey }), "{p}");
         }
-        let ask = |who: &Who| decide(&catalogue, &Facts::default(), who, *p, operation);
-        assert_eq!(ask(&key), Ok(Outcome::Allow { by: By::AdminKey }));
-        assert_eq!(ask(&ann()), Ok(deny(&[])));
     }
 }
 
@@ -945,7 +941,7 @@ fn a_role_that_holds_nothing_is_the_key_s_to_give() {
     assert_eq!(ask(&Who::Key), Give::Yes);
 }
 
-/// I10, I12: what cannot be decided is not given, and on an operation nothing is.
+/// I10, I12: what cannot be decided is not given, nor a role where it is not one.
 #[test]
 fn a_role_is_not_given_when_nothing_can_be_decided() {
     let catalogue = Catalogue::predefined();
@@ -953,8 +949,7 @@ fn a_role_is_not_given_when_nothing_can_be_decided() {
     let (viewer, facts) = (role("viewer"), Facts::default());
     let got = may_give(&catalogue, &facts, &ann(), &viewer, scope(&web));
     assert_eq!(got, Err(Undecided::BrokenChain));
-    let operation = Scope::Operation { id: "7" };
-    let got = may_give(&catalogue, &facts, &Who::Key, &viewer, operation);
+    let got = may_give(&catalogue, &facts, &Who::Key, &viewer, Scope::Platform);
     assert_eq!(got, Ok(Give::NoSuchRole));
 }
 

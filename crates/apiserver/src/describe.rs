@@ -562,7 +562,6 @@ fn scope(of: ScopeFrom) -> &'static str {
         ScopeFrom::Organization => "organization",
         ScopeFrom::Folder => "folder",
         ScopeFrom::Project => "project",
-        ScopeFrom::Operation => "operation",
     }
 }
 

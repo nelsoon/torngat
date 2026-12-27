@@ -190,9 +190,6 @@ pub enum Scope<'a> {
     Folder { org: &'a str, folder: &'a str },
     /// A project of an organization.
     Project { org: &'a str, project: &'a str },
-    /// The scope of an operation's target, which its path does not say: only its record does.
-    /// The administrator's key alone has a permission on it, until the gate gives that scope (#510).
-    Operation { id: &'a str },
 }
 
 impl fmt::Display for Scope<'_> {
@@ -202,7 +199,6 @@ impl fmt::Display for Scope<'_> {
             Self::Organization { org } => write!(f, "orgs/{org}"),
             Self::Folder { org, folder } => write!(f, "orgs/{org}/folders/{folder}"),
             Self::Project { org, project } => write!(f, "orgs/{org}/projects/{project}"),
-            Self::Operation { id } => write!(f, "operations/{id}"),
         }
     }
 }
@@ -432,7 +428,6 @@ mod tests {
                 Scope::Organization { org: "acme" },
                 FOLDER,
                 PROJECT,
-                Scope::Operation { id: "1" },
             ] {
                 let decided = roles.decide(&facts, &who, *p, scope);
                 assert_eq!(decided, Ok(Outcome::Allow { by: by.clone() }));
@@ -634,6 +629,5 @@ mod tests {
         assert_eq!(Scope::Platform.to_string(), "platform");
         assert_eq!(Scope::Organization { org: "acme" }.to_string(), "orgs/acme");
         assert_eq!(FOLDER.to_string(), "orgs/acme/folders/eng");
-        assert_eq!(Scope::Operation { id: "7" }.to_string(), "operations/7");
     }
 }

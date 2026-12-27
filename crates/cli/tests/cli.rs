@@ -467,7 +467,10 @@ async fn cli_against_the_api() {
         "{}",
         o.stdout
     );
-    assert!(o.stdout.contains("/v1/operations/"), "{}", o.stdout);
+    let (_, follow) = o.stdout.trim_end().split_once("torngat api ").unwrap();
+    let follow: Vec<_> = [&["api"][..], &follow.split(' ').collect::<Vec<_>>()].concat();
+    let followed = e.ok(&follow).await.json();
+    assert_eq!(followed["done"], false, "{follow:?}: {followed}");
     let o = e.ok(&run(&["instance", "get", "onnode"])).await;
     assert_eq!(o.json()["status"]["phase"], "deleting");
     let o = e.ok(&run(&["instance", "list"])).await;
@@ -2761,8 +2764,8 @@ async fn the_version_is_the_operators_when_the_customers_api_does_not_answer() {
 }
 
 /// #553: what is asked of the platform's own organization goes to `--platform-api`, and nothing of
-/// it to `--api`; every other organization's stays there. An operation, whose path does not say
-/// whose it is, is asked of the operators' API once the customers' does not have it.
+/// it to `--api`; every other organization's stays there. So is an operation, whose path says its
+/// organization: one side is asked for it, and that side alone is told of.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_cli_sends_the_platform_organization_to_the_operators_address() {
     use torngat_apiserver::routes::Side;
@@ -2782,16 +2785,14 @@ async fn the_cli_sends_the_platform_organization_to_the_operators_address() {
         let apis = [customers.as_str(), platform];
         exec_in(e.dir.path(), args, "key", apis, Some(&ca)).await
     };
-    let operation = async |org| {
-        let id = testing::write_operation(&e.store, org).await;
-        format!("/v1/operations/{id}")
-    };
+    let at = |org, id| format!("/v1/orgs/{org}/projects/web/operations/{id}");
+    let operation = async |org| at(org, testing::write_operation(&e.store, org).await);
     for args in [
         &["api", "GET", "/v1/orgs/system"][..],
         &["project", "create", "system/tools"],
+        &["project", "create", "system/web"],
         &["api", "GET", "/v1/orgs/acme"],
         &["api", "GET", &operation("acme").await],
-        &["api", "GET", &operation("system").await],
     ] {
         let o = run(args, &operators).await;
         assert_eq!(o.code, 0, "{args:?}: {}", o.stderr);
@@ -2800,11 +2801,13 @@ async fn the_cli_sends_the_platform_organization_to_the_operators_address() {
     let o = run(&["api", "GET", "/v1/orgs/system"], &customers).await;
     assert_ne!(o.code, 0);
     assert!(o.stderr.contains("on the operators' API"), "{}", o.stderr);
-    let none = format!("/v1/operations/{}", uuid::Uuid::now_v7());
-    let o = run(&["api", "GET", &none], &operators).await;
-    assert_ne!(o.code, 0);
-    assert_eq!(o.stderr.matches("not found").count(), 1, "{}", o.stderr);
-    // One side that does not answer hides nothing: the other's operation is found, or both are told.
+    let [of_acme, of_the_platform] = ["acme", "system"].map(|org| at(org, uuid::Uuid::now_v7()));
+    for none in [&of_acme, &of_the_platform] {
+        let o = run(&["api", "GET", none], &operators).await;
+        assert_ne!(o.code, 0);
+        assert_eq!(o.stderr.matches("not found").count(), 1, "{}", o.stderr);
+    }
+    // A side that does not answer is told of for what is its own, and holds up nothing of the other's.
     let (gone, of_system) = (nowhere().await, operation("system").await);
     let without = async |args: &[&str]| {
         let apis = [gone.as_str(), operators.as_str()];
@@ -2812,14 +2815,16 @@ async fn the_cli_sends_the_platform_organization_to_the_operators_address() {
     };
     let o = without(&["api", "GET", &of_system]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
-    for o in [
-        without(&["api", "GET", &none]).await,
-        run(&["api", "GET", &none], &gone).await,
+    let address = gone.trim_start_matches("https://");
+    for (o, is_gone_s) in [
+        (without(&["api", "GET", &of_acme]).await, true),
+        (without(&["api", "GET", &of_the_platform]).await, false),
+        (run(&["api", "GET", &of_acme], &gone).await, false),
+        (run(&["api", "GET", &of_the_platform], &gone).await, true),
     ] {
         assert_ne!(o.code, 0);
-        let gone = gone.trim_start_matches("https://");
-        assert!(o.stderr.contains("not found"), "{}", o.stderr);
-        assert!(o.stderr.contains(gone), "{}", o.stderr);
+        assert_eq!(o.stderr.contains(address), is_gone_s, "{}", o.stderr);
+        assert_eq!(o.stderr.contains("not found"), !is_gone_s, "{}", o.stderr);
     }
     e.store.shutdown().await.unwrap();
 }

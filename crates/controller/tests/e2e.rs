@@ -382,7 +382,7 @@ async fn instance_lifecycle_through_agent() {
     assert_eq!(vm["status"]["observed_generation"], 1);
     let op = eventually(
         &e.api,
-        &format!("/v1/operations/{}", op["id"].as_str().unwrap()),
+        &format!("/v1/{}", op["name"].as_str().unwrap()),
         "op done",
         |v| v["done"] == true,
     )
@@ -428,7 +428,7 @@ async fn instance_lifecycle_through_agent() {
     .await;
     let op2 = eventually(
         &e.api,
-        &format!("/v1/operations/{}", op2["id"].as_str().unwrap()),
+        &format!("/v1/{}", op2["name"].as_str().unwrap()),
         "op2 done",
         |v| v["done"] == true,
     )
@@ -561,7 +561,7 @@ async fn operations_complete_without_a_node_or_after_delete() {
     .await;
     let op = eventually(
         &e.api,
-        &format!("/v1/operations/{}", op["id"].as_str().unwrap()),
+        &format!("/v1/{}", op["name"].as_str().unwrap()),
         "stopped create done",
         |v| v["done"] == true,
     )
@@ -579,7 +579,7 @@ async fn operations_complete_without_a_node_or_after_delete() {
     assert_eq!(s, StatusCode::OK);
     let op = eventually(
         &e.api,
-        &format!("/v1/operations/{}", op["id"].as_str().unwrap()),
+        &format!("/v1/{}", op["name"].as_str().unwrap()),
         "cancelled",
         |v| v["done"] == true,
     )
@@ -604,7 +604,7 @@ async fn a_completed_operation_keeps_its_project_s_uid() {
     .await;
     assert_eq!((s, &op["project_uid"]), (StatusCode::OK, uid), "{op}");
     assert!(uid.is_string(), "{web}");
-    let uri = format!("/v1/operations/{}", op["id"].as_str().unwrap());
+    let uri = format!("/v1/{}", op["name"].as_str().unwrap());
     let op = eventually(&e.api, &uri, "completed", |v| v["done"] == true).await;
     assert_eq!(&op["project_uid"], uid, "{op}");
     e.store.shutdown().await.unwrap();
@@ -684,7 +684,7 @@ async fn a_deleted_instance_goes_once_its_node_stopped_it() {
     assert_eq!(s, StatusCode::OK, "{op}");
     assert_eq!(op["done"], false);
     assert_eq!(op["message"], "waiting for the instance's node to stop it");
-    let op_uri = format!("/v1/operations/{}", op["id"].as_str().unwrap());
+    let op_uri = format!("/v1/{}", op["name"].as_str().unwrap());
 
     let stopped_at = |observed_generation| InstanceReport {
         org: "acme".into(),
@@ -800,7 +800,7 @@ async fn a_stop_that_fails_is_reported_failed_and_finishes_nothing() {
     let (_, still) = call(
         &e.api,
         "GET",
-        &format!("/v1/operations/{}", op["id"].as_str().unwrap()),
+        &format!("/v1/{}", op["name"].as_str().unwrap()),
         None,
     )
     .await;
@@ -1000,10 +1000,8 @@ async fn a_new_instance_costs_four_store_writes() {
         |v| v["status"]["phase"] == "running" && v["status"].get("pending_operation").is_none(),
     )
     .await;
-    eventually(&e.api, &format!("/v1/operations/{id}"), "op done", |v| {
-        v["done"] == true
-    })
-    .await;
+    let op_uri = format!("/v1/{}", op["name"].as_str().unwrap());
+    eventually(&e.api, &op_uri, "op done", |v| v["done"] == true).await;
     // Every entry so far, and any that came after (none should).
     let mut entries = std::collections::BTreeSet::new();
     while let Ok(group) = tokio::time::timeout(Duration::from_secs(1), watch.next_group()).await {

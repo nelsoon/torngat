@@ -1452,7 +1452,8 @@ async fn a_service_account_is_refused_and_not_told_to_retry() {
             "/v1/platform/nodes",
             PROVIDERS,
             NETWORKS,
-            "/v1/operations/1",
+            "/v1/orgs/acme/projects/web/operations/1",
+            "/v1/platform/operations/1",
         ] {
             for owner in &owners {
                 let who = AsAccount(owner.clone());
@@ -1664,7 +1665,7 @@ mod custom_routes;
 mod emergency;
 mod freeze;
 mod grants;
-mod outside;
+mod operations;
 mod proof;
 mod rule_routes;
 mod rules;

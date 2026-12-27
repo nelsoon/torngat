@@ -33,6 +33,7 @@ impl Permission {
             | Self::StorageVolumesGet
             | Self::NetworkNetworksList
             | Self::NetworkNetworksGet
+            | Self::OpsOperationsList
             | Self::OpsOperationsGet
             | Self::TenancyOrganizationsGet
             | Self::TenancyConstraintsGet
@@ -109,6 +110,7 @@ impl Permission {
             | Self::PlatformFreezesGet
             | Self::PlatformFreezesUpdate
             | Self::PlatformFreezesLift
+            | Self::PlatformOperationsGet
             | Self::PlatformNodesList
             | Self::PlatformNodesGet
             | Self::PlatformNodesUpdate
@@ -211,6 +213,7 @@ network.networks.create: Refused
 network.networks.get: Stays
 network.networks.update: Refused
 network.networks.delete: RefusedUnlessDeletes
+ops.operations.list: Stays
 ops.operations.get: Stays
 tenancy.organizations.get: Stays
 tenancy.organizations.update: Refused

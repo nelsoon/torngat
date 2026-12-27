@@ -118,6 +118,7 @@ pub const PARAMETERS: &[(&str, &str)] = &[
     ("network_id", "The name of the new network."),
     ("node", "The node's name."),
     ("node_registration_id", "The name of the node to register."),
+    ("operation", "The operation's id."),
     ("org", "The organization's name."),
     ("organization_id", "The name of the new organization."),
     ("other", "The other organization's name."),

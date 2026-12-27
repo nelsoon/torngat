@@ -27,7 +27,12 @@ Every object has metadata (validated name, scope, uid, cell, generation, etag, t
 `spec` (desired state) and a `status` (observed state). API conventions follow Google's API
 Improvement Proposals ([AIP](https://google.aip.dev)). Mutations that take time return an
 `Operation`, stored under the project it was made in (`ops/operations/<project's path>/<id>`; one
-of the platform under `ops/operations/platform/`), with the times it began and ended. Creates accept a `request_id` for idempotency. The creates of
+of the platform under `ops/operations/platform/`), with the times it began and ended, and read there: at
+`/v1/<its name>`, such as `/v1/orgs/acme/projects/web/operations/<id>`, with a role on the project, and in the
+project's list (#555; `handlers::get_operation`, `list_operations`). An operation is the project's only when it
+says the uid the project has now; every other id has one answer, a `404`. A list is in the order of the ids,
+UUIDs with the time first, and leaves out after the read what is not the project's, so a page can be short; an
+operation whose write commits late can have its place before a page that was already read. Creates accept a `request_id` for idempotency. The creates of
 instances, volumes, images, networks, provider networks and volume types run to their end in a task of
 their own when the client goes away (hyper drops the request's future), so one may be made although its
 client left. Updates carry an `etag`. An etag is a
@@ -1175,7 +1180,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   only: it does what that mark decided, and the mark was proved.
 - Every route is on a side of the API, the customers' or the operators' (`Side` and `sides_of`,
   `crates/apiserver/src/routes.rs`; #571), which its path says: `/v1/platform/...` is the operators' alone;
-  `/v1/orgs/{org}` with what is below it, `/v1/operations/{id}`, `/v1/version` and `/v1/roles` are on both. The
+  `/v1/orgs/{org}` with what is below it, `/v1/version` and `/v1/roles` are on both. The
   organization in a request's path says which side has it (#553; `Side::of_organization`, applied by the gate): the
   operators' the platform's own, `system`, and the customers' every other. On the customers' side `system` is a name
   that is not there; on the operators' side any other name is an unknown path. The handlers of the operators' routes are in `crates/apiserver/src/platform/`, a file for each kind of

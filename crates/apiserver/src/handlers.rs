@@ -29,7 +29,6 @@ use crate::crud::{
 };
 use crate::merge::{Update, server_set_in};
 use crate::revision::{check_etag, etag};
-use crate::routes::Side;
 use crate::tenancy::delete::is_stopped;
 use crate::tenancy::{Resolved, uid_now};
 use crate::{ApiError, AppState};
@@ -457,13 +456,20 @@ pub(crate) async fn page(
     prefix: &Prefix,
     key: impl Fn(&Name) -> Result<Key, ApiError>,
 ) -> Result<(Vec<(Key, Versioned)>, Option<String>), ApiError> {
-    let size = q.page_size.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
     // The page token is the last returned name; it is validated like any name.
-    let after = q
-        .page_token
-        .as_deref()
-        .map(|t| name("page_token", t).and_then(|n| key(&n)))
-        .transpose()?;
+    page_after(st, q, prefix, |t| key(&name("page_token", t)?)).await
+}
+
+/// [`page`] of objects with no name: `key` is the key of what a page token names, the last segment of
+/// a key under `prefix`, and refuses any other text.
+async fn page_after(
+    st: &AppState,
+    q: ListQuery,
+    prefix: &Prefix,
+    key: impl Fn(&str) -> Result<Key, ApiError>,
+) -> Result<(Vec<(Key, Versioned)>, Option<String>), ApiError> {
+    let size = q.page_size.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
+    let after = q.page_token.as_deref().map(key).transpose()?;
     let rows = st.seam.list(prefix, after.as_ref(), size).await?;
     let next_page_token = (rows.len() == size)
         .then(|| rows.last().map(|(k, _)| last_segment(k).to_owned()))
@@ -709,7 +715,7 @@ fn no_operation(id: Uuid) -> ApiError {
     ApiError::NotFound(format!("operations/{id}"))
 }
 
-async fn get_op(st: &AppState, scope: &Scope, id: Uuid) -> Result<Operation, ApiError> {
+pub(crate) async fn get_op(st: &AppState, scope: &Scope, id: Uuid) -> Result<Operation, ApiError> {
     let v = st
         .seam
         .get(&op_key(scope, id)?)
@@ -718,37 +724,59 @@ async fn get_op(st: &AppState, scope: &Scope, id: Uuid) -> Result<Operation, Api
     Ok(serde_json::from_slice(&v.value)?)
 }
 
-/// `GET /v1/operations/{id}`, whose path does not say the operation's owner: the id is looked for
-/// under every project, page by page, for the administrator's key alone (the route's scope). An
-/// operation recorded by an earlier version, under no project, is not found, nor is one of an
-/// organization that the side `only` does not serve (#553).
-///
-/// R3-4b deletes this with its route, which gives way to one under the project (#555). Nothing
-/// else may call it.
+/// The id of an operation in a path, or in a page token (`what`).
+pub(crate) fn operation_id(what: &str, id: &str) -> Result<Uuid, ApiError> {
+    Uuid::parse_str(id).map_err(|_| ApiError::InvalidArgument(format!("invalid {what}")))
+}
+
+/// Whether `op` is of the project with this uid; never when there is no project.
+fn is_of(op: &Operation, uid: Option<Uuid>) -> bool {
+    uid.is_some() && op.project_uid == uid
+}
+
+/// An operation of the project in the path, which can be one that is being deleted. Every other id
+/// has one answer, that of an id nobody made (#555, owner's decision Q505 b): one of another project
+/// or of the platform is not under this project's key, and one of an earlier project of the name, or
+/// recorded without its project, says another uid.
 pub async fn get_operation(
     State(st): State<AppState>,
-    Path(id): Path<String>,
-    Extension(only): Extension<Option<Side>>,
+    Extension(authorized): Extension<Authorized>,
+    Path((_, _, id)): Path<(String, String, String)>,
 ) -> Result<Show<Operation>, ApiError> {
-    let id = Uuid::parse_str(&id)
-        .map_err(|_| ApiError::InvalidArgument("invalid operation id".into()))?;
-    // `ops/operations/orgs/{org}/...`
-    let served = |k: &Key| {
-        let org = k.as_str().split('/').nth(3).unwrap_or_default();
-        only.is_none_or(|side| Side::of_organization(org) == side)
-    };
-    let segment = id.hyphenated().to_string();
-    let all = Prefix::new("ops", ["operations", "orgs"])
+    let id = operation_id("operation id", &id)?;
+    let uid = authorized.uid()?;
+    let op = get_op(&st, &authorized.node()?.of, id).await?;
+    if !is_of(&op, uid) {
+        return Err(no_operation(id));
+    }
+    Ok(Show(op))
+}
+
+/// The operations of the project in the path, in the order of their ids, which is that of the times
+/// they were made. A page leaves out what [`get_operation`] does not find, so it can be shorter than
+/// asked, or empty, and not be the last.
+pub async fn list_operations(
+    State(st): State<AppState>,
+    Extension(authorized): Extension<Authorized>,
+    q: Result<Query<ListQuery>, QueryRejection>,
+) -> Result<Show<ListResponse<Operation>>, ApiError> {
+    let of = authorized.there()?;
+    let uid = authorized.uid()?;
+    let prefix = Prefix::new("ops", [&["operations"][..], &of.segments()].concat())
         .map_err(|e| ApiError::Internal(e.to_string()))?;
-    let mut after = None;
-    loop {
-        let rows = st.seam.list(&all, after.as_ref(), MAX_PAGE).await?;
-        after = Some(rows.last().ok_or_else(|| no_operation(id))?.0.clone());
-        let found = rows.iter().find(|(k, _)| last_segment(k) == segment);
-        if let Some((_, v)) = found.filter(|(k, _)| served(k)) {
-            return Ok(Show(serde_json::from_slice(&v.value)?));
+    let after = |token: &str| op_key(of, operation_id("page_token", token)?);
+    let (rows, next_page_token) = page_after(&st, query(q)?, &prefix, after).await?;
+    let mut items = Vec::with_capacity(rows.len());
+    for (_, v) in rows {
+        let op: Operation = serde_json::from_slice(&v.value)?;
+        if is_of(&op, uid) {
+            items.push(op);
         }
     }
+    Ok(Show(ListResponse {
+        items,
+        next_page_token,
+    }))
 }
 
 // ---------- nodes, for both sides (their routes: `crate::platform::nodes`) ----------

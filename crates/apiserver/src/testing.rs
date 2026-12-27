@@ -171,7 +171,8 @@ pub async fn write_project(store: &Store, org: &str, project: &str) {
     );
 }
 
-/// Writes an operation that is done in the project `web` of the organization `org`: its id.
+/// Writes an operation that is done in the project `web` of the organization `org`, which is there: its
+/// id.
 pub async fn write_operation(store: &Store, org: &str) -> uuid::Uuid {
     let id = uuid::Uuid::now_v7();
     let name = |n: &str| torngat_api::Name::new(n).unwrap();
@@ -180,7 +181,13 @@ pub async fn write_operation(store: &Store, org: &str) -> uuid::Uuid {
         project: name("web"),
     };
     let target = format!("{}/instances/vm", scope.segments().join("/"));
-    let op = serde_json::json!({"id": id, "target": target, "done": true});
+    let state = crate::tenancy::state_key(&scope).unwrap();
+    let state = store.get(&state).await.unwrap().unwrap();
+    let kind = torngat_api::tenancy::TenancyKind::Project;
+    let of = torngat_api::tenancy::StateKey::decode(kind, &state.value).unwrap();
+    let op = serde_json::json!({
+        "id": id, "target": target, "project_uid": of.uid, "done": true,
+    });
     let key = torngat_seam::operation_key(&scope, id).unwrap();
     let put = store.put(
         key,

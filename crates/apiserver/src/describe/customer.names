@@ -143,6 +143,7 @@ NewRoleBindingSpec
 NotApplied
 Operation
 OperationError
+OperationList
 OrganizationSpec
 OrganizationSpecPatch
 OrganizationStatusView

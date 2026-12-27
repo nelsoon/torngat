@@ -86,6 +86,7 @@ impl Permission {
             | Self::NetworkNetworksGet
             | Self::NetworkNetworksUpdate
             | Self::NetworkNetworksDelete
+            | Self::OpsOperationsList
             | Self::OpsOperationsGet
             | Self::TenancyOrganizationsGet
             | Self::TenancyOrganizationsUpdate
@@ -128,6 +129,7 @@ impl Permission {
             | Self::PlatformFreezesGet
             | Self::PlatformFreezesUpdate
             | Self::PlatformFreezesLift
+            | Self::PlatformOperationsGet
             | Self::PlatformNodesList
             | Self::PlatformNodesGet
             | Self::PlatformNodesUpdate
@@ -216,6 +218,7 @@ network.networks.create: Open
 network.networks.get: Open
 network.networks.update: Open
 network.networks.delete: Open
+ops.operations.list: Open
 ops.operations.get: Open
 tenancy.organizations.get: Open
 tenancy.organizations.update: Open
@@ -279,6 +282,7 @@ platform.freezes.create: Open
 platform.freezes.get: Open
 platform.freezes.update: Open
 platform.freezes.lift: Open
+platform.operations.get: Open
 platform.nodes.list: Open
 platform.nodes.get: Open
 platform.nodes.update: Open

@@ -128,10 +128,17 @@ async fn an_operation_of_the_platform_organization_is_found_on_the_operators_sid
     let state = testing::state(&store, dir.path());
     let sides = [Side::Tenant, Side::Platform];
     let apps = sides.map(|side| (side, testing::router_of(side, state.clone())));
+    torngat_apiserver::ensure_platform_organization(&store)
+        .await
+        .unwrap();
+    testing::write_project(&store, "acme", "web").await;
+    let web = "/v1/orgs/system/projects?project_id=web";
+    let made = call(&apps[1].1, &Method::POST, web, true).await;
+    assert_eq!(made.0, StatusCode::OK, "{made:?}");
     for (org, of) in [("acme", Side::Tenant), ("system", Side::Platform)] {
         let id = testing::write_operation(&store, org).await;
         for (side, app) in &apps {
-            let uri = format!("/v1/operations/{id}");
+            let uri = format!("/v1/orgs/{org}/projects/web/operations/{id}");
             let (status, body) = call(app, &Method::GET, &uri, true).await;
             let want = if *side == of { 200 } else { 404 };
             assert_eq!(status, want, "{org} on {side:?}: {body:?}");
