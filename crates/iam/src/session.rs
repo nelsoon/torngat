@@ -215,7 +215,7 @@ impl StoredSession {
             groups: person.groups.clone(),
             groups_are_names: person.groups_are_names,
         });
-        Self::new(token, at, principal, (now, person.until), client)
+        Self::new(token, at, principal, (now, expire_time), client)
     }
 
     /// A new session of the emergency account `account` of the organization `org`, whose uid is `uid`,

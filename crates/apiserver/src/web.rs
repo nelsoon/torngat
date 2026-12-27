@@ -85,7 +85,7 @@ pub struct WebInterface {
     /// Of the application, which calls the API with a session.
     application: Origin,
     /// Of the pages of the sign-in, which hand a provider's token in for one.
-    sign_in: Origin,
+    login: Origin,
     /// The check of the passkeys of emergency accounts, which are used on those pages: bound to their
     /// host's name, for ever.
     passkeys: Arc<Passkeys>,
@@ -100,13 +100,13 @@ impl WebInterface {
             );
         }
         let bad = "the pages of the sign-in need a domain name, not an address, for passkeys";
-        let origin = sign_in.0.to_str().map_err(|_| bad)?;
+        let origin = login.0.to_str().map_err(|_| bad)?;
         let host = origin.strip_prefix("https://").unwrap_or_default();
         let host = host.split(':').next().unwrap_or_default();
         let passkeys = Arc::new(Passkeys::new(host, origin).map_err(|_| bad)?);
         Ok(Self {
             application,
-            sign_in,
+            login,
             passkeys,
         })
     }
@@ -267,15 +267,17 @@ mod tests {
             assert!(bad.parse::<Origin>().is_err(), "{bad}");
         }
         let one: Origin = "https://a.example".parse().unwrap();
-        assert!(WebInterface::new(one.clone(), one.clone()).is_err());
-        for (sign_in, good) in [
+        for same in ["https://a.example", "https://a.example:8443"] {
+            assert!(WebInterface::new(one.clone(), same.parse().unwrap()).is_err());
+        }
+        for (login, good) in [
             ("https://b.example", true),
             ("https://b.example:8443", true),
             // Passkeys are bound to a name.
             ("https://192.0.2.1", false),
         ] {
-            let made = WebInterface::new(one.clone(), sign_in.parse().unwrap());
-            assert_eq!(made.is_ok(), good, "{sign_in}");
+            let made = WebInterface::new(one.clone(), login.parse().unwrap());
+            assert_eq!(made.is_ok(), good, "{login}");
         }
     }
 
