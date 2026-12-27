@@ -2208,7 +2208,8 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   progress requests waiting per watch, and 2,048 writes and operations running per socket, every
   connection together, also those of a connection that was cut (so a client that reconnects
   gets no room past them); one over is refused at once (`RESOURCE_EXHAUSTED`), and the client
-  waits on its side. A call holds its place until its answer is sent, not only until it is made;
+  waits on its side. A call holds its place until HTTP/2 has taken the last chunk of its answer, not only
+  until it is made (that chunk can then still wait for the client; the connection's streams bound such answers);
   the client's write holds its own until the write ends, also when its caller goes away, so that
   a write of a client of this version is not refused while both sides give their places back
   together; an operation likewise (S2-5c), each refusal inside its answer, never a status (no
