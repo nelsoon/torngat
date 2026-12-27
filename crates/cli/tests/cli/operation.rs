@@ -107,10 +107,11 @@ async fn a_wait_ends_when_the_operation_is_done() {
     assert_eq!(o.code, 0, "{}", o.stderr);
     let said = format!("operation {id} is done: orgs/acme/projects/web/instances/vm\n");
     assert_eq!(o.stdout, said);
-    assert!(o.stderr.contains("asking again: 503"), "{}", o.stderr);
+    let told = o.stderr.matches("asking again: UNAVAILABLE: ").count();
+    assert_eq!(told, 1, "{}", o.stderr);
     let o = e.ok(&wait(&id, &["-o", "json"])).await;
-    let shown = e.ok(&[&["operation", "get", &id], &PROJECT[..]].concat());
-    assert_eq!(o.json(), shown.await.json());
+    let get = [&["operation", "get", &id], &PROJECT[..]].concat();
+    assert_eq!(o.json(), e.ok(&get).await.json());
     assert_eq!(o.stderr, "");
     e.store.shutdown().await.unwrap();
 }
@@ -138,16 +139,18 @@ async fn a_wait_ends_at_its_limit() {
     let e = env().await;
     let id = running(&e).await;
     let o = e.run(&wait(&id, &["--timeout", "0"])).await;
-    assert_eq!((o.code, o.stdout.as_str()), (2, ""), "{}", o.stderr);
+    assert_eq!((o.code, o.stdout.as_str()), (3, ""), "{}", o.stderr);
     assert!(o.stderr.contains(WAITING), "{}", o.stderr);
     goes_on(&o, &id);
     let o = e.run(&wait(&id, &["--timeout", "0", "-o", "json"])).await;
-    assert_eq!((o.code, &o.json()["done"]), (2, &json!(false)));
+    assert_eq!((o.code, &o.json()["done"]), (3, &json!(false)));
+    // A wrong command line has another one.
+    assert_eq!(e.run(&wait("vm", &[])).await.code, 2);
 
     let began = Instant::now();
     let args = wait(&id, &["--timeout", "2s", "-o", "json"]);
     let o = e.exec(&args, "key", &nowhere().await).await;
-    assert_eq!((o.code, o.stdout.as_str()), (2, ""), "{}", o.stderr);
+    assert_eq!((o.code, o.stdout.as_str()), (3, ""), "{}", o.stderr);
     assert!(began.elapsed() >= Duration::from_secs(2));
     // Asked at 0, 1 and 2 seconds, and told once.
     let told = o.stderr.matches("asking again: cannot connect").count();
@@ -166,12 +169,16 @@ async fn a_wait_ends_when_the_operation_cannot_be_read() {
         let args = [&["operation", command, &id], &PROJECT[..]].concat();
         let o = e.run(&args).await;
         assert_eq!((o.code, o.stdout.as_str()), (1, ""), "{}", o.stderr);
-        for said in ["error: 404: ", "another project's", "was removed"] {
+        for said in ["error: NOT_FOUND: ", "another project's", "was removed"] {
             assert!(o.stderr.contains(said), "{}", o.stderr);
         }
         let o = e.exec(&args, "other-key", &e.api).await;
         assert_eq!(o.code, 1, "{}", o.stderr);
-        assert!(o.stderr.starts_with("error: 401: "), "{}", o.stderr);
+        assert!(
+            o.stderr.contains("error: UNAUTHENTICATED: "),
+            "{}",
+            o.stderr
+        );
     }
     e.store.shutdown().await.unwrap();
 }

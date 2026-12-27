@@ -474,7 +474,7 @@ async fn cli_against_the_api() {
     let mut follow: Vec<_> = follow.split(' ').collect();
     follow.extend(["--timeout", "0", "-o", "json"]);
     let o = e.run(&follow).await;
-    assert_eq!(o.code, 2, "{follow:?}: {}", o.stderr);
+    assert_eq!(o.code, 3, "{follow:?}: {}", o.stderr);
     assert_eq!(o.json()["done"], false, "{follow:?}: {}", o.stdout);
     let o = e.ok(&run(&["instance", "get", "onnode"])).await;
     assert_eq!(o.json()["status"]["phase"], "deleting");

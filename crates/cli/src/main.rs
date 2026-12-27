@@ -71,6 +71,7 @@ use nodes::{
     NodeCmd, label_map, labels_arg, member_address_note, placement_change, relabelled,
     removal_notes, renewal_token, role_notes,
 };
+use operation::OperationCmd;
 use output::FileArg;
 use outside::OutsideCmd;
 use placement::PlacementCmd;

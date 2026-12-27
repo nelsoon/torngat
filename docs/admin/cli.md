@@ -807,7 +807,8 @@ torngat operation wait ID --project acme/web --timeout 30m
   |---|---|
   | 0 | done: what was asked is done |
   | 1 | it failed or was cancelled (`error: operation ID failed: CODE: ...`), or it cannot be read (any other error) |
-  | 2 | not known to be done when the time was over. A wrong command line exits with 2 too |
+  | 2 | the command line is wrong; nothing was asked |
+  | 3 | not known to be done when the time was over |
   | 130 | you pressed Ctrl-C |
 
 - The wait only looks. The operation goes on after the time is over and after Ctrl-C; run the command again to go on waiting.

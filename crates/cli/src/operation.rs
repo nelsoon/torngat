@@ -14,8 +14,8 @@ use crate::members::parse_wait;
 use crate::tenancy::parse_uuid;
 use crate::{Cli, Format, output};
 
-/// The exit status of a wait whose operation was not done at the limit.
-const STILL_RUNNING: u8 = 2;
+/// The exit status of a wait whose operation was not done at the limit; 2 is that of a wrong command line.
+const STILL_RUNNING: u8 = 3;
 /// The exit status of a wait ended by Ctrl-C, as a shell gives it.
 const INTERRUPTED: u8 = 128 + 2;
 /// The time each address has to answer one question, so that one that does not answer does not hold a
@@ -34,7 +34,7 @@ pub(crate) enum OperationCmd {
         id: String,
     },
     /// Wait until an operation is done. Exits with 0 when it did what was asked; with 1 when it failed
-    /// or was cancelled, or cannot be read; with 2 when it was not done in time. The operation goes on
+    /// or was cancelled, or cannot be read; with 3 when it was not done in time. The operation goes on
     /// when the wait ends
     Wait {
         /// The operation's id
