@@ -297,7 +297,8 @@ async fn a_trial_takes_a_turn_of_its_organization() {
         });
         runs(request)
     });
-    e.st.formulas = program.formulas();
+    // The third waits as long as in a running program: both turns are held until it is refused.
+    e.st.formulas = program.formulas_with_turn_within(torngat_formula_client::ANSWER_WITHIN);
     let try_one = async |formula: &str| {
         let object = given("volumes", &volume(1));
         let body = json!({"expression": formula, "object": object, "project": {"name": "web"}});
