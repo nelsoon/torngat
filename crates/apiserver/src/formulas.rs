@@ -35,6 +35,7 @@ use torngat_formula_client::{
 };
 
 use crate::ApiError;
+use crate::conditions::Unanswered;
 
 /// Requests of one organization at once with the unit for limits, and with that for conditions.
 const PER_ORGANIZATION: usize = 2;
@@ -167,12 +168,12 @@ impl Formulas {
     }
 
     /// A place for a decision of `org` to wait for the program in, `on_project` when it can ask for
-    /// conditions on one: to be held as long as what was read for it. Busy at once when none is free.
+    /// conditions on one: to be held as long as what was read for it. Refused at once when none is free.
     pub(crate) fn waits(
         &self,
         org: &Name,
         on_project: bool,
-    ) -> Result<Vec<OwnedSemaphorePermit>, CallError> {
+    ) -> Result<Vec<OwnedSemaphorePermit>, Unanswered> {
         let program = self.0.as_ref().ok_or(CallError::Down(Down::NoSocket))?;
         let of_projects = &program.waiting_of_projects;
         let of_projects = on_project.then(|| of_projects.all_of(org, WAITING_OF_PROJECTS));
@@ -180,7 +181,7 @@ impl Formulas {
         let places = [of_projects, Some(of_one), Some(program.waiting.clone())];
         let places = places.into_iter().flatten();
         let taken: Result<_, _> = places.map(Semaphore::try_acquire_owned).collect();
-        taken.map_err(|_| CallError::Busy)
+        taken.map_err(|_| Unanswered::TooMany)
     }
 
     /// The results of these formulas of `org`'s conditions, `on_project` when they are of role bindings
@@ -287,13 +288,13 @@ mod tests {
             .map(|n| fill(n, false))
             .collect();
         assert!(others.iter().all(|of| of.len() == WAITING_OF_ONE));
-        assert_eq!(waits(99, false).unwrap_err(), CallError::Busy);
+        assert_eq!(waits(99, false).unwrap_err(), Unanswered::TooMany);
         drop(own);
         assert_eq!(fill(99, true).len(), WAITING_OF_ONE - WAITING_OF_PROJECTS);
         drop(of_projects);
         assert_eq!(fill(0, false).len(), WAITING_OF_ONE);
         let none = Formulas::default().waits(&name(0), false).unwrap_err();
-        assert_eq!(none, CallError::Down(Down::NoSocket));
+        assert_eq!(none, CallError::Down(Down::NoSocket).into());
     }
 
     /// What goes wrong for each request of one organization is logged once in a while, and leaves

@@ -458,6 +458,55 @@ async fn who_waits_for_the_program_holds_up_nobody_without_a_condition() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A write that is decided again, as what it rested on changed, keeps none of the turns to read role
+/// bindings, which all organizations share, while the program is asked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn who_gives_a_role_keeps_no_turn_while_the_program_is_asked_again() {
+    let mut e = Env::new().await;
+    let held = Arc::new(Held::default());
+    let (gate, _opens) = (held.clone(), Opens(held.clone()));
+    let holds = Arc::new(AtomicBool::new(false));
+    let is_held = holds.clone();
+    let program = e.judged_by(move |r| {
+        if is_held.load(Ordering::SeqCst) {
+            gate.wait();
+        }
+        all_said(r)
+    });
+    e.grant(&org(), "admin", "ada").await;
+    let mut rule = e.rule_on(&org(), "r").await;
+    rule["spec"]["sets"] = json!([]);
+    rule["spec"]["permissions"] = json!(["network.networks.create"]);
+    rule["condition"] = cond("no");
+    e.put_rule("r", rule.to_string().into_bytes()).await;
+
+    let state = state_key(&org()).unwrap();
+    let (reached, go) = e.store.pause_next_get(state.clone());
+    let gives = e.sends_as("ada", "POST", ACME, give("editor", "user", "x"));
+    let meanwhile = async {
+        reached.await.unwrap();
+        let asked = program.asked().len();
+        assert!(asked > 0, "the first decision asks");
+        // Written as it is: the decision rests on an earlier revision.
+        let as_it_is = e.store.get(&state).await.unwrap().unwrap().value;
+        e.put_raw(state.as_str(), as_it_is).await;
+        holds.store(true, Ordering::SeqCst);
+        drop(go);
+        let again = async {
+            while program.asked().len() == asked {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        let some_seconds = Duration::from_secs(10);
+        tokio::time::timeout(some_seconds, again).await.unwrap();
+        assert_eq!(e.st.loads.given.available_permits(), GIVEN);
+        held.open();
+    };
+    let (got, ()) = tokio::join!(gives, meanwhile);
+    assert_eq!(got.0, 200, "{}", got.1);
+    e.store.shutdown().await.unwrap();
+}
+
 /// Owner's decision Q810: a tag that the node does not have is an answer, and the same one to every
 /// request until it has the tag. It is `403` and not to come again, and says which tag to who may read
 /// tags alone. Beside a condition without an answer the request is to come again all the same.

@@ -154,6 +154,9 @@ impl Judged<'_> {
 pub(crate) enum Unanswered {
     #[error("the time for a decision was over")]
     Late,
+    /// None of the places to wait in was free ([`Formulas::waits`]).
+    #[error("too many decisions of the organization, or of all, wait for the program")]
+    TooMany,
     #[error(transparent)]
     Call(#[from] CallError),
     #[error("it failed: {0:?}")]
@@ -196,7 +199,7 @@ async fn answer(
         Ok(to_wait) => *places = to_wait,
         Err(why) => {
             for (_, formula) in &asked {
-                state.loads.log_unanswered(facts, formula, &why.into());
+                state.loads.log_unanswered(facts, formula, &why);
             }
             return Ok(());
         }
