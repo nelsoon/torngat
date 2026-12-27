@@ -269,8 +269,8 @@ impl Loads {
             if self.first_seen(format!("provider {key}")) {
                 tracing::warn!(
                     key,
-                    "the record of an identity provider cannot be read: passed over \
-                    for the stop of another one"
+                    "the record of an identity provider cannot be read: passed over in deciding \
+                     the stop of a provider"
                 );
             }
         }

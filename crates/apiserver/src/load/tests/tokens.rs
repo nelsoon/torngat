@@ -1430,7 +1430,8 @@ async fn a_person_of_a_provider_that_cannot_be_read_stops_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deny_rule_holds_back_a_stop_beside_a_damaged_provider() {
     let (s, ada) = SignedIn::with_corp().await;
-    let (_set, passed_over) = crate::places::tests::logged("passed over");
+    let line = "passed over in deciding the stop of a provider";
+    let (_set, passed_over) = crate::places::tests::logged(line);
     s.damage(DAMAGED_KEY).await;
     s.e.rule(&org(), "hold").await;
     let (status, v) = s.stop(STOP_CORP, &ada, json!({})).await;
