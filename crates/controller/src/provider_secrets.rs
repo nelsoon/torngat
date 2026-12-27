@@ -13,11 +13,12 @@ use torngat_api::identity::IdentityProvider;
 use torngat_api::tenancy::{State, StateKey, TenancyKind};
 use torngat_api::{Name, Scope};
 use torngat_keys::{PlatformKey, Purpose, Text};
+use torngat_members::proved::{self, PutError};
 use torngat_seam::provider_secret::{self, ProviderSecretRecord};
 use torngat_seam::{
     OpError, OpFuture, Proof, ProviderAt, ProviderSecretOperations, record, tenancy_state_key,
 };
-use torngat_store::{Condition, Key, Operation, Store, StoreError, Transaction};
+use torngat_store::{Condition, Key, Store};
 use uuid::Uuid;
 
 use crate::keys;
@@ -136,10 +137,9 @@ impl ProviderSecrets {
             .map_err(|e| OpError::Internal(e.to_string()))?;
         let record =
             ProviderSecretRecord::new(sealed, &binding, OffsetDateTime::now_utc(), by.clone());
-        let put = Operation::Put {
-            key: found.secret_key(&at.organization)?,
-            value: serde_json::to_vec(&record)?,
-        };
+        let key = found.secret_key(&at.organization)?;
+        let before = self.store.get(&key).await?.map(|v| v.revision);
+        let record = serde_json::to_vec(&record)?;
         // A transaction has a key once among its conditions. One that the proof has at another revision
         // moved since.
         let mut conditions = Vec::from(found.as_read);
@@ -150,20 +150,20 @@ impl ProviderSecrets {
                 None => conditions.push(proved.clone()),
             }
         }
-        match self
-            .store
-            .transact(Transaction::new(conditions, vec![put]))
-            .await
-        {
-            Ok(_) => {
+        match proved::put(&self.store, key, record, before, &conditions).await {
+            Ok(()) => {
                 let (org, provider) = (&at.organization, &at.provider);
                 tracing::info!(%org, %provider, by, "a provider's client secret was sealed");
                 Ok(())
             }
             // Decided again, the request is told what changed: each write of a provider moves its
             // organization's state key too.
-            Err(StoreError::ConditionFailed { .. }) => Err(OpError::ProofMoved),
-            Err(e) => Err(e.into()),
+            Err(PutError::ProofMoved) => Err(OpError::ProofMoved),
+            Err(PutError::Changed) => Err(OpError::Conflict(format!(
+                "another client secret of identity provider {} was set or removed at the same time",
+                at.provider
+            ))),
+            Err(PutError::Store(e)) => Err(e.into()),
         }
     }
 
