@@ -113,6 +113,9 @@ pub const MAX_CONNECTIONS: usize = 1024;
 /// Largest request line and headers, in bytes; larger ones are answered `431` and the connection
 /// closed.
 pub const MAX_HEAD: usize = 64 * 1024;
+/// The same on [`Listener::Pages`], which anybody may ask and which takes no credential. No more is read
+/// ahead from a connection there either.
+pub const PAGES_HEAD: usize = 16 * 1024;
 /// Time a client has to send a request's line and headers, the first and each one after it on
 /// the same connection; a connection idle for longer is closed.
 pub const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -570,10 +573,14 @@ impl Connections {
         };
         let mut stopping = self.stopping.subscribe();
         tokio::spawn(async move {
-            let conn = hyper::server::conn::http1::Builder::new()
-                .timer(TokioTimer::new())
+            let mut http = hyper::server::conn::http1::Builder::new();
+            http.timer(TokioTimer::new())
                 .header_read_timeout(HEAD_TIMEOUT)
-                .max_header_size(MAX_HEAD)
+                .max_header_size(MAX_HEAD);
+            if listener == Listener::Pages {
+                http.max_header_size(PAGES_HEAD).max_buf_size(PAGES_HEAD);
+            }
+            let conn = http
                 .serve_connection(
                     TokioIo::new(io),
                     hyper_util::service::TowerToHyperService::new(svc),
@@ -725,8 +732,29 @@ mod tests {
     fn the_listeners_limits_are_pinned() {
         assert_eq!(MAX_CONNECTIONS, 1024);
         assert_eq!(MAX_HEAD, 64 * 1024);
+        assert_eq!(PAGES_HEAD, 16 * 1024);
         assert_eq!(HEAD_TIMEOUT, Duration::from_secs(10));
         assert_eq!(PAGES_CONNECTION, Duration::from_secs(120));
+    }
+
+    #[tokio::test]
+    async fn the_pages_take_a_small_head_alone() {
+        for (listener, bytes, answer) in [
+            (Listener::Pages, 15 * 1024, "200"),
+            (Listener::Pages, 17 * 1024, "431"),
+            (Listener::Network, 60 * 1024, "200"),
+        ] {
+            let conns = Connections::new(Router::new().route("/", get(|| async {})), 1, listener);
+            let mut c = connect(&conns);
+            let much = "x".repeat(bytes);
+            let head = format!("GET / HTTP/1.1\r\nHost: x\r\nX-Much: {much}\r\n\r\n");
+            // It may be closed before all of it is sent.
+            let _ = c.write_all(head.as_bytes()).await;
+            let mut start = [0; 12];
+            c.read_exact(&mut start).await.unwrap();
+            let start = String::from_utf8_lossy(&start);
+            assert_eq!(start, format!("HTTP/1.1 {answer}"), "{listener:?} {bytes}");
+        }
     }
 
     /// Who asks the pages for more than they read holds a place for a time, not for ever.

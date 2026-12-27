@@ -38,8 +38,8 @@ CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 # Killed as early as the customers' program when the machine is short of memory.
 OOMScoreAdjust=300
 CPUWeight=50
-# Measured at 39 MiB with 1000 connections.
-MemoryMax=256M
+# Measured at 226 MiB, with 1000 clients that send much and read nothing (image/test/web-unit.sh).
+MemoryMax=384M
 MemorySwapMax=0
 TasksMax=1024
 LimitCORE=0

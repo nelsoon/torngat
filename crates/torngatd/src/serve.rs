@@ -56,7 +56,7 @@ use torngat_apiserver::{
     AppState, CustomersApi, Formulas, Listener, Runs, ServeError, serve_customers_until,
     serve_tls_until,
 };
-use torngat_controller::tls::{Clients, api_incoming_of};
+use torngat_controller::tls::{self, Clients, api_incoming_of};
 use torngat_controller::{CertSlot, Liveness, STOP_GRACE, Serving, Stop, local_channel};
 use torngat_members::leader::{Current, Leader, Leading};
 use torngat_pki::ServerRole;
@@ -810,12 +810,14 @@ pub(crate) fn api_listener(
     state: AppState,
     stop: Stop,
 ) -> Res<impl Future<Output = Result<(), String>> + Send + 'static> {
-    let l = torngat_controller::tls::listen(addr, torngat_controller::tls::API_BACKLOG)
-        .map_err(|e| format!("API on {addr}: {e}"))?;
-    let clients = match serves {
-        Serves::Browsers(_) => Clients::Browsers,
-        Serves::Customers(_) | Serves::AdministratorKeys(..) => Clients::Programs,
+    let (l, clients) = match serves {
+        Serves::Browsers(_) => (tls::listen_for_browsers(addr), Clients::Browsers),
+        // Not small: an image is uploaded there.
+        Serves::Customers(_) | Serves::AdministratorKeys(..) => {
+            (tls::listen(addr, tls::API_BACKLOG), Clients::Programs)
+        }
     };
+    let l = l.map_err(|e| format!("API on {addr}: {e}"))?;
     let conns = api_incoming_of(clients, l, slot, stop.clone())?;
     Ok(async move {
         let over = stop.clone().handshakes_over();

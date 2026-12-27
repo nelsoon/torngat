@@ -151,6 +151,14 @@ pub fn server_config(
 /// raise). `TcpListener::bind` gives no say over the queue (128 with the tokio of this workspace,
 /// through mio).
 pub fn listen(addr: std::net::SocketAddr, backlog: u32) -> std::io::Result<TcpListener> {
+    listen_with(addr, backlog, None)
+}
+
+fn listen_with(
+    addr: std::net::SocketAddr,
+    backlog: u32,
+    buffers: Option<Buffers>,
+) -> std::io::Result<TcpListener> {
     if let Some(cap) = capped(backlog, somaxconn()) {
         tracing::warn!(%addr, asked = backlog, cap,
             "net.core.somaxconn caps this listener's pending-connection queue: raise it to {backlog}");
@@ -161,6 +169,11 @@ pub fn listen(addr: std::net::SocketAddr, backlog: u32) -> std::io::Result<TcpLi
         tokio::net::TcpSocket::new_v6()?
     };
     socket.set_reuseaddr(true)?;
+    if let Some(Buffers { sent, received }) = buffers {
+        // The listener's connections have them from it.
+        socket.set_send_buffer_size(sent)?;
+        socket.set_recv_buffer_size(received)?;
+    }
     socket.bind(addr)?;
     socket.listen(backlog)
 }
@@ -185,6 +198,26 @@ fn capped(asked: u32, somaxconn: Option<u32>) -> Option<u32> {
 /// nodes, and anyone who can reach it can connect: a longer queue would only let a flood hold more
 /// connections for the accept loop to take and shed ([`API_HANDSHAKES`]).
 pub const API_BACKLOG: u32 = 128;
+
+/// The kernel's buffers of one connection, in bytes. The kernel doubles them for its own part.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Buffers {
+    sent: u32,
+    received: u32,
+}
+
+/// Those of a browser, who may be anybody. Left to the kernel they grow to megabytes for a client that
+/// asks for much and reads nothing, or sends more than is read, and they count for the unit's memory
+/// limit. So a page of 400 KB takes some ten ways to a browser and back.
+const BROWSER_BUFFERS: Buffers = Buffers {
+    sent: 32 * 1024,
+    received: 16 * 1024,
+};
+
+/// [`listen`] for browsers: [`API_BACKLOG`], and small buffers for each connection.
+pub fn listen_for_browsers(addr: std::net::SocketAddr) -> std::io::Result<TcpListener> {
+    listen_with(addr, API_BACKLOG, Some(BROWSER_BUFFERS))
+}
 
 /// TLS handshakes in progress on each of the API's listeners: at most 256 at once (more connections
 /// are closed), 10 seconds each, as on the join endpoint, which is also open to anyone.
@@ -440,6 +473,17 @@ mod tests {
     fn the_api_handshake_bounds_are_pinned() {
         assert_eq!(API_HANDSHAKES.max, 256);
         assert_eq!(API_HANDSHAKES.timeout, Duration::from_secs(10));
+    }
+
+    /// Linux gives back the double of what was set.
+    #[tokio::test]
+    async fn the_buffers_of_a_browser_s_connection_are_small() {
+        let l = listen_for_browsers("127.0.0.1:0".parse().unwrap()).unwrap();
+        let _client = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let socket =
+            tokio::net::TcpSocket::from_std_stream(l.accept().await.unwrap().0.into_std().unwrap());
+        assert_eq!(socket.send_buffer_size().unwrap(), 2 * 32 * 1024);
+        assert_eq!(socket.recv_buffer_size().unwrap(), 2 * 16 * 1024);
     }
 
     #[test]

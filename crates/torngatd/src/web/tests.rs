@@ -181,7 +181,7 @@ fn the_unit_of_the_pages_gives_it_one_port_and_nothing_else() {
         ("Restart", &["on-failure"]),
         ("RestartPreventExitStatus", &["217"]),
         ("StartLimitIntervalSec", &["0"]),
-        ("MemoryMax", &["256M"]),
+        ("MemoryMax", &["384M"]),
         ("MemorySwapMax", &["0"]),
         ("TasksMax", &["1024"]),
         ("OOMScoreAdjust", &["300"]),

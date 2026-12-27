@@ -99,29 +99,41 @@ pid=$(prop MainPID)
 status() { sed -n "s/^$1:[[:space:]]*//p" "/proc/$pid/status"; }
 [ "$(status Seccomp)" = 2 ] || fail "no system-call filter"
 [ "$(status NoNewPrivs)" = 1 ] || fail "it can get privileges"
-[ "$(cat "/sys/fs/cgroup$(prop ControlGroup)/memory.max")" = 268435456 ] || fail "the kernel's memory limit is not 256 MiB"
+[ "$(cat "/sys/fs/cgroup$(prop ControlGroup)/memory.max")" = 402653184 ] || fail "the kernel's memory limit is not 384 MiB"
 # Its memory limit holds with about as many connections as it takes, each of a client that asks for the
-# largest file and does not read it: what waits in the kernel counts too. It ends one that does nothing for 10 s, so on a slow machine they are not all open at once.
+# largest file with a head of 56 KB, which it refuses, or with one of 15 KB, then goes on sending and reads
+# nothing: what waits in the kernel counts too. It ends one that does nothing for 10 s, so on a slow machine they are not all open at once.
 began=$SECONDS
 python3 -I - "$port" "$own/etc/tls/pages/cert.pem" <<'PY' || fail "it does not hold 1000 connections of clients that do not read"
 import resource, socket, ssl, sys, time
 resource.setrlimit(resource.RLIMIT_NOFILE, (4096, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
 tls = ssl.create_default_context(cafile=sys.argv[2])
 end, kept = time.monotonic() + 60, []
-for _ in range(1000):
+for i in range(2000):
+    much = 56000 if i < 1000 else 15000
+    if i == 1000:
+        time.sleep(2)
+        while kept: kept.pop().close()
+        time.sleep(1)
     s = socket.socket()
     s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     s.settimeout(5)
     s.connect(("127.0.0.1", int(sys.argv[1])))
     s = tls.wrap_socket(s, server_hostname="signin.example.com")
-    s.sendall(b"GET /assets/large-AAAAAAAA.js HTTP/1.1\r\nHost: signin.example.com\r\n\r\n")
-    if s.recv(12) != b"HTTP/1.1 200": sys.exit("another answer")
+    try:
+        s.sendall(b"GET /assets/large-AAAAAAAA.js HTTP/1.1\r\nHost: signin.example.com\r\nX: " + b"x" * much + b"\r\n\r\n")
+        if much == 15000 and s.recv(12) != b"HTTP/1.1 200": sys.exit("another answer")
+        s.setblocking(False)
+        while True: s.send(b"x" * 16000)
+    except ssl.SSLWantWriteError: pass
+    except OSError:
+        if much == 15000: raise
     kept.append(s)
     if time.monotonic() > end: sys.exit("a minute is over")
 time.sleep(2)
 PY
 [ "$(prop MainPID)" = "$pid" ] || fail "1000 connections of clients that do not read end it: $(prop Result)"
-echo "web-unit: NOTE: $(($(prop MemoryPeak) >> 20)) MiB of memory at most, with 1000 connections in $((SECONDS - began)) s"
+echo "web-unit: NOTE: $(($(prop MemoryPeak) >> 20)) MiB of memory at most, with 1000 connections, twice, in $((SECONDS - began)) s"
 
 if [ ${#user[@]} = 0 ]; then
   for c in CapInh CapPrm CapEff CapBnd CapAmb; do
