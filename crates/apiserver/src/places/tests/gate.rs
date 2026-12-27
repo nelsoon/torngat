@@ -512,6 +512,7 @@ impl Evaluator for Faulty {
             Self::Denies => Ok(Outcome::Deny {
                 held_by: Vec::new(),
                 rules: Vec::new(),
+                missing_tags: Default::default(),
             }),
         }
     }

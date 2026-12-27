@@ -119,7 +119,8 @@ impl Permission {
     /// Whether a deny rule can take it away. None of the platform's is asked in an organization.
     /// What repairs the rules never is denied, whatever is stored of them, or an organization could
     /// lock itself out for good. Nor is the list of its freezes: that the operator stopped it, and
-    /// why, stays to be read.
+    /// why, stays to be read, whatever the rules. Who may read it only by a role under a condition
+    /// needs an answer to that one, as for anything else.
     pub fn deniable(self) -> bool {
         let never = matches!(
             self,

@@ -453,6 +453,39 @@ async fn a_few_ended_sessions_are_found_in_a_full_organization() {
     s.end().await;
 }
 
+/// #559: who has a role on the organization under a condition gets one of the last places while it is
+/// true. Without an answer they are not told that they have none, but to come again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_under_a_condition_has_the_last_places_while_it_is_true() {
+    let mut s = SignedIn::new().await;
+    let socket = s.e._dir.path().join("formulas");
+    let program = crate::testing::FormulaProgram::start(socket, |r| {
+        Some(json!([match r["formulas"][0].as_str().unwrap() {
+            "yes" => json!({"value": true}),
+            "no" => json!({"value": false}),
+            _ => json!({"failed": "other"}),
+        }]))
+    });
+    s.e.st.formulas = program.formulas();
+    s.app = customers(&s.e.st, &s.keys);
+    for (n, (text, want)) in [("no", 429), ("none", 503), ("yes", 201)]
+        .into_iter()
+        .enumerate()
+    {
+        let id = Uuid::now_v7();
+        let mut viewer = grant(id, &org(), Some(s.e.acme), "viewer", text);
+        viewer["condition"] = json!({
+            "title": "", "formula": {"env": "condition/1", "text": text, "tags": []},
+        });
+        s.e.put_given(&org(), id, viewer).await;
+        s.set_count(3840).await;
+        let (status, _, v) = s.exchange(&s.token(text)).await;
+        assert_eq!(status, want, "{text}: {v}");
+        assert_eq!(program.asked().len(), n + 1);
+    }
+    s.end().await;
+}
+
 /// N7: somebody with eight sessions gets a ninth in a full organization, as it takes the place of
 /// their oldest; and nobody's sign-in is told to the operators as a refused request.
 #[tokio::test]

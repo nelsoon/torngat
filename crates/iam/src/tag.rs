@@ -1,4 +1,4 @@
-//! Tags, as they are stored and as a decision is to read them. Nothing decides on one yet (#559).
+//! Tags, as they are stored and as a decision reads them: for the formulas of conditions (#559).
 //!
 //! A tag is known by the uids of its key and its value: one deleted and made again under its name is
 //! another. What is stored of a node's tags is read whole or not at all: a rule that refuses could be

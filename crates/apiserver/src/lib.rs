@@ -37,6 +37,7 @@ mod answer;
 pub mod auth;
 pub mod body_time;
 mod catalog;
+mod conditions;
 mod console;
 mod constraints;
 mod creates;

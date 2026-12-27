@@ -22,13 +22,13 @@ use torngat_api::iam::{
 use torngat_api::view::Empty;
 use torngat_api::{Etag, Name};
 use torngat_iam::{
-    Catalogue, Custom, CustomOwner, Format, Permission, Principal, StoredRole, decode_roles,
+    Catalogue, Custom, CustomOwner, Format, Gives, Permission, Principal, StoredRole, decode_roles,
 };
 use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Versioned};
 use uuid::Uuid;
 
 use crate::answer::Show;
-use crate::auth::{Authorized, Gives};
+use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::handlers::{
     DEFAULT_PAGE, DeleteQuery, ListResponse, MAX_PAGE, body, in_own_task, last_segment, name, now,

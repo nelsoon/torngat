@@ -16,7 +16,9 @@
 //! ([`Give::InactivePermission`]). A role binding with a condition gives only when its formula was
 //! answered with true; where one that was not answered could have made the difference, nothing is
 //! decided. A deny rule only ever takes away: one that cannot be read is an error, for all whom it
-//! could be about, and one with a condition refuses unless its formula was answered with false.
+//! could be about, and one with a condition refuses unless its formula was answered with false. A
+//! formula that needs a tag that the node does not have is an answer: it gives nothing, and does
+//! refuse, and the refusal says which tag (owner's decision Q810).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -33,8 +35,9 @@ use uuid::Uuid;
 
 use crate::custom::{IMPLIES, Implies, imply};
 use crate::{
-    Account, BindingRecord, Catalogue, DenyRule, Formula, MAX_FORMULAS_ASKED, Permission,
-    PersonOwner, Principal, Scope, StoredBinding, StoredDenyRule, Tags, UnderFreeze,
+    Account, Answer, BindingRecord, Catalogue, DenyRule, Formula, FormulaOf, Gives,
+    MAX_FORMULAS_ASKED, Permission, PersonOwner, Principal, Scope, StoredBinding, StoredDenyRule,
+    Tags, UnderFreeze,
 };
 
 /// Who asks, as a decision sees it.
@@ -106,11 +109,11 @@ pub struct Facts {
     /// be about is allowed anything.
     pub rules: Option<Vec<StoredDenyRule>>,
     /// The time the decision is made at. `None`: none was given, and what needs it must be an error,
-    /// never an allow. Nothing here needs it yet (#559): a formula does, and is answered elsewhere.
+    /// never an allow. Nothing here needs it: a formula does, and is answered elsewhere.
     pub now: Option<OffsetDateTime>,
-    /// Whether each of the formulas that [`formulas_asked`] names is true, for the node asked about,
-    /// with its tags and at `now`. One that is not here has no answer, which is not that it is false.
-    pub answers: BTreeMap<Formula, bool>,
+    /// What each of the formulas that [`formulas_asked`] names says of the node asked about, with its
+    /// tags and at `now`. One that is not here has no answer, which is not that it is false.
+    pub answers: BTreeMap<Formula, Answer>,
 }
 
 /// What the freezes on a chain refuse, by records that can be read or not.
@@ -165,6 +168,9 @@ pub enum Outcome {
         /// The deny rules that refuse what a role binding gives, by name. Only then: whoever is
         /// refused anyway is not told of them.
         rules: Vec<Name>,
+        /// The tags that the node does not have and that a condition needs: of a role binding that would
+        /// have allowed it, or, when a rule refuses, of a rule that does ([`Answer::NoTag`]).
+        missing_tags: BTreeSet<Name>,
     },
     /// Refused by a freeze ([`Facts::frozen`]), and by nothing else: the caller may do it again once
     /// the freeze is lifted.
@@ -255,25 +261,55 @@ fn ask(
 
 /// The formulas that [`decide`] needs answers to for the same question, in [`Facts::answers`]: those of
 /// the role bindings that would give the caller the permission, unless one without a condition does;
-/// and, when any would, those of the deny rules that would refuse it, unless one without does.
+/// and, when any would, those of the deny rules that would refuse it, unless one without does. Then
+/// also those of the rules that would refuse a permission that they give (`gives`), for
+/// [`may_give_role`] and [`first_lacking`]. Each with where it is stored; one that is stored in two
+/// places, with the first of them.
 pub fn formulas_asked<'a>(
     catalogue: &Catalogue,
     facts: &'a Facts,
     who: &Who,
     permission: Permission,
+    gives: Option<&Gives>,
     scope: Scope<'_>,
-) -> Result<BTreeSet<&'a Formula>, Undecided> {
+) -> Result<BTreeMap<&'a Formula, FormulaOf>, Undecided> {
+    let mut formulas = BTreeMap::new();
     if *who == Who::Key {
-        return Ok(BTreeSet::new());
+        return Ok(formulas);
     }
     let giving = giving(catalogue, facts, who, permission, scope)?;
     if giving.is_empty() {
-        return Ok(BTreeSet::new());
+        return Ok(formulas);
     }
-    let denying = denying(&rules_about(facts, who, scope), permission)?;
-    let of_rules = denying.into_iter().filter_map(DenyRule::formula);
-    let of_grants = giving.into_iter().filter_map(BindingRecord::formula);
-    let formulas: BTreeSet<_> = of_grants.chain(of_rules).collect();
+    let mut asks = |formula, of: FormulaOf| {
+        let first = formulas.entry(formula).or_insert(of);
+        *first = of.min(*first);
+    };
+    for binding in giving {
+        let of = match &binding.node {
+            Node::Platform {} | Node::Organization { .. } => FormulaOf::Root,
+            Node::Folder { .. } | Node::Project { .. } => FormulaOf::Below,
+        };
+        if let Some(formula) = binding.formula() {
+            asks(formula, of);
+        }
+    }
+    let mut permissions = match gives {
+        None => BTreeSet::new(),
+        Some(Gives::Permissions(given)) => given.clone(),
+        Some(Gives::Role(role, owner)) => {
+            let role = catalogue.find(role, *owner);
+            role.map(|r| r.permissions.clone()).unwrap_or_default()
+        }
+    };
+    imply(&mut permissions, IMPLIES);
+    permissions.insert(permission);
+    let rules = &rules_about(facts, who, scope);
+    for permission in permissions {
+        for formula in (denying(rules, permission)?.into_iter()).filter_map(DenyRule::formula) {
+            asks(formula, FormulaOf::Rules);
+        }
+    }
     if formulas.len() > MAX_FORMULAS_ASKED {
         return Err(Undecided::TooManyFormulas);
     }
@@ -760,29 +796,40 @@ impl Question<'_> {
         Outcome::Deny {
             held_by,
             rules: Vec::new(),
+            missing_tags: BTreeSet::new(),
         }
     }
 
     /// The refusal by those of `rules`, which deny the caller the permission here, whose conditions are
-    /// true or that have none. `None` when every one is false. An error when one has no answer and no
-    /// other refuses: it is not passed over, and not told as a refusal by that rule.
+    /// true or need a tag that the node does not have, or that have none. `None` when every one is
+    /// false. An error when one has no answer and no other refuses: it is not passed over, and not told
+    /// as a refusal by that rule.
     fn refused_by(&self, rules: &[&DenyRule]) -> Result<Option<Outcome>, Undecided> {
-        let answer = |r: &&&DenyRule| match r.formula() {
-            None => Some(true),
-            Some(formula) => self.facts.answers.get(formula).copied(),
-        };
-        let refusing = rules.iter().filter(|r| answer(r) == Some(true));
-        let names: Vec<_> = refusing.map(|r| r.record().name.clone()).collect();
-        if !names.is_empty() {
-            return Ok(Some(Outcome::Deny {
-                held_by: Vec::new(),
-                rules: names,
-            }));
+        let (mut names, mut missing_tags, mut is_open) = (Vec::new(), BTreeSet::new(), false);
+        for rule in rules {
+            match rule.formula().map(|f| self.facts.answers.get(f)) {
+                Some(Some(Answer::False)) => continue,
+                Some(None) => {
+                    is_open = true;
+                    continue;
+                }
+                Some(Some(Answer::NoTag(tags))) => missing_tags.extend(tags.iter().cloned()),
+                None | Some(Some(Answer::True)) => {}
+            }
+            names.push(rule.record().name.clone());
         }
-        if rules.iter().any(|r| answer(&r).is_none()) {
-            return Err(Undecided::NoAnswer);
+        if names.is_empty() {
+            return if is_open {
+                Err(Undecided::NoAnswer)
+            } else {
+                Ok(None)
+            };
         }
-        Ok(None)
+        Ok(Some(Outcome::Deny {
+            held_by: Vec::new(),
+            rules: names,
+            missing_tags,
+        }))
     }
 
     /// Allows the emergency account what `admin` holds on such a node of its own organization, or
@@ -808,22 +855,31 @@ impl Question<'_> {
             self.permission,
             self.scope,
         )?;
-        let answer = |b: &&BindingRecord| match b.formula() {
-            None => Some(true),
-            Some(_) if self.for_giving => Some(false),
-            Some(formula) => self.facts.answers.get(formula).copied(),
-        };
-        match giving.iter().find(|b| answer(b) == Some(true)) {
-            Some(b) => Ok(Outcome::Allow {
-                by: By::Binding {
-                    id: b.uid,
-                    node: b.node.clone(),
-                    role: b.role.clone(),
-                },
-            }),
-            None if giving.iter().any(|b| answer(b).is_none()) => Err(Undecided::NoAnswer),
-            None => Ok(self.deny()),
+        let (mut missing, mut is_open) = (BTreeSet::new(), false);
+        for b in giving {
+            match b.formula().map(|f| self.facts.answers.get(f)) {
+                Some(_) if self.for_giving => {}
+                None | Some(Some(Answer::True)) => {
+                    let by = By::Binding {
+                        id: b.uid,
+                        node: b.node.clone(),
+                        role: b.role.clone(),
+                    };
+                    return Ok(Outcome::Allow { by });
+                }
+                Some(Some(Answer::False)) => {}
+                Some(Some(Answer::NoTag(tags))) => missing.extend(tags.iter().cloned()),
+                Some(None) => is_open = true,
+            }
         }
+        if is_open {
+            return Err(Undecided::NoAnswer);
+        }
+        let mut refused = self.deny();
+        if let Outcome::Deny { missing_tags, .. } = &mut refused {
+            *missing_tags = missing;
+        }
+        Ok(refused)
     }
 }
 

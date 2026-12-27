@@ -12,9 +12,9 @@ use super::*;
 use crate::auth::proof::let_in;
 use crate::tenancy::race_tests::{Meanwhile, change_state};
 
-mod named;
+pub(super) mod named;
 
-const KEYS: &str = "/v1/orgs/acme/tagKeys";
+pub(super) const KEYS: &str = "/v1/orgs/acme/tagKeys";
 const ENV: &str = "/v1/orgs/acme/tagKeys/env";
 const VALUES: &str = "/v1/orgs/acme/tagKeys/env/values";
 const PROD: &str = "/v1/orgs/acme/tagKeys/env/values/prod";
@@ -36,7 +36,7 @@ fn id(v: &Value) -> Uuid {
 }
 
 /// The key `env` with the values `prod` and `dev`.
-fn env_key() -> Value {
+pub(super) fn env_key() -> Value {
     json!({"name": "env", "description": "where it runs", "values": [
         {"name": "prod", "description": "customers use it"},
         {"name": "dev"},
@@ -50,7 +50,7 @@ impl Env {
     }
 
     /// The same, answered.
-    async fn does(&self, method: &str, uri: &str, body: Value) -> Value {
+    pub(super) async fn does(&self, method: &str, uri: &str, body: Value) -> Value {
         let (status, v) = self.key(method, uri, body).await;
         assert_eq!(status, StatusCode::OK, "{method} {uri}: {v}");
         v
@@ -347,7 +347,7 @@ async fn every_tag_write_rewrites_the_state_key() {
 impl Env {
     /// Stores the tags of `of`, each a value of `key` by their names, as attached to the object that
     /// is there or to `earlier`.
-    async fn tagged(&self, of: &Scope, key: &Value, value: &str, earlier: Option<Uuid>) {
+    pub(super) async fn tagged(&self, of: &Scope, key: &Value, value: &str, earlier: Option<Uuid>) {
         let node = match earlier {
             Some(uid) => uid,
             None => uid(&self.store, of).await,
@@ -764,6 +764,7 @@ async fn a_value_is_replaced_by_who_may_take_it_off() {
                 return Ok(Outcome::Deny {
                     held_by: Vec::new(),
                     rules: Vec::new(),
+                    missing_tags: Default::default(),
                 });
             }
             self.0.decide(facts, who, permission, scope)

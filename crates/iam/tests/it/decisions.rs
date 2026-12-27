@@ -80,6 +80,7 @@ fn deny(held_by: &[&str]) -> Outcome {
     Outcome::Deny {
         held_by: held_by.iter().map(|r| role(r)).collect(),
         rules: Vec::new(),
+        missing_tags: Default::default(),
     }
 }
 
@@ -695,7 +696,7 @@ fn nothing_locks_the_emergency_account_out() {
     let allowed = Ok(Outcome::Allow { by: By::Emergency });
     assert_eq!(ask(&facts, &who(true), WRITE), allowed);
     assert_eq!(belongs(&facts, &who(true), scope(&web)), Ok(true));
-    let asked = formulas_asked(&catalogue, &facts, &who(true), WRITE, scope(&web));
+    let asked = formulas_asked(&catalogue, &facts, &who(true), WRITE, None, scope(&web));
     assert_eq!(asked, Ok(Default::default()));
     assert!(ask(&facts, &who(false), WRITE).is_err());
     assert_eq!(belongs(&facts, &who(false), scope(&web)), Ok(false));

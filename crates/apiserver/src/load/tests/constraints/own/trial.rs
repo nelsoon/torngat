@@ -270,7 +270,7 @@ async fn a_trial_is_refused_as_a_save_and_a_create_are() {
     for formula in ["'late check'", NO_TIME, "'ends'"] {
         waits(&e, formula).await;
     }
-    e.st.formulas = crate::Formulas::at(e._dir.path().join("none"));
+    e.st.formulas = crate::Formulas::at(e._dir.path().join("none"), "none".into());
     waits(&e, "true").await;
     assert!(e.store.get(&at(OWN)).await.unwrap().is_none());
     assert!(e.made().await.is_empty());

@@ -435,7 +435,8 @@ fn an_account_adds_no_key_and_gives_no_role_that_does() {
             ask(&app),
             Outcome::Deny {
                 held_by: vec![],
-                rules: vec![]
+                rules: vec![],
+                missing_tags: Default::default(),
             },
             "{on}"
         );

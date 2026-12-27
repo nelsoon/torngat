@@ -549,9 +549,19 @@ impl Exchange {
         };
         let custom = read.roles(|name| read.binds(name));
         let evaluator = with_custom(state, evaluator, custom).map_err(|e| unchecked(&e))?;
-        let outcome = evaluator.decide(&read.facts, &who, reads, on.scope());
-        let outcome = outcome.map_err(|e| unchecked(&e))?;
-        Ok(Some(matches!(outcome, Outcome::Allow { .. })))
+        let question = Question {
+            who: &who,
+            permission: reads,
+            scope: on.scope(),
+            gives: None,
+        };
+        let judged = judge(state, &*evaluator, &mut read.facts, &question).await;
+        match judged.outcome {
+            Ok(outcome) => Ok(Some(matches!(outcome, Outcome::Allow { .. }))),
+            // They may have one, under a condition.
+            Err(Undecided::NoAnswer) => Err(ApiError::ConditionUnanswered),
+            Err(e) => Err(unchecked(&e)),
+        }
     }
 
     fn answer(

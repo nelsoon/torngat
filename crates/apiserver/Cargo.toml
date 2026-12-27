@@ -20,6 +20,10 @@ name = "describe"
 required-features = ["describe"]
 
 [[example]]
+name = "conditions"
+required-features = ["test-util"]
+
+[[example]]
 name = "limits"
 required-features = ["test-util"]
 

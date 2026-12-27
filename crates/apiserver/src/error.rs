@@ -8,7 +8,6 @@ use std::collections::BTreeMap;
 use axum::Json;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use torngat_api::Scope;
 use torngat_api::constraints::{ConstraintViolated, Violation};
 use torngat_api::custom_limit::{ConstraintFailed, Failure};
 use torngat_api::error::{ErrorBody, ErrorDetail, ErrorInfo, Status};
@@ -17,6 +16,7 @@ use torngat_api::iam::{
     PermissionDenied, RoleName,
 };
 use torngat_api::session::{ORGANIZATION_SESSIONS_FULL, PERSON_SESSIONS_FULL, SESSION_ENDED};
+use torngat_api::{Name, Scope};
 use torngat_seam::OpError;
 use torngat_seam::holds::Hold;
 use torngat_store::StoreError;
@@ -34,16 +34,28 @@ pub struct WouldDo {
     pub custom: Vec<RoleName>,
     /// The deny rules, by full name; then no role is named, as none would do.
     pub rules: Vec<String>,
+    /// The tags that a condition of them, or of a role binding of the caller, needs and that are not
+    /// there; for a caller who may read tags.
+    pub missing_tags: Vec<Name>,
 }
 
 impl WouldDo {
     /// That `permission` was refused on `resource`, and by which rules, if by any.
     fn says(&self, permission: torngat_iam::Permission, resource: &str) -> String {
-        if self.rules.is_empty() {
-            return format!("{permission} is not granted on {resource}");
+        let mut says = if self.rules.is_empty() {
+            format!("{permission} is not granted on {resource}")
+        } else {
+            let by = self.named_rules().join(", ");
+            format!("{permission} is denied on {resource} by {by}")
+        };
+        if !self.missing_tags.is_empty() {
+            let tags: Vec<_> = self.missing_tags.iter().map(Name::as_str).collect();
+            says += &format!(
+                ": a condition needs the tag {}, which it does not have",
+                tags.join(" or ")
+            );
         }
-        let by = self.named_rules().join(", ");
-        format!("{permission} is denied on {resource} by {by}")
+        says
     }
 
     fn named_rules(&self) -> &[String] {
@@ -222,7 +234,7 @@ pub enum ApiError {
     PermissionDenied {
         permission: torngat_iam::Permission,
         resource: String,
-        roles: WouldDo,
+        roles: Box<WouldDo>,
     },
     /// The operator froze what the request would change, or what it is in (#552). Only for a caller
     /// who may make the change otherwise: anyone else gets [`ApiError::PermissionDenied`], which does
@@ -253,7 +265,7 @@ pub enum ApiError {
         role: String,
         permission: torngat_iam::Permission,
         resource: String,
-        roles: WouldDo,
+        roles: Box<WouldDo>,
     },
     /// The caller makes a role with this permission, or adds it to one, and lacks it there
     /// themselves. The same.
@@ -264,7 +276,7 @@ pub enum ApiError {
     PermissionNotHeld {
         permission: torngat_iam::Permission,
         resource: String,
-        roles: WouldDo,
+        roles: Box<WouldDo>,
     },
     /// The same role is given to the same user, group or account there already: by the role binding
     /// `id`, which only a caller who may list them there is told.
@@ -296,6 +308,14 @@ pub enum ApiError {
          repaired"
     )]
     DenyRulesUnreadable,
+    /// A condition that could make the difference has no answer now, of a role binding that would let
+    /// the caller in or of a deny rule that would refuse them (#559). Told so to nobody else: whoever
+    /// gets it belongs to the organization. The same request may have another answer a moment later.
+    #[error(
+        "a condition of a role binding or of a deny rule has no answer now, and this request needs it: \
+         retry"
+    )]
+    ConditionUnanswered,
     /// A project cannot be made yet: what an earlier one of its name left is still being removed,
     /// and each request removes a part. It was not made, `503` with `Retry-After`.
     #[error("what the deleted {0} left is still being removed: retry")]
@@ -415,6 +435,7 @@ kinds! {
     PermissionUnchecked: SERVICE_UNAVAILABLE Unavailable true,
     PermissionUnread: SERVICE_UNAVAILABLE Unavailable true,
     DenyRulesUnreadable: SERVICE_UNAVAILABLE Unavailable true,
+    ConditionUnanswered: SERVICE_UNAVAILABLE Unavailable true,
     NotCleared: SERVICE_UNAVAILABLE Unavailable true,
     Internal: INTERNAL_SERVER_ERROR Internal false,
 }
@@ -457,8 +478,9 @@ impl ApiError {
         self.kind().code.is_server_error()
     }
 
-    /// Whether a caller may do something was not told because the store did not answer, or was not
-    /// asked for want of a place: asking again later helps, and nothing says that they may not.
+    /// Whether a caller may do something was not told because the store or the program that runs the
+    /// conditions did not answer, or was not asked for want of a place: asking again later helps, and
+    /// nothing says that they may not.
     pub(crate) fn is_unanswered(&self) -> bool {
         matches!(
             self,
@@ -466,6 +488,7 @@ impl ApiError {
                 | ApiError::KeyUnchecked
                 | ApiError::SignInUnchecked
                 | ApiError::PermissionUnread
+                | ApiError::ConditionUnanswered
         )
     }
 
@@ -477,7 +500,8 @@ impl ApiError {
 
     /// The one entry of the AIP-193 `details`: which bound on the requests served at once
     /// ([`crate::places`]) refused the request, or why the caller's token was, as the `reason` of an
-    /// `ErrorInfo`, or which role binding gives the same, which key of the account it is already, or that the limits cannot be read; or `FROZEN`
+    /// `ErrorInfo`, or which role binding gives the same, which key of the account it is already,
+    /// or that the limits cannot be read, or that a condition has no answer; or `FROZEN`
     /// as that, with what is frozen, the freeze's id, its level and the operator's reason; or the
     /// permission it lacks and the roles that would do ([`torngat_api::iam::PermissionDenied`]); or the
     /// limits it goes over ([`torngat_api::constraints::ConstraintViolated`]), or those without an answer.
@@ -499,6 +523,7 @@ impl ApiError {
             }
             ApiError::DeniedAfter(e) => return e.denied.detail(),
             ApiError::DenyRulesUnreadable => ("DENY_RULES_UNREADABLE", none),
+            ApiError::ConditionUnanswered => ("CONDITION_UNANSWERED", none),
             ApiError::LimitsUnreadable(_) => ("LIMITS_UNREADABLE", none),
             ApiError::CustomLimitsUnreadable(_) => ("CUSTOM_LIMITS_UNREADABLE", none),
             ApiError::KeyRecorded(name) => {
@@ -719,8 +744,9 @@ mod tests {
             custom: (0..custom)
                 .map(|i| RoleName::new(format!("r-{i}")).unwrap())
                 .collect(),
-            rules: Vec::new(),
+            ..WouldDo::default()
         };
+        let roles = |predefined: &[&str], custom: usize| Box::new(roles(predefined, custom));
         let acme = torngat_api::Name::new("acme").unwrap();
         let over = Violation::new("max_disks", "spec.disks", 4, &acme);
         let denied = ApiError::PermissionDenied {
@@ -729,7 +755,8 @@ mod tests {
             roles: WouldDo {
                 rules: vec![s("orgs/acme/denyRules/no-reads")],
                 ..WouldDo::default()
-            },
+            }
+            .into(),
         };
         let answers = [
             (
@@ -953,6 +980,10 @@ mod tests {
                 r#"{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"DENY_RULES_UNREADABLE"}],"message":"the deny rules of the organization cannot be used: nothing is allowed in it until they are repaired","status":"UNAVAILABLE"}}"#,
             ),
             (
+                ApiError::ConditionUnanswered,
+                r#"{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"CONDITION_UNANSWERED"}],"message":"a condition of a role binding or of a deny rule has no answer now, and this request needs it: retry","status":"UNAVAILABLE"}}"#,
+            ),
+            (
                 ApiError::NotCleared(s("project")),
                 r#"{"error":{"code":503,"message":"what the deleted project left is still being removed: retry","status":"UNAVAILABLE"}}"#,
             ),
@@ -979,6 +1010,20 @@ mod tests {
                     roles: roles(&[], MAX_CUSTOM_ROLES_NAMED + 1),
                 },
                 more.as_str(),
+            ),
+            // By a rule whose condition needs tags that are not there.
+            (
+                ApiError::PermissionDenied {
+                    permission: torngat_iam::Permission::ComputeInstancesGet,
+                    resource: s("orgs/acme"),
+                    roles: WouldDo {
+                        rules: vec![s("orgs/acme/denyRules/r1")],
+                        missing_tags: ["env", "team"].map(|t| Name::new(t).unwrap()).into(),
+                        ..WouldDo::default()
+                    }
+                    .into(),
+                },
+                r#"{"error":{"code":403,"details":[{"@type":"api.torngat/PermissionDenied","decided_by":["orgs/acme/denyRules/r1"],"permission":"compute.instances.get","reason":"DENIED_BY_RULE","resource":"orgs/acme","roles":[]}],"message":"compute.instances.get is denied on orgs/acme by orgs/acme/denyRules/r1: a condition needs the tag env or team, which it does not have","status":"PERMISSION_DENIED"}}"#,
             ),
             // A freeze whose record cannot be read.
             (
@@ -1038,14 +1083,16 @@ mod tests {
                 "PermissionUnchecked",
                 "PermissionUnread",
                 "DenyRulesUnreadable",
+                "ConditionUnanswered",
                 "NotCleared",
             ]
         );
-        assert_eq!(ApiError::kinds().len(), 51);
+        assert_eq!(ApiError::kinds().len(), 52);
     }
 
     /// What an open console waits for: a store that does not answer, in each form that a check of a
-    /// caller may give it, and no other answer, though it is a `503` too.
+    /// caller may give it, or a condition without an answer, and no other answer, though it is a `503`
+    /// too.
     #[test]
     fn only_what_the_store_did_not_answer_is_unanswered() {
         for e in [
@@ -1053,6 +1100,7 @@ mod tests {
             ApiError::KeyUnchecked,
             ApiError::SignInUnchecked,
             ApiError::PermissionUnread,
+            ApiError::ConditionUnanswered,
         ] {
             assert!(e.is_unanswered(), "{e:?}");
         }
@@ -1106,7 +1154,8 @@ mod tests {
             roles: WouldDo {
                 predefined: vec![RoleName::new("platform.admin").unwrap()],
                 ..WouldDo::default()
-            },
+            }
+            .into(),
         };
         let answer = async |e: ApiError| {
             let (head, body) = e.into_response().into_parts();

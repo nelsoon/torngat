@@ -1,5 +1,7 @@
 //! Deny rules, case by case: their stored form, whom each is about, and what it does to a decision.
 
+use std::collections::BTreeMap;
+
 use serde_json::{Value, json};
 use torngat_api::deny::{DenyPrincipal, DenyRuleError, NewDenyRuleSpec, PermissionSet};
 use torngat_api::iam::{
@@ -7,9 +9,9 @@ use torngat_api::iam::{
 };
 use torngat_api::identity::Groups;
 use torngat_iam::{
-    Account, By, Catalogue, DenyRuleDamage, DenyRuleRecord, Format, Give, MAX_DENY_RULE_RECORD_LEN,
-    Misread, Outcome, Owner, Permission, Provider, Scope, StoredDenyRule, Undecided, User, Who,
-    decide, first_lacking, formulas_asked, may_give, unusable_rules,
+    Account, By, Catalogue, DenyRuleDamage, DenyRuleRecord, Format, FormulaOf, Give, Gives,
+    MAX_DENY_RULE_RECORD_LEN, Misread, Outcome, Owner, Permission, Provider, Scope, StoredDenyRule,
+    Undecided, User, Who, decide, first_lacking, formulas_asked, may_give, unusable_rules,
 };
 use uuid::Uuid;
 
@@ -327,6 +329,7 @@ fn refused_by(rules: &[&str]) -> Result<Outcome, Undecided> {
     Ok(Outcome::Deny {
         held_by: Vec::new(),
         rules: rules.iter().map(|r| name(r)).collect(),
+        missing_tags: Default::default(),
     })
 }
 
@@ -656,7 +659,7 @@ fn a_condition_is_asked_before_a_freeze() {
         let mut facts = w.facts(&acme);
         facts.frozen = torngat_iam::Frozen::Whole;
         let formula = condition(text).formula;
-        facts.answers.extend(answer.map(|a| (formula, a)));
+        facts.answers.extend(answer.map(|a| (formula, a.into())));
         decide(&catalogue, &facts, &ann(), p, scope(&acme))
     };
     let (none, frozen) = (Err(Undecided::NoAnswer), Ok(Outcome::Frozen));
@@ -737,8 +740,9 @@ fn a_rule_whose_condition_has_no_answer_is_not_passed_over() {
     let nobody = user("nobody", Groups::Stated(Vec::new()));
     let ask = |rules: &[&StoredDenyRule], answer: Option<bool>, who: &Who, p| {
         let mut facts = with(rules.iter().map(|r| (*r).clone()).collect()).facts(&acme);
-        facts.answers.extend(answer.map(|a| (formula.clone(), a)));
-        let asked = formulas_asked(&catalogue, &facts, who, p, scope(&acme));
+        let answer = answer.map(|a| (formula.clone(), a.into()));
+        facts.answers.extend(answer);
+        let asked = formulas_asked(&catalogue, &facts, who, p, None, scope(&acme));
         let gives = first_lacking(&catalogue, &facts, who, &[p].into(), scope(&acme));
         let got = decide(&catalogue, &facts, who, p, scope(&acme));
         (got, asked.unwrap().len(), gives)
@@ -813,6 +817,73 @@ fn a_certain_lack_is_told_before_a_missing_answer() {
         matches!(give, Ok(Give::NotHeld(Some(p))) if p != WRITE),
         "{give:?}"
     );
+}
+
+/// A formula is asked where it is first stored, the organization before its rules and those before the
+/// project: what whoever administers a project writes there never moves one of the organization's
+/// behind theirs. For who gives a role, the rules on whatever it has are asked too, and not the
+/// others; a role that is not found has nothing.
+#[test]
+fn each_formula_is_asked_of_where_it_is_first_stored() {
+    let (catalogue, acme, prod) = (
+        Catalogue::predefined(),
+        org("acme"),
+        project("acme", "prod"),
+    );
+    let with_condition = |named: &str, text: &str, denied: Permission| {
+        let rule = rule(named, (prod.clone(), 3), &[users()], &[])
+            .rule
+            .unwrap();
+        let mut record = rule.record().clone();
+        record.condition = Some(condition(text));
+        record.spec.sets.clear();
+        record.spec.permissions = vec![denied.name().to_owned()];
+        StoredDenyRule::decode(named, &record.encode().unwrap())
+    };
+    let give = Permission::IamRoleBindingsCreate;
+    let mut w = with(vec![
+        with_condition("a", "all three", give),
+        with_condition("b", "rule and project", give),
+        with_condition("c", "rule on another", WRITE),
+    ]);
+    for (id, on, text) in [
+        (130, &prod, "all three"),
+        (131, &prod, "rule and project"),
+        (132, &prod, "project"),
+        (133, &acme, "all three"),
+        (134, &acme, "organization"),
+    ] {
+        w.grant(id, on, "admin", principal(CORP, "bob"));
+        w.bindings.last_mut().unwrap().condition = Some(condition(text));
+    }
+    let bob = user("bob", Groups::Stated(Vec::new()));
+    let facts = w.facts(&prod);
+    let asked = |gives: Option<&Gives>| {
+        let asked = formulas_asked(&catalogue, &facts, &bob, give, gives, scope(&prod));
+        let asked = asked.unwrap().into_iter();
+        asked.map(|(f, of)| (f.text.clone(), of)).collect()
+    };
+    let always = [
+        ("all three".to_owned(), FormulaOf::Root),
+        ("organization".to_owned(), FormulaOf::Root),
+        ("project".to_owned(), FormulaOf::Below),
+        ("rule and project".to_owned(), FormulaOf::Rules),
+    ];
+    let mut with_c = BTreeMap::from(always.clone());
+    with_c.insert("rule on another".to_owned(), FormulaOf::Rules);
+    let always = BTreeMap::from(always);
+    let of = |r: &str| Gives::Role(role(r), None);
+    for (gives, want) in [
+        (None, &always),
+        (Some(of("viewer")), &always),
+        (Some(of("no-such-role")), &always),
+        (Some(of("editor")), &with_c),
+        (Some(Gives::Permissions([READ].into())), &always),
+        (Some(Gives::Permissions([READ, WRITE].into())), &with_c),
+    ] {
+        let got: BTreeMap<_, _> = asked(gives.as_ref());
+        assert_eq!(&got, want, "{gives:?}");
+    }
 }
 
 /// A rule holds back giving a role as a missing permission does: nobody lets someone else in with

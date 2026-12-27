@@ -1,8 +1,9 @@
-//! The program that checks and runs customers' formulas (#561; `formulas/`), as this API asks it.
+//! The program that checks and runs customers' formulas (`formulas/`), as this API asks it: one of its
+//! units for custom limits (#561), another for the conditions of role bindings and deny rules (#559).
 //!
-//! It takes few requests at once, of all organizations together ([`CONNECTIONS`]). So one
-//! organization has at most [`PER_ORGANIZATION`] with it ([`Formulas::turn`]): one whose formulas
-//! take long leaves places for the others.
+//! Each takes few requests at once, of all organizations together ([`CONNECTIONS`]). So one
+//! organization has at most [`PER_ORGANIZATION`] with it ([`Formulas::turn`],
+//! [`Formulas::conditions`]): one whose formulas take long leaves places for the others.
 
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Deref;
@@ -10,16 +11,27 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use time::OffsetDateTime;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 use torngat_api::Name;
-use torngat_formula_client::{ANSWER_WITHIN, CONNECTIONS, CallError, Formulas as Client};
+use torngat_formula_client::{
+    ANSWER_WITHIN, Answered, CONNECTIONS, CallError, Down, Evaluated, Formulas as Client,
+};
 
 use crate::ApiError;
 
-/// Requests of one organization with the program at once.
+/// Requests of one organization at once with the unit for limits, and with that for conditions.
 const PER_ORGANIZATION: usize = 2;
-const _: () = assert!(PER_ORGANIZATION < CONNECTIONS);
+/// Those of them for conditions on its projects, which whoever administers a project can make slow:
+/// one is left for the conditions of the organization itself.
+const OF_PROJECTS: usize = 1;
+const _: () = assert!(OF_PROJECTS < PER_ORGANIZATION && PER_ORGANIZATION < CONNECTIONS);
+
+/// How long the conditions of one decision may take in all: the turns, the connections and what is
+/// asked again. The program gives a request 200 ms; the first run of the most that can be stored in one
+/// takes about 160 ms on a workstation, the next about 15.
+pub(crate) const DECIDED_WITHIN: Duration = Duration::from_millis(500);
 
 /// The program, shared by the clones of a state; none for a side of the API that cannot reach it.
 #[derive(Debug, Clone, Default)]
@@ -28,11 +40,33 @@ pub struct Formulas(Option<Arc<Program>>);
 #[derive(Debug)]
 struct Program {
     limits: Client,
-    /// Of each organization that has a request with it or waits for its turn.
-    turns: Mutex<HashMap<Name, Arc<Semaphore>>>,
+    conditions: Client,
+    of_limits: Turns,
+    of_conditions: Turns,
+    /// Taken before one [`Program::of_conditions`].
+    of_projects: Turns,
+    decided_within: Duration,
 }
 
-/// A turn with the program, given back when it is dropped.
+/// The turns of each organization that has a request with the program or waits for its turn.
+#[derive(Debug, Default)]
+struct Turns(Mutex<HashMap<Name, Arc<Semaphore>>>);
+
+impl Turns {
+    /// One of the `most` turns of `org`, once it is free.
+    async fn of(&self, org: &Name, most: usize) -> Option<OwnedSemaphorePermit> {
+        let turns = {
+            let mut turns = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            // Whoever has a turn or waits for one holds the semaphore.
+            turns.retain(|_, of| Arc::strong_count(of) > 1);
+            let new = || Arc::new(Semaphore::new(most));
+            turns.entry(org.clone()).or_insert_with(new).clone()
+        };
+        turns.acquire_owned().await.ok()
+    }
+}
+
+/// A turn with the unit for limits, given back when it is dropped.
 #[derive(Debug)]
 pub(crate) struct Turn<'a> {
     limits: &'a Client,
@@ -47,15 +81,35 @@ impl Deref for Turn<'_> {
     }
 }
 
+/// What the formulas of conditions are asked about: the tags of a node and the time.
+#[derive(Debug)]
+pub(crate) struct AskedOf {
+    pub(crate) tags: BTreeMap<Name, String>,
+    pub(crate) time: OffsetDateTime,
+}
+
 impl Formulas {
-    /// The program that serves `socket`. Nothing is asked yet.
-    pub fn at(socket: PathBuf) -> Self {
-        Self::new(Client::new(socket))
+    /// The programs that serve these sockets, for limits and for conditions. Nothing is asked yet.
+    pub fn at(limits: PathBuf, conditions: PathBuf) -> Self {
+        let clients = (Client::new(limits), Client::for_conditions(conditions));
+        Self::new(clients.0, clients.1, DECIDED_WITHIN)
     }
 
-    pub(crate) fn new(limits: Client) -> Self {
-        let turns = Mutex::default();
-        Self(Some(Arc::new(Program { limits, turns })))
+    pub(crate) fn new(limits: Client, conditions: Client, decided_within: Duration) -> Self {
+        Self(Some(Arc::new(Program {
+            limits,
+            conditions,
+            of_limits: Turns::default(),
+            of_conditions: Turns::default(),
+            of_projects: Turns::default(),
+            decided_within,
+        })))
+    }
+
+    /// How long the conditions of one decision may take ([`DECIDED_WITHIN`]).
+    pub(crate) fn decided_within(&self) -> Duration {
+        let program = self.0.as_ref();
+        program.map_or(DECIDED_WITHIN, |p| p.decided_within)
     }
 
     /// A turn for `org`, waited for as long as for a place at the program. To be held by a task of its
@@ -66,20 +120,41 @@ impl Formulas {
                 "orgs/{org} is the platform's own: it has no limits with a formula"
             )));
         };
-        let turns = {
-            let mut turns = program.turns.lock().unwrap_or_else(PoisonError::into_inner);
-            // Whoever has a turn or waits for one holds the semaphore.
-            turns.retain(|_, of| Arc::strong_count(of) > 1);
-            let new = || Arc::new(Semaphore::new(PER_ORGANIZATION));
-            turns.entry(org.clone()).or_insert_with(new).clone()
-        };
-        match timeout(ANSWER_WITHIN, turns.acquire_owned()).await {
-            Ok(Ok(permit)) => Ok(Turn {
+        let turn = program.of_limits.of(org, PER_ORGANIZATION);
+        match timeout(ANSWER_WITHIN, turn).await {
+            Ok(Some(permit)) => Ok(Turn {
                 limits: &program.limits,
                 _permit: permit,
             }),
             _ => Err(unanswered(org, CallError::Busy)),
         }
+    }
+
+    /// The results of these formulas of `org`'s conditions, `on_project` when they are of role bindings
+    /// on a project. It waits for a turn as long as its caller does. The turn is held until the program
+    /// has answered, also when nobody waits any more: the program is still at work on it.
+    pub(crate) async fn conditions(
+        &self,
+        org: &Name,
+        on_project: bool,
+        formulas: Vec<String>,
+        of: &Arc<AskedOf>,
+    ) -> Result<Answered<Evaluated>, CallError> {
+        let program = self.0.clone().ok_or(CallError::Down(Down::NoSocket))?;
+        let of_project = match on_project {
+            true => program.of_projects.of(org, OF_PROJECTS).await,
+            false => None,
+        };
+        let turn = program.of_conditions.of(org, PER_ORGANIZATION).await;
+        let of = of.clone();
+        let asked = tokio::spawn(async move {
+            let _turns = (turn, of_project);
+            let formulas: Vec<_> = formulas.iter().map(String::as_str).collect();
+            let conditions = &program.conditions;
+            let asked = conditions.evaluate_conditions(&formulas, &of.tags, of.time);
+            asked.await
+        });
+        asked.await.unwrap_or(Err(CallError::Lost))
     }
 }
 
@@ -118,13 +193,14 @@ mod tests {
     async fn an_organization_has_two_of_the_program_s_places() {
         let name = |n: &str| Name::new(n).unwrap();
         let (acme, corp) = (name("acme"), name("corp"));
-        let program = Formulas::at("nowhere".into());
+        let program = Formulas::at("nowhere".into(), "nowhere".into());
         let first = program.turn(&acme).await.unwrap();
         let second = program.turn(&acme).await.unwrap();
         let refused = program.turn(&acme).await.unwrap_err();
         assert!(matches!(refused, ApiError::FormulasUnanswered));
         let other = program.turn(&corp).await.unwrap();
-        let count = || program.0.as_ref().unwrap().turns.lock().unwrap().len();
+        let turns = &program.0.as_ref().unwrap().of_limits.0;
+        let count = || turns.lock().unwrap().len();
         assert_eq!(count(), 2);
         // One that waits gets the turn of one that ends.
         let (third, ()) = tokio::join!(program.turn(&acme), async { drop(first) });

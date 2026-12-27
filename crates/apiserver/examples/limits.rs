@@ -130,7 +130,7 @@ async fn main() -> Result<(), Failure> {
         .put(key("platform/volumetypes/fast")?, fast, any)
         .await?;
     let mut st = testing::state(&store, dir.path());
-    st.formulas = Formulas::at(socket.clone());
+    st.formulas = Formulas::at(socket.clone(), "no-conditions".into());
     let api = Api { st, store };
 
     let running = Running(Command::new(program).arg(&socket).spawn()?);

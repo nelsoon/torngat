@@ -25,7 +25,7 @@ mod role;
 mod session;
 mod tag;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
@@ -37,9 +37,9 @@ use uuid::Uuid;
 pub use account::{AccountKey, AccountKeyCount, AccountKeyRecord, AccountRecord, KeyOwner};
 pub use class::Class;
 pub use condition::{
-    Condition, ConditionBound, Formula, FormulaEnv, MAX_CONDITION_BYTES_PER_NODE,
-    MAX_CONDITION_LEN, MAX_CONDITIONS_PER_NODE, MAX_FORMULA_LEN, MAX_FORMULAS_ASKED, NamedTag,
-    NamedValue, room_for,
+    Answer, Condition, ConditionBound, Formula, FormulaEnv, FormulaOf,
+    MAX_CONDITION_BYTES_PER_NODE, MAX_CONDITION_LEN, MAX_CONDITIONS_PER_NODE, MAX_FORMULA_LEN,
+    MAX_FORMULAS_ASKED, NamedTag, NamedValue, room_for,
 };
 pub use custom::{
     Custom, CustomOwner, DamagedRole, Format, RoleDamage, StoredRole, StoredRoles, decode_roles,
@@ -205,6 +205,15 @@ impl fmt::Display for Scope<'_> {
     }
 }
 
+/// What a request gives of what its caller holds themselves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Gives {
+    /// A role, and its owner, to someone.
+    Role(RoleName, Option<RoleOwner>),
+    /// Permissions, to a role that is made or changed.
+    Permissions(BTreeSet<Permission>),
+}
+
 /// Decides whether a caller has a permission. Only `Ok(Outcome::Allow { .. })` lets a request go on.
 /// The gate's is [`Roles`]; a trait for the gate's own tests.
 pub trait Evaluator: fmt::Debug + Send + Sync {
@@ -265,7 +274,21 @@ pub trait Evaluator: fmt::Debug + Send + Sync {
         Ok(Outcome::Deny {
             held_by: Vec::new(),
             rules: Vec::new(),
+            missing_tags: BTreeSet::new(),
         })
+    }
+
+    /// The formulas whose answers the questions above need ([`formulas_asked`]). An evaluator that does
+    /// not say is given none.
+    fn formulas_asked<'a>(
+        &self,
+        _facts: &'a Facts,
+        _who: &Who,
+        _permission: Permission,
+        _gives: Option<&Gives>,
+        _scope: Scope<'_>,
+    ) -> Result<BTreeMap<&'a Formula, FormulaOf>, Undecided> {
+        Ok(BTreeMap::new())
     }
 
     /// The custom roles to name to `who` in a refusal of `permission` ([`custom_roles_for`]).
@@ -344,6 +367,17 @@ impl Evaluator for Roles {
         scope: Scope<'_>,
     ) -> Result<Outcome, Undecided> {
         decide_for_giving(&self.0, facts, who, permission, scope)
+    }
+
+    fn formulas_asked<'a>(
+        &self,
+        facts: &'a Facts,
+        who: &Who,
+        permission: Permission,
+        gives: Option<&Gives>,
+        scope: Scope<'_>,
+    ) -> Result<BTreeMap<&'a Formula, FormulaOf>, Undecided> {
+        formulas_asked(&self.0, facts, who, permission, gives, scope)
     }
 
     fn custom_roles(

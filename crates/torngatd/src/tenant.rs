@@ -61,9 +61,13 @@ pub(crate) const DATA: &str = "/var/lib/torngat-controller-tenant";
 pub(crate) const BUSY: &str = "a customers' program is running on this state directory (stop it \
                     first: `systemctl stop torngat-controller-tenant`)";
 
-/// The formula program's socket on a node (`torngat-formulas.service`), in a directory that only this
-/// program's user can enter.
-const FORMULAS: &str = "/run/torngat-formulas/s";
+/// The sockets of the formula program's two units on a node, for custom limits
+/// (`torngat-formulas.service`) and for conditions (`torngat-formulas-conditions.service`), each in a
+/// directory that only this program's user can enter.
+const FORMULAS: [&str; 2] = [
+    "/run/torngat-formulas/s",
+    "/run/torngat-formulas-conditions/s",
+];
 
 /// The flags of its listeners.
 pub(crate) const FLAGS: [&str; 2] = ["--api", "--api-tls"];
@@ -106,11 +110,14 @@ impl Args {
         ProviderKeys::new()
     }
 
-    /// The formula program's socket: in the child form, where a test can put one. It need not be
-    /// there: what asks it is then refused.
-    fn formulas(&self) -> PathBuf {
-        let child = self.seam_dir.as_ref().map(|dir| dir.join("formulas"));
-        child.unwrap_or_else(|| FORMULAS.into())
+    /// The formula program's sockets: in the child form, where a test can put them. They need not be
+    /// there: what asks one is then refused.
+    fn formulas(&self) -> Formulas {
+        let [limits, conditions] = match &self.seam_dir {
+            Some(dir) => ["formulas", "formulas-conditions"].map(|name| dir.join(name)),
+            None => FORMULAS.map(PathBuf::from),
+        };
+        Formulas::at(limits, conditions)
     }
 
     /// The web interface, if this installation has one, and the certificate of its API.
@@ -193,7 +200,7 @@ async fn services(a: &Args, web: Option<Web>, client: Client) -> Res<Running> {
         leader: Leader::new(client.clone(), client.records()),
         current: current.clone(),
         places: places.clone(),
-        formulas: Formulas::at(a.formulas()),
+        formulas: a.formulas(),
     })?;
     let (stop, stopped) = Stop::new();
     let keys = a.provider_keys();

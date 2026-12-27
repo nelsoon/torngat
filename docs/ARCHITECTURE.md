@@ -831,7 +831,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
      the session they came with (`Session`: `GET` and `DELETE /v1/orgs/{org}/sessions/current`). A
      person, or a service account, calls the routes of an organization and of what is in it, and no other, so not `GET /v1/roles`. The gate
      reads what the decision needs (`load.rs`, below) and the evaluator (`torngat_iam::Evaluator`) decides; only
-     an allow goes on, a denial is `403`, a read or an evaluation that fails `503`. Then the request is served here or sent to the leader. (A path that does
+     an allow goes on, a denial is `403`, a read or an evaluation that fails `503`. Where a role binding or a deny
+     rule has a condition that could change the answer, the program that judges it is asked in between (`conditions.rs`, below). Then the request is served here or sent to the leader. (A path that does
      not decode gives no scope and no decision: `400` where it is served, else sent on.)
 
   `crates/iam` holds the principal, the catalogue of permissions (`service.resource.verb`, no
@@ -965,7 +966,22 @@ Only the API writes a type's record; the controller's passes read it, whether it
   key with a hyphen), and the check answers which keys and values those are. A time is compared with another, or with one
   that is written (`timestamp('2027-03-01T00:00:00Z')`); there are no durations. The API gives the time: the program never
   reads a clock for it. In the client that is `Formulas::for_conditions`, `check_conditions` (32 formulas at most, as its answer repeats the values) and `evaluate_conditions`. It
-  has a unit of its own on a node ([the formula program](#the-formula-program)); nothing asks it yet.
+  has a unit of its own on a node ([the formula program](#the-formula-program)).
+
+  The API asks it in **one place**, `judge` in `crates/apiserver/src/conditions.rs`, which makes every decision on a caller:
+  1. It asks the evaluator. When that decides, no formula is asked: nearly every request ends here.
+  2. When a condition without an answer keeps it open (`NoAnswer`), `formulas_asked` names the formulas that could make
+     the difference, those of the rules on what the caller gives to others too, each with where it is stored.
+  3. The tags of the node are put under the names that these formulas have for them, found by the uids in their records.
+  4. Those of the organization's role bindings and those of its deny rules are asked at the same time, in a request
+     each. Then the evaluator is asked again; only while it is still open are those of the project's role bindings asked.
+  5. What the program says goes into `Facts::answers`, and the evaluator decides with it. A formula without an answer
+     is not there.
+
+  All of it has 500 ms (`DECIDED_WITHIN` in `formulas.rs`), with one time of day. `formulas.rs` also has the turns: two requests of
+  one organization at once, one of them for its projects. An answer is true, false, or that the formula needs a tag
+  that the node does not have, which gives nothing and does refuse. Without one the request is answered `503`, reason
+  `CONDITION_UNANSWERED`.
 
   `GET /v1/roles` and `GET /v1/roles/{role}` (`crates/apiserver/src/roles.rs`) answer the predefined roles from
   the catalogue, the same for every caller; nothing is read.

@@ -43,6 +43,7 @@
 //!   than those of [`everybody`]; a node that is not active, a provider that is not enabled.
 
 use time::OffsetDateTime;
+use torngat_api::Name;
 use torngat_api::deny::{DenyPrincipal, NewDenyRuleSpec, PermissionSet};
 use torngat_api::iam::{
     ACCOUNT_KEY_ROLE, AccountOwner, AccountRef, Identity, Node, Origin, Principal, RoleOwner,
@@ -50,9 +51,10 @@ use torngat_api::iam::{
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::{State, StateKey};
 use torngat_iam::{
-    Account, BindingRecord, By, Catalogue, CustomOwner, DenyRuleRecord, Facts, Format, Give,
-    NodeFacts, Outcome, Owner, Permission, Provider, StoredBinding, StoredDenyRule, StoredRole,
-    Tags, Undecided, User, Who, decide, decode_roles, formulas_asked, may_give,
+    Account, Answer, BindingRecord, By, Catalogue, CustomOwner, DenyRuleRecord, Facts, Format,
+    FormulaOf, Give, Gives as Given, NodeFacts, Outcome, Owner, Permission, Provider,
+    StoredBinding, StoredDenyRule, StoredRole, Tags, Undecided, User, Who, decide, decode_roles,
+    formulas_asked, may_give,
 };
 
 use crate::model::means;
@@ -133,8 +135,17 @@ enum When {
     Always,
     True,
     False,
+    /// It needs a tag that the node does not have (Q810).
+    NoTag,
     /// Its formula has no answer.
     Open,
+}
+
+impl When {
+    /// Whether a rule with it refuses.
+    fn refuses(self) -> bool {
+        matches!(self, Self::Always | Self::True | Self::NoTag)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -389,14 +400,30 @@ impl Case {
     }
 
     /// The rules that refuse the caller, by their places in the list: those without a condition, or
-    /// when there is none, those whose condition is true.
+    /// when there is none, those whose condition is true or needs a tag that is not there.
     fn refusing(&self) -> Vec<usize> {
-        let when = match self.is_denied(When::Always) {
-            true => When::Always,
-            false => When::True,
+        let always = self.is_denied(When::Always);
+        let refuses = |r: &Rule| match always {
+            true => r.when == When::Always,
+            false => r.when.refuses(),
         };
-        let refuses = |n: &usize| self.rules[*n].when == when && self.denies(&self.rules[*n]);
+        let refuses = |n: &usize| refuses(&self.rules[*n]) && self.denies(&self.rules[*n]);
         (0..self.rules.len()).filter(refuses).collect()
+    }
+
+    /// The tags that a refusal names: those that a rule that refuses needs; or, where no grant lets the
+    /// caller in, those that a grant to them needs.
+    fn missing(&self) -> Vec<String> {
+        if self.granted() {
+            let refusing = self.refusing().into_iter();
+            let refusing = refusing.filter(|n| self.rules[*n].when == When::NoTag);
+            return refusing.map(|n| format!("of-r{n}")).collect();
+        }
+        let needs = |g: &Grant| g.when == When::NoTag && self.has(When::NoTag) && self.counts(g);
+        let grants = (100..).zip(&self.grants).filter(|(_, g)| needs(g));
+        grants
+            .map(|(id, _): (u128, _)| format!("of-{id}"))
+            .collect()
     }
 
     /// Whether the caller has the permission by a grant with this condition, that aside.
@@ -406,8 +433,9 @@ impl Case {
     }
 
     /// The formulas to ask: of each grant with a condition that counts, unless one without does; and
-    /// when any counts, of each rule with one that would refuse, unless one without does.
-    fn asked(&self) -> Vec<String> {
+    /// when any counts, of each rule with one that would refuse, unless one without does. Each with
+    /// where it is stored.
+    fn asked(&self) -> Vec<(String, FormulaOf)> {
         if !WHENS.iter().any(|w| self.has(*w)) {
             return Vec::new();
         }
@@ -415,8 +443,14 @@ impl Case {
         let grants = grants.filter(|_| !self.has(When::Always));
         let rules = (0..).zip(&self.rules).filter(|(_, r)| self.denies(r));
         let rules = rules.filter(|_| !self.is_denied(When::Always));
-        let grants = grants.map(|(id, _): (u128, _)| format!("grant {id}"));
-        let rules = rules.map(|(n, _): (usize, _)| format!("rule {n}"));
+        let grants = grants.map(|(id, g): (u128, _)| {
+            let of = match g.on {
+                Platform | Acme | Umbrella => FormulaOf::Root,
+                Eng | Web | Db => FormulaOf::Below,
+            };
+            (format!("grant {id}"), of)
+        });
+        let rules = rules.map(|(n, _): (usize, _)| (format!("rule {n}"), FormulaOf::Rules));
         grants.chain(rules).collect()
     }
 
@@ -573,16 +607,22 @@ impl Case {
             now: None,
             answers: Default::default(),
         };
-        let answer = |when, of: String| match when {
-            When::Always | When::Open => None,
-            When::True => Some((condition(&of).formula, true)),
-            When::False => Some((condition(&of).formula, false)),
+        let answer = |when, of: String, tag: String| {
+            let answer = match when {
+                When::Always | When::Open => return None,
+                When::True => Answer::True,
+                When::False => Answer::False,
+                When::NoTag => Answer::NoTag([name(&tag)].into()),
+            };
+            Some((condition(&of).formula, answer))
         };
         for (n, r) in self.rules.iter().enumerate() {
-            facts.answers.extend(answer(r.when, format!("rule {n}")));
+            let answer = answer(r.when, format!("rule {n}"), format!("of-r{n}"));
+            facts.answers.extend(answer);
         }
         for (id, g) in (100..).zip(&self.grants) {
-            facts.answers.extend(answer(g.when, format!("grant {id}")));
+            let answer = answer(g.when, format!("grant {id}"), format!("of-{id}"));
+            facts.answers.extend(answer);
             let on = self.path().iter().position(|p| *p == g.on);
             if let Some(on) = on {
                 facts.chain[on].bindings.push(g.stored(id));
@@ -979,9 +1019,14 @@ impl Size {
                         let mut whens = (case.grants.iter().map(|g| g.when))
                             .chain(case.rules.iter().map(|r| r.when));
                         if whens.any(|w| w != When::Always) {
-                            let asked = formulas_asked(&catalogue, &facts, who, *p, scope(&node));
+                            let on = scope(&node);
+                            let asked = formulas_asked(&catalogue, &facts, who, *p, None, on);
                             agrees &= match asked {
-                                Ok(asked) => asked.iter().map(|f| &f.text).eq(&case.asked()),
+                                Ok(asked) => {
+                                    let asked =
+                                        asked.into_iter().map(|(f, of)| (f.text.clone(), of));
+                                    asked.eq(case.asked())
+                                }
                                 Err(e) => case.stops() && e == Undecided::UnreadableDenyRule,
                             };
                         }
@@ -1092,7 +1137,11 @@ impl Case {
                         By::Binding { id, .. } => counts(*id),
                     }
             }
-            Ok(Outcome::Deny { held_by, rules }) => {
+            Ok(Outcome::Deny {
+                held_by,
+                rules,
+                missing_tags,
+            }) => {
                 let told = held_by.iter().map(|r| r.as_str());
                 let known = if self.is_withheld() { &[] } else { known };
                 // S-R25: an account is not told of the role that it can never hold.
@@ -1105,6 +1154,7 @@ impl Case {
                 !expected
                     && !self.stops()
                     && !self.is_open()
+                    && missing_tags.iter().map(Name::as_str).eq(&self.missing())
                     && if self.granted() {
                         held_by.is_empty() && *rules == refusing
                     } else {
@@ -1418,13 +1468,20 @@ fn every_question_with_one_rule_and_tags() {
     compared.end(145_112, 55_024);
 }
 
-const WHENS: [When; 4] = [When::Always, When::True, When::False, When::Open];
+const WHENS: [When; 5] = [
+    When::Always,
+    When::True,
+    When::False,
+    When::NoTag,
+    When::Open,
+];
 
 fn when(g: &Grant, when: When) -> Grant {
     Grant { when, ..*g }
 }
 
-/// A condition that is true, one that is false and one without an answer, on every grant there can be:
+/// A condition that is true, one that is false, one that needs a tag that is not there and one without an
+/// answer, on every grant there can be:
 /// only the first allows, and only where the same grant without one would.
 #[test]
 fn every_question_with_a_condition() {
@@ -1435,7 +1492,7 @@ fn every_question_with_a_condition() {
         let sets = sets.map(|g| (g, vec![]));
         ONE.ask(asked, &states(asked, 0, 0), sets, &mut compared);
     }
-    compared.end(436_696, 34_024);
+    compared.end(545_870, 42_422);
 }
 
 /// With two grants, each with a condition or without: one that is false or has no answer takes nothing
@@ -1453,7 +1510,7 @@ fn every_question_with_two_conditions() {
         let sets = sets.map(|g| (g, vec![]));
         TWO.ask(asked, &states(asked, 0, 0), sets, &mut compared);
     }
-    compared.end(400_000, 46_400);
+    compared.end(625_000, 58_400);
 }
 
 /// With a rule: whom it refuses is refused whatever the condition, and is told of the rule only once
@@ -1470,7 +1527,7 @@ fn every_question_with_a_condition_and_a_rule() {
         });
         RULED.ask(asked, &states(asked, 0, 0), sets, &mut compared);
     }
-    compared.end(17_072, 3_868);
+    compared.end(21_340, 4_256);
 }
 
 /// A rule with a condition refuses as one without does, unless the condition is false: with one that
@@ -1488,7 +1545,7 @@ fn every_question_with_a_rule_that_has_a_condition() {
         });
         RULED.ask(asked, &states(asked, 0, 0), sets, &mut compared);
     }
-    compared.end(68_288, 15_748);
+    compared.end(106_700, 21_556);
 }
 
 /// With two rules, each with a condition or without: one that is false or has no answer takes nothing
@@ -1505,7 +1562,7 @@ fn every_question_with_two_rules_that_have_conditions() {
         });
         RULED.ask(asked, &states(asked, 0, 0), sets, &mut compared);
     }
-    compared.end(203_456, 49_420);
+    compared.end(317_900, 76_228);
 }
 
 /// I10: whatever the answer to a condition, what is held under it is not given to another.
@@ -1518,7 +1575,7 @@ fn a_role_is_not_given_by_who_holds_it_under_a_condition() {
         let cases = cases.map(|g| Case::new(asked, vec![g]));
         ask_giving(asked, ONE.callers, cases, &mut compared);
     }
-    compared.end(629_356, 25_797);
+    compared.end(786_695, 32_219);
 }
 
 /// Q759 a: the condition of a rule counts as it is, where the role is given: one that is false takes
@@ -1539,7 +1596,7 @@ fn a_role_is_given_as_the_condition_of_a_rule_says() {
         });
         ask_giving(asked, RULED.callers, cases, &mut compared);
     }
-    compared.end(30_184, 6_528);
+    compared.end(37_730, 8_125);
 }
 
 /// Asks in each of these cases, about `asked`, of each caller whether they may give each role there.
@@ -1579,14 +1636,27 @@ fn ask_giving(
                 let expected = of_this_side && lacks.is_empty() && !is_open;
                 let got = may_give(&catalogue, &facts, &who, &role(called), scope(&node));
                 // No role of the other side is given, not by the key either.
-                let agrees = match &got {
-                    Ok(Give::Yes) => expected,
-                    Ok(Give::NoSuchRole) => !of_this_side,
-                    Ok(Give::NotHeld(Some(p))) => lacks.contains(&p) && !case.stops(),
-                    Err(Undecided::UnreadableDenyRule) => of_this_side && case.stops(),
-                    Err(Undecided::NoAnswer) => is_open && lacks.is_empty() && !case.stops(),
-                    _ => false,
-                };
+                // The answers to what is asked for it are all that it needs, for who may make one.
+                let given = Given::Role(role(called), None);
+                let make = Permission::IamRoleBindingsCreate;
+                let on = scope(&node);
+                let asked = formulas_asked(&catalogue, &facts, &who, make, Some(&given), on);
+                let mut fewer = facts.clone();
+                fewer
+                    .answers
+                    .retain(|f, _| asked.as_ref().is_ok_and(|a| a.contains_key(f)));
+                let makes = decide(&catalogue, &fewer, &who, make, on);
+                let is_asked = !matches!(makes, Ok(Outcome::Allow { .. }))
+                    || may_give(&catalogue, &fewer, &who, &role(called), on) == got;
+                let agrees = is_asked
+                    && match &got {
+                        Ok(Give::Yes) => expected,
+                        Ok(Give::NoSuchRole) => !of_this_side,
+                        Ok(Give::NotHeld(Some(p))) => lacks.contains(&p) && !case.stops(),
+                        Err(Undecided::UnreadableDenyRule) => of_this_side && case.stops(),
+                        Err(Undecided::NoAnswer) => is_open && lacks.is_empty() && !case.stops(),
+                        _ => false,
+                    };
                 compared.one(case.size(), agrees, expected, || {
                     format!("{case:#?}\nto give {called}: {expected}\ngot: {got:?}")
                 });
