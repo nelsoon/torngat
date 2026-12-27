@@ -4,8 +4,8 @@
 //! One request, sent once: a code works once. It goes where the provider's own discovery document
 //! says (kept with its keys, [`KeySet`](crate::KeySet)), by the rules of their fetch
 //! (`crate::fetch`): to an address that was checked, no redirect followed, in the same times. Of the
-//! answer the ID token is taken and nothing else. One that refuses is not read: a provider may
-//! repeat in it what it was sent.
+//! answer the ID token is taken and nothing else. Of one that refuses, one word is compared with a
+//! constant and none is kept or told: a provider may repeat in it what it was sent.
 
 use hyper::{StatusCode, Uri};
 use serde::Deserialize;
@@ -58,9 +58,12 @@ pub enum CodeError {
     /// As [`FetchError::Unreachable`]. The code may be used up.
     #[error("the provider cannot be reached")]
     Unreachable,
-    /// The code, or the client and its secret: the provider's word for which is not read.
-    #[error("the provider refused the code or the client")]
+    /// This code, its verifier or its return address (`invalid_grant`, RFC 6749, 5.2).
+    #[error("the provider refused the code")]
     Refused,
+    /// Our client or its request: its secret was deleted there, say. No other code would do.
+    #[error("the provider refused the client")]
+    Client,
     #[error("the provider answered something else than an ID token")]
     NoToken,
 }
@@ -80,6 +83,18 @@ impl From<Failed> for Failed<CodeError> {
 #[derive(Deserialize)]
 struct Given {
     id_token: String,
+}
+
+/// The word of an answer that refuses (RFC 6749, 5.2).
+#[derive(Deserialize)]
+struct Refusal<'a> {
+    error: &'a str,
+}
+
+/// Whether a refusal is of the code. Without a word that says so it is not: beginning again would
+/// help nobody.
+fn of_the_code(refusal: &[u8]) -> bool {
+    serde_json::from_slice::<Refusal<'_>>(refusal).is_ok_and(|r| r.error == "invalid_grant")
 }
 
 impl Fetcher {
@@ -116,14 +131,20 @@ impl Fetcher {
         let answer = self.dial(&tls).post(endpoint, form, place).await;
         let answer = answer.map_err(|e| unreachable(e.kind()))?;
         let failed = |error, why| Err(Failed { error, why });
-        match answer.status() {
-            StatusCode::OK => {}
-            // RFC 6749, 5.2.
-            StatusCode::BAD_REQUEST => return failed(CodeError::Refused, "a status of 400"),
-            StatusCode::UNAUTHORIZED => return failed(CodeError::Refused, "a status of 401"),
+        let refused = match answer.status() {
+            StatusCode::OK => false,
+            StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED => true,
             _ => return failed(CodeError::NoToken, "a status other than 200, 400 and 401"),
+        };
+        let answer = read(answer, MAX_DOCUMENT_BYTES).await;
+        if refused {
+            return match answer {
+                Ok(answer) if of_the_code(&answer) => failed(CodeError::Refused, "invalid_grant"),
+                Err(cut) if cut.error == FetchError::Unreachable => Err(cut.into()),
+                _ => failed(CodeError::Client, "a refusal other than invalid_grant"),
+            };
         }
-        let answer = read(answer, MAX_DOCUMENT_BYTES).await?;
+        let answer = answer?;
         // The parser's error is dropped: it can quote the answer.
         match serde_json::from_slice::<Given>(&answer) {
             Ok(given) => Ok(IdToken(Zeroizing::new(given.id_token))),

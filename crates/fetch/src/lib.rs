@@ -5,9 +5,10 @@
 //!   that was checked: there is no second lookup, which could answer otherwise.
 //! - Loopback, link-local (cloud metadata), multicast, reserved and documentation addresses are
 //!   never reached; private and shared (CGNAT) ones only with [`Reach::Private`].
-//! - One request over TLS, sent once, with no cookie, credential or client certificate: a GET
-//!   ([`Dial::get`]), or a form that the caller made ([`Dial::post`]). A redirect is an answer like
-//!   another: whoever follows one calls again, and the new address is checked.
+//! - One request over TLS, sent once, to which nothing of ours is added, no cookie, credential or
+//!   client certificate: a GET ([`Dial::get`]), or a form ([`Dial::post`]). The form is the caller's
+//!   and can hold a secret, which then goes to whoever answers at that address. A redirect is an
+//!   answer like another: whoever follows one calls again, and the new address is checked.
 //!
 //! The caller bounds what it reads of the answer, and how long all of it may take.
 

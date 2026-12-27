@@ -220,21 +220,23 @@ impl ProviderKeys {
     /// The ID token that the provider gives for `code`, of a sign-in at its client with a secret. It is
     /// asked once, where the document that came with `keys` says, and the token is not checked here
     /// ([`Unverified`](crate::Unverified)). Whoever calls this bounds how many do so at once: a
-    /// stranger can cause it. A name lookup keeps `held` until its thread ends.
+    /// stranger can cause it. `held` is kept until this ends, and by a name lookup until its thread
+    /// does, which may be later.
     pub async fn id_token(
         &self,
         record: Record<'_>,
         keys: &KeySet,
         code: &Code<'_>,
-        held: impl Send + 'static,
+        held: impl Send + Sync + 'static,
     ) -> Result<IdToken, CodeError> {
         let provider = record.provider;
         // The endpoint is of the record that the keys were fetched for: its secret goes nowhere else.
         let ours = !provider.disabled && keys.source == provider.key_source;
         let endpoint = keys.token_endpoint.as_ref().filter(|_| ours);
         let endpoint = endpoint.ok_or(CodeError::NoEndpoint)?;
+        let held = Arc::new(held);
         let fetcher = &self.0.fetcher;
-        let given = fetcher.redeem(record.certificate, endpoint, code, held);
+        let given = fetcher.redeem(record.certificate, endpoint, code, held.clone());
         given.await.map_err(|Failed { error, why }| {
             let provider = provider.key_source.provider;
             tracing::info!(%provider, %error, why, "no ID token for a code");

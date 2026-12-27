@@ -93,16 +93,47 @@ async fn only_the_id_token_is_kept() {
 /// The answer's status, length and form; each is asked for once, whatever comes.
 #[tokio::test]
 async fn a_code_is_tried_once() {
-    use CodeError::{NoToken, Refused, Unreachable};
+    use CodeError::{Client, NoToken, Refused, Unreachable};
     let provider = provider(1, 1);
     let (bench, keys) = Bench::with_codes(&provider).await;
     let good = r#"{"id_token": "a.b.c"}"#;
     let long = |to: usize| Some(Answer::ok(good.to_owned() + &" ".repeat(to - good.len())));
+    let grant = r#"{"error": "invalid_grant", "error_description": "it was used"}"#;
+    let long_grant = grant.to_owned() + &" ".repeat(MAX_DOCUMENT_BYTES);
     for (answer, want) in [
         (long(MAX_DOCUMENT_BYTES), Ok("a.b.c".to_owned())),
         (long(MAX_DOCUMENT_BYTES + 1), Err(NoToken)),
-        (raw("400 Bad Request", good), Err(Refused)),
-        (raw("401 Unauthorized", good), Err(Refused)),
+        (raw("400 Bad Request", grant), Err(Refused)),
+        (raw("401 Unauthorized", grant), Err(Refused)),
+        // A deleted secret, as a 400 and as a 401: nobody's code is at fault.
+        (
+            raw("401 Unauthorized", r#"{"error": "invalid_client"}"#),
+            Err(Client),
+        ),
+        (
+            raw("400 Bad Request", r#"{"error": "invalid_client"}"#),
+            Err(Client),
+        ),
+        (
+            raw("400 Bad Request", r#"{"error": "Invalid_Grant"}"#),
+            Err(Client),
+        ),
+        (
+            raw("400 Bad Request", r#"{"error": ["invalid_grant"]}"#),
+            Err(Client),
+        ),
+        (raw("400 Bad Request", "invalid_grant"), Err(Client)),
+        (raw("400 Bad Request", &long_grant), Err(Client)),
+        (raw("400 Bad Request", ""), Err(Client)),
+        (raw("400 Bad Request", good), Err(Client)),
+        (raw("401 Unauthorized", good), Err(Client)),
+        (
+            Some(Answer::Raw(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 99\r\n\r\n{".to_vec(),
+            )),
+            Err(Unreachable),
+        ),
+        (raw("403 Forbidden", grant), Err(NoToken)),
         (raw("429 Too Many Requests", good), Err(NoToken)),
         (raw("503 Service Unavailable", good), Err(NoToken)),
         (raw("200 OK\r\nContent-Encoding: gzip", good), Err(NoToken)),
@@ -154,10 +185,11 @@ async fn an_exchange_of_a_code_ends_in_time() {
     let (bench, keys) = Bench::with_codes(&provider).await;
     let head = b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{";
     // No head; then a body that never ends.
-    for (stalled, step, total) in [(&b""[..], 100, 60_000), (&head[..], 60_000, 1_000)] {
+    // Seconds, for a loaded machine: the connection and TLS are within them.
+    for (stalled, step, total) in [(&b""[..], 1, 60), (&head[..], 60, 2)] {
         let mut fetcher = Fetcher::new(Reach::Loopback, bench.double.names());
-        fetcher.step = Duration::from_millis(step);
-        fetcher.total = Duration::from_millis(total);
+        fetcher.step = Duration::from_secs(step);
+        fetcher.total = Duration::from_secs(total);
         let quick = ProviderKeys::with(fetcher);
         let answer = Answer::Stall(stalled.to_vec());
         bench.double.answer(TOKEN, Some(answer));
@@ -166,6 +198,37 @@ async fn an_exchange_of_a_code_ends_in_time() {
         assert_eq!(given.unwrap().map(drop), Err(CodeError::Unreachable));
         assert_eq!(bench.double.requests().len(), 1);
     }
+}
+
+/// Not only for the name lookup: whoever counts the requests that run counts by it.
+#[tokio::test]
+async fn an_exchange_of_a_code_keeps_its_place_to_its_end() {
+    let provider = provider(1, 1);
+    let (bench, keys) = Bench::with_codes(&provider).await;
+    bench.double.answer(TOKEN, Some(Answer::Stall(Vec::new())));
+    let place = Arc::new(());
+    {
+        let mut given = std::pin::pin!(bench.keys.id_token(
+            bench.record(&provider),
+            &keys,
+            &CODE,
+            place.clone()
+        ));
+        // The request has arrived, so its name was looked up, and the answer does not come.
+        let waited = tokio::time::timeout(Duration::from_secs(4), async {
+            while bench.double.requests().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        });
+        tokio::select! {
+            _ = &mut given => panic!("no answer was given"),
+            waited = waited => waited.unwrap(),
+        }
+        // The lookup's thread may still be ending: only what stays after it counts.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(Arc::strong_count(&place), 2);
+    }
+    assert_eq!(Arc::strong_count(&place), 1);
 }
 
 /// A provider without one that can be used has its keys all the same: its people sign in as before.
@@ -194,9 +257,19 @@ async fn a_token_endpoint_is_used_only_where_a_fetch_may_go() {
         assert_eq!(given, Err(CodeError::NoEndpoint));
         assert!(bench.double.requests().is_empty());
     }
-    // A document that says nothing of it.
+    // A document that says nothing of it, and one that names an endpoint and not how it takes a secret.
     let bench = Bench::new().await;
     assert!(!bench.after(&provider).await.unwrap().exchanges_codes());
+    let bench = Bench::new().await;
+    let no_ways = json!({
+        "issuer": ISSUER, "jwks_uri": format!("https://keys.test{KEYS}"), "token_endpoint": good,
+    });
+    bench
+        .double
+        .answer(DISCOVERY, Some(Answer::ok(no_ways.to_string())));
+    let keys = bench.after(&provider).await.unwrap();
+    assert_eq!(keys.len(), 1);
+    assert!(!keys.exchanges_codes());
 }
 
 /// The endpoint's name is looked up and checked at the exchange, whatever the keys' was.
@@ -263,8 +336,18 @@ async fn a_failed_exchange_is_logged_with_nothing_of_the_form_or_the_answer() {
     let (bench, keys) = Bench::with_codes(&provider).await;
     let echo = r#"{"error": "canary", "error_description": "s3cret&code=other 4/the+code"}"#;
     for (answer, why) in [
-        (raw("400 Canary", echo), "a status of 400"),
-        (raw("401 Canary\r\nWWW-Authenticate: canary", echo), "401"),
+        (
+            raw("400 Canary", echo),
+            "a refusal other than invalid_grant",
+        ),
+        (
+            raw("401 Canary\r\nWWW-Authenticate: canary", echo),
+            "a refusal other than invalid_grant",
+        ),
+        (
+            raw("400 Canary", &echo.replacen("canary", "invalid_grant", 1)),
+            "why=\"invalid_grant\"",
+        ),
         (raw("418 Canary", echo), "a status other than 200"),
         (raw("200 OK", echo), "no ID token in the answer"),
         (Some(Answer::ok(r#""canary"#)), "no ID token in the answer"),
