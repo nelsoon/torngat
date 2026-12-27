@@ -750,7 +750,7 @@ pub(crate) fn strip<S>(o: &mut Object<S, NetworkStatus>) {
 /// `no_address_is_given_twice_by_two_passes_at_once` name only what the code had before the
 /// records, so that they ran (and failed) on it.
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 
     use std::sync::Arc;
@@ -1544,11 +1544,11 @@ mod tests {
     /// The store, with the answer of its next transaction lost: the transaction lands, its
     /// caller is told `Unavailable`.
     #[derive(Clone)]
-    struct LoseAnswer {
-        store: Store,
-        lose: Arc<AtomicBool>,
+    pub(crate) struct LoseAnswer {
+        pub(crate) store: Store,
+        pub(crate) lose: Arc<AtomicBool>,
         /// The prefixes listed, in order.
-        listed: Arc<std::sync::Mutex<Vec<Prefix>>>,
+        pub(crate) listed: Arc<std::sync::Mutex<Vec<Prefix>>>,
     }
 
     impl Leadership for LoseAnswer {

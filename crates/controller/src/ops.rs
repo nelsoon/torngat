@@ -12,10 +12,10 @@
 //! settled (each is conditioned on its instance as read, and done again at most once more).
 //!
 //! The scheduling round removes an operation [`KEPT`] after it ended, with the record of the request
-//! id that made it ([`remove_old_once`]).
+//! id that made it ([`Removal`]).
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use time::OffsetDateTime;
@@ -25,13 +25,13 @@ use torngat_api::compute::{Instance, InstancePhase, PowerState};
 use torngat_api::operation::{Operation, OperationError, OperationVerb};
 use torngat_seam::allocations::as_read;
 use torngat_store::{
-    Condition, Key, Kv, MAX_LIST, MAX_OPERATIONS, Operation as Write, StoreError, Transaction,
-    Versioned,
+    Condition, Key, Kv, LeadToken, MAX_LIST, MAX_OPERATIONS, Operation as Write, StoreError,
+    Transaction, Versioned,
 };
 use uuid::Uuid;
 
 use crate::scheduler::ScheduleError;
-use crate::{Sched, keys};
+use crate::{Sched, keys, led_since};
 
 /// Most completions in flight on a pass (#157 PR B2): a window of their own, never the
 /// placements' (whose gate means "every placement call ended"). The lab run of #157 picks it.
@@ -275,83 +275,164 @@ async fn complete(
     Ok(false)
 }
 
-/// How long an operation is kept after it ended (owner's decision Q591 b).
+/// How long an operation is kept after it ended, at the least (owner's decision Q591 b).
 const KEPT: time::Duration = time::Duration::days(30);
 
-/// How often [`remove_old_once`] runs. Each run reads one page of [`MAX_LIST`] operations, so a clock
-/// that is wrongly ahead by more than [`KEPT`] removes at most that many in this time.
-pub(crate) const REMOVE_EVERY: Duration = Duration::from_secs(3600);
+/// How long after a lead began the first operations are removed: a clock that is wrong when a machine
+/// starts has been set by then.
+const FIRST_AFTER: Duration = Duration::from_secs(3600);
 
-/// One page of the operations of every project and of the platform, from `after` (which then says where
-/// the next pass goes on; none: at the beginning): those that ended [`KEPT`] before `now` are removed,
-/// each with the record of its request id, on the condition that both are as read. Returns how many.
+/// How often one page of them is looked at ([`remove_old_once`]).
+const REMOVE_EVERY: Duration = Duration::from_secs(60);
+
+/// How many old ones end a page: a read each, and two writes in all. So a scheduling round is not held
+/// up, and a clock that is wrongly ahead removes at most 960 in an hour.
+const OLD_AT_ONCE: usize = 16;
+
+/// How often the log names operations that cannot be read.
+const WARN_EVERY: Duration = Duration::from_secs(3600);
+
+/// The removal of old operations, from one scheduling round to the next.
+#[derive(Debug, Default)]
+pub(crate) struct Removal {
+    /// The lead, and when its first round came here. A confirmation that failed in between changes
+    /// nothing: it is the same lead after it, and that says nothing of this machine's clock.
+    led: Option<(LeadToken, Instant)>,
+    /// When a page was last looked at.
+    last: Option<Instant>,
+    /// Where the next page begins: after this key, or with the first one.
+    after: Option<Key>,
+    /// When the log last named operations that cannot be read.
+    warned: Option<Instant>,
+}
+
+impl Removal {
+    /// Looks at one page, if it is time, in a round of `lead` at `at`.
+    pub(crate) async fn tick(&mut self, kv: &impl Kv, lead: LeadToken, at: Instant) {
+        self.led = led_since(self.led, Ok(lead), at);
+        let is_past = |since: Option<Instant>, time| {
+            since.is_none_or(|t| at.saturating_duration_since(t) >= time)
+        };
+        if !is_past(self.led.map(|(_, t)| t), FIRST_AFTER) || !is_past(self.last, REMOVE_EVERY) {
+            return;
+        }
+        self.last = Some(at);
+        match remove_old_once(kv, &mut self.after, OffsetDateTime::now_utc()).await {
+            Ok((removed, unknown)) => {
+                if removed > 0 {
+                    tracing::info!(removed, "operations removed, 30 days after they ended");
+                }
+                if let Some(first) = unknown.first()
+                    && is_past(self.warned, WARN_EVERY)
+                {
+                    self.warned = Some(at);
+                    tracing::warn!(
+                        kept = unknown.len(),
+                        first = last_segment(first),
+                        "operations kept: when they ended, or the record of their request, cannot be read"
+                    );
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "removal of old operations failed"),
+        }
+    }
+}
+
+/// One page of the operations of every project and of the platform, from `after`, which then says where
+/// the next one goes on (none: at the beginning; after an error it is as it was): those that ended
+/// [`KEPT`] before `now` are removed, each with the record of its request id, on the condition that both
+/// are as read. A page ends after [`OLD_AT_ONCE`] of them. Returns how many were removed, and the keys
+/// of those that cannot be read.
 ///
 /// One that is not done stays, however old it is. So does one whose end cannot be told, or whose
-/// request record cannot be read: these are counted in the log. The two go together, as the record
-/// alone would answer a create sent again with an operation that is not there.
-pub(crate) async fn remove_old_once(
+/// request record cannot be read. The two go together, as the record alone would answer a create sent
+/// again with an operation that is not there.
+async fn remove_old_once(
     kv: &impl Kv,
     after: &mut Option<Key>,
     now: OffsetDateTime,
-) -> Result<usize, ScheduleError> {
+) -> Result<(usize, Vec<Key>), ScheduleError> {
     let rows = kv
         .list(&keys::all_operations()?, after.as_ref(), MAX_LIST)
         .await?;
-    let (mut old, mut unknown) = (Vec::new(), Vec::new());
+    let mut next = match rows.last().filter(|_| rows.len() == MAX_LIST) {
+        Some((last, _)) if is_recent(last, now) => Some(keys::after_operations_beside(last)?),
+        last => last.map(|(key, _)| key.clone()),
+    };
+    let (mut old, mut unknown, mut over) = (Vec::new(), Vec::new(), 0);
     for (key, v) in &rows {
-        match age(kv, key, v, now).await? {
-            Age::Kept => {}
-            Age::Unknown => unknown.push(key),
-            Age::Over(records) => old.push(records),
+        let request = match age(v, now) {
+            Age::Kept => continue,
+            Age::Unknown => {
+                unknown.push(key.clone());
+                continue;
+            }
+            Age::Over(request) => request,
+        };
+        match records(kv, key, v.revision, request).await? {
+            Some(records) => old.push(records),
+            None => unknown.push(key.clone()),
+        }
+        over += 1;
+        if over == OLD_AT_ONCE {
+            next = Some(key.clone());
+            break;
         }
     }
     let removed = remove(kv, &old).await?;
-    let more = rows.last().filter(|_| rows.len() == MAX_LIST);
-    *after = more.map(|(key, _)| key.clone());
-    if removed > 0 {
-        tracing::info!(removed, "operations removed, 30 days after they ended");
-    }
-    if let Some(first) = unknown.first() {
-        tracing::warn!(
-            kept = unknown.len(),
-            first = last_segment(first),
-            "operations kept: when they ended, or the record of their request, cannot be read"
-        );
-    }
-    Ok(removed)
+    *after = next;
+    Ok((removed, unknown))
 }
 
-/// What becomes of an operation.
+/// Whether the id in `key` was made less than [`KEPT`] ago, by the time in it. The ids of a project are
+/// in their order, so what comes after it there was made later still, and a project that makes operations
+/// all the time does not keep the others from their turn. Only the id is asked, as the order is its own:
+/// where a record says another time than its id, or an id has none and comes later, that operation can
+/// wait longer for its turn, and none is removed for it.
+fn is_recent(key: &Key, now: OffsetDateTime) -> bool {
+    let id = Uuid::parse_str(last_segment(key)).ok();
+    let id = id.filter(|id| id.get_version_num() == 7);
+    let made = id.and_then(|id| id.get_timestamp()).map(|t| t.to_unix().0);
+    let oldest = u64::try_from((now - KEPT).unix_timestamp()).unwrap_or(0);
+    made.is_some_and(|made| made > oldest)
+}
+
+/// What becomes of an operation, by its own record.
 enum Age {
     Kept,
     /// Kept, as it cannot be told.
     Unknown,
-    /// Removed: the keys and revisions of its record and of its request's, if there is one.
-    Over(Vec<(Key, u64)>),
+    /// It ended [`KEPT`] ago or earlier: with the id of the request that made it, if it says one.
+    Over(Option<Uuid>),
 }
 
-/// What becomes of the operation `v` at `key`.
-async fn age(
-    kv: &impl Kv,
-    key: &Key,
-    v: &Versioned,
-    now: OffsetDateTime,
-) -> Result<Age, ScheduleError> {
+fn age(v: &Versioned, now: OffsetDateTime) -> Age {
     let Some(op) = decoded(v) else {
-        return Ok(Age::Unknown);
+        return Age::Unknown;
     };
     if !op.done {
-        return Ok(Age::Kept);
+        return Age::Kept;
     }
     let Some(ended) = op.end_time else {
-        return Ok(Age::Unknown);
+        return Age::Unknown;
     };
     // The clock that it ended by may have been behind the one that it began by.
     if now - op.create_time.map_or(ended, |t| t.max(ended)) < KEPT {
-        return Ok(Age::Kept);
+        return Age::Kept;
     }
-    let mut records = vec![(key.clone(), v.revision)];
-    if let Some(request) = op.request_id {
+    Age::Over(op.request_id)
+}
+
+/// The keys and revisions of what is removed with the operation read at `key` and `revision`: its record
+/// and that of its `request`, if there is one. `None` if that one cannot be read.
+async fn records(
+    kv: &impl Kv,
+    key: &Key,
+    revision: u64,
+    request: Option<Uuid>,
+) -> Result<Option<Vec<(Key, u64)>>, ScheduleError> {
+    let mut records = vec![(key.clone(), revision)];
+    if let Some(request) = request {
         let at = keys::request_of(key, request)?;
         if let Some(record) = kv.get(&at).await? {
             match serde_json::from_slice(&record.value) {
@@ -361,11 +442,11 @@ async fn age(
                         records.push((at, record.revision));
                     }
                 }
-                _ => return Ok(Age::Unknown),
+                _ => return Ok(None),
             }
         }
     }
-    Ok(Age::Over(records))
+    Ok(Some(records))
 }
 
 /// What the record of a create's request id says of its operation (`Record` in
@@ -377,7 +458,7 @@ struct Asked {
 }
 
 /// Removes the operations `old`, a page of them in one write, on the condition that their records are
-/// as read: how many. A page with one that changed since stays, for the next time round.
+/// as read: how many. A page with one that changed since stays, for its next turn.
 async fn remove(kv: &impl Kv, old: &[Vec<(Key, u64)>]) -> Result<usize, StoreError> {
     let mut removed = 0;
     // An operation has two records at most.
@@ -618,6 +699,36 @@ mod tests {
         (Key::new("ops", segs).unwrap(), record)
     }
 
+    /// How many operations the page after `after` removes.
+    async fn page(kv: &impl Kv, after: &mut Option<Key>, now: OffsetDateTime) -> usize {
+        remove_old_once(kv, after, now).await.unwrap().0
+    }
+
+    /// An id made at `at`, the `n`th of its millisecond.
+    fn id_of(at: OffsetDateTime, n: u16) -> Uuid {
+        let ms = u64::try_from(at.unix_timestamp()).unwrap() * 1000;
+        let mut random = [0; 10];
+        random[..2].copy_from_slice(&n.to_be_bytes());
+        uuid::Builder::from_unix_timestamp_millis(ms, &random).into_uuid()
+    }
+
+    /// Stores operations without a request id, each at its key.
+    async fn put_all(store: &torngat_store::Store, ops: &[(Key, Operation)]) {
+        for page in ops.chunks(MAX_OPERATIONS) {
+            let write = |(key, op): &(Key, Operation)| {
+                let mut op = op.clone();
+                op.request_id = None;
+                let value = serde_json::to_vec(&op).unwrap();
+                Write::Put {
+                    key: key.clone(),
+                    value,
+                }
+            };
+            let page = Transaction::new(vec![], page.iter().map(write).collect());
+            store.transact(page).await.unwrap();
+        }
+    }
+
     /// The keys under `ops/`.
     async fn left(store: &torngat_store::Store) -> Vec<Key> {
         let all = torngat_store::Prefix::new("ops", []).unwrap();
@@ -673,7 +784,7 @@ mod tests {
 
         let mut after = None;
         let seam = &controller(&store).sched().seam.clone();
-        assert_eq!(remove_old_once(seam, &mut after, NOW).await.unwrap(), 5);
+        assert_eq!(page(seam, &mut after, NOW).await, 5);
         kept.sort();
         assert_eq!(left(&store).await, kept);
         assert_eq!((after, kept.len()), (None, 3));
@@ -710,7 +821,9 @@ mod tests {
         let all = left(&store).await;
         assert_eq!(all.len(), 8);
         let seam = &controller(&store).sched().seam.clone();
-        assert_eq!(remove_old_once(seam, &mut None, NOW).await.unwrap(), 0);
+        let (removed, unknown) = remove_old_once(seam, &mut None, NOW).await.unwrap();
+        // The one that is not done and the one made 29 days ago are as they should be.
+        assert_eq!((removed, unknown.len()), (0, 4));
         assert_eq!(left(&store).await, all);
         store.shutdown().await.unwrap();
     }
@@ -727,9 +840,11 @@ mod tests {
             put(&store, &key, &value).await;
             put(&store, &at, &record).await;
             let read = store.get(&key).await.unwrap().unwrap();
-            let Age::Over(records) = age(seam, &key, &read, NOW).await.unwrap() else {
+            let Age::Over(by) = age(&read, NOW) else {
                 panic!("{written}: kept");
             };
+            let records = records(seam, &key, read.revision, by).await;
+            let records = records.unwrap().unwrap();
             match written {
                 "the operation" => _ = put(&store, &key, &value).await,
                 "the record" => _ = put(&store, &at, &record).await,
@@ -746,64 +861,165 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 
-    /// A pass reads a page and the next one goes on after it, then from the beginning: so a clock that
-    /// is wrongly a year ahead removes no more than a page at a time.
+    /// A page ends after 16 old operations, one whose request record cannot be read among them, and the
+    /// next one goes on after it, then from the beginning: so a clock that is wrongly a year ahead removes
+    /// 16 at a time, with 17 reads and two writes.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_age_pass_takes_at_most_its_round() {
         let (_dir, store) = store().await;
         let seam = &controller(&store).sched().seam.clone();
-        let ended = |n| {
-            let mut op = pending(Uuid::from_u128(n)).ended(None, NOW);
-            op.request_id = None;
-            op
-        };
-        let ids: Vec<u128> = (1..=MAX_LIST as u128 + 1).collect();
-        for page in ids.chunks(MAX_OPERATIONS) {
-            let write = |n: &u128| Write::Put {
-                key: okey(Uuid::from_u128(*n)),
-                value: serde_json::to_vec(&ended(*n)).unwrap(),
-            };
-            let page = Transaction::new(vec![], page.iter().map(write).collect());
-            store.transact(page).await.unwrap();
+        let mut at = Vec::new();
+        for n in 1..=OLD_AT_ONCE as u16 + 2 {
+            let op = pending(id_of(NOW, n)).ended(None, NOW);
+            let (key, mut record) = request(&op, op.id);
+            record["v"] = json!(if n == 3 { 2 } else { 1 });
+            put(&store, &okey(op.id), &json!(op)).await;
+            put(&store, &key, &record).await;
+            at.push(okey(op.id));
         }
         let ahead = NOW + time::Duration::days(365);
         let mut after = None;
-        let writes = store.op_counts().1;
-        let removed = remove_old_once(seam, &mut after, ahead).await.unwrap();
-        assert_eq!(removed, MAX_LIST);
-        let writes = store.op_counts().1 - writes;
-        assert_eq!(writes as usize, MAX_LIST.div_ceil(MAX_OPERATIONS / 2));
-        assert_eq!(after, Some(okey(Uuid::from_u128(MAX_LIST as u128))));
-        // One made meanwhile before the page is for the next time round.
-        put(&store, &okey(Uuid::nil()), &json!(ended(0))).await;
-        for left_after in [1, 0] {
-            let removed = remove_old_once(seam, &mut after, ahead).await.unwrap();
-            assert_eq!((removed, after.clone()), (1, None));
-            assert_eq!(left(&store).await.len(), left_after);
+        let before = store.op_counts();
+        assert_eq!(page(seam, &mut after, ahead).await, OLD_AT_ONCE - 1);
+        let now = store.op_counts();
+        assert_eq!((now.0 - before.0, now.1 - before.1), (17, 2));
+        assert_eq!(after.as_ref(), Some(&at[OLD_AT_ONCE - 1]));
+        // One made meanwhile before the page is for the next turn.
+        let op = pending(id_of(NOW, 0)).ended(None, NOW);
+        put(&store, &okey(op.id), &json!(op)).await;
+        for removed in [2, 1, 0] {
+            assert_eq!(page(seam, &mut after, ahead).await, removed);
+            assert_eq!(after, None);
+        }
+        assert_eq!(left(&store).await.len(), 2, "the one that cannot be read");
+        store.shutdown().await.unwrap();
+    }
+
+    /// Of two writes, one whose operations changed since leaves them, and the other goes on. The page is
+    /// done with then; after an error of the store it is looked at again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_page_is_done_with_unless_the_store_failed() {
+        let (_dir, store) = store().await;
+        let old = async |n| {
+            let op = pending(id_of(days_ago(31), n)).ended(None, days_ago(31));
+            let revision = put(&store, &okey(op.id), &json!(op)).await;
+            vec![(okey(op.id), revision)]
+        };
+        let mut read = Vec::new();
+        for n in 0..9 {
+            read.push(old(n).await);
+        }
+        old(0).await;
+        let seam = &controller(&store).sched().seam.clone();
+        assert_eq!(remove(seam, &read).await.unwrap(), 1);
+        assert_eq!(left(&store).await.len(), 8);
+
+        for n in 0..=OLD_AT_ONCE as u16 {
+            old(n).await;
+        }
+        let kv = crate::interfaces::tests::LoseAnswer {
+            store: store.clone(),
+            lose: Arc::new(true.into()),
+            listed: Arc::default(),
+        };
+        let first = okey(id_of(days_ago(31), 0));
+        let mut after = Some(first.clone());
+        assert!(remove_old_once(&kv, &mut after, NOW).await.is_err());
+        assert_eq!(after.as_ref(), Some(&first));
+        // The first write landed.
+        assert_eq!(page(&kv, &mut after, NOW).await, 8);
+        assert_eq!(left(&store).await, [first]);
+        store.shutdown().await.unwrap();
+    }
+
+    /// Where the last operation of a whole page was made less than 30 days ago, all after it in its project
+    /// was too: the next page is of the next project. An id that says no time does not end a turn so,
+    /// nor does an earlier one, whatever its record says; one behind the recent ones waits.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_busy_project_keeps_no_other_from_its_turn() {
+        let last = Uuid::from_u128(u128::MAX - 1);
+        for (made, skips) in [
+            (id_of(days_ago(29), 0), true),
+            (id_of(NOW + time::Duration::days(1), 0), true),
+            (id_of(days_ago(30), 0), false),
+            (last, false),
+        ] {
+            let (_dir, store) = store().await;
+            let seam = &controller(&store).sched().seam.clone();
+            // `acme/db`, before `acme/web`.
+            let busy = |id| keys::operation(&projects()[1], id).unwrap();
+            let young = |n: u16| (busy(id_of(days_ago(40), n)), pending(Uuid::nil()));
+            let mut ops: Vec<_> = (1..MAX_LIST as u16).map(young).collect();
+            ops.push((busy(made), pending(made)));
+            let old = pending(Uuid::max()).ended(None, days_ago(31));
+            ops.extend([(busy(Uuid::max()), old.clone()), (okey(old.id), old)]);
+            put_all(&store, &ops).await;
+            let mut after = None;
+            assert_eq!(page(seam, &mut after, NOW).await, 0);
+            let next = if skips { Uuid::max() } else { made };
+            assert_eq!(after, Some(busy(next)), "{made}");
+            assert_eq!(page(seam, &mut after, NOW).await, 2 - usize::from(skips));
+            assert_eq!(after, None);
+            let there = store.get(&busy(Uuid::max())).await.unwrap().is_some();
+            assert_eq!(there, skips, "{made}");
+            store.shutdown().await.unwrap();
+        }
+    }
+
+    /// The scheduling round looks at a page each minute, the first an hour after its lead began, so that
+    /// a clock set wrong at the start is not gone by. A page goes on where the one before ended, here after
+    /// 1,000 that stay. A confirmation that failed in between does not begin the hour again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn old_operations_are_removed_each_minute_of_a_lead() {
+        let (_dir, store) = store().await;
+        let ctl = controller(&store);
+        let stays = |n| (okey(Uuid::from_u128(n)), pending(Uuid::from_u128(n)));
+        let stay: Vec<_> = (1..=MAX_LIST as u128).map(stays).collect();
+        put_all(&store, &stay).await;
+        let old = pending(Uuid::now_v7()).ended(None, OffsetDateTime::UNIX_EPOCH);
+        let start = Instant::now();
+        let mut rounds = crate::sched::Rounds::default();
+        for (seconds, there) in [
+            (0, true),
+            (3599, true),
+            (3600, true),
+            (3659, true),
+            (3660, false),
+            (3719, true),
+            (3720, true),
+            (3780, false),
+        ] {
+            if there {
+                put(&store, &okey(old.id), &json!(old)).await;
+            }
+            rounds.led = None;
+            let clock = move || start + Duration::from_secs(seconds);
+            crate::sched::tick(ctl.sched(), &mut rounds, &clock).await;
+            let is_there = store.get(&okey(old.id)).await.unwrap().is_some();
+            assert_eq!(is_there, there, "{seconds} s");
         }
         store.shutdown().await.unwrap();
     }
 
-    /// The scheduling round removes old operations each hour, the first time an hour after its lead
-    /// began, so that a clock set wrong at the start is not gone by.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn old_operations_are_removed_each_hour_of_a_lead() {
+    /// Another lead waits an hour again, also one of this controller.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_lead_waits_before_it_removes() {
         let (_dir, store) = store().await;
-        let ctl = controller(&store);
-        let start = std::time::Instant::now();
-        let mut rounds = crate::sched::Rounds::default();
-        for (seconds, goes) in [
-            (0, false),
-            (3599, false),
-            (3600, true),
-            (7199, false),
-            (7200, true),
+        let start = Instant::now();
+        let mut removal = Removal::default();
+        for (term, seconds, goes) in [
+            (1, 0, false),
+            (1, 3600, true),
+            (2, 3700, false),
+            (2, 7299, false),
+            (2, 7300, true),
         ] {
             let op = pending(Uuid::now_v7()).ended(None, OffsetDateTime::UNIX_EPOCH);
             put(&store, &okey(op.id), &json!(op)).await;
-            let clock = move || start + Duration::from_secs(seconds);
-            crate::sched::tick(ctl.sched(), &mut rounds, &clock).await;
-            assert_eq!(left(&store).await.is_empty(), goes, "{seconds} s");
+            let at = start + Duration::from_secs(seconds);
+            let lead = LeadToken::from_parts(term, 1);
+            removal.tick(&store, lead, at).await;
+            assert_eq!(left(&store).await.is_empty(), goes, "{term}: {seconds} s");
         }
         store.shutdown().await.unwrap();
     }
@@ -844,15 +1060,9 @@ mod tests {
         // On no node: it is gone at once, and both its operations are done.
         assert_eq!(call("DELETE", "/vm").await.0, 200);
 
-        assert_eq!(
-            remove_old_once(seam, &mut None, in_days(29)).await.unwrap(),
-            0
-        );
+        assert_eq!(page(seam, &mut None, in_days(29)).await, 0);
         assert_eq!(call("POST", &vm).await.1["id"], made["id"]);
-        assert_eq!(
-            remove_old_once(seam, &mut None, in_days(31)).await.unwrap(),
-            2
-        );
+        assert_eq!(page(seam, &mut None, in_days(31)).await, 2);
         assert_eq!(left(&store).await.len(), 2);
         assert_eq!(call("POST", &waits).await.1["id"], waiting["id"]);
         let (status, again) = call("POST", &vm).await;

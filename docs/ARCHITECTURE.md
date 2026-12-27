@@ -778,9 +778,10 @@ Only the API writes a type's record; the controller's passes read it, whether it
   pass completes the operations its view holds as due (one conditioned transaction each, not
   pinned: done twice, the second finds the instance changed). After its first confirmation of a
   lead it places nothing until every `active` node that takes instances was heard in that lead,
-  or for 20 s (`PLACEMENT_HOLD`, set by `torngatd`): a delay, never more than a leader may do. Each hour
-  of a lead the scheduling round reads the next 1,000 operations and removes those that ended 30 days ago or
-  earlier, with their request records (`ops::remove_old_once`; where it goes on is kept in memory). What was
+  or for 20 s (`PLACEMENT_HOLD`, set by `torngatd`): a delay, never more than a leader may do. From
+  an hour after a lead began, the scheduling round each minute reads the next 1,000 operations and removes the first 16 of
+  them that ended 30 days ago or earlier, with their request records (`ops::Removal`: at most 17 reads and two writes; it
+  goes on after the last one looked at, or past a project whose next ones are all recent, which is kept in memory). What was
   past its confirmation when leadership was lost writes nothing that lands: its reads are
   linearizable and its writes compare-and-swap through Raft, which refuses them on a replica
   that no longer leads. Every controller renews its own certificates. The store can change its
