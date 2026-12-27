@@ -429,13 +429,29 @@ async fn a_refused_delete_leaves_what_an_account_is_allowed() {
     let who = json!({"kind": "service_account", "owner": owner, "account": "app"});
     let rule = json!({"node": owner, "spec": {"principals": [who], "sets": ["changes"]}});
     let rules = "/v1/orgs/acme/denyRules";
-    e.done("POST", &format!("{rules}?deny_rule_id=r"), rule)
+    e.done("POST", &format!("{rules}?deny_rule_id=r"), rule.clone())
         .await;
     refused(
         e.by_key("DELETE", APP, json!({})).await,
         400,
         "deny rules name",
     );
+    assert_eq!(e.allowed("app").await, 20);
+    e.done("DELETE", &format!("{rules}/r"), json!({})).await;
+
+    // The rule is made after it was looked for, before the first are deleted.
+    let its = Prefix::new("iam", ["orgs", "acme", "outsideaccounts", "app"]).unwrap();
+    let (reached, go) = e.store.pause_after_next_list(its);
+    let meanwhile = async {
+        reached.await.unwrap();
+        e.done("POST", &format!("{rules}?deny_rule_id=r"), rule)
+            .await;
+        drop(go);
+    };
+    let deleted = ("DELETE", APP, json!({}));
+    let (status, v) = e.call_beside(Roles::default(), deleted, meanwhile).await;
+    assert_eq!(status, 400, "{v}");
+    assert!(v.contains("deny rules name"), "{v}");
     assert_eq!(e.allowed("app").await, 20);
     e.done("DELETE", &format!("{rules}/r"), json!({})).await;
 
@@ -452,6 +468,75 @@ async fn a_refused_delete_leaves_what_an_account_is_allowed() {
     let (status, v) = e.call_beside(Roles::default(), deleted, meanwhile).await;
     assert_eq!(status, 409, "{v}");
     assert_eq!(e.allowed("app").await, 20);
+    e.store.shutdown().await.unwrap();
+}
+
+/// What happens after the first of an account's are deleted: a key that it gets goes too. A caller who
+/// loses the right does not delete the account, which stays with fewer, and who has it finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_s_delete_cut_short_is_finished() {
+    let (e, app) = Env::with_accounts().await;
+    e.allow_many("app", app, 35).await;
+    let (written, go) = e.store.pause_after_next_put(at(ACME_STATE));
+    let meanwhile = async {
+        written.await.unwrap();
+        assert_eq!(e.allowed("app").await, 20);
+        e.new_key("app", "ci", 1).await;
+        drop(go);
+    };
+    let deleted = ("DELETE", APP, json!({}));
+    let (status, v) = e.call_beside(Roles::default(), deleted, meanwhile).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(e.allowed("app").await, 0);
+    let keys = Prefix::new("iam", ["orgs", "acme", "accountkeys"]).unwrap();
+    assert_eq!(e.store.list(&keys, None, 10).await.unwrap().len(), 0);
+
+    let app = uid_of(&e.new_account("app").await);
+    e.allow_many("app", app, 35).await;
+    let admin = e.grant(&org(), "admin", "ada").await;
+    let (written, go) = e.store.pause_after_next_put(at(ACME_STATE));
+    let meanwhile = async {
+        written.await.unwrap();
+        e.revoke(&org(), &admin).await;
+        drop(go);
+    };
+    let deleted = ("DELETE", APP, json!({}));
+    let (status, v) = e.call_beside(e.user("ada"), deleted, meanwhile).await;
+    assert_eq!(status, 403, "{v}");
+    assert_eq!(uid_of(&e.done("GET", APP, json!({})).await), app);
+    assert_eq!(e.allowed("app").await, 5);
+    e.done("DELETE", APP, json!({})).await;
+    assert_eq!(e.allowed("app").await, 0);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Other changes in the organization, more of them than a request is decided times, do not end the
+/// delete of an account once it began.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_account_is_deleted_in_a_busy_organization() {
+    let (e, app) = Env::with_accounts().await;
+    e.allow_many("app", app, 15 * 15).await;
+    let (written, mut go) = e.store.pause_after_next_put(at(ACME_STATE));
+    let meanwhile = async {
+        written.await.unwrap();
+        for _ in 0..12 {
+            // Between the read of the state key and the write, which is refused; the next is made.
+            let (read, then) = e.store.pause_after_next_get(at(ACME_STATE));
+            drop(go);
+            read.await.unwrap();
+            e.moves(&org(), Vec::new()).await;
+            let (written, next) = e.store.pause_after_next_put(at(ACME_STATE));
+            drop(then);
+            written.await.unwrap();
+            go = next;
+        }
+        assert_eq!(e.allowed("app").await, 2 * 15);
+        drop(go);
+    };
+    let deleted = ("DELETE", APP, json!({}));
+    let (status, v) = e.call_beside(Roles::default(), deleted, meanwhile).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(e.allowed("app").await, 0);
     e.store.shutdown().await.unwrap();
 }
 

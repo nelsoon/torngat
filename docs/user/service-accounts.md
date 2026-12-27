@@ -141,7 +141,8 @@ torngat service-account outside delete acme/deploy partner
 - `allow` for an organization that has a reference keeps it. `new-reference` makes another one: the old one is over, and the
   administrator there needs the new one.
 - **You are not told whether there is an organization of that name.** Check it with the people you know there.
-- It takes an `admin` of your organization. `delete` works while your organization is frozen too; the others do not.
+- `allow`, `new-reference` and `delete` take an `admin` of your organization. While it is frozen, `allow` and `new-reference` are
+  refused; `delete` and reading still work.
 - All your service accounts together can have 1,024 of them. An account that you delete takes its own with it.
 
 In the API it is `GET`, `PUT` (with the body `{}`) and `DELETE` of
@@ -160,8 +161,8 @@ In the API it is `GET`, `PUT` (with the body `{}`) and `DELETE` of
 
 - `delete` asks you to type the account's name (`--confirm NAME` without a terminal). An account that you make later under the same
   name is another one: it gets none of the old one's roles.
-- When it may act in many other organizations and the `delete` ends without an answer, it can be there still, with fewer of them. Run it
-  again.
+- When it may act in many other organizations and the `delete` is refused or ends without an answer, it can be there still, with fewer
+  of them. Run it again, once what refused it is gone.
 - An organization can have 256 service accounts, and 2,048 keys in all of them together.
 
 ## When something goes wrong

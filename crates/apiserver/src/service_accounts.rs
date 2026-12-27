@@ -265,7 +265,8 @@ async fn write_in(
                 }
                 if matches!(change, Change::Delete(_)) {
                     none_names_account(st, &a.org, &a.name, which.ok(), &a.path()).await?;
-                    match end_most(st, authorized, (&a.org, &a.name), &is).await? {
+                    let (which, read) = ((&a.org, &a.name), (state, at));
+                    match end_most(st, authorized, which, read, &is).await? {
                         Some(last) => ended = last,
                         None => continue,
                     }

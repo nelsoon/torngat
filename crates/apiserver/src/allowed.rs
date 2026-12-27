@@ -19,8 +19,9 @@ use torngat_api::outside::{
     AccountReference, AllowOutsideRequest, AllowedOutside, MAX_ACCOUNTS_LET_OUT,
     NewReferenceRequest,
 };
+use torngat_api::tenancy::StateKey;
 use torngat_api::view::Empty;
-use torngat_api::{Etag, Name};
+use torngat_api::{Etag, Name, Scope};
 use torngat_iam::{Format, StoredAllowed};
 use torngat_store::{Condition, Key, MAX_OPERATIONS, Operation, Prefix, Versioned};
 use uuid::Uuid;
@@ -352,49 +353,80 @@ async fn has_room(st: &AppState, org: &Name) -> Result<(), ApiError> {
 }
 
 /// Most of an account's that are deleted in one write with it, beside the account, its keys, their
-/// count and the state key.
+/// count and the state key: two keys at most (`MAX_ACCOUNT_KEYS`), so 5 of the 16 operations.
 const BESIDE: usize = MAX_OPERATIONS / 2;
 
 /// The deletes of all that `account` is allowed, for the write that deletes it, if they are few enough.
 /// Else they are made here first, some at a time while the account is as `is` says, and the answer is
-/// `None`, to read all again; so it is when something changed meanwhile. When that is not finished, those
-/// left stay with the account, which is still there, until its delete is asked again. The first of these
-/// writes rests on the decision, and so does the account's; those between end what the first began, as a
-/// request is decided a few times only.
+/// `None`, to read all again; so it is when the account changed meanwhile, or the organization did
+/// before the first of them. When that is not finished, those left stay with the account, which is still
+/// there, until its delete is asked again.
+///
+/// The first of these writes rests on the decision and on `read`, the organization's state key as it was
+/// before all that the delete was checked against, and so does the account's own. Those between end what
+/// the first began: a request is decided a few times only, and another change in the organization does
+/// not end them.
 pub(crate) async fn end_most(
     st: &AppState,
     authorized: &Authorized,
     (org, account): (&Name, &Name),
+    read: (StateKey, u64),
     is: &Condition,
 ) -> Result<Option<Vec<Operation>>, ApiError> {
     let on = authorized.node()?;
-    let mut by = authorized.within()?.by;
     let all = all_of_account(org, account)?;
-    let mut wrote = false;
-    loop {
+    let object = account_path(org, account);
+    let some = async || {
         // One place is the state key's.
         let rows = st.seam.list(&all, None, MAX_OPERATIONS - 1).await?;
-        let few = rows.len() <= BESIDE;
-        let deletes: Vec<_> = rows
-            .into_iter()
-            .map(|(key, _)| Operation::Delete { key })
-            .collect();
-        if few {
-            return Ok((!wrote).then_some(deletes));
-        }
-        let at = still_there(st, on).await?;
-        let organization = resolved(&on.of, Some(at.0))?;
-        let how = format!(
-            "deleted, {} of an account that is being deleted",
-            deletes.len()
-        );
-        let object = account_path(org, account);
-        let log = |done: &_| log_change(by.principal(), KIND, &object, organization, &how, done);
-        let done = write_on(&by, &on.of, at, vec![is.clone()], deletes, log).await?;
-        if done.is_none() {
+        let deletes = rows.into_iter().map(|(key, _)| Operation::Delete { key });
+        Ok::<Vec<_>, ApiError>(deletes.collect())
+    };
+    let first = some().await?;
+    if first.len() <= BESIDE {
+        return Ok(Some(first));
+    }
+    let proved = authorized.within()?.by;
+    if !end_some(&proved, &on.of, read, is, &object, first).await? {
+        return Ok(None);
+    }
+    let by = proved.finishing();
+    let mut failed = 0;
+    loop {
+        let more = some().await?;
+        if more.len() <= BESIDE {
             return Ok(None);
         }
-        wrote = true;
-        by = by.finishing();
+        let read = still_there(st, on).await?;
+        if end_some(&by, &on.of, read, is, &object, more).await? {
+            failed = 0;
+            continue;
+        }
+        failed += 1;
+        let now = st.seam.get(is.key()).await?;
+        if failed == CAS_RETRIES || as_read(is.key().clone(), now.as_ref()) != *is {
+            return Ok(None);
+        }
+        retry_wait(failed).await;
     }
+}
+
+/// Makes `deletes`, some of what the account `object` is allowed, while it is as `is` says. `false`:
+/// that, or the state key of its organization `of`, is not as it was read.
+async fn end_some(
+    by: &Authorized,
+    of: &Scope,
+    read: (StateKey, u64),
+    is: &Condition,
+    object: &str,
+    deletes: Vec<Operation>,
+) -> Result<bool, ApiError> {
+    let organization = resolved(of, Some(read.0))?;
+    let how = format!(
+        "deleted, {} of an account that is being deleted",
+        deletes.len()
+    );
+    let log = |done: &_| log_change(by.principal(), KIND, object, organization, &how, done);
+    let done = write_on(by, of, read, vec![is.clone()], deletes, log).await?;
+    Ok(done.is_some())
 }
