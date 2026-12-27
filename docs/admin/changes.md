@@ -122,6 +122,14 @@ What else changes:
   release leads, it disables without asking.
 - Update every controller before you tell people: one of an earlier release refuses a sign-in with `401`.
 
+## An organization gets its first administrator in one step
+
+- `torngat org setup` (`POST /v1/platform/organizations/{org}:setup`) records the first identity provider of an empty
+  organization and makes one person of it `admin`: see [its first administrator](organizations.md#its-first-administrator).
+- `torngat org recover` (`:recover`) does it for an organization that nobody administers any more. It takes an administrator's
+  key and writes a warning with `event=operator_recovery` in the log: a good line to be alerted on.
+- `torngat provider disable` warns when the organization has no administrator left, or one.
+
 ## The permissions on identity providers have other names (breaking)
 
 `iam.providers.list`, `get`, `create`, `update` and `delete` are now `iam.identityProviders.list`, `get`, `create`,

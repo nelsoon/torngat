@@ -1150,6 +1150,82 @@ async fn a_provider_of_the_platform_is_recorded_changed_and_deleted() {
     e.store.shutdown().await.unwrap();
 }
 
+/// An organization gets its first administrator, and one again when nobody can sign in any more: the
+/// provider that was disabled is enabled only if that is said. The one administrator is warned of.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_organization_is_set_up_and_recovered() {
+    let e = Env::new().await;
+    e.ok(&["org", "create", "acme"]).await;
+    let of = |act: &'static str, admin: &'static str, rest: &[&'static str]| {
+        let args = ["org", act, "acme", "--admin", admin];
+        [&args[..], rest].concat()
+    };
+    let new = ["--issuer=https://idp.example", "--client-id=t"];
+    for bad in [
+        of("setup", "user:corp/ann", &[]),
+        of("setup", "user:corp/ann", &new[..1]),
+        of("setup", "group:corp/dev", &new),
+        of("recover", "user:corp/ann", &new[1..]),
+        of("recover", "user:corp/ann", &new[..1]),
+    ] {
+        assert_ne!(e.run(&bad).await.code, 0, "{bad:?}");
+    }
+    let wrong = of(
+        "setup",
+        "user:corp/ann",
+        &[&new[..], &["--confirm=other"]].concat(),
+    );
+    let o = e.run(&wrong).await;
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    assert!(o.stderr.contains("nothing was done"), "{}", o.stderr);
+    let o = e.run(&of("recover", "user:corp/ann", &[])).await;
+    let said = "there is no identity provider corp";
+    assert!(o.stderr.contains(said), "{}", o.stderr);
+
+    let setup = of("setup", "user:corp/ann", &new);
+    let o = e.ok(&setup).await;
+    for said in ["https://idp.example", "\"ann\"", "one administrator"] {
+        assert!(o.stderr.contains(said), "{said}: {}", o.stderr);
+    }
+    let made = o.json();
+    assert_eq!(made["role_binding"]["spec"]["role"], "admin");
+    assert_eq!(e.ok(&setup).await.json(), made);
+    let o = e.run(&of("setup", "user:corp/bob", &new)).await;
+    assert!(o.stderr.contains("not empty"), "{}", o.stderr);
+
+    let o = e.ok(&["provider", "disable", "acme/corp"]).await;
+    assert!(o.stderr.contains("no administrator"), "{}", o.stderr);
+    let o = e.run(&of("recover", "user:corp/bob", &[])).await;
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    assert!(o.stderr.contains("--confirm corp"), "{}", o.stderr);
+    // Its keys were thrown away longer ago.
+    let key = Key::new("iam", ["orgs", "acme", "providers", "corp"]).unwrap();
+    let stored = e.store.get(&key).await.unwrap().unwrap();
+    let mut record: Value = serde_json::from_slice(&stored.value).unwrap();
+    record["status"]["keys_time"] = json!("2026-12-01T00:00:00Z");
+    let record = record.to_string().into_bytes();
+    e.store.put(key, record, Precondition::None).await.unwrap();
+    let o = e
+        .ok(&of("recover", "user:corp/bob", &["--confirm=corp"]))
+        .await;
+    let (now, was) = (o.json(), made["identity_provider"].clone());
+    assert_eq!(now["identity_provider"]["spec"], was["spec"]);
+    assert_eq!(now["role_binding"]["spec"]["principal"]["id"], "bob");
+    // Two now, also when the setup is sent again.
+    assert!(!o.stderr.contains("warning"), "{}", o.stderr);
+    let o = e.ok(&setup).await;
+    assert!(!o.stderr.contains("warning"), "{}", o.stderr);
+
+    // A provider that cannot be read: the recovery is sent, and its refusal says what to do.
+    let key = Key::new("iam", ["orgs", "acme", "providers", "corp"]).unwrap();
+    let damaged = e.store.put(key, b"{".to_vec(), Precondition::None);
+    damaged.await.unwrap();
+    let o = e.run(&of("recover", "user:corp/bob", &[])).await;
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    assert!(o.stderr.contains("delete it first"), "{}", o.stderr);
+    e.store.shutdown().await.unwrap();
+}
+
 /// Roles are given, listed and taken back on an organization and on a project; what is wrong on the
 /// command line is not sent.
 #[tokio::test(flavor = "multi_thread")]

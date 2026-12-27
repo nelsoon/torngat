@@ -10,6 +10,7 @@ use time::format_description::well_known::Rfc3339;
 use torngat_api::Name;
 
 use crate::Cli;
+use crate::access::warn_of_few;
 use crate::common::{
     answer, org_and_project, parse, parse_name, patch_read, print_json, show_list,
 };
@@ -100,7 +101,7 @@ fn parse_etag(s: &str) -> Result<String, &'static str> {
 /// The platform's providers.
 const PLATFORM: &str = "/v1/platform/identityProviders";
 
-fn collection(org: &Name) -> String {
+pub(crate) fn collection(org: &Name) -> String {
     format!("/v1/orgs/{org}/identityProviders")
 }
 
@@ -153,6 +154,69 @@ impl Settings {
         let given = fields.into_iter().filter_map(|(k, v)| Some((k, v?)));
         Ok(given.collect())
     }
+
+    /// The spec of a new provider with these.
+    fn of_new(&self, issuer: &str, subject_claim: Option<&str>) -> Result<Value, String> {
+        let mut spec = json!({"issuer": issuer});
+        if let Some(claim) = subject_claim {
+            spec["subject_claim"] = json!(claim);
+        }
+        for (field, value) in self.fields()? {
+            spec[field] = value;
+        }
+        if spec.get("audiences").is_none() {
+            return Err("give --client-id".into());
+        }
+        Ok(spec)
+    }
+}
+
+/// A provider to record.
+#[derive(Args, Debug)]
+pub(crate) struct NewProvider {
+    /// The provider's address as its tokens give it in `iss`, to the byte: https, port 443
+    #[arg(long)]
+    issuer: String,
+    /// The claim that names a person: oid for Microsoft Entra ID, else sub, as when none is
+    /// given. It never changes
+    #[arg(long, value_parser = ["sub", "oid"])]
+    subject_claim: Option<String>,
+    #[command(flatten)]
+    settings: Settings,
+}
+
+impl NewProvider {
+    pub(crate) fn spec(&self) -> Result<Value, String> {
+        let claim = self.subject_claim.as_deref();
+        self.settings.of_new(&self.issuer, claim)
+    }
+}
+
+/// A provider to record if it is not there.
+#[derive(Args, Debug)]
+pub(crate) struct MayBeNew {
+    /// To record the provider: its address, as for `torngat provider create`
+    #[arg(long)]
+    issuer: Option<String>,
+    /// The claim that names a person: oid for Microsoft Entra ID, else sub, as when none is given
+    #[arg(long, value_parser = ["sub", "oid"], requires = "issuer")]
+    subject_claim: Option<String>,
+    #[command(flatten)]
+    settings: Settings,
+}
+
+impl MayBeNew {
+    pub(crate) fn spec(&self) -> Result<Option<Value>, String> {
+        if let Some(issuer) = &self.issuer {
+            let claim = self.subject_claim.as_deref();
+            return self.settings.of_new(issuer, claim).map(Some);
+        }
+        if self.settings.fields()?.is_empty() {
+            Ok(None)
+        } else {
+            Err("what a new provider is like was given without its --issuer".into())
+        }
+    }
 }
 
 /// The certificate in `file`, given to `option`. One with a private key is not sent, and not shown.
@@ -188,15 +252,8 @@ pub(crate) enum ProviderCmd {
     Create {
         #[command(flatten)]
         one: One,
-        /// The provider's address as its tokens give it in `iss`, to the byte: https, port 443
-        #[arg(long)]
-        issuer: String,
-        /// The claim that names a person: oid for Microsoft Entra ID, else sub, as when none is
-        /// given. It never changes
-        #[arg(long, value_parser = ["sub", "oid"])]
-        subject_claim: Option<String>,
         #[command(flatten)]
-        settings: Settings,
+        provider: NewProvider,
     },
     /// Change a provider: what is given replaces what is there
     Update {
@@ -270,25 +327,10 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), 
             print_json(&parse(&c.request("GET", &one.path()?, None).await?)?);
             Ok(())
         }
-        ProviderCmd::Create {
-            one,
-            issuer,
-            subject_claim,
-            settings,
-        } => {
-            let mut spec = json!({"issuer": issuer});
-            if let Some(claim) = subject_claim {
-                spec["subject_claim"] = json!(claim);
-            }
-            for (field, value) in settings.fields()? {
-                spec[field] = value;
-            }
-            if spec.get("audiences").is_none() {
-                return Err("give --client-id".into());
-            }
+        ProviderCmd::Create { one, provider: new } => {
+            let body = json!({"spec": new.spec()?}).to_string().into_bytes();
             let (among, provider) = one.place()?;
             let path = format!("{among}?identity_provider_id={provider}");
-            let body = json!({"spec": spec}).to_string().into_bytes();
             answer(&c.request("POST", &path, Some(body)).await?);
             Ok(())
         }
@@ -453,5 +495,8 @@ async fn disable(c: &Client, one: &One, acknowledge_lock_out: bool) -> Result<()
         format!("{}. {} is {stopped}", e.text, one.said())
     })?;
     answer(&done);
+    if let Some(ProviderName { org, .. }) = &one.name {
+        warn_of_few(c, org).await;
+    }
     Ok(())
 }

@@ -35,6 +35,9 @@ provider named at the sign-in.
 
 ## Record it
 
+For a new organization, [`torngat org setup`](organizations.md#its-first-administrator) records the first one and makes a
+person of it the administrator, in one step. For any other:
+
 ```sh
 torngat provider create acme/corp --issuer https://login.example.com/realms/acme --client-id torngat-acme
 torngat provider list --org acme
