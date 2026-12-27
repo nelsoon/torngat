@@ -724,6 +724,37 @@ async fn what_an_agreement_ended_is_removed_whole() {
     s.end().await;
 }
 
+/// What is left of an ended agreement is logged, also when the organization's state cannot be read. Both
+/// organizations are asked at once, so that one that is slow takes no time from the other.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_an_agreement_ended_and_is_left_is_logged() {
+    let mut s = SignedIn::agreed().await;
+    let (partner, acme) = (Name::new("partner").unwrap(), Name::new("acme").unwrap());
+    let (_set, left) = crate::places::tests::logged("not all removed");
+    clear(&s.e.st, &partner, &acme, u64::MAX).await;
+    assert_eq!(left(), [""; 0]);
+
+    let held = Held::new(&s.e.store);
+    s.e.st.seam = s.e.st.seam.clone().with_read_index(held.clone());
+    tokio::select! {
+        () = clear(&s.e.st, &partner, &acme, u64::MAX) => panic!("nothing was read yet"),
+        () = held.until_entered(2) => {}
+    }
+    assert_eq!(
+        left(),
+        [""; 0],
+        "one was given up before the other was asked"
+    );
+    held.go.add_permits(1000);
+
+    s.e.put(ACME_STATE, json!({"v": 9})).await;
+    clear(&s.e.st, &partner, &acme, u64::MAX).await;
+    let left = left();
+    assert_eq!(left.len(), 1, "{left:?}");
+    assert!(left[0].contains("org=acme home=partner"), "{left:?}");
+    s.end().await;
+}
+
 /// What cannot be read of a guest's own organization is no answer to them, and nobody else notices.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn what_cannot_be_read_at_home_is_told_to_guests_alone() {

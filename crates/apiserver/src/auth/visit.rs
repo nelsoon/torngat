@@ -16,7 +16,7 @@
 //! Whoever may not visit is told so in one way, whatever the reason: that the other organization is not
 //! there, is being deleted or does not agree is not said, nor what is wrong with what is stored of it,
 //! unless their own agrees. All is in one read of the same keys, so no answer is faster than another. A
-//! guest and the emergency account, who visit nobody from here, are told so before anything is read or
+//! guest and the emergency account, who visit nobody from here, are told so before their body is read or
 //! any place is taken: the places are those of the sign-ins of the organization that is called.
 
 use axum::extract::Extension;
@@ -243,9 +243,10 @@ fn web_session(found: &Found, key: &Key, org: &Name) -> Result<time::Duration, A
 
 /// Removes the visits of the people of each of the two organizations at the other that were made before
 /// `since`, when what one of them says of the other changed: they let nobody in any more. What is left
-/// after a failure is removed by a later visit, or with the organization.
+/// after a failure is removed by a later visit, or with the organization. Both at once: whoever changed
+/// what one says waits [`MADE_WITHIN`] at most.
 pub(crate) async fn clear(state: &AppState, one: &Name, other: &Name, since: u64) {
-    for (org, home) in [(one, other), (other, one)] {
+    let of = async |org: &Name, home: &Name| {
         let at = At {
             org,
             uid: Uuid::nil(),
@@ -257,7 +258,8 @@ pub(crate) async fn clear(state: &AppState, one: &Name, other: &Name, since: u64
             tracing::warn!(%org, %home, "sessions of another organization's people that are over were \
                 not all removed");
         }
-    }
+    };
+    tokio::join!(of(one, other), of(other, one));
 }
 
 /// `POST /v1/orgs/{org}/visits`: a session at another organization for the person whose session at this one

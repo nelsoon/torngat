@@ -549,7 +549,8 @@ impl<'a> Stored<'a> {
         let (all, mut after, mut failed) = (self.at.under(&[])?, None, 0);
         while failed < TRIES {
             let (found, _) = self.read(Vec::new(), Vec::new()).await?;
-            let state = found.state_of(self.at.org).ok().flatten();
+            let state = found.state_of(self.at.org);
+            let state = state.map_err(|_| ApiError::SignInUnreadable)?;
             if state.is_none_or(|s| matches!(s.state, Life::Gone(_))) {
                 return Ok(());
             }
