@@ -176,7 +176,8 @@ pub(crate) struct Space {
     /// `None`: no floor and no share, as in tests.
     disk: Option<Read>,
     /// Held while files get or lose their names, so that what is counted is what is there; whether
-    /// the directory was measured.
+    /// the directory was measured. A removal deletes without it, once the upload is in `removing`:
+    /// nothing else changes its files then, and it counts until they are gone.
     pub files: Arc<tokio::sync::Mutex<bool>>,
     state: Mutex<State>,
 }

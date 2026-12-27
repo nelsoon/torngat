@@ -361,8 +361,16 @@ impl Uploads {
         Ok(())
     }
 
-    /// The parts received, with their sizes, in order; none once the upload is finished.
+    /// The parts received, with their sizes, in order; none once the upload is finished. Refused
+    /// while they are removed: who goes on with the upload would leave out parts that go.
     pub async fn parts(&self, image: Uuid) -> Result<Vec<(u32, u64)>, UploadError> {
+        let read = self.read_parts(image).await;
+        // After the read, and before its error: that can be of a file that went meanwhile.
+        self.space.stays(image)?;
+        read
+    }
+
+    async fn read_parts(&self, image: Uuid) -> Result<Vec<(u32, u64)>, UploadError> {
         let mut out = Vec::new();
         if tokio::fs::try_exists(self.dir(image).join(FILE)).await? {
             return Ok(out);
@@ -870,6 +878,26 @@ mod tests {
         assert_eq!(u.parts(image).await.unwrap(), [(1, 1), (2, 0)]);
     }
 
+    /// While an upload's files are removed its parts are not listed, also when a file that went makes
+    /// the listing fail.
+    #[tokio::test]
+    async fn the_parts_of_an_upload_that_is_removed_are_not_listed() {
+        let root = tempfile::TempDir::new().unwrap();
+        let (u, image, broken) = (Uploads::new(root.path()), Uuid::now_v7(), Uuid::now_v7());
+        u.put_part(image, 1, &b"a"[..]).await.unwrap();
+        // Listing it fails.
+        std::fs::write(u.dir(broken), b"no directory").unwrap();
+        let removing = [image, broken].map(|i| u.space.remove(i).unwrap());
+        for i in [image, broken] {
+            let parts = u.parts(i).await;
+            assert!(matches!(parts, Err(UploadError::Removing)), "{parts:?}");
+        }
+        drop(removing);
+        assert_eq!(u.parts(image).await.unwrap(), [(1, 1)]);
+        let parts = u.parts(broken).await;
+        assert!(matches!(parts, Err(UploadError::Io(_))), "{parts:?}");
+    }
+
     /// While an upload's files are removed, a part and a finish of it are refused, and the turn is
     /// free for other uploads.
     #[tokio::test]
@@ -883,8 +911,8 @@ mod tests {
         assert!(matches!(part, Err(UploadError::Removing)), "{part:?}");
         let finish = u.finish(image, &sha, 1 << 30).await;
         assert!(matches!(finish, Err(UploadError::Removing)), "{finish:?}");
-        assert_eq!(u.parts(image).await.unwrap(), [(1, 1)]);
         drop(removing);
+        assert_eq!(u.parts(image).await.unwrap(), [(1, 1)]);
 
         let turn = u.space.files.clone().lock_owned().await;
         let remove = tokio::spawn({

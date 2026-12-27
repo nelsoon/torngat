@@ -2812,6 +2812,8 @@ async fn holds_nothing(three: &Three, id: NodeId, uid: Uuid) -> bool {
         Err(torngat_uploads::UploadError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {
             false
         }
+        // Said while the clean-up is at it.
+        Err(torngat_uploads::UploadError::Removing) => false,
         Err(e) => panic!("the parts cannot be listed: {e}"),
     }
 }

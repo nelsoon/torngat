@@ -804,8 +804,8 @@ async fn upload_image(e: &Env, name: &str) -> Image {
 
 /// Whether `uid`'s upload holds no parts any more, for a wait on the clean-up. The clean-up removes
 /// the upload's directory while `parts` may be listing it: a part listed then gone before it is
-/// looked at is `NotFound`, and the wait asks again (`parts` takes a directory gone for no
-/// parts). Any other error fails the test.
+/// looked at is `NotFound`, or the upload is said to be `Removing`, and the wait asks again (`parts`
+/// takes a directory gone for no parts). Any other error fails the test.
 async fn no_parts_left(e: &Env, uid: uuid::Uuid) -> bool {
     match e.uploads.parts(uid).await {
         Ok(parts) => parts.is_empty(),
@@ -814,6 +814,7 @@ async fn no_parts_left(e: &Env, uid: uuid::Uuid) -> bool {
         {
             false
         }
+        Err(torngat_uploads::UploadError::Removing) => false,
         Err(err) => panic!("the parts cannot be listed: {err}"),
     }
 }
@@ -856,11 +857,13 @@ async fn a_part_that_lands_after_the_delete_leaves_nothing() {
         .unwrap();
     // The clean-up runs every 100 ms and may remove the upload's directory while the part is
     // being written (it lists the directory the write made, then reads the image gone): the write
-    // then fails with `NotFound` (#139). Either way nothing may be left; any other error fails.
+    // then fails with `NotFound` (#139), or is refused as `Removing` when it ends just then. Either
+    // way nothing may be left; any other error fails.
     match e.uploads.put_part(uid, 1, &b"late"[..]).await {
         Ok(_) => {}
         Err(torngat_uploads::UploadError::Io(err))
             if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(torngat_uploads::UploadError::Removing) => {}
         Err(err) => panic!("the late part: {err}"),
     }
     until("the late part removed", || no_parts_left(&e, uid)).await;
