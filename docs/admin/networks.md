@@ -91,7 +91,10 @@ Each node runs Open vSwitch with one bridge, `br-int`, that only the agent's flo
   only): a file for each instance, `<uid>.<generation>`, and `table.json`, which names the file of each port. An
   instance's port has these flows only once its file is there; until then its guest's requests get no answer, and
   the node's log says why (`cannot get the guest's SSH keys and user data`, `cannot write what the metadata service
-  gives the guest`). `ip netns exec tg-meta nft list ruleset` shows that only port 80 is open there.
+  gives the guest`). Nothing else that a guest sends to 169.254.169.254 leaves the node, on a provider network
+  neither: a service of your own at that address is not reachable from instances. The files take at most about
+  320 KiB for each instance; if `/run` is full, no guest of the node gets its metadata.
+  `ip netns exec tg-meta nft list ruleset` shows that only port 80 is open there.
 
 **Keep tenants out of your internal networks by network design.** The egress namespace only has a leg on the egress
 provider network: private networks reach what its gateway routes to, and nothing else. So the provider network's

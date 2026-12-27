@@ -133,6 +133,12 @@ pub fn flows(ports: &[Port], uplinks: &[String], local_macs: &[[u8; 6]], meta: b
         f.push(format!(
             "priority=290,in_port={n},udp,tp_dst=68,actions=drop"
         ));
+        // The metadata service's address is the node's: a request that does not go to the service, by
+        // the flows below, goes nowhere. Whoever answered it would give the guest what it runs as root.
+        f.push(format!(
+            "priority=250,in_port={n},ip,nw_dst={},actions=drop",
+            metadata::ADDRESS
+        ));
         // Its own address and ARP for it.
         f.push(format!(
             "priority=200,{own},arp,arp_spa={ip},arp_sha={mac},actions=NORMAL"
@@ -583,10 +589,12 @@ pub struct Ovs<H> {
     /// arguments) is replaced once.
     dhcp_started: bool,
     /// The last metadata index written, and whether this agent started the metadata process.
-    meta: Option<Vec<u8>>,
+    meta: Option<BTreeMap<Ipv4Addr, Guest>>,
     meta_started: bool,
     /// The instances whose metadata file is written.
     guests: Guests,
+    /// The client numbers of the last pass, by port, however far it got.
+    clients: BTreeMap<String, u16>,
     /// Client numbers that no port has any more, and since when ([`metadata::REST`]).
     freed: BTreeMap<u16, tokio::time::Instant>,
     /// The metadata namespace and port are set up (again after an error).
@@ -605,6 +613,7 @@ impl<H: Host> Ovs<H> {
             meta: None,
             meta_started: false,
             guests: Guests::default(),
+            clients: BTreeMap::new(),
             freed: BTreeMap::new(),
             meta_ready: false,
         }
@@ -1015,12 +1024,15 @@ impl<H: Host> Ovs<H> {
             // Not written this pass: what is on disk then is not known to match the ports.
             self.meta = None;
         }
-        let had_clients: BTreeMap<String, u16> = had
+        // As the switch has them, and as this agent gave them last: a port may be gone from the switch
+        // outside a pass.
+        let mut had_clients: BTreeMap<String, u16> = had
             .iter()
             .filter_map(|p| Some((p.name.clone(), p.meta?)))
             .collect();
+        had_clients.append(&mut self.clients);
         // Only ports whose guest's file is there get a number, and with it their flows: a guest that
-        // is told "not found" before that goes on without its keys and user data, for good.
+        // is told "not found" before that goes on without its keys and user data.
         let names: Vec<String> = wanted_instances
             .iter()
             .filter(|w| self.guests.ready(w.6).is_some())
@@ -1030,9 +1042,6 @@ impl<H: Host> Ovs<H> {
         self.freed.retain(|_, since| now - *since < metadata::REST);
         let resting = self.freed.keys().copied().collect();
         let client_of = metadata::clients(&had_clients, &names, &resting);
-        let given: BTreeSet<u16> = client_of.values().copied().collect();
-        let gone = had_clients.values().filter(|c| !given.contains(c));
-        self.freed.extend(gone.map(|c| (*c, now)));
         let mut meta_index = BTreeMap::new();
         let mut ports: Vec<Port> = Vec::new();
         for (name, seg, _, network, mac, ip, inst) in wanted_instances {
@@ -1042,6 +1051,7 @@ impl<H: Host> Ovs<H> {
             let client = client_of.get(&name).copied();
             if let (Some(c), Some(g)) = (client, self.guests.ready(inst)) {
                 meta_index.insert(metadata::client(c), g);
+                self.clients.insert(name.clone(), c);
             }
             ports.push(Port {
                 tag: *tag,
@@ -1055,6 +1065,11 @@ impl<H: Host> Ovs<H> {
                 },
             });
         }
+        // The number of each port that is not kept rests from now.
+        let gone = had_clients
+            .into_iter()
+            .filter(|(p, c)| self.clients.get(p) != Some(c));
+        self.freed.extend(gone.map(|(_, c)| (c, now)));
         for r in &routers {
             ports.push(Port {
                 name: router::router_port(r.network),
@@ -1103,21 +1118,26 @@ impl<H: Host> Ovs<H> {
                     && h.meta == client(p)
             })
         };
-        let unchanged: Vec<Port> = ports.iter().filter(|p| same(p)).cloned().collect();
+        // Their metadata flows only where the index on disk already gives their number what this pass
+        // will: a port added, or an instance changed, in a pass that ended before its index was written
+        // is "unchanged" now, and that index still names what was there before.
+        let served = |c: &u16| {
+            let c = metadata::client(*c);
+            self.meta.as_ref().and_then(|m| m.get(&c)) == meta_index.get(&c)
+        };
+        let mut unchanged: Vec<Port> = ports.iter().filter(|p| same(p)).cloned().collect();
+        for p in &mut unchanged {
+            if let Role::Instance { client, .. } = &mut p.role {
+                *client = client.filter(served);
+            }
+        }
         let kept_uplinks: Vec<String> = uplink_names
             .iter()
             .filter(|u| had.iter().any(|h| &h.name == *u && h.uplink.is_some()))
             .cloned()
             .collect();
-        // Their metadata flows only with the table on disk known to be the last one written: a port
-        // added in a pass whose table was not written is "unchanged" now.
-        self.replace_flows(
-            &unchanged,
-            &kept_uplinks,
-            &local_macs,
-            meta && self.meta.is_some(),
-        )
-        .await?;
+        self.replace_flows(&unchanged, &kept_uplinks, &local_macs, meta)
+            .await?;
         for p in had.iter().filter(ours) {
             let wanted = ports.iter().any(|w| w.name == p.name) || uplink_names.contains(&p.name);
             if !wanted {
@@ -1230,8 +1250,11 @@ impl<H: Host> Ovs<H> {
         let meta = meta && written.is_ok();
         self.replace_flows(&ports, &uplink_names, &local_macs, meta)
             .await?;
-        // Last: until here the index before may name them.
-        let swept = self.sweep();
+        // Last: until here the index before may name them. One that stays is in no index, so nobody is
+        // answered from it.
+        if let Err(e) = self.sweep() {
+            tracing::warn!(error = %e, "tried again at the next pass");
+        }
         // Out of flooding: it gets only what the flows send it. Every pass: it is the switch's
         // state, not its database's, and a restarted switch forgets it. Each service whatever
         // happens to the other.
@@ -1247,7 +1270,7 @@ impl<H: Host> Ovs<H> {
         } else {
             Ok(())
         };
-        let errors: Vec<String> = [written, swept, dhcp, meta]
+        let errors: Vec<String> = [written, dhcp, meta]
             .into_iter()
             .filter_map(Result::err)
             .collect();
@@ -1276,16 +1299,30 @@ impl<H: Host> Ovs<H> {
         if self.exe.is_some() {
             self.end_meta_of_before().await?;
         }
-        let index = serde_json::to_vec(&Index::new(ports)).map_err(|e| e.to_string())?;
-        if self.meta.as_ref() != Some(&index) {
+        if self.meta.as_ref() != Some(&ports) {
             // Failed: what is on disk is not known any more.
             self.meta = None;
+            let index =
+                serde_json::to_vec(&Index::new(ports.clone())).map_err(|e| e.to_string())?;
             self.host
                 .write_metadata(&index)
                 .map_err(|e| format!("metadata index: {e}"))?;
-            self.meta = Some(index);
+            self.meta = Some(ports);
         }
         Ok(())
+    }
+
+    /// The instances whose metadata file is to be written. The files of those that are gone or have a
+    /// newer generation are removed first: while the new ones are fetched, a guest is told to ask
+    /// again, and not given a key that was removed.
+    fn lacking<'a>(&mut self, instances: &'a [Instance]) -> Vec<&'a Instance> {
+        let (lacking, old) = self.guests.lacking(instances);
+        for name in old {
+            if let Err(e) = remove(&self.host.metadata_path().with_file_name(name)) {
+                tracing::warn!(error = %e, "tried again at the end of the pass");
+            }
+        }
+        lacking
     }
 
     /// Writes the file of the guest of `inst`: `config`, as fetched from the controller.
@@ -1296,7 +1333,8 @@ impl<H: Host> Ovs<H> {
     }
 
     /// Removes the instances' files that are not (or no longer) written by this agent, those an
-    /// earlier one left and those of a write cut short too. Nothing else in the directory.
+    /// earlier one left and those of a write cut short too. Nothing else in the directory. An error
+    /// names those that stay.
     fn sweep(&self) -> Result<(), String> {
         let Some(dir) = self.host.metadata_path().parent() else {
             return Ok(());
@@ -1307,17 +1345,21 @@ impl<H: Host> Ovs<H> {
             files => files.map_err(error)?,
         };
         let written = self.guests.files();
+        let mut stay = Vec::new();
         for f in files {
-            let f = f.map_err(error)?;
-            let name = f.file_name();
-            if name
-                .to_str()
-                .is_some_and(|n| Guest::is_file(n) && !written.contains(n))
+            let name = f.map_err(error)?.file_name();
+            if let Some(n) = name.to_str()
+                && Guest::is_file(n)
+                && !written.contains(n)
             {
-                std::fs::remove_file(f.path()).map_err(error)?;
+                stay.extend(remove(&dir.join(n)).err());
             }
         }
-        Ok(())
+        if stay.is_empty() {
+            Ok(())
+        } else {
+            Err(stay.join("; "))
+        }
     }
 
     async fn no_flood(&self, port: &str) -> Result<(), String> {
@@ -1342,6 +1384,16 @@ impl<H: Host> Ovs<H> {
             )
             .await
             .map(|_| ())
+    }
+}
+
+/// Removes an instance's metadata file, if it is there.
+fn remove(file: &std::path::Path) -> Result<(), String> {
+    match std::fs::remove_file(file) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("metadata file {}: {e}", file.display()))
+        }
+        _ => Ok(()),
     }
 }
 
@@ -1418,7 +1470,7 @@ pub fn dhcp_confinement() -> Vec<String> {
 
 impl<H: Host> Network for Ovs<H> {
     async fn fetch_guests(&mut self, client: &mut ControlClient<Channel>, instances: &[Instance]) {
-        for inst in self.guests.lacking(instances) {
+        for inst in self.lacking(instances) {
             if let Some(config) = metadata::fetch(client, inst).await {
                 self.write_guest(inst, &config);
             }
@@ -1565,6 +1617,43 @@ mod tests {
             "priority=100,in_port=tgmeta,actions=drop",
         ] {
             assert!(f.contains(want), "{want}\n{f}");
+        }
+    }
+
+    /// Whoever answers at the metadata service's address gives a guest what it runs as root: a request
+    /// that does not go to the node's service goes nowhere, on a provider network least of all.
+    #[test]
+    fn a_request_to_the_metadata_address_never_leaves_the_node() {
+        let port = |client| Port {
+            name: "tgi0102030405".into(),
+            segment: Uuid::now_v7(),
+            tag: 5,
+            role: Role::Instance {
+                network: Uuid::now_v7(),
+                mac: [2, 1, 2, 3, 4, 5],
+                ip: Ipv4Addr::new(10, 9, 0, 2),
+                client,
+            },
+        };
+        for (client, meta) in [
+            (None, true),
+            (None, false),
+            (Some(3), false),
+            (Some(3), true),
+        ] {
+            let f = flows(&[port(client)], &["eth1".into()], &[], meta);
+            let priority = |what: &str| {
+                let line = f.lines().find(|l| l.contains(what))?;
+                let p = line.strip_prefix("priority=")?.split_once(',')?.0;
+                p.parse::<u32>().ok()
+            };
+            // Whatever frame it comes in.
+            let dropped = priority("in_port=tgi0102030405,ip,nw_dst=169.254.169.254,actions=drop");
+            let leaves = priority(",ip,nw_src=10.9.0.2,actions=NORMAL");
+            assert!(dropped.unwrap() > leaves.unwrap(), "{f}");
+            let served = priority("nw_dst=169.254.169.254,tp_dst=80,actions=mod_dl_src");
+            assert_eq!(served.is_some(), client.is_some() && meta);
+            assert!(served.is_none_or(|s| s > dropped.unwrap()), "{f}");
         }
     }
 
@@ -1834,10 +1923,15 @@ mod tests {
         index: PathBuf,
         /// The ports of the switch, with their tag and external ids.
         ports: Mutex<BTreeMap<String, SwitchPort>>,
+        /// The flows it has, and those it had before them.
         flows: Mutex<String>,
+        flows_before: Mutex<String>,
         runs: AtomicBool,
         stop_fails: AtomicBool,
         guest_fails: AtomicBool,
+        leases_fail: AtomicBool,
+        /// Adding or removing an instance's port does not come back: a pass is cut short there.
+        hangs: AtomicBool,
         done: Mutex<Vec<&'static str>>,
     }
 
@@ -1849,9 +1943,12 @@ mod tests {
                 dir,
                 ports: Mutex::default(),
                 flows: Mutex::default(),
+                flows_before: Mutex::default(),
                 runs: AtomicBool::new(false),
                 stop_fails: AtomicBool::new(false),
                 guest_fails: AtomicBool::new(false),
+                leases_fail: AtomicBool::new(false),
+                hangs: AtomicBool::new(false),
                 done: Mutex::default(),
             }
         }
@@ -1867,8 +1964,11 @@ mod tests {
 
         /// The client number that `inst` has flows for.
         fn number(&self, inst: &Instance) -> Option<u16> {
+            Self::number_in(&self.flows.lock().unwrap(), inst)
+        }
+
+        fn number_in(flows: &str, inst: &Instance) -> Option<u16> {
             let to = format!("in_port={},", port_name(inst.metadata.uid, 0));
-            let flows = self.flows.lock().unwrap();
             let own = flows
                 .lines()
                 .find(|l| l.contains(&to) && l.contains("mod_nw_src:169.254."))?;
@@ -1889,13 +1989,9 @@ mod tests {
         }
     }
 
-    impl Host for Node {
-        async fn run(
-            &self,
-            prog: &str,
-            args: &[&str],
-            stdin: Option<&[u8]>,
-        ) -> Result<String, String> {
+    impl Node {
+        /// [`Host::run`], done at once.
+        fn does(&self, prog: &str, args: &[&str], stdin: Option<&[u8]>) -> Result<String, String> {
             let mut ports = self.ports.lock().unwrap();
             let unit = metadata::META_UNIT;
             match (prog, args) {
@@ -1932,7 +2028,8 @@ mod tests {
                     if flows.contains("mod_nw_src:169.254.") {
                         self.did("flows");
                     }
-                    *self.flows.lock().unwrap() = flows;
+                    let before = std::mem::replace(&mut *self.flows.lock().unwrap(), flows);
+                    *self.flows_before.lock().unwrap() = before;
                 }
                 (crate::qemu::SYSTEMCTL, ["show", .., u]) => {
                     let runs = *u == unit && self.runs.load(SeqCst);
@@ -1952,6 +2049,24 @@ mod tests {
                 _ => {}
             }
             Ok(String::new())
+        }
+    }
+
+    impl Host for Node {
+        async fn run(
+            &self,
+            prog: &str,
+            args: &[&str],
+            stdin: Option<&[u8]>,
+        ) -> Result<String, String> {
+            let done = self.does(prog, args, stdin);
+            if let (VSCTL, [_, "add-port" | "del-port", _, port, ..]) = (prog, args)
+                && port.starts_with("tgi")
+                && self.hangs.load(SeqCst)
+            {
+                std::future::pending::<()>().await;
+            }
+            done
         }
 
         async fn run_in(
@@ -1974,6 +2089,9 @@ mod tests {
         }
 
         fn write_leases(&self, _: &[u8]) -> std::io::Result<()> {
+            if self.leases_fail.load(SeqCst) {
+                return Err(std::io::Error::other("no space"));
+            }
             Ok(())
         }
 
@@ -2060,19 +2178,19 @@ mod tests {
         Ovs::new(Node::new(), Some("/usr/bin/torngatd".into()))
     }
 
-    /// No answer until its file is there, rather than "not found", after which a guest goes on for
-    /// good without its keys and user data. The other guests have theirs meanwhile.
+    /// No answer until its file is there, rather than "not found", after which a guest goes on
+    /// without its keys and user data. The other guests have theirs meanwhile.
     #[tokio::test]
     async fn a_port_has_no_metadata_flows_before_its_file_is_there() {
         let (mut ovs, nets) = (datapath(), lan());
         let (a, b) = (vm("a", 1, 2), vm("b", 1, 3));
         let both = [a.clone(), b.clone()];
-        assert_eq!(ovs.guests.lacking(&both).len(), 2);
+        assert_eq!(ovs.lacking(&both).len(), 2);
         give(&mut ovs, &a);
         assert!(ovs.apply(&both, &nets).await);
         assert!(ovs.host.number(&a).is_some());
         assert_eq!(ovs.host.number(&b), None);
-        assert_eq!(ovs.guests.lacking(&both), [&both[1]]);
+        assert_eq!(ovs.lacking(&both), [&both[1]]);
         assert_eq!(ovs.host.index()["ports"].as_object().unwrap().len(), 1);
         // The rest of its network is there.
         let own = format!("in_port={},", port_name(b.metadata.uid, 0));
@@ -2081,7 +2199,7 @@ mod tests {
         give(&mut ovs, &b);
         assert!(ovs.apply(&both, &nets).await);
         assert!(ovs.host.number(&a).is_some() && ovs.host.number(&b).is_some());
-        assert!(ovs.guests.lacking(&both).is_empty());
+        assert!(ovs.lacking(&both).is_empty());
     }
 
     /// A file of an older generation can hold a key that was removed since: it is not served, nor
@@ -2096,8 +2214,10 @@ mod tests {
         let file = |i: &Instance| ovs_file(i);
         assert_eq!(ovs.host.files(), BTreeSet::from([file(&old), file(&b)]));
 
-        // Not fetched yet.
+        // Not fetched yet: the old file goes before the first fetch.
         let now = [new.clone(), b.clone()];
+        assert_eq!(ovs.lacking(&now), [&now[0]]);
+        assert_eq!(ovs.host.files(), BTreeSet::from([file(&b)]));
         assert!(ovs.apply(&now, &nets).await);
         assert_eq!(ovs.host.number(&new), None);
         // Not written.
@@ -2107,7 +2227,7 @@ mod tests {
         assert_eq!(ovs.host.number(&new), None);
         assert!(ovs.host.number(&b).is_some(), "the other is served");
         assert_eq!(ovs.host.files(), BTreeSet::from([file(&b)]));
-        assert_eq!(ovs.guests.lacking(&now), [&now[0]]);
+        assert_eq!(ovs.lacking(&now), [&now[0]]);
 
         ovs.host.guest_fails.store(false, SeqCst);
         give(&mut ovs, &new);
@@ -2174,6 +2294,90 @@ mod tests {
         assert_eq!(ovs.host.number(&a), Some(first));
     }
 
+    /// Passes that end after their port changes and before the index is written, by a failure or cut
+    /// short as the session ends, leave an index of before. The next instance to get a client number
+    /// in it is another customer's: it is not served by that index, whatever its port looks like.
+    #[tokio::test(start_paused = true)]
+    async fn an_index_of_before_answers_no_port_that_came_since() {
+        for cut in [true, false] {
+            let (mut ovs, nets) = (datapath(), lan());
+            let (gone, new) = (vm("a", 1, 2), [vm("b", 1, 3)]);
+            give(&mut ovs, &gone);
+            assert!(ovs.apply(std::slice::from_ref(&gone), &nets).await);
+            let number = ovs.host.number(&gone).unwrap();
+            let index = ovs.host.index();
+
+            ovs.host.hangs.store(cut, SeqCst);
+            ovs.host.leases_fail.store(true, SeqCst);
+            for instances in [&[][..], &new] {
+                let pass = ovs.apply(instances, &nets);
+                let ended = tokio::time::timeout(std::time::Duration::from_secs(1), pass).await;
+                assert_eq!(ended.is_err(), cut);
+                assert!(!ended.unwrap_or(false));
+                tokio::time::advance(metadata::REST).await;
+                give(&mut ovs, &new[0]);
+            }
+            let port = port_name(new[0].metadata.uid, 0);
+            assert_eq!(
+                ovs.host.ports.lock().unwrap()[&port].1[META_KEY],
+                number.to_string(),
+                "the number of the one that is gone"
+            );
+            assert_eq!(ovs.host.index(), index);
+
+            // Its port is as it should be from here, the index is not.
+            ovs.host.hangs.store(false, SeqCst);
+            assert!(!ovs.apply(&new, &nets).await);
+            assert_eq!(ovs.host.number(&new[0]), None, "cut short: {cut}");
+            ovs.host.leases_fail.store(false, SeqCst);
+            assert!(ovs.apply(&new, &nets).await);
+            assert_eq!(ovs.host.number(&new[0]), Some(number));
+        }
+    }
+
+    /// Nor is an instance served its own older data by the index of before, for the time a pass takes.
+    #[tokio::test]
+    async fn an_index_of_before_answers_no_newer_generation() {
+        let (mut ovs, nets) = (datapath(), lan());
+        let (a, b) = (vm("a", 1, 2), vm("b", 1, 3));
+        give(&mut ovs, &a);
+        give(&mut ovs, &b);
+        assert!(ovs.apply(&[a, b.clone()], &nets).await);
+        let now = [vm("a", 2, 2), b];
+        give(&mut ovs, &now[0]);
+        assert!(ovs.apply(&now, &nets).await);
+        let first = ovs.host.flows_before.lock().unwrap().clone();
+        assert_eq!(Node::number_in(&first, &now[0]), None);
+        assert!(Node::number_in(&first, &now[1]).is_some());
+        assert!(ovs.host.number(&now[0]).is_some());
+    }
+
+    /// Also when its port left the switch outside a pass, or was left out for want of a VLAN tag.
+    #[tokio::test]
+    async fn a_client_number_rests_however_its_port_went() {
+        for vanished in [true, false] {
+            let (mut ovs, nets) = (datapath(), lan());
+            let (a, b) = (vm("a", 1, 2), vm("b", 1, 3));
+            give(&mut ovs, &a);
+            give(&mut ovs, &b);
+            assert!(ovs.apply(std::slice::from_ref(&a), &nets).await);
+            let first = ovs.host.number(&a).unwrap();
+            if vanished {
+                ovs.host.ports.lock().unwrap().clear();
+            } else {
+                let foreign = |t: u16| (format!("x{t}"), (Some(t), BTreeMap::new()));
+                let all = (1..=4094).map(foreign);
+                ovs.host.ports.lock().unwrap().extend(all);
+                assert!(ovs.apply(std::slice::from_ref(&a), &nets).await);
+                assert_eq!(ovs.host.number(&a), None);
+                let mut ports = ovs.host.ports.lock().unwrap();
+                ports.retain(|n, _| !n.starts_with('x'));
+            }
+            assert!(ovs.apply(std::slice::from_ref(&b), &nets).await);
+            assert_ne!(ovs.host.number(&b).unwrap(), first, "vanished: {vanished}");
+        }
+    }
+
     /// Files that an agent before this one left, whole or cut short, go at the first pass, whatever
     /// it had got to; nothing else in the directory does. An instance's go with it.
     #[tokio::test]
@@ -2195,9 +2399,35 @@ mod tests {
             BTreeSet::from([ovs_file(&a), ovs_file(&b), other.clone()])
         );
         // As before each pass.
-        assert!(ovs.guests.lacking(std::slice::from_ref(&a)).is_empty());
+        assert!(ovs.lacking(std::slice::from_ref(&a)).is_empty());
         assert!(ovs.apply(std::slice::from_ref(&a), &nets).await);
         assert_eq!(ovs.host.files(), BTreeSet::from([ovs_file(&a), other]));
+    }
+
+    /// A file of before that cannot be removed holds up neither the pass nor the others' removal: no
+    /// index names it. Emptying the tables does say so: the agent then stays to try again.
+    #[tokio::test]
+    async fn a_file_that_stays_does_not_hold_up_the_pass() {
+        let (mut ovs, nets) = (datapath(), lan());
+        let a = [vm("a", 1, 2)];
+        let dir = ovs.host.dir.path().to_owned();
+        let stays = ovs_file(&vm("gone", 1, 9));
+        std::fs::create_dir(dir.join(&stays)).unwrap();
+        for i in 0..20 {
+            std::fs::write(dir.join(ovs_file(&vm(&format!("x{i}"), 1, 9))), b"left").unwrap();
+        }
+        give(&mut ovs, &a[0]);
+        for _ in 0..2 {
+            assert!(ovs.apply(&a, &nets).await);
+            assert!(ovs.host.number(&a[0]).is_some());
+            let files = BTreeSet::from([ovs_file(&a[0]), stays.clone()]);
+            assert_eq!(ovs.host.files(), files);
+        }
+        assert_eq!(
+            ovs.host.done(),
+            ["file", "index", "flows", "start", "flows", "flows"]
+        );
+        assert!(ovs.clear().await.unwrap_err().contains(&stays));
     }
 
     /// Emptied, nothing of an instance is left; a pass after that fetches and writes all again.
@@ -2210,7 +2440,7 @@ mod tests {
         ovs.clear().await.unwrap();
         assert!(ovs.host.files().is_empty());
         assert!(ovs.host.index()["ports"].as_object().unwrap().is_empty());
-        assert_eq!(ovs.guests.lacking(&a), [&a[0]]);
+        assert_eq!(ovs.lacking(&a), [&a[0]]);
         assert!(ovs.apply(&a, &nets).await);
         assert_eq!(ovs.host.number(&a[0]), None);
         give(&mut ovs, &a[0]);
@@ -2248,7 +2478,7 @@ mod tests {
         assert!(ovs.apply(&[a, b.clone()], &nets).await);
         ovs.host.done();
         let now = [vm("a", 2, 2), b];
-        for i in ovs.guests.lacking(&now) {
+        for i in ovs.lacking(&now) {
             give(&mut ovs, i);
         }
         assert!(ovs.apply(&now, &nets).await);

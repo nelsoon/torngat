@@ -341,19 +341,30 @@ pub fn contents(uid: Uuid, hostname: &str, config: &GuestConfig) -> Result<Vec<u
 pub struct Guests(BTreeMap<Uuid, u64>);
 
 impl Guests {
-    /// Forgets the instances without interfaces or not in `instances`, and returns those whose file is
-    /// to be written.
-    pub fn lacking<'a>(&mut self, instances: &'a [Instance]) -> Vec<&'a Instance> {
+    /// Those of `instances` whose file is to be written, and the names of the files that are of no
+    /// use any more: their instance is gone, has no interface, or is of a newer generation. These are
+    /// forgotten.
+    pub fn lacking<'a>(&mut self, instances: &'a [Instance]) -> (Vec<&'a Instance>, Vec<String>) {
         let wanted: BTreeMap<Uuid, &Instance> = instances
             .iter()
             .filter(|i| !i.spec.interfaces.is_empty() && i.metadata.delete_time.is_none())
             .map(|i| (i.metadata.uid, i))
             .collect();
-        self.0.retain(|u, _| wanted.contains_key(u));
-        wanted
+        let current = |uid: &Uuid, written: u64| {
+            wanted
+                .get(uid)
+                .is_some_and(|i| written >= i.metadata.generation)
+        };
+        let old = self
+            .0
+            .extract_if(.., |uid, written| !current(uid, *written))
+            .map(|(uid, generation)| Guest { uid, generation }.file())
+            .collect();
+        let lacking = wanted
             .into_values()
             .filter(|i| self.ready(i).is_none())
-            .collect()
+            .collect();
+        (lacking, old)
     }
 
     /// Has `write` make the file of `inst`, with `config` as fetched from the controller.
@@ -1158,12 +1169,11 @@ mod tests {
         assert_eq!(sockopt::socket_linger(&s).unwrap(), Some(Duration::ZERO));
         // The kernel doubles what it is given.
         assert_eq!(sizes, (2 * SENT as usize, 2 * RECEIVED as usize));
-        // All of them, the program's own part too: the answer (an instance's keys came in one request
-        // of at most 256 KiB), what hyper reads into and one more piece of the kernel's. The table
-        // comes on top.
-        let one = sizes.0 + sizes.1 + 256 * 1024 + 16 * 1024 + 64 * 1024;
+        // All of them, the program's own part too: a piece of the answer, what hyper reads into and one
+        // more piece of the kernel's.
+        let one = sizes.0 + sizes.1 + BUFFER + BUFFER + 64 * 1024;
         assert!(confinement().contains(&"MemoryMax=128M".to_owned()));
-        assert!(MAX_CONNECTIONS * one <= 100 << 20, "{one}");
+        assert!(MAX_CONNECTIONS * one <= 40 << 20, "{one}");
     }
 
     /// Closed as usual, the kernel would go on holding it, counted by nobody.
