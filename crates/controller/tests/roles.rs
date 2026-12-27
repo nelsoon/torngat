@@ -680,6 +680,8 @@ async fn compute_given_back_starts_what_was_held() {
 struct Seen {
     /// The names of the instances of its last pass.
     last: Option<Vec<String>>,
+    /// The names and generations of the instances it was last to forget the others of.
+    kept: Option<Vec<(String, u64)>>,
     /// While set, its passes are not done.
     refuses: bool,
     /// Its tables emptied since that pass.
@@ -721,6 +723,13 @@ impl torngat_agent::net::Network for Recording {
         );
         seen.cleared = false;
         !seen.refuses
+    }
+
+    fn forget_guests(&mut self, instances: &[torngat_api::compute::Instance]) {
+        let each = instances
+            .iter()
+            .map(|i| (i.metadata.name.to_string(), i.metadata.generation));
+        self.0.lock().unwrap().kept = Some(each.collect());
     }
 
     async fn clear(&mut self) -> Result<(), String> {
@@ -916,6 +925,35 @@ async fn the_datapath_waits_while_it_is_not_known_whose_an_interface_is() {
     g.runtime.unlisted(false);
     g.shows(&["vm-2"]).await;
     assert_eq!((g.runtime.starts(uid), g.runtime.starts(other)), (1, 0));
+    running.abort();
+    g.e.store.shutdown().await.unwrap();
+}
+
+/// What the guest of an instance of before got from the metadata service (it can hold a key removed
+/// since) is forgotten as a pass takes its view, also in one that does not get to the datapath.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn what_an_older_generation_gave_is_forgotten_before_the_rest_of_the_pass() {
+    let g = Guests::new().await;
+    let running = g.agent();
+    g.runs("vm-1").await;
+    running.abort();
+    let _ = running.await;
+    power(&g.api, "vm-1", "stopped").await;
+    let path = format!("{BASE}/vm-1");
+    let (_, vm) = call(&g.api, "GET", &path, None).await;
+    let generation = vm["metadata"]["generation"].as_u64().unwrap();
+    assert!(generation > 1, "{vm}");
+
+    g.runtime.unlisted(true);
+    g.datapath.0.lock().unwrap().last = None;
+    let running = g.agent();
+    let want = Some(vec![("vm-1".to_owned(), generation)]);
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while g.datapath.0.lock().unwrap().kept != want {
+        assert!(Instant::now() < deadline, "never told");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(g.datapath.last(), None);
     running.abort();
     g.e.store.shutdown().await.unwrap();
 }

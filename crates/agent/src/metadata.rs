@@ -341,26 +341,31 @@ pub fn contents(uid: Uuid, hostname: &str, config: &GuestConfig) -> Result<Vec<u
 pub struct Guests(BTreeMap<Uuid, u64>);
 
 impl Guests {
-    /// Those of `instances` whose file is to be written, and the names of the files that are of no
-    /// use any more: their instance is gone, has no interface, or is of a newer generation. These are
-    /// forgotten.
-    pub fn lacking<'a>(&mut self, instances: &'a [Instance]) -> (Vec<&'a Instance>, Vec<String>) {
-        let wanted: BTreeMap<Uuid, &Instance> = instances
-            .iter()
-            .filter(|i| !i.spec.interfaces.is_empty() && i.metadata.delete_time.is_none())
-            .map(|i| (i.metadata.uid, i))
+    /// Those of `instances` that are to have a file.
+    fn served(instances: &[Instance]) -> impl Iterator<Item = &Instance> {
+        let served =
+            |i: &&Instance| !i.spec.interfaces.is_empty() && i.metadata.delete_time.is_none();
+        instances.iter().filter(served)
+    }
+
+    /// Forgets the files that are of no use with `instances`, and gives their names: their instance is
+    /// gone, has no interface, or is of a newer generation.
+    pub fn forget(&mut self, instances: &[Instance]) -> Vec<String> {
+        let wanted: BTreeMap<Uuid, u64> = Self::served(instances)
+            .map(|i| (i.metadata.uid, i.metadata.generation))
             .collect();
-        let useless = |uid: &Uuid, written: &mut u64| {
-            let inst = wanted.get(uid);
-            inst.is_none_or(|i| *written < i.metadata.generation)
-        };
+        let useless =
+            |uid: &Uuid, written: &mut u64| wanted.get(uid).is_none_or(|now| *written < *now);
         let old = self.0.extract_if(.., useless);
-        let old = old.map(|(uid, generation)| Guest { uid, generation }.file());
-        let old = old.collect();
-        // What is left is current.
-        let lacking = wanted.into_values();
-        let lacking = lacking.filter(|i| !self.0.contains_key(&i.metadata.uid));
-        (lacking.collect(), old)
+        old.map(|(uid, generation)| Guest { uid, generation }.file())
+            .collect()
+    }
+
+    /// Those of `instances` whose file is to be written.
+    pub fn lacking<'a>(&self, instances: &'a [Instance]) -> Vec<&'a Instance> {
+        Self::served(instances)
+            .filter(|i| self.ready(i).is_none())
+            .collect()
     }
 
     /// Has `write` make the file of `inst`, with `config` as fetched from the controller.

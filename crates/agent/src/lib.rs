@@ -2900,6 +2900,8 @@ pub async fn session<R: Runtime, D: Drivers, C: Crypt, T: import::ImageTool, N: 
                     return Ok(());
                 }
                 let Some(v) = current.clone() else { continue };
+                // Before any step that can fail or take long.
+                network.forget_guests(&v.instances);
                 // Storage first: it opens the disks that instances start with.
                 // A volume opened or grown since: running instances get it.
                 let mut disks_changed = false;

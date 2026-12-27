@@ -518,6 +518,13 @@ pub trait Network: Send {
         nets: &NodeNetworks,
     ) -> impl Future<Output = bool> + Send;
 
+    /// Removes what the guests of instances that are not among `instances`, or have a newer generation
+    /// there, got from the metadata service: it can hold a key that was removed since. Until the
+    /// new is fetched a guest is told to ask again.
+    fn forget_guests(&mut self, instances: &[Instance]) {
+        let _ = instances;
+    }
+
     /// Fetches from the controller what the guests of `instances` get from the metadata service, where
     /// it is not there yet, for the next [`Network::apply`].
     fn fetch_guests(
@@ -558,6 +565,12 @@ impl<N: Network> Network for Option<N> {
         }
     }
 
+    fn forget_guests(&mut self, instances: &[Instance]) {
+        if let Some(n) = self {
+            n.forget_guests(instances);
+        }
+    }
+
     async fn fetch_guests(&mut self, client: &mut ControlClient<Channel>, instances: &[Instance]) {
         if let Some(n) = self {
             n.fetch_guests(client, instances).await;
@@ -588,7 +601,8 @@ pub struct Ovs<H> {
     /// The DHCP process was started by this agent: one left from before (an older binary, other
     /// arguments) is replaced once.
     dhcp_started: bool,
-    /// The last metadata index written, and whether this agent started the metadata process.
+    /// The metadata index on disk (`None`: not known), and whether this agent started the metadata
+    /// process.
     meta: Option<BTreeMap<Ipv4Addr, Guest>>,
     meta_started: bool,
     /// The instances whose metadata file is written.
@@ -1020,10 +1034,6 @@ impl<H: Host> Ovs<H> {
             }
         }
         let meta = self.meta_ready;
-        if !meta {
-            // Not written this pass: what is on disk then is not known to match the ports.
-            self.meta = None;
-        }
         // As the switch has them, and as this agent gave them last: a port may be gone from the switch
         // outside a pass.
         let mut had_clients: BTreeMap<String, u16> = had
@@ -1312,19 +1322,6 @@ impl<H: Host> Ovs<H> {
         Ok(())
     }
 
-    /// The instances whose metadata file is to be written. The files of those that are gone or have a
-    /// newer generation are removed first: while the new ones are fetched, a guest is told to ask
-    /// again, and not given a key that was removed.
-    fn lacking<'a>(&mut self, instances: &'a [Instance]) -> Vec<&'a Instance> {
-        let (lacking, old) = self.guests.lacking(instances);
-        for name in old {
-            if let Err(e) = remove(&self.host.metadata_path().with_file_name(name)) {
-                tracing::warn!(error = %e, "tried again at the end of the pass");
-            }
-        }
-        lacking
-    }
-
     /// Writes the file of the guest of `inst`: `config`, as fetched from the controller.
     pub fn write_guest(&mut self, inst: &Instance, config: &GuestConfig) {
         let host = &self.host;
@@ -1469,8 +1466,16 @@ pub fn dhcp_confinement() -> Vec<String> {
 }
 
 impl<H: Host> Network for Ovs<H> {
+    fn forget_guests(&mut self, instances: &[Instance]) {
+        for name in self.guests.forget(instances) {
+            if let Err(e) = remove(&self.host.metadata_path().with_file_name(name)) {
+                tracing::warn!(error = %e, "tried again once the networks are set up");
+            }
+        }
+    }
+
     async fn fetch_guests(&mut self, client: &mut ControlClient<Channel>, instances: &[Instance]) {
-        for inst in self.lacking(instances) {
+        for inst in self.guests.lacking(instances) {
             if let Some(config) = metadata::fetch(client, inst).await {
                 self.write_guest(inst, &config);
             }
@@ -1482,11 +1487,11 @@ impl<H: Host> Network for Ovs<H> {
         self.failed = done.is_err();
         if let Err(e) = done {
             tracing::warn!(error = %e, "networks not set up");
-            // Set again on the next pass.
+            // Set again on the next pass. Not the metadata index: `meta` is what is on disk whatever
+            // failed, and without it no port would have metadata flows for as long as this lasts.
             self.based = false;
             self.meta_ready = false;
             self.leases = None;
-            self.meta = None;
         }
         !self.failed
     }
@@ -1930,6 +1935,7 @@ mod tests {
         stop_fails: AtomicBool,
         guest_fails: AtomicBool,
         leases_fail: AtomicBool,
+        index_fails: AtomicBool,
         /// Adding or removing an instance's port does not come back: a pass is cut short there.
         hangs: AtomicBool,
         done: Mutex<Vec<&'static str>>,
@@ -1948,6 +1954,7 @@ mod tests {
                 stop_fails: AtomicBool::new(false),
                 guest_fails: AtomicBool::new(false),
                 leases_fail: AtomicBool::new(false),
+                index_fails: AtomicBool::new(false),
                 hangs: AtomicBool::new(false),
                 done: Mutex::default(),
             }
@@ -2100,6 +2107,9 @@ mod tests {
         }
 
         fn write_metadata(&self, index: &[u8]) -> std::io::Result<()> {
+            if self.index_fails.load(SeqCst) {
+                return Err(std::io::Error::other("no space"));
+            }
             self.did("index");
             write_atomic(&self.index, index, 0o750, 0o640, None)
         }
@@ -2185,12 +2195,12 @@ mod tests {
         let (mut ovs, nets) = (datapath(), lan());
         let (a, b) = (vm("a", 1, 2), vm("b", 1, 3));
         let both = [a.clone(), b.clone()];
-        assert_eq!(ovs.lacking(&both).len(), 2);
+        assert_eq!(ovs.guests.lacking(&both).len(), 2);
         give(&mut ovs, &a);
         assert!(ovs.apply(&both, &nets).await);
         assert!(ovs.host.number(&a).is_some());
         assert_eq!(ovs.host.number(&b), None);
-        assert_eq!(ovs.lacking(&both), [&both[1]]);
+        assert_eq!(ovs.guests.lacking(&both), [&both[1]]);
         assert_eq!(ovs.host.index()["ports"].as_object().unwrap().len(), 1);
         // The rest of its network is there.
         let own = format!("in_port={},", port_name(b.metadata.uid, 0));
@@ -2199,7 +2209,7 @@ mod tests {
         give(&mut ovs, &b);
         assert!(ovs.apply(&both, &nets).await);
         assert!(ovs.host.number(&a).is_some() && ovs.host.number(&b).is_some());
-        assert!(ovs.lacking(&both).is_empty());
+        assert!(ovs.guests.lacking(&both).is_empty());
     }
 
     /// A file of an older generation can hold a key that was removed since: it is not served, nor
@@ -2214,9 +2224,10 @@ mod tests {
         let file = |i: &Instance| ovs_file(i);
         assert_eq!(ovs.host.files(), BTreeSet::from([file(&old), file(&b)]));
 
-        // Not fetched yet: the old file goes before the first fetch.
+        // Not fetched yet.
         let now = [new.clone(), b.clone()];
-        assert_eq!(ovs.lacking(&now), [&now[0]]);
+        ovs.forget_guests(&now);
+        assert_eq!(ovs.guests.lacking(&now), [&now[0]]);
         assert_eq!(ovs.host.files(), BTreeSet::from([file(&b)]));
         assert!(ovs.apply(&now, &nets).await);
         assert_eq!(ovs.host.number(&new), None);
@@ -2227,7 +2238,7 @@ mod tests {
         assert_eq!(ovs.host.number(&new), None);
         assert!(ovs.host.number(&b).is_some(), "the other is served");
         assert_eq!(ovs.host.files(), BTreeSet::from([file(&b)]));
-        assert_eq!(ovs.lacking(&now), [&now[0]]);
+        assert_eq!(ovs.guests.lacking(&now), [&now[0]]);
 
         ovs.host.guest_fails.store(false, SeqCst);
         give(&mut ovs, &new);
@@ -2352,6 +2363,63 @@ mod tests {
         assert!(ovs.host.number(&now[0]).is_some());
     }
 
+    /// What fails for another reason (here the leases) and lasts does not take the metadata from the
+    /// ports that stay as they are. One that came since waits, and one that changed.
+    #[tokio::test]
+    async fn an_unrelated_failure_leaves_the_others_their_metadata() {
+        let (mut ovs, nets) = (datapath(), lan());
+        let (a, b) = (vm("a", 1, 2), vm("b", 1, 3));
+        give(&mut ovs, &a);
+        give(&mut ovs, &b);
+        assert!(ovs.apply(&[a.clone(), b.clone()], &nets).await);
+        let number = ovs.host.number(&a);
+        assert!(number.is_some());
+        let index = ovs.host.index();
+
+        ovs.host.leases_fail.store(true, SeqCst);
+        let now = [a.clone(), vm("b", 2, 3), vm("c", 1, 4)];
+        give(&mut ovs, &now[1]);
+        give(&mut ovs, &now[2]);
+        for _ in 0..3 {
+            assert!(!ovs.apply(&now, &nets).await);
+            assert_eq!(ovs.host.number(&a), number);
+            assert_eq!(ovs.host.number(&now[1]), None);
+            assert_eq!(ovs.host.number(&now[2]), None);
+        }
+        assert_eq!(ovs.host.index(), index);
+
+        ovs.host.leases_fail.store(false, SeqCst);
+        assert!(ovs.apply(&now, &nets).await);
+        assert_eq!(ovs.host.number(&a), number);
+        assert!(now.iter().all(|i| ovs.host.number(i).is_some()));
+    }
+
+    /// Nor does an index that cannot be written for a while cost more than that while.
+    #[tokio::test]
+    async fn an_index_not_written_is_written_again() {
+        let (mut ovs, nets) = (datapath(), lan());
+        let a = [vm("a", 1, 2)];
+        give(&mut ovs, &a[0]);
+        assert!(ovs.apply(&a, &nets).await);
+        let index = ovs.host.index();
+
+        let now = [vm("a", 2, 2)];
+        give(&mut ovs, &now[0]);
+        ovs.host.index_fails.store(true, SeqCst);
+        for _ in 0..2 {
+            assert!(!ovs.apply(&now, &nets).await);
+            assert_eq!(ovs.host.number(&now[0]), None);
+        }
+        // What it was before: the one on disk is not taken for known.
+        give(&mut ovs, &a[0]);
+        assert!(!ovs.apply(&a, &nets).await);
+        assert_eq!(ovs.host.number(&a[0]), None);
+        assert_eq!(ovs.host.index(), index);
+        ovs.host.index_fails.store(false, SeqCst);
+        assert!(ovs.apply(&a, &nets).await);
+        assert!(ovs.host.number(&a[0]).is_some());
+    }
+
     /// Also when its port left the switch outside a pass, or was left out for want of a VLAN tag.
     #[tokio::test]
     async fn a_client_number_rests_however_its_port_went() {
@@ -2398,10 +2466,10 @@ mod tests {
             ovs.host.files(),
             BTreeSet::from([ovs_file(&a), ovs_file(&b), other.clone()])
         );
-        // As before each pass.
-        assert!(ovs.lacking(std::slice::from_ref(&a)).is_empty());
-        assert!(ovs.apply(std::slice::from_ref(&a), &nets).await);
+        ovs.forget_guests(std::slice::from_ref(&a));
         assert_eq!(ovs.host.files(), BTreeSet::from([ovs_file(&a), other]));
+        assert!(ovs.guests.lacking(std::slice::from_ref(&a)).is_empty());
+        assert!(ovs.apply(std::slice::from_ref(&a), &nets).await);
     }
 
     /// A file of before that cannot be removed holds up neither the pass nor the others' removal: no
@@ -2440,7 +2508,7 @@ mod tests {
         ovs.clear().await.unwrap();
         assert!(ovs.host.files().is_empty());
         assert!(ovs.host.index()["ports"].as_object().unwrap().is_empty());
-        assert_eq!(ovs.lacking(&a), [&a[0]]);
+        assert_eq!(ovs.guests.lacking(&a), [&a[0]]);
         assert!(ovs.apply(&a, &nets).await);
         assert_eq!(ovs.host.number(&a[0]), None);
         give(&mut ovs, &a[0]);
@@ -2478,7 +2546,8 @@ mod tests {
         assert!(ovs.apply(&[a, b.clone()], &nets).await);
         ovs.host.done();
         let now = [vm("a", 2, 2), b];
-        for i in ovs.lacking(&now) {
+        ovs.forget_guests(&now);
+        for i in ovs.guests.lacking(&now) {
             give(&mut ovs, i);
         }
         assert!(ovs.apply(&now, &nets).await);
