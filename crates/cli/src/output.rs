@@ -1028,6 +1028,20 @@ pub const DENY_RULES: Columns = Columns {
     },
 };
 
+/// The limits with a formula of an organization: flat records, no metadata.
+pub const CUSTOM_LIMITS: Columns = Columns {
+    headers: &["NAME", "KIND", "ON", "FORMULA", "MESSAGE"],
+    row: |v| {
+        vec![
+            field(v, "/name"),
+            field(v, "/kind"),
+            list(v, "/on"),
+            field(v, "/expression"),
+            field(v, "/message"),
+        ]
+    },
+};
+
 /// The tag keys of an organization: flat records, no metadata.
 pub const TAG_KEYS: Columns = Columns {
     headers: &["NAME", "VALUES", "DESCRIPTION"],

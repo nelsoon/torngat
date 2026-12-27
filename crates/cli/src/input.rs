@@ -610,6 +610,8 @@ mod tests {
         "client-id",
         "groups-claim",
         "scope",
+        "expression",
+        "message",
     ];
 
     /// The path options: they refuse clear key text and take anything else, which no message
@@ -626,6 +628,7 @@ mod tests {
         "issuer-ca-file",
         "client-secret-file",
         "file",
+        "expression-file",
     ];
 
     /// Every option that takes a value: the subcommands that lead to it, and its long name.

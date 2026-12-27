@@ -82,6 +82,10 @@ customer's: an `admin` of the organization sets them, and so can you, with the a
 - `503` "the limits of orgs/ORG cannot be read" for the creates in one organization: the stored limits are damaged, and it stays
   so until they are set again. `torngat org constraints show ORG` says `"unreadable": true`. Ask the
   customer which limits it had, and set them with `torngat org constraints set ORG ... --replace`.
+- An `admin` can add [limits with a formula](../user/projects.md#limits-with-a-formula); so can you, with
+  `torngat custom-limit`. `503` "the custom limits of orgs/ORG cannot be read" is about those. If the platform was just updated
+  or put back, the other version may read them: decide that first. Else
+  `torngat custom-limit delete-all ORG` deletes them all, and the customer makes them again.
 
 ## Your own workloads
 

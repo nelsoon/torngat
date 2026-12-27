@@ -109,7 +109,7 @@ not reachable, the answer is not JSON, a timeout) also print `error: ...` and ex
 update, delete) answered `503` without `Retry-After`, or with no answer at all, may have been made: the error says
 so. Read before you send it again; a `409` (`ALREADY_EXISTS`, or a changed object) or a `404` right after you run a
 create or a delete again may mean that the first one was done. When the limits of an organization cannot be read, the
-`503` says that nothing was made. A wrong command line
+`503` says that nothing was made; so it does for its limits with a formula. A wrong command line
 exits with 2. Hidden characters in what the server says (control, bidi and zero-width characters) are shown as
 `^X` or `\u{XXXX}` in tables, errors and console output, and as JSON escapes in JSON.
 
@@ -661,6 +661,31 @@ torngat deny-rule delete acme/no-changes
 - No rule holds an administrator's key back.
 
 See [deny rules](../user/access.md#deny-rules-what-nobody-may-do-whatever-their-roles).
+
+## Limits with a formula
+
+```sh
+torngat custom-limit create acme/size --kind instance|volume|image|network [--on create,update]
+                            --expression FORMULA | --expression-file FILE --message TEXT
+torngat custom-limit list --org acme
+torngat custom-limit show acme/size
+torngat custom-limit update acme/size [--on create,update] [--expression FORMULA | --expression-file FILE] [--message TEXT]
+torngat custom-limit delete acme/size
+torngat custom-limit delete-all acme [--confirm acme]
+```
+
+- A limit is written `ORG/LIMIT` and is for all the projects of the organization: `--project` is refused.
+- `--on` says when the limit counts; without it, `create` and `update` both. `update` replaces what is given in one step and
+  keeps the rest.
+- Everybody with a role on the organization can read a formula and its message. A file that holds a private key is not sent.
+- A create or a change that a limit refuses (`CONSTRAINT_VIOLATED`), or that has no answer (`CONSTRAINT_FAILED`), prints
+  the command that shows each of these limits. `503` "a formula cannot be checked now" was tried twice already: see
+  [troubleshooting](troubleshooting.md).
+- `delete-all` works only when the limits cannot be read, and asks you to type the organization's name. After an update of the
+  platform, or a return to the version before, look first whether the other version reads them.
+- The limits hold for the administrator's key too.
+
+See [limits with a formula](../user/projects.md#limits-with-a-formula).
 
 ## Tags
 

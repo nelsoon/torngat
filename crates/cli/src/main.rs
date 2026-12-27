@@ -6,6 +6,7 @@ mod backup;
 mod catalog;
 mod common;
 mod compute;
+mod custom_limit;
 mod deny_rule;
 mod freeze;
 mod http;
@@ -53,6 +54,7 @@ use compute::{
     ImageArgs, ImageCmd, InstanceCmd, image_body, instance_body, instance_delete_text,
     parse_ssh_keys, power,
 };
+use custom_limit::CustomLimitCmd;
 use deny_rule::DenyRuleCmd;
 use freeze::FreezeCmd;
 use http::{Client, ClusterCa};
@@ -195,6 +197,9 @@ enum Command {
     /// Deny rules of an organization: what nobody may do in it, whatever their roles
     #[command(subcommand)]
     DenyRule(DenyRuleCmd),
+    /// Limits with a formula of an organization: what may be made and changed in all its projects
+    #[command(subcommand)]
+    CustomLimit(CustomLimitCmd),
     /// Roles: what each holds and where it can be given
     #[command(subcommand)]
     Role(RoleCmd),
@@ -422,6 +427,7 @@ async fn run(cli: &Cli, body: Option<zeroize::Zeroizing<Vec<u8>>>) -> Result<(),
         Command::Provider(cmd) => provider::run(c, cli, cmd).await,
         Command::Access(cmd) => access::access(c, cli, cmd).await,
         Command::DenyRule(cmd) => deny_rule::run(c, cli, cmd).await,
+        Command::CustomLimit(cmd) => custom_limit::run(c, cli, cmd).await,
         Command::Role(cmd) => access::role(c, cli, cmd).await,
         Command::Tag(cmd) => tag::run(c, cli, cmd).await,
         Command::ServiceAccount(cmd) => service_account::run(c, cli, cmd).await,
