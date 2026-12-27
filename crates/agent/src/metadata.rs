@@ -477,9 +477,9 @@ const RECEIVED: u32 = 16 * 1024;
 /// Listens on `addr`, with what its connections have from it:
 /// - fixed buffers: set before it listens, as the window that a connection offers is sized when it is
 ///   made;
-/// - closed, by the end of this program too, a connection is reset and the kernel keeps nothing of
-///   it. Closed as usual, what the guest has not taken or acknowledged would stay there for as long
-///   as the guest likes, and count for no one.
+/// - one that is not finished when it is closed, by the end of this program too, is reset and the
+///   kernel keeps nothing of it. Closed as usual, what the guest has not taken or acknowledged would
+///   stay there for as long as the guest likes, and count for no one.
 fn listener(addr: SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
     let socket = tokio::net::TcpSocket::new_v4()?;
     socket.set_reuseaddr(true)?;
