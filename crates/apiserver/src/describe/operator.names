@@ -238,6 +238,7 @@ ObjectMeta
 Operation
 OperationError
 OperationList
+OperationVerb
 Organization
 OrganizationAdministrator
 OrganizationList
