@@ -215,7 +215,7 @@ fn the_customers_description_holds_no_operator_route_or_type() {
 /// what is in it); an operation, of which a tenant reads all that is recorded (`Operation`); and the role
 /// binding of an organization's administrator, which the operator names
 /// (`RoleBinding` and what is in it): the customer lists it too.
-const SHARED_TYPES: [&str; 47] = [
+const SHARED_TYPES: [&str; 48] = [
     "AccountOwner",
     "Burst",
     "Checksum",
@@ -244,6 +244,7 @@ const SHARED_TYPES: [&str; 47] = [
     "NotApplied",
     "Operation",
     "OperationError",
+    "OperationVerb",
     "OrganizationSpec",
     "Origin",
     "PoolScope",

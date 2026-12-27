@@ -474,6 +474,7 @@ pub const OPERATION_SHOWN: &[&str] = &[
     "project_uid",
     "request_id",
     "target",
+    "verb",
 ];
 
 /// The fields of an [`Upload`], and of an [`UploadPart`] alone.

@@ -38,6 +38,7 @@ node; without them no update can be made.
 - Until now only an administrator's key could read an operation. Now who has `viewer`, `editor` or `admin` on the
   project or its organization can, people and service accounts too (permissions `ops.operations.get` and
   `ops.operations.list`). A role of an organization's own has them only when somebody adds them.
+- An operation says what it does (`verb`: `create` or `delete`). One recorded before this version does not.
 - An operation of the platform has its own address, `GET /v1/platform/operations/{operation}`, for `platform.viewer`
   and `platform.admin`. Nothing makes one yet.
 - Update `torngat` with the controllers: the command that an earlier one prints to follow a delete asks the old address.

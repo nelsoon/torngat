@@ -98,8 +98,7 @@ described! {
         BootResult, BootReason, HostStatus, SlotName, HostSlots, SlotContents, HostUpdate,
         NodeCertificate, Arch, Inventory, NumaNode, DeviceKind, Device, AttrValue, Node,
         HealthState, RoleStatus, RolePlacement, RoleHealth, LastHealth, HealthRemoval, HoldLevel;
-    crate::operation: Operation, OperationError;
-    crate::outside: PutOutsideAgreementRequest, AgreementState, OutsideAgreement;
+    crate::operation: Operation, OperationError, OperationVerb;
     crate::placement: PlacedKind, Placed<compute::InstancePhase>, Placed<storage::VolumePhase>,
         Placed<image::ImagePhase>;
     crate::read: Consistency, ReadParams;
@@ -650,7 +649,6 @@ impl<'de> Deserialize<'de> for Own {";
 /// added here: the description has it. `unknown`, which stands for such a value,
 /// is not one to expect.
 const OPEN: [(&str, &[&str]); 11] = [
-    ("AgreementState", &["agreed", "waiting"]),
     ("ComputeState", &["active", "held", "off"]),
     ("DenyRuleState", &["active", "node_gone", "unreadable"]),
     (
@@ -675,6 +673,7 @@ const OPEN: [(&str, &[&str]); 11] = [
             "outside_not_allowed",
         ],
     ),
+    ("OperationVerb", &["create", "delete"]),
     ("Origin", &["direct", "setup", "setup_code", "recovery"]),
     ("PlacementFrom", &["node", "role", "health"]),
     ("ReachabilityState", &["online", "offline"]),

@@ -1024,7 +1024,7 @@ async fn a_token_is_nobody_s_where_no_organization_is_named() {
     let (ann, session) = (s.token("ann"), s.signed("ann").await);
     for uri in [
         "/v1/version",
-        "/v1/operations/0193b2a4-0000-7000-8000-000000000001",
+        "/v1/platform/operations/0193b2a4-0000-7000-8000-000000000001",
         "/v1/orgs/acme/nothing",
         "/v1/platform/nodes",
         "/",

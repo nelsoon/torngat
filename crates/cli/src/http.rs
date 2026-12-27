@@ -1537,12 +1537,14 @@ mod tests {
             "/v1/orgs/system?uid=1",
             "/v1/orgs/system:undelete",
             "/v1/orgs/system/projects/tools/instances/vm:stop",
+            "/v1/orgs/system/projects/tools/operations/0197",
+            "/v1/platform/operations/0197",
         ] {
             assert_eq!(Side::of(path), Side::Operators, "{path}");
         }
         for path in [
             "/v1/version",
-            "/v1/operations/0197",
+            "/v1/orgs/acme/projects/web/operations/0197",
             "/v1/orgs/acme/projects",
             "/v1/orgs/acme/projects/system",
             "/v1/orgs/system2/projects",

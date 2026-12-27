@@ -10,10 +10,10 @@ use crate::Scope;
 ///
 /// Returned by mutating calls that do not complete synchronously. Clients poll or watch it.
 ///
-/// Made by [`Operation::in_project`] or [`Operation::of_platform`] and ended by
-/// [`Operation::ended`], nowhere else (except `sample`, for tests): a stored one is changed, never
-/// built again, so that no field of it is lost (`non_exhaustive`: no other crate can write it as a
-/// literal).
+/// Made by [`Operation::in_project`], [`Operation::of_platform`] or
+/// [`Operation::of_unknown_project`] and ended by [`Operation::ended`], nowhere else (except `sample`,
+/// for tests): a stored one is changed, never built again, so that no field of it is lost
+/// (`non_exhaustive`: no other crate can write it as a literal).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[non_exhaustive]
@@ -25,6 +25,9 @@ pub struct Operation {
     /// One of the platform's is `platform/operations/<id>`: this text is in the customers' file too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// Server-set. What the operation does to its `target`. Absent when it was not recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verb: Option<OperationVerb>,
     /// Full resource path the operation acts on.
     pub target: String,
     pub done: bool,
@@ -35,10 +38,6 @@ pub struct Operation {
     pub message: Option<String>,
     /// Server-set. The uid of the project the operation was made for: the name in `target` can pass
     /// to another project once that one is deleted. Absent when it was not recorded.
-    ///
-    /// Server-set. The uid of the project the operation was made for: `target` names the project,
-    /// and a name can pass to another project once the first is deleted. Absent when the operation
-    /// was recorded without one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_uid: Option<Uuid>,
     /// Server-set. When it was first recorded.
@@ -69,32 +68,65 @@ pub struct OperationError {
     pub message: String,
 }
 
+/// What an operation does to its target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "schema", schemars(transform = crate::schema::open))]
+pub enum OperationVerb {
+    Create,
+    Delete,
+    /// One of a later release.
+    #[serde(other)]
+    #[cfg_attr(feature = "schema", schemars(skip))]
+    Unknown,
+}
+
 impl Operation {
-    /// A new operation, not done, of the project `scope`, whose uid is `project_uid`, on `target`.
+    /// A new operation, not done, of the project `scope`, whose uid is `project_uid`, that does `verb`
+    /// to `target`.
     pub fn in_project(
         scope: &Scope,
-        project_uid: Option<Uuid>,
+        project_uid: Uuid,
         id: Uuid,
+        verb: OperationVerb,
+        target: String,
+        now: OffsetDateTime,
+    ) -> Self {
+        Self {
+            project_uid: Some(project_uid),
+            ..Self::of_unknown_project(scope, id, verb, target, now)
+        }
+    }
+
+    /// As [`Operation::in_project`] where the project's uid is not known, for a record that was lost,
+    /// or what is in no project that is there: nobody finds it under its project. Who makes one says
+    /// so in the log.
+    pub fn of_unknown_project(
+        scope: &Scope,
+        id: Uuid,
+        verb: OperationVerb,
         target: String,
         now: OffsetDateTime,
     ) -> Self {
         Self {
             id,
             name: Some(format!("{}/operations/{id}", scope.segments().join("/"))),
+            verb: Some(verb),
             target,
             done: false,
             error: None,
             message: None,
-            project_uid,
+            project_uid: None,
             create_time: Some(now),
             end_time: None,
             request_id: None,
         }
     }
 
-    /// A new operation, not done, of the platform, on `target`.
-    pub fn of_platform(id: Uuid, target: String, now: OffsetDateTime) -> Self {
-        Self::in_project(&Scope::Platform, None, id, target, now)
+    /// A new operation, not done, of the platform, that does `verb` to `target`.
+    pub fn of_platform(id: Uuid, verb: OperationVerb, target: String, now: OffsetDateTime) -> Self {
+        Self::of_unknown_project(&Scope::Platform, id, verb, target, now)
     }
 
     /// This operation, done since `now`: with `error`, or without one if it succeeded. It waits for
@@ -117,6 +149,7 @@ impl Operation {
         Self {
             id: Uuid::from_u128(5),
             name: Some("orgs/acme/projects/web/operations/5".to_owned()),
+            verb: Some(OperationVerb::Create),
             target: "orgs/acme/projects/web/instances/vm".to_owned(),
             done: true,
             error: Some(OperationError {
@@ -151,8 +184,8 @@ mod tests {
         };
         let began = OffsetDateTime::from_unix_timestamp(1_000_000_000).unwrap();
         let later = OffsetDateTime::from_unix_timestamp(1_000_000_007).unwrap();
-        let mut op =
-            Operation::in_project(&scope, Some(uid.parse().unwrap()), id, target.into(), began);
+        let (create, project) = (OperationVerb::Create, uid.parse().unwrap());
+        let mut op = Operation::in_project(&scope, project, id, create, target.into(), began);
         op.request_id = Some(rid.parse().unwrap());
         op.message = Some("waiting".into());
         assert_eq!(
@@ -160,6 +193,7 @@ mod tests {
             serde_json::json!({
                 "id": id,
                 "name": format!("orgs/acme/projects/web/operations/{id}"),
+                "verb": "create",
                 "target": target,
                 "done": false,
                 "message": "waiting",
@@ -179,6 +213,7 @@ mod tests {
             serde_json::json!({
                 "id": id,
                 "name": format!("orgs/acme/projects/web/operations/{id}"),
+                "verb": "create",
                 "target": target,
                 "done": true,
                 "error": {"code": "CANCELLED", "message": "the instance was deleted"},
@@ -190,9 +225,35 @@ mod tests {
         );
         assert_eq!(serde_json::from_value::<Operation>(shown).unwrap(), ended);
 
-        let op = Operation::of_platform(id, "platform/nodes/n1".into(), began);
+        let delete = OperationVerb::Delete;
+        let op = Operation::of_platform(id, delete, "platform/nodes/n1".into(), began);
         let name = format!("platform/operations/{id}");
         assert_eq!((op.name, op.project_uid), (Some(name), None));
+        assert_eq!(op.verb, Some(delete));
+        let op = Operation::of_unknown_project(&scope, id, delete, target.into(), began);
+        let name = format!("orgs/acme/projects/web/operations/{id}");
+        assert_eq!((op.name, op.project_uid), (Some(name), None));
+    }
+
+    /// The format at rest of an operation: only ever added to.
+    #[test]
+    fn the_operation_record_known_answer() {
+        for (verb, word) in [
+            (OperationVerb::Create, "create"),
+            (OperationVerb::Delete, "delete"),
+        ] {
+            let mut op = Operation::sample();
+            op.verb = Some(verb);
+            let text = format!(
+                r#"{{"id":"00000000-0000-0000-0000-000000000005","name":"orgs/acme/projects/web/operations/5","verb":"{word}","target":"orgs/acme/projects/web/instances/vm","done":true,"error":{{"code":"CANCELLED","message":"the instance was deleted"}},"message":"waiting","project_uid":"00000000-0000-0000-0000-000000000006","create_time":"1970-01-01T00:00:00Z","end_time":"1970-01-01T00:00:00Z","request_id":"00000000-0000-0000-0000-000000000007"}}"#
+            );
+            assert_eq!(serde_json::to_string(&op).unwrap(), text);
+            assert_eq!(serde_json::from_str::<Operation>(&text).unwrap(), op);
+            // Of a later release.
+            let later = text.replace(&format!(r#""{word}""#), r#""resize""#);
+            let read: Operation = serde_json::from_str(&later).unwrap();
+            assert_eq!(read.verb, Some(OperationVerb::Unknown));
+        }
     }
 
     /// No code builds an operation field by field: `non_exhaustive` refuses it outside this crate,
@@ -226,7 +287,7 @@ mod tests {
         assert!(this.contains(&format!("#[non_exhaustive]\n{definition}")));
     }
 
-    /// An operation recorded before the server-set fields existed (`name`, `project_uid`,
+    /// An operation recorded before the server-set fields existed (`name`, `verb`, `project_uid`,
     /// `create_time`, `end_time`, `request_id`) reads, and is written as it was. One that has a
     /// `project_uid` keeps it.
     #[test]
@@ -235,6 +296,7 @@ mod tests {
         let mut op: Operation = serde_json::from_str(old).unwrap();
         assert_eq!(op.project_uid, None);
         assert_eq!((&op.name, op.request_id), (&None, None));
+        assert_eq!(op.verb, None);
         assert_eq!((op.create_time, op.end_time), (None, None));
         assert_eq!(serde_json::to_string(&op).unwrap(), old);
 

@@ -113,7 +113,7 @@ async fn a_service_account_has_what_is_granted_to_it() {
     for (method, uri) in [
         ("GET", "/v1/version"),
         ("GET", "/v1/roles"),
-        ("GET", "/v1/operations/1"),
+        ("GET", "/v1/platform/operations/1"),
         ("GET", "/v1/nothing"),
         ("GET", "/v1/platform/nodes"),
         ("GET", "/v1/orgs/system/whoami"),

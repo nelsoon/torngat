@@ -162,6 +162,8 @@ address:
 torngat api GET /v1/orgs/acme/projects/web/operations/0192f0a0-0000-7000-8000-000000000001
 ```
 
+- `target` is what it is about, and `verb` what it does to it: `create` or `delete`, and later others. An operation from
+  before the platform recorded this has no `verb`.
 - Ask again until `done` is `true`. With an `error` it failed, or was cancelled; without one it did what was asked.
   Until then `message` can say what it waits for.
 - `GET /v1/orgs/{org}/projects/{project}/operations` lists the project's operations, the oldest first, with `page_size`

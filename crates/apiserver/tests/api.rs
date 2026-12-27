@@ -937,8 +937,8 @@ async fn a_cancelled_create_is_never_left_pending() {
 }
 
 /// What the record of a pending create is never holds up its instance's delete: one that is
-/// missing or does not decode is made again, cancelled, with no project uid; one already done
-/// stays as it is.
+/// missing or does not decode is made again, cancelled, and is read under its project as any other;
+/// one already done stays as it is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_delete_goes_on_whatever_the_creates_record_is() {
     for record in ["missing", "corrupt", "done"] {
@@ -965,8 +965,17 @@ async fn a_delete_goes_on_whatever_the_creates_record_is() {
             assert_eq!(now, done);
         } else {
             assert_eq!(now["error"]["code"], "CANCELLED", "{record}: {now}");
-            assert!(now.get("project_uid").is_none(), "{record}: {now}");
+            assert_eq!(now["project_uid"], project_uid(&e).await, "{record}: {now}");
+            assert_eq!(
+                (&now["verb"], &op["verb"]),
+                (&json!("create"), &json!("delete"))
+            );
         }
+        let uri = format!("/v1/{}", create["name"].as_str().unwrap());
+        assert_eq!(
+            call(&e.app, "GET", &uri, None, true).await,
+            (StatusCode::OK, now)
+        );
         e.store.shutdown().await.unwrap();
     }
 }

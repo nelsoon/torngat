@@ -13,7 +13,7 @@ use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use torngat_api::compute::{Instance, InstancePhase, InstanceSpec, InstanceStatus, PowerState};
 use torngat_api::node::Node;
-use torngat_api::operation::Operation;
+use torngat_api::operation::{Operation, OperationVerb};
 use torngat_api::view::InstanceView;
 use torngat_api::{Etag, Name, Object, Scope};
 use torngat_store::{
@@ -236,7 +236,14 @@ pub(crate) async fn create(
     let scope = &within.of;
     let target = resource_path(scope, "instances", &n);
     let id = Uuid::now_v7();
-    let mut op = Operation::in_project(scope, Some(within.uid), id, target.clone(), now());
+    let mut op = Operation::in_project(
+        scope,
+        within.uid,
+        id,
+        OperationVerb::Create,
+        target.clone(),
+        now(),
+    );
     op.request_id = request_id;
     let status = InstanceStatus {
         pending_operation: Some(id),
@@ -607,10 +614,18 @@ async fn delete_then(
         let now = now();
         // Read after the instance, which is written on its revision: a project is deleted only once
         // it is empty, so this is the uid of the project the instance is in. That project may be
-        // being deleted, or there may be none (an instance from before projects were objects).
+        // being deleted, or there may be none (an instance from before projects were objects): then
+        // no operation can say whose it is.
         let project = uid_now(st, scope).await?;
         // The id is new: nothing else writes its key.
-        let mut op = Operation::in_project(scope, project, Uuid::now_v7(), target.clone(), now);
+        let mut op = new_operation(
+            scope,
+            project,
+            Uuid::now_v7(),
+            OperationVerb::Delete,
+            &target,
+            now,
+        );
         if inst.status.node.is_some() {
             op.message = Some(WAITING.to_owned());
         } else {
@@ -621,7 +636,7 @@ async fn delete_then(
         let pending = inst.status.pending_operation;
         let with = async {
             let cancelled = match pending {
-                Some(id) => cancelled(st, scope, id, &target, now).await?,
+                Some(id) => cancelled(st, scope, project, id, &target, now).await?,
                 None => None,
             };
             let (conditions, mut writes): (Vec<_>, Vec<_>) = cancelled.into_iter().unzip();
@@ -676,12 +691,33 @@ async fn delete_then(
 /// where their instances run.
 const WAITING: &str = "waiting for the instance's node to stop it";
 
+/// A new operation, not done, of the project `scope` with this uid, or with none where no project is.
+fn new_operation(
+    scope: &Scope,
+    uid: Option<Uuid>,
+    id: Uuid,
+    verb: OperationVerb,
+    target: &str,
+    now: OffsetDateTime,
+) -> Operation {
+    let target = target.to_owned();
+    match uid {
+        Some(uid) => Operation::in_project(scope, uid, id, verb, target, now),
+        None => {
+            tracing::warn!(operation = %id, "recorded without its project, which is not there");
+            Operation::of_unknown_project(scope, id, verb, target, now)
+        }
+    }
+}
+
 /// What a delete writes to end the create operation `id` as cancelled, on the condition that it is
 /// as read; nothing if it already finished. One that is missing (recorded by an earlier version, at
-/// another key) or does not decode is made again, with no project uid: neither holds up the delete.
+/// another key) or does not decode is made again, of the project `uid`, which the delete read after the
+/// instance: neither holds up the delete.
 async fn cancelled(
     st: &AppState,
     scope: &Scope,
+    uid: Option<Uuid>,
     id: Uuid,
     target: &str,
     now: OffsetDateTime,
@@ -703,7 +739,7 @@ async fn cancelled(
         message: "the instance was deleted".into(),
     };
     let op = stored
-        .unwrap_or_else(|| Operation::in_project(scope, None, id, target.to_owned(), now))
+        .unwrap_or_else(|| new_operation(scope, uid, id, OperationVerb::Create, target, now))
         .ended(Some(error), now);
     let value = serde_json::to_vec(&op)?;
     Ok(Some((as_read, Write::Put { key, value })))

@@ -7574,6 +7574,17 @@
           "target": {
             "description": "Full resource path the operation acts on.",
             "type": "string"
+          },
+          "verb": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/OperationVerb"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Server-set. What the operation does to its `target`. Absent when it was not recorded."
           }
         },
         "required": [
@@ -7619,6 +7630,10 @@
           "items"
         ],
         "type": "object"
+      },
+      "OperationVerb": {
+        "description": "What an operation does to its target. Known values: `create`, `delete`. A later release may add others.",
+        "type": "string"
       },
       "Organization": {
         "properties": {
@@ -19135,7 +19150,8 @@
             "name": "operation",
             "required": true,
             "schema": {
-              "$ref": "#/components/schemas/Name"
+              "format": "uuid",
+              "type": "string"
             }
           },
           {
@@ -28286,7 +28302,8 @@
             "name": "operation",
             "required": true,
             "schema": {
-              "$ref": "#/components/schemas/Name"
+              "format": "uuid",
+              "type": "string"
             }
           },
           {

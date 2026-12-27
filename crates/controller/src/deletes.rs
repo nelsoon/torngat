@@ -626,6 +626,15 @@ mod tests {
         store.shutdown().await.unwrap();
     }
 
+    /// The operation `id` of a delete of `target`, begun at `now`.
+    fn delete_of(id: Uuid, target: String, now: OffsetDateTime) -> Operation {
+        let (uid, verb) = (
+            Uuid::now_v7(),
+            torngat_api::operation::OperationVerb::Delete,
+        );
+        Operation::in_project(&projects()[0], uid, id, verb, target, now)
+    }
+
     /// The object gone and its operation done are one write, whatever the operation's record is:
     /// pending, missing, or one that does not decode, which is made again and does not keep its
     /// instance `deleting`. While the delete is not confirmed, none of them is taken for done.
@@ -638,7 +647,7 @@ mod tests {
             let op = Uuid::now_v7();
             let target = "orgs/acme/projects/web/instances/a".into();
             let now = OffsetDateTime::now_utc();
-            let pending = Operation::in_project(&projects()[0], None, op, target, now);
+            let pending = delete_of(op, target, now);
             let put = async |k, v: Vec<u8>| store.put(k, v, Precondition::None).await.unwrap();
             match record {
                 "pending" => _ = put(okey(op), serde_json::to_vec(&pending).unwrap()).await,
@@ -678,7 +687,7 @@ mod tests {
             .unwrap();
         let target = "orgs/acme/projects/web/instances/a".into();
         let now = OffsetDateTime::now_utc();
-        let pending = Operation::in_project(&projects()[0], None, op, target, now);
+        let pending = delete_of(op, target, now);
         store
             .put(
                 okey(op),

@@ -682,6 +682,7 @@ fn path_parameters(path: &str, g: &mut SchemaGenerator) -> impl Iterator<Item = 
             }),
             // One that cannot be read may have any id.
             "id" | "binding" => json!({"type": "string"}),
+            "operation" => json!({"type": "string", "format": "uuid"}),
             "role" => g.subschema_for::<RoleName>().to_value(),
             _ => g.subschema_for::<Name>().to_value(),
         };

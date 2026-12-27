@@ -1312,6 +1312,40 @@ fn is_refused(what: &str, status: u16, (got, headers, body): (u16, HeaderMap, By
     v
 }
 
+/// What the walk below puts in each parameter of a path is what the published description says may be
+/// there, on both sides. Each parameter of a tenant's route is looked at, and each name of [`NAMES`].
+#[cfg(feature = "describe")]
+#[test]
+fn what_is_in_a_path_fits_its_published_schema() {
+    use crate::routes::Side;
+    let names = BTreeMap::from(NAMES);
+    let mut used = BTreeSet::new();
+    for side in [Side::Tenant, Side::Platform] {
+        let document = crate::describe::document(&table(), side).unwrap();
+        for (path, methods) in document["paths"].as_object().unwrap() {
+            for (method, call) in methods.as_object().unwrap() {
+                let all = call["parameters"].as_array().into_iter().flatten();
+                for p in all.filter(|p| p["in"] == "path") {
+                    let param = format!("{{{}}}", p["name"].as_str().unwrap());
+                    let what = format!("{method} {path} {param}");
+                    let Some(name) = names.get(param.as_str()) else {
+                        assert!(side == Side::Platform, "{what}: not in `NAMES`");
+                        continue;
+                    };
+                    used.insert(param);
+                    let value = match name.parse::<u32>() {
+                        Ok(number) => json!(number),
+                        Err(_) => json!(name),
+                    };
+                    let fits = torngat_api::validate::validate(&document, &p["schema"], &value);
+                    assert!(fits.is_ok(), "{what}: {fits:?}");
+                }
+            }
+        }
+    }
+    assert!(names.keys().all(|n| used.contains(*n)), "{used:?}");
+}
+
 /// #145: what every tenant's route answers holds no field outside the pinned list of what a tenant
 /// reads, and nothing that only the operator may read: when it does what it is asked (every page of
 /// a list), and when it refuses it.
