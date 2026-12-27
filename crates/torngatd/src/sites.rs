@@ -113,6 +113,7 @@ pub(crate) struct Certificate {
     not_of: Vec<String>,
     presented: Option<(Pair, Arc<CertSlot>)>,
     read: Option<Instant>,
+    read_every: Duration,
     /// Why the files were not taken when they were last read, said once.
     refused: Option<String>,
     warned: Option<Instant>,
@@ -131,15 +132,22 @@ impl Certificate {
             not_of: named(&[&names.sign_in, &names.application]),
             presented: None,
             read: None,
+            read_every: READ_AGAIN,
             refused: None,
             warned: None,
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn read_every(mut self, every: Duration) -> Self {
+        self.read_every = every;
+        self
+    }
+
     /// What to present, from its files when they were last read a minute ago or longer. Files that
     /// cannot be taken change nothing: what was presented still is. `None`: they never could be.
     pub(crate) fn look(&mut self) -> Option<Arc<CertSlot>> {
-        if self.read.is_none_or(|at| at.elapsed() >= READ_AGAIN) {
+        if self.read.is_none_or(|at| at.elapsed() >= self.read_every) {
             self.read = Some(Instant::now());
             self.read_again(OffsetDateTime::now_utc());
         }

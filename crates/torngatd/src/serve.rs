@@ -57,9 +57,7 @@ use torngat_apiserver::{
     serve_tls_until,
 };
 use torngat_controller::tls::{Clients, api_incoming_of};
-use torngat_controller::{
-    CertSlot, Liveness, STOP_GRACE, STOP_HANDSHAKES, Serving, Stop, local_channel,
-};
+use torngat_controller::{CertSlot, Liveness, STOP_GRACE, Serving, Stop, local_channel};
 use torngat_members::leader::{Current, Leader, Leading};
 use torngat_pki::ServerRole;
 use torngat_seam::client::{Client, Ended};
@@ -799,8 +797,7 @@ pub(crate) enum Serves {
     AdministratorKeys(Side, Listener),
     /// The customers' side on the network, to people and service accounts of organizations too.
     Customers(CustomersApi),
-    /// The same to browsers, which are asked for no certificate. Its connections are closed
-    /// `STOP_GRACE` after its stop at the latest.
+    /// The same to browsers, which are asked for no certificate. Its connections end with it.
     Browsers(CustomersApi),
 }
 
@@ -832,17 +829,12 @@ pub(crate) fn api_listener(
                     serve_customers_until(conns, api, which, over, STOP_GRACE).await
                 }
                 Serves::Browsers(api) => {
-                    let (which, left) = (Listener::Browsers, STOP_GRACE - STOP_HANDSHAKES);
-                    serve_customers_until(conns, api, which, over, left).await
+                    let which = Listener::Browsers;
+                    serve_customers_until(conns, api, which, over, STOP_GRACE).await
                 }
             }
         };
-        let served = match clients {
-            Clients::Programs => stop.clone().bound(served).await,
-            // It ends by then itself, once it closed what is left.
-            Clients::Browsers => served.await,
-        };
-        match served {
+        match stop.clone().bound(served).await {
             // Its connections end with the stop, once its last handshake did.
             Err(ServeError::Stopped) if stop.is_requested() => Ok(()),
             r => r.map_err(|e| format!("API on {addr}: {e}")),

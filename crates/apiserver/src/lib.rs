@@ -402,7 +402,7 @@ impl CustomersApi {
 
 /// [`serve_tls_until`] of `customers` on `listener`, one of the customers' on the network, whose gate
 /// takes the credentials of organizations too. What is left of the connections of
-/// [`Listener::Browsers`] after `grace` is closed, answered or not.
+/// [`Listener::Browsers`] once this has ended, or is dropped, is closed, answered or not.
 pub async fn serve_customers_until<S>(
     incoming: S,
     customers: CustomersApi,
@@ -457,11 +457,6 @@ where
     conns.stopping.send_replace(Stopping::Answering);
     // Each connection's task holds a receiver until it ends.
     let _ = tokio::time::timeout(grace, conns.stopping.closed()).await;
-    if listener == Listener::Browsers {
-        // The program goes on without the lead: a browser asks the new leader only once its
-        // connection to this one is closed.
-        conns.stopping.send_replace(Stopping::Closed);
-    }
     ended
 }
 
@@ -493,6 +488,16 @@ enum Stopping {
     Answering,
     /// They end now.
     Closed,
+}
+
+/// The program goes on without the lead, and a browser asks the new leader only once its connection to
+/// this one is closed: none outlives the serving of [`Listener::Browsers`], however that ends.
+impl Drop for Connections {
+    fn drop(&mut self) {
+        if self.listener == Listener::Browsers {
+            self.stopping.send_replace(Stopping::Closed);
+        }
+    }
 }
 
 impl Connections {

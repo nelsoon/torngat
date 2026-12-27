@@ -152,7 +152,12 @@ trust:
 1. In your DNS, give each name the addresses of all controllers. Only the controller that leads takes browsers; the others refuse
    the connection, and the browser goes on to the next address by itself.
 2. On every controller, write the same `/etc/torngat/names`, each name as a browser shows it (`https://`, small letters, no `/` at the
-   end, the port only when it is not 443):
+   end, the port only when it is not 443). First make the folder and the file, which every program can read:
+
+   ```sh
+   install -d -m 0755 /etc/torngat
+   install -m 0644 /dev/null /etc/torngat/names
+   ```
 
    ```
    SIGN_IN=https://signin.example.com
@@ -166,7 +171,15 @@ trust:
    install -d -m 0755 /etc/torngat/tls/api
    install -m 0644 fullchain.pem /etc/torngat/tls/api/cert.pem
    install -m 0640 -g torngat-tenant privkey.pem /etc/torngat/tls/api/key.pem
+   ```
+
+4. Restart the program, now and after each change of `names` (it is read at the start alone), one controller at a time, and look that it is
+   open to browsers. On the controller that leads, both of these say so within some seconds:
+
+   ```sh
    systemctl try-restart torngat-controller-tenant
+   journalctl -u torngat-controller-tenant -g 'open to browsers' -n 1
+   ss -Hltn 'sport = :8446'
    ```
 
 Good to know:
@@ -178,8 +191,8 @@ Good to know:
 - **A new certificate needs no restart**: the files are read every minute. One that is over, for another name, or without its key is not
   taken, and the log says why; the one before stays. From 14 days before its end the log warns once a day
   (`journalctl -u torngat-controller-tenant`). A key that every user of the machine can read is not taken either.
-- Without `/etc/torngat/names` there is no listener for browsers. A mistake in that file stops the customers' API, for
-  the command line too, and the log names the line.
+- Without `/etc/torngat/names` there is no listener for browsers. With a mistake in that file, or one that the program cannot read, there
+  is none either, and the log says why, with the line. The command line and other programs are served all the same.
 - Put nothing else on the API's name, and no page that a customer writes anywhere under your domain.
 - **Put no proxy that opens TLS in front of it**: it would see every session, and all browsers would count as one address. A balancer that
   passes connections on (layer 4) works, with a check that connects to port 8446; all browsers then count as one address too, so
@@ -219,7 +232,9 @@ membership asks, and the other three follow it: do not enable or start any of th
 Listening on every address exposes the customers' API on every network the controller is on.
 
 If the controller has an address on a network that guests can reach (a provider network, or the host's own network),
-guests can reach port 8443 too, and the lock-outs described below: use `--api-tls <management address>:8443` as above.
+guests can reach port 8443 too, and the lock-outs described below: use `--api-tls <management address>:8443` as above. The same
+holds for port 8446 once there is a listener for browsers: use `--api-browsers <address>:8446`, with the address that your people's
+browsers reach.
 The control and join ports are exposed in the same way.
 
 Both listeners of the customers' API present its certificate, `/var/lib/torngat-controller-tenant/tls/api.pem` (for

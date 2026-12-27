@@ -93,6 +93,26 @@ async fn asks(c: &mut TlsStream<TcpStream>) -> String {
     String::from_utf8_lossy(&got[..n])[9..12].to_owned()
 }
 
+/// The listener of a controller, on a port of its own, with the operator's files in `dir`.
+fn one(dir: &std::path::Path, state: AppState, current: Current) -> (Browsers, SocketAddr) {
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let at = free.local_addr().unwrap();
+    let names = Names::read(dir).unwrap().unwrap();
+    let certificate = Certificate::of_the_api(dir, &names);
+    let keys = SignIns {
+        keys: ProviderKeys::new(),
+        web: Some(WebInterface::new(names.application, names.sign_in).unwrap()),
+    };
+    let browsers = Browsers {
+        at,
+        api: CustomersApi::new(state.clone(), keys),
+        certificate,
+        state,
+        current,
+    };
+    (browsers, at)
+}
+
 /// Two controllers, their addresses under one name. The one that leads answers; the other refuses the
 /// connection, which is what sends a browser on. As the lead changes, the first closes its listener and
 /// every connection made through it, one with a request half sent too, and the second opens; and back.
@@ -168,6 +188,69 @@ async fn the_listener_for_browsers_follows_the_lead() {
     }
     stop.send(true).unwrap();
     while running.join_next().await.is_some() {}
+    store.shutdown().await.unwrap();
+}
+
+/// A request under way when the lead is lost has the whole of the grace, counted from the stop, for its
+/// answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_under_way_at_the_loss_is_answered() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = sites(dir.path());
+    let store = testing::open_store(&dir.path().join("store")).await;
+    let leads = Arc::new(AtomicU64::new(1));
+    let current = Current::with_bounds(Sees(1, leads.clone()), SOON * 10, SOON * 20);
+    current.record(Instant::now(), &Ok(()));
+    let (browsers, at) = one(dir.path(), testing::state(&store, dir.path()), current);
+    let (stop, stopped) = Stop::new();
+    let running = tokio::spawn(browsers.run(stopped));
+
+    let client = Client(testing::client_config(&trusted, None));
+    let mut c = client.connect(at).await;
+    let ask = b"POST /v1/orgs/acme/emergency:signIn HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\
+                Content-Type: application/json\r\nOrigin: https://signin.example.com\r\n\r\n";
+    c.write_all(ask).await.unwrap();
+    // It waits for its body before anything of it is judged.
+    let early = tokio::time::timeout(LOOK, c.read_u8()).await;
+    assert!(early.is_err(), "{early:?}");
+    leads.store(2, Ordering::SeqCst);
+    while TcpStream::connect(at).await.is_ok() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(STOP_GRACE * 7 / 10).await;
+    let _ = c.write_all(b"{}").await;
+    let mut got = Vec::new();
+    let _ = tokio::time::timeout(SOON, c.read_to_end(&mut got)).await;
+    let got = String::from_utf8_lossy(&got);
+    assert!(got.starts_with("HTTP/1.1 4"), "{got:?}");
+    stop.send(true).unwrap();
+    running.await.unwrap();
+    store.shutdown().await.unwrap();
+}
+
+/// Without a certificate that can be used the port is closed, and it opens as a good one comes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_certificate_that_comes_later_opens_the_listener() {
+    let dir = tempfile::tempdir().unwrap();
+    let trusted = sites(dir.path());
+    let chain = dir.path().join("tls/api/cert.pem");
+    let good = std::fs::read(&chain).unwrap();
+    std::fs::write(&chain, "damaged").unwrap();
+    let store = testing::open_store(&dir.path().join("store")).await;
+    let current = Current::new(store.clone());
+    current.record(Instant::now(), &Ok(()));
+    let (mut browsers, at) = one(dir.path(), testing::state(&store, dir.path()), current);
+    browsers.certificate = browsers.certificate.read_every(LOOK);
+    let (stop, stopped) = Stop::new();
+    let running = tokio::spawn(browsers.run(stopped));
+    tokio::time::sleep(4 * LOOK).await;
+    assert!(TcpStream::connect(at).await.is_err());
+
+    std::fs::write(&chain, good).unwrap();
+    let client = Client(testing::client_config(&trusted, None));
+    assert_eq!(asks(&mut client.connect(at).await).await, "401");
+    stop.send(true).unwrap();
+    running.await.unwrap();
     store.shutdown().await.unwrap();
 }
 

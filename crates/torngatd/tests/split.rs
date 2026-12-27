@@ -2883,6 +2883,35 @@ fn who_leads(nodes: &[Node; 3], of: &[usize]) -> usize {
     }
 }
 
+/// #558: a file of names that is wrong, or that cannot be read, stops browsers alone: the log says what
+/// is wrong with it, and the customers' API serves programs.
+#[test]
+fn a_wrong_file_of_names_stops_browsers_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let n = Node::new(init(dir.path()));
+    let mut agent = n.agent();
+    n.wait_socket(&mut agent);
+    let _controller = n.controller();
+    n.open_to_browsers();
+    let names = n.sites().join("names");
+    let wrong = || std::fs::write(&names, "SIGN_IN=https://login.example/\n").unwrap();
+    let unreadable = || {
+        std::fs::remove_file(&names).unwrap();
+        std::fs::create_dir(&names).unwrap();
+    };
+    let cases: [(&dyn Fn(), &str); 2] = [
+        (&wrong, "names: line 1: SIGN_IN"),
+        (&unreadable, "names: Is a directory"),
+    ];
+    for (put, says) in cases {
+        put();
+        let mut tenant = n.customers();
+        n.wait_up(&mut tenant, &n.customers_apis());
+        assert!(TcpStream::connect(&n.browsers).is_err(), "{says}");
+        until_said(&mut tenant, says);
+    }
+}
+
 /// #558: of three controllers the one that leads alone takes browsers. Its controller program hangs, so
 /// another leads: its customers' program, which runs on, closes that listener with a connection that is
 /// held open on it, and the new leader's opens.

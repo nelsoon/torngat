@@ -233,8 +233,7 @@ async fn a_web_session_is_no_bearer() {
 
 /// The cookie is looked at last: beside a key or an `Authorization`, good or not, it is nothing. It is
 /// no credential at the exchange, on another listener than that for browsers, nor where there is no web
-/// interface; and nothing but a
-/// session is one in it.
+/// interface; and nothing but a session is one in it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_cookie_is_no_other_kind_s_credential() {
     let mut s = SignedIn::with_app().await;
@@ -248,6 +247,10 @@ async fn a_cookie_is_no_other_kind_s_credential() {
         req.extensions_mut().insert(Listener::Network);
         req
     };
+    let at_browsers = |mut req: Request<Body>| {
+        req.extensions_mut().insert(Listener::Browsers);
+        req
+    };
     let (status, _, v) = s.send(add(by(1, "GET", WHOAMI, json!(null)))).await;
     assert_eq!(
         (status.as_u16(), &v["kind"]),
@@ -257,6 +260,14 @@ async fn a_cookie_is_no_other_kind_s_credential() {
     let bob = s.signed("bob").await;
     let (_, _, v) = s.send(add(request("GET", WHOAMI, &bob, json!(null)))).await;
     assert_eq!(v["subject"], "bob");
+    // Where the cookie is a credential it does not stand in for another one beside it either.
+    for req in [
+        by(1, "GET", WHOAMI, json!(null)),
+        by(9, "GET", WHOAMI, json!(null)),
+        request("GET", WHOAMI, &bob, json!(null)),
+    ] {
+        assert_eq!(s.send(at_browsers(add(req))).await.0, 401);
+    }
     for sent in ["", "Bearer ", "Bearer x.y.z", "Basic YTpi"] {
         let mut req = get(WHOAMI, &cookie);
         let sent = HeaderValue::from_str(sent).unwrap();

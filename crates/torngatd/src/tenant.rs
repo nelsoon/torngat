@@ -133,7 +133,11 @@ fn refuse_root() -> Res<()> {
 /// `torngatd tenant`.
 pub(crate) async fn tenant(a: Args) -> Res<()> {
     refuse_root()?;
-    let web = a.web()?;
+    // A mistake of the operator's in what is for browsers alone does not take the API from programs.
+    let web = a.web().unwrap_or_else(|error| {
+        tracing::error!(%error, "browsers are not served: put it right and start this program again");
+        None
+    });
     if a.with_parent {
         crate::program::exit_with_parent();
     }
