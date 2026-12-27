@@ -103,6 +103,9 @@ pub use tenancy::{
 };
 pub use web::SignIns;
 
+/// How long a connection to the web interface's pages lives ([`serve_pages_until`]): they are fetched
+/// in seconds, and a browser makes another connection by itself.
+pub const PAGES_CONNECTION: Duration = Duration::from_secs(120);
 /// Largest accepted request body.
 pub const MAX_BODY: usize = 256 * 1024;
 /// Connections open at once on one listener; more are closed at once.
@@ -110,6 +113,9 @@ pub const MAX_CONNECTIONS: usize = 1024;
 /// Largest request line and headers, in bytes; larger ones are answered `431` and the connection
 /// closed.
 pub const MAX_HEAD: usize = 64 * 1024;
+/// The same on [`Listener::Pages`], which anybody may ask and which takes no credential. No more is read
+/// ahead from a connection there either.
+pub const PAGES_HEAD: usize = 16 * 1024;
 /// Time a client has to send a request's line and headers, the first and each one after it on
 /// the same connection; a connection idle for longer is closed.
 pub const HEAD_TIMEOUT: Duration = Duration::from_secs(10);
@@ -328,21 +334,23 @@ pub enum Listener {
     /// one that takes a session's cookie and the requests of the sign-in's pages, and it takes no
     /// other credential ([`web`]).
     Browsers,
+    /// None of the API's: the web interface's pages, given to anybody ([`serve_pages_until`]).
+    Pages,
 }
 
 impl Listener {
     /// Whether a connection from `peer` is served.
     fn admits(self, peer: IpAddr) -> bool {
         match self {
-            Self::Network | Self::Browsers => true,
+            Self::Network | Self::Browsers | Self::Pages => true,
             // An IPv4 client of a dual-stack socket is `::ffff:a.b.c.d`.
             Self::Loopback => peer.to_canonical().is_loopback(),
         }
     }
 
-    /// Whether anybody can reach it, so that what one address and one caller take is limited.
+    /// Whether anybody can reach the API there, so that what one address and one caller take is limited.
     fn is_limited(self) -> bool {
-        self != Self::Loopback
+        matches!(self, Self::Network | Self::Browsers)
     }
 }
 
@@ -414,6 +422,21 @@ where
     S: Stream<Item = std::io::Result<tokio_rustls::server::TlsStream<TcpStream>>>,
 {
     serve_app(incoming, customers.0, listener, (stop, grace)).await
+}
+
+/// Serves `pages`, which are no part of the API, as [`serve_tls_until`] does a side of it: with the
+/// same bounds, and each connection closed after [`PAGES_CONNECTION`], whatever is under way. So who
+/// asks for a large file and does not read it holds a place for that long, not for ever.
+pub async fn serve_pages_until<S>(
+    incoming: S,
+    pages: Router,
+    stop: impl Future<Output = ()>,
+    grace: Duration,
+) -> Result<(), ServeError>
+where
+    S: Stream<Item = std::io::Result<tokio_rustls::server::TlsStream<TcpStream>>>,
+{
+    serve_app(incoming, pages, Listener::Pages, (stop, grace)).await
 }
 
 /// The router a listener of `side` serves.
@@ -550,10 +573,14 @@ impl Connections {
         };
         let mut stopping = self.stopping.subscribe();
         tokio::spawn(async move {
-            let conn = hyper::server::conn::http1::Builder::new()
-                .timer(TokioTimer::new())
+            let mut http = hyper::server::conn::http1::Builder::new();
+            http.timer(TokioTimer::new())
                 .header_read_timeout(HEAD_TIMEOUT)
-                .max_header_size(MAX_HEAD)
+                .max_header_size(MAX_HEAD);
+            if listener == Listener::Pages {
+                http.max_header_size(PAGES_HEAD).max_buf_size(PAGES_HEAD);
+            }
+            let conn = http
                 .serve_connection(
                     TokioIo::new(io),
                     hyper_util::service::TowerToHyperService::new(svc),
@@ -583,9 +610,16 @@ impl Connections {
                     }
                 }
             };
+            let life = async {
+                match listener {
+                    Listener::Pages => tokio::time::sleep(PAGES_CONNECTION).await,
+                    _ => std::future::pending().await,
+                }
+            };
             let ended = tokio::select! {
                 r = ended => r,
                 () = reached(&mut closed, Stopping::Closed) => return,
+                () = life => return,
             };
             if let Err(e) = ended {
                 tracing::debug!(%peer, error = %e, "API connection ended");
@@ -698,7 +732,47 @@ mod tests {
     fn the_listeners_limits_are_pinned() {
         assert_eq!(MAX_CONNECTIONS, 1024);
         assert_eq!(MAX_HEAD, 64 * 1024);
+        assert_eq!(PAGES_HEAD, 16 * 1024);
         assert_eq!(HEAD_TIMEOUT, Duration::from_secs(10));
+        assert_eq!(PAGES_CONNECTION, Duration::from_secs(120));
+    }
+
+    #[tokio::test]
+    async fn the_pages_take_a_small_head_alone() {
+        for (listener, bytes, answer) in [
+            (Listener::Pages, 15 * 1024, "200"),
+            (Listener::Pages, 17 * 1024, "431"),
+            (Listener::Network, 60 * 1024, "200"),
+        ] {
+            let conns = Connections::new(Router::new().route("/", get(|| async {})), 1, listener);
+            let mut c = connect(&conns);
+            let much = "x".repeat(bytes);
+            let head = format!("GET / HTTP/1.1\r\nHost: x\r\nX-Much: {much}\r\n\r\n");
+            // It may be closed before all of it is sent.
+            let _ = c.write_all(head.as_bytes()).await;
+            let mut start = [0; 12];
+            c.read_exact(&mut start).await.unwrap();
+            let start = String::from_utf8_lossy(&start);
+            assert_eq!(start, format!("HTTP/1.1 {answer}"), "{listener:?} {bytes}");
+        }
+    }
+
+    /// Who asks the pages for more than they read holds a place for a time, not for ever.
+    #[tokio::test(start_paused = true)]
+    async fn a_connection_to_the_pages_ends() {
+        for (listener, ends) in [(Listener::Pages, true), (Listener::Network, false)] {
+            let large = || async { vec![b'x'; 1 << 20] };
+            let conns = Connections::new(Router::new().route("/", get(large)), 1, listener);
+            let mut c = connect(&conns);
+            c.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n")
+                .await
+                .unwrap();
+            tokio::time::sleep(PAGES_CONNECTION - Duration::from_secs(1)).await;
+            assert_eq!(conns.open.available_permits(), 0, "{listener:?}");
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let free = conns.open.available_permits() == 1;
+            assert_eq!(free, ends, "{listener:?}");
+        }
     }
 
     /// A WebSocket keeps its connection's place until it is closed.

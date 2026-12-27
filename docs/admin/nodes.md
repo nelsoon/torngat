@@ -635,6 +635,10 @@ and deny rules, and nothing uses it yet. While the first does not run on a contr
 enable or start them yourself. Their logs are `journalctl -u torngat-formulas` and `journalctl -u
 torngat-formulas-conditions`.
 
+The **web program**, `torngat-web.service` (`torngatd web`), as the user `torngat-web`, gives browsers the pages of the web
+interface. It is inactive until you wrote [the names](install.md#browsers) and a release has the pages. It starts and stops with
+the controller program, and its log is `journalctl -u torngat-web`.
+
 - Start a node with `systemctl start torngatd`: the agent starts the controller program when the node holds a copy of
   the store, and that starts the other three. Do not enable or start `torngat-controller`,
   `torngat-controller-serve`, `torngat-controller-schedule` or `torngat-controller-tenant` yourself.

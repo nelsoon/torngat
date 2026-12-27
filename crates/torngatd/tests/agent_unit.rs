@@ -687,6 +687,12 @@ fn only_the_controller_program_s_unit_starts_the_program_for_conditions() {
     only_the_controller_program_s_unit_starts("torngat-formulas-conditions");
 }
 
+/// #558: the same of the unit of the program of the web interface's pages.
+#[test]
+fn only_the_controller_program_s_unit_starts_the_program_of_the_pages() {
+    only_the_controller_program_s_unit_starts("torngat-web");
+}
+
 /// The rule of `only_the_controller_program_s_unit_starts_the_serving_program` for the unit
 /// `<stem>.service`.
 fn only_the_controller_program_s_unit_starts(stem: &str) {

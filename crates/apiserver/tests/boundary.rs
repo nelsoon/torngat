@@ -1485,6 +1485,8 @@ fn the_api_is_served_only_over_tls() {
             "apiserver/src/lib.rs: router_with(state, Arc::new(Roles::default()))",
             // For tests alone: the module is built only with the `test-util` feature.
             "apiserver/src/testing.rs: crate::router_for(Some(side), state, Arc::new(torngat_iam::Roles::default()))",
+            // No part of the API: the web interface's pages (#558).
+            "torngatd/src/web.rs: let served = serve_pages_until(conns, files.router(), over, STOP_GRACE);",
         ]
     );
     servers.sort();
@@ -1516,6 +1518,7 @@ fn the_api_is_served_only_over_tls() {
         "serve_tls",
         "serve_tls_until",
         "serve_customers_until",
+        "serve_pages_until",
         "serve_app",
     ] {
         let from = lib.find(&format!("async fn {f}<S>(")).expect(f);

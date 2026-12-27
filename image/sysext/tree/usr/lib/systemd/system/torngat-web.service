@@ -1,0 +1,81 @@
+[Unit]
+# Gives browsers the pages of the web interface (#558) and nothing else: no store, no other program, no
+# call outward, no credential of anybody. Started and stopped by systemd with the controller program (its
+# unit's Wants= starts this one, PartOf= below stops and restarts it): no [Install] section, nothing
+# enables it.
+Description=Torngat web pages
+Documentation=https://github.com/nelsoon/torngat
+# No Requires= or BindsTo= (N11).
+After=torngat-controller.service network-online.target systemd-sysext.service
+PartOf=torngat-controller.service
+# Looked at before each start. No names of the operator's: no web interface. No pages: an extension from
+# before they were in it.
+ConditionPathExists=/etc/torngat/names
+ConditionPathExists=/usr/share/torngat/web/sites.json
+StartLimitIntervalSec=0
+
+[Service]
+# Made by sysusers.d, in the host image: on one from before it this unit alone fails (217/USER) and is
+# not started again (RestartPreventExitStatus= below) before the controller program's next start.
+User=torngat-web
+Group=torngat-web
+ExecStart=/usr/bin/torngatd web
+Restart=on-failure
+RestartPreventExitStatus=217
+# A mistake in the operator's file ends it at its start: said in the log every 10 s, until it is right.
+RestartSec=10s
+TimeoutStopSec=5s
+# Port 443 needs the one capability. The port of --listen is the only one that it may choose, TCP or UDP
+# (a socket that asks for none gets one of those for connections outward, by chance):
+# somebody who took it over could else answer as the API on port 8446 of a controller that does not lead,
+# where a browser sends the cookie of a session (a cookie goes to every port of its host). systemd goes on
+# without these two lines where the kernel cannot hold them (cgroup v2 and BPF) or libbpf is not there, and
+# only says so in the log: image/test/web-unit.sh tries it on the running service.
+SocketBindAllow=tcp:443
+SocketBindDeny=any
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+# Killed as early as the customers' program when the machine is short of memory.
+OOMScoreAdjust=300
+CPUWeight=50
+# Measured at 239 MiB, with 1000 clients that send much and read nothing (image/test/web-unit.sh).
+MemoryMax=384M
+MemorySwapMax=0
+TasksMax=1024
+LimitCORE=0
+# 256 handshakes and 1024 connections, each a file.
+LimitNOFILE=4096
+UMask=0077
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+PrivateIPC=yes
+ProtectSystem=strict
+# As the customers' program's unit says why.
+ReadOnlyPaths=/run
+ProtectHome=yes
+ProtectProc=invisible
+ProcSubset=pid
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+# It takes connections and makes none: a call to connect ends it, and so does one to io_uring (in @aio),
+# which would make sockets and connections that neither this line nor the next sees. TCP Fast Open, which
+# needs no connect, is off in the image (80-torngat.conf). Datagrams, both ways, are not held here.
+SystemCallFilter=@system-service
+SystemCallFilter=~connect @aio
+# No local socket at all, so no other program of the node.
+RestrictAddressFamilies=AF_INET AF_INET6
+# Of the operator's files it needs the names and the certificate of the pages. The key of the API's name
+# is hidden, whatever its mode, if its folder was there when this program started; its owner and mode hold
+# it before that.
+InaccessiblePaths=-/etc/torngat/tls/api -/var -/run/torngat-controller -/run/torngat -/run/torngat-vm-control -/efi -/boot -/dev/shm -/dev/mqueue

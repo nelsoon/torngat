@@ -17,6 +17,8 @@ tpm = ["torngat-agent/tpm"]
 test-util = ["torngat-oidc/test-util"]
 
 [dependencies]
+# The answers of the program of the web interface's pages (`web.rs`), as `torngat-apiserver` has it.
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 clap = { version = "4.5", features = ["derive"] }
 # Raft's metrics of the member's own replica (the meeting rule's leadership watch).
 openraft = { version = "=0.10.2", features = ["serde", "type-alias"] }

@@ -67,6 +67,7 @@
 | 8081/tcp | controller, standby, loopback only | operators' API, with TLS, for the node itself |
 | 8443/tcp | controller | customers' API, with TLS, for other machines: whoever uses projects, the machine you administer from too, must reach it on every controller |
 | 8446/tcp | controller | customers' API for browsers, with TLS, once there is a [web interface](#browsers): whoever signs in in a browser |
+| 443/tcp | controller | the pages of the web interface, once a release has them and you wrote its [names](#browsers): whoever signs in in a browser |
 | 8444/tcp | controller, standby | operators' API, with TLS, for other machines, on the node's peer address: the machine you administer from must reach it on every controller (a standby sends everything but the version on to the controller that leads) |
 | 22/tcp | every node | SSH |
 
@@ -140,17 +141,17 @@ systemctl try-restart torngat-controller-tenant
 #### Browsers
 
 People will sign in in a browser with the web interface. **It is not in this release yet, so nothing below is needed today**; what
-is there already is the part of the API that its pages call. It needs three names of your own domain and certificates that browsers
-trust:
+is there already is the part of the API that its pages call, and the program that will give out the pages. It needs three names of your
+own domain and certificates that browsers trust:
 
 | Name (example) | What answers | Port |
 |---|---|---|
-| `signin.example.com` | the pages of the sign-in (to come) | 443 |
-| `console.example.com` | the application (to come) | 443 |
+| `signin.example.com` | the web program: the pages of the sign-in (to come) | 443 |
+| `console.example.com` | the web program: the application (to come) | 443 |
 | `api.example.com` | the customers' API, for those pages | 8446 |
 
-1. In your DNS, give each name the addresses of all controllers. Only the controller that leads takes browsers; the others refuse
-   the connection, and the browser goes on to the next address by itself.
+1. In your DNS, give each name the addresses of all controllers. Every controller gives out the pages. For the API only the one that
+   leads takes browsers; the others refuse the connection, and the browser goes on to the next address by itself.
 2. On every controller, write the same `/etc/torngat/names`, each name as a browser shows it (`https://`, small letters, no `/` at the
    end, the port only when it is not 443). First make the folder and the file, which every program can read:
 
@@ -173,6 +174,14 @@ trust:
    install -m 0640 -g torngat-tenant privkey.pem /etc/torngat/tls/api/key.pem
    ```
 
+   And the one of the two names of the pages, with its key, in `/etc/torngat/tls/pages`:
+
+   ```sh
+   install -d -m 0755 /etc/torngat/tls/pages
+   install -m 0644 pages-fullchain.pem /etc/torngat/tls/pages/cert.pem
+   install -m 0640 -g torngat-web pages-privkey.pem /etc/torngat/tls/pages/key.pem
+   ```
+
 4. Restart the program, now and after each change of `names` (it is read at the start alone), one controller at a time, and look that it is
    open to browsers. On the controller that leads, both of these say so within some seconds:
 
@@ -182,15 +191,21 @@ trust:
    ss -Hltn 'sport = :8446'
    ```
 
+   Once a release has the pages, restart the web program too, on every controller: `systemctl restart torngat-web`, and
+   `ss -Hltn 'sport = :443'`. Until then it is inactive, as its start condition is not met.
+
 Good to know:
 
 - **Choose the name in `SIGN_IN` for good.** The passkeys of organizations'
   [emergency accounts](organizations.md#its-emergency-account) are bound to it for ever.
-- **The certificate of the API's name must not be good for the other two**, so no `*.example.com`: it is refused. The pages get one of
-  their own, so that who breaks into one of the two programs cannot answer in the place of the other.
+- **The certificate of the API's name must not be good for the other two, nor that of the pages for the API's**, so no
+  `*.example.com`: it is refused. So who breaks into one of the two programs cannot answer in the place of the other.
 - **A new certificate needs no restart**: the files are read every minute. One that is over, for another name, or without its key is not
   taken, and the log says why; the one before stays. From 14 days before its end the log warns once a day
-  (`journalctl -u torngat-controller-tenant`). A key that every user of the machine can read is not taken either.
+  (`journalctl -u torngat-controller-tenant -u torngat-web`). A key that every user of the machine can read is not taken either.
+- Another port for the pages goes into a drop-in of `torngat-web.service`, in two places, as the program may take
+  no other: an empty `SocketBindAllow=`, `SocketBindAllow=tcp:<port>`, an empty `ExecStart=` and
+  `ExecStart=/usr/bin/torngatd web --listen <address>:<port>`.
 - Without `/etc/torngat/names` there is no listener for browsers. With a mistake in that file, or one that the program cannot read, there
   is none either, and the log says why, with the line. The command line and other programs are served all the same.
 - Put nothing else on the API's name, and no page that a customer writes anywhere under your domain.
@@ -208,6 +223,9 @@ Good to know:
   ExecStart=
   ExecStart=/usr/bin/torngatd tenant --api-browsers <second address>:443
   ```
+
+  And keep the web program to the first address, else the two cannot both have the port: a drop-in of `torngat-web.service` with an empty
+  `ExecStart=` and `ExecStart=/usr/bin/torngatd web --listen <first address>:443`.
 
 - At the identity provider, the web interface needs a client of its own, apart from the command line's, with sign-in by device
   code turned off.
@@ -234,7 +252,7 @@ Listening on every address exposes the customers' API on every network the contr
 If the controller has an address on a network that guests can reach (a provider network, or the host's own network),
 guests can reach port 8443 too, and the lock-outs described below: use `--api-tls <management address>:8443` as above. The same
 holds for port 8446 once there is a listener for browsers: use `--api-browsers <address>:8446`, with the address that your people's
-browsers reach.
+browsers reach. And for port 443 of the pages: `torngatd web --listen <address>:443`, in a drop-in of `torngat-web.service`.
 The control and join ports are exposed in the same way.
 
 Both listeners of the customers' API present its certificate, `/var/lib/torngat-controller-tenant/tls/api.pem` (for
