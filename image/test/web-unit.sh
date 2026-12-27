@@ -31,6 +31,7 @@ fi
 drop=$dir/$name.service.d
 end() {
   ctl stop "$name" 2>/dev/null || true
+  [ -z "${listener:-}" ] || kill "$listener" 2>/dev/null || true
   rm -f "${dir:?}/$name.service" "${drop:?}/try.conf"
   rmdir "$drop" 2>/dev/null || true
   ctl daemon-reload || true
@@ -48,6 +49,8 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 
 echo 'the key of the API' >"$own/etc/tls/api/key.pem"
 cp "${unit%/image/*}/web/sites.json" "$own/pages/sites.json"
 for site in sign-in application; do echo "$site __API__" >"$own/pages/$site/index.html"; done
+# Of the size of the application's script, the largest file of the pages.
+head -c 400000 /dev/zero | tr '\0' a >"$own/pages/sign-in/assets/large-AAAAAAAA.js"
 chmod -R a+rX "$own"
 chmod 0640 "$own/etc/tls/pages/key.pem"
 [ ${#user[@]} != 0 ] || chgrp "$real" "$own/etc/tls/pages/key.pem"
@@ -97,25 +100,27 @@ status() { sed -n "s/^$1:[[:space:]]*//p" "/proc/$pid/status"; }
 [ "$(status Seccomp)" = 2 ] || fail "no system-call filter"
 [ "$(status NoNewPrivs)" = 1 ] || fail "it can get privileges"
 [ "$(cat "/sys/fs/cgroup$(prop ControlGroup)/memory.max")" = 268435456 ] || fail "the kernel's memory limit is not 256 MiB"
-# A figure for its memory limit: about as many connections as it takes, each with a page asked for and
-# kept. It ends one that does nothing for 10 s, so on a slow machine they are not all open at once.
+# Its memory limit holds with about as many connections as it takes, each of a client that asks for the
+# largest file and does not read it: what waits in the kernel counts too. It ends one that does nothing for 10 s, so on a slow machine they are not all open at once.
 began=$SECONDS
-python3 -I - "$port" "$own/etc/tls/pages/cert.pem" <<'PY' || fail "it does not answer on 1000 connections in a minute"
-import asyncio, resource, ssl, sys
+python3 -I - "$port" "$own/etc/tls/pages/cert.pem" <<'PY' || fail "it does not hold 1000 connections of clients that do not read"
+import resource, socket, ssl, sys, time
 resource.setrlimit(resource.RLIMIT_NOFILE, (4096, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
 tls = ssl.create_default_context(cafile=sys.argv[2])
-async def main():
-    turn, kept = asyncio.Semaphore(50), []
-    async def one():
-        async with turn:
-            r, w = await asyncio.open_connection("127.0.0.1", int(sys.argv[1]), ssl=tls, server_hostname="signin.example.com")
-            w.write(b"GET / HTTP/1.1\r\nHost: signin.example.com\r\n\r\n")
-            kept.append((r, w, await r.readexactly(12)))
-    await asyncio.wait_for(asyncio.gather(*(one() for _ in range(1000))), 60)
-    if any(k[2] != b"HTTP/1.1 200" for k in kept): sys.exit("another answer")
-    for k in kept: k[1].transport.abort()
-asyncio.run(main())
+end, kept = time.monotonic() + 60, []
+for _ in range(1000):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+    s.settimeout(5)
+    s.connect(("127.0.0.1", int(sys.argv[1])))
+    s = tls.wrap_socket(s, server_hostname="signin.example.com")
+    s.sendall(b"GET /assets/large-AAAAAAAA.js HTTP/1.1\r\nHost: signin.example.com\r\n\r\n")
+    if s.recv(12) != b"HTTP/1.1 200": sys.exit("another answer")
+    kept.append(s)
+    if time.monotonic() > end: sys.exit("a minute is over")
+time.sleep(2)
 PY
+[ "$(prop MainPID)" = "$pid" ] || fail "1000 connections of clients that do not read end it: $(prop Result)"
 echo "web-unit: NOTE: $(($(prop MemoryPeak) >> 20)) MiB of memory at most, with 1000 connections in $((SECONDS - began)) s"
 
 if [ ${#user[@]} = 0 ]; then
@@ -178,7 +183,18 @@ answers || fail "it does not come back when it is killed"
 [ "$(prop NRestarts)" = 1 ] || fail "started again $(prop NRestarts) times"
 ctl stop "$name"
 
-# Another program under the same lines: what it may do with a socket.
+# Another program under the same lines: what it may do with a socket. For a connection it is given one of
+# this script, which takes it.
+python3 -I - "$tmp/port" <<'PY' &
+import os, socket, sys
+s = socket.create_server(("127.0.0.1", 0))
+with open(sys.argv[1] + ".new", "w") as f: f.write(str(s.getsockname()[1]))
+os.rename(sys.argv[1] + ".new", sys.argv[1])
+while True: s.accept()[0].sendall(b"taken")
+PY
+listener=$!
+for _ in $(seq 100); do [ ! -s "$tmp/port" ] || break; sleep 0.1; done
+to=$(cat "$tmp/port") || fail "no listener for the connections"
 mkdir -p "$drop"
 under() { # CODE: how the unit ended
   printf '%s\n' '[Service]' Restart=no ExecStart= "ExecStart=$(command -v python3) -I $own/try.py" >"$drop/try.conf"
@@ -195,8 +211,33 @@ under() { # CODE: how the unit ended
 }
 got=$(under 'socket.socket(socket.AF_INET).close()')
 [ "$got" = "success 0" ] || fail "another program does not run under its unit (the control): $got"
-got=$(under 'socket.socket(socket.AF_INET).connect_ex(("127.0.0.1", 9))')
-[ "$got" = "signal 31" ] || [ "$got" = "core-dump 31" ] || fail "a connection outward does not end it: $got"
+got=$(under 'socket.socket(socket.AF_INET).connect_ex(("127.0.0.1", '"$to"'))')
+is_killed() { [ "$got" = "signal 31" ] || [ "$got" = "core-dump 31" ]; }
+is_killed || fail "a connection outward does not end it: $got"
+# io_uring makes sockets and connections with neither call: no filter sees them, so it has to go whole.
+got=$(under 'import ctypes; ctypes.CDLL(None).getpid()')
+[ "$got" = "success 0" ] || fail "a program cannot make a call by its number (the control): $got"
+got=$(under 'import ctypes; ctypes.CDLL(None).syscall(425, 4, ctypes.create_string_buffer(120))')
+is_killed || fail "it gets an io_uring: $got"
+# TCP Fast Open makes a connection with no call to connect. Where the image's setting is not made, it goes.
+got=$(under '
+s = socket.socket()
+try: s.sendto(b"x", socket.MSG_FASTOPEN, ("127.0.0.1", '"$to"'))
+except OSError as e: raise SystemExit(7 if e.errno == 95 else 8)
+raise SystemExit(9 if s.recv(5) == b"taken" else 10)')
+if [ "$(($(cat /proc/sys/net/ipv4/tcp_fastopen) & 1))" = 0 ]; then
+  [ "$got" = "exit-code 7" ] || fail "it makes a connection with TCP Fast Open: $got"
+else
+  echo "web-unit: NOTE: TCP Fast Open is on here (net.ipv4.tcp_fastopen), which the image turns off: $got"
+fi
+# A listener that asks for no port gets one of the range for connections outward, by chance:
+# SocketBindDeny= does not see it. It cannot choose, and the API's are not among them.
+read -r low high </proc/sys/net/ipv4/ip_local_port_range
+got=$(under "
+s = socket.socket()
+s.listen()
+raise SystemExit(7 if 8446 < $low <= s.getsockname()[1] <= $high else 8)")
+[ "$got" = "exit-code 7" ] || fail "a listener without a port: $got"
 got=$(under '
 try: socket.socket(socket.AF_UNIX)
 except OSError: raise SystemExit(7)')

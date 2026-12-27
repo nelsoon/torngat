@@ -460,6 +460,7 @@ usr_tree() {
   echo library >"$usr/lib/x86_64-linux-gnu/libapparmor.so.1.12.0"
   ln -s libapparmor.so.1.12.0 "$usr/lib/x86_64-linux-gnu/libapparmor.so.1"
   echo library >"$usr/lib/x86_64-linux-gnu/libbpf.so.1.5.0"
+  echo '+SELINUX +BPF_FRAMEWORK' >"$usr/lib/x86_64-linux-gnu/libsystemd-shared-257.so"
   echo program >"$usr/sbin/apparmor_parser"
   for m in torngat-apparmor.service torngat-apparmor-root.service; do
     cp "image/mkosi.extra/usr/lib/systemd/system/$m" "$usr/lib/systemd/system/"
@@ -588,6 +589,8 @@ usr_tree; rm "$usr/lib/x86_64-linux-gnu/libapparmor.so.1.12.0"
 usr_check fail 'usr check, libapparmor.so.1 a link to nothing: refused' release
 usr_tree; rm "$usr/lib/x86_64-linux-gnu/libbpf.so.1.5.0"
 usr_check fail 'usr check, no libbpf.so.1: refused' release
+usr_tree; echo '+SELINUX -BPF_FRAMEWORK' >"$usr/lib/x86_64-linux-gnu/libsystemd-shared-257.so"
+usr_check fail 'usr check, systemd without BPF: refused' release
 usr_tree; rm "$usr/sbin/apparmor_parser"
 usr_check fail 'usr check, no apparmor_parser: refused' release
 for f in systemd/system/torngat-apparmor.service systemd/system/torngat-apparmor-root.service \

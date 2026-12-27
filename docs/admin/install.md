@@ -67,6 +67,7 @@
 | 8081/tcp | controller, standby, loopback only | operators' API, with TLS, for the node itself |
 | 8443/tcp | controller | customers' API, with TLS, for other machines: whoever uses projects, the machine you administer from too, must reach it on every controller |
 | 8446/tcp | controller | customers' API for browsers, with TLS, once there is a [web interface](#browsers): whoever signs in in a browser |
+| 443/tcp | controller | the pages of the web interface, once a release has them and you wrote its [names](#browsers): whoever signs in in a browser |
 | 8444/tcp | controller, standby | operators' API, with TLS, for other machines, on the node's peer address: the machine you administer from must reach it on every controller (a standby sends everything but the version on to the controller that leads) |
 | 22/tcp | every node | SSH |
 
@@ -251,7 +252,7 @@ Listening on every address exposes the customers' API on every network the contr
 If the controller has an address on a network that guests can reach (a provider network, or the host's own network),
 guests can reach port 8443 too, and the lock-outs described below: use `--api-tls <management address>:8443` as above. The same
 holds for port 8446 once there is a listener for browsers: use `--api-browsers <address>:8446`, with the address that your people's
-browsers reach.
+browsers reach. And for port 443 of the pages: `torngatd web --listen <address>:443`, in a drop-in of `torngat-web.service`.
 The control and join ports are exposed in the same way.
 
 Both listeners of the customers' API present its certificate, `/var/lib/torngat-controller-tenant/tls/api.pem` (for

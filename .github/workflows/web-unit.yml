@@ -9,11 +9,16 @@ on:
       - crates/torngatd/src/web.rs
       - crates/torngatd/src/web/**
       - crates/torngatd/src/sites.rs
+      - crates/torngatd/src/serve.rs
+      - crates/torngatd/src/program.rs
       - crates/controller/src/tls.rs
+      - crates/apiserver/src/lib.rs
+      - Cargo.lock
       - web/sites.json
       - image/test/web-unit.sh
       - image/sysext/tree/usr/lib/systemd/system/torngat-web.service
       - image/mkosi.extra/usr/lib/sysusers.d/torngat.conf
+      - image/mkosi.extra/usr/lib/sysctl.d/80-torngat.conf
       - .github/workflows/web-unit.yml
   push:
     branches: [main]
@@ -21,11 +26,16 @@ on:
       - crates/torngatd/src/web.rs
       - crates/torngatd/src/web/**
       - crates/torngatd/src/sites.rs
+      - crates/torngatd/src/serve.rs
+      - crates/torngatd/src/program.rs
       - crates/controller/src/tls.rs
+      - crates/apiserver/src/lib.rs
+      - Cargo.lock
       - web/sites.json
       - image/test/web-unit.sh
       - image/sysext/tree/usr/lib/systemd/system/torngat-web.service
       - image/mkosi.extra/usr/lib/sysusers.d/torngat.conf
+      - image/mkosi.extra/usr/lib/sysctl.d/80-torngat.conf
       - .github/workflows/web-unit.yml
 permissions:
   contents: read
@@ -51,5 +61,6 @@ jobs:
       - run: cargo build -p torngatd --no-default-features --locked
       - run: |
           sudo install -m 0755 target/debug/torngatd /usr/local/bin/torngatd
+          sudo sysctl -p image/mkosi.extra/usr/lib/sysctl.d/80-torngat.conf
           sudo systemd-sysusers "$PWD/image/mkosi.extra/usr/lib/sysusers.d/torngat.conf"
           sudo image/test/web-unit.sh image/sysext/tree/usr/lib/systemd/system/torngat-web.service /usr/local/bin/torngatd

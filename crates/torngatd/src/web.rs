@@ -12,6 +12,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::time::Duration;
 
+use rustix::net::sockopt;
 use tokio::task::JoinSet;
 use torngat_apiserver::serve_pages_until;
 use torngat_controller::tls::{self, API_BACKLOG, Clients};
@@ -32,6 +33,12 @@ const USER: &str = "torngat-web";
 
 /// How often it asks for its certificate, whose files are read once a minute.
 const LOOK: Duration = Duration::from_secs(1);
+
+/// The kernel's buffers of one connection, in bytes, which it doubles for its own part. They count for
+/// the unit's memory limit, and grow to megabytes for a client that asks for a large file and does not
+/// read it. So a page of 400 KB takes some ten ways to a browser and back.
+const SENT: usize = 32 * 1024;
+const RECEIVED: usize = 16 * 1024;
 
 /// `torngatd web`'s arguments.
 pub(crate) struct Args {
@@ -65,6 +72,9 @@ async fn start(a: Args) -> Res<Running> {
     };
     let at = a.listen;
     let port = tls::listen(at, API_BACKLOG).map_err(|e| format!("the pages on {at}: {e}"))?;
+    // Its connections have them from it.
+    sockopt::set_socket_send_buffer_size(&port, SENT)?;
+    sockopt::set_socket_recv_buffer_size(&port, RECEIVED)?;
     let (stop, stopped) = Stop::new();
     let conns = tls::api_incoming_of(Clients::Browsers, port, slot, stopped.clone())?;
     let mut listeners = JoinSet::new();

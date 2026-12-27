@@ -160,7 +160,7 @@ fn the_unit_of_the_pages_gives_it_one_port_and_nothing_else() {
         ("AmbientCapabilities", &["CAP_NET_BIND_SERVICE"]),
         ("CapabilityBoundingSet", &["CAP_NET_BIND_SERVICE"]),
         ("ProcSubset", &["pid"]),
-        ("SystemCallFilter", &["@system-service", "~connect"]),
+        ("SystemCallFilter", &["@system-service", "~connect @aio"]),
         ("RestrictAddressFamilies", &["AF_INET AF_INET6"]),
         (
             "InaccessiblePaths",
@@ -206,6 +206,9 @@ fn the_unit_of_the_pages_gives_it_one_port_and_nothing_else() {
     };
     assert!(sandbox(UNIT).len() > 20);
     assert_eq!(sandbox(UNIT), sandbox(CUSTOMERS_UNIT));
+    // What makes a connection with none of the calls that the unit forbids.
+    let kernel = include_str!("../../../../image/mkosi.extra/usr/lib/sysctl.d/80-torngat.conf");
+    assert!(kernel.lines().any(|l| l == "net.ipv4.tcp_fastopen = 0"));
     for (key, _) in settings(UNIT) {
         let other = key.starts_with("Exec") && key != "ExecStart";
         let widens = [

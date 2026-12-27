@@ -2652,7 +2652,7 @@ no socket to another program, no call outward, nothing of a person. A browser ta
   place by not reading. There is no bound for one address.
 - *Its certificate* is the operator's (`sites.rs`), of the two names and not good for the API's. Until there is one no port is open, and
   it is looked for each minute.
-- *Its unit* lets it take port 443 and no other (`SocketBindAllow=`), make no connection (`connect` ends it) and no local socket. Two
+- *Its unit* lets it take port 443 and no other (`SocketBindAllow=`), make no connection (`connect` and `io_uring` end it, and the image has TCP Fast Open off) and no local socket. Two
   conditions keep it inactive: the operator's names, and pages in the extension, which no release has yet.
 - *Its life* is as the formula program's: only the controller program's unit starts it, and it stops and restarts with it. Every
   controller runs it, a standby too. The boot check does not wait for it, as a mistake of the operator's in the names, or a certificate that

@@ -2958,15 +2958,18 @@ fn the_listener_for_browsers_moves_with_the_lead() {
     let pid = rustix::process::Pid::from_raw(pid).unwrap();
     rustix::process::kill_process(pid, rustix::process::Signal::STOP).unwrap();
     // The last connection that it took, with a request half sent, is closed well before the time that
-    // such a request has. Looked at before who leads now is asked: it can be closed by then.
-    let end = Instant::now() + Duration::from_secs(60);
-    let mut held = None;
+    // such a request has.
+    let half_asked = |tcp| {
+        let mut tls = common::tls_over(tcp, BROWSERS_NAME, &trusted[first], None);
+        tls.write_all(b"GET /v1").is_ok().then_some(tls)
+    };
+    // One before another leads: on a busy machine it is closed when that is seen.
+    let mut held = half_asked(opened(first));
+    assert_eq!(asked(who_leads(&nodes, &rest)), 401);
+    let end = Instant::now() + Duration::from_secs(30);
     while let Some(tcp) = open(first) {
         assert!(Instant::now() < end, "still open to browsers");
-        let mut tls = common::tls_over(tcp, BROWSERS_NAME, &trusted[first], None);
-        if tls.write_all(b"GET /v1").is_ok() {
-            held = Some(tls);
-        }
+        held = half_asked(tcp).or(held);
         std::thread::sleep(Duration::from_millis(200));
     }
     let mut held = held.unwrap();

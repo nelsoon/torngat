@@ -241,6 +241,7 @@ check_formulas() { # UNIT OTHER
 check_web() {
   local pid uid gid got
   guest id -u torngat-web >/dev/null || fail "no user torngat-web"
+  [ "$(guest sysctl -n net.ipv4.tcp_fastopen)" = 0 ] || fail "TCP Fast Open is on"
   if ! guest test -e /etc/torngat/names || ! guest test -e /usr/share/torngat/web/sites.json; then
     [ "$(guest systemctl show -P ActiveState torngat-web.service)" = inactive ] ||
       fail "torngat-web is not inactive without names or pages"

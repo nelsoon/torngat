@@ -25,7 +25,8 @@ RestartPreventExitStatus=217
 # A mistake in the operator's file ends it at its start: said in the log every 10 s, until it is right.
 RestartSec=10s
 TimeoutStopSec=5s
-# Port 443 needs the one capability. The port of --listen is the only one that it may take, TCP or UDP:
+# Port 443 needs the one capability. The port of --listen is the only one that it may choose, TCP or UDP
+# (a socket that asks for none gets one of those for connections outward, by chance):
 # somebody who took it over could else answer as the API on port 8446 of a controller that does not lead,
 # where a browser sends the cookie of a session (a cookie goes to every port of its host). systemd goes on
 # without these two lines where the kernel cannot hold them (cgroup v2 and BPF) or libbpf is not there, and
@@ -67,12 +68,14 @@ RestrictNamespaces=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
-# It takes connections and makes none: a call to connect ends it. Datagrams and TCP Fast Open need no
-# connect: not held here.
+# It takes connections and makes none: a call to connect ends it, and so does one to io_uring (in @aio),
+# which would make sockets and connections that neither this line nor the next sees. TCP Fast Open, which
+# needs no connect, is off in the image (80-torngat.conf). Datagrams, both ways, are not held here.
 SystemCallFilter=@system-service
-SystemCallFilter=~connect
+SystemCallFilter=~connect @aio
 # No local socket at all, so no other program of the node.
 RestrictAddressFamilies=AF_INET AF_INET6
 # Of the operator's files it needs the names and the certificate of the pages. The key of the API's name
-# is hidden, whatever its mode.
+# is hidden, whatever its mode, if its folder was there when this program started; its owner and mode hold
+# it before that.
 InaccessiblePaths=-/etc/torngat/tls/api -/var -/run/torngat-controller -/run/torngat -/run/torngat-vm-control -/efi -/boot -/dev/shm -/dev/mqueue
