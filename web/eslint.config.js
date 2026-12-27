@@ -34,10 +34,46 @@ const banNames = (message, pattern, flags = '') => {
 const rawHtml =
   'dangerouslySetInnerHTML|innerHTML|outerHTML|insertAdjacentHTML|createContextualFragment|' +
   'srcdoc|setHTML|setHTMLUnsafe|parseHTMLUnsafe|parseFromString'
-const storage =
-  'localStorage|sessionStorage|indexedDB|caches|cookieStore|cookie|serviceWorker|getDirectory'
+const storage = 'localStorage|indexedDB|caches|cookieStore|cookie|serviceWorker|getDirectory'
 const documents = '/^(document|ownerDocument|contentDocument)$/'
 const elsewhere = '/(https?|wss?):\\u002F\\u002F|^\\u002F\\u002F/i'
+
+/**
+ * What a shipped file does not have, `storage` the names of the browser's.
+ * @param {string} storage
+ */
+const banned = (storage) => [
+  ...banNames('No raw HTML: render text as React children.', rawHtml, 'i'),
+  ...ban(
+    'No raw HTML: render text as React children.',
+    // Not `write` on anything: a terminal and a stream have one.
+    ...['object.name', 'object.property.name', 'object.property.value'].flatMap((object) =>
+      ['name', 'value'].map(
+        (key) => `MemberExpression[${object}=${documents}][property.${key}=/^write(ln)?$/]`,
+      ),
+    ),
+  ),
+  ...banNames('Nothing is kept in browser storage.', storage),
+  ...banNames('No code from text.', 'eval|Function'),
+  ...ban(
+    'No inline script or style: the CSP refuses them. Use classes.',
+    "JSXAttribute[name.name='style']",
+    'JSXOpeningElement[name.name=/^(script|style)$/]',
+    // The name given to createElement or setAttribute.
+    ':not(TSLiteralType) > Literal[value=/^(script|style)$/i]',
+    "CallExpression[callee.property.name='setAttribute'][arguments.0.value=/^on/i]",
+  ),
+  ...ban(
+    'No import.meta: it reaches files by a path or a pattern. Import them.',
+    "MetaProperty[meta.name='import']",
+  ),
+  ...ban(
+    'No third-party origin: everything is served from the bundle and the API.',
+    `Literal[value=${elsewhere}]`,
+    `TemplateElement[value.raw=${elsewhere}]`,
+    `JSXText[value=${elsewhere}]`,
+  ),
+]
 
 const src = fileURLToPath(new URL('./src/', import.meta.url))
 const runtime = Object.keys(
@@ -107,39 +143,12 @@ export default defineConfig(
       'no-implied-eval': 'error',
       'no-new-func': 'error',
       'no-script-url': 'error',
-      'no-restricted-syntax': [
-        'error',
-        ...banNames('No raw HTML: render text as React children.', rawHtml, 'i'),
-        ...ban(
-          'No raw HTML: render text as React children.',
-          // Not `write` on anything: a terminal and a stream have one.
-          ...['object.name', 'object.property.name', 'object.property.value'].flatMap((object) =>
-            ['name', 'value'].map(
-              (key) => `MemberExpression[${object}=${documents}][property.${key}=/^write(ln)?$/]`,
-            ),
-          ),
-        ),
-        ...banNames('Nothing is kept in browser storage.', storage),
-        ...banNames('No code from text.', 'eval|Function'),
-        ...ban(
-          'No inline script or style: the CSP refuses them. Use classes.',
-          "JSXAttribute[name.name='style']",
-          'JSXOpeningElement[name.name=/^(script|style)$/]',
-          // The name given to createElement or setAttribute.
-          ':not(TSLiteralType) > Literal[value=/^(script|style)$/i]',
-          "CallExpression[callee.property.name='setAttribute'][arguments.0.value=/^on/i]",
-        ),
-        ...ban(
-          'No import.meta: it reaches files by a path or a pattern. Import them.',
-          "MetaProperty[meta.name='import']",
-        ),
-        ...ban(
-          'No third-party origin: everything is served from the bundle and the API.',
-          `Literal[value=${elsewhere}]`,
-          `TemplateElement[value.raw=${elsewhere}]`,
-          `JSXText[value=${elsewhere}]`,
-        ),
-      ],
+      'no-restricted-syntax': ['error', ...banned(`${storage}|sessionStorage`)],
     },
+  },
+  {
+    // What a sign-in leaves for its next page, in its own tab: this file, and only there.
+    files: ['src/shared/journey.ts'],
+    rules: { 'no-restricted-syntax': ['error', ...banned(storage)] },
   },
 )

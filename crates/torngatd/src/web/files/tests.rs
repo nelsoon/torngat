@@ -25,6 +25,8 @@ fn asks(method: &str, host: &str, path: &str) -> Request {
 fn every_answer_has_these_headers_and_no_other() {
     let dir = built();
     let files = Files::read(dir.path(), &names()).unwrap();
+    // Its page asks an identity provider, wherever that is, and has no passkeys to be asked for.
+    let any = POLICY.replace(":8446;", ":8446 https:;");
     let own_page = "publickey-credentials-create=(self), publickey-credentials-get=(self)";
     let html = ("text/html; charset=utf-8", "no-cache");
     let script = (
@@ -34,6 +36,15 @@ fn every_answer_has_these_headers_and_no_other() {
     let refusal = ("text/plain", "no-store");
     for (method, host, path, status, policy, passkeys, (kind, kept)) in [
         ("GET", SIGN_IN, "/", 200, POLICY, own_page, html),
+        (
+            "GET",
+            SIGN_IN,
+            "/sso/acme/corp?code=x",
+            200,
+            &any,
+            NO_PASSKEYS,
+            html,
+        ),
         ("HEAD", CONSOLE, "/", 200, POLICY, NO_PASSKEYS, html),
         ("GET", CONSOLE, "/orgs/a/b", 200, POLICY, NO_PASSKEYS, html),
         (
@@ -92,6 +103,9 @@ fn a_name_gives_its_own_files_alone() {
     for path in ["/", "/orgs/", "/orgs/acme", "/orgs/a/%2e%2e/%00"] {
         assert_eq!(body(CONSOLE, path), (200, format!("application {page}")));
     }
+    for path in ["/sso/", "/sso/acme/corp", "/sso/a/b/c?state=x"] {
+        assert_eq!(body(SIGN_IN, path), (200, format!("sign-in {page}, sso")));
+    }
     let script = "/assets/index-abcd_-12.js";
     // What is in a script is not touched.
     assert_eq!(body(SIGN_IN, script), (200, "sign-in __API__".to_owned()));
@@ -101,6 +115,9 @@ fn a_name_gives_its_own_files_alone() {
         (CONSOLE, "/orgs"),
         (SIGN_IN, "/index.html"),
         (SIGN_IN, "/sign-in.html"),
+        (SIGN_IN, "/sso.html"),
+        (SIGN_IN, "/sso"),
+        (CONSOLE, "/sso/acme/corp"),
         (SIGN_IN, "/sites.json"),
         (SIGN_IN, "/assets"),
         (SIGN_IN, "/assets/"),
@@ -163,6 +180,7 @@ fn a_file_that_cannot_be_given_rightly_is_an_error() {
     for (gone, says) in [
         ("sites.json", "sites.json: No such file"),
         ("sign-in/sign-in.html", "sign-in/sign-in.html: No such file"),
+        ("sign-in/sso.html", "sign-in/sso.html: No such file"),
     ] {
         let e = fails(&|dir| std::fs::remove_file(dir.join(gone)).unwrap());
         assert!(e.contains(says), "{e}");

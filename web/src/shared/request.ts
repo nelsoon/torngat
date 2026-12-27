@@ -14,7 +14,7 @@ export interface Waits {
 /** Sent again so many times by itself, and only when the API says that nothing was done. */
 const AGAIN = 3
 /** For a whole answer. */
-const LONGEST_REQUEST = 15_000
+export const LONGEST_REQUEST = 15_000
 /** A longer wait is the person's to decide. */
 const LONGEST_WAIT = 10
 
@@ -25,6 +25,12 @@ const kinds: Record<string, Kind> = {
   ALREADY_EXISTS: 'inUse',
 }
 
+const reasons: Record<string, Kind> = {
+  FROZEN: 'frozen',
+  PERSON_SESSIONS_FULL: 'personFull',
+  ORGANIZATION_SESSIONS_FULL: 'organizationFull',
+}
+
 interface ErrorAnswer {
   error?: { status?: string; details?: { reason?: string }[] }
 }
@@ -32,7 +38,8 @@ interface ErrorAnswer {
 /** By the status and the reason alone: a text of the API is not shown, and may change. */
 async function problem(answer: Response): Promise<Problem> {
   const { error } = (await answer.json().catch(() => ({}))) as ErrorAnswer
-  if (error?.details?.some((detail) => detail.reason === 'FROZEN')) return new Problem('frozen')
+  const known = error?.details?.map(({ reason }) => reasons[reason ?? '']).find((kind) => kind)
+  if (known) return new Problem(known)
   if (answer.status === 429) return new Problem(retryAfter(answer) ? 'busy' : 'tooMany')
   if (answer.status === 503) return new Problem('busy')
   return new Problem(kinds[error?.status ?? ''] ?? 'failed')
@@ -56,7 +63,8 @@ const pause = (seconds: number, signal: AbortSignal) =>
 
 /**
  * Asks the API, with the session's cookie if there is one. What has a device's answer in it is
- * `once`: its challenge may be spent also when the API says to come again.
+ * `once`: its challenge may be spent also when the API says to come again. `token` is an identity
+ * provider's, in place of a cookie.
  */
 export async function request<Answer>(
   method: 'GET' | 'POST' | 'DELETE',
@@ -64,6 +72,7 @@ export async function request<Answer>(
   { signal: left, onWait }: Pick<Waits, 'signal' | 'onWait'>,
   body?: object,
   once = false,
+  token?: string,
 ): Promise<Answer> {
   const unanswered = () => {
     left.throwIfAborted()
@@ -76,7 +85,10 @@ export async function request<Answer>(
       signal,
       credentials: 'include',
       ...(body && {
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token && { Authorization: `Bearer ${token}` }),
+        },
         body: JSON.stringify(body),
       }),
     }).catch(unanswered)

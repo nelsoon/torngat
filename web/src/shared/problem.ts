@@ -10,6 +10,9 @@ export type Kind =
   | 'inUse'
   /** Too many refusals from this address: a minute. */
   | 'tooMany'
+  /** The person, or the organization, has as many sessions as they can. */
+  | 'personFull'
+  | 'organizationFull'
   | 'busy'
   /** No answer: whether anything was done is not known. */
   | 'unreachable'
@@ -24,6 +27,12 @@ export type Kind =
   | 'cannot'
   /** The browser has no passkeys. */
   | 'noPasskeys'
+  /** What came back is no answer to a sign-in that this tab began, or came too late. */
+  | 'notBegun'
+  /** The identity provider did not let the person in. */
+  | 'saidNo'
+  /** The identity provider does not answer a page, or not as one does that signs people in. */
+  | 'provider'
 
 /** Of the browser and the device: the API was sent nothing, and what was begun goes on. */
 export const ofTheDevice = (kind: Kind) =>

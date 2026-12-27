@@ -2,14 +2,16 @@ import { useEffect, useState } from 'react'
 
 import { applicationOf, isName } from '../shared/config'
 import { Asks, Going, Press, Shell, Title, Trouble, useOrganization, Words } from '../shared/parts'
+import type { Provider } from '../shared/journey'
 import { useTask } from '../shared/useTask'
 import { strings } from '../strings'
+import { Company, providersOf } from './Company'
 import { signIn } from './emergency'
 import { NewPasskey } from './NewPasskey'
 
 const text = strings.signIn
 
-type At = 'start' | 'emergency' | 'code' | 'another'
+type At = 'start' | 'company' | 'emergency' | 'code' | 'another'
 
 /** What the address fills in: nothing else of it is read. */
 const named = () => window.location.hash.slice(1)
@@ -21,6 +23,7 @@ const named = () => window.location.hash.slice(1)
 export function SignIn() {
   const [at, setAt] = useState<At>('start')
   const [org, setOrg] = useState(named)
+  const [providers, setProviders] = useState<Provider[]>([])
   // Whether a step was left for this one, whose heading then gets the focus.
   const [moved, setMoved] = useState(false)
   const go = (next: At) => {
@@ -46,8 +49,10 @@ export function SignIn() {
             setOrg(name)
             go(next)
           }}
+          onProviders={setProviders}
         />
       )}
+      {at === 'company' && <Company org={org} providers={providers} onBack={() => go('start')} />}
       {at === 'emergency' && (
         <Emergency org={org} onAnother={() => go('another')} onBack={() => go('start')} />
       )}
@@ -65,19 +70,32 @@ function Start({
   org,
   first,
   onGo,
+  onProviders,
 }: {
   org: string
   first: boolean
   onGo: (next: At, org: string) => void
+  onProviders: (found: Provider[]) => void
 }) {
   const { field, withName } = useOrganization(org)
+  const { run, busy, wait, problem } = useTask()
+  const company = (name: string) =>
+    run(async (waits) => {
+      onProviders(await providersOf(name, waits))
+      onGo('company', name)
+    })
   return (
     <>
       <Title first={first}>{text.title}</Title>
-      <Asks onSubmit={() => withName((name) => onGo('emergency', name))}>
+      {problem && <Trouble>{strings.sso.problem(problem, org)}</Trouble>}
+      <Asks onSubmit={() => withName((name) => void company(name))}>
         {field}
-        <Press>{text.emergency}</Press>
+        <Press busy={busy}>{text.company}</Press>
       </Asks>
+      <Going busy={busy} wait={wait} doing={strings.asking} />
+      <Press look="other" onPress={() => withName((name) => onGo('emergency', name))}>
+        {text.emergency}
+      </Press>
       <Press look="other" onPress={() => withName((name) => onGo('code', name))}>
         {text.code}
       </Press>

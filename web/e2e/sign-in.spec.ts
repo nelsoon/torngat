@@ -415,9 +415,10 @@ test('the whole way by the keyboard alone', async ({ page }) => {
     throw new Error(`${label} is not reached by Tab`)
   }
   await page.goto(signInPage)
+  await expect(page.getByLabel('Organization')).toBeVisible()
   await page.keyboard.press('Tab')
   await page.keyboard.type('acme')
-  await page.keyboard.press('Enter')
+  await enter('Use the emergency account')
   await expect(heading(page)).toHaveText('Emergency account of acme')
   await enter('Back')
   await enter('I have a code')

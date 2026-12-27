@@ -2,11 +2,15 @@
 # The sign-in's pages with the real programs (#558): a cluster of one controller as an ordinary user, the
 # steps of docs/admin/organizations.md for an organization's emergency account, and a browser with a made-up
 # security key that does what docs/user/sign-in.md says (web/real/).
-#   scripts/sign-in-check.sh TORNGATD TORNGAT      two built programs (cargo build -p torngatd -p torngat-cli)
+# A person signs in too, at an identity provider of the test's own (crates/oidc/examples/provider.rs).
+#   scripts/sign-in-check.sh TORNGATD TORNGAT PROVIDER      three built programs:
+#     cargo build -p torngatd -p torngat-cli -p torngat-oidc --bins --example provider \
+#       --features torngatd/test-util,torngat-oidc/test-util
+# By that feature the customers' program finds the provider (--providers-at); no release has it.
 # web/ must be built, and its Chromium there (scripts/web-check.sh does both). Needs openssl and python3.
 # Everything is made in a directory of its own, on free ports of 127.0.0.1, and gone at the end.
 set -euo pipefail
-torngatd=$(realpath "${1:?TORNGATD}") torngat=$(realpath "${2:?TORNGAT}")
+torngatd=$(realpath "${1:?TORNGATD}") torngat=$(realpath "${2:?TORNGAT}") provider=$(realpath "${3:?PROVIDER}")
 cd "$(dirname "$0")/.."
 [ -f web/dist/sites.json ] || { echo "sign-in-check: build the pages first (web/: pnpm run build)" >&2; exit 1; }
 tmp=$(mktemp -d)
@@ -67,8 +71,9 @@ certificate() { # DIR NAMES
     -addext "subjectAltName=$2" -keyout "$1/key.pem" -out "$1/cert.pem" 2>/dev/null
   chmod 0640 "$1/key.pem"
   # How the browser is told to trust it: the hash of its key.
-  openssl x509 -in "$1/cert.pem" -noout -pubkey | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64
+  key_hash <"$1/cert.pem"
 }
+key_hash() { openssl x509 -noout -pubkey | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64; }
 trusted=$(certificate "$sites/tls/api" DNS:api.example.com)
 trusted+=,$(certificate "$sites/tls/pages" DNS:signin.example.com,DNS:console.example.com)
 
@@ -76,13 +81,22 @@ fingerprint=$("$torngat" admin-key new --key-file "$tmp/admin.pem" | grep -o 'to
 data=$tmp/a seam=$tmp/a-controller.seam
 "$torngatd" init --controller-child --name n1 --peer-address 192.0.2.10 --admin-key "$fingerprint" \
   --tpm optional --tpm-device none --allow-unsealed-root --data "$data" >"$tmp/log/init" 2>&1
+# The provider, where the return address of docs/admin/identity-providers.md is registered, and no other.
+mkdir "$tmp/provider"
+"$provider" https://signin.example.com torngat-web https://signin.example.com/sso/acme/corp "$tmp/provider" \
+  >"$tmp/log/provider" 2>&1 &
+pids+=($!)
+until_done "the identity provider does not start" test -s "$tmp/provider/address"
+providers=$(cat "$tmp/provider/address")
+trusted+=,$(openssl s_client -connect "$providers" -servername idp.test </dev/null 2>/dev/null | key_hash)
+
 keep agent run --controller-external --control "$at:$control" --data "$data"
 keep controller controller --control "$at:$control" --data "$data-controller" --socket "$tmp/a.run/agent.sock" --seam-dir "$seam"
 keep serve serve --control "$at:$control" --join "$at:$join" --platform-api "$at:$operators" \
   --platform-api-tls "$at:$operators_tls" --data "$data-controller-serve" --seam-dir "$seam"
 keep schedule schedule --seam-dir "$seam"
 keep tenant tenant --api "$at:$api" --api-tls "$at:$api_tls" --api-browsers "$at:$browsers" --sites "$sites" \
-  --seam-dir "$seam" --data "$data-controller-tenant"
+  --seam-dir "$seam" --data "$data-controller-tenant" --providers-at "$providers"
 keep web web --sites "$sites" --pages web/dist --listen "$at:$pages"
 
 export TORNGAT_API=https://$at:$api TORNGAT_PLATFORM_API=https://$at:$operators TORNGAT_KEY_FILE=$tmp/admin.pem \
@@ -91,12 +105,15 @@ until_done "the operators' API does not answer" "$torngat" org list
 # What the operator does (docs/admin/organizations.md, "Its emergency account").
 "$torngat" org create acme >/dev/null
 "$torngat" org emergency-code acme --out "$tmp/acme-code" >/dev/null
+# And its administrator (docs/admin/identity-providers.md, "For the web interface").
+"$torngat" provider create acme/corp --issuer https://idp.test --client-id torngat --web-client-id torngat-web \
+  --provider-ca "$tmp/provider/ca.pem" >/dev/null
 until_done "the API is not open to browsers" python3 -I -c "import socket; socket.create_connection(('$at', $browsers), 1)"
 until_done "the pages are not served" python3 -I -c "import socket; socket.create_connection(('$at', $pages), 1)"
 
 cd web
 env TRUSTED="$trusted" CODE_FILE="$tmp/acme-code" RESULTS="$tmp/results" \
-  WHERE="MAP signin.example.com:443 $at:$pages,MAP console.example.com:443 $at:$pages,MAP api.example.com:8446 $at:$browsers" \
+  WHERE="MAP signin.example.com:443 $at:$pages,MAP console.example.com:443 $at:$pages,MAP api.example.com:8446 $at:$browsers,MAP idp.test:443 $providers" \
   corepack pnpm exec playwright test --config real/playwright.config.ts
 # What the operator sees then.
 "$torngat" org emergency acme >"$tmp/account"

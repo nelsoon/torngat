@@ -141,7 +141,27 @@ test.each(['js', 'jsx', 'mjs', 'cjs', 'ts', 'tsx', 'mts', 'cts'])(
   },
 )
 
-test('the page loads one script, of src/', () => {
-  const scripts = readFileSync('index.html', 'utf8').match(/<script[^>]*>/g)
-  expect(scripts).toEqual(['<script type="module" src="/src/main.tsx">'])
+test('one file keeps something, for its tab alone', async () => {
+  const code = 'window.sessionStorage.clear()'
+  expect(await errors(code, 'src/shared/journey.ts')).toEqual([])
+  for (const path of ['src/journey.ts', 'src/sso/journey.ts', 'src/shared/request.ts']) {
+    expect(await errors(code, path), path).toEqual(['no-restricted-syntax'])
+  }
+  for (const other of [
+    'window.localStorage.clear()',
+    'document.cookie = "a=b"',
+    'document.body.innerHTML = "x"',
+    'export const a = "https://cdn.example.com/x.js"',
+  ]) {
+    expect(await errors(other, 'src/shared/journey.ts'), other).toEqual(['no-restricted-syntax'])
+  }
+})
+
+test.each([
+  ['index.html', '/src/main.tsx'],
+  ['sign-in.html', '/src/sign-in/main.tsx'],
+  ['sso.html', '/src/sso/main.tsx'],
+])('the page %s loads one script, of src/', (page, script) => {
+  const scripts = readFileSync(page, 'utf8').match(/<script[^>]*>/g)
+  expect(scripts).toEqual([`<script type="module" src="${script}">`])
 })

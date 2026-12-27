@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! sites.json                       the pages of each name, and the headers of every answer (web/sites.json)
-//! sign-in/sign-in.html, assets/    what the sign-in's name gives
+//! sign-in/*.html, assets/          what the sign-in's name gives
 //! application/index.html, assets/  what the application's name gives
 //! ```
 //!

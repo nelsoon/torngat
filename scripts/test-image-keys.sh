@@ -374,13 +374,13 @@ pages_with() { # NAME CONTENT-COMMAND: $tmp/pages.tar with what the command chan
   local at=$tmp/pages
   rm -rf "$at" "$tmp/pages.tar"
   mkdir -p "$at"/{licences,{sign-in,application}/assets}
-  touch "$at"/{licences/{sign-in,application}.md,sign-in/sign-in.html,application/index.html}
+  touch "$at"/{licences/{sign-in,application}.md,sign-in/{sign-in,sso}.html,application/index.html}
   touch "$at"/{sign-in,application}/assets/main-abcd_-12.js
   (cd "$at" && eval "$1")
   tar -C "$at" -cf "$tmp/pages.tar" .
 }
 web_files() { grep -E '^\./usr/share/(torngat/web|doc/torngat-pages)/' "$list" | sort | sed 's|^\./usr/share/||' | xargs; }
-good_pages='doc/torngat-pages/application.md doc/torngat-pages/sign-in.md torngat/web/application/assets/main-abcd_-12.js torngat/web/application/index.html torngat/web/sign-in/assets/main-abcd_-12.js torngat/web/sign-in/sign-in.html torngat/web/sites.json'
+good_pages='doc/torngat-pages/application.md doc/torngat-pages/sign-in.md torngat/web/application/assets/main-abcd_-12.js torngat/web/application/index.html torngat/web/sign-in/assets/main-abcd_-12.js torngat/web/sign-in/sign-in.html torngat/web/sign-in/sso.html torngat/web/sites.json'
 with_pages() { extension "$1" "$2" "$3" --formulas "$tmp/static" --pages "$tmp/pages.tar"; }
 extension pass 'no pages: built without them' 'without the pages of the web interface' --formulas "$tmp/static"
 ok 'extension, no pages: none in it' test -z "$(web_files)"
@@ -402,12 +402,13 @@ done <<'EOF'
 another file|touch more
 a list and headers of its own|touch sites.json
 a page more|touch application/sign-in.html
+a page of the other site|touch application/sso.html
 a file of another type|touch sign-in/assets/main-abcd_-12.html
 an asset without a hash|touch sign-in/assets/main.js
 a link|ln -s /etc/passwd sign-in/assets/more-abcd_-12.js
 a hidden file|touch application/.vite
 EOF
-for gone in sign-in/sign-in.html application/index.html licences/sign-in.md licences/application.md; do
+for gone in sign-in/sign-in.html sign-in/sso.html application/index.html licences/sign-in.md licences/application.md; do
   pages_with "rm $gone"
   with_pages fail "pages without $gone: refused" "has no $gone"
 done

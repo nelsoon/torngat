@@ -199,8 +199,8 @@ are and until when. People do not sign in with their identity provider there yet
    ss -Hltn 'sport = :443'
    ```
 
-5. Open the address in `SIGN_IN` in a browser: a page with the title "Sign in" and the buttons "Use the emergency
-   account" and "I have a code". Then make an
+5. Open the address in `SIGN_IN` in a browser: a page with the title "Sign in" and the buttons "Sign in with your company
+   account", "Use the emergency account" and "I have a code". Then make an
    [emergency account](organizations.md#its-emergency-account) for a first organization: its code, its passkey and its sign-in go
    through every part of this.
 

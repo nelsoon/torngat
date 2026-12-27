@@ -5,10 +5,11 @@ React Aria Components, Tailwind CSS, pnpm.
 
 Two sites, each with a build and a name of its own, so that the one where people sign in runs none of the other's code:
 
-| Site        | Source                           | Pages                                                                                                                   |
-| ----------- | -------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| sign-in     | `sign-in.html`, `src/sign-in/`   | `/`: the emergency account's sign-in, its first passkey by a code, one more passkey. `/#acme` fills in the organization |
-| application | `index.html`, `src/application/` | `/` asks for the organization, `/orgs/<org>` shows who is signed in and until when                                      |
+| Site        | Source                           | Pages                                                                                                                                        |
+| ----------- | -------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
+| sign-in     | `sign-in.html`, `src/sign-in/`   | `/`: the ways to sign in, the emergency account's sign-in, its first passkey by a code, one more passkey. `/#acme` fills in the organization |
+| sign-in     | `sso.html`, `src/sso/`           | `/sso/<org>/<provider>`: to an identity provider and back. It asks that provider, wherever it is, and uses no passkey                        |
+| application | `index.html`, `src/application/` | `/` asks for the organization, `/orgs/<org>` shows who is signed in and until when                                                           |
 
 `src/shared/` is of both: the request to the API, its failures, the parts of a page.
 
@@ -19,7 +20,7 @@ Node is the version in `.nvmrc`; corepack fetches the pnpm that `package.json` n
     cd web
     corepack pnpm install --frozen-lockfile
     corepack pnpm exec playwright install --only-shell chromium   # once
-    corepack pnpm run dev                                          # / and /sign-in.html, without an API
+    corepack pnpm run dev                                          # /, /sign-in.html and /sso.html, without an API
     ../scripts/web-check.sh                                        # every check
 
 The dev server is not under the Content-Security-Policy; the browser tests are.
@@ -36,21 +37,22 @@ The dev server is not under the Content-Security-Policy; the browser tests are.
   packages of the machine it runs on, so an entry for another platform's binary stays while the
   lock file has it, and its licence is read only on that platform (CI is Linux x86-64).
 - **Code** (`eslint.config.js`, errors, and no comment turns them off): no raw HTML, nothing in
-  browser storage, no inline script or style, no `eval`, no third-party origin. A file of `src/`
+  browser storage (but for `src/shared/journey.ts`, which keeps a sign-in under way in its tab), no inline script or style, no `eval`, no third-party origin. A file of `src/`
   imports only `src/` (no test file) and the packages under `dependencies`. The rules match names in
   the text of the code: a name put together at run time, `document.write` through a variable, and
   what a dependency does are not seen. Texts shown to the user are in `src/strings.ts`.
 - **Failures:** decided by the status and the reason of an answer, never by its text, which is not shown. A request is
   sent again by itself only when the answer has `Retry-After`, as then nothing was done, and never one with a passkey's
   answer in it, whose challenge can be spent by then. A browser may still repeat a `POST` that was cut. Each has 15 s.
-- **A device is asked for only after a press on a button,** and nothing is taken from the address but the organization's name.
+- **A device, the API and an identity provider are asked only after a press on a button.** From the address the pages take the
+  organization's name, and what a provider sends back, if the person was sent to it from this tab.
 - **The oldest browsers:** Chrome and Edge 116, Firefox 128, Safari 17.4, by the documentation of what is used:
   `AbortSignal.any` (MDN's compatibility data: 116, 124, 17.4) and Tailwind 4 (111, 128, 16.4). The build is for older ones than
   that. The tests run in Chromium alone; the oldest Safari is a lab check.
 - **Tests:** `*.test.ts` or `*.test.tsx` anywhere (Vitest), `e2e/*.spec.ts` (Playwright).
   The browser tests play the API (`e2e/played.ts`) and check every request against `api/openapi/customer.json`; a passkey is
   made and used with Chromium's made-up security key. `scripts/sign-in-check.sh` runs `real/` with the real
-  programs and a cluster of its own; CI does it too (workflow `sign-in`).
+  programs, a cluster and an identity provider of its own (`crates/oidc/examples/provider.rs`); CI does it too (workflow `sign-in`).
   `scripts/test-integrity.sh` reports a test or a case that is removed, renamed or skipped.
 - **What the pages are served with on a controller:** `sites.json`, read by `torngatd web` (`crates/torngatd/src/web/files.rs`):
   the pages of each of the two names, by path, and every header. The build has to give one folder for each name

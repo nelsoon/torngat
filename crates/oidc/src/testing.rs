@@ -46,14 +46,19 @@ impl Answer {
     }
 }
 
+/// What a test answers itself, by the path with its query and the body.
+type Own = Arc<dyn Fn(&Double, &str, &str) -> Option<Answer> + Send + Sync>;
+
 #[derive(Default)]
 struct State {
+    own: Option<Own>,
     keys: Vec<(String, EcdsaKeyPair)>,
     answers: HashMap<String, Answer>,
     requests: Vec<String>,
 }
 
 /// A provider that signs with ES256.
+#[derive(Clone)]
 pub struct Double {
     address: SocketAddr,
     ca: String,
@@ -93,14 +98,14 @@ impl Double {
             state: Arc::default(),
         };
         double.rotate("k1");
-        let state = double.state.clone();
+        let served = double.clone();
         tokio::spawn(async move {
             while let Ok((tcp, _)) = listener.accept().await {
-                let (tls, state) = (tls.clone(), state.clone());
+                let (tls, double) = (tls.clone(), served.clone());
                 tokio::spawn(async move {
                     // A client that goes away early is its own affair.
                     if let Ok(tls) = tls.accept(tcp).await {
-                        let _ = serve(tls, &state).await;
+                        let _ = serve(tls, &double).await;
                     }
                 });
             }
@@ -139,6 +144,14 @@ impl Double {
             Some(answer) => answers.insert(path.to_owned(), answer),
             None => answers.remove(path),
         };
+    }
+
+    /// Asks `own` first: what it gives is the answer.
+    pub fn answers_by(
+        &self,
+        own: impl Fn(&Self, &str, &str) -> Option<Answer> + Send + Sync + 'static,
+    ) {
+        self.state.lock().unwrap().own = Some(Arc::new(own));
     }
 
     /// The heads of the requests it got since the last call.
@@ -197,7 +210,7 @@ impl State {
 /// One request and its answer.
 async fn serve(
     tls: tokio_rustls::server::TlsStream<tokio::net::TcpStream>,
-    state: &Mutex<State>,
+    double: &Double,
 ) -> io::Result<()> {
     let mut stream = BufReader::new(tls);
     let mut head = String::new();
@@ -206,12 +219,21 @@ async fn serve(
             return Ok(());
         }
     }
-    let answer = {
-        let mut state = state.lock().unwrap();
-        let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
+    let length = head
+        .lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, length)| length.trim().parse().ok());
+    let mut body = vec![0; length.unwrap_or(0)];
+    stream.read_exact(&mut body).await?;
+    let path = head.split(' ').nth(1).unwrap_or_default().to_owned();
+    let own = {
+        let mut state = double.state.lock().unwrap();
         state.requests.push(head);
-        state.answer_to(&path)
+        state.own.clone()
     };
+    let own = own.and_then(|own| own(double, &path, &String::from_utf8_lossy(&body)));
+    let answer = own.unwrap_or_else(|| double.state.lock().unwrap().answer_to(&path));
     match answer {
         Answer::Raw(bytes) => stream.write_all(&bytes).await?,
         Answer::Stall(bytes) => {

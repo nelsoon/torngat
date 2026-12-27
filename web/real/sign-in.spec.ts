@@ -83,3 +83,25 @@ test('the emergency account: its first passkey by the code, a second one, in and
   await page.goto(`${consolePage}/orgs/acme`)
   await expect(heading(page)).toHaveText('You are not signed in to acme')
 })
+
+test('a person of the identity provider: in, out and in again', async ({ page }) => {
+  const signIn = async () => {
+    await page.goto('about:blank')
+    await page.goto(`${signInPage}/#acme`)
+    await press(page, 'Sign in with your company account')
+    await press(page, 'Go to idp.test')
+    await expect(page).toHaveURL(`${consolePage}/orgs/acme`)
+  }
+  await signIn()
+  await expect(page.getByText('ann, of corp')).toBeVisible()
+  expect(await page.evaluate(() => document.cookie)).toBe('')
+  await press(page, 'Sign out')
+  await expect(heading(page)).toHaveText('You are signed out of acme')
+
+  await signIn()
+  await page.goto(signInPage)
+  expect(await page.evaluate(() => sessionStorage.length + localStorage.length)).toBe(0)
+  // An answer that nobody asked for.
+  await page.goto(`${signInPage}/sso/acme/corp?code=code-1&state=x`)
+  await expect(trouble(page)).toHaveText(/not begun here/)
+})
