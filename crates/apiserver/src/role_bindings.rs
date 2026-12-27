@@ -398,7 +398,7 @@ impl Given {
 }
 
 /// `stored`, on `node`, as it is answered with `status` ([`Given::shown`]).
-fn shown_with(stored: &StoredBinding, node: &Node, status: RoleBindingStatus) -> RoleBinding {
+fn shown_with(stored: &StoredBinding, node: &Node, mut status: RoleBindingStatus) -> RoleBinding {
     let read = stored.binding.clone();
     let read = read.filter(|_| status.reason != Some(NotApplied::Unreadable));
     let mut metadata = RoleBindingMeta {
@@ -414,11 +414,15 @@ fn shown_with(stored: &StoredBinding, node: &Node, status: RoleBindingStatus) ->
         metadata.create_time = Some(b.create_time);
         metadata.created_by = Some(shown_author(b.created_by));
         metadata.origin = Some(b.origin);
+        if b.condition.is_some() && status.applies == Some(true) {
+            status.applies = None;
+        }
         RoleBindingSpec {
             role: b.role,
             role_owner: b.role_owner,
             role_uid: b.role_uid,
             principal: b.principal,
+            condition: b.condition.map(torngat_iam::Condition::shown),
         }
     });
     RoleBinding {

@@ -1164,7 +1164,23 @@ async fn every_validate_runs_on_the_other_requests() {
         let asked: PutConstraintsRequest = serde_json::from_value(body.clone()).unwrap();
         asked.spec.validate().err().map(|e| e.to_string())
     };
-    let cases: [(Method, &str, Value, Refusal); 20] = [
+    let cases: [(Method, &str, Value, Refusal); 22] = [
+        (
+            Method::POST,
+            "/v1/orgs/acme/constraints/custom?custom_limit_id=size",
+            json!({"kind": "instance", "on": ["create"], "expression": "(", "message": "No."}),
+            |body| {
+                let asked: CreateCustomLimitRequest = serde_json::from_value(body.clone()).unwrap();
+                let refused = asked.named(Name::new("size").unwrap()).validate();
+                refused.err().map(|e| e.to_string())
+            },
+        ),
+        (
+            Method::PATCH,
+            "/v1/orgs/acme/constraints/custom/size",
+            json!({"message": " "}),
+            refusal!(UpdateCustomLimitRequest),
+        ),
         (
             Method::POST,
             "/v1/orgs/acme/tagKeys",
