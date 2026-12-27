@@ -27,6 +27,10 @@ pub const MAX_FOLDERS_PER_ORGANIZATION: usize = 256;
 pub const WEB_SESSION_SECONDS: std::ops::RangeInclusive<u32> = 900..=86_400;
 /// `web_session_seconds` when none is given: 1 hour.
 pub const DEFAULT_WEB_SESSION_SECONDS: u32 = 3600;
+/// Bounds of `cli_session_seconds`: 15 minutes to 24 hours.
+pub const CLI_SESSION_SECONDS: std::ops::RangeInclusive<u32> = 900..=86_400;
+/// `cli_session_seconds` when none is given: 8 hours.
+pub const DEFAULT_CLI_SESSION_SECONDS: u32 = 8 * 3600;
 /// The platform's own organization: the operators' own projects. The platform makes it itself.
 pub const SYSTEM_ORGANIZATION: &str = "system";
 /// Names no organization can be created with.
@@ -55,6 +59,8 @@ pub enum TenancyError {
     ReservedName,
     #[error("web_session_seconds must be 900 (15 minutes) to 86400 (24 hours)")]
     WebSession,
+    #[error("cli_session_seconds must be 900 (15 minutes) to 86400 (24 hours)")]
+    CliSession,
 }
 
 /// Whether an organization can be created with this name.
@@ -100,6 +106,11 @@ pub struct OrganizationSpec {
     /// issue of the provider's token. A change is for the sessions made after it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_session_seconds: Option<u32>,
+    /// How long a session of the command line, or of any other program that a person signs in with, can
+    /// be renewed from its sign-in, in seconds: 900 (15 minutes) to 86400 (24 hours), 28800 (8 hours)
+    /// when there is none. Then they sign in again. A change is for the sign-ins after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cli_session_seconds: Option<u32>,
 }
 
 impl OrganizationSpec {
@@ -108,7 +119,16 @@ impl OrganizationSpec {
         if !WEB_SESSION_SECONDS.contains(&self.web_session()) {
             return Err(TenancyError::WebSession);
         }
+        if !CLI_SESSION_SECONDS.contains(&self.cli_session()) {
+            return Err(TenancyError::CliSession);
+        }
         Ok(())
+    }
+
+    /// The seconds from its sign-in that a session of the command line can be renewed for.
+    pub fn cli_session(&self) -> u32 {
+        self.cli_session_seconds
+            .unwrap_or(DEFAULT_CLI_SESSION_SECONDS)
     }
 
     /// The seconds that a session of the web interface lasts.
@@ -324,6 +344,7 @@ mod tests {
                 display_name: display_name.clone(),
                 description: description.clone(),
                 web_session_seconds: None,
+                cli_session_seconds: None,
             }
             .validate();
             let folder = FolderSpec {
@@ -383,6 +404,27 @@ mod tests {
             assert_eq!(spec.validate().is_ok(), ok, "{seconds}");
             let written = serde_json::to_value(&spec).unwrap();
             assert_eq!(written["web_session_seconds"], json!(seconds));
+        }
+    }
+
+    /// The same of a program's, which is eight hours where none is set. Neither says anything of the other.
+    #[test]
+    fn a_program_s_session_is_renewed_for_fifteen_minutes_to_a_day() {
+        let of = |v| serde_json::from_value::<OrganizationSpec>(v).unwrap();
+        let none = of(json!({"web_session_seconds": 900}));
+        assert_eq!((none.cli_session(), none.validate()), (28_800, Ok(())));
+        let written = serde_json::to_value(&none).unwrap();
+        assert!(written.get("cli_session_seconds").is_none());
+        for (seconds, valid) in [
+            (0, Err(TenancyError::CliSession)),
+            (899, Err(TenancyError::CliSession)),
+            (900, Ok(())),
+            (86_400, Ok(())),
+            (86_401, Err(TenancyError::CliSession)),
+        ] {
+            let spec = of(json!({"cli_session_seconds": seconds}));
+            assert_eq!((spec.cli_session(), spec.web_session()), (seconds, 3600));
+            assert_eq!(spec.validate(), valid, "{seconds}");
         }
     }
 

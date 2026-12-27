@@ -6,9 +6,8 @@ use torngat_api::iam::AccountOwner;
 use torngat_api::identity::Groups;
 use torngat_api::outside::AccountReference;
 use torngat_iam::{
-    Account, ActingFor, EMERGENCY_SESSION_LIFE, MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN,
-    NewSessionError, Owner, Person, PersonOwner, SERVICE_SESSION_LIFE, ServiceVisit, SessionCount,
-    SessionDamage, SignIn, StoredSession, Subject,
+    EMERGENCY_SESSION_LIFE, MAX_SESSION_LIFE, MAX_SESSION_RECORD_LEN, NewSessionError, NotRenewed,
+    Owner, Person, PersonOwner, SessionCount, SessionDamage, SignIn, StoredSession, Subject,
 };
 use torngat_pki::admin::AdminFingerprint;
 use torngat_pki::{Holder, SessionId, SessionToken};
@@ -98,8 +97,23 @@ fn make_as(person: &Person, client: &str, lasts: Option<Duration>, now: OffsetDa
         token_iat: at(0),
         provider_generation: 3,
         lasts,
+        renewable: false,
     };
     StoredSession::make(&from, Name::new(client).unwrap(), now)
+}
+
+const EIGHT_HOURS: i64 = 8 * 3600;
+
+/// The token of `person` that their provider issued at `iat`, for a session of a program that lasts eight
+/// hours.
+fn renewable(person: &Person, iat: i64) -> SignIn<'_> {
+    SignIn {
+        person,
+        token_iat: at(iat),
+        provider_generation: 3,
+        lasts: Some(Duration::seconds(EIGHT_HOURS)),
+        renewable: true,
+    }
 }
 
 /// At-rest formats: vectors are only ever added.
@@ -197,6 +211,193 @@ fn a_web_session_never_passes_a_day_from_its_token() {
     }
     let late = make(day, at(3600)).unwrap_err();
     assert!(matches!(late, NewSessionError::Ended));
+}
+
+/// The program's session of `ann`, which is renewed, as stored: a format, so what it has here never
+/// changes.
+fn stored_renewable() -> String {
+    with("23T11:00:00Z", "23T18:00:05Z").replace(
+        r#""acting_for":null"#,
+        r#""acting_for":null,"vouched_until":"2026-12-23T11:00:00Z""#,
+    )
+}
+
+/// A program's session has two ends: the token's, after which it lets nobody in, and its own.
+#[test]
+fn the_renewable_session_record_known_answer() {
+    let known = stored_renewable();
+    let read = decode(&known).unwrap();
+    assert_eq!(read.encode().unwrap().unwrap(), known.as_bytes());
+
+    let mut person = ann(Groups::Stated(vec!["dev".into()]));
+    let make = |person: &Person, now| {
+        let cli = Name::new("cli").unwrap();
+        StoredSession::make(&renewable(person, 0), cli, now)
+    };
+    let (token, made) = make(&person, at(5)).unwrap();
+    let value = String::from_utf8(made.encode().unwrap().unwrap()).unwrap();
+    assert_eq!(value.replace(&token.secret_sha256(), SECRET_SHA256), known);
+
+    assert_eq!(
+        (read.until(), read.person().unwrap().until),
+        (at(3600), at(3600))
+    );
+    let whole = at(EIGHT_HOURS + 5);
+    assert_eq!(
+        (read.expire_time(), read.renewable_until()),
+        (whole, Some(whole))
+    );
+    let a_moment = Duration::NANOSECOND;
+    assert!(!read.ended(at(3600) - a_moment) && read.ended(at(3600)));
+    assert!(!read.is_over(whole - a_moment) && read.is_over(whole));
+    // One that nobody renews has one end.
+    let own = decode(STORED).unwrap();
+    assert_eq!((own.until(), own.renewable_until()), (at(3600), None));
+    assert!(own.ended(at(3600)) && own.is_over(at(3600)));
+
+    // A token that lasts longer than the session does not make it longer.
+    person.until = at(20 * 3600);
+    let (_, made) = make(&person, at(5)).unwrap();
+    assert_eq!((made.until(), made.expire_time()), (whole, whole));
+    let late = make(&ann(Groups::NotStated), at(3600)).unwrap_err();
+    assert!(matches!(late, NewSessionError::Ended));
+}
+
+/// A renewal moves how long the provider vouches, and takes the groups of the new token. The session's
+/// end, its secret and all else stay, however often it is renewed.
+#[test]
+fn a_renewal_moves_no_session_s_end() {
+    let session = decode(&stored_renewable()).unwrap();
+    let mut person = ann(Groups::Stated(vec!["ops".into()]));
+    person.until = at(3500 + 3600);
+    // Also once the first token ended.
+    for now in [3500, 5000] {
+        let renewed = session.renewed(&id(), &renewable(&person, 3500), at(now));
+        let value = renewed.unwrap().encode().unwrap().unwrap();
+        let known = stored_renewable()
+            .replace("23T10:00:00Z", "23T10:58:20Z")
+            .replace("23T11:00:00Z", "23T11:58:20Z")
+            .replace("dev", "ops");
+        assert_eq!(String::from_utf8(value).unwrap(), known, "{now}");
+    }
+    let mut last = session;
+    for hour in 1..8 {
+        let iat = hour * 3600 - 60;
+        person.until = at(iat + 7200);
+        last = last
+            .renewed(&id(), &renewable(&person, iat), at(iat))
+            .unwrap();
+        assert_eq!(last.expire_time(), at(EIGHT_HOURS + 5), "{hour}");
+        assert_eq!(
+            last.until(),
+            at((iat + 7200).min(EIGHT_HOURS + 5)),
+            "{hour}"
+        );
+        assert_eq!(last.create_time(), at(5));
+    }
+    let over = last.renewed(&id(), &renewable(&person, EIGHT_HOURS), at(EIGHT_HOURS + 5));
+    assert_eq!(over, Err(NotRenewed::Ended));
+}
+
+/// What renews a session is a token of the same person, under the same settings of the provider, that has
+/// not ended and is not older than the last: the groups of before do not come back. The same one again
+/// is the same renewal.
+#[test]
+fn a_session_is_renewed_by_its_own_person_alone() {
+    let session = decode(&stored_renewable()).unwrap();
+    let person = ann(Groups::NotStated);
+    let of = |person: &Person, iat, generation, now| {
+        let from = SignIn {
+            provider_generation: generation,
+            ..renewable(person, iat)
+        };
+        session.renewed(&id(), &from, at(now))
+    };
+    assert!(of(&person, 0, 3, 10).is_ok());
+    let another = |change: fn(&mut Person)| {
+        let mut person = person.clone();
+        change(&mut person);
+        of(&person, 0, 3, 10)
+    };
+    let bob = another(|p| p.subject = Subject::new("bob").unwrap());
+    assert_eq!(bob, Err(NotRenewed::AnotherPerson));
+    let elsewhere = another(|p| p.provider_uid = Uuid::from_u128(8));
+    assert_eq!(elsewhere, Err(NotRenewed::AnotherPerson));
+    assert_eq!(of(&person, 0, 4, 10), Err(NotRenewed::Ended));
+    assert_eq!(of(&person, -1, 3, 10), Err(NotRenewed::OlderToken));
+    assert_eq!(of(&person, 0, 3, 3600), Err(NotRenewed::TokenEnded));
+
+    let web = decode(STORED).unwrap();
+    let visit = visit_at(2, "acme", VISIT).unwrap();
+    let (acme, cli) = (Name::new("acme").unwrap(), Name::new("cli").unwrap());
+    let [uid, account] = [1, 7].map(Uuid::from_u128);
+    let emergency =
+        StoredSession::make_emergency(&acme, uid, account, "0011223344556677", cli, at(5));
+    let (token, emergency) = emergency.unwrap();
+    for (other, id) in [(web, &id()), (visit, &id()), (emergency, token.id())] {
+        let refused = other.renewed(id, &renewable(&person, 0), at(10));
+        assert_eq!(refused, Err(NotRenewed::NotOne));
+    }
+}
+
+/// A visit ends no later than the provider vouches at the moment it is made: a renewal at home does not
+/// move that, and the next visit has the new end. It is renewed by nothing.
+#[test]
+fn a_visit_ends_when_its_home_would_have_unrenewed() {
+    let home = decode(&stored_renewable()).unwrap();
+    let make =
+        |home: &StoredSession, lasts, now| home.visit(&id(), Uuid::from_u128(2), lasts, at(now));
+    let (token, visit) = make(&home, None, 10).unwrap();
+    let value = String::from_utf8(visit.encode().unwrap().unwrap()).unwrap();
+    assert_eq!(value.replace(&token.secret_sha256(), SECRET_SHA256), VISIT);
+    let ended = make(&home, None, 3600).unwrap_err();
+    assert!(matches!(ended, NewSessionError::Ended));
+
+    let mut person = ann(Groups::NotStated);
+    person.until = at(7000);
+    let renewed = home.renewed(&id(), &renewable(&person, 3400), at(3400));
+    let renewed = renewed.unwrap();
+    let (_, next) = make(&renewed, None, 3700).unwrap();
+    assert_eq!(
+        (next.expire_time(), next.renewable_until()),
+        (at(7000), None)
+    );
+    let (_, short) = make(&renewed, Some(Duration::seconds(900)), 3700).unwrap();
+    assert_eq!(short.expire_time(), at(4600));
+}
+
+/// Bounds of what a store may say of a session that is renewed: a day in all, and what one token can
+/// vouch for.
+#[test]
+fn a_renewable_session_with_impossible_times_is_refused() {
+    use SessionDamage::{BadTimes, Unreadable};
+    let known = stored_renewable();
+    let with = |from: &str, to: &str| {
+        assert!(known.contains(from), "{from}");
+        decode(&known.replace(from, to))
+    };
+    let vouched = r#""vouched_until":"2026-12-23T11:00:00Z""#;
+    let until = |time: &str| with(vouched, &format!(r#""vouched_until":"2026-12-{time}Z""#));
+    assert!(until("23T18:00:05").is_ok());
+    assert_eq!(until("23T18:00:06"), Err(BadTimes), "after its end");
+    assert_eq!(until("23T10:00:05"), Err(BadTimes), "as it begins");
+    assert_eq!(until("23T09:00:00"), Err(BadTimes));
+    assert!(with("23T18:00:05Z", "24T10:00:05Z").is_ok());
+    assert_eq!(with("23T18:00:05Z", "24T10:00:06Z"), Err(BadTimes));
+    // The last renewal's token: no older than a day before the end it gives, and issued before that.
+    let issued = r#""token_iat":"2026-12-23T10:00:00Z""#;
+    let iat = |time: &str| with(issued, &format!(r#""token_iat":"2026-12-{time}Z""#));
+    assert!(iat("22T11:00:00").is_ok() && iat("23T10:59:59").is_ok());
+    assert_eq!(iat("22T10:59:59"), Err(BadTimes));
+    assert_eq!(iat("23T11:00:00"), Err(BadTimes));
+    let null = with(vouched, r#""vouched_until":null"#);
+    assert_eq!(null, Err(Unreadable));
+    let visit = known.replace(
+        vouched,
+        &format!(r#"{vouched},"home_session":"{}""#, "05".repeat(16)),
+    );
+    let visit = visit.replacen(ACME, OTHER, 1);
+    assert_eq!(visit_at(2, "acme", &visit), Err(BadTimes));
 }
 
 #[test]

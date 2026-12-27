@@ -84,8 +84,9 @@ pub fn visit_count_path<'a>(at: &'a Name, home: &'a Name) -> (&'static str, [&'a
     )
 }
 
-/// A session that was made or read here, so one that holds together. Nothing changes one: its
-/// end is set when it is made.
+/// A session that was made or read here, so one that holds together. Its end is set when it is made and
+/// nothing moves it. One of a program lets its holder in only while the provider's last token vouches for
+/// them too ([`Self::until`]), which a renewal alone moves ([`Self::renewed`]).
 #[derive(Clone, PartialEq, Eq)]
 pub struct StoredSession(Record);
 
@@ -113,6 +114,15 @@ struct Record {
     bound_key: Value,
     ceiling: Value,
     acting_for: Value,
+    /// Of a session that is renewed alone, and always there: the end of the provider's last token, never
+    /// after `expire_time`. Its holder is let in before it only.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        serialize_with = "time::serde::rfc3339::option::serialize",
+        deserialize_with = "present_time"
+    )]
+    vouched_until: Option<OffsetDateTime>,
     /// Of a visit alone, and always there: the id of the session at home that it was made of. Its
     /// holder is the visit's own.
     #[serde(
@@ -130,6 +140,17 @@ where
     T: Deserialize<'de>,
 {
     T::deserialize(d).map(Some)
+}
+
+/// [`present`], of a time.
+fn present_time<'de, D: Deserializer<'de>>(d: D) -> Result<Option<OffsetDateTime>, D::Error> {
+    time::serde::rfc3339::deserialize(d).map(Some)
+}
+
+impl Record {
+    fn owner(&self) -> Owner {
+        self.owner_uid.map_or(Owner::Platform, Owner::Organization)
+    }
 }
 
 /// Whose session it is. Another kind of caller is another `kind`.
@@ -200,7 +221,7 @@ struct SessionUser {
     provider: Name,
     provider_uid: Uuid,
     provider_generation: u64,
-    /// When the provider issued the token it was made from.
+    /// When the provider issued the token it was made from, or last renewed with.
     #[serde(with = "time::serde::rfc3339")]
     token_iat: OffsetDateTime,
     subject: String,
@@ -262,6 +283,23 @@ pub enum NewSessionError {
     Token(#[from] PkiError),
 }
 
+/// Why a session was not renewed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum NotRenewed {
+    #[error("this kind of session is not renewed")]
+    NotOne,
+    #[error("the token is of somebody else")]
+    AnotherPerson,
+    #[error("the session is over, or the provider has other settings than at the sign-in")]
+    Ended,
+    #[error("the token has ended")]
+    TokenEnded,
+    #[error("the token is older than the one that the session has")]
+    OlderToken,
+    #[error("the renewed session cannot be stored: {0}")]
+    Damage(#[from] SessionDamage),
+}
+
 /// What a session is made from: a person, and what was checked when their provider's token was.
 #[derive(Debug, Clone, Copy)]
 pub struct SignIn<'a> {
@@ -273,13 +311,17 @@ pub struct SignIn<'a> {
     /// How long the session lasts, where that is the platform's to say. `None`: as long as what they
     /// signed in with.
     pub lasts: Option<Duration>,
+    /// Whether it lets them in only while what they signed in with lasts, and is then renewed with a new
+    /// token ([`StoredSession::renewed`]).
+    pub renewable: bool,
 }
 
 impl StoredSession {
     /// A new session of a person whose provider vouched for them, and its token. It ends when what they
     /// signed in with does ([`Person::until`]), or after [`SignIn::lasts`] and at most
     /// [`MAX_SESSION_LIFE`] from the token's issue; nothing moves that end. None is made for who
-    /// signed in with what has ended.
+    /// signed in with what has ended. One that is [`SignIn::renewable`] ends after `lasts` too, and
+    /// lets nobody in after the token's end until it is renewed.
     pub fn make(
         from: &SignIn<'_>,
         client: Name,
@@ -313,7 +355,45 @@ impl StoredSession {
             groups: person.groups.clone(),
             groups_are_names: person.groups_are_names,
         });
-        Self::new(token, at, principal, (now, expire_time), client)
+        let vouched_until = from.renewable.then(|| person.until.min(expire_time));
+        let times = (now, expire_time, vouched_until);
+        Self::new(token, at, principal, times, client)
+    }
+
+    /// This session, whose id is `id`, once the provider vouched for its person again with the token that
+    /// `from` is of: they are let in until that token's end, by the groups it states. Its secret and
+    /// its end stay. Whoever asks must have proved the secret.
+    pub fn renewed(
+        &self,
+        id: &SessionId,
+        from: &SignIn<'_>,
+        now: OffsetDateTime,
+    ) -> Result<Self, NotRenewed> {
+        let mut record = self.0.clone();
+        let (SessionPrincipal::User(user), Some(_)) = (&mut record.principal, record.vouched_until)
+        else {
+            return Err(NotRenewed::NotOne);
+        };
+        let person = from.person;
+        if user.provider_uid != person.provider_uid || user.subject != person.subject.as_str() {
+            return Err(NotRenewed::AnotherPerson);
+        }
+        if self.is_over(now) || user.provider_generation != from.provider_generation {
+            return Err(NotRenewed::Ended);
+        }
+        if now >= person.until {
+            return Err(NotRenewed::TokenEnded);
+        }
+        // Not the groups of before. The same token again is the same renewal, whose answer was lost.
+        if from.token_iat < user.token_iat {
+            return Err(NotRenewed::OlderToken);
+        }
+        user.token_iat = from.token_iat;
+        user.groups = person.groups.clone();
+        user.groups_are_names = person.groups_are_names;
+        record.vouched_until = Some(person.until.min(record.expire_time));
+        let owner = record.owner();
+        Ok(Self::checked(record, owner, id)?)
     }
 
     /// A new session of the emergency account `account` of the organization `org`, whose uid is `uid`,
@@ -334,13 +414,14 @@ impl StoredSession {
             code: code.to_owned(),
             id: token.id().id().to_owned(),
         });
-        let times = (now, now.saturating_add(EMERGENCY_SESSION_LIFE));
+        let times = (now, now.saturating_add(EMERGENCY_SESSION_LIFE), None);
         Self::new(token, Owner::Organization(uid), principal, times, client)
     }
 
     /// A visit: a session of this one's person at another organization, whose uid is `at`, and its token.
-    /// `id` is this session's own. It never outlasts this one, nor `lasts`. A visit makes none, nor
-    /// does the emergency account's session or an operator's.
+    /// `id` is this session's own. It never outlasts this one as it is now ([`Self::until`]), nor `lasts`:
+    /// a renewal of this one does not move its end, and its groups are those of now. A visit makes none,
+    /// nor does the emergency account's session or an operator's.
     pub fn visit(
         &self,
         id: &SessionId,
@@ -358,8 +439,8 @@ impl StoredSession {
         if self.ended(now) {
             return Err(NewSessionError::Ended);
         }
-        let end = lasts.map_or(home.expire_time, |lasts| {
-            now.saturating_add(lasts).min(home.expire_time)
+        let end = lasts.map_or(self.until(), |lasts| {
+            now.saturating_add(lasts).min(self.until())
         });
         let token = SessionToken::generate(id.holder().clone())?;
         let record = Record {
@@ -367,6 +448,7 @@ impl StoredSession {
             owner_uid: Some(at),
             create_time: now,
             expire_time: end,
+            vouched_until: None,
             home_session: Some(id.id().to_owned()),
             ..home.clone()
         };
@@ -427,7 +509,11 @@ impl StoredSession {
         token: SessionToken,
         at: Owner,
         principal: SessionPrincipal,
-        (create_time, expire_time): (OffsetDateTime, OffsetDateTime),
+        (create_time, expire_time, vouched_until): (
+            OffsetDateTime,
+            OffsetDateTime,
+            Option<OffsetDateTime>,
+        ),
         client: Name,
     ) -> Result<(SessionToken, Self), NewSessionError> {
         let record = Record {
@@ -444,6 +530,7 @@ impl StoredSession {
             bound_key: Value::Null,
             ceiling: "none".into(),
             acting_for: Value::Null,
+            vouched_until,
             home_session: None,
         };
         let session = Self::checked(record, at, token.id())?;
@@ -502,11 +589,7 @@ impl StoredSession {
                 return Err(SessionDamage::NotEnforced(field));
             }
         }
-        if record
-            .owner_uid
-            .map_or(Owner::Platform, Owner::Organization)
-            != owner
-        {
+        if record.owner() != owner {
             return Err(SessionDamage::AnotherOwner);
         }
         let (home, holder) = match &record.principal {
@@ -567,13 +650,21 @@ impl StoredSession {
             return Err(SessionDamage::AnotherHolder);
         }
         let (create, expire) = (record.create_time, record.expire_time);
-        let outlasts = match &record.principal {
-            SessionPrincipal::User(user) => {
+        let outlasts = match (&record.principal, record.vouched_until) {
+            (SessionPrincipal::User(user), None) => {
                 user.token_iat > create.saturating_add(TOKEN_LEEWAY)
                     || expire > user.token_iat.saturating_add(MAX_SESSION_LIFE)
             }
-            SessionPrincipal::Emergency(_) => {
-                expire > create.saturating_add(EMERGENCY_SESSION_LIFE)
+            // Renewed: its token can be newer than the sign-in, and the end counts from the sign-in.
+            (SessionPrincipal::User(user), Some(vouched)) => {
+                record.home_session.is_some()
+                    || expire > create.saturating_add(MAX_SESSION_LIFE)
+                    || !(create < vouched && vouched <= expire)
+                    || !(user.token_iat < vouched
+                        && vouched <= user.token_iat.saturating_add(MAX_SESSION_LIFE))
+            }
+            (SessionPrincipal::Emergency(_), vouched) => {
+                vouched.is_some() || expire > create.saturating_add(EMERGENCY_SESSION_LIFE)
             }
             SessionPrincipal::ServiceAccount(_) => {
                 expire > create.saturating_add(SERVICE_SESSION_LIFE)
@@ -605,13 +696,29 @@ impl StoredSession {
         &self.0.secret_sha256
     }
 
-    /// Whether it is over at `now`, with no leeway.
+    /// Until when it lets its holder in, unless it is renewed: its end, or that of the provider's token.
+    pub fn until(&self) -> OffsetDateTime {
+        self.0.vouched_until.unwrap_or(self.0.expire_time)
+    }
+
+    /// Whether it lets nobody in at `now`, with no leeway. One that is renewed may again:
+    /// [`Self::is_over`].
     pub fn ended(&self, now: OffsetDateTime) -> bool {
+        now >= self.until()
+    }
+
+    /// Whether it lets nobody in from `now` on, whatever happens: it can be removed.
+    pub fn is_over(&self, now: OffsetDateTime) -> bool {
         now >= self.0.expire_time
     }
 
-    /// The person it makes a caller, who ends with it. `None` for a service ([`Self::service`]); and for a
-    /// subject that is none, which [`Self::checked`] lets no session have.
+    /// Until when it can be renewed: its end. `None`: it is not.
+    pub fn renewable_until(&self) -> Option<OffsetDateTime> {
+        self.0.vouched_until.map(|_| self.0.expire_time)
+    }
+
+    /// The caller it makes, for as long as it lets them in ([`Self::until`]). `None`: its subject is
+    /// none, which [`Self::checked`] lets no session have.
     pub fn person(&self) -> Option<Person> {
         let user = match &self.0.principal {
             SessionPrincipal::User(user) => user,
@@ -645,7 +752,7 @@ impl StoredSession {
             subject: Subject::new(&user.subject).ok()?,
             groups: user.groups.clone(),
             groups_are_names: user.groups_are_names,
-            until: self.0.expire_time,
+            until: self.until(),
             emergency: false,
         })
     }
@@ -670,7 +777,7 @@ impl StoredSession {
         }
     }
 
-    /// When they signed in: a person, when their token was issued.
+    /// When they signed in: a person, when their last token was issued.
     pub fn token_iat(&self) -> OffsetDateTime {
         match &self.0.principal {
             SessionPrincipal::User(user) => user.token_iat,

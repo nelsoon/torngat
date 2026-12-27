@@ -61,7 +61,7 @@ enum End {
 
 impl SignedIn {
     /// With `partner`, its project `web` and the network `n1` in it, and the agreement of the two.
-    async fn agreed() -> Self {
+    pub(super) async fn agreed() -> Self {
         let s = Self::new().await;
         testing::write_project(&s.e.store, "partner", "web").await;
         let new = format!("{SITES}?network_id=n1");

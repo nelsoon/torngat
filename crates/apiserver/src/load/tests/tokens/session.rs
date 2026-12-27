@@ -42,7 +42,7 @@ async fn a_provider_token_is_a_credential_on_the_exchange_alone() {
         let named = named.replace("{project}", "web").replace("{part}", "1");
         let uri = named.replace(['{', '}'], "");
         let method = format!("{:?}", route.verb).to_uppercase();
-        let asked = json!({"grant": "provider_token", "client": "cli"});
+        let asked = json!({"grant": "provider_token", "client": "cli", "secret": SECRET});
         if !uri.starts_with("/v1/orgs/") {
             let sent = request(&method, &uri, &session, asked.clone());
             let (status, _, v) = s.send(sent).await;
@@ -472,7 +472,15 @@ async fn a_session_is_shown_to_its_holder_alone() {
     assert_eq!(v["id"], token.id().id());
     let mut fields: Vec<_> = v.as_object().unwrap().keys().collect();
     fields.sort();
-    let want = ["client", "create_time", "expire_time", "expires_in", "id"];
+    let want = [
+        "client",
+        "create_time",
+        "expire_time",
+        "expires_in",
+        "id",
+        "renewable_for",
+        "renewable_until",
+    ];
     assert_eq!(fields, want);
     for method in ["GET", "DELETE"] {
         let mut by_key = request(method, CURRENT, "", json!(null));

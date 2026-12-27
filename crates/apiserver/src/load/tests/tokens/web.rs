@@ -143,6 +143,7 @@ impl SignedIn {
             token_iat: made,
             provider_generation: 1,
             lasts: Some(minutes(15).try_into().unwrap()),
+            renewable: false,
         };
         let web = Name::new("web").unwrap();
         let (token, session) = StoredSession::make(&sign_in, web, made).unwrap();

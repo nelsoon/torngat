@@ -784,8 +784,12 @@ fn a_person_and_a_service_account_are_served_by_the_customers_program() {
     let ca = std::fs::read(n.a.join("identity/ca.pem")).unwrap();
     let ask = |listener: (&String, &'static str), who: (Option<&str>, &str), what: (&str, &str)| {
         let ((addr, name), (key, bearer), (method, uri)) = (listener, who, what);
+        // The secret of the sign-in whose `nonce` the token has.
         let body = match method {
-            "POST" => r#"{"grant": "provider_token", "client": "cli"}"#,
+            "POST" => concat!(
+                r#"{"grant": "provider_token", "client": "cli", "#,
+                r#""secret": "c2lnbi1pbi1zZWNyZXQtb2YtdGhlLXRlc3RzLTAwMDA"}"#
+            ),
             _ => "",
         };
         let bearer = match bearer {
@@ -807,7 +811,7 @@ fn a_person_and_a_service_account_are_served_by_the_customers_program() {
     let now = time::OffsetDateTime::now_utc().unix_timestamp();
     let signed = idp.token(&json!({
         "iss": torngat_oidc::testing::ISSUER, "aud": "torngat", "sub": "ann", "iat": now,
-        "exp": now + 600,
+        "exp": now + 600, "nonce": "torngatc1.dSyXDVhV18p5iWfENsclhwYrwbkve1U3P76CMn-khSU",
     }));
     // The provider's keys are fetched for the first token: the exchange asks to come again.
     let end = Instant::now() + Duration::from_secs(30);

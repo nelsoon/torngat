@@ -214,6 +214,7 @@ mod tests {
                 display_name: "Acme Inc.".into(),
                 description: "since 1949".into(),
                 web_session_seconds: None,
+                cli_session_seconds: None,
             },
             labels: BTreeMap::from([("tier".into(), "gold".into())]),
         };

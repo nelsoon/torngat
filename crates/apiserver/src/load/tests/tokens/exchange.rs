@@ -91,6 +91,7 @@ impl SignedIn {
             token_iat: from,
             provider_generation: 1,
             lasts: None,
+            renewable: false,
         };
         let client = Name::new("cli").unwrap();
         let (token, session) = StoredSession::make(&sign_in, client, from).unwrap();
@@ -115,7 +116,8 @@ fn fields(v: &Value) -> Vec<String> {
 }
 
 /// N2, N4: a person whom a provider vouches for gets a session with no role at all: its secret is told
-/// once, the hash alone is stored, and it ends when the token does.
+/// once, the hash alone is stored, and it lets them in until the token ends, and can be renewed for eight
+/// hours.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_provider_token_is_exchanged_for_a_session() {
     let s = SignedIn::new().await;
@@ -132,6 +134,8 @@ async fn a_provider_token_is_exchanged_for_a_session() {
         "session.expire_time",
         "session.expires_in",
         "session.id",
+        "session.renewable_for",
+        "session.renewable_until",
         "token",
         "who",
         "who.groups",
@@ -163,11 +167,16 @@ async fn a_provider_token_is_exchanged_for_a_session() {
     let secret = text.rsplit('.').next().unwrap();
     let value = std::str::from_utf8(&stored.value).unwrap();
     assert!(!value.contains(secret) && !value.contains(&ann));
+    assert!(!value.contains(SECRET) && !value.contains(NONCE));
     // Ten minutes from the token's own beginning.
     let left = v["session"]["expires_in"].as_u64().unwrap();
     assert!((590..=600).contains(&left), "{left}");
-    let lasts = session.expire_time() - session.token_iat();
+    let lasts = session.until() - session.token_iat();
     assert_eq!(lasts, time::Duration::seconds(600));
+    let whole = session.expire_time() - session.create_time();
+    assert_eq!(whole, time::Duration::hours(8));
+    let left = v["session"]["renewable_for"].as_u64().unwrap();
+    assert!((28_790..=28_800).contains(&left), "{left}");
     assert_eq!(session.provider_generation(), 1);
     assert_eq!(s.exact().await, 1);
     // The token says that it is good for days: the provider's record, that it is for an hour.
@@ -760,6 +769,11 @@ async fn a_session_is_of_the_organization_at_its_commit() {
     let another = Uuid::now_v7();
     let meanwhile = async {
         held.until_entered(1).await;
+        // Its own record too, which says how long a session lasts.
+        let key = crate::tenancy::record_key(&org()).unwrap();
+        let mut record: Value = serde_json::from_slice(&s.e.raw(key.as_str()).await.value).unwrap();
+        record["metadata"]["uid"] = json!(another);
+        s.e.put(key.as_str(), record).await;
         let state = StateKey {
             uid: another,
             state: Life::Active,
@@ -1181,8 +1195,9 @@ async fn a_session_secret_never_reaches_the_log_or_an_error() {
 
 /// N7: whoever writes or removes a session writes the organization's count with it. Read from the source:
 /// the file that makes a session's key, or the prefix of an organization's sessions, is the exchange
-/// alone, and each of its transactions has a count. What a deleted organization left goes all at once,
-/// its count too (`tenancy/delete.rs`), on the condition that it is gone.
+/// alone, and each of its transactions that adds or removes one has a count: the other, a renewal's, writes
+/// over the session that it read. What a deleted organization left goes all at once, its count too
+/// (`tenancy/delete.rs`), on the condition that it is gone.
 ///
 /// The one exception is the session of an organization's emergency account (`auth/emergency.rs`,
 /// `emergency_session_path`). It is at one key, whose path is of the organization alone, so there is never
@@ -1257,8 +1272,16 @@ fn every_writer_of_a_session_writes_the_count() {
     assert!(!visitor.contains("Transaction") && !visitor.contains(".transact("));
     let source = include_str!("../../../auth/exchange.rs");
     let count = |what| source.matches(what).count();
-    assert_eq!((count("Transaction::new("), count(".transact(")), (1, 1));
-    let commit = source.split("async fn commit(").nth(1).unwrap();
-    let commit = commit.split("async fn ").next().unwrap();
+    assert_eq!((count("Transaction::new("), count(".transact(")), (2, 2));
+    let body = |name: &str| {
+        let after = source.split(&format!("async fn {name}(")).nth(1).unwrap();
+        after.split("async fn ").next().unwrap()
+    };
+    let commit = body("commit");
     assert!(commit.contains("Transaction::new(") && commit.contains("key: count_key,"));
+    // A renewal's one write is over the session that it read, and there are as many as before.
+    let replace = body("replace");
+    assert!(replace.contains("Transaction::new(conditions, vec![Operation::Put { key, value }])"));
+    assert_eq!(replace.matches("Operation::").count(), 1);
+    assert_eq!((count(".replace(&found, key"), count(".replace(")), (1, 1));
 }

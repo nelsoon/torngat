@@ -218,6 +218,7 @@ impl Sent {
                 issued: stored.token_iat(),
                 generation: stored.provider_generation(),
                 by: SignedInBy::asked(self.cookie),
+                of_secret: None,
             }),
             session: Some(Arc::new(Open {
                 id: token.id().clone(),
@@ -326,8 +327,9 @@ impl Current {
         })
     }
 
-    /// Removes it, with the organization's count. One that is gone already is ended too, and so is each
-    /// one of an organization that is: what is left of those goes with it, and no count is written.
+    /// Removes it, with the organization's count, also when it was renewed since it was checked. One that is
+    /// gone already is ended too, and so is each one of an organization that is: what is left of those
+    /// goes with it, and no count is written.
     async fn end(&self) -> Result<(), ApiError> {
         if self.open.stored.answered_code().is_some() {
             return emergency::end(&self.state, &self.record).await;
@@ -347,7 +349,9 @@ impl Current {
             let (found, _) = stored
                 .read(vec![self.record.key.clone()], Vec::new())
                 .await?;
-            if !found.has(&self.record) || !found.is_of(&self.org, self.org_uid) {
+            // Its key has its id, so what is there is it.
+            let is_there = found.at(&self.record.key).is_some();
+            if !is_there || !found.is_of(&self.org, self.org_uid) {
                 return Ok(());
             }
             match found.sessions().and_then(|n| n.checked_sub(1)) {
