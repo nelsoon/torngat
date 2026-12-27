@@ -25,7 +25,7 @@ use std::fs::{File, TryLockError};
 use std::io::{ErrorKind, Read as _};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -249,6 +249,22 @@ fn busy_wait(after: Duration, tries: u32, random: u8, left: Duration) -> Option<
     (wait < left).then_some(wait)
 }
 
+/// How long a renewal that failed keeps a command from the next one, after `before` that failed in a
+/// row: a second, then twice as long each time, a minute at most.
+fn renewal_pause(before: u32) -> Duration {
+    Duration::from_secs((1 << before.min(6)).min(60))
+}
+
+/// The renewal that failed last, for a reason that may pass.
+#[derive(Debug)]
+struct Failed {
+    /// How many failed in a row before it.
+    before: u32,
+    /// No other before this.
+    until: tokio::time::Instant,
+    why: String,
+}
+
 /// Why there is no session to go on with, and what the person can do, if this client knows.
 struct Ended {
     why: String,
@@ -259,7 +275,8 @@ struct Ended {
 
 /// Hands the provider's token `id` to the API for a session: that, and until when it lasts by this
 /// machine's clock. It takes [`LONG`] at most, in which a busy API is asked again; or [`SHORT`] and one
-/// try, if the caller does not `need` it now.
+/// try, if the caller does not `need` it now. An answer that cannot be read is an error with the status
+/// [`MADE`].
 async fn exchange(
     c: &Client,
     organization: &Name,
@@ -284,15 +301,18 @@ async fn ask(
     loop {
         let asked = OffsetDateTime::now_utc();
         let answer = async {
-            let answer = c.round(&Method::POST, path, Some(body), TIMEOUT, Some(shown));
-            answer.await?.bytes().await.map_err(|e| (e, None))
+            let answer = c.round(&Method::POST, &path, Some(&body), TIMEOUT, Some(id));
+            let made = answer.await?.bytes().await;
+            made.map_err(|e| (ApiError { status: MADE, ..e }, None))
         };
         let answer = tokio::time::timeout_at(deadline, answer).await;
         let late = |_| Err((local(LATE.into()), None));
         let (e, after) = match answer.unwrap_or_else(late) {
             Ok(made) => {
-                let made: Made = serde_json::from_slice(&made)
-                    .map_err(|_| local("the API's answer is not a session".into()))?;
+                let made: Made = serde_json::from_slice(&made).map_err(|_| ApiError {
+                    status: MADE,
+                    ..local("the API's answer is not a session".into())
+                })?;
                 let lasts = time::Duration::seconds(made.session.expires_in.into());
                 return Ok((made, asked.saturating_add(lasts)));
             }
@@ -314,6 +334,15 @@ async fn ask(
     }
 }
 
+/// The API made a session, whatever became of its answer.
+const MADE: u16 = 201;
+/// Whether an exchange that failed so can work later.
+fn is_for_later(e: &ApiError) -> bool {
+    e.may_pass() || e.status == MADE
+}
+
+/// The sessions that a command has made at most without getting them.
+const MOST_LOST: u32 = 3;
 const LATE: &str = "the API did not answer in time";
 
 /// Ends the session of `token` at the API, `within` that time. One that it does not know has ended.
@@ -348,6 +377,10 @@ pub struct Place {
     renewed_refused: AtomicBool,
     /// A token of the provider that the API was too busy to take: this command asks for no other.
     unspent: Mutex<Option<Secret>>,
+    /// What keeps this command from the next renewal for a while.
+    failed: Mutex<Option<Failed>>,
+    /// How many sessions this command had made and did not get.
+    lost: AtomicU32,
     /// What this command goes on with, as it could not be written.
     unwritten: Mutex<Option<Unwritten>>,
 }
@@ -380,6 +413,8 @@ impl Place {
             gave_up: AtomicBool::new(false),
             renewed_refused: AtomicBool::new(false),
             unspent: Mutex::new(None),
+            failed: Mutex::new(None),
+            lost: AtomicU32::new(0),
             unwritten: Mutex::new(None),
         }
     }
@@ -524,6 +559,10 @@ impl Place {
         if lasts && (self.gave_up.load(Ordering::Relaxed) || self.has_unspent()) {
             return Ok(s.token);
         }
+        let now = tokio::time::Instant::now();
+        if let Some(failed) = locked(&self.failed).as_ref().filter(|f| now < f.until) {
+            return Err(local(failed.why.clone()));
+        }
         let wait = if lasts { Duration::ZERO } else { LOCK_WAIT };
         let lock = match self.lock(wait).await {
             Ok(Some(lock)) => lock,
@@ -567,18 +606,24 @@ impl Place {
                 }
             }
         }
+        let mut failed = locked(&self.failed);
+        let before = failed.take().map_or(0, |f| f.before + 1);
         if s.lasts(Duration::ZERO, refused) {
             return Ok(s.token);
         }
-        let text = match ended.advice {
+        let why = match ended.advice {
             Some(advice) => format!("{}: {advice}", ended.why),
             None => ended.why,
         };
-        Err(if ended.may_pass {
-            local(text)
-        } else {
-            settled(text)
-        })
+        if !ended.may_pass {
+            return Err(settled(why));
+        }
+        *failed = Some(Failed {
+            before,
+            until: tokio::time::Instant::now() + renewal_pause(before),
+            why: why.clone(),
+        });
+        Err(local(why))
     }
 
     /// The token of `s`, which still lasts and cannot be renewed: this command does not try again
@@ -737,46 +782,38 @@ impl Place {
         let unspent = locked(&self.unspent)
             .take()
             .filter(|id| issuer::is_ours(s, id));
-        let id = match unspent {
-            None => self.new_token(lock, s, ended).await?,
-            id => id,
-        };
-        let Some(id) = id else {
-            return Ok(());
-        };
         let lasted = s.lasts(Duration::ZERO, refused);
-        let mut unspent = None;
-        let asked = if let Some(home) = &s.home {
-            let home = self.home_of(s, home)?;
-            // Boxed: it renews that session by this same function.
-            Box::pin(home.visited(c, &s.organization, !lasted)).await
-        } else {
-            unspent = locked(&self.unspent)
-                .take()
-                .filter(|id| issuer::is_ours(s, id));
-            if unspent.is_none() {
-                unspent = self.new_token(lock, s, &mut ended.why).await?;
+        let mut kept = unspent.is_some();
+        let mut id = unspent;
+        let (made, until) = loop {
+            if id.is_none() {
+                id = self.new_token(lock, s, ended).await?;
             }
-            let Some(id) = &unspent else {
+            let Some(token) = &id else {
                 return Ok(());
             };
-            exchange(c, &s.organization, id, !lasted).await
-        };
-        let (made, until) = match asked {
-            Ok(made) => made,
-            Err(e) => {
-                ended.why = format!("the API gives no new session ({e})");
-                if e.may_pass() {
-                    // The next command can renew the session.
-                    ended.advice = Some("try again later");
-                    ended.may_pass = true;
-                    *locked(&self.unspent) = Some(id);
-                } else if e.status != 401 {
-                    // Only the API's own text says what helps.
-                    ended.advice = None;
-                }
-                return Ok(());
+            let e = match exchange(c, &s.organization, token, !lasted).await {
+                Ok(made) => break made,
+                Err(e) => e,
+            };
+            // One that was kept may have ended since.
+            if e.status == 401 && std::mem::take(&mut kept) {
+                id = None;
+                continue;
             }
+            ended.why = format!("the API gives no new session ({e})");
+            let lost = u32::from(e.status == MADE);
+            let lost = lost + self.lost.fetch_add(lost, Ordering::Relaxed);
+            if is_for_later(&e) {
+                // The next command can renew the session.
+                ended.advice = Some("try again later");
+                ended.may_pass = lost < MOST_LOST;
+                *locked(&self.unspent) = id;
+            } else if e.status != 401 {
+                // Only the API's own text says what helps.
+                ended.advice = None;
+            }
+            return Ok(());
         };
         let old = std::mem::replace(&mut s.token, made.token);
         s.until = until;
@@ -881,7 +918,7 @@ impl Place {
         self.is_free(c, &new.organization, replaced, Some(&new))?;
         let made = exchange(c, &new.organization, id, true).await;
         let (made, until) = made.map_err(|e| {
-            if e.may_pass() {
+            if is_for_later(&e) {
                 format!("this sign-in is not kept: {e}: try again later")
             } else {
                 format!("this sign-in is not kept, the API does not take it: {e}")
@@ -1186,6 +1223,12 @@ mod tests {
         assert_eq!(busy_wait(Duration::ZERO, 0, 0, Duration::ZERO), None);
     }
 
+    #[test]
+    fn the_pauses_between_renewals_grow_to_a_minute() {
+        let pauses = [0, 1, 2, 5, 6, u32::MAX].map(|n| renewal_pause(n).as_secs());
+        assert_eq!(pauses, [1, 2, 4, 32, 60, 60]);
+    }
+
     #[tokio::test]
     async fn logout_says_that_the_file_is_there_when_another_command_holds_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -1232,7 +1275,37 @@ mod tests {
         };
         let e = asked().await;
         assert!(e.may_pass() && e.text.contains("is renewing"), "{e}");
+
+        // A provider that is not reached: asked less and less often, once a minute in the end.
+        let refresh = Refresh {
+            token: Secret::new("r".into()),
+            sent: false,
+            token_endpoint: "https://127.0.0.1:1/token".into(),
+            scopes: Vec::new(),
+            client_secret: None,
+            issuer_ca: Some(held.ca.clone()),
+        };
+        let renewed = Session {
+            refresh: Some(refresh),
+            ..held.clone()
+        };
+        place().write(&lock, &renewed).unwrap();
         drop(lock);
+        let begun = tokio::time::Instant::now();
+        while begun.elapsed() < Duration::from_secs(600) {
+            let e = asked().await;
+            assert!(e.may_pass() && e.text.contains("try again later"), "{e}");
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        }
+        let failed = |p: &Place| locked(&p.failed).as_ref().map(|f| f.before + 1);
+        let tries = failed(c.session().unwrap()).unwrap();
+        assert!((12..=18).contains(&tries), "{tries}");
+
+        // The person signed in without a renewal, long ago.
+        let lock = place().lock(Duration::ZERO).await.unwrap().unwrap();
+        place().write(&lock, &held).unwrap();
+        drop(lock);
+        tokio::time::sleep(Duration::from_secs(60)).await;
         let e = asked().await;
         assert!(!e.may_pass() && e.text.contains("sign in again"), "{e}");
         std::fs::remove_file(place().file("json").path()).unwrap();
