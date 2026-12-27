@@ -36,8 +36,8 @@ What a node's metadata service gives the guests (SSH keys, user data) is in `/ru
 instance, no longer all in `table.json`. The service does not hold it in memory any more, so many instances with
 large user data on one node do not stop it.
 
-There is nothing to do. When the platform extension is updated, the node stops the metadata service of the version
-before, writes the files and starts the new one. A guest that asks meanwhile gets no answer for some seconds, and an
+There is nothing to do. When the platform extension is updated, the node writes the files, stops the metadata service of
+the version before and starts the new one. A guest that asks meanwhile gets no answer for some seconds, and an
 answer on its way is cut.
 
 **If you go back to an older version**, that version does not know these files and leaves them there, readable by root
