@@ -45,12 +45,12 @@ test('the emergency account: its first passkey by the code, a second one, in and
   // The last step is carried out and its answer is lost: what the page says is right.
   await sendTwice(page, ':confirmEnrolment')
   await press(page, 'Show the new passkey')
-  await expect(trouble(page)).toHaveText(/it may be ready all the same/)
+  await expect(trouble(page)).toHaveText(/^This code does not work.*it may be ready all the same/)
 
   await openEmergency(page)
   await sendTwice(page, ':signIn')
   await press(page, 'Sign in with the passkey')
-  await expect(trouble(page)).toHaveText(/did not open.*Try once more|took too long/)
+  await expect(trouble(page)).toHaveText(/did not open.*Try once more/)
   await press(page, 'Sign in with the passkey')
   await expect(page).toHaveURL(`${consolePage}/orgs/acme`)
   await expect(page.getByText('the emergency account')).toBeVisible()

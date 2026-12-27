@@ -1,0 +1,70 @@
+name: sign-in
+# The sign-in's pages with the real programs, a real cluster of one controller and a browser with a made-up
+# security key (scripts/sign-in-check.sh). For a change to what they agree on. Not a required check, for the
+# reason that web.yml gives.
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - web/**
+      - crates/accounts/**
+      - crates/apiserver/src/auth/**
+      - crates/apiserver/src/emergency_account.rs
+      - crates/apiserver/src/web.rs
+      - crates/torngatd/src/web.rs
+      - crates/torngatd/src/web/**
+      - crates/torngatd/src/sites.rs
+      - crates/torngatd/src/tenant/browsers.rs
+      - scripts/sign-in-check.sh
+      - .github/workflows/sign-in.yml
+  push:
+    branches: [main]
+    paths:
+      - web/**
+      - crates/accounts/**
+      - crates/apiserver/src/auth/**
+      - crates/apiserver/src/emergency_account.rs
+      - crates/apiserver/src/web.rs
+      - crates/torngatd/src/web.rs
+      - crates/torngatd/src/web/**
+      - crates/torngatd/src/sites.rs
+      - crates/torngatd/src/tenant/browsers.rs
+      - scripts/sign-in-check.sh
+      - .github/workflows/sign-in.yml
+permissions:
+  contents: read
+concurrency:
+  group: sign-in-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+jobs:
+  sign-in:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      AWS_LC_SYS_USE_SYSTEM: "0"
+      COREPACK_ENABLE_DOWNLOAD_PROMPT: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: "1.98"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version-file: web/.nvmrc
+          package-manager-cache: false
+      # Without the TPM's libraries: this node has none.
+      - run: cargo build -p torngatd -p torngat-cli --no-default-features --locked
+      # As in web.yml.
+      - run: corepack pnpm fetch
+        working-directory: web
+      - run: corepack pnpm install --offline --frozen-lockfile
+        working-directory: web
+      - run: corepack pnpm exec playwright install --with-deps --only-shell chromium
+        working-directory: web
+      - run: corepack pnpm run build
+        working-directory: web
+      - run: scripts/sign-in-check.sh target/debug/torngatd target/debug/torngat

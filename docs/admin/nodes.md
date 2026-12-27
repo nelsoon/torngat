@@ -636,7 +636,7 @@ enable or start them yourself. Their logs are `journalctl -u torngat-formulas` a
 torngat-formulas-conditions`.
 
 The **web program**, `torngat-web.service` (`torngatd web`), as the user `torngat-web`, gives browsers the pages of the web
-interface. It is inactive until you wrote [the names](install.md#browsers) and a release has the pages. It starts and stops with
+interface. It is inactive until you wrote [the names](install.md#browsers). It starts and stops with
 the controller program, and its log is `journalctl -u torngat-web`.
 
 - Start a node with `systemctl start torngatd`: the agent starts the controller program when the node holds a copy of

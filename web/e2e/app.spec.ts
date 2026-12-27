@@ -3,6 +3,8 @@ import { readdirSync, readFileSync } from 'node:fs'
 import AxeBuilder from '@axe-core/playwright'
 import { expect, test, type Page } from '@playwright/test'
 
+import { consolePage, signInPage } from './played'
+
 // Written out, not taken from sites.json: a change there must be made here too.
 const everywhere = {
   'Content-Security-Policy': "default-src 'none'; frame-ancestors 'none'",
@@ -145,6 +147,15 @@ for (const colorScheme of ['light', 'dark'] as const) {
     expect(results.violations).toEqual([])
   })
 }
+
+// While controllers are updated, a page of one can ask another that has other files.
+test('a page whose files are not there says what to do', async ({ page }) => {
+  await page.route('**/assets/*', (route) => route.fulfill({ status: 404 }))
+  for (const site of [signInPage, consolePage]) {
+    await page.goto(site)
+    await expect(page.getByText('If this text stays, load the page again.')).toBeVisible()
+  }
+})
 
 test('the built files hold no inline script or style and name no other origin', () => {
   for (const site of ['dist/sign-in', 'dist/application']) {

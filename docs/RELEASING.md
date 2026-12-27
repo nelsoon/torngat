@@ -202,14 +202,19 @@ The owner does this; the workflow is `.github/workflows/release.yml`, its logic 
      the program. A bad Go tool could still give a bad formula program, or make the release fail. To check
      the program yourself, run `scripts/release/build-formulas.sh DIR` on the tag's commit with that Go: it
      gives the SHA-256 that is in the job's log.
-   - `binaries`, `formulas` and `image` each hand on the SHA-256 of their files apart from the files. The
+   - `pages` builds the pages of the web interface for the platform extension, in a job of its own too: Node's tools and the packages
+     that build them run nowhere else. It uses the exact Node of `web/.nvmrc`, the pnpm whose hash `web/package.json` has and the packages
+     that `web/pnpm-lock.yaml` names by their hashes, with no cache. They are fetched at each run, unlike the formula program's modules. There
+     is no release without the pages. To check them, run `scripts/release/build-pages.sh DIR` on the tag's commit: it gives the SHA-256
+     that is in the job's log.
+   - `binaries`, `formulas`, `pages` and `image` each hand on the SHA-256 of their files apart from the files. The
      jobs that take the files check them first, and stop when a file is missing, changed or added: a job of
      the run may be able to replace what another one uploaded ("is not what the job … made" in the log: do
      not release, find out which job did it).
 
      After "Re-run all jobs" that refusal can have a harmless cause: the job may have taken the first
      attempt's artifact of the same name (not tried). A tag gets no second run, as `v*` tags cannot be moved
-     or deleted, so stay in this run: delete `binaries`, `formulas` and `image` under "Artifacts" on
+     or deleted, so stay in this run: delete `binaries`, `formulas`, `pages` and `image` under "Artifacts" on
      the run's page, then use "Re-run all jobs" again. If the first attempt was refused too, or it is
      refused again with the old artifacts gone, this is not the cause: do not release.
    - `image` waits for your approval (environment `release`). **Approving it is what releases
@@ -217,8 +222,8 @@ The owner does this; the workflow is `.github/workflows/release.yml`, its logic 
      (pinned certificates, no `--dev`, no ZFS), and uploads the extension as the run artifact
      `image`, which any signed-in GitHub user can download while it is kept (the repository is
      public: its run artifacts are readable by anyone signed in to GitHub). Artifacts are kept 1
-     day (`retention-days: 1`, the minimum), so approve within a day of the `binaries` and `formulas` jobs, or
-     the `image` job cannot fetch their programs: then use "Re-run all jobs" on the run.
+     day (`retention-days: 1`, the minimum), so approve within a day of the `binaries`, `formulas` and `pages` jobs, or
+     the `image` job cannot fetch their files: then use "Re-run all jobs" on the run.
 
      The run uses the workflow file and scripts of the tagged commit, the approval screen does not
      show which commit that is, and `preflight` cannot vouch for itself (a changed workflow brings

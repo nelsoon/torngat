@@ -100,7 +100,7 @@ env TRUSTED="$trusted" CODE_FILE="$tmp/acme-code" RESULTS="$tmp/results" \
   corepack pnpm exec playwright test --config real/playwright.config.ts
 # What the operator sees then.
 "$torngat" org emergency acme >"$tmp/account"
-grep -q '"open"\|open' "$tmp/account"
+grep -q '"state": "open"' "$tmp/account" || { cat "$tmp/account" >&2; echo "sign-in-check: the account does not open" >&2; exit 1; }
 for name in 'safe in the office' 'at home'; do
   grep -qF "$name" "$tmp/account" || { cat "$tmp/account" >&2; echo "sign-in-check: the account has no passkey '$name'" >&2; exit 1; }
 done
