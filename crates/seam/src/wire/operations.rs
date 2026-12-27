@@ -5,13 +5,16 @@
 //! A call's arguments are a tuple, in the order of the handle's method; its answer is the
 //! method's `Result`. A secret a node sent is taken out of the request message (which erases what
 //! is left when dropped) into a [`Secret`], and put back into one by a copy of its bytes that the
-//! message erases; a volume's key likewise into a `torngat_keys::Secret`.
+//! message erases; a volume's key likewise into a `torngat_keys::Secret`, and a provider's client
+//! secret into a `torngat_keys::Text`.
 
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use time::OffsetDateTime;
 use torngat_api::node::SchedulerStatus;
 use torngat_api::{Name, Scope};
+use torngat_keys::Text;
 use torngat_pki::{RenewalTokenRecord, ServerRole};
 use torngat_proto::seam::{MAX_BACKUP_CHUNK, v1};
 use torngat_store::Condition;
@@ -20,7 +23,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use super::{Wire, WireError, refused, required, unknown};
 use crate::{
-    BootQuote, Certificate, Challenge, FileKeyJoin, FirstCertificates, OpError, Proof,
+    BootQuote, Certificate, Challenge, FileKeyJoin, FirstCertificates, OpError, Proof, ProviderAt,
     SealedBackup, Secret, TpmAnswer, TpmJoin, VolumeKeyAnswer,
 };
 
@@ -493,6 +496,76 @@ answer!(Certificate => CertificateAnswer, certificate_answer, Certificate);
 answer!(FirstCertificates => FirstCertificatesAnswer, first_certificates_answer, Certificates);
 answer!(Challenge => ChallengeAnswer, challenge_answer, Challenge);
 answer!(Option<SchedulerStatus> => SchedulerStateAnswer, scheduler_state_answer, State);
+
+impl Wire for ProviderAt {
+    type Message = v1::ProviderAt;
+    fn to_wire(self) -> v1::ProviderAt {
+        v1::ProviderAt {
+            organization: self.organization.to_wire(),
+            provider: self.provider.to_wire(),
+            revision: self.revision,
+        }
+    }
+    fn from_wire(m: v1::ProviderAt) -> Result<Self, WireError> {
+        Ok(ProviderAt {
+            organization: Name::from_wire(m.organization)?,
+            provider: Name::from_wire(m.provider)?,
+            revision: m.revision,
+        })
+    }
+}
+
+/// A provider's client secret, taken out of its message.
+fn take_text(bytes: &mut Vec<u8>) -> Result<Text, WireError> {
+    let text = String::from_utf8(std::mem::take(bytes)).map_err(|e| {
+        e.into_bytes().zeroize();
+        refused("a client secret that is not text")
+    })?;
+    Text::new(Zeroizing::new(text)).map_err(|_| refused("a client secret of a length none has"))
+}
+
+/// `Provider.SealSecret`: the provider, its secret, who sets it, and what the request was decided
+/// from (which must be set).
+impl Wire for (ProviderAt, Arc<Text>, String, Proof) {
+    type Message = v1::ProviderSealSecretRequest;
+    fn to_wire(self) -> v1::ProviderSealSecretRequest {
+        v1::ProviderSealSecretRequest {
+            provider: Some(self.0.to_wire()),
+            client_secret: self.1.expose().as_bytes().to_vec(),
+            by: self.2,
+            proof: Some(self.3.to_wire()),
+        }
+    }
+    fn from_wire(mut m: v1::ProviderSealSecretRequest) -> Result<Self, WireError> {
+        Ok((
+            required(m.provider.take(), "a provider")?,
+            Arc::new(take_text(&mut m.client_secret)?),
+            std::mem::take(&mut m.by),
+            required(m.proof.take(), "a proof")?,
+        ))
+    }
+}
+
+impl Wire for Result<Text, OpError> {
+    type Message = v1::ProviderOpenSecretAnswer;
+    fn to_wire(self) -> v1::ProviderOpenSecretAnswer {
+        use v1::provider_open_secret_answer::Answer;
+        v1::ProviderOpenSecretAnswer {
+            answer: Some(match self {
+                Ok(secret) => Answer::ClientSecret(secret.expose().as_bytes().to_vec()),
+                Err(e) => Answer::Failed(e.to_wire()),
+            }),
+        }
+    }
+    fn from_wire(mut m: v1::ProviderOpenSecretAnswer) -> Result<Self, WireError> {
+        use v1::provider_open_secret_answer::Answer;
+        let answer = m.answer.take();
+        Ok(match answer.ok_or_else(|| unknown("a secret's answer"))? {
+            Answer::ClientSecret(mut bytes) => Ok(take_text(&mut bytes)?),
+            Answer::Failed(e) => Err(OpError::from_wire(e)?),
+        })
+    }
+}
 
 /// `Volume.Key`'s answer: the writes it proposed (0, 1 or 2; any other count is refused) and the
 /// key (32 bytes), received whole as a `torngat_keys::Secret`, or the refusal.

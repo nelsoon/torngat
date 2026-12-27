@@ -205,15 +205,24 @@ fn the_operators_caller_writes_an_administrator_of_an_organization_alone() {
 /// The customers' caller asks one operation that changes something, beside its own server certificate
 /// and the uids of what it makes (`Uid.New`, whose place it is alone). An operation is
 /// added here only if it takes no evidence that the controller program does not read again itself,
-/// uses no key, signs nothing and answers no secret.
+/// uses no key, signs nothing and answers no secret. The two on the client secret of an organization's
+/// identity provider are here against that rule, by the owner's decision (Q829 a, #558).
 #[test]
 fn the_tenant_caller_s_operations_are_a_pinned_list_of_one() {
     let held = operations(TENANT_CALLS);
     assert_eq!(
         held,
-        BTreeSet::from(["ProjectEnd", "ServerCertificate", "UidNew"])
+        BTreeSet::from([
+            "ProjectEnd",
+            "ProviderOpenSecret",
+            "ProviderSealSecret",
+            "ServerCertificate",
+            "UidNew"
+        ])
     );
-    assert!(!operations(PLATFORM_CALLS).contains("UidNew"));
+    for own in ["ProviderOpenSecret", "ProviderSealSecret", "UidNew"] {
+        assert!(!operations(PLATFORM_CALLS).contains(own), "{own}");
+    }
 }
 
 /// What a node's request asks and what an administrator's does are two lists, with the server
@@ -261,6 +270,7 @@ pub(super) async fn forms(
     let here = Seam::serving(store.clone(), Some(n("n1")))
         .with_operations(given.clone())
         .with_platform_key_operations(given.clone())
+        .with_provider_secret_operations(given.clone())
         .with_backup_operations(given.clone())
         .of_caller(caller);
     let over = crate::testing::over_socket(
@@ -318,7 +328,13 @@ async fn the_platform_caller_cannot_ask_a_volume_key() {
         "set_level_hold",
     ]);
     // `refused_operations` asks the certificate of `api.torngat`.
-    let platform = &node | &BTreeSet::from(["server_certificate"]);
+    // An organization's identity provider is the customers' API's alone.
+    let platform = &node
+        | &BTreeSet::from([
+            "open_provider_secret",
+            "seal_provider_secret",
+            "server_certificate",
+        ]);
     for (caller, want) in [
         (Caller::Platform, platform),
         (Caller::Tenant, &node | &administrator),
@@ -747,7 +763,7 @@ async fn the_customers_program_s_handle_has_no_volume_key_and_no_backup() {
         let refused = matches!(&answer, Err(OpError::Store(StoreError::Refused(_))));
         assert!(refused, "{answer:?}");
     }
-    for answer in ask(&customers.of_caller(Caller::Serving)).await {
+    for answer in ask(&customers.clone().of_caller(Caller::Serving)).await {
         assert!(
             matches!(answer, Err(OpError::Unimplemented(_))),
             "{answer:?}"
@@ -756,6 +772,15 @@ async fn the_customers_program_s_handle_has_no_volume_key_and_no_backup() {
     assert_eq!(given.calls(), 0);
     let asked = ask(&serving).await;
     assert_eq!((asked.len(), given.calls()), (2, 2));
+    // The operations on the client secret of a provider are the customers' own: it has them.
+    let provider = crate::ProviderAt {
+        organization: n("acme"),
+        provider: n("corp"),
+        revision: 1,
+    };
+    let opened = customers.open_provider_secret(provider).await;
+    assert!(matches!(opened, Err(OpError::Invalid(_))), "{opened:?}");
+    assert_eq!(given.calls(), 3);
     drop(over);
     store.shutdown().await.unwrap();
 }

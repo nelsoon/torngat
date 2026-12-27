@@ -140,7 +140,8 @@ Then give people the link with your organization's name in it, `https://signin.e
   again. At Keycloak and Okta do not choose "pairwise" subjects.
 - Turn sign-in by device code off for a client id that the web interface has: neither the pages nor `torngat login` use it, and it
   lets somebody else have a person sign them in.
-- Google wants a secret of a web client, so its people cannot sign in in a browser: they use `torngat login`.
+- Google wants a secret of a web client. You can give it already ([below](#the-secret-of-a-web-client)), but the sign-in in a browser does
+  not use it yet: Google's people use `torngat login`.
 - **A provider with a certificate of a private authority** (`--provider-ca`): people's browsers must trust that authority too. The setting
   is for the controllers alone.
 - **Anybody can then ask where the people of an organization sign in**, by the organization's name: the provider's name,
@@ -167,6 +168,30 @@ a page of another site read those two answers (CORS):
 | Okta | a "Single-Page Application", client authentication "None". Not confirmed that it takes the command line's addresses too: two if yours does not | add that origin to "Trusted Origins" |
 | Zitadel | an application of the type "User Agent". Not confirmed that it takes the command line's addresses too: two if yours does not | allowed for everybody. Not confirmed for your version |
 | Google | none: it wants a secret of a web client. People use `torngat login` | |
+
+### The secret of a web client
+
+Some providers, such as Google, finish a sign-in in a browser only for a client that has a secret. Give it to Torngat, which
+keeps it encrypted and shows it to nobody:
+
+```sh
+torngat provider web-secret set acme/corp --secret-file client-secret.txt
+torngat provider web-secret remove acme/corp
+```
+
+- **Nothing uses it yet**: the sign-in in a browser with a secret comes in a later release.
+- Without `--secret-file` it is read on standard input, for a password manager's command, say. It is never an argument: other
+  users of the computer could read it there. Delete the file afterwards.
+- The provider needs a `--web-client-id`: the secret is that client's. It has 1 to 255 bytes, on one line.
+- The provider must say in its description that it takes a secret in the form of a request (`client_secret_post` in
+  `token_endpoint_auth_methods_supported`): else it is refused. When the provider was changed to do so, fetch the description
+  again with `torngat provider update acme/corp --new-keys`. This is not checked for a disabled provider, nor when you send the request on the controller itself.
+- `web_client_secret` in the `status` of `torngat provider get` says `set` or `unusable`. **After a change of the
+  provider's certificate authority or of its `--web-client-id` it is `unusable`: give the secret again.** So nobody who may change
+  the provider, but does not know the secret, can have it sent elsewhere.
+- To replace it, `set` the new one: the old one is gone at once. Deleting the provider deletes it too.
+- A secret that got out: make a new one at the provider, delete the old one there, and `set` the new one here.
+- After a [restore](backup.md) it is the one of the backup: `set` it again if it was changed since.
 
 ## The platform's own providers, for operators
 
@@ -280,9 +305,11 @@ again, and a change of `ca` or of the client ids (`audiences`, `web_client_id`).
 | Read, change, delete | `GET`, `PATCH`, `DELETE /v1/orgs/{org}/identityProviders/{name}` |
 | Stop it now | `POST /v1/orgs/{org}/identityProviders/{name}:disable`, no body, or `{"acknowledge_lock_out": true}`, which a person who signed in with it must send |
 | Accept it again | `POST /v1/orgs/{org}/identityProviders/{name}:enable`, body `{"etag": "..."}`: the `metadata.etag` you read |
+| Give the secret of its web client | `POST /v1/orgs/{org}/identityProviders/{name}:setWebClientSecret`, body `{"client_secret": "..."}`. `503` with `Retry-After` while the provider's description is not there yet |
+| Take it away | `POST /v1/orgs/{org}/identityProviders/{name}:removeWebClientSecret`, no body: also in a frozen organization |
 | Where people sign in, for the sign-in's pages alone | `GET /v1/orgs/{org}/signIn`, no credential |
 
-The platform's own are at `/v1/platform/identityProviders`, with the same requests.
+The platform's own are at `/v1/platform/identityProviders`, with the same requests but the last three.
 
 A `PATCH` holds only what changes ([Changing an object](../user/README.md#changing-an-object)). Send a change of the
 `spec` with the `metadata.etag` you read. Without the etag it is refused (`400`), also while the provider is disabled: an

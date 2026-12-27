@@ -1470,6 +1470,7 @@ instance's link cleared (one transaction).
   | `orgs/<org>/providers/<name>` | the provider |
   | `gone/orgs/<org>/providers/<name>` | that a provider of this name was deleted (its uid if its record could be read, when): the name is never used again |
   | `orgs/<org>/providerchange` | when the organization last recorded or deleted a provider |
+  | `orgs/<org>/providersecrets/<uid>` | the client secret of the provider of this uid, sealed (`crates/seam/src/provider_secret.rs`, version 1), with a hash of what it is for, when it was set and by whom |
 
   A create or a delete writes the last one on the condition that it is as read, in one transaction with the
   record: they come one after the other, at most one a minute. A create takes no request id, as a project's
@@ -1509,7 +1510,15 @@ instance's link cleared (one transaction).
   (`ProviderBinding`). `crates/oidc` keeps the token endpoint of the discovery document with the keys that it
   fetches (`KeySet::exchanges_codes` says whether there is one that takes a secret in the form), and exchanges a
   code there for an ID token (`ProviderKeys::id_token`, `src/code.rs`): one request, one try, and the token alone is
-  kept, which the caller then checks as any other. Nothing calls either yet.
+  kept, which the caller then checks as any other. Nothing calls that yet.
+  `POST .../identityProviders/{provider}:setWebClientSecret` hands the secret to the controller program, which holds
+  the platform key: `Provider.SealSecret` (`torngat_seam::ProviderSecretOperations`, `crates/controller/src/provider_secrets.rs`)
+  reads the provider at the revision that the API read, seals the secret and writes its record on the proof of the
+  request, and `Provider.OpenSecret` gives it back for one request, by the provider as it is then. The API asks first
+  that the provider's document has a token endpoint that takes it, waiting up to 5 s for a document that is not held; not of a disabled
+  provider, nor on the listener on loopback, which fetches none. `:removeWebClientSecret` and the delete of a provider
+  delete the record. A provider's `status` says `set` or `unusable` (the record is of another `ca` or `web_client_id`), worked out at each read
+  and never stored with the provider.
 - `crates/fetch`: which addresses may be reached for a tenant or an organization, and one request (a GET, or a form
   posted) to a checked one. The node's image downloads, the fetch of sign-in keys and the exchange of a code go
   through it.
@@ -2359,7 +2368,8 @@ S2-3c's operations are: plain functions in `crates/seam`) and Q399 (what the rem
   `Backup.Make`, `Members.*` (`Members.Create`, `Members.MarkRemoving`, `Members.Renew`,
   `Members.SetAddress`, `Members.MakeController`, `Members.EndWait`: one per write of a member
   record), `AdminKeys.Replace`,
-  `Level.Hold`, and `Node.ProveBoot` asked the other way, by the controller program of the
+  `Level.Hold`, `Provider.SealSecret` and `Provider.OpenSecret` (#558, the client secret of an organization's identity
+  provider, asked by the customers' API alone), and `Node.ProveBoot` asked the other way, by the controller program of the
   serving program, which relays it to the node. The controller program checks each one's
   evidence itself. `Backup.Make` (Q383 c, S2-5c) is a trait of the seam, `BackupOperations`,
   implemented by `torngatd`'s `Backups` (it confirms its own leadership and seals for the

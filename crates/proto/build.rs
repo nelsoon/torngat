@@ -58,6 +58,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "torngat.seam.v1.RenewWithTokenRequest",
             "torngat.seam.v1.VolumeKeyAnswer",
             "torngat.seam.v1.VolumeKeyAnswer.answer",
+            "torngat.seam.v1.ProviderSealSecretRequest",
+            "torngat.seam.v1.ProviderOpenSecretAnswer",
+            "torngat.seam.v1.ProviderOpenSecretAnswer.answer",
             "torngat.seam.v1.BackupPart",
             "torngat.seam.v1.BackupPart.part",
         ])

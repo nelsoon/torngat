@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+use time::OffsetDateTime;
 
 use super::catalog::{CatalogImage, CatalogNetwork, CatalogVolumeType};
 use super::samples::{self, MARKERS, paths};
@@ -133,6 +134,17 @@ fn identity_provider_view_shown_fields() {
         IDENTITY_PROVIDER_SHOWN,
         IDENTITY_PROVIDER_HIDDEN,
     );
+    // With what is stored apart.
+    let mut view = View::<_, IdentityProviderStatusView>::from(samples::identity_provider());
+    let of_the_record = paths(&to_json(&view));
+    view.status.web_client_secret = Some(WebClientSecret::Unusable);
+    view.status.web_client_secret_set_time = Some(OffsetDateTime::UNIX_EPOCH);
+    let answer = to_json(&view);
+    let apart: BTreeSet<_> = paths(&answer).difference(&of_the_record).cloned().collect();
+    assert_eq!(apart, set(samples::IDENTITY_PROVIDER_APART));
+    assert_eq!(answer["status"]["web_client_secret"], "unusable");
+    let read: View<_, IdentityProviderStatusView> = serde_json::from_value(answer).unwrap();
+    assert_eq!(read, view);
 }
 
 fn set(paths: &[&str]) -> BTreeSet<String> {

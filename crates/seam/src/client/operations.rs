@@ -18,10 +18,12 @@
 
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 use tonic::{Response, Status};
 use torngat_api::node::MemberKind;
 use torngat_api::{Name, Scope};
+use torngat_keys::Text;
 use torngat_members::Record;
 use torngat_members::cleared::Mark;
 use torngat_members::level::Stored as LevelStored;
@@ -35,8 +37,8 @@ use crate::wire::{BackupFirst, Wire, backup_first};
 use crate::{AdminKeys, EndWait};
 use crate::{
     BackupFuture, BackupOperations, Certificate, Challenge, FileKeyJoin, FirstCertificates,
-    KeyFuture, OpError, OpFuture, Operations, PlatformKeyOperations, Proof, Secret, TpmAnswer,
-    TpmJoin, VolumeKeyAnswer,
+    KeyFuture, OpError, OpFuture, Operations, PlatformKeyOperations, Proof, ProviderAt,
+    ProviderSecretOperations, Secret, TpmAnswer, TpmJoin, VolumeKeyAnswer,
 };
 
 /// What a request over its bound is refused with, unsent.
@@ -361,6 +363,30 @@ impl PlatformKeyOperations for Client {
                     key: Err(lost()),
                 })
         })
+    }
+}
+
+impl ProviderSecretOperations for Client {
+    fn seal_provider_secret(
+        &self,
+        at: ProviderAt,
+        secret: Arc<Text>,
+        by: String,
+        proof: Proof,
+    ) -> OpFuture<'_, ()> {
+        let request = (at, secret, by, proof).to_wire();
+        Box::pin(self.operation(request, |mut rpc, r| async move {
+            rpc.provider_seal_secret(r).await
+        }))
+    }
+
+    fn open_provider_secret(&self, at: ProviderAt) -> OpFuture<'_, Text> {
+        let request = v1::ProviderOpenSecretRequest {
+            provider: Some(at.to_wire()),
+        };
+        Box::pin(self.operation(request, |mut rpc, r| async move {
+            rpc.provider_open_secret(r).await
+        }))
     }
 }
 

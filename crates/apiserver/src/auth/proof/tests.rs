@@ -202,6 +202,7 @@ const KNOWN: &[&str] = &[
     "platform/settings.rs put_level: set_level_hold",
     "platform/members.rs renew: member_renew",
     "platform/removals.rs end: member_end_wait",
+    "identity_providers.rs set_secret: seal_provider_secret",
     // The same, but without the proof once the request made a commit with it: the update of the node
     // that they follow, or the first of them (`Authorized::operate_in_turn`).
     "platform/members.rs follow_roles: member_create",
@@ -236,6 +237,7 @@ fn a_proof_for_an_operation_is_made_from_the_decision_only() {
             "member_mark_removing",
             "member_set_address",
             "member_make_controller",
+            "seal_provider_secret",
         ] {
             let call = &format!("seam.{call}(");
             for (at, _) in code.match_indices(call) {
@@ -257,7 +259,7 @@ fn a_proof_for_an_operation_is_made_from_the_decision_only() {
     let members =
         ["follow_roles", "make", "mark_removing"].map(|f| format!("platform/members.rs {f}"));
     assert_eq!(in_turn, members);
-    assert_eq!(asked, 8);
+    assert_eq!(asked, 9);
 }
 
 /// What a request writes without the proof follows its first commit: in each function that goes on
@@ -371,7 +373,7 @@ fn every_create_and_resize_is_checked() {
         "platform/nodes.rs update_node: update_object",
         "tenancy.rs update: update_object",
     ];
-    const DIRECT: [&str; 71] = [
+    const DIRECT: [&str; 72] = [
         // What the ways above write with.
         "auth/proof.rs transact: .transact",
         "auth/proof.rs write_one: .transact",
@@ -398,6 +400,8 @@ fn every_create_and_resize_is_checked() {
         "identity_providers.rs create_in: write_in",
         "identity_providers.rs delete_in: write_in",
         "identity_providers.rs put: write_in",
+        // The delete of a client's secret.
+        "identity_providers.rs remove_web_client_secret: transact_within",
         "identity_providers.rs set_disabled: put",
         "identity_providers.rs turn: put",
         "identity_providers.rs update_in: put",

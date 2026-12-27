@@ -11,6 +11,7 @@ use std::borrow::Cow;
 use serde::Serialize;
 use serde::de::{DeserializeOwned, Error as _};
 use torngat_api::compute::Instance;
+use torngat_api::identity::IdentityProvider;
 use torngat_api::image::Image;
 use torngat_api::network::{HostNetwork, Network, NetworkStatus, ProviderNetwork};
 use torngat_api::node::Node;
@@ -123,6 +124,20 @@ pub fn read<T: Scoped>(key: &Key, bytes: &[u8]) -> Result<Read<T>, serde_json::E
 pub fn uid(value: &[u8]) -> Option<Uuid> {
     let v: serde_json::Value = serde_json::from_slice(value).ok()?;
     v.pointer("/metadata/uid")?.as_str()?.parse().ok()
+}
+
+/// `value` as the record of the identity provider `name` of `of`, an organization or the platform;
+/// `None`: it is none that can be used.
+pub fn identity_provider(of: &Scope, name: &str, value: &[u8]) -> Option<IdentityProvider> {
+    // Serde alone reads a list too, as the fields in their order, and takes `disabled` for false when
+    // it is not there: right for a request, not for a record, where it is the emergency stop.
+    let stored: serde_json::Value = serde_json::from_slice(value).ok()?;
+    stored.pointer("/spec/disabled")?;
+    let read: IdentityProvider = serde_json::from_slice(value).ok()?;
+    let m = &read.metadata;
+    let its_own = m.scope == *of && m.name.as_str() == name && !m.uid.is_nil();
+    let can_be = read.status.keys_generation < u64::MAX && read.spec.validate().is_ok();
+    (its_own && can_be).then_some(read)
 }
 
 /// What a store record is decoded as, with its key.

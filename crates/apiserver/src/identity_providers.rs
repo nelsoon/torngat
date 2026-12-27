@@ -4,18 +4,20 @@
 //!
 //! In the keyspace `iam`: a provider's record, `orgs/<org>/providers/<name>`; after its delete,
 //! `gone/orgs/<org>/providers/<name>` ([`Gone`]), so that its name is never another provider's in
-//! that organization; and `orgs/<org>/providerchange` ([`LastChange`]), when the organization last
-//! recorded or deleted one. Every create and delete writes that last key on the condition that it is
+//! that organization; the sealed secret of its web client, `orgs/<org>/providersecrets/<uid>`
+//! ([`torngat_seam::provider_secret`]), which the controller program writes; and
+//! `orgs/<org>/providerchange` ([`LastChange`]), when the organization last recorded or deleted one. Every create and delete writes that last key on the condition that it is
 //! as the request read it, so they come one after the other, and what a create checked of the other
 //! providers (their number, their issuers) still holds when it is made.
 //!
-//! No route here fetches anything from a provider. What a change costs is a fetch later on: new keys
+//! No route here fetches anything from a provider but [`set_web_client_secret`], which asks for the
+//! document as a sign-in does, no more often. What a change costs is a fetch later on: new keys
 //! for a new record or a new generation. So each of these is held to one a minute
 //! ([`BETWEEN_CHANGES`]), by times that are in the store: a restart or another leader forgets
 //! nothing.
 
 use std::fmt;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use axum::extract::{Extension, Path, State};
 use serde::{Deserialize, Serialize};
@@ -23,13 +25,17 @@ use time::{Duration, OffsetDateTime};
 use torngat_api::identity::{
     DisableIdentityProvider, EnableIdentityProvider, IdentityProvider, IdentityProviderError,
     IdentityProviderSpec, IdentityProviderStatus, MAX_PROVIDERS_PER_ORGANIZATION,
+    SetWebClientSecret, WebClientSecret,
 };
 use torngat_api::tenancy::State as Life;
 use torngat_api::view::{Empty, IdentityProviderView};
 use torngat_api::{Etag, Name, Scope};
 use torngat_iam::{EMERGENCY_PROVIDER, Principal};
+use torngat_seam::provider_secret::{self, MAX_TEXT_LEN, ProviderSecretRecord, Text};
+use torngat_seam::{OpError, ProviderAt};
 use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Versioned};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use crate::answer::Show;
 use crate::auth::Authorized;
@@ -52,6 +58,7 @@ use crate::tenancy::delete::state_as;
 use crate::tenancy::{
     Body, Resolved, log_change, refuse_for_the_platform_s, transact_within, unreadable, write_at,
 };
+use crate::tokens::SignIn;
 use crate::{ApiError, AppState};
 
 /// Whose providers: an organization, or the platform; and where the store has them.
@@ -377,19 +384,9 @@ fn record(st: &AppState, p: &ProviderName, v: Versioned) -> Result<IdentityProvi
     Ok(read)
 }
 
-/// `value` as the record of the provider `name` of `of`, an organization or the platform; `None`:
-/// it is none that can be used ([`record`]). The gate reads them with it too ([`crate::load`]).
-pub(crate) fn whole_record(of: &Scope, name: &str, value: &[u8]) -> Option<IdentityProvider> {
-    // Serde alone reads a list too, as the fields in their order, and takes `disabled` for false when
-    // it is not there: right for a request, not for a record, where it is the emergency stop.
-    let stored: serde_json::Value = serde_json::from_slice(value).ok()?;
-    stored.pointer("/spec/disabled")?;
-    let read: IdentityProvider = serde_json::from_slice(value).ok()?;
-    let m = &read.metadata;
-    let its_own = m.scope == *of && m.name.as_str() == name && !m.uid.is_nil();
-    let can_be = read.status.keys_generation < u64::MAX && read.spec.validate().is_ok();
-    (its_own && can_be).then_some(read)
-}
+/// What of a provider's record can be used ([`record`]). The gate reads them with it too
+/// ([`crate::load`]).
+pub(crate) use torngat_seam::record::identity_provider as whole_record;
 
 /// The uid of the provider `name`, for something new to name it, read as `record` (`None`: it cannot be
 /// read). One that is disabled is refused: nothing new comes to depend on it, so that it can be
@@ -471,9 +468,48 @@ pub(crate) async fn list_of(
     q: ListQuery,
 ) -> Result<Show<ListResponse<IdentityProviderView>>, ApiError> {
     let key = |n: &Name| below(&owner.providers, n);
-    let found = page(st, q, &owner.providers, key).await?;
-    let found = found.map(|(key, v)| Ok(record(st, &at_key(owner, &key)?, v)?.into()))?;
-    Ok(Show(found.page()))
+    let (rows, next_page_token) = page(st, q, &owner.providers, key).await?;
+    let mut items = Vec::with_capacity(rows.len());
+    for (key, v) in rows {
+        let found = record(st, &at_key(owner, &key)?, v)?;
+        items.push(shown(st, found).await?);
+    }
+    Ok(Show(ListResponse {
+        items,
+        next_page_token,
+    }))
+}
+
+/// Where the secret of a provider's web client is.
+fn secret_key(org: &Name, provider: Uuid) -> Result<Key, ApiError> {
+    provider_secret::key(org, provider).map_err(|e| ApiError::Internal(e.to_string()))
+}
+
+/// `provider` as it is answered: with what there is of its client's secret, never the secret. An
+/// organization's alone has one.
+pub(crate) async fn shown(
+    st: &AppState,
+    provider: IdentityProvider,
+) -> Result<IdentityProviderView, ApiError> {
+    let mut view = IdentityProviderView::from(provider);
+    let Scope::Organization { org } = &view.metadata.scope else {
+        return Ok(view);
+    };
+    let key = secret_key(org, view.metadata.uid)?;
+    if let Some(stored) = st.seam.get(&key).await? {
+        let record = ProviderSecretRecord::decode(&stored.value);
+        if record.is_none() {
+            // It logs it.
+            let _ = unreadable(key.as_str(), "another version, or it does not decode");
+        }
+        let usable = record.as_ref().is_some_and(|r| r.is_for(&view.spec));
+        view.status.web_client_secret = Some(match usable {
+            true => WebClientSecret::Set,
+            false => WebClientSecret::Unusable,
+        });
+        view.status.web_client_secret_set_time = record.map(|r| r.set_time);
+    }
+    Ok(view)
 }
 
 pub async fn get_identity_provider(
@@ -492,7 +528,8 @@ pub(crate) async fn get(
     st: &AppState,
     p: &ProviderName,
 ) -> Result<Show<IdentityProviderView>, ApiError> {
-    record(st, p, p.at()?.find(st).await?).map(|r| Show(r.into()))
+    let found = record(st, p, p.at()?.find(st).await?)?;
+    shown(st, found).await.map(Show)
 }
 
 #[derive(Debug, Deserialize)]
@@ -739,9 +776,9 @@ pub(crate) async fn update_in(
         log_change(by, KIND, &what, uid, "changed", &done);
         Ok(done)
     };
-    let show = async |p: IdentityProvider| Ok(IdentityProviderView::from(p));
-    let changed = update_object(st, at, upd, (within.by(), show), read, check, write).await;
-    changed.map(Into::into)
+    let show = async |p: IdentityProvider| shown(st, p).await;
+    let changed = update_object(st, at, upd, (within.by(), show), read, check, write).await?;
+    shown(st, changed.0).await.map(Show)
 }
 
 /// The custom method that stops a provider: `{provider}:disable`.
@@ -850,7 +887,7 @@ pub(crate) async fn set_disabled(
             )));
         }
         if !disabled && !new.spec.disabled {
-            return Ok(Show(new.into()));
+            return shown(st, new).await.map(Show);
         }
         set_to(&at.path, &mut new, disabled)?;
         let (key, value) = (at.key.clone(), serde_json::to_vec(&new)?);
@@ -859,7 +896,7 @@ pub(crate) async fn set_disabled(
         match done {
             Ok(revision) => {
                 new.metadata.etag = Some(etag(st.cluster, revision));
-                return Ok(Show(new.into()));
+                return shown(st, new).await.map(Show);
             }
             Err(StoreError::PreconditionFailed { .. }) => {}
             Err(e) => return Err(e.into()),
@@ -880,6 +917,156 @@ fn set_to(what: &str, new: &mut IdentityProvider, disabled: bool) -> Result<(), 
     new.metadata.update_time = Some(now());
     new.metadata.etag = None;
     Ok(())
+}
+
+/// The custom method that gives the secret of a provider's `web_client_id`:
+/// `{provider}:setWebClientSecret`.
+pub(crate) const SET_SECRET: &str = ":setWebClientSecret";
+/// The custom method that takes it away again: `{provider}:removeWebClientSecret`.
+pub(crate) const REMOVE_SECRET: &str = ":removeWebClientSecret";
+
+/// How long a request waits for the provider's document, which a new provider's first one asks for.
+const DOCUMENT_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// `POST /v1/orgs/{org}/identityProviders/{provider}:setWebClientSecret`.
+pub(crate) async fn set_web_client_secret(
+    State(st): State<AppState>,
+    Extension(authorized): Extension<Authorized>,
+    Path((org, _)): Path<(String, String)>,
+    Extension(Target(provider)): Extension<Target>,
+    b: Body<SetWebClientSecret>,
+) -> Result<Show<IdentityProviderView>, ApiError> {
+    let secret = to_seal(body(b)?)?;
+    let org = name("organization", &org)?;
+    let p = organization(&org, keys(&org)?).provider(&provider)?;
+    let within = authorized.within()?;
+    in_own_task(async move { set_secret(&st, &within, &org, &p, secret).await }).await
+}
+
+/// The secret in `b`, erased from memory when it is dropped.
+fn to_seal(b: SetWebClientSecret) -> Result<Arc<Text>, ApiError> {
+    let text = Zeroizing::new(b.client_secret);
+    if text.is_empty() {
+        return Err(invalid("client_secret is empty"));
+    }
+    let text = Text::new(text).map_err(|_| {
+        invalid(format!(
+            "a client secret of more than {MAX_TEXT_LEN} bytes is not taken"
+        ))
+    })?;
+    Ok(Arc::new(text))
+}
+
+/// Has the secret sealed for the provider `p` as it is now. Not tried again on another record: its `ca`
+/// or its `web_client_id` can be somebody else's by then.
+async fn set_secret(
+    st: &AppState,
+    within: &Resolved,
+    org: &Name,
+    p: &ProviderName,
+    secret: Arc<Text>,
+) -> Result<Show<IdentityProviderView>, ApiError> {
+    let cur = p.at()?.find(st).await?;
+    let at = ProviderAt {
+        organization: org.clone(),
+        provider: p.name.clone(),
+        revision: cur.revision,
+    };
+    let what = p.path();
+    let found = record(st, p, cur)?;
+    if found.spec.web_client_id.is_none() {
+        return Err(ApiError::FailedPrecondition(format!(
+            "{what} has no web_client_id: a client secret is that client's"
+        )));
+    }
+    // Nothing is fetched from one that is disabled, nor where administrators' keys alone are taken:
+    // whether it takes a secret shows at the first sign-in then.
+    let tokens = within.by.tokens().filter(|_| !found.spec.disabled);
+    if let Some(tokens) = tokens
+        && !takes_a_secret(tokens, within.uid, &found).await?
+    {
+        return Err(ApiError::FailedPrecondition(format!(
+            "{what} does not say that it takes a client secret in the form of a request \
+             (client_secret_post among its token_endpoint_auth_methods_supported), and it is sent in \
+             no other way. If the provider says so by now, change keys_generation to have its \
+             description read again"
+        )));
+    }
+    let by = within.by.principal();
+    let name = by.name().to_string();
+    let ask = |proof| st.seam.seal_provider_secret(&at, &secret, &name, proof);
+    let done = of_the_store(within.by.operate(ask).await?)?;
+    log_change(
+        by,
+        KIND,
+        &what,
+        found.metadata.uid,
+        "given a client secret",
+        &done,
+    );
+    done?;
+    shown(st, found).await.map(Show)
+}
+
+/// What the store answered an operation, for the log; the outer error is the operation's own refusal.
+fn of_the_store<T>(done: Result<T, OpError>) -> Result<Result<T, StoreError>, ApiError> {
+    match done {
+        Ok(done) => Ok(Ok(done)),
+        Err(OpError::Store(e)) => Ok(Err(e)),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether `provider` takes a code with a client's secret in the one way it is sent
+/// ([`torngat_oidc::KeySet::exchanges_codes`]), by its own document, which is waited for.
+async fn takes_a_secret(
+    tokens: &SignIn,
+    organization: Uuid,
+    provider: &IdentityProvider,
+) -> Result<bool, ApiError> {
+    let asked = async {
+        loop {
+            if let Some(takes) = tokens.takes_a_secret(organization, provider) {
+                return takes;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    };
+    let asked = tokio::time::timeout(DOCUMENT_WITHIN, asked).await;
+    asked.map_err(|_| ApiError::ProviderUnread)
+}
+
+/// `POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret`. A freeze does not keep it:
+/// it takes away and gives nothing.
+pub(crate) async fn remove_web_client_secret(
+    State(st): State<AppState>,
+    Extension(authorized): Extension<Authorized>,
+    Path((org, _)): Path<(String, String)>,
+    Extension(Target(provider)): Extension<Target>,
+) -> Result<Show<IdentityProviderView>, ApiError> {
+    let org = name("organization", &org)?;
+    let p = organization(&org, keys(&org)?).provider(&provider)?;
+    let within = authorized.within()?;
+    in_own_task(async move {
+        let found = record(&st, &p, p.at()?.find(&st).await?)?;
+        let uid = found.metadata.uid;
+        let key = secret_key(&org, uid)?;
+        if st.seam.get(&key).await?.is_some() {
+            let done = transact_within(&within, vec![], vec![Operation::Delete { key }]).await?;
+            let by = within.by.principal();
+            log_change(
+                by,
+                KIND,
+                &p.path(),
+                uid,
+                "relieved of its client secret",
+                &done,
+            );
+            done?;
+        }
+        shown(&st, found).await.map(Show)
+    })
+    .await
 }
 
 /// The provider `name` of `org` as the operator's request wants it, so that a user of it can sign in:
@@ -975,6 +1162,8 @@ struct Found {
     revision: u64,
     /// `None`: its record cannot be read.
     uid: Option<Uuid>,
+    /// Whose client secret goes with it: by the uid alone, which a record that cannot be read may say.
+    secret_of: Option<Uuid>,
     turn: (Condition, Operation),
 }
 
@@ -996,6 +1185,7 @@ async fn to_delete(
     let named = q.etag.is_some();
     let cur = at.find_for_delete(st, q).await?;
     let (revision, what) = (cur.revision, at.path);
+    let secret_of = torngat_seam::record::uid(&cur.value);
     let uid = match record(st, p, cur) {
         Ok(old) if old.spec.disabled => Some(old.metadata.uid),
         Ok(_) => {
@@ -1022,6 +1212,7 @@ async fn to_delete(
     Ok(Found {
         revision,
         uid,
+        secret_of,
         turn,
     })
 }
@@ -1044,7 +1235,7 @@ async fn delete_in(
         key: key.clone(),
         revision: found.revision,
     };
-    let writes = vec![
+    let mut writes = vec![
         Operation::Delete { key },
         Operation::Put {
             key: p.gone_key()?,
@@ -1052,6 +1243,11 @@ async fn delete_in(
         },
         take_turn,
     ];
+    // Also one that was given since the provider was read: that does not change the provider.
+    if let (Scope::Organization { org }, Some(uid)) = (&p.owner.scope, found.secret_of) {
+        let key = secret_key(org, uid)?;
+        writes.push(Operation::Delete { key });
+    }
     let done = write_in(&within, vec![as_read, turn], writes).await?;
     let (uid, change) = match found.uid {
         Some(uid) => (uid, "deleted"),

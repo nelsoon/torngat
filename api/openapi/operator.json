@@ -4379,7 +4379,7 @@
         "type": "object"
       },
       "IdentityProviderSpec": {
-        "description": "It holds no secret: Torngat has none of its own at any provider.",
+        "description": "It holds no secret. One that Torngat has at a provider is that of the client `web_client_id`, given by `:setWebClientSecret` and shown by no answer.",
         "properties": {
           "algorithms": {
             "description": "The signature algorithms accepted.",
@@ -4455,7 +4455,7 @@
             "description": "Tokens issued before it, by the provider's clock, are refused: everybody signs in again. The server refuses to set it more than 120 seconds ahead of its own clock."
           },
           "web_client_id": {
-            "description": "The one of `audiences` that the pages of the web interface sign in with: a client registered at the provider without a secret, as the pages can keep none. Without it nobody signs in in a browser with this provider. A session of the web interface is made only of a token for this client. Of an organization's provider: nobody signs in with the platform's yet.",
+            "description": "The one of `audiences` that the pages of the web interface sign in with: a client registered at the provider without a secret, as the pages can keep none, or one whose secret was given by `:setWebClientSecret`. Without it nobody signs in in a browser with this provider. A session of the web interface is made only of a token for this client. Of an organization's provider: nobody signs in with the platform's yet.",
             "type": [
               "string",
               "null"
@@ -4480,7 +4480,7 @@
       },
       "IdentityProviderSpecInput": {
         "additionalProperties": false,
-        "description": "It holds no secret: Torngat has none of its own at any provider.",
+        "description": "It holds no secret. One that Torngat has at a provider is that of the client `web_client_id`, given by `:setWebClientSecret` and shown by no answer.",
         "properties": {
           "algorithms": {
             "description": "The signature algorithms accepted.",
@@ -4556,7 +4556,7 @@
             "description": "Tokens issued before it, by the provider's clock, are refused: everybody signs in again. The server refuses to set it more than 120 seconds ahead of its own clock."
           },
           "web_client_id": {
-            "description": "The one of `audiences` that the pages of the web interface sign in with: a client registered at the provider without a secret, as the pages can keep none. Without it nobody signs in in a browser with this provider. A session of the web interface is made only of a token for this client. Of an organization's provider: nobody signs in with the platform's yet.",
+            "description": "The one of `audiences` that the pages of the web interface sign in with: a client registered at the provider without a secret, as the pages can keep none, or one whose secret was given by `:setWebClientSecret`. Without it nobody signs in in a browser with this provider. A session of the web interface is made only of a token for this client. Of an organization's provider: nobody signs in with the platform's yet.",
             "type": [
               "string",
               "null"
@@ -4571,7 +4571,7 @@
       },
       "IdentityProviderSpecPatch": {
         "additionalProperties": false,
-        "description": "It holds no secret: Torngat has none of its own at any provider.",
+        "description": "It holds no secret. One that Torngat has at a provider is that of the client `web_client_id`, given by `:setWebClientSecret` and shown by no answer.",
         "properties": {
           "algorithms": {
             "description": "The signature algorithms accepted.",
@@ -4647,7 +4647,7 @@
             "description": "Tokens issued before it, by the provider's clock, are refused: everybody signs in again. The server refuses to set it more than 120 seconds ahead of its own clock."
           },
           "web_client_id": {
-            "description": "The one of `audiences` that the pages of the web interface sign in with: a client registered at the provider without a secret, as the pages can keep none. Without it nobody signs in in a browser with this provider. A session of the web interface is made only of a token for this client. Of an organization's provider: nobody signs in with the platform's yet.",
+            "description": "The one of `audiences` that the pages of the web interface sign in with: a client registered at the provider without a secret, as the pages can keep none, or one whose secret was given by `:setWebClientSecret`. Without it nobody signs in in a browser with this provider. A session of the web interface is made only of a token for this client. Of an organization's provider: nobody signs in with the platform's yet.",
             "type": [
               "string",
               "null"
@@ -4675,6 +4675,28 @@
               }
             ],
             "description": "When it last went up."
+          },
+          "web_client_secret": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/WebClientSecret"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Whether the secret of the client `web_client_id` was given, never the secret. Of an organization's provider alone. Not there: none was given."
+          },
+          "web_client_secret_set_time": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/Time"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When it was."
           }
         },
         "required": [
@@ -10265,6 +10287,20 @@
         ],
         "type": "object"
       },
+      "SetWebClientSecret": {
+        "additionalProperties": false,
+        "description": "Gives the secret of an identity provider's client `web_client_id`, for a provider that signs nobody in in a browser without it. It takes the place of the one given before.",
+        "properties": {
+          "client_secret": {
+            "description": "1 to 255 bytes. It is sent to the provider alone, and no answer has it. It cannot be used any more once the provider's `ca` or `web_client_id` is changed, until it is given again.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "client_secret"
+        ],
+        "type": "object"
+      },
       "SignInProvider": {
         "description": "What a page needs to send a person to an identity provider.",
         "properties": {
@@ -11865,6 +11901,10 @@
           "items"
         ],
         "type": "object"
+      },
+      "WebClientSecret": {
+        "description": "What there is of the secret of an identity provider's client `web_client_id`. Known values: `set`, `unusable`. A later release may add others.",
+        "type": "string"
       },
       "WhoAmI": {
         "anyOf": [
@@ -15501,6 +15541,182 @@
             "application/json": {
               "schema": {
                 "$ref": "#/components/schemas/EnableIdentityProvider"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IdentityProviderView"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "iam.identityProviders.update",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret": {
+      "post": {
+        "operationId": "iam.identityProviders.removeWebClientSecret",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The identity provider's name.",
+            "in": "path",
+            "name": "provider",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IdentityProviderView"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "iam.identityProviders.update",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/identityProviders/{provider}:setWebClientSecret": {
+      "post": {
+        "operationId": "iam.identityProviders.setWebClientSecret",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The identity provider's name.",
+            "in": "path",
+            "name": "provider",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetWebClientSecret"
               }
             }
           },

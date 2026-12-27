@@ -35,6 +35,7 @@ mod node_index;
 mod node_refs;
 mod one_uid;
 mod ops;
+pub mod provider_secrets;
 pub mod reachability;
 pub mod removals;
 mod sched;
@@ -290,11 +291,14 @@ impl From<Controller> for Serving {
 impl Controller {
     pub fn new(store: Store, platform_key: Arc<PlatformKey>) -> Self {
         // The controller's own handle serves no node of its own: the API's is made with its node
-        // (`torngatd`'s `serving_seam` and the controller's `AppState`). It has `Volume.Key`,
-        // the operation that uses the platform key (#144 S2-3b), on every controller.
+        // (`torngatd`'s `serving_seam` and the controller's `AppState`). It has the
+        // operations that use the platform key, on every controller: `Volume.Key` (#144 S2-3b) and the
+        // two on the client secrets of identity providers (#558).
         let release = volume_keys::VolumeKeys::new(store.clone(), platform_key.clone());
+        let secrets = provider_secrets::ProviderSecrets::new(store.clone(), platform_key.clone());
         let seam = torngat_seam::Seam::serving(store.clone(), None)
-            .with_platform_key_operations(Arc::new(release));
+            .with_platform_key_operations(Arc::new(release))
+            .with_provider_secret_operations(Arc::new(secrets));
         // The scheduling code's handle (#144 S2-4b), with the one question it may ask (Q459 a).
         let questions = volume_keys::VolumeKeyQuestions::new(store.clone());
         let scheduling = torngat_seam::Seam::scheduling(store.clone())

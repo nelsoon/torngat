@@ -50,8 +50,10 @@ use crate::codec::BoundedDecoder;
 /// 16: the scheduler's state, said by the scheduling program on a stream of its socket and asked by
 /// the operators' API and the serving program (#571 AS-3).
 /// 17: the customers' program says on its own socket that it serves (`Serving.State`, #571).
-/// 18: a listing within a bound of bytes, whose answer says whether more follows (#555).
-pub const SEAM_PROTOCOL: u32 = 18;
+/// 18: not used here: another change was given it.
+/// 19: `Provider.SealSecret` and `Provider.OpenSecret`, the client secret of an organization's
+/// identity provider (#558).
+pub const SEAM_PROTOCOL: u32 = 19;
 
 /// The metadata key every seam call carries [`SEAM_PROTOCOL`] in, as decimal text.
 pub const SEAM_PROTOCOL_HEADER: &str = "torngat-seam-protocol";
@@ -198,6 +200,8 @@ bounds! {
     RenewWithTokenRequest => FRAME,
     ServerCertificateRequest => FRAME,
     VolumeKeyRequest => FRAME,
+    ProviderSealSecretRequest => FRAME,
+    ProviderOpenSecretRequest => FRAME,
     BackupRequest => FRAME,
     MemberCreateRequest => FRAME,
     MemberKindRequest => FRAME,
@@ -234,6 +238,7 @@ bounds! {
     FirstCertificatesAnswer => FRAME,
     ChallengeAnswer => FRAME,
     VolumeKeyAnswer => FRAME,
+    ProviderOpenSecretAnswer => FRAME,
     BackupPart => MAX_BACKUP_CHUNK + FRAME,
     MemberIdAnswer => FRAME,
     MemberRecordAnswer => FRAME,
@@ -282,7 +287,7 @@ pub mod v1 {
     tonic::include_proto!("torngat.seam.v1");
 
     /// Messages that carry a stored value, a secret a node sent, a TPM's challenge, a volume's
-    /// key or a backup's bytes: their `Debug` shows their name only.
+    /// key, a provider's client secret or a backup's bytes: their `Debug` shows their name only.
     macro_rules! redacted {
         ($($t:ty),*) => {$(
             impl std::fmt::Debug for $t {
@@ -307,6 +312,9 @@ pub mod v1 {
         RenewWithTokenRequest,
         VolumeKeyAnswer,
         volume_key_answer::Answer,
+        ProviderSealSecretRequest,
+        ProviderOpenSecretAnswer,
+        provider_open_secret_answer::Answer,
         BackupPart,
         backup_part::Part
     );
@@ -328,8 +336,17 @@ pub mod v1 {
         FileKeyJoinRequest => token_secret,
         TpmJoinRequest => token_secret,
         TpmAnswerRequest => activated_secret,
-        RenewWithTokenRequest => token
+        RenewWithTokenRequest => token,
+        ProviderSealSecretRequest => client_secret
     );
+
+    impl Drop for ProviderOpenSecretAnswer {
+        fn drop(&mut self) {
+            if let Some(provider_open_secret_answer::Answer::ClientSecret(s)) = &mut self.answer {
+                zeroize::Zeroize::zeroize(s);
+            }
+        }
+    }
 
     impl Drop for VolumeKeyAnswer {
         fn drop(&mut self) {

@@ -27,8 +27,9 @@ use super::{key, n, open, prefix, refused, two_forms};
 use crate::{
     AdminKeys, BackupFuture, BackupOperations, Caller, Certificate, Challenge, EndWait, Fence,
     FileKeyJoin, FirstCertificates, KeyFuture, OpError, OpFuture, Operations,
-    PlatformKeyOperations, QuestionFuture, REMEMBERED_RUNS, Run, SCHEDULING_READS,
-    SCHEDULING_WRITES, SchedulingQuestions, Seam, Secret, TpmAnswer, TpmJoin, VolumeKeyAnswer,
+    PlatformKeyOperations, ProviderAt, ProviderSecretOperations, QuestionFuture, REMEMBERED_RUNS,
+    Run, SCHEDULING_READS, SCHEDULING_WRITES, SchedulingQuestions, Seam, Secret, TpmAnswer,
+    TpmJoin, VolumeKeyAnswer,
 };
 
 /// The form of the scheduling handle a test of S2-4a runs on: each runs in both (S2-5d-3, spec
@@ -956,6 +957,21 @@ impl PlatformKeyOperations for Counted {
     }
 }
 
+impl ProviderSecretOperations for Counted {
+    fn seal_provider_secret(
+        &self,
+        _: ProviderAt,
+        _: Arc<torngat_keys::Text>,
+        _: String,
+        _: crate::Proof,
+    ) -> OpFuture<'_, ()> {
+        self.fake()
+    }
+    fn open_provider_secret(&self, _: ProviderAt) -> OpFuture<'_, torngat_keys::Text> {
+        self.fake()
+    }
+}
+
 impl BackupOperations for Counted {
     fn make_backup(&self) -> BackupFuture<'_> {
         self.fake()
@@ -1031,6 +1047,13 @@ pub(super) async fn every_operation(
         .record(time::OffsetDateTime::now_utc(), time::Duration::hours(1));
     let addr: SocketAddr = "10.0.0.9:7445".parse().unwrap();
     let uid = Uuid::now_v7();
+    let provider = || ProviderAt {
+        organization: n("acme"),
+        provider: n("corp"),
+        revision: 1,
+    };
+    let provider_secret = torngat_keys::Text::new(zeroize::Zeroizing::new("s".into())).unwrap();
+    let provider_secret = Arc::new(provider_secret);
     let by = tokio::time::Instant::now() + Duration::from_secs(5);
     let read = seam
         .read_behind_leader(source, vec![prefix("compute/orgs")], by)
@@ -1138,6 +1161,22 @@ pub(super) async fn every_operation(
                     .key,
             ),
         ),
+        (
+            "seal_provider_secret",
+            text(
+                seam.seal_provider_secret(
+                    &provider(),
+                    &provider_secret,
+                    "admin",
+                    crate::Proof::default(),
+                )
+                .await,
+            ),
+        ),
+        (
+            "open_provider_secret",
+            text(seam.open_provider_secret(provider()).await),
+        ),
         ("make_backup", text(seam.make_backup().await)),
         ("join_file_key", text(seam.join_file_key(file_key).await)),
         ("join_begin", text(seam.join_begin(begin).await)),
@@ -1162,7 +1201,7 @@ pub(super) async fn every_operation(
 
 /// The calls of the operations' traits among [`every_operation`]'s, and its two reads behind the
 /// leader: what reaches a trait object when the handle lets every call through.
-const REACHING_A_TRAIT: usize = 12;
+const REACHING_A_TRAIT: usize = 14;
 
 /// Senior review M1 (fails first): a scheduling handle given every operation's trait object is
 /// refused each named operation and its read behind the leader, by the same list of calls its
@@ -1177,6 +1216,7 @@ async fn a_scheduling_handle_is_refused_every_operation() {
     let give = |seam: Seam| {
         seam.with_operations(given.clone())
             .with_platform_key_operations(given.clone())
+            .with_provider_secret_operations(given.clone())
             .with_backup_operations(given.clone())
             .with_read_index(given.clone())
     };

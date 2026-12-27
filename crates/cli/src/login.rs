@@ -14,6 +14,7 @@
 //! and it does not replace the session of another person.
 
 use std::convert::Infallible;
+use std::io::{IsTerminal as _, Read as _};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
@@ -148,7 +149,8 @@ pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
     place.is_free_for(&api, organization, replaced)?;
     let there = api.is_there().await;
     there.map_err(|e| format!("the API cannot be used, so nobody was asked to sign in: {e}"))?;
-    let secret = a.client_secret_file.as_deref().map(read_secret);
+    let secret = a.client_secret_file.as_deref();
+    let secret = secret.map(|f| read_secret(f, "--client-secret-file"));
     let secret = secret.transpose()?;
     let ca = a.issuer_ca_file.as_deref();
     let ca = ca.map(|f| read_ca(f, "--issuer-ca-file")).transpose()?;
@@ -261,14 +263,38 @@ pub(crate) fn refuse_the_platform_s(organization: &Name) -> Result<(), String> {
     Ok(())
 }
 
-/// The client's secret in `file`, without the line's end. An error never shows it.
-fn read_secret(file: &Path) -> Result<Secret, String> {
-    let bad = |why: &str| format!("the file given to --client-secret-file {why}");
+/// The client's secret in `file`, given to `option`, without the line's end. An error never shows it.
+pub(crate) fn read_secret(file: &Path, option: &str) -> Result<Secret, String> {
+    let from = format!("the file given to {option}");
     let text = std::fs::read(file).map(Zeroizing::new);
-    let text = text.map_err(|e| bad(&format!("cannot be read: {e}")))?;
+    secret_in(text, &from)
+}
+
+/// As [`read_secret`], on standard input. A terminal would show it.
+pub(crate) fn read_secret_on_stdin() -> Result<Secret, String> {
+    let mut stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        return Err(
+            "give the secret on standard input from a file or a program, or with --secret-file: \
+             typed here it would be shown"
+                .into(),
+        );
+    }
+    // Room for more than is taken, so that no copy is left behind by its growth.
+    let mut text = Zeroizing::new(Vec::with_capacity(2 * MAX_SECRET));
+    let read = (&mut stdin)
+        .take(MAX_SECRET as u64 + 3)
+        .read_to_end(&mut text);
+    secret_in(read.map(|_| text), "standard input")
+}
+
+fn secret_in(text: std::io::Result<Zeroizing<Vec<u8>>>, from: &str) -> Result<Secret, String> {
+    let text = text.map_err(|e| format!("{from} cannot be read: {e}"))?;
     let text = std::str::from_utf8(text.trim_ascii_end()).unwrap_or_default();
     if text.is_empty() || text.len() > MAX_SECRET || !text.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(bad("does not hold a client secret alone, on one line"));
+        return Err(format!(
+            "{from} does not hold a client secret alone, on one line"
+        ));
     }
     Ok(Secret::new(text.to_owned()))
 }

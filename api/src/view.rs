@@ -115,7 +115,9 @@ use crate::deny::DenyRule;
 use crate::emergency::{EmergencyAccount, EmergencyChallenge, EmergencyEnrolment};
 use crate::freeze::{Freeze, FreezeDeletes, FreezeLevel};
 use crate::iam::{Policy, Role, RoleBinding, ServiceAccount, ServiceAccountKey};
-use crate::identity::{IdentityProviderSpec, IdentityProviderStatus, SignInProviders};
+use crate::identity::{
+    IdentityProviderSpec, IdentityProviderStatus, SignInProviders, WebClientSecret,
+};
 use crate::image::{ImageFormat, ImagePhase, ImageSpec, ImageStatus};
 use crate::network::{InterfaceStatus, NetworkSpec, NetworkStatus};
 use crate::outside::OutsideAgreement;
@@ -712,8 +714,21 @@ pub struct IdentityProviderStatusView {
     #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
     #[serde(default, with = "time::serde::rfc3339::option")]
     pub keys_time: Option<OffsetDateTime>,
+    /// Whether the secret of the client `web_client_id` was given, never the secret. Of an
+    /// organization's provider alone. Not there: none was given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_client_secret: Option<WebClientSecret>,
+    /// When it was.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub web_client_secret_set_time: Option<OffsetDateTime>,
 }
 
+/// Without what is stored apart: the secret of the web client.
 impl From<IdentityProviderStatus> for IdentityProviderStatusView {
     fn from(s: IdentityProviderStatus) -> Self {
         let IdentityProviderStatus {
@@ -723,6 +738,8 @@ impl From<IdentityProviderStatus> for IdentityProviderStatusView {
         Self {
             keys_generation,
             keys_time,
+            web_client_secret: None,
+            web_client_secret_set_time: None,
         }
     }
 }

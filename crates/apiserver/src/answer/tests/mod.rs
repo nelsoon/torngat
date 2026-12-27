@@ -340,6 +340,14 @@ impl Stored {
         for (name, value) in each(&self.providers) {
             put("iam", &["orgs", "acme", "providers", &name], value);
         }
+        // The secret of the web client of one, set for another client, by somebody no answer names.
+        if let Some(provider) = self.providers.first() {
+            let uid = provider.metadata.uid.to_string();
+            let secret = json!({"v": 1, "sealed": "00", "binding": "00",
+                "set_time": "2026-12-27T10:00:00Z", "set_by": "marker-node"});
+            let at = ["orgs", "acme", "providersecrets", &uid];
+            put("iam", &at, json_of(&secret));
+        }
         if let Some(hold) = &self.freeze {
             put("holds", &[&["orgs"], &WEB[1..]].concat(), json_of(hold));
         }
@@ -754,7 +762,8 @@ fn row(route: &Route) -> Option<Row> {
     }
 
     if matches!(route.path, PROVIDERS | PROVIDER) {
-        let shown = samples::IDENTITY_PROVIDER_SHOWN;
+        let apart = samples::IDENTITY_PROVIDER_APART;
+        let shown = &[samples::IDENTITY_PROVIDER_SHOWN, apart].concat();
         let spec = json!({"issuer": "https://other.example", "audiences": ["torngat"]});
         if route.verb == Verb::Delete {
             let enabled = with(|s| s.providers[0].spec.disabled = false);
@@ -773,7 +782,11 @@ fn row(route: &Route) -> Option<Row> {
             );
         }
         let new = ("identity_provider_id", spec);
-        return alike(route.verb, single, shown, &whole.providers, new);
+        let mut row = alike(route.verb, single, shown, &whole.providers, new)?;
+        if let Some(all) = &mut row.all {
+            all.extend(set(apart));
+        }
+        return Some(row);
     }
 
     // An item, alone or in a list that says nothing of the other.

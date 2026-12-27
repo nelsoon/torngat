@@ -37,6 +37,8 @@
 //! owner's decisions Q363 a, Q365 c, Q367 a), is implemented in `torngat_controller` too, which
 //! holds the platform key, and given to every controller's handle.
 //!
+//! So are the two on the client secret of an identity provider ([`ProviderSecretOperations`], #558).
+//!
 //! The backup ([`BackupOperations`]), `Backup.Make` (S2-5c, owner's decision Q383 c), is
 //! implemented in `torngatd`, which seals it for the recovery code, and given to the handle the
 //! API asks.
@@ -56,6 +58,7 @@ mod members;
 mod platform;
 mod project;
 mod proof;
+mod provider_secret;
 mod remove;
 mod renewal;
 mod signing;
@@ -83,6 +86,8 @@ pub(crate) use project::PROJECT_END_BUSY;
 pub(crate) use project::end_between;
 pub use project::end_project;
 pub use proof::Proof;
+pub(crate) use provider_secret::NO_PROVIDER_SECRETS;
+pub use provider_secret::{ProviderAt, ProviderSecretOperations};
 #[cfg(test)]
 pub(crate) use remove::remove_between;
 pub use remove::remove_node;
