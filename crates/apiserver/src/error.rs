@@ -124,6 +124,16 @@ pub enum ApiError {
          sets them again"
     )]
     LimitsUnreadable(torngat_api::Name),
+    /// The same of its custom limits, which are one record of their own.
+    #[error(
+        "the custom limits of orgs/{0} cannot be read, so nothing was made or changed: its \
+         administrator deletes them all and makes them again"
+    )]
+    CustomLimitsUnreadable(torngat_api::Name),
+    /// The program that checks customers' formulas gave no answer: it does not run now, or was busy
+    /// all along ([`crate::formulas`]). Nothing was done: `503` with `Retry-After`.
+    #[error("a formula cannot be checked now, so nothing was made or changed: retry")]
+    FormulasUnanswered,
     #[error("service unavailable, retry")]
     Unavailable,
     /// The controller program gives no uid now for the object to make (too many are asked for, it does
@@ -363,6 +373,8 @@ kinds! {
     FailedPrecondition: BAD_REQUEST FailedPrecondition false,
     ConstraintViolated: BAD_REQUEST ConstraintViolated false,
     LimitsUnreadable: SERVICE_UNAVAILABLE Unavailable false,
+    CustomLimitsUnreadable: SERVICE_UNAVAILABLE Unavailable false,
+    FormulasUnanswered: SERVICE_UNAVAILABLE Unavailable true,
     Unavailable: SERVICE_UNAVAILABLE Unavailable false,
     NoUid: SERVICE_UNAVAILABLE Unavailable true,
     NoLeader: SERVICE_UNAVAILABLE Unavailable true,
@@ -472,6 +484,7 @@ impl ApiError {
             ApiError::DeniedAfter(e) => return e.denied.detail(),
             ApiError::DenyRulesUnreadable => ("DENY_RULES_UNREADABLE", none),
             ApiError::LimitsUnreadable(_) => ("LIMITS_UNREADABLE", none),
+            ApiError::CustomLimitsUnreadable(_) => ("CUSTOM_LIMITS_UNREADABLE", none),
             ApiError::KeyRecorded(name) => {
                 let key = BTreeMap::from([("key".to_owned(), name.to_string())]);
                 ("KEY_ALREADY_RECORDED", key)
@@ -770,6 +783,14 @@ mod tests {
                 r#"{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"LIMITS_UNREADABLE"}],"message":"the limits of orgs/acme cannot be read, so nothing was made or changed: its administrator sets them again","status":"UNAVAILABLE"}}"#,
             ),
             (
+                ApiError::CustomLimitsUnreadable(acme.clone()),
+                r#"{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"CUSTOM_LIMITS_UNREADABLE"}],"message":"the custom limits of orgs/acme cannot be read, so nothing was made or changed: its administrator deletes them all and makes them again","status":"UNAVAILABLE"}}"#,
+            ),
+            (
+                ApiError::FormulasUnanswered,
+                r#"{"error":{"code":503,"message":"a formula cannot be checked now, so nothing was made or changed: retry","status":"UNAVAILABLE"}}"#,
+            ),
+            (
                 ApiError::Unavailable,
                 r#"{"error":{"code":503,"message":"service unavailable, retry","status":"UNAVAILABLE"}}"#,
             ),
@@ -979,6 +1000,7 @@ mod tests {
                 "TooSoon",
                 "PrincipalInFlight",
                 "ApiBusy",
+                "FormulasUnanswered",
                 "NoUid",
                 "NoLeader",
                 "NotCaughtUp",
@@ -994,7 +1016,7 @@ mod tests {
                 "NotCleared",
             ]
         );
-        assert_eq!(ApiError::kinds().len(), 48);
+        assert_eq!(ApiError::kinds().len(), 50);
     }
 
     /// What an open console waits for: a store that does not answer, in each form that a check of a

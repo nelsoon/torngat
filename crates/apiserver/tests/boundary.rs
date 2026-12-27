@@ -13,6 +13,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use torngat_api::constraints::PutConstraintsRequest;
+use torngat_api::custom_limit::{CreateCustomLimitRequest, UpdateCustomLimitRequest};
 use torngat_api::deny::CreateDenyRuleRequest;
 use torngat_api::iam::{CreateRoleBindingRequest, CreateRoleRequest, Node, UpdateRoleRequest};
 use torngat_api::join::{CreateJoinTokenRequest, CreateRenewalTokenRequest};
@@ -32,6 +33,7 @@ const FORGED_TIME: &str = "2001-02-03T04:05:06Z";
 struct Env {
     app: Router,
     store: Store,
+    _formulas: testing::FormulaProgram,
     _dir: TempDir,
 }
 
@@ -53,9 +55,14 @@ async fn env() -> Env {
         )
         .await
         .unwrap();
+    let takes_all = testing::FormulaProgram::takes_all;
+    let formulas = testing::FormulaProgram::start(dir.path().join("formulas"), takes_all);
+    let mut state = testing::state(&store, dir.path());
+    state.formulas = formulas.formulas();
     Env {
-        app: testing::both_sides(testing::state(&store, dir.path())),
+        app: testing::both_sides(state),
         store,
+        _formulas: formulas,
         _dir: dir,
     }
 }
@@ -631,7 +638,10 @@ struct Top {
     of_the_change: &'static [&'static str],
 }
 
-fn flat() -> [Top; 2] {
+fn flat() -> [Top; 3] {
+    let limit = json!({
+        "kind": "volume", "on": ["create"], "expression": "resource", "message": "No.",
+    });
     let role = json!({
         "title": "Ops", "description": "Nights", "permissions": ["compute.instances.list"],
     });
@@ -642,6 +652,16 @@ fn flat() -> [Top; 2] {
             one: "/v1/orgs/acme/roles/ops",
             with: json!({}),
             read_only: &["name", "uid", "create_time", "update_time"],
+            of_the_change: &[],
+        },
+        Top {
+            made: (
+                "/v1/orgs/acme/constraints/custom?custom_limit_id=size",
+                limit,
+            ),
+            one: "/v1/orgs/acme/constraints/custom/size",
+            with: json!({}),
+            read_only: &["name", "kind", "create_time", "update_time"],
             of_the_change: &[],
         },
         Top {
@@ -676,8 +696,12 @@ async fn every_update_takes_the_object_as_it_was_read() {
         let (uri, body) = &top.made;
         let (s, v) = call(&e.app, Method::POST, uri, Some(body)).await;
         assert_eq!(s, StatusCode::OK, "{uri}: {v}");
-        let uid = v["uid"].as_str().unwrap();
-        tops.insert(top.one.replace("{uid}", uid), top);
+        let one = if top.one.contains("{uid}") {
+            top.one.replace("{uid}", v["uid"].as_str().unwrap())
+        } else {
+            top.one.to_owned()
+        };
+        tops.insert(one, top);
     }
     // It has a spec and no labels, so it is in neither: what else a change of it refuses is in
     // `an_account_sent_back_as_read_is_taken_and_no_other`.
@@ -1139,7 +1163,23 @@ async fn every_validate_runs_on_the_other_requests() {
         let asked: PutConstraintsRequest = serde_json::from_value(body.clone()).unwrap();
         asked.spec.validate().err().map(|e| e.to_string())
     };
-    let cases: [(Method, &str, Value, Refusal); 18] = [
+    let cases: [(Method, &str, Value, Refusal); 20] = [
+        (
+            Method::POST,
+            "/v1/orgs/acme/constraints/custom?custom_limit_id=size",
+            json!({"kind": "instance", "on": ["create"], "expression": "(", "message": "No."}),
+            |body| {
+                let asked: CreateCustomLimitRequest = serde_json::from_value(body.clone()).unwrap();
+                let refused = asked.named(Name::new("size").unwrap()).validate();
+                refused.err().map(|e| e.to_string())
+            },
+        ),
+        (
+            Method::PATCH,
+            "/v1/orgs/acme/constraints/custom/size",
+            json!({"message": " "}),
+            refusal!(UpdateCustomLimitRequest),
+        ),
         (
             Method::POST,
             "/v1/orgs/acme/tagKeys",
@@ -1264,7 +1304,7 @@ const FREEZE: &str = "/v1/platform/freezes/{id}";
 /// The kinds above are all of them: every route that changes an object (`PATCH`), and every
 /// collection a client creates one in. Not among them, as they take no object with metadata, a spec
 /// and a status: node registrations, administrator keys, join tokens, role bindings, custom roles, deny
-/// rules, tag keys, tags, freezes, service accounts (`load/tests/accounts.rs`), the settings (`PUT`) and the exchange of a token for a session, whose
+/// rules, custom limits, tag keys, tags, freezes, service accounts (`load/tests/accounts.rs`), the settings (`PUT`) and the exchange of a token for a session, whose
 /// body is a client's name; those with a `validate()` are in
 /// [`every_validate_runs_on_the_other_requests`].
 #[test]
@@ -1299,6 +1339,8 @@ fn the_kinds_checked_are_every_kind_a_client_writes() {
                 | "/v1/orgs/{org}/roles"
                 | "/v1/orgs/{org}/roles/{role}"
                 | "/v1/orgs/{org}/denyRules"
+                | "/v1/orgs/{org}/constraints/custom"
+                | "/v1/orgs/{org}/constraints/custom/{limit}"
                 | "/v1/orgs/{org}/tagKeys"
                 | "/v1/orgs/{org}/tagKeys/{key}/values"
                 | "/v1/orgs/{org}/tagBindings"

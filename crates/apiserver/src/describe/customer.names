@@ -30,6 +30,7 @@ ConstraintViolated
 Constraints
 ConstraintsSpec
 ConstraintsSpecInput
+CreateCustomLimitRequest
 CreateDenyRuleRequest
 CreateRoleBindingRequest
 CreateRoleRequest
@@ -40,6 +41,8 @@ CreateSessionResponse
 CreateTagBindingRequest
 CreateTagKeyRequest
 CreateTagValueRequest
+CustomLimitView
+CustomLimitViewList
 Deleted
 DenyPrincipal
 DenyPrincipalInput
@@ -103,6 +106,10 @@ InterfaceRefInput
 InterfaceStatusView
 IpRange
 Limit
+LimitedKind
+LimitedKindInput
+LimitedMethod
+LimitedMethodInput
 MaxInstance
 MaxInstanceInput
 Name

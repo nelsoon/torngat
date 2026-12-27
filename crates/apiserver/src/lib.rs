@@ -41,11 +41,13 @@ mod console;
 mod constraints;
 mod creates;
 mod crud;
+mod custom_limits;
 mod custom_roles;
 mod deny_rules;
 #[cfg(feature = "describe")]
 pub mod describe;
 mod error;
+mod formulas;
 mod freezes;
 mod handlers;
 mod identity_providers;
@@ -93,6 +95,7 @@ pub use console::{
     ConsoleError, ConsoleNode, Consoles, LEADS_EVERY, NO_LONGER_LEADS, Session as ConsoleSession,
 };
 pub use error::{ApiError, ErrorKind};
+pub use formulas::Formulas;
 pub use platform::backup::Backup;
 pub use tenancy::{
     LOOK_EVERY, PlatformOrganization, ensure_platform_organization, ensure_while_leading,
@@ -148,6 +151,9 @@ pub struct AppState {
     pub places: places::Places,
     /// The reads for decisions of this side at once, both its listeners together ([`load`]).
     pub loads: load::Loads,
+    /// The program that checks and runs customers' formulas ([`formulas`]): on the customers' side
+    /// alone, whose program alone can reach it.
+    pub formulas: Formulas,
 }
 
 /// What the program that serves the customers' side makes its state of ([`AppState::customers`]).
@@ -162,6 +168,7 @@ pub struct Customers {
     pub current: torngat_members::leader::Current,
     /// Kept by the program too, which logs what they held back ([`places::Places::log_every_minute`]).
     pub places: places::Places,
+    pub formulas: Formulas,
 }
 
 impl AppState {
@@ -178,6 +185,7 @@ impl AppState {
             leader,
             current,
             places,
+            formulas,
         } = of;
         Ok(Self {
             seam,
@@ -193,6 +201,7 @@ impl AppState {
             runs: Runs::Services,
             places,
             loads: load::Loads::default(),
+            formulas,
         })
     }
 }

@@ -14,6 +14,8 @@ use sha2::{Digest, Sha256};
 use torngat_api::compute::Instance;
 use torngat_api::condition::{Condition, ConditionTag, ConditionTagValue};
 use torngat_api::constraints::{Constraints, ConstraintsRecord, ConstraintsSpec};
+use torngat_api::custom_limit::views::VIEW;
+use torngat_api::custom_limit::{CustomLimit, CustomLimitsRecord, LANGUAGE, StoredCustomLimit};
 use torngat_api::deny::{DenyPrincipal, NewDenyRuleSpec};
 use torngat_api::iam::{AccountOwner, Node, RoleBinding, RoleName, ServiceAccount};
 use torngat_api::identity::IdentityProvider;
@@ -36,6 +38,7 @@ use uuid::Uuid;
 use super::Answer;
 use crate::load::tests::As;
 use crate::routes::{Access, Route, Verb, table};
+use crate::testing::FormulaProgram;
 use crate::{AppState, Consoles, Listener, testing};
 
 const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
@@ -49,7 +52,8 @@ const GUEST: &[u8] = b"login: ";
 /// The part that is uploaded.
 const PART: &str = "hello";
 /// In each parameter of a path: the names of the samples.
-const NAMES: [(&str, &str); 16] = [
+const NAMES: [(&str, &str); 17] = [
+    ("{limit}", "prod-size"),
     ("{org}", "acme"),
     ("{project}", "web"),
     ("{provider}", "corp"),
@@ -117,6 +121,8 @@ struct Stored {
     bindings: bool,
     /// The limits of the organization, if some are set.
     limits: Option<ConstraintsSpec>,
+    /// Whether its custom limit, which is always there, can be read.
+    custom_limits_read: bool,
 }
 
 /// The record of the condition `shown`.
@@ -212,6 +218,7 @@ impl Stored {
             freeze: None,
             bindings: true,
             limits: None,
+            custom_limits_read: true,
         }
     }
 
@@ -368,6 +375,32 @@ impl Stored {
             let value = record.encode().unwrap();
             put("iam", &["orgs", "acme", "constraints"], value);
         }
+        let mut custom = CustomLimitsRecord::default();
+        let limit = samples::custom_limit();
+        custom.insert(StoredCustomLimit {
+            limit: CustomLimit {
+                name: limit.name,
+                kind: limit.kind,
+                on: limit.on,
+                expression: limit.expression,
+                message: limit.message,
+            },
+            language: LANGUAGE.to_owned(),
+            view: VIEW,
+            names: vec![MARKERS[0].to_owned()],
+            depth: 4,
+            nodes: 5,
+            checked_with: MARKERS[0].to_owned(),
+            create_time: time,
+            created_by: MARKERS[0].to_owned(),
+            update_time: time,
+            updated_by: MARKERS[0].to_owned(),
+        });
+        let mut custom = custom.encode().unwrap();
+        if !self.custom_limits_read {
+            custom.truncate(1);
+        }
+        put("iam", &["orgs", "acme", "customlimits"], custom);
         let tag = samples::tag_key();
         let value = |v: TagValue| StoredTagValue {
             uid: v.uid,
@@ -861,6 +894,35 @@ fn row(route: &Route) -> Option<Row> {
         });
     }
 
+    if route.path.starts_with("/v1/orgs/{org}/constraints/custom") {
+        let row = |ok| Row::new(&[samples::CUSTOM_LIMIT_SHOWN], ok);
+        let sent = json!({
+            "kind": "volume", "on": ["create"], "expression": "true", "message": "Yes.",
+        });
+        let stale_too = json!({"etag": crate::revision::etag(testing::cluster(), 1)});
+        let unread = || with(|s| s.custom_limits_read = false);
+        return Some(match route.verb {
+            Verb::Get => {
+                let row = row(ask(live(), "", "")).refuses(503, ask(unread(), "", ""));
+                Row {
+                    all: Some(row.shown.clone()),
+                    ..row
+                }
+            }
+            Verb::Post => row(ask(live(), "custom_limit_id=new", &sent))
+                .refuses(400, ask(live(), "custom_limit_id=new", "{"))
+                .refuses(409, ask(live(), "custom_limit_id=prod-size", &sent)),
+            Verb::Patch => row(ask(live(), "", json!({"expression": "true"})))
+                .refuses(400, ask(live(), "", json!({"kind": "volume"})))
+                .refuses(409, ask(live(), "", stale_too)),
+            Verb::Delete if single => {
+                nothing(ask(live(), "", "")).refuses(409, ask(live(), &stale, ""))
+            }
+            Verb::Delete => nothing(ask(unread(), "", "")).refuses(400, ask(live(), "", "")),
+            _ => return None,
+        });
+    }
+
     if route.path.ends_with("/policy") {
         let mut row = Row::new(&[samples::POLICY_SHOWN], ask(live(), "", ""));
         let mut all = row.shown.clone();
@@ -1025,6 +1087,7 @@ fn row(route: &Route) -> Option<Row> {
 struct Env {
     st: AppState,
     store: Store,
+    _formulas: FormulaProgram,
     _dir: tempfile::TempDir,
 }
 
@@ -1037,9 +1100,12 @@ impl Env {
             |_, _, _| async { Ok(GUEST.to_vec()) },
             |_, _, _| async { Err(crate::ConsoleError::Unreachable) },
         );
+        let formulas = FormulaProgram::start(dir.path().join("f"), FormulaProgram::takes_all);
+        st.formulas = formulas.formulas();
         let e = Self {
             st,
             store,
+            _formulas: formulas,
             _dir: dir,
         };
         let node = &samples::instance().status;

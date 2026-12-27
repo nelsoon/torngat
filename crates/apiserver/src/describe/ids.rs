@@ -2,7 +2,7 @@
 
 /// The ids of the calls that share a permission or need none. Every other call is named after its
 /// permission.
-pub(super) const SHARED: [(&str, &str); 59] = [
+pub(super) const SHARED: [(&str, &str); 67] = [
     ("GET /v1/version", "version.get"),
     ("GET /v1/roles", "iam.predefinedRoles.list"),
     ("GET /v1/roles/{role}", "iam.predefinedRoles.get"),
@@ -58,6 +58,35 @@ pub(super) const SHARED: [(&str, &str); 59] = [
         "iam.identityProviders.enable",
     ),
     ("GET /v1/orgs/{org}", "tenancy.organizations.get"),
+    ("GET /v1/orgs/{org}/constraints", "tenancy.constraints.get"),
+    (
+        "PUT /v1/orgs/{org}/constraints",
+        "tenancy.constraints.update",
+    ),
+    (
+        "GET /v1/orgs/{org}/constraints/custom",
+        "tenancy.customLimits.list",
+    ),
+    (
+        "POST /v1/orgs/{org}/constraints/custom",
+        "tenancy.customLimits.create",
+    ),
+    (
+        "DELETE /v1/orgs/{org}/constraints/custom",
+        "tenancy.customLimits.deleteUnreadable",
+    ),
+    (
+        "GET /v1/orgs/{org}/constraints/custom/{limit}",
+        "tenancy.customLimits.get",
+    ),
+    (
+        "PATCH /v1/orgs/{org}/constraints/custom/{limit}",
+        "tenancy.customLimits.update",
+    ),
+    (
+        "DELETE /v1/orgs/{org}/constraints/custom/{limit}",
+        "tenancy.customLimits.delete",
+    ),
     ("GET /v1/orgs/{org}/catalog/images", "catalog.images.list"),
     (
         "GET /v1/orgs/{org}/catalog/images/{image}",

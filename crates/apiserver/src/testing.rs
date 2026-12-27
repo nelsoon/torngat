@@ -4,10 +4,11 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeMap;
-use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use serde_json::{Value, json};
 use tokio_rustls::rustls;
 use torngat_pki::admin::AdminFingerprint;
 use torngat_seam::Caller;
@@ -273,6 +274,98 @@ pub fn state(store: &Store, dir: &Path) -> AppState {
         scheduler: torngat_seam::SchedulerStatusHandle::default(),
         places: crate::places::Places::default(),
         loads: crate::load::Loads::default(),
+        formulas: crate::Formulas::default(),
+    }
+}
+
+/// A stand-in for the formula program (`formulas/`), on a socket: it speaks the protocol and knows
+/// no CEL. Ends when it is dropped.
+#[derive(Debug)]
+pub struct FormulaProgram {
+    socket: PathBuf,
+    /// Each request as it came.
+    asked: Arc<Mutex<Vec<Vec<u8>>>>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+impl FormulaProgram {
+    /// Answers each request, on a connection at `socket`, with the results that `says` gives for it;
+    /// `None` ends the connection, as when the program ends.
+    pub fn start(
+        socket: PathBuf,
+        says: impl Fn(&Value) -> Option<Value> + Send + Sync + 'static,
+    ) -> Self {
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let asked = Arc::<Mutex<Vec<_>>>::default();
+        let (says, seen) = (Arc::new(says), asked.clone());
+        let server = tokio::spawn(async move {
+            let mut open = tokio::task::JoinSet::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                let (says, seen) = (says.clone(), seen.clone());
+                open.spawn(async move { answer_formulas(stream, &*says, &seen).await });
+            }
+        });
+        Self {
+            socket,
+            asked,
+            server,
+        }
+    }
+
+    /// What a check of any formula answers: it can be kept, and reads nothing.
+    pub fn takes_all(request: &Value) -> Option<Value> {
+        let formulas = request["formulas"].as_array().unwrap();
+        let measured = json!({"names": [], "depth": 1, "nodes": 1});
+        Some(formulas.iter().map(|_| measured.clone()).collect())
+    }
+
+    /// The API's side of it, with time enough on a loaded machine.
+    pub fn formulas(&self) -> crate::Formulas {
+        let mut client = torngat_formula_client::Formulas::new(self.socket.clone());
+        client.set_within(Duration::from_secs(20));
+        crate::Formulas::new(client)
+    }
+
+    /// Every request so far.
+    pub fn asked(&self) -> Vec<Value> {
+        let asked = self.asked.lock().unwrap();
+        let requests = asked.iter().map(|r| serde_json::from_slice(r).unwrap());
+        requests.collect()
+    }
+}
+
+impl Drop for FormulaProgram {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+async fn answer_formulas(
+    mut stream: tokio::net::UnixStream,
+    says: &(dyn Fn(&Value) -> Option<Value> + Send + Sync),
+    asked: &Mutex<Vec<Vec<u8>>>,
+) {
+    use torngat_api::custom_limit::LimitedKind;
+    use torngat_formula_client::PROTOCOL;
+    use torngat_formula_client::frame::{read_frame, write_frame};
+    let mut greeted = false;
+    while let Ok(body) = read_frame(&mut stream).await {
+        let request: Value = serde_json::from_slice(&body).unwrap();
+        let said = if greeted {
+            asked.lock().unwrap().push(body);
+            let Some(results) = says(&request) else {
+                return;
+            };
+            json!({"id": request["id"], "results": results})
+        } else {
+            greeted = true;
+            let views = LimitedKind::ALL.map(LimitedKind::view);
+            json!({"protocol": PROTOCOL, "views": views, "implementation": "stand-in 1"})
+        };
+        let said = said.to_string();
+        if write_frame(&mut stream, said.as_bytes()).await.is_err() {
+            return;
+        }
     }
 }
 

@@ -1940,6 +1940,7 @@ fn api_app(three: &Three, id: NodeId) -> axum::Router {
         runs: torngat_apiserver::Runs::Services,
         places: torngat_apiserver::places::Places::default(),
         loads: torngat_apiserver::load::Loads::default(),
+        formulas: torngat_apiserver::Formulas::default(),
         scheduler: torngat_seam::SchedulerStatusHandle::default(),
     };
     torngat_apiserver::testing::both_sides(state)

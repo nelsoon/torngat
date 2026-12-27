@@ -821,6 +821,36 @@
         },
         "type": "object"
       },
+      "CreateCustomLimitRequest": {
+        "additionalProperties": false,
+        "description": "The body that makes a custom limit. Its name is in the address. Not enforced yet: no request is checked against a custom limit.",
+        "properties": {
+          "expression": {
+            "description": "The formula, in CEL. The request passes when it is true.",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/LimitedKindInput"
+          },
+          "message": {
+            "description": "What the person whose request is refused reads.",
+            "type": "string"
+          },
+          "on": {
+            "items": {
+              "$ref": "#/components/schemas/LimitedMethodInput"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "kind",
+          "on",
+          "expression",
+          "message"
+        ],
+        "type": "object"
+      },
       "CreateDenyRuleRequest": {
         "additionalProperties": false,
         "description": "Body of a `POST` on an organization's `denyRules`.",
@@ -1014,6 +1044,74 @@
         },
         "required": [
           "name"
+        ],
+        "type": "object"
+      },
+      "CustomLimitView": {
+        "description": "A custom limit, as it is answered. Who made or changed it is in the record alone: every member reads this answer. Not enforced yet: no request is checked against it.",
+        "properties": {
+          "create_time": {
+            "$ref": "#/components/schemas/Time"
+          },
+          "etag": {
+            "$ref": "#/components/schemas/Etag",
+            "description": "Of all the custom limits of the organization together: a change of another one makes it old."
+          },
+          "expression": {
+            "description": "The formula, in CEL. The request passes when it is true.",
+            "type": "string"
+          },
+          "kind": {
+            "$ref": "#/components/schemas/LimitedKind"
+          },
+          "message": {
+            "description": "What the person whose request is refused reads.",
+            "type": "string"
+          },
+          "name": {
+            "$ref": "#/components/schemas/Name"
+          },
+          "on": {
+            "items": {
+              "$ref": "#/components/schemas/LimitedMethod"
+            },
+            "type": "array"
+          },
+          "update_time": {
+            "$ref": "#/components/schemas/Time"
+          }
+        },
+        "required": [
+          "name",
+          "kind",
+          "on",
+          "expression",
+          "message",
+          "etag",
+          "create_time",
+          "update_time"
+        ],
+        "type": "object"
+      },
+      "CustomLimitViewList": {
+        "description": "One page of a list.",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/CustomLimitView"
+            },
+            "type": "array"
+          },
+          "next_page_token": {
+            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
         ],
         "type": "object"
       },
@@ -3311,6 +3409,40 @@
           }
         },
         "type": "object"
+      },
+      "LimitedKind": {
+        "description": "What a custom limit is on. Known values: `instance`, `volume`, `network`, `image`. A later release may add others.",
+        "type": "string"
+      },
+      "LimitedKindInput": {
+        "description": "What a custom limit is on.",
+        "oneOf": [
+          {
+            "enum": [
+              "instance",
+              "volume",
+              "network"
+            ],
+            "type": "string"
+          },
+          {
+            "const": "image",
+            "description": "An image of a project. The platform's are not concerned.",
+            "type": "string"
+          }
+        ]
+      },
+      "LimitedMethod": {
+        "description": "When a custom limit is looked at. Known values: `create`, `update`. A later release may add others.",
+        "type": "string"
+      },
+      "LimitedMethodInput": {
+        "description": "When a custom limit is looked at.",
+        "enum": [
+          "create",
+          "update"
+        ],
+        "type": "string"
       },
       "MaxInstance": {
         "description": "`null`: no limit.",
@@ -6632,6 +6764,601 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Constraints"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "tenancy.constraints.update",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/constraints/custom": {
+      "delete": {
+        "operationId": "tenancy.customLimits.deleteUnreadable",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Empty"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "tenancy.constraints.update",
+        "x-torngat-scope": "organization"
+      },
+      "get": {
+        "operationId": "tenancy.customLimits.list",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "Most objects in a page: 100 if absent, never more than 1000.",
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "format": "uint",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          {
+            "description": "The `next_page_token` of the page before; absent for the first page.",
+            "in": "query",
+            "name": "page_token",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
+            "in": "query",
+            "name": "consistency",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Consistency"
+            }
+          },
+          {
+            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
+            "in": "query",
+            "name": "min_revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomLimitViewList"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-paged": true,
+        "x-torngat-permission": "tenancy.constraints.get",
+        "x-torngat-scope": "organization"
+      },
+      "post": {
+        "operationId": "tenancy.customLimits.create",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The name of the new custom limit.",
+            "in": "query",
+            "name": "custom_limit_id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateCustomLimitRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomLimitView"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "tenancy.constraints.update",
+        "x-torngat-scope": "organization"
+      }
+    },
+    "/v1/orgs/{org}/constraints/custom/{limit}": {
+      "delete": {
+        "operationId": "tenancy.customLimits.delete",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The custom limit's name.",
+            "in": "path",
+            "name": "limit",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The object's `metadata.etag` as it was read: refused if the object has changed since.",
+            "in": "query",
+            "name": "etag",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Empty"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "tenancy.constraints.update",
+        "x-torngat-scope": "organization"
+      },
+      "get": {
+        "operationId": "tenancy.customLimits.get",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The custom limit's name.",
+            "in": "path",
+            "name": "limit",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "`leader`: a read is answered from the newest state, never from a copy that may be some seconds old.",
+            "in": "query",
+            "name": "consistency",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/Consistency"
+            }
+          },
+          {
+            "description": "A state at least as new as this one is read: an etag that the server gave, without its quotes.",
+            "in": "query",
+            "name": "min_revision",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomLimitView"
+                }
+              }
+            },
+            "description": "The answer."
+          },
+          "307": {
+            "$ref": "#/components/responses/Error307"
+          },
+          "400": {
+            "$ref": "#/components/responses/Error400"
+          },
+          "401": {
+            "$ref": "#/components/responses/Error401"
+          },
+          "403": {
+            "$ref": "#/components/responses/Error403"
+          },
+          "404": {
+            "$ref": "#/components/responses/Error404"
+          },
+          "405": {
+            "$ref": "#/components/responses/Error405"
+          },
+          "408": {
+            "$ref": "#/components/responses/Error408"
+          },
+          "409": {
+            "$ref": "#/components/responses/Error409"
+          },
+          "429": {
+            "$ref": "#/components/responses/Error429"
+          },
+          "431": {
+            "$ref": "#/components/responses/Error431"
+          },
+          "500": {
+            "$ref": "#/components/responses/Error500"
+          },
+          "503": {
+            "$ref": "#/components/responses/Error503"
+          }
+        },
+        "security": [
+          {
+            "adminKey": []
+          },
+          {
+            "session": []
+          }
+        ],
+        "x-torngat-permission": "tenancy.constraints.get",
+        "x-torngat-scope": "organization"
+      },
+      "patch": {
+        "operationId": "tenancy.customLimits.update",
+        "parameters": [
+          {
+            "description": "The organization's name.",
+            "in": "path",
+            "name": "org",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          },
+          {
+            "description": "The custom limit's name.",
+            "in": "path",
+            "name": "limit",
+            "required": true,
+            "schema": {
+              "$ref": "#/components/schemas/Name"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "additionalProperties": false,
+                "description": "The body that changes a custom limit. What is left out stays as it is; `null` is refused. The limit is there all along: as it was until the change is made, and as it is from then on. Its `kind` does not change. The other fields may be sent as the limit has them: they change nothing, and refuse the change if they are not.",
+                "properties": {
+                  "create_time": {
+                    "$ref": "#/components/schemas/Time",
+                    "readOnly": true
+                  },
+                  "etag": {
+                    "$ref": "#/components/schemas/Etag",
+                    "description": "Refuses the change when a custom limit of the organization changed since this etag was read."
+                  },
+                  "expression": {
+                    "type": "string"
+                  },
+                  "kind": {
+                    "$ref": "#/components/schemas/LimitedKind",
+                    "readOnly": true
+                  },
+                  "message": {
+                    "type": "string"
+                  },
+                  "name": {
+                    "$ref": "#/components/schemas/Name",
+                    "readOnly": true
+                  },
+                  "on": {
+                    "description": "The whole new list.",
+                    "items": {
+                      "$ref": "#/components/schemas/LimitedMethodInput"
+                    },
+                    "type": "array"
+                  },
+                  "update_time": {
+                    "$ref": "#/components/schemas/Time",
+                    "readOnly": true
+                  }
+                },
+                "type": "object"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CustomLimitView"
                 }
               }
             },

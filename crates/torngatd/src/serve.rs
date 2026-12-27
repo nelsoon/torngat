@@ -53,7 +53,7 @@ use torngat_apiserver::load::Loads;
 use torngat_apiserver::places::Places;
 use torngat_apiserver::routes::Side;
 use torngat_apiserver::{
-    AppState, Listener, Runs, ServeError, serve_customers_until, serve_tls_until,
+    AppState, Formulas, Listener, Runs, ServeError, serve_customers_until, serve_tls_until,
 };
 use torngat_controller::{CertSlot, Liveness, STOP_GRACE, Serving, Stop, local_channel};
 use torngat_members::leader::{Current, Leader, Leading};
@@ -286,6 +286,7 @@ async fn services(a: &Args, client: Client) -> Res<Running> {
         runs: Runs::Services,
         places: places.clone(),
         loads: Loads::default(),
+        formulas: Formulas::default(),
     };
     let (stop, stopped) = Stop::new();
     let control = torngat_controller::tls::listen(at.control, torngat_controller::CONTROL_BACKLOG)?;
@@ -504,6 +505,7 @@ fn without_services(data: &Path, at: Addresses, client: Client) -> Res<Running> 
         // It serves its version alone, which takes no place.
         places: Places::operators(),
         loads: Loads::default(),
+        formulas: Formulas::default(),
         // No scheduler runs on a standby: `status.scheduler` is never shown here.
         scheduler: SchedulerStatusHandle::default(),
     };
