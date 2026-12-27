@@ -8,7 +8,9 @@
 //! the text before any parser gets it.
 //!
 //! They are written at `/v1/orgs/{org}/constraints/custom`, and stored together, in one record
-//! ([`CustomLimitsRecord`]). Nothing asks them yet: no request is refused for one.
+//! ([`CustomLimitsRecord`]). A create or a change that one is on passes when it is clearly true:
+//! refused with [`Violation`]s when one is false, and with [`ConstraintFailed`] when none is and one
+//! has no answer.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -81,8 +83,8 @@ pub struct CustomLimit {
     pub message: String,
 }
 
-/// The body that makes a custom limit. Its name is in the address. Not enforced yet: no request is
-/// checked against a custom limit.
+/// The body that makes a custom limit. Its name is in the address. It is on what is made or changed
+/// from then on: what exists stays.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
@@ -173,7 +175,7 @@ impl UpdateCustomLimitRequest {
 }
 
 /// A custom limit, as it is answered. Who made or changed it is in the record alone: every member
-/// reads this answer. Not enforced yet: no request is checked against it.
+/// reads this answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CustomLimitView {
@@ -307,7 +309,7 @@ pub struct ConstraintFailed {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Failure {
-    /// The limit's name, as in [`Violation::constraint`].
+    /// The limit's name, as a violation gives it: `custom/<name>`.
     pub constraint: String,
     /// Where it is set: `orgs/<org>`.
     pub set_on: String,

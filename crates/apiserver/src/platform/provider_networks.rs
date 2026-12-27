@@ -153,9 +153,8 @@ pub async fn update_provider_network(
         Ok(pn)
     };
     let by = by.changing()?;
-    let put = async |change: Change<ProviderNetworkSpec>| {
-        put_held(&st, &by, &Scope::Platform, change).await
-    };
+    let put =
+        async |change: Change<ProviderNetwork>| put_held(&st, &by, &Scope::Platform, change).await;
     let read = |v| decode(&st, v);
     let at = PROVIDER_NETWORKS.at(&Scope::Platform, &n)?;
     let upd = body(b)?;

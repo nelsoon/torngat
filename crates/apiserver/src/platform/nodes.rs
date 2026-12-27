@@ -148,7 +148,7 @@ pub async fn update_node(
         }
         super::members::check_roles(&st, &old, &new).await
     };
-    let write = async |c: Change<NodeSpec>| {
+    let write = async |c: Change<Node>| {
         let (key, value, rev) = (c.key, c.value, c.revision);
         // A change of labels alone is not seen by `check`: the phase is read here, in the value
         // written on condition of `rev` (its status is the one read there).

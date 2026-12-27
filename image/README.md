@@ -60,11 +60,13 @@ Debian 13, so it links against the image's libraries:
 
 ```sh
 cargo build --release -p torngatd --locked
-sudo image/build.sh --dev --torngatd target/release/torngatd --authorized-keys ~/.ssh/id_ed25519.pub
+(cd formulas && CGO_ENABLED=0 go build -mod=vendor -trimpath -buildvcs=false -ldflags=-s -o ../target/release/torngat-formulas ./cmd/torngat-formulas)
+sudo image/build.sh --dev --torngatd target/release/torngatd --formulas target/release/torngat-formulas --authorized-keys ~/.ssh/id_ed25519.pub
 ```
 
 The formula program ([formulas/README.md](../formulas/README.md)) is a second program of the extension: build it with
-the Go of `formulas/go.mod` and add `--formulas PATH`. Without it the extension has none, and the build says so.
+the Go of `formulas/go.mod`. The build stops without it, as a controller without it refuses what customers' limits with a
+formula are on.
 
 This is a lab image (`--dev`, with development keys it creates); a release build, without `--dev`,
 needs the release keys (see [Signing keys](#signing-keys)). It writes

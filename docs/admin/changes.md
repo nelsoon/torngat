@@ -86,13 +86,14 @@ What else changes:
   answered `503 UNAVAILABLE` with `Retry-After: 1`, and nothing was done.
 - When a node's membership ends, and at `torngatd member reset`, its directory is emptied too.
 - The platform extension of a release also has the formula program, `torngat-formulas.service`, as the user
-  `torngat-formulas`, which this host image makes too. It checks the formulas that customers write in custom
-  limits: without it none can be made or given another formula (`503`), and all else goes on. The same program runs a
+  `torngat-formulas`, which this host image makes too. It checks and runs the formulas that customers write in custom
+  limits: without it none can be made or given another formula, and nothing that an organization has such a limit on (instances,
+  volumes, images or networks) can be made or changed there (`503`). Deletes, stops, organizations without such limits and all else go on. The same program runs a
   second time as `torngat-formulas-conditions.service`, with a user of that name, for the conditions of roles and deny
   rules; nothing uses that one yet. Each takes about 10 MB of memory without work and at
   most 256 MiB. They start and stop with the controller program, and a later host update's trial boot
-  waits for both to run. `systemctl cat torngat-formulas` says whether a node has it. An extension you build yourself
-  can be without it. After a change to one, the programs that run go on until `systemctl stop torngat-formulas
+  waits for both to run. `systemctl cat torngat-formulas` says whether a node has it. `image/build.sh` now needs
+  `--formulas PATH` too. After a change to one, the programs that run go on until `systemctl stop torngat-formulas
   torngat-formulas-conditions` or the next reboot.
 - When a machine runs out of memory, the customers' program is the first of a controller's programs to be stopped and
   the controller program the last.
@@ -547,6 +548,14 @@ of its reads, lists, creates and changes:
   somebody sets them, and what exists then stays as it is.
 - A create or a change over a limit answers `400` with the new status `CONSTRAINT_VIOLATED`. The limits hold for the
   administrator's key too.
+- An organization's `admin` can add limits with a formula of its own, at `/v1/orgs/{org}/constraints/custom`
+  ([Limits with a formula](../user/projects.md#limits-with-a-formula)). **Those that were saved with an earlier build held nothing
+  back; from this one on they refuse**: list them after the update and delete those that were a trial. A formula that cannot be
+  answered for a request refuses it with the new status `CONSTRAINT_FAILED`.
+- After an update with another version of the formula program, each create and change that such a limit is on asks the program
+  twice, as the limits were checked by the version before. Nothing is refused for that, but the program is full sooner. It
+  ends for an organization once the formula of each of its limits is written anew: an `admin` changes it in any way that
+  means the same, a space say.
 
 ## Roles can be given on organizations and projects
 

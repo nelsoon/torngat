@@ -13,6 +13,13 @@ on:
       - api/src/custom_limit.rs
       - api/src/custom_limit/**
       - api/examples/scan.rs
+      - crates/apiserver/examples/limits.rs
+      - crates/apiserver/src/constraints.rs
+      - crates/apiserver/src/custom_limits.rs
+      - crates/apiserver/src/custom_limits/**
+      - crates/apiserver/src/creates.rs
+      - crates/apiserver/src/crud.rs
+      - crates/apiserver/src/formulas.rs
       - api/src/lib.rs
       - Cargo.toml
       - Cargo.lock
@@ -33,6 +40,13 @@ on:
       - api/src/custom_limit.rs
       - api/src/custom_limit/**
       - api/examples/scan.rs
+      - crates/apiserver/examples/limits.rs
+      - crates/apiserver/src/constraints.rs
+      - crates/apiserver/src/custom_limits.rs
+      - crates/apiserver/src/custom_limits/**
+      - crates/apiserver/src/creates.rs
+      - crates/apiserver/src/crud.rs
+      - crates/apiserver/src/formulas.rs
       - api/src/lib.rs
       - Cargo.toml
       - Cargo.lock

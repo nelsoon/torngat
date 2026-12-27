@@ -678,7 +678,7 @@ pub(crate) async fn update_in(
         }
         status_after(&what, &old, &new, now()).map(NewStatus)
     };
-    let write = async |c: Change<IdentityProviderSpec>| {
+    let write = async |c: Change<IdentityProvider>| {
         let done = put(&within, c.key, c.value, c.revision).await?;
         let uid = uid.get().copied().unwrap_or_default();
         log_change(by, KIND, &what, uid, "changed", &done);

@@ -1,7 +1,9 @@
 //! The limits of an organization (#561): their route, and what asks them.
 //!
 //! They bind what a request makes or makes larger in a project, whoever sends it: a person, an
-//! account, and the administrator's key too, which can change them. Nothing else asks them: what
+//! account, and the administrator's key too, which can change them. The organization's own limits
+//! ([`crate::custom_limits`]) are asked with them, of every create and change of a kind that they are
+//! on, and what is said here of both holds for those too. Nothing else asks them: what
 //! the platform writes by itself (the boot disk of an instance that was let in, the volumes of an
 //! image) follows from a request that did, and a restore writes back what the backup holds, the
 //! limits with the rest.
@@ -16,23 +18,27 @@
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Path, State};
-use torngat_api::compute::InstanceSpec;
+use serde::Serialize;
+use torngat_api::compute::{InstanceSpec, PowerState};
 use torngat_api::constraints::{
     self as limits, Constraints, ConstraintsRecord, ConstraintsSpec, ProjectImages,
     PutConstraintsRequest, Unreadable, Violation,
 };
+use torngat_api::custom_limit::LimitedKind;
+use torngat_api::custom_limit::views::{ImageView, InstanceView, NetworkView, Seen, VolumeView};
 use torngat_api::image::ImageSpec;
 use torngat_api::network::{
     HostNetworkSpec, NetworkSpec, PoolScope, ProviderNetwork, ProviderNetworkSpec,
 };
 use torngat_api::storage::{StoragePoolSpec, VolumeSpec, VolumeTypeSpec};
-use torngat_api::{Name, Scope};
+use torngat_api::{Name, Object, Scope};
 use torngat_iam::Principal;
 use torngat_store::{Condition, Key, Operation, StoreError, Versioned};
 
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::crud::invalid;
+use crate::custom_limits::judged;
 use crate::handlers::{body, in_own_task, name, now, store_key};
 use crate::merge::Flat;
 use crate::networks::{PROVIDER_NETWORKS, exists};
@@ -57,13 +63,25 @@ pub(crate) enum Ask<'a> {
 
 /// A spec that objects are made of: what a create or a change of one must be checked with, so that
 /// none goes without. Every kind says both for itself.
-pub(crate) trait Asks {
+pub(crate) trait Asks: Sized {
     /// The volume type it names: its record is a condition of the create.
     fn volume_type(&self) -> Option<&Name>;
 
     /// What it asks more than `old`, the object's spec before; `None`: all of it, as it is made.
     /// What does not grow asks nothing: a limit set since then is on nobody's way.
     fn asks(&self, old: Option<&Self>) -> Vec<Ask<'_>>;
+
+    /// What a custom limit reads of an object of it.
+    type View: Default + Serialize + Send + Sync + 'static;
+
+    /// The kind that a custom limit names for it, and the object `of` as its formula reads it.
+    /// `None`: no custom limit is ever on it.
+    fn seen<So>(of: &Object<Self, So>) -> Option<(LimitedKind, Seen<Self::View>)>;
+
+    /// Whether all that it changes of `old` is that it stops.
+    fn only_stops(&self, _old: &Self) -> bool {
+        false
+    }
 }
 
 /// `ask` of `new`, if that is more than there was.
@@ -86,6 +104,20 @@ impl Asks for InstanceSpec {
         ];
         asks.into_iter().flatten().collect()
     }
+
+    type View = InstanceView;
+
+    fn seen<So>(of: &Object<Self, So>) -> Option<(LimitedKind, Seen<InstanceView>)> {
+        Some((LimitedKind::Instance, of.into()))
+    }
+
+    fn only_stops(&self, old: &Self) -> bool {
+        let stopped = Self {
+            power_state: PowerState::Stopped,
+            ..old.clone()
+        };
+        *self == stopped
+    }
 }
 
 impl Asks for VolumeSpec {
@@ -98,6 +130,12 @@ impl Asks for VolumeSpec {
         let grows = more(old.map(|o| o.size_gib), self.size_gib, size);
         grows.into_iter().collect()
     }
+
+    type View = VolumeView;
+
+    fn seen<So>(of: &Object<Self, So>) -> Option<(LimitedKind, Seen<VolumeView>)> {
+        Some((LimitedKind::Volume, of.into()))
+    }
 }
 
 impl Asks for ImageSpec {
@@ -109,6 +147,12 @@ impl Asks for ImageSpec {
     fn asks(&self, old: Option<&Self>) -> Vec<Ask<'_>> {
         let new = old.is_none().then(|| Ask::Image(self.source.url.is_some()));
         new.into_iter().collect()
+    }
+
+    type View = ImageView;
+
+    fn seen<So>(of: &Object<Self, So>) -> Option<(LimitedKind, Seen<ImageView>)> {
+        Some((LimitedKind::Image, of.into()))
     }
 }
 
@@ -124,6 +168,12 @@ impl Asks for NetworkSpec {
             _ => Vec::new(),
         }
     }
+
+    type View = NetworkView;
+
+    fn seen<So>(of: &Object<Self, So>) -> Option<(LimitedKind, Seen<NetworkView>)> {
+        Some((LimitedKind::Network, of.into()))
+    }
 }
 
 /// The specs of the platform's own objects, which are in no organization.
@@ -137,6 +187,12 @@ macro_rules! of_the_platform {
             fn asks(&self, _: Option<&Self>) -> Vec<Ask<'_>> {
                 Vec::new()
             }
+
+            type View = ();
+
+            fn seen<So>(_: &Object<Self, So>) -> Option<(LimitedKind, Seen<()>)> {
+                None
+            }
         }
     )*};
 }
@@ -149,20 +205,49 @@ of_the_platform!(
 
 // ---------- the check ----------
 
-/// Checks what a request `asks` in `scope` against the limits of its organization, as they are now:
-/// refused with every limit it goes over, or the condition that they are still these, for the write.
-/// `None` when nothing is asked, or of the platform, which has no limits. A record that cannot be
+/// Checks the object `new` in `scope`, as it would be stored, a create or a change of `old`, against
+/// the limits of its organization, as they are now: refused with every limit it goes over, those of
+/// the organization's own that are false too, or the conditions that they are still these, for the
+/// write. None when nothing is asked, or of the platform, which has no limits. A record that cannot be
 /// read refuses with `503`: it is never taken for no limit.
-pub(crate) async fn held(
+///
+/// A limit that the request goes over is said also when another cannot be asked: nothing that is
+/// answered later would let it pass.
+pub(crate) async fn held<S: Asks, So>(
+    st: &AppState,
+    scope: &Scope,
+    old: Option<&Object<S, So>>,
+    new: &Object<S, So>,
+) -> Result<Vec<Condition>, ApiError> {
+    let asks = new.spec.asks(old.map(|old| &old.spec));
+    let fixed = fixed(st, scope, &asks);
+    let (fixed, own) = tokio::join!(fixed, judged(st, scope, old, new));
+    let (mut over, as_read) = fixed?;
+    let own = match own {
+        Err(_) if !over.is_empty() => return Err(ApiError::ConstraintViolated(over)),
+        own => own?,
+    };
+    over.extend(own.over);
+    if !over.is_empty() {
+        return Err(ApiError::ConstraintViolated(over));
+    }
+    if !own.failed.is_empty() {
+        return Err(ApiError::ConstraintFailed(own.failed));
+    }
+    Ok(as_read.into_iter().chain(own.as_read).collect())
+}
+
+/// What `asks` go over of the fixed limits, and the condition that these are as read, if they were.
+async fn fixed(
     st: &AppState,
     scope: &Scope,
     asks: &[Ask<'_>],
-) -> Result<Option<Condition>, ApiError> {
+) -> Result<(Vec<(String, Violation)>, Option<Condition>), ApiError> {
     let (Scope::Project { org, .. } | Scope::Organization { org }) = scope else {
-        return Ok(None);
+        return Ok((Vec::new(), None));
     };
     if asks.is_empty() {
-        return Ok(None);
+        return Ok((Vec::new(), None));
     }
     let key = constraints_key(org)?;
     let (spec, as_read) = match st.seam.get(&key).await? {
@@ -190,11 +275,7 @@ pub(crate) async fn held(
         };
         over.extend(violation(&spec, *ask, external, org));
     }
-    if over.is_empty() {
-        Ok(Some(as_read))
-    } else {
-        Err(ApiError::ConstraintViolated(over))
-    }
+    Ok((over, Some(as_read)))
 }
 
 /// The limit of `spec` that `ask` goes over, and what is said of it. `external`: the provider network

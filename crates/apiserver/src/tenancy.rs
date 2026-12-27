@@ -536,7 +536,7 @@ where
     };
     let of = &within.of;
     let (kind, scope, n) = record_of(of)?;
-    let write = async |c: Change<S>| {
+    let write = async |c: Change<Object<S, So>>| {
         let done = put_within(&within, c.key, c.value, c.revision).await?;
         log_write(by, of, within.uid, "changed", &done);
         Ok(done)

@@ -70,4 +70,7 @@ cargo build --quiet --locked -p torngat-api -p torngat-formula-client --example 
 target=${CARGO_TARGET_DIR:-$top/target}/debug/examples
 (cd formulas && go run ./internal/scancheck "$target/scan" 200000)
 "$target/program" "$tmp/one" formulas/internal/formula/testdata
+# Through the API itself.
+cargo build --quiet --locked -p torngat-apiserver --features test-util --example limits
+"$target/limits" "$tmp/one"
 echo "formulas-check: all checks passed"

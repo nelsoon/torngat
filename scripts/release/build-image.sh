@@ -4,7 +4,7 @@
 #   scripts/release/build-image.sh --torngatd PATH --formulas PATH --out DIR          (a release: the release keys)
 #   scripts/release/build-image.sh --torngatd PATH --formulas PATH --out DIR --dev    (a dry run: throwaway keys)
 #
-# Both programs are required: image/build.sh goes on without the formula program (#561), a release does not.
+# Both programs are required, as image/build.sh requires them (#561).
 #
 # A release takes the two release keys from the environment variables RELEASE_SIGNING_KEY and
 # RELEASE_PCR_KEY (each the key file in base64, docs/RELEASING.md) and stops if either is

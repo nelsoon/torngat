@@ -10,6 +10,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use torngat_api::Scope;
 use torngat_api::constraints::{ConstraintViolated, Violation};
+use torngat_api::custom_limit::{ConstraintFailed, Failure};
 use torngat_api::error::{ErrorBody, ErrorDetail, ErrorInfo, Status};
 use torngat_api::iam::{
     ACCOUNT_DISABLED, DENIED_BY_RULE, KEY_EXPIRED, MAX_CUSTOM_ROLES_NAMED, MAX_DENY_RULES_NAMED,
@@ -116,6 +117,15 @@ pub enum ApiError {
     /// The request goes over limits of its organization (#561): all of them, with a text for each.
     #[error("{}", .0.iter().map(|(text, _)| text.as_str()).collect::<Vec<_>>().join("; "))]
     ConstraintViolated(Vec<(String, Violation)>),
+    /// Custom limits of its organization have no answer for the request, and none that has one refuses
+    /// it (#561). To come again does not help.
+    #[error(
+        "{} of {} could not be checked for this request, so nothing was made or changed: ask an \
+         administrator of the organization",
+        .0.iter().map(|f| f.constraint.as_str()).collect::<Vec<_>>().join(", "),
+        .0.first().map_or("the organization", |f| f.set_on.as_str())
+    )]
+    ConstraintFailed(Vec<Failure>),
     /// The limits of the organization, which the request must be checked against, cannot be read:
     /// `503` without `Retry-After`, as it stays so until they are set again. Its reason is what
     /// tells a client that nothing was done, which a `503` like that does not say otherwise.
@@ -372,6 +382,7 @@ kinds! {
     Aborted: CONFLICT Aborted false,
     FailedPrecondition: BAD_REQUEST FailedPrecondition false,
     ConstraintViolated: BAD_REQUEST ConstraintViolated false,
+    ConstraintFailed: BAD_REQUEST ConstraintFailed false,
     LimitsUnreadable: SERVICE_UNAVAILABLE Unavailable false,
     CustomLimitsUnreadable: SERVICE_UNAVAILABLE Unavailable false,
     FormulasUnanswered: SERVICE_UNAVAILABLE Unavailable true,
@@ -464,7 +475,7 @@ impl ApiError {
     /// `ErrorInfo`, or which role binding gives the same, which key of the account it is already, or that the limits cannot be read; or `FROZEN`
     /// as that, with what is frozen, the freeze's id, its level and the operator's reason; or the
     /// permission it lacks and the roles that would do ([`torngat_api::iam::PermissionDenied`]); or the
-    /// limits it goes over ([`torngat_api::constraints::ConstraintViolated`]).
+    /// limits it goes over ([`torngat_api::constraints::ConstraintViolated`]), or those without an answer.
     fn detail(&self) -> Option<ErrorDetail> {
         let place = || BTreeMap::from([("place".to_owned(), "request".to_owned())]);
         let none = BTreeMap::new();
@@ -538,6 +549,11 @@ impl ApiError {
                 let violations = over.iter().map(|(_, v)| v.clone()).collect();
                 return Some(ErrorDetail::ConstraintViolated(ConstraintViolated {
                     violations,
+                }));
+            }
+            ApiError::ConstraintFailed(failures) => {
+                return Some(ErrorDetail::ConstraintFailed(ConstraintFailed {
+                    failures: failures.clone(),
                 }));
             }
             _ => return None,
@@ -779,6 +795,10 @@ mod tests {
                 r#"{"error":{"code":400,"details":[{"@type":"api.torngat/ConstraintViolated","violations":[{"constraint":"max_disks","field":"spec.disks","limit":"4","set_on":"orgs/acme"}]}],"message":"too many","status":"CONSTRAINT_VIOLATED"}}"#,
             ),
             (
+                ApiError::ConstraintFailed(vec![Failure::new(&acme, &acme)]),
+                r#"{"error":{"code":400,"details":[{"@type":"api.torngat/ConstraintFailed","failures":[{"constraint":"custom/acme","set_on":"orgs/acme"}]}],"message":"custom/acme of orgs/acme could not be checked for this request, so nothing was made or changed: ask an administrator of the organization","status":"CONSTRAINT_FAILED"}}"#,
+            ),
+            (
                 ApiError::LimitsUnreadable(acme.clone()),
                 r#"{"error":{"code":503,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"LIMITS_UNREADABLE"}],"message":"the limits of orgs/acme cannot be read, so nothing was made or changed: its administrator sets them again","status":"UNAVAILABLE"}}"#,
             ),
@@ -1016,7 +1036,7 @@ mod tests {
                 "NotCleared",
             ]
         );
-        assert_eq!(ApiError::kinds().len(), 50);
+        assert_eq!(ApiError::kinds().len(), 51);
     }
 
     /// What an open console waits for: a store that does not answer, in each form that a check of a

@@ -4,13 +4,13 @@
 # systemd-ukify, erofs-utils, sbsigntool, efitools, binutils, mtools, fdisk, jq, cpio, zstd and apparmor (and
 # xz-utils with --zfs).
 #
-#   sudo image/build.sh --torngatd PATH [--formulas PATH] [--version V] [--authorized-keys FILE] [--zfs] [--dev]
+#   sudo image/build.sh --torngatd PATH --formulas PATH [--version V] [--authorized-keys FILE] [--zfs] [--dev]
 #                       [--keys DIR]
 #   image/build.sh --check-keys [--dev] [--keys DIR]
 #
 #   --torngatd PATH         torngatd binary built for Debian 13 (cargo build --release -p torngatd)
-#   --formulas PATH         the formula program (formulas/README.md); without it the image has none, and
-#                           the build says so
+#   --formulas PATH         the formula program (formulas/README.md); refused without it: a controller that
+#                           cannot check customers' formulas refuses what their limits are about
 #   --version V             image and extension version, a release version like 2026.1.0
 #                           (default: the workspace version). The release name is always the
 #                           workspace's (workspace.metadata.torngat.release-name).
@@ -21,7 +21,7 @@
 #                           on the signed command line (lab images only)
 #   --keys DIR              where the signing keys are (default: keys/ next to this script)
 #   --check-keys            only pick and check the signing keys (creating development pairs as a
-#                           --dev build would), then stop; needs neither root nor --torngatd
+#                           --dev build would), then stop; needs neither root nor the programs
 #
 # Signing: DIR/signing.{key,crt} and DIR/pcr.{key,crt}, or DIR/dev-signing.* and DIR/dev-pcr.* with
 # --dev. A release build refuses to start without them and never creates them; a --dev build creates
@@ -81,7 +81,7 @@ done
 valid_version "$version" || die "the version must be a release version, year.release.revision (a four-digit year, the release of that year from 1, the revision from 0, no leading zeros), like 2026.1.0: '$version'"
 valid_release_name "$release_name" || die "release-name in Cargo.toml is missing, defined twice or not valid (1 to 32 of letters, digits, '.', '_', '-', the first a letter or digit): '$release_name'"
 if [ -z "$check_keys" ]; then
-  : "${bin:?--torngatd is required}"
+  : "${bin:?--torngatd is required}" "${formulas:?--formulas is required (formulas/README.md)}"
   [ "$(id -u)" = 0 ] || die "run as root (mkosi needs it)"
   [ -z "$zfs" ] || [ "${SUDO_UID:-0}" != 0 ] || die "with --zfs, run with sudo from a normal user (who compiles ZFS)"
 fi
@@ -193,7 +193,7 @@ fi
 sums=$(sha256sum "$key" "$cert" "$pcr_key" "$pcr_cert")
 
 out=$here/out
-sysext=$("$here/sysext/build.sh" --torngatd "$bin" ${formulas:+--formulas "$formulas"} --version "$version" --key "$key" \
+sysext=$("$here/sysext/build.sh" --torngatd "$bin" --formulas "$formulas" --version "$version" --key "$key" \
   --cert "$cert" --out "$out")
 
 extra=$(mktemp -d)

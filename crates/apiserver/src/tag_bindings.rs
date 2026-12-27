@@ -183,6 +183,46 @@ pub async fn delete_tag_bindings(
     Ok(Show(Empty {}))
 }
 
+/// The tags that count on `project`, of the organization `org`, by their names, for what is decided by
+/// them; and the condition that they are still these: the organization's state key, read first, as
+/// every write of a tag, a tag key or a value puts it again. A tag that cannot be named is an error,
+/// never left out.
+pub(crate) async fn tags_by_name(
+    st: &AppState,
+    org: &Name,
+    project: &Scope,
+) -> Result<(BTreeMap<Name, Name>, Condition), ApiError> {
+    let root = Scope::Organization { org: org.clone() };
+    let above = state_now(st, &root).await?;
+    let as_read = as_read(state_key(&root)?, above.map(|(_, at)| at));
+    let mut tags = Tags::new();
+    for (of, state) in [(&root, above), (project, state_now(st, project).await?)] {
+        let stored = st.seam.get(&tags_at(of)?).await?;
+        if let Some(((state, _), stored)) = state.zip(stored) {
+            let own = decode_tags(state.uid, &stored.value);
+            tags.extend(own.map_err(|e| unreadable(&path(of), e))?);
+        }
+    }
+    let mut named = BTreeMap::new();
+    if tags.is_empty() {
+        return Ok((named, as_read));
+    }
+    for (at, v) in st.seam.list(&keys_of(org)?, None, usize::MAX).await? {
+        let Ok(key) = StoredTagKey::decode(last_segment(&at), &v.value) else {
+            continue;
+        };
+        let value = tags.get(&key.uid);
+        if let Some(value) = value.and_then(|uid| key.values.into_iter().find(|v| v.uid == *uid)) {
+            tags.remove(&key.uid);
+            named.insert(key.name, value.name);
+        }
+    }
+    if !tags.is_empty() {
+        return Err(unreadable(&path(project), "it has a tag without a name"));
+    }
+    Ok((named, as_read))
+}
+
 /// That `key` is as it was read.
 pub(crate) fn as_read(key: Key, stored: Option<u64>) -> Condition {
     match stored {

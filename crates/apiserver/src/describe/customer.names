@@ -26,6 +26,7 @@ Condition
 ConditionTag
 ConditionTagValue
 Consistency
+ConstraintFailed
 ConstraintViolated
 Constraints
 ConstraintsSpec
@@ -65,6 +66,7 @@ ErrorBody
 ErrorDetail
 ErrorInfo
 Etag
+Failure
 FillView
 FreezeDeletes
 FreezeLevel

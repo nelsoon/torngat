@@ -120,13 +120,13 @@ pub enum Reason {
     Type,
     /// A part of CEL that is not allowed here.
     NotAllowed,
-    /// Too deep or too long once parsed.
+    /// Too deep or too long once parsed, or its run costs too much: the same each time.
     TooComplex,
     /// It read a key that the map does not have.
     MissingKey,
     /// An overflow, or a division by zero.
     Arithmetic,
-    /// It passed the bound of its cost or its time.
+    /// It had no time left, before its turn or within it: another time it may have an answer.
     TooSlow,
     /// Another error when it ran.
     Other,

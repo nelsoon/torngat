@@ -34,8 +34,10 @@ A disk is not used just because it is attached:
 
 ```sh
 sudo image/build.sh --dev --zfs --keys /root/torngat-keys --torngatd target/release/torngatd \
-  --authorized-keys ~/.ssh/id_ed25519.pub
+  --formulas target/release/torngat-formulas --authorized-keys ~/.ssh/id_ed25519.pub
 ```
+
+[Build the two programs first](../../image/README.md#build).
 
 This is a lab image, signed with development keys. With `--zfs` the keys must be in a directory that
 only root can change, up to `/` (not `image/keys` in your checkout): see

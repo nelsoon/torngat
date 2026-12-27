@@ -238,7 +238,8 @@ func TestTheCostLimitStopsAFormula(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "cost limit exceeded") {
 		t.Fatalf("not stopped by its cost: %v", err)
 	}
-	if _, f := m.run(context.Background(), input); f == nil || f.Reason != TooSlow {
+	// It costs the same each time, so that is told from a time that was over.
+	if _, f := m.run(context.Background(), input); f == nil || f.Reason != TooComplex {
 		t.Fatalf("%+v", f)
 	}
 	// It does not end what follows.

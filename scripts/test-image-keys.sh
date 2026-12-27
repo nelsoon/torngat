@@ -278,10 +278,12 @@ done
 # nothing but the key checks (no key made either); signed means it went on to sign, and every key
 # check (a key's public half, a certificate's fingerprint, owners and modes) came before its first
 # other call but making a development pair (openssl req).
-# stats ("PATH UID MODE" lines) is what stat says of those paths; append, a file mkosi changes.
+# stats ("PATH UID MODE" lines) is what stat says of those paths; append, a file mkosi changes;
+# without_formulas=1: no formula program is given.
 order() {
   local want=$1 label=$2 got rc first use last
   shift 2
+  [ -n "${without_formulas:-}" ] || set -- --formulas "$tmp/formulas" "$@"
   pin_case
   : >"$calls"
   printf '%s\n' "${stats:-}" >"$tmp/stats"
@@ -311,12 +313,14 @@ checked_first() { awk -v re="$key_check" -v p="$1" '$0 !~ re { exit } $0 ~ p' "$
 ok 'build order, release: both certificates checked against the pins first' \
   test "$(checked_first '^openssl x509 .*-outform DER')" = 2
 ok 'build order, release: goes on to the checks of the built image' grep -q '^sfdisk ' "$calls"
-# The formula program (#561) is an option, for the extension.
-ok 'extension, no formula program given: none asked for' \
-  test "$(grep '^build.sh ' "$calls" | grep -c -e --formulas)" = 0
-new; release "$d"
-order signed 'build order, release, with a formula program: as without' --formulas "$tmp/formulas"
+# The formula program (#561) is required, for the extension.
 ok 'extension, formula program given: handed over' grep -q "^build.sh .*--formulas $tmp/formulas " "$calls"
+new; release "$d"
+without_formulas=1 order refused 'build order, release, no formula program: nothing run'
+new; devpair "$d"
+without_formulas=1 order refused 'build order, dev, no formula program: nothing run' --dev
+new; release "$d"
+formulas=x without_formulas=1 order refused 'build order, release, formula program in the environment alone: nothing run'
 # The extension's own build, with a systemd-repart that lists what it is given.
 mkdir "$tmp/repart"
 cat >"$tmp/repart/systemd-repart" <<'EOF'
@@ -339,10 +343,10 @@ extension() {
   report "$want" "$got" "extension, $label"
 }
 formula_files() { grep -cE '/torngat-formulas(-conditions)?(\.service)?$|/doc/torngat-formulas/.*/LICENSE$' "$list" || true; }
-formulas=x extension pass 'no formula program: built, and it says so' 'WITHOUT the formula program'
-ok 'extension, no formula program: neither it nor its unit nor its licences' test "$(formula_files)" = 0
-ok 'extension, no formula program: the other units are there' grep -q '/torngat-controller-tenant.service$' "$list"
+formulas=x extension fail 'no formula program: refused' '--formulas is required'
+ok 'extension, no formula program: nothing built' test ! -e "$list"
 extension pass 'static formula program: built' '' --formulas "$tmp/static"
+ok 'extension, static formula program: the other units are there' grep -q '/torngat-controller-tenant.service$' "$list"
 ok 'extension, static formula program: it and its unit' \
   test "$(grep -cE '^\./usr/(bin/torngat-formulas|lib/systemd/system/torngat-formulas\.service)$' "$list")" = 2
 ok 'extension, static formula program: its unit for conditions (#559)' \

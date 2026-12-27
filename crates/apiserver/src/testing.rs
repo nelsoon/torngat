@@ -312,11 +312,15 @@ impl FormulaProgram {
         }
     }
 
-    /// What a check of any formula answers: it can be kept, and reads nothing.
+    /// What a check of any formula answers: it can be kept, and reads nothing. Of an object each is
+    /// true.
     pub fn takes_all(request: &Value) -> Option<Value> {
         let formulas = request["formulas"].as_array().unwrap();
-        let measured = json!({"names": [], "depth": 1, "nodes": 1});
-        Some(formulas.iter().map(|_| measured.clone()).collect())
+        let said = match request["op"].as_str().unwrap() {
+            "check" => json!({"names": [], "depth": 1, "nodes": 1}),
+            _ => json!({"value": true}),
+        };
+        Some(formulas.iter().map(|_| said.clone()).collect())
     }
 
     /// The API's side of it, with time enough on a loaded machine.

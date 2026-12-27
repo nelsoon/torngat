@@ -20,11 +20,11 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use super::{LimitedKind, LimitedMethod};
-use crate::compute::{BootDisk, Capability, DiskRef, ImageRef, Instance, InstanceSpec, PowerState};
-use crate::image::{Image, ImageSource, ImageSpec, host};
-use crate::network::{InterfaceRef, Network, NetworkSpec};
-use crate::storage::{Volume, VolumeSpec};
-use crate::{Name, ObjectMeta};
+use crate::compute::{BootDisk, Capability, DiskRef, ImageRef, InstanceSpec, PowerState};
+use crate::image::{ImageSource, ImageSpec, host};
+use crate::network::{InterfaceRef, NetworkSpec};
+use crate::storage::VolumeSpec;
+use crate::{Name, Object, ObjectMeta};
 
 /// The type of a field, as `formulas/views/` says it: `"int"`, `"bool"`, `"string"`, or one of
 /// `{"list": type}`, `{"map": type}` (its keys are text) and `{"object": {field: type}}`.
@@ -238,8 +238,15 @@ pub fn declaration(kind: LimitedKind) -> Value {
 // Every spec and the metadata are taken apart whole: a field added to one does not compile until it
 // is in the view or left out by name.
 
-impl<S> Seen<S> {
-    fn new(metadata: &ObjectMeta, spec: S) -> Self {
+/// A spec that a formula can read.
+pub trait Viewed {
+    type View;
+
+    fn view(&self) -> Self::View;
+}
+
+impl<S: Viewed, So> From<&Object<S, So>> for Seen<S::View> {
+    fn from(object: &Object<S, So>) -> Self {
         let ObjectMeta {
             name,
             scope: _,
@@ -251,18 +258,20 @@ impl<S> Seen<S> {
             create_time: _,
             update_time: _,
             delete_time: _,
-        } = metadata;
+        } = &object.metadata;
         Self {
             name: name.to_string(),
             labels: labels.clone(),
-            spec,
+            spec: object.spec.view(),
         }
     }
 }
 
-impl From<&Instance> for Seen<InstanceView> {
-    fn from(i: &Instance) -> Self {
-        let InstanceSpec {
+impl Viewed for InstanceSpec {
+    type View = InstanceView;
+
+    fn view(&self) -> InstanceView {
+        let Self {
             vcpus,
             memory_mib,
             capabilities,
@@ -273,25 +282,22 @@ impl From<&Instance> for Seen<InstanceView> {
             interfaces,
             ssh_keys: _,
             user_data: _,
-        } = &i.spec;
+        } = self;
         let disk = |DiskRef { volume }: &DiskRef| DiskView {
             volume: volume.to_string(),
         };
         let interface = |InterfaceRef { network }: &InterfaceRef| InterfaceView {
             network: network.to_string(),
         };
-        Self::new(
-            &i.metadata,
-            InstanceView {
-                vcpus: *vcpus,
-                memory_mib: *memory_mib,
-                power_state: power(*power_state).to_owned(),
-                capabilities: capabilities.iter().copied().collect(),
-                boot_disk: boot_disk.as_ref().map(Into::into).unwrap_or_default(),
-                disks: disks.iter().map(disk).collect(),
-                interfaces: interfaces.iter().map(interface).collect(),
-            },
-        )
+        InstanceView {
+            vcpus: *vcpus,
+            memory_mib: *memory_mib,
+            power_state: power(*power_state).to_owned(),
+            capabilities: capabilities.iter().copied().collect(),
+            boot_disk: boot_disk.as_ref().map(Into::into).unwrap_or_default(),
+            disks: disks.iter().map(disk).collect(),
+            interfaces: interfaces.iter().map(interface).collect(),
+        }
     }
 }
 
@@ -316,59 +322,56 @@ impl From<&BootDisk> for BootDiskView {
     }
 }
 
-impl From<&Volume> for Seen<VolumeView> {
-    fn from(v: &Volume) -> Self {
-        let VolumeSpec {
+impl Viewed for VolumeSpec {
+    type View = VolumeView;
+
+    fn view(&self) -> VolumeView {
+        let Self {
             volume_type,
             size_gib,
             delete_protection,
-        } = &v.spec;
-        Self::new(
-            &v.metadata,
-            VolumeView {
-                volume_type: volume_type.to_string(),
-                size_gib: *size_gib,
-                delete_protection: *delete_protection,
-            },
-        )
+        } = self;
+        VolumeView {
+            volume_type: volume_type.to_string(),
+            size_gib: *size_gib,
+            delete_protection: *delete_protection,
+        }
     }
 }
 
-impl From<&Image> for Seen<ImageView> {
-    fn from(i: &Image) -> Self {
-        let ImageSpec {
+impl Viewed for ImageSpec {
+    type View = ImageView;
+
+    fn view(&self) -> ImageView {
+        let Self {
             source: ImageSource { url, checksum: _ },
             volume_type,
             description,
-        } = &i.spec;
-        Self::new(
-            &i.metadata,
-            ImageView {
-                source: ImageSourceView {
-                    fetched: url.is_some(),
-                    host: url.as_deref().and_then(host).unwrap_or_default(),
-                },
-                volume_type: volume_type.to_string(),
-                description: description.clone(),
+        } = self;
+        ImageView {
+            source: ImageSourceView {
+                fetched: url.is_some(),
+                host: url.as_deref().and_then(host).unwrap_or_default(),
             },
-        )
+            volume_type: volume_type.to_string(),
+            description: description.clone(),
+        }
     }
 }
 
-impl From<&Network> for Seen<NetworkView> {
-    fn from(n: &Network) -> Self {
-        let (kind, cidr, provider_network) = match &n.spec {
-            NetworkSpec::Private { cidr } => ("private", cidr.to_string(), String::new()),
-            NetworkSpec::Provider { network } => ("provider", String::new(), network.to_string()),
+impl Viewed for NetworkSpec {
+    type View = NetworkView;
+
+    fn view(&self) -> NetworkView {
+        let (kind, cidr, provider_network) = match self {
+            Self::Private { cidr } => ("private", cidr.to_string(), String::new()),
+            Self::Provider { network } => ("provider", String::new(), network.to_string()),
         };
-        Self::new(
-            &n.metadata,
-            NetworkView {
-                kind: kind.to_owned(),
-                cidr,
-                provider_network,
-            },
-        )
+        NetworkView {
+            kind: kind.to_owned(),
+            cidr,
+            provider_network,
+        }
     }
 }
 

@@ -908,20 +908,31 @@ Only the API writes a type's record; the controller's passes read it, whether it
   absent: when only that fails they read and check again. The gate does not read the record, and a change of
   it leaves the organization's state key as it is. What the controllers write is not asked.
 
-  **Custom limits** (#561, being built): formulas in CEL that an organization's administrator writes, each true for
+  **Custom limits** (#561): formulas in CEL that an organization's administrator writes, each true for
   an object of one kind to be made or changed. `api/src/custom_limit.rs` has the limit, its bounds and the plain scan
   of a formula before any parser, and `api/src/custom_limit/views.rs` the fields that a formula reads, a numbered view
-  for each kind (`limit/instance/1`). The program that will run the formulas knows the fields and their types from
+  for each kind (`limit/instance/1`). The program that runs the formulas knows the fields and their types from
   `formulas/views/*.json`, which a test of `api/` makes from the types and compares.
   An organization's are one record, `iam/orgs/<org>/customlimits` (`api/src/custom_limit/record.rs`, version 1): the
   text of each formula, and what its check found. `/v1/orgs/{org}/constraints/custom` makes, changes and deletes them one
   by one (`crates/apiserver/src/custom_limits.rs`), each write on the condition that the record is as read. A new or
   changed formula is checked by the program first, outside the write's retries: without its answer nothing is stored
   (`503`). A change replaces the limit in one write. Deleting asks nothing of the program. A record that cannot be read
-  answers `503` to all of it, and is deleted whole at the collection's own `DELETE`. No create or change of an
-  instance, a volume, an image or a network is held to a custom limit yet.
+  answers `503` to all of it, and is deleted whole at the collection's own `DELETE`.
+  Each create and change of an instance, a volume, an image or a network asks them where it asks the fixed limits
+  (`constraints::held`), of the object as it would be stored (`crates/apiserver/src/custom_limits/judge.rs`). Only a
+  clear `true` passes: a formula that is false is `400 CONSTRAINT_VIOLATED`, told with the fixed limits that the request
+  is over; one without an answer is `400 CONSTRAINT_FAILED`; no program, or no time left for the formula, is `503`. A change is asked about by the limits
+  that read a field it changes, by the fields that the check found or by the formula's own words, and by those that
+  read nothing of the object, which the list of the check alone says. A stop and a delete ask nothing,
+  nor does a kind without a limit: that is one read more. A limit that another version of the program checked is
+  checked again in the same request, until it is saved again.
+  The write is on the condition that the record is as read, or still absent; and when a formula reads the project's
+  tags, that the organization's state key is, which every write of a tag puts again. The largest create has 14 of a
+  transaction's 16 conditions with that, two of them kept for a quota.
   `crates/apiserver/src/formulas.rs` is what the API holds of the program: one organization has at most two requests
-  with it at once. The customers' program alone can reach it, so the platform's own organization has no custom limits.
+  with it at once. The customers' program alone can reach it, so the platform's own organization, the only one that
+  the operators' side makes anything in, has no custom limits; if its record had one, what that is on would be refused.
   `crates/formula-client` is how the API asks that program: over a local socket, version 1 of a protocol of ours
   (four bytes of length, a JSON body of at most 192 KiB), at most four requests at once and 250 ms for each. One that
   was sent is followed to its end also when its caller is gone. Whatever is not an answer in the protocol fails every
@@ -932,7 +943,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   own bounds, a walk that refuses what is not in our part of the language (`internal/formula/language.go`), the check
   of types against the view, a look at the types it gave, and the making of the program to run, which it keeps by view
   and text (2,048 of them). A run has a cost limit and 50 ms, a request 200 ms, and four requests run at once. It
-  runs on a controller and a standby controller ([the formula program](#the-formula-program)); the check of a custom limit asks it.
+  runs on a controller and a standby controller ([the formula program](#the-formula-program)); the check of a custom limit asks it, and each create or change that one is on.
   `formulas/README.md` has the rules for its tests and for another version of the library.
 
   The same program judges the **conditions** of role bindings and deny rules (below) when it is started with the word
@@ -2599,13 +2610,13 @@ This unit serves the custom limits. A second one, `torngat-formulas-conditions.s
 - *Its limits*: 256 MiB of memory from the kernel, no swap, 64 tasks, a `CPUWeight=` of 50, and killed as early as the
   customers' program when memory is short. `GOMAXPROCS=8` is in the unit: Go starts threads by the number of
   processors before the program's first line, so a number that the program set would come too late.
-- *The boot check* asks that both are active on a member, where the extension has them. Its restarts do not count, unlike those
+- *The boot check* asks that both are active on a member, where the extension has them (an older one may not). Its restarts do not count, unlike those
   of the four programs: a customer's formula can end it, and none may keep a good image from being marked good.
   A look between two runs does not start the 30 seconds over, but the last look must find both active. Each one's socket
   must be there too: a program that ends at each start is active for its unit, and makes none.
-- *An extension without it*: `image/build.sh --formulas PATH` puts it there with the licences of its modules, and the
-  build takes a static program only. Without the option there is neither program nor units, and the build says so. A
-  release always has it: its workflow builds the program in a job of its own and stops without it (docs/RELEASING.md).
+- *No extension without it*: `image/build.sh --formulas PATH` puts it there with the licences of its modules, and the
+  build takes a static program only, and stops without one. The release workflow builds the program in a job of its own
+  (docs/RELEASING.md).
 - *What looks at it*: `image/test/formulas-unit.sh` runs it under each unit as root, in CI (workflow `formulas`),
   and for conditions prints how long the largest requests take; `image/test/hardening.sh` looks at both on a node.
 

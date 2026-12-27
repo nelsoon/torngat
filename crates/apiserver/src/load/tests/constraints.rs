@@ -11,6 +11,8 @@ use crate::auth::proof::let_in;
 use crate::tenancy::race_tests::{Meanwhile, change_state};
 use crate::tenancy::resolve;
 
+mod own;
+
 const LIMITS: &str = "/v1/orgs/acme/constraints";
 const RECORD: &str = "iam/orgs/acme/constraints";
 const PROJECT: &str = "/v1/orgs/acme/projects/web";
@@ -648,13 +650,18 @@ fn from<T: DeserializeOwned>(v: Value) -> T {
     serde_json::from_value(v).unwrap()
 }
 
-/// Sends the create of the `kind` by its handler, whose limits become `then` between its reading of
-/// them and its write.
-async fn create_meanwhile(e: &Env, kind: &str, spec: Value, then: Vec<u8>) -> Result<(), ApiError> {
+/// Sends the create of the `kind` by its handler, whose limits, those at `key`, become `then` between
+/// its reading of them and its write.
+async fn create_meanwhile(
+    e: &Env,
+    kind: &str,
+    spec: Value,
+    (key, then): (&'static str, Vec<u8>),
+) -> Result<(), ApiError> {
     let by = let_in(&e.st, &web()).await.unwrap();
     let store = e.store.clone();
     let by = by.meanwhile(async move {
-        let put = store.put(at(RECORD), then, Precondition::None);
+        let put = store.put(at(key), then, Precondition::None);
         put.await.unwrap();
     });
     // The write fails first for the state key alone, so that the request is decided again.
@@ -709,7 +716,8 @@ async fn a_create_racing_a_tighter_constraint_is_refused() {
                 if let Some(before) = &before {
                     e.limit(before).await;
                 }
-                let made = create_meanwhile(&e, kind, spec.clone(), record(&then)).await;
+                let made = (RECORD, record(&then));
+                let made = create_meanwhile(&e, kind, spec.clone(), made).await;
                 let what = format!("{kind}, {before:?} then {then}: {made:?}");
                 if refused {
                     assert!(

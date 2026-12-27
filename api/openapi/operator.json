@@ -1203,6 +1203,21 @@
           }
         ]
       },
+      "ConstraintFailed": {
+        "description": "The `details` of a `400 CONSTRAINT_FAILED`: the custom limits that gave no answer for the request, which is refused for it. An administrator of the organization can delete them.",
+        "properties": {
+          "failures": {
+            "items": {
+              "$ref": "#/components/schemas/Failure"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "failures"
+        ],
+        "type": "object"
+      },
       "ConstraintViolated": {
         "description": "The `details` of a `400 CONSTRAINT_VIOLATED`: every limit that the request goes over.",
         "properties": {
@@ -1312,7 +1327,7 @@
       },
       "CreateCustomLimitRequest": {
         "additionalProperties": false,
-        "description": "The body that makes a custom limit. Its name is in the address. Not enforced yet: no request is checked against a custom limit.",
+        "description": "The body that makes a custom limit. Its name is in the address. It is on what is made or changed from then on: what exists stays.",
         "properties": {
           "expression": {
             "description": "The formula, in CEL. The request passes when it is true.",
@@ -1675,7 +1690,7 @@
         "type": "object"
       },
       "CustomLimitView": {
-        "description": "A custom limit, as it is answered. Who made or changed it is in the record alone: every member reads this answer. Not enforced yet: no request is checked against it.",
+        "description": "A custom limit, as it is answered. Who made or changed it is in the record alone: every member reads this answer.",
         "properties": {
           "create_time": {
             "$ref": "#/components/schemas/Time"
@@ -2644,6 +2659,19 @@
             "type": "object"
           },
           {
+            "$ref": "#/components/schemas/ConstraintFailed",
+            "properties": {
+              "@type": {
+                "const": "api.torngat/ConstraintFailed",
+                "type": "string"
+              }
+            },
+            "required": [
+              "@type"
+            ],
+            "type": "object"
+          },
+          {
             "type": "object"
           }
         ],
@@ -2683,6 +2711,23 @@
       "Etag": {
         "description": "Changes on every write: an update carrying a stale etag is rejected (AIP-154). Opaque: send it back as it was read, quotes included, and never build, parse or compare one.",
         "type": "string"
+      },
+      "Failure": {
+        "properties": {
+          "constraint": {
+            "description": "The limit's name, as a violation gives it: `custom/<name>`.",
+            "type": "string"
+          },
+          "set_on": {
+            "description": "Where it is set: `orgs/<org>`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "constraint",
+          "set_on"
+        ],
+        "type": "object"
       },
       "FillView": {
         "description": "The image that a volume is filled from.",
@@ -9428,7 +9473,7 @@
         "type": "string"
       },
       "Status": {
-        "description": "What kind of error it is: what a client decides on. Known values: `INVALID_ARGUMENT`, `UNAUTHENTICATED`, `RESOURCE_EXHAUSTED`, `DEADLINE_EXCEEDED`, `PERMISSION_DENIED`, `NOT_FOUND`, `ALREADY_EXISTS`, `ABORTED`, `FAILED_PRECONDITION`, `UNAVAILABLE`, `INTERNAL`, `WOULD_LOCK_OUT`, `CONSTRAINT_VIOLATED`. A later release may add others.",
+        "description": "What kind of error it is: what a client decides on. Known values: `INVALID_ARGUMENT`, `UNAUTHENTICATED`, `RESOURCE_EXHAUSTED`, `DEADLINE_EXCEEDED`, `PERMISSION_DENIED`, `NOT_FOUND`, `ALREADY_EXISTS`, `ABORTED`, `FAILED_PRECONDITION`, `UNAVAILABLE`, `INTERNAL`, `WOULD_LOCK_OUT`, `CONSTRAINT_VIOLATED`, `CONSTRAINT_FAILED`. A later release may add others.",
         "type": "string"
       },
       "StorageCapabilities": {

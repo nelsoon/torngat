@@ -452,9 +452,10 @@ ours_v=$(merged_version)
 y=$((10#${BASH_REMATCH[1]}))
 older_v=$(printf %04d.1.0 $((y - 1))) newer_v=$(printf %04d.1.0 $((y + 1)))
 guest "cat /usr/bin/torngatd" >"$work/torngatd"
+guest "cat /usr/bin/torngat-formulas" >"$work/formulas"
 mkext() { # NAME VERSION: an extension signed with KEY, as sysext/build.sh makes it
-  "$here/../sysext/build.sh" --torngatd "$work/torngatd" --version "$2" --key "$key" --cert "$cert" --out "$work/v" \
-    >"$work/build.log" 2>&1 || { cat "$work/build.log" >&2; fail "sysext/build.sh --version $2"; }
+  "$here/../sysext/build.sh" --torngatd "$work/torngatd" --formulas "$work/formulas" --version "$2" \
+    --key "$key" --cert "$cert" --out "$work/v" >"$work/build.log" 2>&1 || { cat "$work/build.log" >&2; fail "sysext/build.sh --version $2"; }
   mv "$work/v/torngat-platform_$2.raw" "$work/ext-$1.raw"
 }
 mkext older "$older_v"
