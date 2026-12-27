@@ -41,6 +41,10 @@ node; without them no update can be made.
 - An operation says what it does (`verb`: `create` or `delete`). One recorded before this version does not.
 - An operation of the platform has its own address, `GET /v1/platform/operations/{operation}`, for `platform.viewer`
   and `platform.admin`. Nothing makes one yet.
+- An operation is removed 30 days after it ended, with the `request_id` of the create that it answered. One that is not done
+  is never removed for its age. The controller that leads removes up to 1,000 an hour, the first ones an hour after it
+  began to lead, by its clock. So that a wrong clock removes nothing too early, keep the controllers' clocks right. The
+  log says how many were removed, and warns of those kept because their records cannot be read.
 - `torngat operation list`, `get` and `wait` show a project's operations and wait for the end of one
   ([how](cli.md#operations)). `torngat instance delete` prints the command that waits.
 - Update `torngat` with the controllers: the command that an earlier one prints to follow a delete asks the old address.

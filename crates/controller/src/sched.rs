@@ -15,12 +15,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use torngat_seam::{Run, Seam};
-use torngat_store::{LeadToken, StoreError};
+use torngat_store::{Key, LeadToken, StoreError};
 
 use crate::scheduler::{Placing, Views};
 use crate::{
     Heard, Unanswered, deletes, disks, images, interfaces, led_since, listening_since, membership,
-    reachability, removals, storage,
+    ops, reachability, removals, storage,
 };
 
 /// All the scheduling code may hold (#144 S2-4b, spec-144-s2-4 4.2): the scheduling caller's
@@ -113,6 +113,8 @@ impl Sched {
 pub(crate) struct Rounds {
     /// When the reachability pass last ran.
     reachability: Option<Instant>,
+    /// When old operations were last removed, and where the next pass goes on ([`ops`]).
+    operations: (Option<Instant>, Option<Key>),
     /// Since when the confirmations have failed for want of an answer, if the last one did:
     /// logged at the first, then once a minute until one succeeds, not at every tick (#205 C3b).
     unanswered: Option<Unanswered>,
@@ -139,7 +141,7 @@ pub(crate) async fn tick(s: &Sched, rounds: &mut Rounds, clock: &(dyn Fn() -> In
             }
             // The lead as of this round's start (its confirmation), for the whole round.
             let since = rounds.led.map_or_else(clock, |(_, since)| since);
-            round(s, &mut rounds.reachability, since, lead, clock).await;
+            round(s, rounds, since, lead, clock).await;
         }
         // Another controller leads, or none does yet; or this one is stopping.
         Err(StoreError::NotLeader { .. } | StoreError::Closed) => {}
@@ -154,11 +156,12 @@ pub(crate) async fn tick(s: &Sched, rounds: &mut Rounds, clock: &(dyn Fn() -> In
 
 /// One round of the scheduling code, started by the confirmed leader in `lead`: the deletes, the
 /// removal of `compute`, the disks (whose `World` it hands the scheduler's next pass), storage,
-/// interfaces, images, and reachability each [`reachability::EVERY`]. It stops before its next
+/// interfaces, images, reachability each [`reachability::EVERY`], and the removal of old operations
+/// each [`ops::REMOVE_EVERY`]. It stops before its next
 /// pass once the replica no longer takes itself for the leader.
 async fn round(
     s: &Sched,
-    reachability_last: &mut Option<Instant>,
+    rounds: &mut Rounds,
     led_since: Instant,
     lead: LeadToken,
     clock: &(dyn Fn() -> Instant + Sync),
@@ -225,12 +228,28 @@ async fn round(
     // Counted from when it both leads and hears without a break (#144 S2-4c): a liveness source
     // that cannot tell runs no pass, and is asked again at the next round.
     if let Some(listening) = listening_since(Some(led_since), s.live.since())
-        && reachability_last.is_none_or(|t| at.saturating_duration_since(t) >= reachability::EVERY)
+        && rounds
+            .reachability
+            .is_none_or(|t| at.saturating_duration_since(t) >= reachability::EVERY)
     {
         let now = (at, time::OffsetDateTime::now_utc());
-        *reachability_last = Some(at);
+        rounds.reachability = Some(at);
         if let Err(e) = reachability::reachability_once(s, listening, now).await {
             tracing::warn!(error = %e, "reachability pass failed");
+        }
+    }
+    if !leads() {
+        return;
+    }
+    // The first so long after the lead began: a clock that is wrong when a machine starts has been set
+    // by then.
+    let (last, after) = &mut rounds.operations;
+    let since = last.map_or(led_since, |t| t.max(led_since));
+    if at.saturating_duration_since(since) >= ops::REMOVE_EVERY {
+        *last = Some(at);
+        let now = time::OffsetDateTime::now_utc();
+        if let Err(e) = ops::remove_old_once(&s.seam, after, now).await {
+            tracing::warn!(error = %e, "removal of old operations failed");
         }
     }
 }
