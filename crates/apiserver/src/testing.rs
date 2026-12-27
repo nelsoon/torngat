@@ -332,10 +332,11 @@ impl FormulaProgram {
     pub fn formulas_within(&self, decided_within: Duration) -> crate::Formulas {
         let mut limits = torngat_formula_client::Formulas::new(self.socket.clone());
         let mut conditions = torngat_formula_client::Formulas::for_conditions(self.socket.clone());
+        let enough = Duration::from_secs(20);
         for client in [&mut limits, &mut conditions] {
-            client.set_within(Duration::from_secs(20));
+            client.set_within(enough);
         }
-        crate::Formulas::new(limits, conditions, decided_within)
+        crate::Formulas::new(limits, conditions, decided_within, enough)
     }
 
     /// Every request so far.

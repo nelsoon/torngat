@@ -444,30 +444,37 @@ async fn a_slow_node_does_not_end_its_upload_stream() {
     let data = bytes(12);
     let kept = Kept::new(&data).await;
     let dir = ChannelDir::default();
+    // The times are for what the two programs do, which takes long on a busy machine: 8 chunks at
+    // once took half a second there. The nodes are slower than all of them.
     let timing = uploads::Timing {
-        chunk_within: Duration::from_millis(200),
-        silent_after: Duration::from_millis(300),
-        ask_for: Duration::from_millis(600),
+        chunk_within: Duration::from_millis(500),
+        silent_after: Duration::from_secs(3),
+        ask_for: Duration::from_secs(5),
         ..quick()
     };
+    let slower = timing.ask_for + Duration::from_secs(1);
     let server = uploads::Server::new(kept.uploads.clone()).with_timing(timing);
     let _running = serve_uploads(server, dir.bind(UPLOADS_SOCKET, None));
     let reader = reader(&dir, timing);
     let slow = hold(&reader, &kept.recorded, MAX_STREAMS).await;
+    // Nothing is taken from the eight meanwhile: were their places not free, this would never end.
     let ninth = reader.read(kept.recorded.clone(), 0, u64::MAX).unwrap();
-    let ninth = timeout(Duration::from_secs(5), all(ninth)).await;
-    assert!(ninth.expect("the ninth waits for slow nodes").unwrap() == data);
+    assert!(all(ninth).await.unwrap() == data);
     let mut nodes = tokio::task::JoinSet::new();
     for mut reading in slow {
         nodes.spawn(async move {
             let mut got = UPLOAD_CHUNK;
-            loop {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-                match reading.next().await {
-                    Some(d) => got += d.unwrap().len(),
-                    None => return got,
+            // At its first chunk, and once more with another call under way.
+            for pause_at in [1, 7] {
+                while got < pause_at * UPLOAD_CHUNK {
+                    got += reading.next().await.unwrap().unwrap().len();
                 }
+                tokio::time::sleep(slower).await;
             }
+            while let Some(d) = reading.next().await {
+                got += d.unwrap().len();
+            }
+            got
         });
     }
     while let Some(got) = nodes.join_next().await {
@@ -504,12 +511,12 @@ async fn a_read_given_up_has_no_place() {
         ..quick()
     };
     let reader = reader(&dir, timing);
-    let read = || reader.read(kept.recorded.clone(), 0, u64::MAX).unwrap();
     let began = Instant::now();
-    let _held: Vec<_> = (0..MAX_READS).map(|_| read()).collect();
-    tokio::time::sleep(Duration::from_millis(200)).await;
-    let mut next = read();
-    let first = timeout(Duration::from_secs(5), next.next()).await;
+    // Each has its place once it gave a chunk.
+    let _held = hold(&reader, &kept.recorded, MAX_READS).await;
+    let mut next = reader.read(kept.recorded.clone(), 0, u64::MAX).unwrap();
+    // Were the places not given back, it would never come: this only ends the test then.
+    let first = timeout(SOON * 2, next.next()).await;
     assert!(first.expect("still held").unwrap().is_ok());
     assert!(began.elapsed() >= timing.node_within, "not held at all");
 }
