@@ -56,12 +56,13 @@ described! {
     crate::admin: AdminKeyEntry, AdminKeyList, RemoveAdminKey;
     crate::compute: Capability, PowerState, BootDisk, ImageRef, DiskRef, InstanceSpec,
         InstancePhase, Runtime, InstanceStatus, Instance;
+    crate::condition: Condition, ConditionTag, ConditionTagValue;
     crate::constraints: ConstraintsSpec, ComputeConstraints, ProjectImages, MaxInstance,
         StorageConstraints, NetworkConstraints, Constraints, PutConstraintsRequest,
         ConstraintViolated, Violation;
     crate::custom_limit: LimitedKind, LimitedMethod, CustomLimit, ConstraintFailed, Failure;
     crate::deny: DenyPrincipal, PermissionSet, NewDenyRuleSpec, CreateDenyRuleRequest,
-        DenyRuleMeta, DenyRuleState, DenyRuleStatus, DenyRule;
+        DenyRuleMeta, DenyRuleSpec, DenyRuleState, DenyRuleStatus, DenyRule;
     crate::error: ErrorBody, ErrorInfo, Status, ErrorDetail;
     crate::freeze: FreezeLevel, FreezeDeletes, NewFreeze, ChangeFreeze, LiftFreeze, LiftFreezeOf,
         Freeze, FreezeChange, FreezeTerms, Lifted, FrozenInstances;

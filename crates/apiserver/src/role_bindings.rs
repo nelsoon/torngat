@@ -289,9 +289,10 @@ impl Given {
     }
 
     /// `stored` as it is answered. Of one that gives nothing because it cannot be read, that alone
-    /// is said, also when something in it could be.
+    /// is said, also when something in it could be. Of one with a condition it is not said that it
+    /// applies: that is for the condition to say, at each request.
     fn shown(&self, stored: &StoredBinding) -> RoleBinding {
-        let status = self.status(stored);
+        let mut status = self.status(stored);
         let read = stored.binding.clone();
         let read = read.filter(|_| status.reason != Some(NotApplied::Unreadable));
         let mut metadata = RoleBindingMeta {
@@ -307,11 +308,15 @@ impl Given {
             metadata.create_time = Some(b.create_time);
             metadata.created_by = Some(shown_author(b.created_by));
             metadata.origin = Some(b.origin);
+            if b.condition.is_some() && status.applies == Some(true) {
+                status.applies = None;
+            }
             RoleBindingSpec {
                 role: b.role,
                 role_owner: b.role_owner,
                 role_uid: b.role_uid,
                 principal: b.principal,
+                condition: b.condition.map(torngat_iam::Condition::shown),
             }
         });
         RoleBinding {
@@ -762,7 +767,8 @@ fn log(
             let (origin, node) = (b.origin, b.node_uid.unwrap_or_default());
             let (what, who) = (role_as(&b.role, b.role_owner), shown_as(&b.principal));
             let uid = b.role_uid.map(|u| format!(" ({u})")).unwrap_or_default();
-            let what = format!("{what}{uid} to {who} on {node}, {origin:?}");
+            let when = b.condition.as_ref().map_or("", |_| ", with a condition");
+            let what = format!("{what}{uid} to {who} on {node}, {origin:?}{when}");
             (b.uid, what)
         }
     };

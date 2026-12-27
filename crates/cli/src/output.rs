@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
+use torngat_api::condition::Condition;
 use torngat_api::deny::DenyPrincipal;
 use torngat_api::iam::{Node, Principal};
 
@@ -951,6 +952,7 @@ pub const ROLE_BINDINGS: Columns = Columns {
         let counts = match v["status"]["applies"].as_bool() {
             Some(true) => "yes".into(),
             Some(false) => format!("no: {}", field(v, "/status/reason")),
+            None if !v["spec"]["condition"].is_null() => "conditional".into(),
             // A provider's record cannot be read.
             None => "unknown".into(),
         };
@@ -1284,9 +1286,31 @@ pub const NETWORKS: Columns = Columns {
     },
 };
 
+/// The condition of a role binding or a deny rule: its formula, after its title if it has one.
+fn condition(v: &Value) -> String {
+    let c = &v["spec"]["condition"];
+    if v["spec"].is_object() && c.is_null() {
+        return "-".into();
+    }
+    match serde_json::from_value(c.clone()) {
+        Ok(Condition { title, formula, .. }) if title.is_empty() => formula,
+        Ok(Condition { title, formula, .. }) => format!("{}: {formula}", Value::from(title)),
+        // The whole cannot be read, or this version cannot tell what its condition says.
+        Err(_) => "unknown".into(),
+    }
+}
+
+/// A table of `items`, with a last column for their conditions when one of them has one.
 pub fn render(cols: &Columns, items: &[Value]) -> String {
-    let rows: Vec<Vec<String>> = items.iter().map(cols.row).collect();
-    table(cols.headers, &rows)
+    let mut headers = cols.headers.to_vec();
+    let mut rows: Vec<Vec<String>> = items.iter().map(cols.row).collect();
+    if items.iter().any(|v| !v["spec"]["condition"].is_null()) {
+        headers.push("CONDITION");
+        for (row, v) in rows.iter_mut().zip(items) {
+            row.push(condition(v));
+        }
+    }
+    table(&headers, &rows)
 }
 
 #[cfg(test)]
@@ -1305,6 +1329,59 @@ mod tests {
             ],
         );
         assert_eq!(t, "NAME       PHASE\na          running\nlong-name  x\n");
+    }
+
+    /// A list with a condition in it has a column for them, where one that is not understood is never
+    /// taken for none; a list without one is as it was.
+    #[test]
+    fn a_list_shows_the_conditions_there_are() {
+        let of = |condition: Value| {
+            let spec = json!({"role": "viewer", "condition": condition});
+            json!({"spec": spec, "status": {}})
+        };
+        let rule = |title: &str| of(json!({"title": title, "formula": "a == 'b'", "tags": []}));
+        let mut off = rule("Off");
+        off["status"] = json!({"applies": false, "reason": "provider_disabled"});
+        let mut later = rule("Later");
+        later["spec"]["condition"]["negated"] = json!(true);
+        let plain = json!({"spec": {"role": "viewer"}, "status": {"applies": true}});
+        let untold = json!({"spec": {"role": "viewer"}, "status": {}});
+        let unreadable = json!({"status": {"applies": false, "reason": "unreadable"}});
+        let items = [
+            (
+                rule("Say \"no\""),
+                "conditional",
+                r#""Say \"no\"": a == 'b'"#,
+            ),
+            // The server answers the same while the record of its provider cannot be read.
+            (rule(""), "conditional", "a == 'b'"),
+            (untold, "unknown", "-"),
+            (off, "no: provider_disabled", r#""Off": a == 'b'"#),
+            (of(json!({"later": 1})), "conditional", "unknown"),
+            // All that this version knows, and one field more.
+            (later, "conditional", "unknown"),
+            (plain.clone(), "yes", "-"),
+            (unreadable.clone(), "no: unreadable", "unknown"),
+        ];
+        for (v, counts, says) in items {
+            let t = render(&ROLE_BINDINGS, &[v.clone(), rule("")]);
+            let mut lines = t.lines();
+            assert!(lines.next().unwrap().ends_with("  CONDITION"), "{t}");
+            let line = lines.next().unwrap();
+            assert!(
+                line.contains(counts) && line.ends_with(&format!("  {says}")),
+                "{t}"
+            );
+            let t = render(&DENY_RULES, &[v, rule("")]);
+            assert!(
+                t.lines().nth(1).unwrap().ends_with(&format!("  {says}")),
+                "{t}"
+            );
+        }
+        for cols in [&ROLE_BINDINGS, &DENY_RULES] {
+            let t = render(cols, &[plain.clone(), unreadable.clone()]);
+            assert!(!t.contains("CONDITION"), "{t}");
+        }
     }
 
     /// #167 PR 6: one line per role of `status.roles`, from the view the server built: the

@@ -16,7 +16,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::Etag;
-use crate::iam::{AccountRef, Identity, Node, NodeKind, valid_principal_id};
+use crate::condition::Condition;
+use crate::iam::{AccountRef, Identity, Node, NodeKind, present, valid_principal_id};
 
 /// Most deny rules of an organization, those on its projects among them.
 pub const MAX_DENY_RULES_PER_ORGANIZATION: usize = 32;
@@ -85,9 +86,11 @@ pub enum PermissionSet {
 }
 
 /// What a request asks of a deny rule.
+///
+/// Stored as it is too: what an answer has beside it is in [`DenyRuleSpec`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
-#[cfg_attr(feature = "schema", schemars(rename = "DenyRuleSpec"))]
+#[cfg_attr(feature = "schema", schemars(rename = "DenyRuleSpecInput"))]
 #[serde(deny_unknown_fields)]
 pub struct NewDenyRuleSpec {
     pub principals: Vec<DenyPrincipal>,
@@ -208,6 +211,7 @@ pub struct DenyRuleMeta {
 #[cfg_attr(feature = "schema", schemars(transform = crate::schema::open))]
 #[serde(rename_all = "snake_case")]
 pub enum DenyRuleState {
+    /// It counts; one with a condition, unless that is false.
     Active,
     /// It is on a project that is gone: it refuses nothing any more, also when another project has
     /// the name, and still counts among the organization's.
@@ -230,14 +234,57 @@ pub struct DenyRuleStatus {
     pub state: Option<DenyRuleState>,
 }
 
+/// What a deny rule says: what was asked, with the uids that the server set.
+///
+/// The fields of [`NewDenyRuleSpec`], and the condition, which no request takes yet.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DenyRuleSpec {
+    pub principals: Vec<DenyPrincipal>,
+    /// Those of them that it lets through.
+    #[serde(default)]
+    pub except: Vec<DenyPrincipal>,
+    /// By name.
+    #[serde(default)]
+    pub permissions: Vec<String>,
+    #[serde(default)]
+    pub sets: Vec<PermissionSet>,
+    /// The rule refuses unless this is false; absent when it always refuses.
+    #[cfg_attr(feature = "schema", schemars(with = "Condition"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub condition: Option<Condition>,
+}
+
+impl DenyRuleSpec {
+    pub fn new(spec: NewDenyRuleSpec, condition: Option<Condition>) -> Self {
+        let NewDenyRuleSpec {
+            principals,
+            except,
+            permissions,
+            sets,
+        } = spec;
+        Self {
+            principals,
+            except,
+            permissions,
+            sets,
+            condition,
+        }
+    }
+}
+
 /// A deny rule as an answer shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DenyRule {
     pub metadata: DenyRuleMeta,
-    /// With the uids that the server set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub spec: Option<NewDenyRuleSpec>,
+    pub spec: Option<DenyRuleSpec>,
     pub status: DenyRuleStatus,
 }
 

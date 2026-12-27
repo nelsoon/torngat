@@ -15,8 +15,8 @@ use std::collections::BTreeMap;
 use axum::extract::{Extension, Path, State};
 use serde::Deserialize;
 use torngat_api::deny::{
-    CreateDenyRuleRequest, DenyPrincipal, DenyRule, DenyRuleError, DenyRuleMeta, DenyRuleState,
-    DenyRuleStatus, MAX_DENY_RULES_PER_ORGANIZATION, NewDenyRuleSpec,
+    CreateDenyRuleRequest, DenyPrincipal, DenyRule, DenyRuleError, DenyRuleMeta, DenyRuleSpec,
+    DenyRuleState, DenyRuleStatus, MAX_DENY_RULES_PER_ORGANIZATION, NewDenyRuleSpec,
 };
 use torngat_api::iam::{AccountOwner, Node};
 use torngat_api::tenancy::State as Life;
@@ -118,9 +118,10 @@ async fn shown(st: &AppState, on: &NodeRead, rule: &str, v: &Versioned) -> DenyR
     metadata.node_uid = Some(record.node_uid);
     metadata.create_time = Some(record.create_time);
     metadata.created_by = Some(shown_author(record.created_by));
+    let condition = record.condition.map(torngat_iam::Condition::shown);
     DenyRule {
         metadata,
-        spec: Some(record.spec),
+        spec: Some(DenyRuleSpec::new(record.spec, condition)),
         status: DenyRuleStatus { state },
     }
 }
