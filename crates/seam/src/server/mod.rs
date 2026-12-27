@@ -305,8 +305,10 @@ fn place(places: &Arc<Semaphore>, what: &str) -> Result<OwnedSemaphorePermit, St
 
 /// A call's place (or places), held until its answer is sent: a handler puts it in its
 /// response's extensions ([`holding`]) and [`Gated`] moves it into the answer's body ([`Held`]),
-/// which drops it when the body ends or is dropped. So an answer the client does not read keeps
-/// its place, and no more answers than the bounds wait to be sent.
+/// which drops it as it gives its trailers, or when it is dropped. HTTP/2 takes the trailers only
+/// after all the data: so an answer the client does not read keeps its place, and no more answers
+/// than the bounds wait to be sent; and a client that has seen an answer's end finds its place
+/// free.
 #[derive(Clone)]
 struct Place {
     _held: Arc<dyn Send + Sync>,
@@ -324,7 +326,7 @@ fn holding<T>(message: T, place: impl Send + Sync + 'static) -> Response<T> {
 /// An answer's body and the place it holds.
 struct Held {
     body: tonic::body::Body,
-    _place: Place,
+    place: Option<Place>,
 }
 
 impl http_body::Body for Held {
@@ -335,7 +337,13 @@ impl http_body::Body for Held {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<http_body::Frame<Bytes>, Status>>> {
-        Pin::new(&mut self.body).poll_frame(cx)
+        let frame = Pin::new(&mut self.body).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(f))) = &frame
+            && f.is_trailers()
+        {
+            self.place = None;
+        }
+        frame
     }
 
     fn is_end_stream(&self) -> bool {
@@ -792,7 +800,7 @@ where
             let body = match head.extensions.remove::<Place>() {
                 Some(place) => tonic::body::Body::new(Held {
                     body,
-                    _place: place,
+                    place: Some(place),
                 }),
                 None => body,
             };

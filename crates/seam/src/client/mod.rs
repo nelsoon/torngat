@@ -863,21 +863,22 @@ impl Client {
     }
 
     /// The rows of a stream of pages: every page up to the last, or the failure. A stream that
-    /// ends without its last page is a lost answer.
+    /// ends without its last page is a lost answer. Read to its end, before which the server has
+    /// not given its place back ([`crate::bounds`]).
     async fn rows(
         &self,
         answer: Result<Response<tonic::Streaming<v1::RowsPage>>, Status>,
     ) -> Result<Read, StoreError> {
         let mut pages = answer.map_err(|s| self.lost(&s))?.into_inner();
         let mut rows = vec![];
-        loop {
+        let read = loop {
             let page = match pages.message().await {
                 Ok(Some(p)) => p,
                 Ok(None) => return Err(StoreError::Unavailable),
                 Err(s) => return Err(self.lost(&s)),
             };
             if let Some(f) = page.failed {
-                return Err(failure(f));
+                break Err(failure(f));
             }
             for row in page.rows {
                 rows.extend([
@@ -885,9 +886,11 @@ impl Client {
                 ]);
             }
             if page.last {
-                return Ok((rows, page.index));
+                break Ok((rows, page.index));
             }
-        }
+        };
+        let _ = pages.message().await;
+        read
     }
 
     /// `ReadBehindLeader`, as `ReadIndexed::read_prefixes`; its failure is always `Unavailable`.

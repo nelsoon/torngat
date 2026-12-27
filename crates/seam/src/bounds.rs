@@ -1,12 +1,13 @@
 //! What one caller can make the seam's server hold (#144 S2-5b, spec H4), in one place: the server
 //! refuses a call over a bound at once (`RESOURCE_EXHAUSTED`), never queues it; the client holds
-//! the same numbers and queues on its side, so that a write of a client of this version is not
-//! refused while the server's places and the client's are given back together. They are not
-//! always: a read its caller cancels gives the client's place back before the server has seen
-//! the reset; a call the server's [`CALL_WITHIN`] cuts gives the client's place back while the
-//! server's task still holds its own until the call ends; and the calls of a connection that was
-//! cut run on, among [`RUNNING`], while the client sends on a new one. A call sent then can be
-//! refused (`Unavailable` to its caller).
+//! the same numbers and queues on its side, so that a call of a client of this version is not
+//! refused: the server gives an answer's place back before the client can see the answer's end,
+//! and the client gives its own back at that end. Three cases are left: a read its caller cancels
+//! gives the client's place back before the server has seen the reset; a call the server's
+//! [`CALL_WITHIN`] cuts gives the client's place back while the server's task still holds its own
+//! until the call ends; and the calls of a connection that was cut run on, among [`RUNNING`],
+//! while the client sends on a new one. A call sent then can be refused (`Unavailable` to its
+//! caller).
 //!
 //! A starting judgement, not the result of a load run: S2-7 sets the values from its runs, with
 //! the classes of calls and the write rate, which are not here. The constants below without a
