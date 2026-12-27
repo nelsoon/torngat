@@ -155,6 +155,10 @@ impl<T> Found<T> {
 
     /// Each item as `f` makes it; without those that it makes nothing of, which the list goes on
     /// after as after any other.
+    ///
+    /// The token is then of the last item read, also when that one is left out: it shows its key. A
+    /// list that leaves out what its caller may not see (the operations of a project, #555 R3-4b)
+    /// cannot use it so: its token must name the last item given, or be one that nobody can read.
     pub(crate) fn filter_map<U>(
         self,
         mut f: impl FnMut(T) -> Result<Option<U>, ApiError>,

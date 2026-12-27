@@ -33,11 +33,15 @@ use crate::{ApiError, AppState};
 struct Reads {
     chunk: usize,
     most: usize,
+    /// Of keys and values. The read that reaches it is the last, so a request reads
+    /// [`pages::PAGE_BYTES`] more at most, or one larger object.
+    bytes: usize,
 }
 
 const READS: Reads = Reads {
     chunk: MAX_PAGE,
     most: 10_000,
+    bytes: 64 << 20,
 };
 
 /// Which objects, and which page of them.
@@ -141,11 +145,15 @@ where
         pages::size(q.page_size)
     };
     let mut page = Page::new(q.page_size);
-    let mut read = 0;
+    let (mut read, mut bytes) = (0, 0);
     let mut more = there.is_some();
-    'full: while more && !page.has_all_it_asked() && read < reads.most {
+    'full: while more && !page.has_all_it_asked() && read < reads.most && bytes < reads.bytes {
         let found = pages::rows(st, &prefix, after.as_ref(), chunk).await?;
         read += found.rows.len();
+        let sizes = found.rows.iter();
+        bytes += sizes
+            .map(|(k, v)| k.as_str().len() + v.value.len())
+            .sum::<usize>();
         more = found.more;
         for (key, v) in found.rows {
             let object: Object<S, So> = decode(st, v)?;
@@ -257,9 +265,24 @@ mod tests {
         token: Option<String>,
         nowhere: bool,
     ) -> ListResponse<PlacedVolume> {
+        let reads = Reads {
+            chunk: 4,
+            most: 8,
+            bytes: usize::MAX,
+        };
+        page_within(st, name, size, token, nowhere, reads).await
+    }
+
+    async fn page_within(
+        st: &AppState,
+        name: &str,
+        size: usize,
+        token: Option<String>,
+        nowhere: bool,
+        reads: Reads,
+    ) -> ListResponse<PlacedVolume> {
         let q = json!({"name": name, "page_size": size, "page_token": token});
         let q = serde_json::from_value(q).unwrap();
-        let reads = Reads { chunk: 4, most: 8 };
         let there = (!nowhere).then_some(|_: &Volume| true);
         let page = list(st, &VOLUMES, &q, there, Into::into, reads).await;
         page.unwrap().0
@@ -319,6 +342,54 @@ mod tests {
         assert!(first.items.is_empty() && first.next_page_token.is_some());
         let first = page(&st, "often", 100, None, true).await;
         assert!(first.items.is_empty() && first.next_page_token.is_none());
+        store.shutdown().await.unwrap();
+    }
+
+    /// A request whose filter takes nothing ends its look at its bound of bytes too, with the token to
+    /// go on: large objects are not all read for one answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_look_ends_at_its_bytes() {
+        assert_eq!(READS.bytes, 64 << 20);
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        let st = crate::testing::state(&store, dir.path());
+        let mut row = 0;
+        for i in 0..5 {
+            let name = format!("v{i}");
+            let volume = json!({
+                "metadata": {"name": name, "uid": Uuid::from_u128(i + 1),
+                    "scope": {"kind": "project", "org": "acme", "project": "web"}},
+                "spec": {"volume_type": "fast", "size_gib": 1},
+            });
+            let key = ["orgs", "acme", "projects", "web", "volumes", &name];
+            let key = Key::new("storage", key).unwrap();
+            let value = serde_json::to_vec(&volume).unwrap();
+            // All of one size.
+            row = key.as_str().len() + value.len();
+            st.seam.put(key, value, Precondition::None).await.unwrap();
+        }
+        // The read that reaches the bound is the last.
+        for (bytes, want) in [
+            (2 * row, &["v1", "v3"][..]),
+            (2 * row + 1, &["v2"]),
+            (usize::MAX, &[]),
+        ] {
+            let (mut tokens, mut token) = (Vec::new(), None);
+            loop {
+                let reads = Reads {
+                    chunk: 1,
+                    most: 100,
+                    bytes,
+                };
+                let page = page_within(&st, "none", 100, token, false, reads).await;
+                assert!(page.items.is_empty());
+                token = page.next_page_token;
+                let Some(token) = &token else { break };
+                assert!(tokens.len() < 5, "it never ends");
+                tokens.push(token.rsplit('/').next().unwrap().to_owned());
+            }
+            assert_eq!(tokens, want, "{bytes} bytes");
+        }
         store.shutdown().await.unwrap();
     }
 }

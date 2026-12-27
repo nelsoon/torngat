@@ -1160,16 +1160,15 @@ impl Seam {
     ) -> Result<Listed, StoreError> {
         match &self.form {
             Form::Here(h) => {
-                let cut = platform_images::cut(self.caller, prefix.as_str());
-                if !cut {
-                    self.may_read_prefix(prefix)?;
+                if platform_images::cut(self.caller, prefix.as_str()) {
+                    let (store, after) = (&h.store, start_after);
+                    return platform_images::list_within(store, prefix, after, limit, max_bytes)
+                        .await;
                 }
-                let listed = h.store.list_within(prefix, start_after, limit, max_bytes);
-                let mut listed = listed.await?;
-                if cut {
-                    listed.rows = platform_images::all_shown(listed.rows);
-                }
-                Ok(listed)
+                self.may_read_prefix(prefix)?;
+                h.store
+                    .list_within(prefix, start_after, limit, max_bytes)
+                    .await
             }
             Form::There(c) => c.list_within(prefix, start_after, limit, max_bytes).await,
         }

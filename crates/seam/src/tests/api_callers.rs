@@ -518,6 +518,63 @@ async fn the_customers_caller_reads_a_platform_image_cut() {
     store.shutdown().await.unwrap();
 }
 
+/// Where a list of the platform's images ends for the customers' caller tells nothing of the size of
+/// what it is not shown: the same rows and the same word on whether more follow, whatever the images'
+/// source URLs, for any bounds, also once those are more than one read of the store takes. What is
+/// shown is within the bounds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_of_cut_images_does_not_tell_the_size_of_what_is_hidden() {
+    let dir = TempDir::new().unwrap();
+    let store = open(dir.path()).await;
+    let given = Arc::new(Counted::default());
+    let (images, name) = (prefix("images/images"), |i: usize| format!("image-{i}"));
+    let at = |i: usize| key(&format!("images/images/{}", name(i)));
+    let (here, over) = forms(&store, Caller::Tenant, &given).await;
+    let mut told = Vec::new();
+    for hidden in [1, 900 << 10] {
+        for i in 0..6 {
+            let image = json!({
+                "metadata": {"name": name(i), "scope": {"kind": "platform"},
+                    "uid": "0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b"},
+                "spec": {
+                    "source": {"url": format!("https://hidden.example/{}", "x".repeat(hidden)),
+                        "checksum": {"sha256": "a".repeat(64)}},
+                    "volume_type": "fast",
+                },
+            });
+            let image = serde_json::to_vec(&image).unwrap();
+            store.put(at(i), image, Precondition::None).await.unwrap();
+        }
+        let shown = here.get(&at(0)).await.unwrap().unwrap().value.len();
+        let row = at(0).as_str().len() + shown;
+        for seam in [&here, &over.seam] {
+            let mut answers = Vec::new();
+            for (after, limit, bytes, count, more) in [
+                (None, 100, usize::MAX, 6, false),
+                (None, 6, 6 * row, 6, false),
+                (None, 100, 6 * row - 1, 5, true),
+                (None, 100, 2 * row, 2, true),
+                (None, 100, 2 * row - 1, 1, true),
+                (None, 100, 0, 1, true),
+                (None, 5, usize::MAX, 5, true),
+                (None, 0, usize::MAX, 0, true),
+                (Some(at(3)), 2, usize::MAX, 2, false),
+                (Some(at(5)), 0, usize::MAX, 0, false),
+            ] {
+                let listed = seam.list_within(&images, after.as_ref(), limit, bytes);
+                let listed = listed.await.unwrap();
+                assert_eq!((listed.rows.len(), listed.more), (count, more), "{hidden}");
+                let rows = listed.rows.into_iter().map(|(k, v)| (k, v.value));
+                answers.push(rows.collect::<Vec<_>>());
+            }
+            told.push(answers);
+        }
+    }
+    assert!(told.iter().all(|t| *t == told[0]));
+    drop((over, here));
+    store.shutdown().await.unwrap();
+}
+
 /// Each prefix of a caller's lists passes in both forms, and what is off them is refused for every
 /// kind of read and write. The state key that a side puts only again, as it is, is refused in any
 /// other write (`organization_state.rs` has the one that passes). A key of the list of deletes is deleted, alone and in a transaction, and

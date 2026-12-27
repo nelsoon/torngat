@@ -34,7 +34,7 @@ node; without them no update can be made.
 
 A list of the API, the customers' and the operators', ends a page before its objects come to more than 4 MiB of JSON. A page
 can so have fewer objects than `page_size`, and still have a `next_page_token`. One object larger than that is given
-alone. With objects of up to 4 KiB nothing changes; instances with large user data come some 15 to a page.
+alone. With objects of up to 4 KiB as they are stored nothing changes; instances with large user data come some 15 to a page.
 
 **If a script or a program of yours reads lists**, check that it goes on until an answer has no `next_page_token`, and never
 takes a page with few objects for the last. The API always asked for that, but a page was short only in some lists

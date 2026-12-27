@@ -39,7 +39,7 @@ fn each_file(mut f: impl FnMut(&str, &str)) {
 }
 
 /// The function that byte `at` of `code` is in.
-fn function(code: &str, at: usize) -> &str {
+pub(crate) fn function(code: &str, at: usize) -> &str {
     let (_, named) = code[..at].rsplit_once("fn ").unwrap();
     named.split(['(', '<']).next().unwrap()
 }

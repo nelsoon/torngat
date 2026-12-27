@@ -6,6 +6,7 @@ use std::path::Path;
 use torngat_store::Precondition;
 
 use super::*;
+use crate::auth::proof::tests::function;
 use crate::handlers::name_of;
 
 /// An item of `len` bytes as JSON.
@@ -145,38 +146,112 @@ fn a_list_is_made_here_only() {
     assert!(!makes("MemberList {", "List") && !makes("-> List<T> {", "List"));
 }
 
-/// The files that list rows with no bound of bytes: to decide, to search or to delete, never for the
-/// items of a page, which [`rows`] reads. One that is new here says which of them it does.
+/// The reads of rows in `code` with no bound of bytes, by function: `<function>: <method>`. They are
+/// calls on anything but a constant (a `Kind`, whose list is a page) or the store of a test; so also on
+/// a handle that has another name than `seam`.
+fn unbounded(code: &str) -> Vec<String> {
+    let lines = code.lines().map(|l| l.split("//").next().unwrap().trim());
+    let code: String = lines.collect();
+    let mut found = Vec::new();
+    for method in ["list", "read_prefixes", "read_set"] {
+        for (at, _) in code.match_indices(&format!(".{method}(")) {
+            let word = |c: char| c.is_alphanumeric() || c == '_';
+            let on = code[..at].rsplit(|c| !word(c)).next().unwrap();
+            let constant = !on.is_empty() && !on.contains(|c: char| c.is_lowercase());
+            if !constant && on != "store" {
+                found.push(format!("{}: {method}", function(&code, at)));
+            }
+        }
+    }
+    found
+}
+
+/// The functions that read rows with no bound of bytes: to decide, to search or to delete, never for
+/// the items of a page, which [`rows`] reads, but for those named so. One that is new here says what it
+/// reads for. A second read of the same kind in a function named here is not seen.
 #[test]
 fn what_is_read_with_no_bound_of_bytes_is_no_page() {
     let known = BTreeSet::from([
-        "auth/exchange.rs",
-        "auth/proof.rs",
-        "crud.rs",
-        "custom_roles.rs",
-        "deny_rules.rs",
-        "freezes.rs",
-        "handlers.rs",
-        "identity_providers.rs",
-        "outside.rs",
-        "platform/join_tokens.rs",
-        "platform/node_records.rs",
-        "role_bindings.rs",
-        "service_accounts.rs",
-        // The names of a page's keys, a few small rows.
-        "tag_bindings.rs",
-        "tags.rs",
-        // The states of a page's organizations or projects, a few small rows.
-        "tenancy.rs",
-        "tenancy/delete.rs",
-        "tenancy/empty.rs",
+        // The handle that a request writes with, for its callers.
+        "auth/proof.rs list: list",
+        "auth/proof.rs read_prefixes: read_prefixes",
+        // To decide: who calls, what their roles, sessions and tokens say.
+        "auth/emergency.rs read: read_set",
+        "auth/exchange.rs read: read_set",
+        "auth/session.rs read: read_set",
+        "load.rs read: read_set",
+        "role_bindings.rs read_set: read_set",
+        "role_bindings.rs read_with: read_prefixes",
+        "tag_bindings.rs tags_by_name: list",
+        "tokens.rs read: read_set",
+        // To count, or to look for one of a name, before a write.
+        "auth/exchange.rs count_again: list",
+        "auth/exchange.rs once: list",
+        "custom_roles.rs create_in: list",
+        "deny_rules.rs all_of: list",
+        "deny_rules.rs create_in: list",
+        "identity_providers.rs has_room: list",
+        "identity_providers.rs to_sign_in: list",
+        "outside.rs has_room: list",
+        "role_bindings.rs to_name: list",
+        "service_accounts.rs create: list",
+        "tags.rs by: list",
+        "tags.rs create_in: list",
+        // To search for one, or for what still uses something.
+        "crud.rs any_keyed: list",
+        "freezes.rs find_row: list",
+        "handlers.rs get_operation: list",
+        "role_bindings.rs resting: list",
+        "tags.rs attached: list",
+        "tenancy/delete.rs what_is_in: list",
+        "tenancy/empty.rs what_is_in: list",
+        // To delete.
+        "auth/exchange.rs more_ended: list",
+        "platform/join_tokens.rs delete_bound_to: list",
+        "service_accounts.rs delete_unread: read_prefixes",
+        "tenancy/delete.rs clear: list",
+        "tenancy/delete.rs clear_request: list",
+        // One object, with its record of addresses.
+        "platform/provider_networks.rs get_provider_network: read_prefixes",
+        // Beside the items of a page, a few small rows: what other organizations say, the records of
+        // its nodes, the names of its keys, the states of its organizations or projects.
+        "outside.rs said_of: read_set",
+        "platform/node_records.rs read_together: list",
+        "tag_bindings.rs list_tag_bindings: list",
+        "tenancy.rs list_shown: list",
+        "tenancy.rs load: read_prefixes",
+        // A page's items, all of them read for each page: the operator makes few.
+        "platform/provider_networks.rs list_provider_networks: read_prefixes",
+        // Answers that are no pages: the members with the nodes, the removals.
+        "platform/members.rs with_nodes: read_prefixes",
+        "platform/removals.rs list: read_prefixes",
     ]);
     let code = code();
-    let lists = |code: &str| code.contains("seam.list(") || code.contains("seam\n.list(");
-    let found = code.iter().filter(|(_, code)| {
-        let joined: String = code.lines().map(str::trim).collect();
-        lists(&joined)
+    let found = (code.iter()).flat_map(|(path, code)| {
+        unbounded(code)
+            .into_iter()
+            .map(move |f| format!("{path} {f}"))
     });
-    let found: BTreeSet<_> = found.map(|(path, _)| path.as_str()).collect();
-    assert_eq!(found, known);
+    let found: BTreeSet<_> = found.collect();
+    assert_eq!(found, known.into_iter().map(str::to_owned).collect());
+    for (planted, seen) in [
+        ("fn a(st: &S) { st.seam.list(&all, None, 9) }", "a: list"),
+        (
+            "fn a() {}\nfn b<T>(s: T) {\n    s\n        .read_set(set) }",
+            "b: read_set",
+        ),
+        (
+            "fn a() { self.authorized.read_prefixes(&p) }",
+            "a: read_prefixes",
+        ),
+        ("fn a() { handle(st).list(&all, None, 9) }", "a: list"),
+    ] {
+        assert_eq!(unbounded(planted), [seen], "{planted}");
+    }
+    for not in [
+        "fn a() { NODES.list(st) }",
+        "fn a() { st.seam.list_within(&all) }",
+    ] {
+        assert!(unbounded(not).is_empty(), "{not}");
+    }
 }

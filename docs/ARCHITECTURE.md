@@ -100,7 +100,7 @@ The operator reads where every project's objects are with
 `platform.placement.list`, in `platform.admin` only): one list for each kind, by `org`, `project`,
 `name`, `uid`, `node` and, for volumes, `pool`. It answers a type of its own (`api/src/placement.rs`),
 not the stored objects: nothing a customer wrote is in it but the names. A request with a filter reads
-at most 10,000 objects and then answers what it found, so a page can be short, or empty, with a
+at most 10,000 objects, or about 64 MiB of them, and then answers what it found, so a page can be short, or empty, with a
 token: only a page without one is the last.
 
 **The API's description** (#562; `api/openapi/`): OpenAPI 3.1, one document for the customers' API

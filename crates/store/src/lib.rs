@@ -1285,7 +1285,8 @@ impl Store {
 
     /// [`Store::list`], which also ends before the row whose key and value would bring its rows' over
     /// `max_bytes` (capped at [`MAX_LIST_BYTES`]), but never before its first row, so that a reader
-    /// always goes on. It loads one row past its end at most, and says whether there is one.
+    /// always goes on. It loads one row past its end at most, and says whether there is one: a `limit`
+    /// of 0 gives no rows, and `more` when there are any.
     pub async fn list_within(
         &self,
         prefix: &Prefix,
