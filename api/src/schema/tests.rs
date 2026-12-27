@@ -62,7 +62,9 @@ described! {
         StorageConstraints, NetworkConstraints, Constraints, PutConstraintsRequest,
         ConstraintViolated, Violation;
     crate::custom_limit: LimitedKind, LimitedMethod, CustomLimit, CreateCustomLimitRequest,
-        UpdateCustomLimitRequest, CustomLimitView, ConstraintFailed, Failure;
+        UpdateCustomLimitRequest, CustomLimitView, ConstraintFailed, Failure,
+        TestCustomLimitRequest, SampleObject, Sample<S>, SampleProject, ExistingObject,
+        TestCustomLimitResult, FormulaResult;
     crate::deny: DenyPrincipal, PermissionSet, NewDenyRuleSpec, CreateDenyRuleRequest,
         DenyRuleMeta, DenyRuleSpec, DenyRuleState, DenyRuleStatus, DenyRule;
     crate::error: ErrorBody, ErrorInfo, Status, ErrorDetail;

@@ -76,7 +76,7 @@ on = {"limits": ("limit/network/1", {"resource": side, "old": side, "project": {
       "conditions": ("condition/1", {"resource": {"tags": {"a": "zz"}}, "request": {"time": "2027-03-01T00:00:00.123456789Z"}})}
 def evaluate(serves, formulas):
     env, given = on[serves]
-    return talk({"id": 1, "op": "evaluate", "env": env, "input": given, "formulas": formulas})
+    return talk({"id": 1, "op": "evaluate", "env": env, "keep": True, "input": given, "formulas": formulas})
 PY
 cat "$tmp/talk.py" - >"$tmp/ask.py" <<'PY'
 serves = sys.argv[2]

@@ -110,7 +110,7 @@ use uuid::Uuid;
 
 use crate::compute::{InstancePhase, InstanceSpec, InstanceStatus};
 use crate::constraints::Constraints;
-use crate::custom_limit::CustomLimitView;
+use crate::custom_limit::{CustomLimitView, TestCustomLimitResult};
 use crate::deny::DenyRule;
 use crate::emergency::{EmergencyAccount, EmergencyChallenge, EmergencyEnrolment};
 use crate::freeze::{Freeze, FreezeDeletes, FreezeLevel};
@@ -162,6 +162,7 @@ shown!(
     ProjectView,
     Constraints,
     CustomLimitView,
+    TestCustomLimitResult,
     IdentityProviderView,
     FreezeView,
     RoleBinding,

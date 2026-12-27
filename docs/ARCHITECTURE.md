@@ -925,6 +925,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   changed formula is checked by the program first, outside the write's retries: without its answer nothing is stored
   (`503`). A change replaces the limit in one write. Deleting asks nothing of the program. A record that cannot be read
   answers `503` to all of it, and is deleted whole at the collection's own `DELETE`.
+  `POST /v1/orgs/{org}/constraints/custom:test` tries a formula on one object, given or existing, and stores nothing
+  (`crates/apiserver/src/custom_limits/trial.rs`).
   Each create and change of an instance, a volume, an image or a network asks them where it asks the fixed limits
   (`constraints::held`), of the object as it would be stored (`crates/apiserver/src/custom_limits/judge.rs`). Only a
   clear `true` passes: a formula that is false is `400 CONSTRAINT_VIOLATED`, told with the fixed limits that the request
@@ -948,7 +950,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   built static and without cgo. It does the same five steps for a check and before a first run: the parser with its
   own bounds, a walk that refuses what is not in our part of the language (`internal/formula/language.go`), the check
   of types against the view, a look at the types it gave, and the making of the program to run, which it keeps by view
-  and text (2,048 of them). A run has a cost limit and 50 ms, a request 200 ms, and four requests run at once. It
+  and text (2,048 of them) when the request says so: not for a formula that is only tried. A run has a cost limit and 50 ms, a request 200 ms, and four requests run at once. It
   runs on a controller and a standby controller ([the formula program](#the-formula-program)); the check of a custom limit asks it, and each create or change that one is on.
   `formulas/README.md` has the rules for its tests and for another version of the library.
 

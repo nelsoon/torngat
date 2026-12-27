@@ -102,10 +102,12 @@ ErrorBody
 ErrorDetail
 ErrorInfo
 Etag
+ExistingObject
 Failure
 FillView
 ForceRemoveRole
 ForgetMember
+FormulaResult
 Freeze
 FreezeChange
 FreezeDeletes
@@ -155,6 +157,7 @@ ImageSourceInput
 ImageSpec
 ImageSpecInput
 ImageSpecPatch
+ImageSpecSample
 ImageStatus
 ImageStatusView
 ImageView
@@ -163,6 +166,7 @@ InstancePhase
 InstanceSpec
 InstanceSpecInput
 InstanceSpecPatch
+InstanceSpecSample
 InstanceStatusView
 InstanceView
 InstanceViewList
@@ -201,6 +205,7 @@ NetworkConstraintsInput
 NetworkSpec
 NetworkSpecInput
 NetworkSpecPatch
+NetworkSpecSample
 NetworkStatus
 NetworkStatusView
 NetworkView
@@ -297,6 +302,8 @@ RoleRemoval
 RoleRemovalList
 RoleStatus
 Runtime
+SampleObject
+SampleProject
 ScanKind
 SchedulerRunState
 SchedulerStatus
@@ -336,6 +343,8 @@ TagKey
 TagKeyList
 TagValue
 TenancyPhase
+TestCustomLimitRequest
+TestCustomLimitResult
 Time
 TokenAlgorithm
 TokenAlgorithmInput
@@ -355,6 +364,7 @@ VolumePhase
 VolumeSpec
 VolumeSpecInput
 VolumeSpecPatch
+VolumeSpecSample
 VolumeStatusView
 VolumeType
 VolumeTypeList

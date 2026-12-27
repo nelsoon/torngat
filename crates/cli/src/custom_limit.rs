@@ -4,14 +4,15 @@
 //! A limit is always named with its organization, `ORG/LIMIT`. The API checks the formula; here is
 //! only what can be said without reading it as CEL.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use clap::{ArgGroup, Args, Subcommand};
 use serde::de::DeserializeOwned;
-use serde_json::json;
+use serde_json::{Value, json};
 use torngat_api::Name;
 use torngat_api::custom_limit::{
-    CreateCustomLimitRequest, LimitedKind, LimitedMethod, UpdateCustomLimitRequest,
+    CreateCustomLimitRequest, LimitedKind, LimitedMethod, UpdateCustomLimitRequest, scan,
 };
 
 use crate::Cli;
@@ -20,6 +21,7 @@ use crate::http::Client;
 use crate::input::{holds_private_key, path_arg};
 use crate::members::confirm;
 use crate::output::{self, FileArg};
+use crate::tag::parse_tag;
 
 /// `ORG/LIMIT`.
 #[derive(Debug, Clone)]
@@ -64,6 +66,11 @@ fn parse_method(s: &str) -> Result<LimitedMethod, &'static str> {
     word(s).ok_or("create or update")
 }
 
+/// `PROJECT/NAME`, of an object that exists.
+fn parse_existing(s: &str) -> Result<(Name, Name), &'static str> {
+    org_and_project(s).ok_or("PROJECT/NAME, with valid names")
+}
+
 /// The formula, given in one of two ways.
 #[derive(Args, Debug)]
 pub(crate) struct Formula {
@@ -78,21 +85,24 @@ pub(crate) struct Formula {
 impl Formula {
     fn text(&self) -> Result<Option<String>, String> {
         match &self.expression_file {
-            Some(file) => read(file).map(Some),
+            Some(file) => {
+                // The end of a line as some editors write it: a formula has no such character.
+                let text = read(file, "--expression-file")?.replace("\r\n", "\n");
+                Ok(Some(text.trim().to_owned()))
+            }
             None => Ok(self.expression.clone()),
         }
     }
 }
 
-fn read(path: &Path) -> Result<String, String> {
-    let file = FileArg::given(path.to_path_buf(), "--expression-file");
+fn read(path: &Path, option: &'static str) -> Result<String, String> {
+    let file = FileArg::given(path.to_path_buf(), option);
     let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {file}: {e}"))?;
     // Everybody of the organization reads a formula.
     if holds_private_key(text.as_bytes()) {
         return Err(format!("{file} holds a private key: nothing was sent"));
     }
-    // The end of a line as some editors write it: a formula has no such character.
-    Ok(text.replace("\r\n", "\n").trim().to_owned())
+    Ok(text)
 }
 
 #[derive(Subcommand, Debug)]
@@ -137,6 +147,33 @@ pub(crate) enum CustomLimitCmd {
         /// What the person whose request is refused reads
         #[arg(long)]
         message: Option<String>,
+    },
+    /// Try a formula on one object, as if it were made: `true` passes, `false` and `no_answer` do not.
+    /// Nothing is made, changed or stored
+    #[command(group = ArgGroup::new("formula").required(true).args(["expression", "expression_file"]))]
+    Test {
+        #[arg(long, value_parser = parse_name)]
+        org: Name,
+        #[command(flatten)]
+        formula: Formula,
+        /// What the object is: instance, volume, image or network
+        #[arg(long, value_parser = parse_kind)]
+        kind: LimitedKind,
+        /// An object that exists. You must be allowed to read it, and its project's tags
+        #[arg(long, value_name = "PROJECT/NAME", value_parser = parse_existing)]
+        existing: Option<(Name, Name)>,
+        /// A file with the object in JSON, as the API takes it to make one, with its name beside:
+        /// {"name": ..., "labels": {...}, "spec": {...}}. With --existing: what that one is changed to
+        #[arg(long, value_name = "FILE", value_parser = path_arg(), required_unless_present = "existing")]
+        object_file: Option<PathBuf>,
+        /// The name of the project it would be in, which need not exist. Of one that does, its tags are
+        /// not looked up: give each one with --tag
+        #[arg(long, value_name = "NAME", value_parser = parse_name,
+            conflicts_with = "existing", required_unless_present = "existing")]
+        in_project: Option<Name>,
+        /// A tag that this project would have. Once for each
+        #[arg(long, value_name = "KEY=VALUE", value_parser = parse_tag, conflicts_with = "existing")]
+        tag: Vec<(Name, Name)>,
     },
     /// Delete a limit: what it refused can be made again from the next request on
     Delete(One),
@@ -202,6 +239,43 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &CustomLimitCmd) -> Result<(
             };
             asked.validate().map_err(|e| e.to_string())?;
             patch(c, &one.path(), &json!(asked)).await?;
+        }
+        CustomLimitCmd::Test {
+            org,
+            formula,
+            kind,
+            existing,
+            object_file,
+            in_project,
+            tag,
+        } => {
+            let expression = formula.text()?.unwrap_or_default();
+            scan(&expression).map_err(|e| e.to_string())?;
+            let mut body = json!({ "expression": expression });
+            if let Some(path) = object_file {
+                let text = read(path, "--object-file")?;
+                // Not the parser's own words: they can hold a part of the file.
+                let object: Value = serde_json::from_str(&text)
+                    .map_err(|_| "the file given to --object-file is not JSON")?;
+                let kind = json!(kind);
+                body["object"] = json!({});
+                body["object"][kind.as_str().unwrap_or_default()] = object;
+            }
+            if let Some((project, name)) = existing {
+                body["existing"] = json!({"kind": kind, "project": project, "name": name});
+            }
+            if let Some(name) = in_project {
+                let mut tags = BTreeMap::new();
+                for (key, value) in tag {
+                    if tags.insert(key, value).is_some() {
+                        return Err("a tag key is given twice".into());
+                    }
+                }
+                body["project"] = json!({"name": name, "tags": tags});
+            }
+            let path = format!("{}:test", collection(org));
+            let body = body.to_string().into_bytes();
+            answer(&c.request("POST", &path, Some(body)).await?);
         }
         CustomLimitCmd::Delete(one) => {
             answer(&c.request("DELETE", &one.path(), None).await?);

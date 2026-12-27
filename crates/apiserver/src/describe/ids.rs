@@ -2,7 +2,7 @@
 
 /// The ids of the calls that share a permission or need none. Every other call is named after its
 /// permission.
-pub(super) const SHARED: [(&str, &str); 72] = [
+pub(super) const SHARED: [(&str, &str); 73] = [
     ("GET /v1/version", "version.get"),
     ("GET /v1/roles", "iam.predefinedRoles.list"),
     ("GET /v1/roles/{role}", "iam.predefinedRoles.get"),
@@ -74,6 +74,10 @@ pub(super) const SHARED: [(&str, &str); 72] = [
     (
         "DELETE /v1/orgs/{org}/constraints/custom",
         "tenancy.customLimits.deleteUnreadable",
+    ),
+    (
+        "POST /v1/orgs/{org}/constraints/custom:test",
+        "tenancy.customLimits.test",
     ),
     (
         "GET /v1/orgs/{org}/constraints/custom/{limit}",

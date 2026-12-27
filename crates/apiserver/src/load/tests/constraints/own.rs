@@ -10,6 +10,8 @@ use torngat_api::custom_limit::{
 use super::*;
 use crate::testing::FormulaProgram;
 
+mod trial;
+
 const OWN: &str = "iam/orgs/acme/customlimits";
 const CREATE: &[&str] = &["create"];
 const UPDATE: &[&str] = &["update"];

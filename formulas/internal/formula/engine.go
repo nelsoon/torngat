@@ -39,21 +39,27 @@ func NewEngine(views map[string]*View) *Engine {
 // Check says what a formula is like, if it can be stored. It runs nothing, and keeps nothing: who
 // sends many to be checked takes the place of none that runs.
 func (e *Engine) Check(v *View, text string) (Measured, *Failed) {
-	m := e.known(key{v, text})
-	if m == nil {
-		var failed *Failed
-		if m, failed = v.make(text); failed != nil {
-			return Measured{}, failed
-		}
+	m, failed := e.look(v, text)
+	if failed != nil {
+		return Measured{}, failed
 	}
 	return m.measured, nil
 }
 
 // Evaluate runs a formula, after the same checks as Check, within its own time and that of ctx.
 func (e *Engine) Evaluate(ctx context.Context, v *View, text string, input Input) (bool, *Failed) {
+	return evaluate(ctx, e.get, v, text, input)
+}
+
+// Try is Evaluate for a formula that may never be asked again: like Check, it keeps nothing.
+func (e *Engine) Try(ctx context.Context, v *View, text string, input Input) (bool, *Failed) {
+	return evaluate(ctx, e.look, v, text, input)
+}
+
+func evaluate(ctx context.Context, get func(*View, string) (*made, *Failed), v *View, text string, input Input) (bool, *Failed) {
 	ctx, cancel := context.WithTimeout(ctx, Within)
 	defer cancel()
-	m, failed := e.get(v, text)
+	m, failed := get(v, text)
 	if failed != nil {
 		return false, failed
 	}
@@ -71,22 +77,32 @@ func (e *Engine) Evaluate(ctx context.Context, v *View, text string, input Input
 	return value == types.True, nil
 }
 
-// known gives a formula that is kept, or nil.
-func (e *Engine) known(k key) *made {
+// known gives a formula that is kept, or nil. One that is used is dropped after the others.
+func (e *Engine) known(k key, used bool) *made {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	at := e.kept[k]
 	if at == nil {
 		return nil
 	}
-	e.order.MoveToFront(at)
+	if used {
+		e.order.MoveToFront(at)
+	}
 	return at.Value.(entry).made
+}
+
+// look gives a formula, and leaves those that are kept as they are.
+func (e *Engine) look(v *View, text string) (*made, *Failed) {
+	if m := e.known(key{v, text}, false); m != nil {
+		return m, nil
+	}
+	return v.make(text)
 }
 
 // get gives a formula to run, and keeps it.
 func (e *Engine) get(v *View, text string) (*made, *Failed) {
 	k := key{v, text}
-	if m := e.known(k); m != nil {
+	if m := e.known(k, true); m != nil {
 		return m, nil
 	}
 	m, failed := v.make(text)

@@ -33,7 +33,7 @@ use torngat_store::{Key, Operation, StoreError, Versioned};
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
-use crate::formulas::unanswered;
+use crate::formulas::{Turn, unanswered};
 use crate::handlers::{
     DEFAULT_PAGE, DeleteQuery, ListQuery, ListResponse, MAX_PAGE, body, in_own_task, name, now,
     query, store_key,
@@ -45,8 +45,10 @@ use crate::tenancy::{Body, Resolved, log_change, transact_within};
 use crate::{ApiError, AppState};
 
 mod judge;
+mod trial;
 
 pub(crate) use judge::judged;
+pub use trial::test_custom_limit;
 
 impl From<CustomLimitError> for ApiError {
     fn from(e: CustomLimitError) -> Self {
@@ -106,14 +108,14 @@ fn shown(st: &AppState, limit: &StoredCustomLimit, revision: u64) -> CustomLimit
 
 // ---------- the check of a formula ----------
 
-/// What the formula of `limit` is like, and the program that says so; refused when it cannot be kept.
+/// What the formula `expression` of a limit on `kind` is like, and the program that says so; refused
+/// when it cannot be kept.
 async fn checked(
-    st: &AppState,
+    turn: &Turn<'_>,
     org: &Name,
-    limit: &CustomLimit,
+    (kind, expression): (LimitedKind, &str),
 ) -> Result<(Measured, String), ApiError> {
-    let turn = st.formulas.turn(org).await?;
-    let answer = turn.check(limit.kind, &[&limit.expression]).await;
+    let answer = turn.check(kind, &[expression]).await;
     let mut answer = answer.map_err(|why| unanswered(org, why))?;
     let (reason, at) = match answer.results.pop() {
         // The program has the same bounds. They are the API's to keep.
@@ -125,9 +127,16 @@ async fn checked(
         // Not that the formula is a bad one: the time was over before its turn.
         _ => return Err(ApiError::FormulasUnanswered),
     };
-    let at = at.map_or_else(String::new, |at| format!(", at character {}", at + 1));
-    let why = in_words(reason, limit.kind);
-    Err(invalid(format!("expression {why}{at}")))
+    let why = at_character(in_words(reason, kind), at);
+    Err(invalid(format!("expression {why}")))
+}
+
+/// `why`, and where in the formula.
+fn at_character(why: &str, at: Option<u32>) -> String {
+    match at {
+        Some(at) => format!("{why}, at character {}", at + 1),
+        None => why.to_owned(),
+    }
 }
 
 /// Why a formula of a limit on `kind` is refused, after "expression".
@@ -274,7 +283,12 @@ async fn create_in(
         validate_all(all).map_err(|e| ApiError::FailedPrecondition(e.to_string()))
     };
     has_room(&stored(st, org).await?.0)?;
-    let (measured, checked_with) = checked(st, org, &limit).await?;
+    let (measured, checked_with) = checked(
+        &st.formulas.turn(org).await?,
+        org,
+        (limit.kind, &limit.expression),
+    )
+    .await?;
     let (time, author) = (now(), by.author());
     let new = StoredCustomLimit {
         limit: limit.clone(),
@@ -343,7 +357,11 @@ async fn update_in(
     let check = if new.expression == old.limit.expression {
         None
     } else {
-        Some((new.kind, checked(st, org, &new).await?))
+        let of = (new.kind, &*new.expression);
+        Some((
+            new.kind,
+            checked(&st.formulas.turn(org).await?, org, of).await?,
+        ))
     };
     let what = limit_path(org, limit);
     let log = |done: &_| log_change(by, KIND, &what, within.uid, "changed", done);

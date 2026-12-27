@@ -14,7 +14,9 @@ use serde_json::{Value, json};
 use tempfile::TempDir;
 use torngat_api::administrator::{RecoverOrganization, SetUpOrganization};
 use torngat_api::constraints::PutConstraintsRequest;
-use torngat_api::custom_limit::{CreateCustomLimitRequest, UpdateCustomLimitRequest};
+use torngat_api::custom_limit::{
+    CreateCustomLimitRequest, TestCustomLimitRequest, UpdateCustomLimitRequest,
+};
 use torngat_api::deny::CreateDenyRuleRequest;
 use torngat_api::iam::{CreateRoleBindingRequest, CreateRoleRequest, Node, UpdateRoleRequest};
 use torngat_api::join::{CreateJoinTokenRequest, CreateRenewalTokenRequest};
@@ -1164,7 +1166,7 @@ async fn every_validate_runs_on_the_other_requests() {
         let asked: PutConstraintsRequest = serde_json::from_value(body.clone()).unwrap();
         asked.spec.validate().err().map(|e| e.to_string())
     };
-    let cases: [(Method, &str, Value, Refusal); 22] = [
+    let cases: [(Method, &str, Value, Refusal); 23] = [
         (
             Method::POST,
             "/v1/orgs/acme/constraints/custom?custom_limit_id=size",
@@ -1180,6 +1182,12 @@ async fn every_validate_runs_on_the_other_requests() {
             "/v1/orgs/acme/constraints/custom/size",
             json!({"message": " "}),
             refusal!(UpdateCustomLimitRequest),
+        ),
+        (
+            Method::POST,
+            "/v1/orgs/acme/constraints/custom:test",
+            json!({"expression": "true"}),
+            refusal!(TestCustomLimitRequest),
         ),
         (
             Method::POST,
@@ -1355,6 +1363,7 @@ fn the_kinds_checked_are_every_kind_a_client_writes() {
                 | "/v1/orgs/{org}/denyRules"
                 | "/v1/orgs/{org}/constraints/custom"
                 | "/v1/orgs/{org}/constraints/custom/{limit}"
+                | "/v1/orgs/{org}/constraints/custom:test"
                 | "/v1/orgs/{org}/tagKeys"
                 | "/v1/orgs/{org}/tagKeys/{key}/values"
                 | "/v1/orgs/{org}/tagBindings"

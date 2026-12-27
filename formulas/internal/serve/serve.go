@@ -154,6 +154,10 @@ func (s *Server) answer(body []byte) (*wire.Answer, error) {
 		return nil, errProtocol
 	}
 	input, isOfView := v.Input(r.Input)
+	evaluate := s.Engine.Try
+	if r.Keep {
+		evaluate = s.Engine.Evaluate
+	}
 	answer := &wire.Answer{ID: r.ID}
 	for _, text := range r.Formulas {
 		var result any
@@ -165,7 +169,7 @@ func (s *Server) answer(body []byte) (*wire.Answer, error) {
 		case !isOfView:
 			result = &formula.Failed{Reason: formula.Other}
 		default:
-			result = guarded(func() any { return evaluated(s.Engine.Evaluate(ctx, v, text, input)) })
+			result = guarded(func() any { return evaluated(evaluate(ctx, v, text, input)) })
 		}
 		answer.Results = append(answer.Results, result)
 	}

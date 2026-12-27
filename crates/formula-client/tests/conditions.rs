@@ -149,7 +149,7 @@ async fn the_protocol_of_conditions_known_answers() {
     );
     assert_eq!(
         p.bodies()[1],
-        r#"{"id":1,"op":"evaluate","env":"condition/1","formulas":["true","false","resource.tags.team == 'core'"],"input":{"resource":{"tags":{"cost-center":"\u0000","env":"prod"}},"request":{"time":"2027-03-01T00:00:00.5Z"}}}"#
+        r#"{"id":1,"op":"evaluate","env":"condition/1","formulas":["true","false","resource.tags.team == 'core'"],"keep":true,"input":{"resource":{"tags":{"cost-center":"\u0000","env":"prod"}},"request":{"time":"2027-03-01T00:00:00.5Z"}}}"#
     );
 }
 
