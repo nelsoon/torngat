@@ -100,7 +100,8 @@ impl Timing {
     ///   leader must have led by beyond the recovery's age, so a clock step smaller than it never
     ///   turns a refusal into a leave or back;
     /// - `sample` is at most a third of `no_leader`: a working leader is confirmed several times
-    ///   within the margin, and a held leave is tried again at that pace;
+    ///   within the margin (about twice when members take connections and never answer, as a
+    ///   sample then lasts longer), and a held leave is tried again at that pace;
     /// - `call` is below `round` and below `first_round`: one round's calls end before the next
     ///   round starts, and an answer can arrive within the first round. A round can make two
     ///   stages of calls (the old voters, then the leaders they place: up to about 16 s), and the

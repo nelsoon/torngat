@@ -1734,8 +1734,11 @@ fn the_default_timings_keep_their_constraints() {
 /// Code review B1 (10c round 2): the forced controller started again. Raft's metrics hold no
 /// membership until its replica has started, so whether it is the only voter is decided from the
 /// membership its replica loaded: its first round is waited for before anything is served. Its
-/// old voter takes connections and never answers, so the first round lasts a call; `lineage` runs
-/// as soon as the store has opened, several times over (not a timing that happens to work).
+/// old voter takes the call's connection and answers nothing until the test closes it, a second
+/// later: well within the dialer's `HANDSHAKE_TIMEOUT`, which would end the round too (#139: it
+/// ended after a second, as the test looked). `lineage` runs as soon as the store has opened,
+/// several times over (not a timing that happens to work). At a last start the old voter keeps the
+/// connection: the call's own limit ends the round, before the dialer's would.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_forced_controller_started_again_holds_back_its_start_for_its_first_round() {
     let ca = Arc::new(Ca::generate().unwrap());
@@ -1758,12 +1761,23 @@ async fn a_forced_controller_started_again_holds_back_its_start_for_its_first_ro
         .await
         .unwrap();
     m.stop().await;
-    let timing = Timing {
-        call: Duration::from_secs(3),
-        first_round: Duration::from_secs(20),
+    // Longer than the test takes: a round ends when the old voter closes, and no second one begins.
+    let long = Timing {
+        call: Duration::from_secs(60),
+        first_round: Duration::from_secs(60),
+        round: Duration::from_secs(120),
         ..Q
     };
-    for _ in 0..5 {
+    let short = Timing {
+        call: Duration::from_secs(5),
+        ..long
+    };
+    let soon = Duration::from_secs(20);
+    // Less than the dialer's 10 s, which also run from the connection.
+    let before_the_dialer = Duration::from_secs(8);
+    let closed = (long, false, soon);
+    let kept = (short, true, before_the_dialer);
+    for (timing, keeps, within) in [closed, closed, closed, closed, closed, kept] {
         let wired = m.open(&ca, uid).await;
         let (first, mut first_done) = tokio::sync::oneshot::channel();
         let run = tokio::spawn(lineage(
@@ -1773,13 +1787,21 @@ async fn a_forced_controller_started_again_holds_back_its_start_for_its_first_ro
             timing,
             first,
         ));
+        let (called, _) = tokio::select! {
+            biased;
+            _ = &mut first_done => panic!("the start was not held back for the first call"),
+            c = tokio::time::timeout(soon, silent.accept()) => {
+                c.expect("the old voter is called").unwrap()
+            }
+        };
         assert!(
             tokio::time::timeout(Duration::from_secs(1), &mut first_done)
                 .await
                 .is_err(),
             "the start was not held back for the first round"
         );
-        tokio::time::timeout(timing.first_round, first_done)
+        let _called = keeps.then_some(called);
+        tokio::time::timeout(within, first_done)
             .await
             .expect("held back past the first round")
             .unwrap();
