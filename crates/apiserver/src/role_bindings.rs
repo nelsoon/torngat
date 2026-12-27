@@ -46,6 +46,7 @@ use crate::handlers::{
 use crate::identity_providers::{no_such_provider, uid_to_name, whole_record};
 use crate::load::{NodeRead, SearchTurn, custom_roles, decoded, given_on, node};
 use crate::merge::Tagged;
+use crate::outside::{Agreed, Others, agreed_with, not_agreed};
 use crate::revision::etag;
 use crate::service_accounts::{account_key, no_such_account, unreadable_account};
 use crate::tenancy::delete::state_as;
@@ -112,6 +113,8 @@ struct Given {
     /// platform's is recorded yet (#558). All that there can be are not read: at their largest they
     /// would leave next to no room in one read beside the rest, and with damaged records none.
     accounts: Accounts,
+    /// Of the other organizations whose people were asked for, those they may come from.
+    outside: BTreeMap<Name, Agreed>,
     /// The predefined roles and the organization's own.
     catalogue: Catalogue,
     /// For each of its own, by its name, that its record is as it was read.
@@ -131,9 +134,12 @@ impl Given {
         Self::read_with(st, decided, whole, None).await
     }
 
-    /// [`Given::read`] with the account that a request gives a role to, in one view.
+    /// [`Given::read`] with the account that a request gives a role to, in one view. The other
+    /// organization of a person or a group is read after it, in a view of its own.
     async fn read_for(st: &AppState, decided: &NodeRead, to: &Grantee) -> Result<Self, ApiError> {
-        Self::read_with(st, decided, false, Some(to)).await
+        let mut read = Self::read_with(st, decided, false, Some(to)).await?;
+        read.outside = agreed_with(st, &read.org, &others([to])).await?;
+        Ok(read)
     }
 
     async fn read_with(
@@ -196,6 +202,7 @@ impl Given {
             },
             providers: rows.into_iter().map(provider).collect(),
             accounts,
+            outside: BTreeMap::new(),
             org,
             catalogue,
             roles: roles.into_iter().map(role).collect(),
@@ -224,8 +231,8 @@ impl Given {
         self.accounts.get(account_of(&self.org, to)?)
     }
 
-    /// `these` as they are answered: the accounts that they name are read first, after the role
-    /// bindings and so not in one view with them. Nothing is decided on it. Those that are too much
+    /// `these` as they are answered: the accounts and the other organizations that they name are read
+    /// first, after the role bindings and so not in one view with them. Nothing is decided on it. Those that are too much
     /// for one read, as only records that this server did not write are, count as ones that cannot
     /// be read: the rest of the list is still shown. The reads are made in the turn that `self` was
     /// read in, and all of them by one time.
@@ -244,6 +251,9 @@ impl Given {
             let read = read.map_or_else(|| unread().collect(), |(accounts, _)| accounts);
             self.accounts.extend(read);
         }
+        let named = these.iter().filter_map(|b| b.binding.as_ref());
+        let others = others(named.map(|b| &b.principal));
+        self.outside = agreed_with(st, &self.org, &others).await?;
         Ok(these.iter().map(|b| self.shown(b)).collect())
     }
 
@@ -257,7 +267,7 @@ impl Given {
     /// or an account whose record cannot be read. An account that is disabled keeps its roles.
     /// Nor is it said of one that was not asked for ([`Given::show`]).
     fn status(&self, stored: &StoredBinding) -> RoleBindingStatus {
-        let mut reason = standing(&self.catalogue, &self.on, &self.providers(), &[], stored);
+        let mut reason = self.standing(&self.providers(), stored);
         let to = stored.binding.as_ref().map(|b| &b.principal);
         if let (None, Some(to @ Grantee::ServiceAccount(a))) = (reason, to) {
             match self.account(to) {
@@ -266,7 +276,10 @@ impl Given {
                 Some(_) => reason = Some(NotApplied::AccountGone),
             }
         }
-        let unread = || self.providers.iter().any(|p| p.record.is_none());
+        let unread = || match to.and_then(home_of) {
+            Some(home) => self.outside.get(home).is_some_and(Agreed::has_unread),
+            None => self.providers.iter().any(|p| p.record.is_none()),
+        };
         if reason == Some(NotApplied::ProviderGone) && unread() {
             return RoleBindingStatus::default();
         }
@@ -274,6 +287,12 @@ impl Given {
             applies: Some(reason.is_none()),
             reason,
         }
+    }
+
+    /// Why `stored` gives nothing, as [`standing`] says it by what was read here.
+    fn standing(&self, providers: &[Provider], stored: &StoredBinding) -> Option<NotApplied> {
+        let outside: Vec<_> = self.outside.values().map(Agreed::outside).collect();
+        standing(&self.catalogue, &self.on, providers, &outside, stored)
     }
 
     /// Whether nobody could administer the organization without `stored`. While the record of a
@@ -326,7 +345,8 @@ impl Given {
     }
 
     /// Whom a request gives a role to, as it is stored: with the uid of the provider or the account
-    /// there is now of that name, and the condition that its record is still the same. A provider
+    /// there is now of that name, and the condition that its record is still the same; of somebody of
+    /// another organization, its uid too, and the condition is on its state key. A provider
     /// that is disabled is refused: nothing new comes to depend on it, so that it can be deleted. An
     /// account that is disabled can be given its roles before it is used.
     fn grantee(&self, asked: &Grantee) -> Result<(Grantee, Condition), ApiError> {
@@ -346,6 +366,20 @@ impl Given {
             }
         };
         let name = &who.provider;
+        let grantee = |who| match asked {
+            Grantee::Group(_) => Grantee::Group(who),
+            _ => Grantee::User(who),
+        };
+        if let Some(home) = &who.organization {
+            let agreed = self.outside.get(home);
+            let agreed = agreed.ok_or_else(|| not_agreed(&self.org, home))?;
+            let who = Identity {
+                organization_uid: Some(agreed.uid()),
+                provider_uid: Some(agreed.provider(name)?),
+                ..who.clone()
+            };
+            return Ok((grantee(who), agreed.as_read()));
+        }
         let found = self.providers.iter().find(|p| p.name == name.as_str());
         let found = found.ok_or_else(|| no_such_provider(name))?;
         let uid = uid_to_name(name, found.record.as_ref())?;
@@ -353,11 +387,7 @@ impl Given {
             provider_uid: Some(uid),
             ..who.clone()
         };
-        let grantee = match asked {
-            Grantee::Group(_) => Grantee::Group(who),
-            _ => Grantee::User(who),
-        };
-        Ok((grantee, found.at.clone()))
+        Ok((grantee(who), found.at.clone()))
     }
 
     /// Refuses `new` where one that gives its role gives the same, and where there are as many as
@@ -367,7 +397,7 @@ impl Given {
         let providers = self.providers();
         let same = self.on.bindings.iter().find(|b| {
             b.binding.as_ref().is_some_and(|b| b.gives_as(new))
-                && standing(&self.catalogue, &self.on, &providers, &[], b).is_none()
+                && self.standing(&providers, b).is_none()
         });
         if let Some(same) = same {
             return Err(ApiError::AlreadyGiven {
@@ -414,8 +444,9 @@ impl Given {
 }
 
 /// The state key of the organization that the project `of` is in, for a condition on it: the condition
-/// that it is as read here, before the tags are, and the write that puts it again as it is. Who deletes
-/// a tag looks for what names it by that key alone, and a role binding on a project does not move it.
+/// that it is as read here, before the tags and what the organization agreed with others are, and the
+/// write that puts it again as it is. Who deletes a tag looks for what names it by that key alone, and a
+/// role binding on a project does not move it.
 /// `None`: `of` is the organization, whose own state key does both.
 async fn root_again(st: &AppState, of: &Scope) -> Result<Option<(Condition, Operation)>, ApiError> {
     let Scope::Project { org, .. } = of else {
@@ -619,6 +650,28 @@ pub(crate) async fn write_on(
     }
 }
 
+/// The other organization that `to` is of.
+fn home_of(to: &Grantee) -> Option<&Name> {
+    match to {
+        Grantee::User(who) | Grantee::Group(who) => who.organization.as_ref(),
+        Grantee::ServiceAccount(_) => None,
+    }
+}
+
+/// The other organizations that `these` are of, with their providers.
+fn others<'a>(these: impl IntoIterator<Item = &'a Grantee>) -> Others {
+    let mut others = Others::new();
+    for to in these {
+        if let Grantee::User(who) | Grantee::Group(who) = to
+            && let Some(home) = &who.organization
+        {
+            let named = others.entry(home.clone()).or_default();
+            named.insert(who.provider.clone());
+        }
+    }
+    others
+}
+
 /// The name of the account that `to` is, if it is one of `org`'s own.
 fn account_of<'a>(org: &Name, to: &'a Grantee) -> Option<&'a Name> {
     match to {
@@ -697,7 +750,8 @@ pub(crate) const SEARCH: usize = 500;
 
 /// The role bindings, on `root` and in it, that `rests` on what is being deleted: their paths, one
 /// more than [`NAMED`] at most. Of the platform's, only those on the platform itself: an
-/// organization's role bindings name its own providers alone.
+/// organization's role bindings name none of its providers. Nor are those of other organizations
+/// looked for, which can name people of this one: they do not hold back what is deleted here.
 ///
 /// Not among them are those that cannot be read, as nobody can say what they name: how many is
 /// logged. Nor are those of an object that is gone or was made again, which give nothing.
@@ -1081,18 +1135,23 @@ async fn create_in(
         if failed > 0 {
             retry_wait(failed).await;
         }
+        // Before the tags are read, and what the organization agreed to.
+        let above = if asked.is_some() || home_of(&spec.principal).is_some() {
+            root_again(st, &on.of).await?
+        } else {
+            None
+        };
+        let (as_read, again) = above.unzip();
         let given = Given::read_for(st, on, &spec.principal).await?;
         resolved(&on.of, Some(given.state))?;
         let (role_uid, role) = given.role(&spec.role, spec.role_owner)?;
         let (principal, there) = given.grantee(&spec.principal)?;
-        let (as_read, again, condition) = match &asked {
-            None => (None, None, None),
-            Some(asked) => {
-                // Before the tags are read.
-                let (as_read, again) = root_again(st, &on.of).await?.unzip();
-                (as_read, again, Some(asked.with_uids(st, org).await?))
-            }
+        let condition = match &asked {
+            None => None,
+            Some(asked) => Some(asked.with_uids(st, org).await?),
         };
+        // Only a tag is looked for by it.
+        let again = again.filter(|_| condition.is_some());
         let record = BindingRecord {
             v: Format,
             uid,

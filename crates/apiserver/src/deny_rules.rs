@@ -38,6 +38,7 @@ use crate::handlers::{
 use crate::identity_providers::nameable;
 use crate::load::{NodeRead, node};
 use crate::merge::Tagged;
+use crate::outside::{Agreed, Others, agreed_with, not_agreed};
 use crate::revision::{check_etag, etag};
 use crate::role_bindings::{shown_author, some_of, still_there, write_on};
 use crate::tenancy::{Body, changed, log_change, path, resolved, state_key, state_now};
@@ -268,7 +269,8 @@ async fn create_in(
 }
 
 /// Gives each principal of `spec`, an exception too, the uid of what has its name now: the conditions
-/// that it still has, one for each, as the store takes no two on one key.
+/// that it still has, one for each, as the store takes no two on one key. Of another organization there is
+/// one in all, on its state key, whatever is named of it.
 async fn with_uids(
     st: &AppState,
     org: &Name,
@@ -276,9 +278,29 @@ async fn with_uids(
 ) -> Result<Vec<Condition>, ApiError> {
     let mut providers = BTreeMap::new();
     let mut accounts = BTreeMap::new();
+    let mut others = Others::new();
+    for p in spec.principals.iter().chain(&spec.except) {
+        if let Some(home) = p.organization() {
+            let named = others.entry(home.clone()).or_default();
+            if let DenyPrincipal::User(who) | DenyPrincipal::Group(who) = p {
+                named.insert(who.provider.clone());
+            }
+        }
+    }
+    let agreed = agreed_with(st, org, &others).await?;
     for p in spec.principals.iter_mut().chain(&mut spec.except) {
+        let home = p.organization().map(|home| {
+            let agreed = agreed.get(home);
+            agreed.ok_or_else(|| not_agreed(org, home))
+        });
+        let home = home.transpose()?;
         match p {
             DenyPrincipal::User(who) | DenyPrincipal::Group(who) => {
+                if let Some(home) = home {
+                    who.organization_uid = Some(home.uid());
+                    who.provider_uid = Some(home.provider(&who.provider)?);
+                    continue;
+                }
                 if !providers.contains_key(&who.provider) {
                     let read = nameable(st, org, &who.provider).await?;
                     providers.insert(who.provider.clone(), read);
@@ -293,14 +315,14 @@ async fn with_uids(
                 }
                 a.account_uid = accounts.get(&name).map(|(uid, _)| *uid);
             }
-            // No request names one yet (`CreateDenyRuleRequest::validate`).
-            DenyPrincipal::Outside(_) => return Err(DenyRuleError::Outside.into()),
+            DenyPrincipal::Outside(other) => other.organization_uid = home.map(Agreed::uid),
             DenyPrincipal::All {} | DenyPrincipal::Users {} | DenyPrincipal::ServiceAccounts {} => {
             }
         }
     }
     let named = providers.into_values().chain(accounts.into_values());
-    Ok(named.map(|(_, read)| read).collect())
+    let named = named.map(|(_, read)| read);
+    Ok(named.chain(agreed.values().map(Agreed::as_read)).collect())
 }
 
 pub async fn delete_deny_rule(

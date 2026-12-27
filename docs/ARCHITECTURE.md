@@ -864,8 +864,9 @@ Only the API writes a type's record; the controller's passes read it, whether it
   A **guest** is a person of one organization in another that lets them in, once both organizations' administrators agree
   (#559). `decide` is given those organizations as facts (`Facts::outside`: the uid, the providers, the freeze) and takes a
   person of one as somebody, for whom only a role binding counts that says their organization, with its uid, beside the
-  provider. The role gives them what it gives anybody; docs/SECURITY-NOTES.md says what else holds. The API still refuses a
-  role binding or a deny rule that names another organization, so a guest can come and may do nothing yet.
+  provider. The role gives them what it gives anybody; docs/SECURITY-NOTES.md says what else holds. A role binding or a deny
+  rule names people of another organization only while both agree. The API reads that, the other's state and its provider in one view
+  (`agreed_with` in `crates/apiserver/src/outside.rs`), and writes on the condition that the other's state key is as it was.
 
   They come by a **visit**, a session at the other organization made of the one that they have at their own
   (`POST /v1/orgs/{org}/visits`, `crates/apiserver/src/auth/visit.rs`), without the provider's token. It is stored by the code

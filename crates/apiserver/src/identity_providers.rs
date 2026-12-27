@@ -395,7 +395,7 @@ pub(crate) fn whole_record(of: &Scope, name: &str, value: &[u8]) -> Option<Ident
 /// read). One that is disabled is refused: nothing new comes to depend on it, so that it can be
 /// deleted.
 pub(crate) fn uid_to_name(
-    name: &Name,
+    name: impl fmt::Display,
     record: Option<&IdentityProvider>,
 ) -> Result<Uuid, ApiError> {
     let why = match record {
@@ -407,7 +407,7 @@ pub(crate) fn uid_to_name(
     Err(ApiError::FailedPrecondition(why))
 }
 
-pub(crate) fn no_such_provider(name: &Name) -> ApiError {
+pub(crate) fn no_such_provider(name: impl fmt::Display) -> ApiError {
     invalid(format!("there is no identity provider {name}"))
 }
 
