@@ -2,6 +2,7 @@
 //! session at another, a visit ([`crate::auth`]'s `visit`). It is read in one view with everything that
 //! is read of the organization they visit, so that nothing which ended there lets them in here.
 
+use std::fmt;
 use std::sync::Arc;
 
 use torngat_api::tenancy::State as Life;
@@ -37,7 +38,6 @@ impl<'a> From<Option<&'a Stamp>> for CheckedBy<'a> {
 }
 
 /// A guest, as their visit's record says.
-#[derive(Debug)]
 pub(crate) struct Visitor {
     /// The organization that they are of.
     pub(crate) home: Name,
@@ -58,7 +58,6 @@ pub(crate) struct Visitor {
 const MORE: usize = 6;
 
 /// What was found of a guest's own organization.
-#[derive(Debug)]
 pub(crate) struct AtHome {
     /// Whether all that the visit rests on is as it must be.
     pub(crate) holds: bool,
@@ -74,7 +73,6 @@ pub(crate) struct AtHome {
 /// The keys of what is read for a guest, in this order: their organization's state, the session at home,
 /// their provider's record, the freeze of their organization, and what each organization says of the
 /// other, the visited one first.
-#[derive(Debug)]
 pub(super) struct Keys {
     of: Arc<Visitor>,
     keys: [Key; MORE],
@@ -160,6 +158,23 @@ impl Keys {
             freeze,
             outside,
         })
+    }
+}
+
+/// Not which session at home it was made of; of [`AtHome`] only whether it holds.
+impl fmt::Debug for Visitor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Visitor")
+            .field("home", &self.home)
+            .field("at", &self.at)
+            .field("revision", &self.revision)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for AtHome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("AtHome").field(&self.holds).finish()
     }
 }
 

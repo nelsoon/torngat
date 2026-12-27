@@ -543,17 +543,28 @@ impl<'a> Stored<'a> {
         }
     }
 
-    /// Removes those written before the revision `since`, a page at a time.
+    /// Removes those written before the revision `since`, a page at a time. Of an organization that is not
+    /// there nothing is written: its rows go with it.
     pub(super) async fn clear(&self, since: u64) -> Result<(), ApiError> {
-        let (all, mut failed) = (self.at.under(&[])?, 0);
+        let (all, mut after, mut failed) = (self.at.under(&[])?, None, 0);
         while failed < TRIES {
             let (found, _) = self.read(Vec::new(), Vec::new()).await?;
-            let page = self.state.seam.list(&all, None, PAGE).await;
-            let page = page.map_err(|e| unread(self.at.org, e))?.into_iter();
-            let over = page.filter(|(_, v)| v.revision < since);
+            let state = found.state_of(self.at.org).ok().flatten();
+            if state.is_none_or(|s| matches!(s.state, Life::Gone(_))) {
+                return Ok(());
+            }
+            let page = self.state.seam.list(&all, after.as_ref(), PAGE).await;
+            let page = page.map_err(|e| unread(self.at.org, e))?;
+            let next = page.last().filter(|_| page.len() == PAGE);
+            let next = next.map(|(key, _)| key.clone());
+            let over = page.into_iter().filter(|(_, v)| v.revision < since);
             let over: Vec<_> = over.map(|(key, _)| key).take(CLEARED).collect();
             if over.is_empty() {
-                return Ok(());
+                if next.is_none() {
+                    return Ok(());
+                }
+                after = next;
+                continue;
             }
             let left = found
                 .sessions()

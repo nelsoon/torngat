@@ -79,8 +79,8 @@ pub struct SessionInfo {
     pub client: Name,
 }
 
-/// The answer to `POST /v1/orgs/{org}/sessions`, and to `POST /v1/orgs/{org}/visits`. Only the token's hash is stored: it is shown this
-/// once.
+/// The answer to `POST /v1/orgs/{org}/sessions`, and to `POST /v1/orgs/{org}/visits`. Only the token's
+/// hash is stored: it is shown this once.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct CreateSessionResponse {

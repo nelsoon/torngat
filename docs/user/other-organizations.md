@@ -47,8 +47,10 @@ torngat --session acme logout                # leaves acme, and not your own org
 - You do not sign in again: the session there is made of the one you have at your own organization, and **ends with it**. When
   you sign out at your own, you are out everywhere. While you can renew your own session, the client renews the other too.
 - Give it another name with `--as NAME`.
-- You are out at once when either organization takes its half back, or changes or stops the identity provider you signed in with.
-  **An agreement made again does not bring your session back**: visit again.
+- You are out at once when your organization changes or stops the identity provider you signed in with, and when either
+  organization changes **anything** of what it says of the other: a half taken back, but also the other direction added. That ends
+  the visits of the people of both. Where the agreement still holds, or is made again, you visit again: `torngat` does it by
+  itself. A console that is open there closes within about a minute.
 - `you cannot go to that organization` is one answer for every reason: ask the administrators of both whether each said its
   half (`torngat outside show`), and check the name. From a visit you go nowhere else: use the session at your own.
 - 256 sessions of the people of one organization fit in another, 8 of them yours.

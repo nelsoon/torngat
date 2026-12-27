@@ -7,14 +7,17 @@
 //! again ([`crate::load::visitor`]).
 //!
 //! It asks no permission. What it writes is on the condition that all it was judged by is as it was read:
-//! the two states, the session at home, and what each organization says of the other. It is the one
-//! request that writes in another organization than its path's, and there nothing but a visit and the
-//! count of them. Each other organization has [`MAX_VISITS`] places at the one visited, apart from the
-//! places of that one's own people and of every other's.
+//! the two states, the session at home, and what each organization says of the other. It writes in
+//! another organization than its path's, and so do the two requests that change what one says of the
+//! other ([`clear`]): there nothing but visits and the count of them. Each other organization has
+//! [`MAX_VISITS`] places at the one visited, apart from the places of that one's own people and of every
+//! other's.
 //!
 //! Whoever may not visit is told so in one way, whatever the reason: that the other organization is not
 //! there, is being deleted or does not agree is not said, nor what is wrong with what is stored of it,
-//! unless their own agrees. All is in one read of the same keys, so no answer is faster than another.
+//! unless their own agrees. All is in one read of the same keys, so no answer is faster than another. A
+//! guest and the emergency account, who visit nobody from here, are told so before anything is read or
+//! any place is taken: the places are those of the sign-ins of the organization that is called.
 
 use axum::extract::Extension;
 use torngat_api::session::CreateVisitRequest;
@@ -43,9 +46,10 @@ pub const MAX_VISITS: u32 = 256;
 #[derive(Debug, Clone)]
 pub(crate) struct Visit {
     gate: Gate,
-    /// The organization in the path: their own, unless they are a guest there.
+    /// The organization in the path, their own.
     org: Name,
     caller: Caller,
+    at_home: AtHome,
     again: Again,
     on: On,
     /// The state of their organization, as they were let in by it.
@@ -55,8 +59,22 @@ pub(crate) struct Visit {
     _arriving: Arc<Taken>,
 }
 
+/// The session that a visit is made of, a person's own at their organization, and its record.
+#[derive(Debug, Clone)]
+struct AtHome(Arc<Open>, Stamp);
+
+impl AtHome {
+    /// `None`: they are a guest here, or the emergency account.
+    fn of(caller: &Caller) -> Option<Self> {
+        let open = caller.session.clone()?;
+        let is_own = open.visitor.is_none() && open.stored.answered_code().is_none();
+        is_own.then_some(Self(open, caller.checked.clone()?))
+    }
+}
+
 impl Visit {
-    /// Of the caller of `decided`, who belongs where `on` is.
+    /// Of the caller of `decided`, who belongs where `on` is or is a guest there: refused, then, before
+    /// they take a place of its own people.
     pub(super) fn new(
         gate: &Gate,
         again: Again,
@@ -70,11 +88,18 @@ impl Visit {
         let (Scope::Organization { org } | Scope::Project { org, .. }) = &home.of else {
             return Err(ApiError::Unauthenticated);
         };
+        let at_home = AtHome::of(&caller).ok_or_else(|| {
+            tracing::info!(person = %caller.principal.name(), %org, ?source,
+                "a session at another organization was refused: they have none of their own here");
+            gate.state.places.denied(&caller.principal);
+            ApiError::NoVisit
+        })?;
         let arriving = Arc::new(tokens.exchanges().arriving.take(org)?);
         Ok(Self {
             gate: gate.clone(),
             org: org.clone(),
             caller,
+            at_home,
             again,
             on,
             home: home.stamp,
@@ -113,9 +138,7 @@ impl Visit {
     /// One try. `None`: something it rests on changed, or the visits had to be counted; the caller is
     /// then who they are now.
     async fn once(&mut self, to: &Name) -> Result<Option<(VisitToken, StoredSession)>, ApiError> {
-        let Some((open, record)) = self.session_at_home() else {
-            return Err(self.refused(to));
-        };
+        let AtHome(open, record) = &self.at_home;
         let web = is_web(&open.stored);
         let agreed = both(to, &self.org)?;
         let mut rests = vec![self.home.key.clone(), record.key.clone()];
@@ -186,14 +209,6 @@ impl Visit {
         }))
     }
 
-    /// The session that a visit is made of, and its record. `None`: they are a guest here, or the emergency
-    /// account.
-    fn session_at_home(&self) -> Option<(&Open, &Stamp)> {
-        let open = self.caller.session.as_deref()?;
-        let is_own = open.visitor.is_none() && open.stored.answered_code().is_none();
-        is_own.then_some((open, self.caller.checked.as_ref()?))
-    }
-
     /// Who the caller is now, and their organization: refused when they are nobody there any more.
     async fn look_again(&mut self) -> Result<(), ApiError> {
         let caller = self.caller.same(self.again.check().await?)?;
@@ -201,6 +216,7 @@ impl Visit {
         let decided = authorize(&self.gate, caller, check, None, &self.on, None).await?;
         let home = decided.nodes.into_iter().next();
         self.home = home.ok_or(ApiError::Unauthenticated)?.stamp;
+        self.at_home = AtHome::of(&decided.caller).ok_or(ApiError::Unauthenticated)?;
         self.caller = decided.caller;
         Ok(())
     }

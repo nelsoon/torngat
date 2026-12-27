@@ -7,11 +7,13 @@ use torngat_store::Prefix;
 
 use super::super::conditions::cond;
 use super::super::tags::{env_key, named::naming};
+use super::exchange::endless;
 use super::session::key_of;
 use super::web::{APP, cooked, from, web_app_at};
 use super::*;
-use crate::auth::exchange::MAX_SESSIONS_PER_PERSON;
-use crate::auth::visit::MAX_VISITS;
+use crate::auth::exchange::{ARRIVING_IN_ORGANIZATION, MAX_SESSIONS_PER_PERSON};
+use crate::auth::visit::{MAX_VISITS, clear};
+use crate::body_time::{BODY_TIME, SIGN_IN_BODY_TIME};
 
 const VISITS: &str = "/v1/orgs/acme/visits";
 /// Whose person somebody is there, and their session there.
@@ -66,9 +68,29 @@ impl SignedIn {
         s
     }
 
-    async fn agree(&self) {
+    pub(super) async fn agree(&self) {
         self.e.done("PUT", LETS_OUT, says(false, true)).await;
         self.e.done("PUT", LETS_IN, says(true, false)).await;
+    }
+
+    /// The organization `org` has a provider of its own, the same as `acme`'s by its settings.
+    async fn provider_at(&self, org: &str) {
+        let of = Scope::Organization {
+            org: Name::new(org).unwrap(),
+        };
+        let record = self.record(&of, Uuid::now_v7());
+        let key = format!("iam/orgs/{org}/providers/idp");
+        self.e.put(&key, record).await;
+        // The first sign-in has its keys fetched.
+        assert_eq!(self.signs_in_at(org, "first").await.0, 503);
+        self.keys.settled().await;
+    }
+
+    /// The answer to a sign-in of `subject` at `org`, by the provider that it has.
+    async fn signs_in_at(&self, org: &str, subject: &str) -> Answered {
+        let mut req = exchange(&self.token(subject));
+        *req.uri_mut() = format!("/v1/orgs/{org}/sessions").parse().unwrap();
+        self.send(req).await
     }
 
     /// Asks with the session `token` for one at `to`.
@@ -78,14 +100,14 @@ impl SignedIn {
     }
 
     /// The token of a new visit made with the session `token`.
-    async fn visits(&self, token: &str) -> String {
+    pub(super) async fn visits(&self, token: &str) -> String {
         let (status, _, v) = self.goes(token, "partner").await;
         assert_eq!(status, 201, "{v}");
         v["token"].as_str().unwrap().to_owned()
     }
 
     /// Gives `role` on `on` to the user `id` of `acme`'s provider, as a guest.
-    async fn grant_guest(&self, on: &Scope, role: &str, id: &str) {
+    pub(super) async fn grant_guest(&self, on: &Scope, role: &str, id: &str) {
         self.grant_guest_under(on, role, id, None).await;
     }
 
@@ -530,7 +552,7 @@ async fn a_guest_without_a_role_is_denied_on_every_route() {
         let method = format!("{:?}", route.verb).to_uppercase();
         let (status, _, v) = s.send(request(&method, &uri, &visit, json!({}))).await;
         let want = match (route.access, route.verb) {
-            (Access::Session, Verb::Post) => 400,
+            (Access::Session, Verb::Post) => 403,
             (Access::Session, _) => 200,
             (Access::SignedIn { .. }, _) if route.path.ends_with("/whoami") => 200,
             (Access::Exchange | Access::Stranger, _) => 401,
@@ -580,6 +602,125 @@ async fn visits_have_places_of_their_own() {
     assert_eq!(s.e.raw(COUNT).await.value, full);
     // Somebody who has one there already takes no other place.
     s.visits(&ann).await;
+    s.end().await;
+}
+
+/// While the people of one organization fill their places at another, that one's own people sign in and
+/// those of a third visit it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_visits_keep_nobody_else_out() {
+    let s = SignedIn::agreed().await;
+    s.provider_at("partner").await;
+    testing::write_project(&s.e.store, "third", "web").await;
+    s.provider_at("third").await;
+    let said = says(false, true);
+    let lets_out = "/v1/orgs/third/outsideOrganizations/partner";
+    s.e.done("PUT", lets_out, said).await;
+    let lets_in = "/v1/orgs/partner/outsideOrganizations/third";
+    s.e.done("PUT", lets_in, says(true, false)).await;
+
+    let full = SessionCount(MAX_VISITS).encode().unwrap();
+    s.e.put_raw(COUNT, full.clone()).await;
+    let ann = s.signed("ann").await;
+    assert_eq!(s.goes(&ann, "partner").await.0, 429);
+
+    assert_eq!(s.signs_in_at("partner", "own").await.0, 201);
+    let (status, _, v) = s.signs_in_at("third", "ann").await;
+    assert_eq!(status, 201, "{v}");
+    let visit = request(
+        "POST",
+        "/v1/orgs/third/visits",
+        v["token"].as_str().unwrap(),
+        json!({"organization": "partner"}),
+    );
+    let (status, _, v) = s.send(visit).await;
+    assert_eq!(status, 201, "{v}");
+    assert_eq!(s.e.raw(COUNT).await.value, full);
+    s.end().await;
+}
+
+/// `n` requests for a visit from `org` with the session `token`, whose bodies never end.
+fn stuck(s: &SignedIn, (org, token): (&str, &str), read: &Arc<Semaphore>) -> Vec<Waiting> {
+    let one = |_| {
+        let mut req = request("POST", &format!("/v1/orgs/{org}/visits"), token, json!({}));
+        *req.body_mut() = endless(read);
+        tokio::spawn(s.app.clone().oneshot(req))
+    };
+    (0..ARRIVING_IN_ORGANIZATION).map(one).collect()
+}
+
+type Waiting = tokio::task::JoinHandle<Result<axum::response::Response, std::convert::Infallible>>;
+
+/// A guest asks for a visit where they are none's own person: refused without their body and without a
+/// place, so that those who sign in there have all of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_guest_takes_no_place_of_who_signs_in() {
+    let s = SignedIn::agreed().await;
+    s.provider_at("partner").await;
+    let visit = s.visits(&s.signed("ann").await).await;
+    let read = Arc::new(Semaphore::new(0));
+    let bodies = stuck(&s, ("partner", &visit), &read);
+    // Each is answered, or its body is waited for.
+    let refused = futures_util::future::join_all(bodies);
+    let refused = tokio::time::timeout(SIGN_IN_BODY_TIME / 2, refused).await;
+    let own = s.signs_in_at("partner", "own").await;
+    assert_eq!(own.0, 201, "{}", own.2);
+    for answer in refused.unwrap() {
+        assert_eq!(answer.unwrap().unwrap().status(), 403);
+    }
+    s.end().await;
+}
+
+/// A request for a visit has one of the places of its organization's sign-ins from before its body is
+/// read, and as little time for that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_visit_that_arrives_holds_a_place_of_the_sign_ins() {
+    let s = SignedIn::agreed().await;
+    let ann = s.signed("ann").await;
+    let read = Arc::new(Semaphore::new(0));
+    let began = std::time::Instant::now();
+    let bodies = stuck(&s, ("acme", &ann), &read);
+    let all = read.acquire_many(ARRIVING_IN_ORGANIZATION as u32).await;
+    all.unwrap().forget();
+    assert_eq!(s.exchange(&s.token("bob")).await.0, 503);
+    for answer in bodies {
+        let status = answer.await.unwrap().unwrap().status();
+        assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
+    }
+    let took = began.elapsed();
+    assert!(took >= SIGN_IN_BODY_TIME && took < BODY_TIME, "{took:?}");
+    s.signed("bob").await;
+    s.end().await;
+}
+
+/// What an agreement ended is removed wherever it is among the visits, and nothing is written into an
+/// organization that is deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn what_an_agreement_ended_is_removed_whole() {
+    let s = SignedIn::agreed().await;
+    let (partner, acme) = (Name::new("partner").unwrap(), Name::new("acme").unwrap());
+    let row = |n: usize| {
+        let (part, rest) = (if n == 0 { "ff" } else { "00" }, "0".repeat(62));
+        format!("iam/orgs/partner/visits/acme/sessions/{part}/{rest}/{n:032x}")
+    };
+    // One of before, after more than a page of those made since.
+    s.e.put_raw(&row(0), b"{}".to_vec()).await;
+    let since = s.e.raw(&row(0)).await.revision + 1;
+    s.e.put_raw(COUNT, SessionCount(121).encode().unwrap())
+        .await;
+    for n in 1..=120 {
+        s.e.put_raw(&row(n), b"{}".to_vec()).await;
+    }
+    clear(&s.e.st, &partner, &acme, since).await;
+    assert_eq!(s.exact_visits().await, 120);
+
+    let state = "tenancy/state/organizations/partner";
+    let mut gone: Value = serde_json::from_slice(&s.e.raw(state).await.value).unwrap();
+    gone["gone"] = json!("2026-12-26T00:00:00Z");
+    s.e.put(state, gone).await;
+    s.e.delete(COUNT).await;
+    clear(&s.e.st, &partner, &acme, u64::MAX).await;
+    assert!(s.e.store.get(&at(COUNT)).await.unwrap().is_none());
     s.end().await;
 }
 
