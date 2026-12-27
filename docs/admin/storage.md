@@ -274,8 +274,8 @@ root file system also keeps a twentieth for `root`):
 - A disk of 5 GiB or less takes no upload.
 - A part that finds no room is answered `429` with the reason `UPLOADS_FULL` or `ORGANIZATION_UPLOADS_FULL`:
   [what to do](troubleshooting.md#uploads-are-refused). `upload:finish` is never refused for want of room.
-- At most 32 parts are written at once, 4 of them of one organization, and an organization finishes one upload at a time, as
-  that reads all of it.
+- At most 32 parts are written at once, 4 of them of one organization, and an organization finishes one upload at a time and
+  all together 4, as that reads all of it.
 - None of this can be set.
 
 ## On the node

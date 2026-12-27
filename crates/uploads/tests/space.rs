@@ -117,9 +117,10 @@ async fn a_refused_part_leaves_nothing() {
     let to = target(Some("acme"));
     let r = u.receive(to.clone(), 1, Some(MAX_PART_BYTES + 1), Untouched);
     assert!(matches!(r.await, Err(UploadError::PartTooLarge)));
-    // Seen in its middle: its length was not said.
+    // Seen in its middle: its length was not said. The organization has nothing else, so it is told
+    // that the disk is full, not that it should finish or delete something.
     let r = u.receive(to.clone(), 1, None, zeros(41)).await;
-    assert!(matches!(r, Err(UploadError::ShareFull)), "{r:?}");
+    assert!(matches!(r, Err(UploadError::DiskFull(_))), "{r:?}");
     assert_eq!(used(dir.path()), "acme".len() as u64);
     assert!(u.parts(to.image).await.unwrap().is_empty());
 }
@@ -196,8 +197,13 @@ async fn uploads_leave_the_disk_room_and_each_other_too() {
     put(&acme, 2, 9).await.unwrap();
     assert_eq!(u.parts(acme.image).await.unwrap().len(), 2);
 
-    // The other one goes on: with half of what is left.
-    share(put(&beta, 1, 21).await);
+    // The other one goes on: with half of what is left. It has nothing yet that it could give up.
+    full(put(&beta, 1, 21).await);
+    // What it has under way is its own too.
+    let (data, coming) = begun(&u, &beta, 1, Some(15 * UNIT)).await;
+    share(put(&beta, 2, 6).await);
+    drop(data);
+    coming.await.unwrap().unwrap();
     put(&beta, 1, 10).await.unwrap();
     // The platform has no share, and the floor.
     let platform = target(None);

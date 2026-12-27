@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 pub use finished::Finished;
 use finished::List;
-pub use space::{Disk, PARTS_AT_ONCE, PARTS_AT_ONCE_OF_ONE};
+pub use space::{Disk, FINISHES_AT_ONCE, PARTS_AT_ONCE, PARTS_AT_ONCE_OF_ONE};
 use space::{Kept, Space};
 
 /// Largest part.
@@ -75,6 +75,9 @@ pub enum UploadError {
     /// Another upload of the organization is.
     #[error("another upload of the organization is being finished")]
     ShareFinishing,
+    /// As many uploads are being finished as may be at once ([`FINISHES_AT_ONCE`]).
+    #[error("too many uploads are being finished at once")]
+    FinishesBusy,
     #[error("upload storage: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -281,19 +284,20 @@ impl Uploads {
             return Err(UploadError::PartTooLarge);
         }
         let (dir, part) = (self.dir(to.image), self.dir(to.image).join(part_name(n)));
-        let turn = self.files().await?;
+        let mut turn = self.files().await?;
         self.takes_parts(to.image)?;
         // Dropped after the temporary file is gone.
         let under = (self.space).begin(&self.root, to.clone(), len.unwrap_or(0))?;
         tokio::fs::create_dir_all(&dir).await?;
         if to.org.is_some() && self.space.org(to.image) != to.org {
             let (space, dir) = (self.space.clone(), dir.clone());
-            blocking(move || {
+            // The turn goes with it: it runs to its end even if the request is dropped.
+            turn = blocking(move || {
                 if let Some(org) = &to.org {
                     space::name_org(&dir, org)?;
                 }
                 space.set(to.image, Kept::read(&dir)?);
-                Ok(())
+                Ok(turn)
             })
             .await?;
         }
@@ -387,7 +391,11 @@ impl Uploads {
         let dir = self.dir(image);
         let turn = self.files().await?;
         match self.list(image).await {
-            Ok(list) if list.checksum == *checksum => return Ok(list.len()),
+            Ok(list) if list.checksum == *checksum => {
+                // Who wrote it may have been stopped before this.
+                blocking(move || Ok(sync_dir(&dir)?)).await?;
+                return Ok(list.len());
+            }
             Ok(_) => return Err(UploadError::Checksum),
             Err(UploadError::NotFinished) => {}
             Err(e) => return Err(e),
@@ -408,6 +416,8 @@ impl Uploads {
         }
         // Until the list is there or this ends: no part changes under what is read.
         let finishing = self.space.finish(image)?;
+        // Nothing else says until the end that it is not given up ([`Uploads::sweep`]).
+        touch(dir.clone()).await?;
         drop(turn);
         let list = || List::new(checksum.clone(), parts.iter().map(|(_, s)| *s).collect());
         let mut whole = self.reader(image, list());
@@ -427,6 +437,8 @@ impl Uploads {
         let turn = self.files().await?;
         blocking(move || {
             let _held = (turn, finishing);
+            // The parts have their names on the disk before the list says that they do.
+            sync_dir(&dir)?;
             write_whole(&dir, FILE, &list)?;
             Ok(len)
         })
@@ -592,6 +604,11 @@ fn write_whole(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
     file.sync_all()?;
     std::fs::rename(tmp.path(), dir.join(name))?;
     tmp.keep();
+    sync_dir(dir)
+}
+
+/// Puts the names in `dir` on the disk.
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 

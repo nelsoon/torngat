@@ -12,10 +12,11 @@ use futures_util::StreamExt;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
+use torngat_api::image::Checksum;
 use torngat_apiserver::routes::Side;
 use torngat_apiserver::testing;
 use torngat_store::{Key, Precondition, Store};
-use torngat_uploads::{Disk, MAX_PART_BYTES, PARTS_AT_ONCE_OF_ONE, Uploads};
+use torngat_uploads::{Disk, FINISHES_AT_ONCE, MAX_PART_BYTES, PARTS_AT_ONCE_OF_ONE, Uploads};
 use tower::ServiceExt;
 use uuid::Uuid;
 
@@ -152,6 +153,69 @@ async fn an_upload_is_finished_once_at_a_time() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The operator's bound on an image is checked when its upload is finished.
+#[tokio::test]
+async fn an_upload_over_the_largest_image_is_not_finished() {
+    let e = Env::new().await;
+    let settings = Key::new("platform", ["settings", "images"]).unwrap();
+    put_record(&e.store, settings, &json!({"max_image_gib": 1})).await;
+    let app = e.on_a_disk(100, 90 * GIB);
+    // Files without data: 1 GiB, and one byte more.
+    let dir = e.kept().join(Uuid::from_u128(1).to_string());
+    std::fs::create_dir_all(&dir).unwrap();
+    let whole = GIB / MAX_PART_BYTES;
+    let sizes = (0..whole).map(|_| MAX_PART_BYTES).chain([1]);
+    for (n, size) in (1..).zip(sizes) {
+        let f = std::fs::File::create(dir.join(format!("part-{n:05}"))).unwrap();
+        f.set_len(size).unwrap();
+    }
+    let (status, _, v) = finish(&app, "img").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{v}");
+    let message = v["error"]["message"].as_str().unwrap();
+    assert!(message.contains("larger than 1073741824 bytes"), "{v}");
+    e.store.shutdown().await.unwrap();
+}
+
+/// As many uploads as are finished at once: one more is told that everybody's are too many.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_finish_too_many_is_told_so() {
+    let e = Env::new().await;
+    let mut state = testing::state_of(Side::Tenant, &e.store, e.dir.path());
+    let uploads = Uploads::new(e.kept());
+    state.uploads = Some(uploads.clone());
+    let app = testing::router_of(Side::Tenant, state);
+    assert_eq!(part(&app, "acme", 1, "x".into()).await.0, StatusCode::OK);
+    // Of the platform, so that no organization's share is what refuses.
+    let mut held = Vec::new();
+    for _ in 0..FINISHES_AT_ONCE {
+        let image = Uuid::now_v7();
+        let dir = e.kept().join(image.to_string());
+        std::fs::create_dir_all(&dir).unwrap();
+        for n in 1..=64 {
+            let f = std::fs::File::create(dir.join(format!("part-{n:05}"))).unwrap();
+            f.set_len(MAX_PART_BYTES).unwrap();
+        }
+        let (uploads, wrong) = (uploads.clone(), Checksum::Sha256("0".repeat(64)));
+        held.push(tokio::spawn(async move {
+            uploads.finish(image, &wrong, u64::MAX).await
+        }));
+    }
+    let answer = loop {
+        let answer = finish(&app, "img").await;
+        if answer.0 == StatusCode::TOO_MANY_REQUESTS {
+            break answer;
+        }
+        // Until all have begun it is read, and is not what its image says.
+        assert_eq!(answer.0, StatusCode::BAD_REQUEST, "{}", answer.2);
+        assert!(held.iter().all(|f| !f.is_finished()), "longer uploads");
+    };
+    held_back(&answer, "API_BUSY", "1");
+    let place = &answer.2["error"]["details"][0]["metadata"]["place"];
+    assert_eq!(*place, "upload_finish");
+    held.iter().for_each(|f| f.abort());
+    e.store.shutdown().await.unwrap();
+}
+
 /// A client that sends a whole part before it reads gets the answer to one that is not taken: the
 /// connection is not closed under it. Over a real socket, which holds far less than the part.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -216,7 +280,7 @@ async fn an_organization_at_its_parts_is_told_so() {
 }
 
 /// Without room for uploads a part is held back, for a minute: because the disk has no more than what
-/// is left free, or because the organization has its share.
+/// is left free, or because the organization has its share. One that has nothing is told the first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_upload_without_room_is_held_back() {
     let e = Env::new().await;
@@ -227,7 +291,10 @@ async fn an_upload_without_room_is_held_back() {
     // 1 MiB above what is left free, half of it for one organization.
     let app = e.on_a_disk(100, 20 * GIB + (1 << 20));
     let half = vec![0; (1 << 19) + 1];
-    let answer = part(&app, "acme", 1, half.into()).await;
+    let answer = part(&app, "acme", 1, half.clone().into()).await;
+    held_back(&answer, "UPLOADS_FULL", "60");
+    assert_eq!(part(&app, "acme", 1, "x".into()).await.0, StatusCode::OK);
+    let answer = part(&app, "acme", 2, half.into()).await;
     held_back(&answer, "ORGANIZATION_UPLOADS_FULL", "60");
     assert_eq!(part(&app, "beta", 1, "x".into()).await.0, StatusCode::OK);
     e.store.shutdown().await.unwrap();

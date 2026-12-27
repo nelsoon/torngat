@@ -155,16 +155,10 @@ impl Server {
             .await
             .map_err(|_| Status::resource_exhausted("no place in time"))?
             .map_err(|_| stopping())?;
-        let unread = |e: UploadError| {
+        let (file, size) = self.uploads.finished(image).await.map_err(|e| {
             tracing::warn!(image = %image, error = %e, "a finished upload is not served");
-            match e {
-                UploadError::NotFinished | UploadError::NotOurs => {
-                    Status::not_found("no such upload")
-                }
-                _ => Status::unavailable("the upload cannot be read now"),
-            }
-        };
-        let (file, size) = self.uploads.finished(image).await.map_err(unread)?;
+            unread(&e)
+        })?;
         if offset > size {
             return Err(Status::out_of_range("past the end of the upload"));
         }
@@ -189,7 +183,7 @@ impl Server {
             let mut data = vec![0; chunk(left)];
             file.read_exact(&mut data).await.map_err(|e| {
                 tracing::warn!(error = %e, "a finished upload cannot be read to its end");
-                Status::unavailable("the upload cannot be read now")
+                unread(&e.into())
             })?;
             left -= data.len() as u64;
             if !taken(tx, part(Part::Data(data)), within).await {
@@ -197,6 +191,20 @@ impl Server {
             }
         }
         Ok(())
+    }
+}
+
+/// Why an upload is not read, for the reader: what is not a finished upload, however often it is
+/// asked for, is not there; the rest may be read later.
+fn unread(e: &UploadError) -> Status {
+    let there = match e {
+        UploadError::NotFinished | UploadError::NotOurs => false,
+        UploadError::Io(e) => e.kind() != std::io::ErrorKind::InvalidData,
+        _ => true,
+    };
+    match there {
+        true => Status::unavailable("the upload cannot be read now"),
+        false => Status::not_found("no such upload"),
     }
 }
 

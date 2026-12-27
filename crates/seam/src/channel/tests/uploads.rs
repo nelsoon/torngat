@@ -150,6 +150,34 @@ async fn a_finished_upload_crosses_the_channel() {
     assert_eq!(r, Err(ReadError::NotThere), "a link");
 }
 
+/// What will not be a finished upload when it is asked for again is said to be none, at once: the file
+/// that an earlier version made in the place of the list, and one whose part is not as listed.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_upload_that_no_retry_mends_is_not_there() {
+    type Change = fn(&std::path::Path);
+    let changes: [(&str, Change); 3] = [
+        ("one file", |d| {
+            std::fs::write(d.join("file"), bytes(1)).unwrap();
+        }),
+        ("a part cut", |d| {
+            std::fs::write(d.join("part-00001"), b"abc").unwrap();
+        }),
+        ("a part gone", |d| {
+            std::fs::remove_file(d.join("part-00001")).unwrap();
+        }),
+    ];
+    for (what, change) in changes {
+        let kept = Kept::new(&bytes(1)).await;
+        let dir = ChannelDir::default();
+        let server = uploads::Server::new(kept.uploads.clone());
+        let _running = serve_uploads(server, dir.bind(UPLOADS_SOCKET, None));
+        change(&kept.dir.path().join(kept.recorded.image.to_string()));
+        let reading = reader(&dir, quick()).read(kept.recorded.clone(), 0, u64::MAX);
+        let r = all(reading.unwrap()).await;
+        assert_eq!(r, Err(ReadError::NotThere), "{what}");
+    }
+}
+
 /// What the record does not say is never given as the whole: a file of another size is not
 /// begun, and one of another content lacks its end.
 #[tokio::test(flavor = "multi_thread")]

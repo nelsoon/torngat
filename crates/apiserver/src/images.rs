@@ -203,6 +203,7 @@ impl From<UploadError> for ApiError {
             U::ShareFull => ApiError::OrganizationUploadsFull,
             U::Finishing => ApiError::Aborted(format!("{e}: ask again later")),
             U::ShareFinishing => ApiError::OrganizationInFlight(Place::UploadFinish),
+            U::FinishesBusy => ApiError::Busy(Place::UploadFinish),
             U::NotOurs => ApiError::Internal(e.to_string()),
             U::Finished | U::NotFinished => ApiError::FailedPrecondition(e.to_string()),
             e => invalid(e),
@@ -241,13 +242,14 @@ fn store_of(st: &AppState) -> Result<&torngat_uploads::Uploads, ApiError> {
 /// Tells the operator of an upload that was held back, each kind once in a while: the client is told
 /// neither how full the disk is nor who else uploads.
 fn log_refused(e: &UploadError, of: &Scope) {
-    static LAST: [Mutex<Option<Instant>>; 4] = [const { Mutex::new(None) }; 4];
-    let [disk, share, busy, share_busy] = &LAST;
+    static LAST: [Mutex<Option<Instant>>; 5] = [const { Mutex::new(None) }; 5];
+    let [disk, share, busy, share_busy, finishes] = &LAST;
     let last = match e {
         UploadError::DiskFull(_) => disk,
         UploadError::ShareFull => share,
         UploadError::Busy => busy,
         UploadError::ShareBusy => share_busy,
+        UploadError::FinishesBusy => finishes,
         _ => return,
     };
     if due(last) {
@@ -332,7 +334,8 @@ pub(crate) async fn finish(
             &i.spec.source.checksum,
             settings.max_image_bytes(),
         )
-        .await?;
+        .await
+        .inspect_err(|e| log_refused(e, &scope))?;
     // Server-set: the controller gives it a node now.
     let n = i.metadata.name.clone();
     let uid = i.metadata.uid;

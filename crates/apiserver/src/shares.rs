@@ -135,10 +135,11 @@ mod tests {
     #[test]
     fn the_shares_of_an_organization_are_pinned() {
         use torngat_seam::channel::consoles::{MAX_OUTPUTS, MAX_SESSIONS};
-        use torngat_uploads::{PARTS_AT_ONCE, PARTS_AT_ONCE_OF_ONE};
+        use torngat_uploads::{FINISHES_AT_ONCE, PARTS_AT_ONCE, PARTS_AT_ONCE_OF_ONE};
         assert_eq!((CONSOLES_OF_ONE, MAX_SESSIONS), (16, 64));
         assert_eq!((OUTPUTS_OF_ONE, MAX_OUTPUTS), (4, 16));
         assert_eq!((PARTS_AT_ONCE_OF_ONE, PARTS_AT_ONCE), (4, 32));
+        assert_eq!(FINISHES_AT_ONCE, 4);
     }
 
     /// An organization at its share is refused, another is not, and what is given back can be taken.

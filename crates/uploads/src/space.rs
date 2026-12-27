@@ -23,6 +23,9 @@ use crate::{Target, UploadError, part_number, upload_uid, write_whole};
 pub const PARTS_AT_ONCE: usize = 32;
 /// Those of one organization.
 pub const PARTS_AT_ONCE_OF_ONE: usize = 4;
+/// Uploads that are being finished at once, each reading all of it from the disk; one of an
+/// organization.
+pub const FINISHES_AT_ONCE: usize = 4;
 /// The part of the disk that uploads leave free: one in this many bytes, and files.
 const FLOOR_PART: u64 = 5;
 /// The least that they leave free: the journal and an update take as much on a small disk too.
@@ -145,7 +148,8 @@ impl State {
         let Some(left) = disk.above().checked_sub(to_come) else {
             return Err(UploadError::DiskFull(disk));
         };
-        let org = self.under_way.get(&id).and_then(|w| w.of.org.as_ref());
+        let this = self.under_way.get(&id);
+        let org = this.and_then(|w| w.of.org.as_ref());
         if org.is_none() {
             return Ok(());
         }
@@ -155,11 +159,11 @@ impl State {
         if own <= left {
             return Ok(());
         }
-        // With nothing left it is not the organization's own that is too much.
-        Err(match left {
-            0 => UploadError::DiskFull(disk),
-            _ => UploadError::ShareFull,
-        })
+        // Not for what the organization has already, which it could finish or delete.
+        if left == 0 || own == this.map_or(0, |w| counted(w.may)) {
+            return Err(UploadError::DiskFull(disk));
+        }
+        Err(UploadError::ShareFull)
     }
 }
 
@@ -235,7 +239,7 @@ impl Space {
     }
 
     /// Lets the parts of `image` be read to finish it, until what this gives is dropped: once at a
-    /// time, and one image of an organization, as that reads all of it from the disk.
+    /// time, one image of an organization, and [`FINISHES_AT_ONCE`] in all.
     pub fn finish(self: &Arc<Self>, image: Uuid) -> Result<Finishing, UploadError> {
         let mut st = self.lock();
         let org = st.kept.get(&image).and_then(|k| k.org.clone());
@@ -244,6 +248,9 @@ impl Space {
         }
         if org.is_some() && st.finishing.values().any(|o| *o == org) {
             return Err(UploadError::ShareFinishing);
+        }
+        if st.finishing.len() >= FINISHES_AT_ONCE {
+            return Err(UploadError::FinishesBusy);
         }
         st.finishing.insert(image, org);
         Ok(Finishing {

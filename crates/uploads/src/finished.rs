@@ -14,11 +14,11 @@ use tokio::io::{AsyncRead, ReadBuf};
 use tokio::task::JoinHandle;
 use torngat_api::image::Checksum;
 
-use crate::{FILE, UploadError, open_unlinked, part_name};
+use crate::{FILE, MAX_PART_BYTES, MAX_PARTS, UploadError, open_unlinked, part_name};
 
 /// The version of [`List`] that this release writes, and the only one that it reads.
 const VERSION: u32 = 1;
-/// The largest list read: [`MAX_PARTS`](crate::MAX_PARTS) sizes are far less.
+/// The largest list read: [`MAX_PARTS`] sizes are far less.
 const MAX_LIST: u64 = 1 << 20;
 
 /// The file [`FILE`] of an upload.
@@ -45,13 +45,16 @@ impl List {
         let (file, _) = open_unlinked(root, &dir.join(FILE))?;
         let mut text = Vec::new();
         file.take(MAX_LIST).read_to_end(&mut text)?;
-        let list: Self = serde_json::from_slice(&text).map_err(Error::from)?;
+        let list: Self = serde_json::from_slice(&text).map_err(damaged)?;
         if list.version != VERSION {
             let other = format!(
                 "the list of a finished upload is of version {}",
                 list.version
             );
-            return Err(Error::new(ErrorKind::InvalidData, other).into());
+            return Err(damaged(other).into());
+        }
+        if list.sizes.len() > MAX_PARTS as usize || list.sizes.iter().any(|s| *s > MAX_PART_BYTES) {
+            return Err(damaged("the list of a finished upload has more than parts can be").into());
         }
         Ok(list)
     }
@@ -68,7 +71,7 @@ impl List {
 
 /// The bytes of a finished upload, from part to part. Each part is opened when it is reached, as
 /// [`Uploads::finished`](crate::Uploads::finished) says; one that is not there or has not its listed
-/// size is an error.
+/// size is an error, of the kind `InvalidData`.
 #[derive(Debug)]
 pub struct Finished {
     root: PathBuf,
@@ -110,9 +113,13 @@ impl Part {
     }
 }
 
+/// What is there is not a finished upload, and will not be when it is read again.
+fn damaged(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> Error {
+    Error::new(ErrorKind::InvalidData, e)
+}
+
 fn changed() -> Error {
-    let text = "a part of a finished upload has not its listed size";
-    Error::new(ErrorKind::InvalidData, text)
+    damaged("a part of a finished upload has not its listed size")
 }
 
 impl Finished {
@@ -180,7 +187,7 @@ impl Finished {
                     let opened = ready!(Pin::new(opened).poll(cx)).map_err(Error::other)?;
                     self.now = Now::Reading(opened.map_err(|e| match e {
                         UploadError::Io(e) => e,
-                        e => Error::other(e),
+                        e => damaged(e),
                     })?);
                 }
                 Now::Reading(Part { left: 0, .. }) => self.now = Now::Between,
