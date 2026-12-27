@@ -76,7 +76,7 @@ pub(crate) async fn judge<'a>(
     let mut asked_at = None;
     if decision.is_open() {
         asked_at = Some(start);
-        let asked = answer(state, evaluator, facts, question).await;
+        let asked = answer(state, evaluator, facts, places, question).await;
         decision = Decision::of(evaluator, facts, question);
         if let Err(e) = asked {
             decision.outcome = Err(e);

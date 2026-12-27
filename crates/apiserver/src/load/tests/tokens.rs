@@ -12,6 +12,7 @@ mod console;
 mod emergency;
 mod exchange;
 mod judged;
+mod providers;
 mod session;
 mod web;
 
