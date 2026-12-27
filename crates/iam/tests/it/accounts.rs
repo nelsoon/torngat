@@ -474,6 +474,7 @@ fn a_key_role_grant_to_an_account_gives_nothing() {
             provider_uid: uid(CORP),
             id: id.to_owned(),
             groups: Groups::NotStated,
+            emergency: false,
         })
     };
     for p in Permission::ALL {

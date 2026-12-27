@@ -371,7 +371,7 @@ impl Case {
 
     /// The emergency account has at home what `admin` has, whatever is stored.
     fn is_admin(&self) -> bool {
-        let admins = means("admin", self.permission.name(), self.asked == Platform);
+        let admins = means("admin", self.permission.name(), self.asked.node().kind());
         self.is_emergency() && self.belongs() && admins
     }
 
@@ -1172,7 +1172,8 @@ fn no_deny_rule_is_about_the_emergency_account() {
     compared.end(3_000, 600);
 }
 
-/// I10: it may give every role of an organization at home, and where its flag is forgotten, none.
+/// I10: it may give every role of an organization at home, and where its flag is forgotten, none. Of
+/// `acme`'s, four roles in each of its four places, and on `acme` itself the one for accounts' keys.
 #[test]
 fn the_emergency_account_gives_the_roles_of_its_organization() {
     let mut compared = Compared::default();
@@ -1180,7 +1181,7 @@ fn the_emergency_account_gives_the_roles_of_its_organization() {
         let case = [Case::new(asked, Vec::new())].into_iter();
         ask_giving(asked, EMERGENCIES, case, &mut compared);
     }
-    compared.end(150, 16);
+    compared.end(175, 17);
 }
 
 #[test]
