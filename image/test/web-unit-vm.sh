@@ -6,7 +6,7 @@
 # RAW: a host image of image/build.sh, only read. TORNGATD: built on this machine (cargo build -p torngatd).
 # Without root. Needs KVM, qemu, busybox (static), cpio, zstd, xz, python3 with its library, and about 3 GB
 # of a temporary directory. The machine has the image's /usr, with python3 and TORNGATD of this one beside
-# it, no network and no disk that it can write. Some six minutes.
+# it, no network and no disk that it can write. Some three minutes, more on a busy one.
 set -euo pipefail
 raw=$(realpath "${1:?RAW}") program=$(realpath "${2:?TORNGATD}")
 repo=$(cd "$(dirname "$0")/../.." && pwd)
