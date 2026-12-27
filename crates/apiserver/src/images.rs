@@ -1,6 +1,9 @@
 //! Images of a project (tenant API), and what those of the platform share with them
 //! ([`crate::platform::images`]).
 
+use std::sync::Mutex;
+use std::time::Instant;
+
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Extension, Path, State};
@@ -11,14 +14,16 @@ use torngat_api::settings::ImageSettings;
 use torngat_api::storage::Volume;
 use torngat_api::view::{Empty, ImageView, Upload, UploadPart};
 use torngat_store::Key;
+use torngat_uploads::{Target, UploadError};
 
 use crate::answer::Show;
-use crate::auth::Authorized;
+use crate::auth::{Authorized, due};
 use crate::crud::{CAS_RETRIES, Input, Kind, Params, any, invalid, retry_wait};
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, body, decode, name, project_scope, query,
 };
 use crate::merge::Update;
+use crate::shares::Place;
 use crate::{ApiError, AppState};
 
 type Body<T> = Result<Json<T>, JsonRejection>;
@@ -181,15 +186,20 @@ pub(crate) async fn image_settings(st: &AppState) -> Result<ImageSettings, ApiEr
     })
 }
 
-impl From<torngat_uploads::UploadError> for ApiError {
-    fn from(e: torngat_uploads::UploadError) -> Self {
-        use torngat_uploads::UploadError as U;
+impl From<UploadError> for ApiError {
+    fn from(e: UploadError) -> Self {
+        use UploadError as U;
         match e {
             // Of the request's body, not of the disk ([`put`]): the client's part was cut.
             U::Io(e) if e.get_ref().is_some_and(|e| e.is::<axum::Error>()) => {
                 ApiError::InvalidArgument("invalid request body: it did not arrive whole".into())
             }
             U::Io(e) => ApiError::Internal(e.to_string()),
+            U::Busy => ApiError::Busy(Place::Upload),
+            U::ShareBusy => ApiError::OrganizationInFlight(Place::Upload),
+            U::DiskFull(_) => ApiError::UploadsFull,
+            U::ShareFull => ApiError::OrganizationUploadsFull,
+            U::Joining => ApiError::Aborted(format!("{e}: ask again later")),
             U::Finished | U::NotFinished => ApiError::FailedPrecondition(e.to_string()),
             e => invalid(e),
         }
@@ -224,6 +234,29 @@ fn store_of(st: &AppState) -> Result<&torngat_uploads::Uploads, ApiError> {
         .ok_or_else(|| ApiError::FailedPrecondition("uploads are not enabled".into()))
 }
 
+/// Tells the operator of an upload that was held back, each kind once in a while: the client is told
+/// neither how full the disk is nor who else uploads.
+fn log_refused(e: &UploadError, of: &Scope) {
+    static LAST: [Mutex<Option<Instant>>; 4] = [const { Mutex::new(None) }; 4];
+    let [disk, share, busy, share_busy] = &LAST;
+    let last = match e {
+        UploadError::DiskFull(_) => disk,
+        UploadError::ShareFull => share,
+        UploadError::Busy => busy,
+        UploadError::ShareBusy => share_busy,
+        _ => return,
+    };
+    if due(last) {
+        let of = crate::tenancy::path(of);
+        let left = match e {
+            UploadError::DiskFull(disk) => Some((disk.free, disk.floor())),
+            _ => None,
+        };
+        let (free, kept_free) = left.unzip();
+        tracing::warn!(%of, free, kept_free, "an upload was held back: {e} (said at most every 10 s)");
+    }
+}
+
 pub(crate) async fn put(
     st: &AppState,
     scope: Scope,
@@ -231,17 +264,24 @@ pub(crate) async fn put(
     part: u32,
     body: axum::body::Body,
 ) -> Result<UploadPart, ApiError> {
+    use axum::body::HttpBody;
     use futures_util::TryStreamExt;
     let uploads = store_of(st)?;
     let (i, _) = uploading(st, &scope, image).await?;
+    let max = image_settings(st).await?.max_image_bytes();
+    let to = Target {
+        image: i.metadata.uid,
+        org: match &scope {
+            Scope::Platform => None,
+            Scope::Organization { org } | Scope::Project { org, .. } => Some(org.clone()),
+        },
+        max,
+    };
+    let len = body.size_hint().exact();
     let stream = body.into_data_stream().map_err(std::io::Error::other);
-    let bytes = uploads
-        .put_part(
-            i.metadata.uid,
-            part,
-            tokio_util::io::StreamReader::new(stream),
-        )
-        .await?;
+    let body = tokio_util::io::StreamReader::new(stream);
+    let put = uploads.receive(to, part, len, body).await;
+    let bytes = put.inspect_err(|e| log_refused(e, &scope))?;
     Ok(UploadPart { part, bytes })
 }
 
@@ -274,7 +314,8 @@ pub(crate) async fn finish(
             &i.spec.source.checksum,
             settings.max_image_bytes(),
         )
-        .await?;
+        .await
+        .inspect_err(|e| log_refused(e, &scope))?;
     // Server-set: the controller gives it a node now.
     let n = i.metadata.name.clone();
     let uid = i.metadata.uid;

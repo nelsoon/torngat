@@ -5940,6 +5940,8 @@ mod tests {
         let made = item(&code, "\npub(crate) async fn uploads(");
         let at = |s: &str| made.find(s).expect(s);
         assert!(at("torngat_uploads::Uploads::new(dir);") < at("uploads.remove_temporary().await"));
+        // Both programs' uploads leave the store room (#571).
+        at("Ok(uploads.keeping_free())");
         let services = item(&code, "\nasync fn services(");
         let at = |s: &str| services.find(s).expect(s);
         let temporary = at("let uploads = uploads(data).await?;");

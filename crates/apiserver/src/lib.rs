@@ -68,6 +68,7 @@ pub mod routes;
 mod sending;
 mod service_accounts;
 mod shape;
+pub mod shares;
 mod storage;
 mod tag_bindings;
 mod tags;

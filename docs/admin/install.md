@@ -366,7 +366,7 @@ again after a second. The message says which limit it was, and a program can rea
   connection, and so does one that nearly stops reading (less than about 10 KiB a second). What the request did stays
   done.
 - Each part of an image being uploaded counts as one request for as long as its data keeps coming; an open console does
-  not count.
+  not count. Both have [limits of their own](troubleshooting.md#uploads-are-refused) for each organization.
 - The limits are per controller and cannot be changed. The controller that leads serves nearly all requests.
 - When requests were refused, or more than half of the limit on requests at once was in use, in all or by one key, the
   controller's log says so once a minute, in a line `API requests at once` for each API (`side`): the most requests at
