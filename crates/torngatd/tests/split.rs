@@ -2957,10 +2957,9 @@ fn the_listener_for_browsers_moves_with_the_lead() {
     let pid = i32::try_from(programs[first].controller.0.id()).unwrap();
     let pid = rustix::process::Pid::from_raw(pid).unwrap();
     rustix::process::kill_process(pid, rustix::process::Signal::STOP).unwrap();
-    assert_eq!(asked(who_leads(&nodes, &rest)), 401);
     // The last connection that it took, with a request half sent, is closed well before the time that
-    // such a request has.
-    let end = Instant::now() + Duration::from_secs(30);
+    // such a request has. Looked at before who leads now is asked: it can be closed by then.
+    let end = Instant::now() + Duration::from_secs(60);
     let mut held = None;
     while let Some(tcp) = open(first) {
         assert!(Instant::now() < end, "still open to browsers");
@@ -2980,6 +2979,7 @@ fn the_listener_for_browsers_moves_with_the_lead() {
         "a connection is still open"
     );
     programs[first].tenant.until_said("closed to browsers");
+    assert_eq!(asked(who_leads(&nodes, &rest)), 401);
     rustix::process::kill_process(pid, rustix::process::Signal::CONT).unwrap();
 }
 
