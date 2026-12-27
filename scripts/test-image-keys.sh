@@ -342,7 +342,7 @@ extension() {
   [[ $said == *"$part"* ]] || got="$got without the message: $said"
   report "$want" "$got" "extension, $label"
 }
-formula_files() { grep -cE '/torngat-formulas(\.service)?$|/doc/torngat-formulas/.*/LICENSE$' "$list" || true; }
+formula_files() { grep -cE '/torngat-formulas(-conditions)?(\.service)?$|/doc/torngat-formulas/.*/LICENSE$' "$list" || true; }
 formulas=x extension fail 'no formula program: refused' '--formulas is required'
 ok 'extension, no formula program: nothing built' test ! -e "$list"
 extension pass 'static formula program: built' '' --formulas "$tmp/static"

@@ -2610,15 +2610,15 @@ This unit serves the custom limits. A second one, `torngat-formulas-conditions.s
 - *Its limits*: 256 MiB of memory from the kernel, no swap, 64 tasks, a `CPUWeight=` of 50, and killed as early as the
   customers' program when memory is short. `GOMAXPROCS=8` is in the unit: Go starts threads by the number of
   processors before the program's first line, so a number that the program set would come too late.
-- *The boot check* asks that it is active on a member, where the extension has it (an older one may not). Its restarts do not count, unlike those
+- *The boot check* asks that both are active on a member, where the extension has them (an older one may not). Its restarts do not count, unlike those
   of the four programs: a customer's formula can end it, and none may keep a good image from being marked good.
-  A look between two runs does not start the 30 seconds over, but the last look must find it active. Its socket must be
-  there too: a program that ends at each start is active for its unit, and makes none.
+  A look between two runs does not start the 30 seconds over, but the last look must find both active. Each one's socket
+  must be there too: a program that ends at each start is active for its unit, and makes none.
 - *No extension without it*: `image/build.sh --formulas PATH` puts it there with the licences of its modules, and the
   build takes a static program only, and stops without one. The release workflow builds the program in a job of its own
   (docs/RELEASING.md).
-- *What looks at it*: `image/test/formulas-unit.sh` runs it under its unit as root, in CI (workflow `formulas`), and
-  `image/test/hardening.sh` looks at it on a node.
+- *What looks at it*: `image/test/formulas-unit.sh` runs it under each unit as root, in CI (workflow `formulas`),
+  and for conditions prints how long the largest requests take; `image/test/hardening.sh` looks at both on a node.
 
 #### The customers' program
 

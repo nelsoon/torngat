@@ -88,10 +88,13 @@ What else changes:
 - The platform extension of a release also has the formula program, `torngat-formulas.service`, as the user
   `torngat-formulas`, which this host image makes too. It checks and runs the formulas that customers write in custom
   limits: without it none can be made or given another formula, and nothing that an organization has such a limit on (instances,
-  volumes, images or networks) can be made or changed there (`503`). Deletes, stops, organizations without such limits and all else go on. It starts and stops with the controller program, and a later host update's trial boot
-  waits for it to run. `systemctl cat torngat-formulas` says whether a node has it. `image/build.sh` now needs
-  `--formulas PATH` too. After a change to one, the program that runs goes on until `systemctl stop torngat-formulas` or
-  the next reboot.
+  volumes, images or networks) can be made or changed there (`503`). Deletes, stops, organizations without such limits and all else go on. The same program runs a
+  second time as `torngat-formulas-conditions.service`, with a user of that name, for the conditions of roles and deny
+  rules; nothing uses that one yet. Each takes about 10 MB of memory without work and at
+  most 256 MiB. They start and stop with the controller program, and a later host update's trial boot
+  waits for both to run. `systemctl cat torngat-formulas` says whether a node has it. `image/build.sh` now needs
+  `--formulas PATH` too. After a change to one, the programs that run go on until `systemctl stop torngat-formulas
+  torngat-formulas-conditions` or the next reboot.
 - When a machine runs out of memory, the customers' program is the first of a controller's programs to be stopped and
   the controller program the last.
 - To go back to the previous version, move the two options back to `torngat-controller-serve.service`. Uploads that are not
