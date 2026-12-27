@@ -70,7 +70,7 @@ again in that organization.
 
 | | Algorithm | What names a person | Groups |
 |---|---|---|---|
-| Microsoft Entra ID | `--algorithm RS256` | `--subject-claim oid --scope profile`: with `sub`, the same person is another one for each client id. The issuer must be that of your one directory, never the shared `common` address | object ids. A person in more than 200 groups gets a token without the list, which is refused: have the provider send only the groups of this application |
+| Microsoft Entra ID | `--algorithm RS256` | `--subject-claim oid --scope profile`: with `sub`, the same person is another one for each client id. **`oid` is in a token only for the scope `profile`**: without it every sign-in is refused (`NO_SUBJECT`). The issuer must be that of your one directory, never the shared `common` address | object ids. A person in more than 200 groups gets a token without the list, which is refused: have the provider send only the groups of this application |
 | Google | `--algorithm RS256` | `sub` | none: access is granted to each person |
 | Okta | the one your application signs with | `sub` | at most 100 |
 | Keycloak | the one the client's settings give | `sub` | what the client's mapper sends: often names, then add `--groups-are-names true` |
@@ -119,17 +119,40 @@ secret only in an `Authorization` header (`client_secret_basic`) is not supporte
 
 **The sign-in pages do not offer a provider yet**: you can record the client now, and people use it once they do.
 
-- Register a second client at the provider, for a web page ("single-page application", public), **without a secret**: a page
-  cannot keep one. A provider that lets one registration serve both kinds can have one client id for both. What the client's
-  redirect address is will be said here with the pages.
-- Give its client id: `torngat provider update acme/corp --web-client-id torngat-acme-web`.
-- With a provider that names a person differently to each client, the same person is two. For Microsoft Entra ID use
-  `--subject-claim oid`; at Keycloak and Okta do not choose "pairwise" subjects.
+- **Use one registration for both, the command line and the web interface, where the provider allows it**: the same person is then
+  surely one. Add a web page ("single-page application", public) to the registration that you have, **without a secret**, as a page
+  cannot keep one. What its redirect address is will be said here with the pages. Then give the client id that is there already:
+  `torngat provider update acme/corp --web-client-id torngat-acme`.
+- Where the provider wants another registration for a web page, give that client id: it is accepted beside the first. Give the two the
+  **same settings**: the groups in the token, the signature algorithm, and who may use them.
+- **With two client ids, a provider can name one person differently to each.** The person is then two here: they lose their roles when
+  they come by the other way, and get around a [deny rule](../user/access.md#deny-rules-what-nobody-may-do-whatever-their-roles) about
+  them. For Microsoft Entra ID this is so unless the provider was recorded with `--subject-claim oid`, and the client says so. If it was not,
+  use one registration for both, or delete the provider and record it again under another name, and give the roles and rules
+  again. At Keycloak and Okta do not choose "pairwise" subjects.
+- Turn sign-in by device code off for a client id that the web interface has: neither the pages nor `torngat login` use it, and it
+  lets somebody else have a person sign them in.
 - Google wants a secret of a web client, so its people cannot sign in in a browser: they use `torngat login`.
+- **A provider with a certificate of a private authority** (`--provider-ca`): people's browsers must trust that authority too. The setting
+  is for the controllers alone.
 - **Anybody can then ask where the people of an organization sign in**, by the organization's name: the provider's name,
   issuer, client id and scopes. Where there is nothing to tell, the answer does not say whether there is such an
-  organization. After 10 such answers in a minute an address waits for the rest of it, for everything that it asks of the API.
+  organization. After 30 such answers in a minute an address waits for the rest of it, with this question alone.
 - When you change it to another client id, the old one stays among those accepted: give `--client-id` with the ones to keep.
+
+**What to register for a page.** From the providers' documentation or, where the table says so, not confirmed: none of it was
+tried with a real provider yet. The page itself asks the provider for its description and for the token, so the provider must let
+a page of another site read those two answers (CORS):
+
+| | Registrations | So that a page can ask (CORS) |
+|---|---|---|
+| Microsoft Entra ID | one: an address of the platform "Single-page application" beside those of "Mobile and desktop applications" | allowed for the token by that kind of address. For the description: not confirmed |
+| Keycloak | one public client with all the addresses ("Client authentication" off) | "Web origins" of the client: the origin of the sign-in's pages, such as `https://signin.example.com` |
+| Authentik | one public provider with all the addresses. By default each has an issuer of its own, so two do not fit into one record here | from the return addresses, by itself |
+| Kanidm | one public client: each has an issuer of its own, so two do not fit into one record here | the token is allowed for everybody. For the description: not confirmed |
+| Okta | a "Single-Page Application", client authentication "None". Not confirmed that it takes the command line's addresses too: two if yours does not | add that origin to "Trusted Origins" |
+| Zitadel | an application of the type "User Agent". Not confirmed that it takes the command line's addresses too: two if yours does not | allowed for everybody. Not confirmed for your version |
+| Google | none: it wants a secret of a web client. People use `torngat login` | |
 
 ## The platform's own providers, for operators
 

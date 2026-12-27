@@ -43,7 +43,7 @@ use crate::auth::Authorized;
 use crate::auth::bounds::{PROVIDER_READS_EACH, READS_EACH, ReadPlace, ReadPlaces};
 use crate::auth::emergency;
 use crate::auth::exchange::Exchanges;
-use crate::auth::{Peer, Source, account, session};
+use crate::auth::{Check, Peer, RefusalLimit, Source, account, session};
 use crate::handlers::{last_segment, now};
 use crate::identity_providers::whole_record;
 use crate::load::{LOAD_WITHIN, Stamp, given_on};
@@ -111,6 +111,8 @@ struct Inner {
     account_keys: ReadPlaces,
     strangers: ReadPlaces,
     lookups: ReadPlaces,
+    /// Those that found nothing.
+    empty: RefusalLimit,
     enrolments: ReadPlaces,
 }
 
@@ -388,6 +390,7 @@ impl SignIn {
             account_keys: ReadPlaces::new(account::READS, READS_EACH),
             strangers: ReadPlaces::new(emergency::AT_ONCE, emergency::AT_ONCE_EACH),
             lookups: ReadPlaces::new(emergency::AT_ONCE, emergency::AT_ONCE_EACH),
+            empty: emergency::providers::MAX_EMPTY.into(),
             enrolments: ReadPlaces::new(emergency::AT_ONCE, emergency::AT_ONCE_EACH),
         };
         Self(Arc::new(inner), None)
@@ -422,6 +425,13 @@ impl SignIn {
             StrangerAsks::ForProviders => &self.0.lookups,
         };
         places.take(self.1)
+    }
+
+    /// Lets a question for an organization's providers in, unless its address found nothing too often;
+    /// `None`: it has no address to count.
+    pub(crate) fn lookup(&self) -> Result<Option<Check>, ApiError> {
+        let admit = |source| self.0.empty.admit(source, std::time::Instant::now());
+        self.1.map(admit).transpose()
     }
 
     /// The places of the exchanges at once.

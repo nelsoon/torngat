@@ -563,7 +563,8 @@ of its reads, lists, creates and changes:
   `torngat-controller-tenant.service`, or it does not start, and write the names in the file.
 - An identity provider has a new setting, the client id that the web interface signs people in with:
   `torngat provider update ORG/PROVIDER --web-client-id ID` ([for the web interface](identity-providers.md#for-the-web-interface)). Nobody can use it
-  before the sign-in pages offer it. Update all controllers before you set it: an older one does not know it.
+  before the sign-in pages offer it. Update all controllers before you set it: an older one
+  goes on without it, and removes it at the next change of the provider.
 - An organization has a new setting, how long such a session lasts: `torngat org update ORG --web-session SECONDS`
   ([organizations](organizations.md#how-long-a-session-in-a-browser-lasts)). Update all controllers before you set it: an older
   one can remove it at the next change of the organization.

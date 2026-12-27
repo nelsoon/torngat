@@ -3,8 +3,8 @@
 
 use super::web::{APP, from, sent_from};
 use super::*;
-use crate::auth::MAX_REFUSALS;
 use crate::auth::emergency::AT_ONCE_EACH;
+use crate::auth::emergency::providers::MAX_EMPTY;
 use crate::tokens::StrangerAsks;
 
 const WAYS: &str = "/v1/orgs/acme/signIn";
@@ -79,7 +79,8 @@ async fn where_nobody_signs_in_the_answer_is_one() {
     s.end().await;
 }
 
-/// An answer that there is nothing counts among the refusals of its address, and any other does not.
+/// An address gets so many answers that there is nothing, and any other counts nothing. Past them it is
+/// kept from this question alone: who has a passkey still signs in from there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn names_are_not_tried_one_after_another() {
     let s = SignedIn::with_web().await;
@@ -87,15 +88,19 @@ async fn names_are_not_tried_one_after_another() {
     let mut two = one.clone();
     two.source = Source::of([192, 0, 2, 2].into());
     let told = async |by: &Limited, org: &str| s.send(sent_from(by, ask(org))).await.0.as_u16();
-    for _ in 0..2 * MAX_REFUSALS {
+    for _ in 0..2 * MAX_EMPTY {
         assert_eq!(told(&one, "acme").await, 200);
     }
-    for n in 0..MAX_REFUSALS {
+    for n in 0..MAX_EMPTY {
         assert_eq!(told(&one, &format!("made-up-{n}")).await, 200);
     }
     assert_eq!(told(&one, "made-up").await, 429);
     assert_eq!(told(&one, "acme").await, 429);
     assert_eq!(told(&two, "acme").await, 200);
+    let mut challenge = ask("acme");
+    *challenge.method_mut() = axum::http::Method::POST;
+    *challenge.uri_mut() = "/v1/orgs/acme/emergency:challenge".parse().unwrap();
+    assert_eq!(s.send(sent_from(&one, challenge)).await.0, 200);
     s.end().await;
 }
 

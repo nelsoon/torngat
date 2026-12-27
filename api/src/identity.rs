@@ -312,7 +312,8 @@ pub struct SignInProvider {
     pub issuer: String,
     /// The `web_client_id`.
     pub client_id: String,
-    /// What to ask for besides `openid`.
+    /// What to ask for besides `openid`. A page does not ask for `offline_access`, if it is there: it
+    /// keeps nothing to renew a sign-in with.
     pub scopes: Vec<String>,
 }
 

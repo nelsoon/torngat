@@ -1075,8 +1075,9 @@ async fn an_identity_provider_is_recorded_changed_and_deleted() {
     let two = ["--client-id=a", "--web-client-id=w"];
     let web = e.ok(&corp("update", &two)).await.json();
     assert_eq!(web["spec"]["audiences"], json!(["a", "w"]));
-    let o = e.ok(&corp("login-file", &[])).await.json();
-    assert_eq!(o["client_id"], "a");
+    let o = e.ok(&corp("login-file", &[])).await;
+    assert_eq!(o.json()["client_id"], "a");
+    assert!(o.stderr.contains("in the file is a,"), "{}", o.stderr);
     let both = ["--web-client-id=w", "--no-web-client-id"];
     refused(&corp("update", &both), 2, "cannot be used with").await;
     let back = ["--client-id=a", "--client-id=b", "--no-web-client-id"];
@@ -1169,6 +1170,57 @@ async fn a_provider_of_the_platform_is_recorded_changed_and_deleted() {
     ] {
         assert_eq!(e.run(bad).await.code, 2, "{bad:?}");
     }
+    e.store.shutdown().await.unwrap();
+}
+
+/// A new provider's client for the web interface is accepted beside the others, whichever command records
+/// it; and who records Microsoft's by a name that is another for each client is told, but not refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_new_provider_has_a_client_for_the_web_interface() {
+    let e = Env::new().await;
+    for org in ["acme", "beta", "gamma", "delta"] {
+        e.ok(&["org", "create", org]).await;
+    }
+    let spec = |web: &str| json!({"audiences": ["a", web], "web_client_id": web});
+    let has = |made: &Value, web: &str| {
+        let made = &made["spec"];
+        let told = json!({"audiences": made["audiences"], "web_client_id": made["web_client_id"]});
+        assert_eq!(told, spec(web));
+    };
+    let twice = "two persons here";
+    let given = [
+        "--issuer=https://idp.example",
+        "--client-id=a",
+        "--web-client-id=w",
+    ];
+    let o = e
+        .ok(&[&["provider", "create", "acme/corp"][..], &given].concat())
+        .await;
+    has(&o.json(), "w");
+    assert!(!o.stderr.contains(twice), "{}", o.stderr);
+    let setup = ["org", "setup", "beta", "--admin=user:corp/ann"];
+    let o = e.ok(&[&setup[..], &given].concat()).await;
+    has(&o.json()["identity_provider"], "w");
+
+    let issuer = "--issuer=https://login.microsoftonline.com/5a5a/v2.0";
+    let of_microsoft = ["provider", "create", "gamma/corp", issuer, "--client-id=a"];
+    let o = e.ok(&of_microsoft).await;
+    assert!(o.stderr.contains(twice), "{}", o.stderr);
+    let web = async |id: &str| {
+        let id = format!("--web-client-id={id}");
+        e.ok(&["provider", "update", "gamma/corp", &id]).await
+    };
+    let o = web("a").await;
+    assert!(!o.stderr.contains(twice), "the one there is: {}", o.stderr);
+    let o = web("w").await;
+    has(&o.json(), "w");
+    assert!(o.stderr.contains(twice), "{}", o.stderr);
+    let by_oid = ["provider", "create", "delta/corp", issuer, "--client-id=a"];
+    let o = e
+        .ok(&[&by_oid[..], &["--web-client-id=w", "--subject-claim=oid"]].concat())
+        .await;
+    assert!(!o.stderr.contains(twice), "{}", o.stderr);
+    assert!(o.stderr.contains("add --scope profile"), "{}", o.stderr);
     e.store.shutdown().await.unwrap();
 }
 

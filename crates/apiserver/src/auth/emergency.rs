@@ -18,8 +18,6 @@
 //!   last. It is therefore in no count of the organization's sessions, and a full organization does not
 //!   keep the account out.
 
-use std::sync::atomic::{AtomicBool, Ordering};
-
 use axum::extract::{Extension, Path};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -64,8 +62,6 @@ pub(crate) struct Stranger {
     state: AppState,
     by: SignIn,
     source: Option<Source>,
-    /// Set by a handler whose answer says that nothing is there, and is no `401`: it counts as one.
-    found_nothing: Arc<AtomicBool>,
     /// Held until the request is over, and what it began in the store.
     _place: Arc<ReadPlace>,
 }
@@ -114,18 +110,14 @@ pub(super) async fn let_in(
         _ => StrangerAsks::ToSignIn,
     };
     let place = by.stranger(asks).ok_or(ApiError::SignInBusy)?;
-    let found_nothing = Arc::<AtomicBool>::default();
     head.extensions.insert(Stranger {
         state: gate.state.clone(),
         by,
         source,
-        found_nothing: found_nothing.clone(),
         _place: Arc::new(place),
     });
     let answer = next.run(Request::from_parts(head, body.into())).await;
-    let refused =
-        answer.status() == StatusCode::UNAUTHORIZED || found_nothing.load(Ordering::Relaxed);
-    if let Some(check) = admitted.in_check.filter(|_| refused) {
+    if let (StatusCode::UNAUTHORIZED, Some(check)) = (answer.status(), admitted.in_check) {
         check.refused(Instant::now());
     }
     Ok(answer)

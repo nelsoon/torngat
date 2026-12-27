@@ -123,12 +123,14 @@ fn bucket_of(sources: &HashMap<Source, Window>, source: Source) -> Bucket {
 }
 
 /// Refused requests and key checks in flight counted per source, for one listener (see the
-/// module's documentation).
+/// module's documentation), or for one route ([`emergency::providers`]).
 #[derive(Debug, Clone)]
 pub struct RefusalLimit(Arc<Mutex<Counts>>);
 
 #[derive(Debug)]
 struct Counts {
+    /// Refusals that a source may have in one window.
+    most: u32,
     sources: HashMap<Source, Window>,
     overflow: Window,
     last_sweep: Instant,
@@ -170,8 +172,8 @@ impl Window {
         now.saturating_duration_since(self.start) < REFUSAL_WINDOW
     }
 
-    fn full(&self, now: Instant) -> bool {
-        self.open(now) && self.refused >= MAX_REFUSALS
+    fn full(&self, now: Instant, most: u32) -> bool {
+        self.open(now) && self.refused >= most
     }
 
     /// Whether the counts hold anything worth keeping at `now`: a check in flight, or a refusal
@@ -237,9 +239,19 @@ impl Default for RefusalLimit {
     }
 }
 
+/// One that lets a source have `most` refusals in a window.
+impl From<u32> for RefusalLimit {
+    fn from(most: u32) -> Self {
+        let new = Self::default();
+        new.lock().most = most;
+        new
+    }
+}
+
 impl RefusalLimit {
     fn at(now: Instant) -> Self {
         Self(Arc::new(Mutex::new(Counts {
+            most: MAX_REFUSALS,
             sources: HashMap::new(),
             overflow: Window::new(now),
             last_sweep: now,
@@ -253,6 +265,7 @@ impl RefusalLimit {
     pub(crate) fn admit(&self, source: Source, now: Instant) -> Result<Check, ApiError> {
         let mut c = self.lock();
         let Counts {
+            most,
             sources,
             overflow,
             last_sweep,
@@ -269,7 +282,7 @@ impl RefusalLimit {
             Bucket::Own(s) => sources.entry(s).or_insert(Window::new(now)),
             Bucket::Overflow => overflow,
         };
-        if window.full(now) {
+        if window.full(now, *most) {
             return Err(ApiError::TooManyRefusals);
         }
         if window.in_flight >= MAX_CHECKS_IN_FLIGHT {
@@ -289,7 +302,8 @@ impl RefusalLimit {
     /// when the table is full and holds no count of `source` (before the sweep that
     /// [`RefusalLimit::admit`] may make: this may say full where a sweep would free a place).
     pub(crate) fn full(&self, source: Source, now: Instant) -> bool {
-        self.lock().of(source).is_some_and(|w| w.full(now))
+        let c = self.lock();
+        c.of(source).is_some_and(|w| w.full(now, c.most))
     }
 
     /// Ends a check counted in `bucket`, with the refusal `refused` if there is one. A source

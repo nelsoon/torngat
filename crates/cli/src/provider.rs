@@ -191,8 +191,38 @@ impl Settings {
         if spec.get("audiences").is_none() {
             return Err("give --client-id".into());
         }
+        if is_one_for_each_client(&spec) {
+            eprintln!("{ONE_FOR_EACH_CLIENT}");
+        }
+        if subject_claim == Some("oid") && !self.scopes.iter().any(|s| s == "profile") {
+            eprintln!(
+                "note: Microsoft Entra ID puts `oid` in a token only for the scope `profile`, and \
+                 without it nobody signs in: add --scope profile (also with `torngat provider update`)"
+            );
+        }
         Ok(spec)
     }
+}
+
+const ONE_FOR_EACH_CLIENT: &str = "note: in `sub` Microsoft Entra ID names a person differently to \
+    each client id: who signs in with two of them is two persons here, and the roles and deny rules \
+    of one do not count for the other. With --subject-claim oid they are one. It can only be given when a \
+    provider is recorded: to change it, delete the provider and record it again under another name";
+
+/// Whether the provider of `spec` names a person by something that is another for each client.
+fn is_one_for_each_client(spec: &Value) -> bool {
+    let issuer = spec["issuer"].as_str().unwrap_or_default();
+    let host = issuer.strip_prefix("https://").unwrap_or_default();
+    let host = host.split('/').next().unwrap_or_default();
+    let of_microsoft = host == "sts.windows.net"
+        || [
+            ".microsoftonline.com",
+            ".microsoftonline.us",
+            ".microsoftonline.cn",
+        ]
+        .iter()
+        .any(|domain| host.ends_with(domain));
+    of_microsoft && spec["subject_claim"].as_str() != Some("oid")
 }
 
 /// A provider to record.
@@ -389,7 +419,7 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), 
             let given: serde_json::Map<_, _> =
                 fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
             // Of the last try: the one made.
-            let taken_back = Cell::new(false);
+            let (taken_back, two) = (Cell::new(false), Cell::new(false));
             patch_read(c, &one.path()?, |read| {
                 let stored = &read["spec"];
                 let time = stored["tokens_not_before"].as_str();
@@ -401,9 +431,17 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), 
                 }
                 let mut spec = Value::Object(spec);
                 settings.accept_web_client(&mut spec, stored);
+                let several = spec["audiences"]
+                    .as_array()
+                    .is_some_and(|all| all.len() > 1);
+                let web = settings.web_client_id.is_some();
+                two.set(web && several && is_one_for_each_client(stored));
                 json!({"spec": spec})
             })
             .await?;
+            if two.get() {
+                eprintln!("{ONE_FOR_EACH_CLIENT}");
+            }
             if taken_back.get() {
                 eprintln!(
                     "note: this takes a sign-out back: --tokens-not-before is earlier than the \
@@ -449,13 +487,18 @@ fn login_file(
         let list = spec[field].as_array().into_iter().flatten();
         list.filter_map(|t| t.as_str().map(str::to_owned)).collect()
     };
-    let mut clients = texts("audiences");
-    if client_id.is_none() && clients.len() > 1 {
-        // The web interface's is not for people's own machines.
-        clients.retain(|id| spec["web_client_id"].as_str() != Some(id));
-    }
+    let clients = texts("audiences");
+    let of_the_web = |id: &&String| spec["web_client_id"].as_str() == Some(id);
+    let others: Vec<_> = clients.iter().filter(|id| !of_the_web(id)).collect();
     let client = match (client_id, &clients[..]) {
         (None, [one]) => one.clone(),
+        (None, _) if let [one] = others[..] => {
+            eprintln!(
+                "note: the client id in the file is {one}, not the web interface's. If people sign in \
+                 with that one on their machines too, give --client-id"
+            );
+            one.clone()
+        }
         (None, _) => return Err("the provider has several client ids: give --client-id".into()),
         (Some(id), all) if all.iter().any(|a| a == id) => id.to_owned(),
         (Some(_), _) => return Err("--client-id is none of the provider's client ids".into()),

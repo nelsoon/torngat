@@ -5375,7 +5375,7 @@
             "$ref": "#/components/schemas/Name"
           },
           "scopes": {
-            "description": "What to ask for besides `openid`.",
+            "description": "What to ask for besides `openid`. A page does not ask for `offline_access`, if it is there: it keeps nothing to renew a sign-in with.",
             "items": {
               "type": "string"
             },

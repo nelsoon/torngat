@@ -61,7 +61,10 @@ pub enum Refusal {
     TokenTooOld,
     #[error("the token was issued before the provider's sessions were ended")]
     SignedOut,
-    #[error("the token does not name a person")]
+    #[error(
+        "the token does not name a person by the claim that the provider's record says: Microsoft \
+         Entra ID puts `oid` in it only for the scope `profile`"
+    )]
     NoSubject,
     #[error("the token's groups are not a list of names")]
     BadGroups,
