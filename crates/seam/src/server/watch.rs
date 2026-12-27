@@ -5,8 +5,9 @@
 //! (`torngat_store::Store::watch`). So a mark i is sent only after every group queued for this
 //! watch was sent: after a write of this connection is answered (its revision), and after this
 //! replica has applied an entry a client asked about (`progress`). A mark answers every ask it
-//! covers, a write's mark included, as the client counts them: the two sides count a watch's
-//! unanswered asks alike, so a client within [`WATCH_QUEUE`] is never refused for too many.
+//! covers, a write's mark included, also an ask that comes after it, as the client counts them: the
+//! two sides count a watch's unanswered asks alike, so a client within [`WATCH_QUEUE`] is never
+//! refused for too many.
 //!
 //! A group is taken from the store's watch only once a place in the client's queue
 //! ([`WATCH_QUEUE`]) is free for it: a client that reads too slowly leaves the groups in the
@@ -150,6 +151,11 @@ impl Task {
                 },
                 request = self.requests.message(), if requests_open => match request {
                     Ok(Some(v1::WatchRequest { request: Some(Request::Progress(i)) })) => {
+                        // Asked before the last mark reached the client, which takes it as the
+                        // answer: it is on its way already. (0, none sent: a client begins there.)
+                        if i <= marked {
+                            continue;
+                        }
                         if asked.len() >= WATCH_QUEUE {
                             let _ = self.tx.send(Err(Status::resource_exhausted(
                                 "too many progress requests unanswered on one watch",
