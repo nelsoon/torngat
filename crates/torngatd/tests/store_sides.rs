@@ -622,6 +622,12 @@ const KEYLESS: &[(&str, &str, &str)] = &[
          its callers read with them",
     ),
     (
+        "crates/apiserver/src/auth/exchange.rs",
+        "replace",
+        "its `At`'s: the session that is renewed (`torngat_iam`'s path of its id), on itself as it was read, its \
+         provider's record and its organization's state",
+    ),
+    (
         "crates/apiserver/src/platform/emergency_codes.rs",
         "make",
         "`torngat_iam`'s paths of the emergency account and of its code, of the organization in the path",

@@ -620,7 +620,11 @@ impl SignedIn {
 
     /// Marks `acme` as gone, with `and` in the same write; what else it has stays.
     pub(super) async fn gone(&self, and: Vec<Operation>) {
-        let writes = [vec![self.state_gone()], and].concat();
+        self.at_once([vec![self.state_gone()], and].concat()).await;
+    }
+
+    /// Makes `writes` in one transaction, on no condition.
+    pub(super) async fn at_once(&self, writes: Vec<Operation>) {
         let txn = Transaction::new(Vec::new(), writes);
         self.e.store.transact(txn).await.unwrap();
     }

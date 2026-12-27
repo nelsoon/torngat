@@ -329,8 +329,7 @@ async fn what_ends_a_session_during_its_renewal_wins() {
         let delete = Operation::Delete {
             key: at(&key_of(&ann)),
         };
-        let txn = torngat_store::Transaction::new(Vec::new(), vec![delete]);
-        s.e.store.transact(txn).await.unwrap();
+        s.at_once(vec![delete]).await;
         held.go.add_permits(2);
     };
     let ((status, _, v), ()) = tokio::join!(s.renews(&next, &ann), sign_out);
@@ -376,8 +375,7 @@ async fn a_renewal_needs_no_count() {
     assert_eq!(s.renews(&next, &ann).await.0, 201);
     assert_eq!(s.e.raw(COUNT_KEY).await.value, b"{}");
     let gone = Operation::Delete { key: at(COUNT_KEY) };
-    let txn = torngat_store::Transaction::new(Vec::new(), vec![gone]);
-    s.e.store.transact(txn).await.unwrap();
+    s.at_once(vec![gone]).await;
     assert_eq!(s.renews(&next, &ann).await.0, 201);
     let count = s.e.store.get(&at(COUNT_KEY)).await.unwrap();
     assert!(count.is_none());
