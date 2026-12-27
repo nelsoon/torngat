@@ -16,7 +16,7 @@ use torngat_api::condition::{Condition, ConditionTag, ConditionTagValue};
 use torngat_api::constraints::{Constraints, ConstraintsRecord, ConstraintsSpec};
 use torngat_api::custom_limit::views::VIEW;
 use torngat_api::custom_limit::{CustomLimit, CustomLimitsRecord, LANGUAGE, StoredCustomLimit};
-use torngat_api::deny::DenyPrincipal;
+use torngat_api::deny::{DenyPrincipal, NewDenyRuleSpec};
 use torngat_api::iam::{AccountOwner, Node, RoleBinding, RoleName, ServiceAccount};
 use torngat_api::identity::IdentityProvider;
 use torngat_api::image::{Checksum, Image, ImagePhase};
