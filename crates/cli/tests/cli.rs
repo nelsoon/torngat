@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 use torngat_apiserver::{Listener, testing};
 use torngat_store::{Key, Precondition};
 
+#[path = "cli/operation.rs"]
+mod operation;
 #[path = "cli/service_account.rs"]
 mod service_account;
 #[path = "cli/session.rs"]
@@ -467,10 +469,13 @@ async fn cli_against_the_api() {
         "{}",
         o.stdout
     );
-    let (_, follow) = o.stdout.trim_end().split_once("torngat api ").unwrap();
-    let follow: Vec<_> = [&["api"][..], &follow.split(' ').collect::<Vec<_>>()].concat();
-    let followed = e.ok(&follow).await.json();
-    assert_eq!(followed["done"], false, "{follow:?}: {followed}");
+    let (_, follow) = o.stdout.trim_end().split_once("torngat ").unwrap();
+    assert!(follow.starts_with("operation wait "), "{follow}");
+    let mut follow: Vec<_> = follow.split(' ').collect();
+    follow.extend(["--timeout", "0", "-o", "json"]);
+    let o = e.run(&follow).await;
+    assert_eq!(o.code, 2, "{follow:?}: {}", o.stderr);
+    assert_eq!(o.json()["done"], false, "{follow:?}: {}", o.stdout);
     let o = e.ok(&run(&["instance", "get", "onnode"])).await;
     assert_eq!(o.json()["status"]["phase"], "deleting");
     let o = e.ok(&run(&["instance", "list"])).await;

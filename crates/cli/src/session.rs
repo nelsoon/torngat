@@ -249,11 +249,6 @@ fn busy_wait(after: Duration, tries: u32, random: u8, left: Duration) -> Option<
     (wait < left).then_some(wait)
 }
 
-/// Whether the API may answer otherwise a little later: it is busy, fails, or was not reached.
-fn may_pass(e: &ApiError) -> bool {
-    !e.settled && matches!(e.status, 0 | 429 | 500..)
-}
-
 /// Why there is no session to go on with, and what the person can do, if this client knows.
 struct Ended {
     why: String,
@@ -301,7 +296,7 @@ async fn ask(
             }
             Err(failed) => failed,
         };
-        let is_busy = after.is_some() || (e.status != 0 && may_pass(&e));
+        let is_busy = after.is_some() || (e.status != 0 && e.may_pass());
         if !need || !is_busy {
             return Err(e);
         }
@@ -743,7 +738,7 @@ impl Place {
             Ok(made) => made,
             Err(e) => {
                 ended.why = format!("the API gives no new session ({e})");
-                if may_pass(&e) {
+                if e.may_pass() {
                     // The next command can renew the session.
                     ended.advice = Some("try again later");
                     *locked(&self.unspent) = unspent;
@@ -857,7 +852,7 @@ impl Place {
         self.is_free(c, &new.organization, replaced, Some(&new))?;
         let made = exchange(c, &new.organization, id, true).await;
         let (made, until) = made.map_err(|e| {
-            if may_pass(&e) {
+            if e.may_pass() {
                 format!("this sign-in is not kept: {e}: try again later")
             } else {
                 format!("this sign-in is not kept, the API does not take it: {e}")

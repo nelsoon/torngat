@@ -776,7 +776,8 @@ torngat instance delete vm-1 --project acme/web
 - `instance delete` needs `--project` on the command line, also when the boot disk stays (`keep`). With `TORNGAT_PROJECT`
   alone it is refused before anything is sent (exit code 2).
 - `instance delete` does not remove an instance that is on a node at once: it prints `instance vm-1 is being deleted
-  (operation ID: waiting for the instance's node to stop it)` and the command that follows the operation (`torngat api GET /v1/orgs/ORG/projects/PROJECT/operations/ID`). The instance stays, with
+  (operation ID: waiting for the instance's node to stop it)` and the command that [waits for the
+  operation](#operations) (`torngat operation wait ID --project ORG/PROJECT`). The instance stays, with
   the phase `deleting` in `instance list` and `instance get`, until its node has stopped it. An instance that was on no node
   is removed at once: `instance vm-1 removed at once (operation ID, done)`. With `-o json` the operation is printed.
   If the node is down, the instance stays `deleting` until it is back: see [troubleshooting](troubleshooting.md).
@@ -784,6 +785,38 @@ torngat instance delete vm-1 --project acme/web
   someone else changes at the same moment stays, and of the same field the last change holds.
 - `console` prints the end of the serial console log. Control characters are shown as `^X`, so that a guest cannot
   drive your terminal.
+
+## Operations
+
+A create or a delete of an instance answers with an operation: what it began, and whether it is over.
+
+```sh
+torngat operation list --project acme/web
+torngat operation get ID --project acme/web
+torngat operation wait ID --project acme/web --timeout 30m
+```
+
+- `list` has the project's operations, the oldest first. `MESSAGE` is of the error, or what an operation that is not done
+  waits for.
+- `get` prints the operation as JSON, as the API has it.
+- `wait` asks again after 1 second, then 2, then every 5, until the operation is done or `--timeout` is over (10 minutes
+  by default; `90s`, `30m`, `2h`; at most 24 hours; `0` asks once). It prints how the operation ended, or with `-o json`
+  the operation. What it waits for is said on standard error. Its exit code:
+
+  | Code | Meaning |
+  |---|---|
+  | 0 | done: what was asked is done |
+  | 1 | it failed or was cancelled (`error: operation ID failed: CODE: ...`), or it cannot be read (any other error) |
+  | 2 | not known to be done when the time was over. A wrong command line exits with 2 too |
+  | 130 | you pressed Ctrl-C |
+
+- The wait only looks. The operation goes on after the time is over and after Ctrl-C; run the command again to go on waiting.
+- No connection, a controller that does not lead or a busy API does not end the wait: it says so once and asks again until
+  the time is over. A controller that does not answer at that moment can make it last a little longer than `--timeout`.
+- `404` ends it: the project never had an operation with this id, it is another project's, or it was removed, as all of a
+  project's are with the project.
+
+The [user guide](../user/README.md#following-an-operation) has a script that waits.
 
 ## What the platform offers
 

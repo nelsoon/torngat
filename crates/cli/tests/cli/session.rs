@@ -773,6 +773,13 @@ async fn a_session_without_a_refresh_token_ends_with_its_token() {
     assert!(o.stderr.contains("by this machine's clock"), "{}", o.stderr);
     assert!(o.stderr.contains("sign in again"), "{}", o.stderr);
     assert_eq!((s.sent().len(), s.state().forms.len()), (1, 0));
+    // A wait for an operation ends with it, and not at its limit.
+    let id = "0192f0a0-0000-7000-8000-000000000001";
+    let wait = ["operation", "wait", id, "--project", "acme/web"];
+    let o = s.run(&[&wait[..], &["--timeout", "2s"]].concat()).await;
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    assert!(o.stderr.contains("sign in again"), "{}", o.stderr);
+    assert!(!o.stderr.contains("asking again"), "{}", o.stderr);
 }
 
 /// The API says for how long the session lasts: that this machine's clock is ahead, so that the time

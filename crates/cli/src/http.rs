@@ -64,8 +64,8 @@ pub struct ApiError {
     /// The HTTP status, 0 if there was none.
     pub status: u16,
     pub text: String,
-    /// A `429` that names a reason and no time to come back: a bound that is full, not a matter of
-    /// waiting.
+    /// Not a matter of waiting: a `429` that names a reason and no time to come back (a bound that is
+    /// full), or a session that gives no token.
     pub settled: bool,
 }
 
@@ -73,6 +73,11 @@ impl ApiError {
     /// Whether the change asked for may have been made all the same ([`UNKNOWN_OUTCOME`]).
     pub fn is_unknown(&self) -> bool {
         self.text.contains(UNKNOWN_OUTCOME)
+    }
+
+    /// Whether the API may answer otherwise a little later: it is busy, fails, or was not reached.
+    pub fn may_pass(&self) -> bool {
+        !self.settled && matches!(self.status, 0 | 429 | 500..)
     }
 }
 
@@ -687,7 +692,11 @@ impl Client {
         let Some(session) = &self.session else {
             return self.rounds(&method, path, body, within, None).await;
         };
-        let token = session.token(self, path, None).await.map_err(local)?;
+        let token = session.token(self, path, None).await;
+        let token = token.map_err(|why| ApiError {
+            settled: true,
+            ..local(why)
+        })?;
         let answer = self.rounds(&method, path, body, within, Some(&token)).await;
         let refused = match answer {
             Err(e) if e.status == 401 => e,
