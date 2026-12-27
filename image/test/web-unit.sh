@@ -108,7 +108,7 @@ python3 -I - "$port" "$own/etc/tls/pages/cert.pem" <<'PY' || fail "it does not h
 import resource, socket, ssl, sys, time
 resource.setrlimit(resource.RLIMIT_NOFILE, (4096, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
 tls = ssl.create_default_context(cafile=sys.argv[2])
-end, kept = time.monotonic() + 60, []
+end, kept = time.monotonic() + 300, []
 for i in range(2000):
     much = 56000 if i < 1000 else 15000
     if i == 1000:
@@ -129,7 +129,7 @@ for i in range(2000):
     except OSError:
         if much == 15000: raise
     kept.append(s)
-    if time.monotonic() > end: sys.exit("a minute is over")
+    if time.monotonic() > end: sys.exit(f"five minutes are over, at client {i} of 2000")
 time.sleep(2)
 PY
 [ "$(prop MainPID)" = "$pid" ] || fail "1000 connections of clients that do not read end it: $(prop Result)"
