@@ -1079,7 +1079,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   bindings on each and its tags, the organization's identity providers, custom roles and deny rules and the project's record, or the
   platform's state key, bindings, providers and custom roles. A state, record, provider or record of tags that cannot be read
   refuses (`503`), and so do more than 64 custom roles or 32 deny rules, and a project in a folder, whose bindings
-  nothing reads yet. Below the root,
+  nothing reads yet. The stop of an identity provider (`:disable`) alone passes over the damaged record of another provider than
+  the caller's own (`On::Stop`, `Plan::stops_a_provider`). Below the root,
   that is so only for a user who belongs to it: anyone else is refused `403` whatever is there. At
   most 32 run at once in one program for users and 32 for the administrator's keys, each with 3 s
   from the wait for its turn on. The set has in it the key that the caller's check rested on (for an

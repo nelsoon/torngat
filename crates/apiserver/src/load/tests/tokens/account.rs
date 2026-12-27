@@ -127,6 +127,34 @@ async fn a_service_account_has_what_is_granted_to_it() {
     s.end().await;
 }
 
+/// Q762 a: a service account stops a provider beside one that cannot be read, as a person of another one
+/// does: its own record vouches for it. It needs the permission, and nothing else of it goes through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_service_account_stops_a_provider_beside_a_damaged_one() {
+    let s = SignedIn::with_app().await;
+    let viewer = s.give_app(ACME, "viewer").await;
+    s.damage(DAMAGED_KEY).await;
+    assert_eq!(s.asks(1, "POST", STOP_IDP, json!({})).await.0, 403);
+    assert!(!s.is_stopped(IDP_KEY).await);
+
+    s.e.delete(DAMAGED_KEY).await;
+    s.give_app(ACME, "admin").await;
+    s.damage(DAMAGED_KEY).await;
+    let enable = format!("{PROVIDER}:enable");
+    for (method, uri) in [
+        ("GET", WHOAMI),
+        ("GET", PROVIDERS),
+        ("DELETE", &viewer),
+        ("POST", &enable),
+    ] {
+        let (status, v) = s.asks(1, method, uri, json!({})).await;
+        assert_eq!(status, 503, "{method} {uri}: {v}");
+    }
+    assert_eq!(s.asks(1, "POST", STOP_IDP, json!({})).await.0, 200);
+    assert!(s.is_stopped(IDP_KEY).await);
+    s.end().await;
+}
+
 /// S-R2: a request with a certificate is judged by it alone, whatever bearer comes too: a good session
 /// adds nothing to an account's key and does not stand in for a key that is nobody's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

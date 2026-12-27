@@ -172,6 +172,10 @@ torngat deny-rule delete acme/no-prod-deletes
   are refused that (`409 WOULD_LOCK_OUT`, the provider is NOT stopped) until you say that you know it:
   `torngat provider disable acme/corp --acknowledge-lock-out`. When the provider's signing key is stolen, do say it. An `admin` of
   another provider, or the platform's operator with their key, enables it again.
+- **When everything you ask answers `503`**, what is stored of one of your identity providers can be damaged: the platform's operator
+  repairs that. If you are an `admin` signed in with another one, you can still disable a provider meanwhile, by its name:
+  `torngat provider disable acme/corp`. So can a service account that is `admin`. Nobody can sign in with a provider until it is
+  repaired; your organization's [emergency account](#the-emergency-account) is not held back by it.
 
 `torngat deny-rule list` is for an `admin` and an `auditor` of the organization. **STATE** (`status.state` in the API) says what each does:
 

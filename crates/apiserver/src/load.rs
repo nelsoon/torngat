@@ -130,6 +130,8 @@ pub(crate) struct Loaded {
     pub(crate) nodes: Vec<NodeRead>,
     /// The nodes with a record of tags that were attached to an earlier object of the name.
     earlier_tags: Vec<Scope>,
+    /// The providers' records that cannot be read and were passed over ([`Plan::stops_a_provider`]).
+    damaged_providers: Vec<Key>,
     /// What the caller was checked against, as it is now; `None` when it was not looked at.
     pub(crate) checked: Option<Stamp>,
     /// The nodes of the chain that are frozen, each with its freeze's record if that can be read.
@@ -181,6 +183,22 @@ impl Loaded {
     }
 }
 
+/// What a read is for ([`Loads::read`]).
+pub(crate) struct AskedFor {
+    pub(crate) permission: Option<Permission>,
+    /// [`Plan::stops_a_provider`].
+    pub(crate) stops_a_provider: bool,
+}
+
+impl From<Option<Permission>> for AskedFor {
+    fn from(permission: Option<Permission>) -> Self {
+        Self {
+            permission,
+            stops_a_provider: false,
+        }
+    }
+}
+
 impl Loads {
     fn with(sets: usize, key_sets: usize, within: Duration) -> Self {
         Self {
@@ -204,9 +222,11 @@ impl Loads {
         on: &Scope,
         checked: Option<&Stamp>,
         later: bool,
-        asked: Option<Permission>,
+        asked: impl Into<AskedFor>,
     ) -> Result<Loaded, ApiError> {
-        let plan = Plan::new(who, on, checked, asked)?;
+        let asked = asked.into();
+        let mut plan = Plan::new(who, on, checked, asked.permission)?;
+        plan.stops_a_provider = asked.stops_a_provider;
         if plan.nodes.is_empty() && !(later && checked.is_some()) {
             return Ok(Loaded::default());
         }
@@ -242,6 +262,16 @@ impl Loads {
             let of = path(of);
             if self.first_seen(format!("tags {of}")) {
                 tracing::warn!(%of, "tags of an earlier object of the name are stored: they do not count");
+            }
+        }
+        for key in &found.damaged_providers {
+            let key = key.as_str();
+            if self.first_seen(format!("provider {key}")) {
+                tracing::warn!(
+                    key,
+                    "the record of an identity provider cannot be read: passed over in deciding \
+                     the stop of a provider"
+                );
             }
         }
         Ok(Loaded {
@@ -345,7 +375,8 @@ impl Loads {
     }
 
     /// Whether this is to be logged now. Role bindings, roles and deny rules are counted apart: none
-    /// hides another. The tags of an earlier object share the places of the role bindings.
+    /// hides another. The tags of an earlier object, and a provider that a stop passes over, share the
+    /// places of the role bindings.
     fn first_seen(&self, what: String) -> bool {
         let mut logged = self.damaged.lock().unwrap_or_else(PoisonError::into_inner);
         if logged.0.elapsed() >= DAMAGED_EVERY {
@@ -407,6 +438,10 @@ struct Plan {
     /// code are stored. Of the rest that is read for a user it needs nothing, and nothing of that can
     /// refuse it: no role binding, provider, tag or deny rule. Custom roles are read when it gives a role.
     emergency: Option<[Key; 2]>,
+    /// Whether it is for the stop of an identity provider, and nothing else (Q762 a). A provider whose
+    /// record cannot be read is then left out, and gives nobody anything. A person whose own provider is
+    /// not among those that can be read is refused as for all else.
+    stops_a_provider: bool,
 }
 
 impl Plan {
@@ -447,6 +482,7 @@ impl Plan {
             prefixes: Vec::new(),
             rules: user && *on != Scope::Platform && asked.is_some_and(Permission::deniable),
             emergency,
+            stops_a_provider: false,
         };
         match on {
             Scope::Platform if user => {
@@ -603,13 +639,21 @@ impl Plan {
             let root = found.nodes.first();
             let read = root.and_then(|n| whole_record(&n.of, last_segment(&key), &v.value));
             let Some(IdentityProvider { metadata, spec, .. }) = read else {
-                return Err(key);
+                found.damaged_providers.push(key);
+                continue;
             };
             let (uid, disabled) = (metadata.uid, spec.disabled);
             if Some(uid) == provider {
                 found.provider_generation = Some(metadata.generation);
             }
             found.facts.providers.push(Provider { uid, disabled });
+        }
+        // A service account has no provider: its own record vouched for it.
+        let is_vouched = provider.is_none() || found.provider_generation.is_some();
+        if let Some(key) = found.damaged_providers.first()
+            && !(self.stops_a_provider && is_vouched)
+        {
+            return Err(key.clone());
         }
         if !is_emergency {
             found.roles = rows.next().unwrap_or_default();

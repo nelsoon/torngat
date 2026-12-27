@@ -286,7 +286,8 @@ impl Authorized {
     /// name, everybody who belongs there reads it, and so whoever may change it
     /// (`each_changed_object_has_a_permission_to_read_it`).
     pub(crate) async fn may_read(&self) -> Result<bool, ApiError> {
-        let (Some(asked), On::Node(on) | On::PastAFreeze(on)) = &self.proof.asked else {
+        let (Some(asked), On::Node(on) | On::PastAFreeze(on) | On::Stop(on)) = &self.proof.asked
+        else {
             return Ok(false);
         };
         let Some((kind, _)) = asked.name().rsplit_once('.') else {
@@ -307,7 +308,7 @@ impl Authorized {
     /// the proof ([`Authorized::also`]): a freeze that comes before the write refuses it too.
     pub(crate) async fn unless_frozen(&self) -> Result<(), ApiError> {
         match &self.proof.asked {
-            (Some(asked), On::PastAFreeze(on)) => self.also_now(*asked, on).await,
+            (Some(asked), On::PastAFreeze(on) | On::Stop(on)) => self.also_now(*asked, on).await,
             _ => Ok(()),
         }
     }
