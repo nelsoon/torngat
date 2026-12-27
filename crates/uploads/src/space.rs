@@ -9,7 +9,7 @@
 //! disk at the first upload, with the organization that each upload's directory names, so the bounds
 //! hold again after a restart.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
@@ -138,6 +138,8 @@ struct State {
     last: u64,
     /// The uploads whose parts are read to finish them, each with its organization.
     finishing: HashMap<Uuid, Option<Name>>,
+    /// The uploads whose files are being removed.
+    removing: HashSet<Uuid>,
 }
 
 impl State {
@@ -238,6 +240,31 @@ impl Space {
         self.lock().finishing.contains_key(&image)
     }
 
+    /// Whether a part of `image` is on its way, or its parts are read to finish it.
+    pub fn is_under_way(&self, image: Uuid) -> bool {
+        let st = self.lock();
+        st.finishing.contains_key(&image) || st.under_way.values().any(|w| w.of.image == image)
+    }
+
+    /// Refuses `image` while its files are removed.
+    pub fn stays(&self, image: Uuid) -> Result<(), UploadError> {
+        match self.lock().removing.contains(&image) {
+            true => Err(UploadError::Removing),
+            false => Ok(()),
+        }
+    }
+
+    /// Lets the files of `image` be removed, until what this gives is dropped: once at a time.
+    pub fn remove(self: &Arc<Self>, image: Uuid) -> Result<Removing, UploadError> {
+        if !self.lock().removing.insert(image) {
+            return Err(UploadError::Removing);
+        }
+        Ok(Removing {
+            space: self.clone(),
+            image,
+        })
+    }
+
     /// Lets the parts of `image` be read to finish it, until what this gives is dropped: once at a
     /// time, one image of an organization, and [`FINISHES_AT_ONCE`] in all.
     pub fn finish(self: &Arc<Self>, image: Uuid) -> Result<Finishing, UploadError> {
@@ -299,6 +326,19 @@ pub(crate) struct Finishing {
 impl Drop for Finishing {
     fn drop(&mut self) {
         self.space.lock().finishing.remove(&self.image);
+    }
+}
+
+/// An upload whose files are being removed, until this is dropped.
+#[derive(Debug)]
+pub(crate) struct Removing {
+    space: Arc<Space>,
+    image: Uuid,
+}
+
+impl Drop for Removing {
+    fn drop(&mut self) {
+        self.space.lock().removing.remove(&self.image);
     }
 }
 

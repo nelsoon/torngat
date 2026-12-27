@@ -419,6 +419,8 @@ POST /v1/orgs/acme/projects/web/images?image_id=debian-13
   Parts can come in any order, and a part sent again replaces it. `upload:finish` refuses missing parts, an upload larger
   than the limit, or one that does not match `checksum`; it can then be sent again. Once finished the image is
   imported like a downloaded one. An unfinished upload in which nothing changed for a day is removed.
+  A part or `upload:finish` that comes while it is being removed is answered `409 ABORTED`: ask again later, read `.../upload`
+  and send all that is missing.
 
   `upload:finish` reads the whole image, which takes minutes for a large one. Meanwhile a second `upload:finish` of the same
   image, and a part of it, are answered `409 ABORTED`: ask again later. If the connection breaks before the answer, send it
