@@ -41,12 +41,15 @@ eval "$moved"
 # torngat-controller-schedule as SCHEDULE, torngat-controller-tenant as TENANT and torngat-formulas as
 # FORMULAS (active, restarting: active with another run at each sample, inactive: no run;
 # TENANT=missing, FORMULAS=missing: no such unit; FORMULAS=activating: between two runs at each sample,
-# seldom: at one in five); is-failed:
+# seldom: at one in five, last: at the one 30 s after the first, ended: at each but the first;
+# CTL=again: another run from 20 s on); is-failed:
 # only torngat-controller, when FAILED=yes.
 formulas_runs() {
   case ${FORMULAS:-active} in
     inactive | missing | activating) return 1 ;;
     seldom) ((CLOCK % 25 != 20)) ;;
+    last) ((CLOCK != 30)) ;;
+    ended) ((CLOCK == 0)) ;;
   esac
 }
 systemctl() {
@@ -82,6 +85,7 @@ systemctl() {
           "torngatd.service "*) echo agent-run ;;
           "torngat-controller.service active") echo ctl-run ;;
           "torngat-controller.service restarting") echo "ctl-run-$CLOCK" ;;
+          "torngat-controller.service again") if ((CLOCK < 20)); then echo ctl-run; else echo ctl-run-2; fi ;;
           "torngat-controller.service inactive") echo ;;
           "torngat-controller-serve.service active") echo serve-run ;;
           "torngat-controller-serve.service restarting") echo "serve-run-$CLOCK" ;;
@@ -116,8 +120,15 @@ dmsetup() {
 uptime_s() { echo "$CLOCK"; }
 pause() { CLOCK=$((CLOCK + 5)); ((CLOCK < 100)) || exit 3; }
 waits() { (CLOCK=0; healthy_for_30s); echo $?; }
+# When it was healthy, in seconds (nothing if never).
+healthy_at() { (CLOCK=0; healthy_for_30s && echo "$CLOCK"); }
 
 mkdir -p "$T/run/torngat" "$T/var/lib/torngat" "$T/usr/lib/extension-release.d"
+# The formula program's socket, as a run of it that got to serve left it.
+socket=$T/run/torngat-formulas/s
+served() { python3 -I -c 'import socket, sys; socket.socket(socket.AF_UNIX).bind(sys.argv[1])' "$socket"; }
+mkdir "$T/run/torngat-formulas"
+served
 touch "$T/usr/lib/extension-release.d/extension-release.torngat-platform"
 # The node's hardening as a hardened kernel shows it (#144 step 1).
 mkdir -p "$T/proc/sys/kernel/yama" "$T/sys/kernel/security"
@@ -289,12 +300,36 @@ report "torngat-formulas to be active" "$(waiting_for)" "member, formula program
 report 3 "$(waits)" "member, formula program not active: never healthy"
 FORMULAS=restarting
 report 0 "$(waits)" "member, formula program active but ended again and again by a formula: healthy"
-# One that never comes to run is not taken for one that runs. So a sample that falls between two runs
-# starts the 30 s anew (docs/SECURITY-NOTES.md, a stated limit).
+# One that never comes to run is not taken for one that runs. A sample between two runs does not start
+# the 30 s anew (Q803 b), and it must be active at the last one.
 FORMULAS=activating
 report 3 "$(waits)" "member, formula program started again at every sample: never healthy"
 FORMULAS=seldom
-report 3 "$(waits)" "member, formula program between two runs at one sample in five: never healthy (a limit)"
+report 0 "$(waits)" "member, formula program between two runs at one sample in five: healthy"
+report 30 "$(healthy_at)" "member, formula program between two runs at one sample in five: no later than without"
+FORMULAS=last
+report 35 "$(healthy_at)" "member, formula program between two runs at the last look: waits"
+FORMULAS=ended
+report 3 "$(waits)" "member, formula program active at the first sample only: never healthy"
+# One that ends at each start is active at every sample, and never makes its socket.
+rm "$socket"
+for FORMULAS in active restarting; do
+  report "torngat-formulas to be active" "$(waiting_for)" "member, formula program $FORMULAS without its socket: not healthy"
+  report 3 "$(waits)" "member, formula program $FORMULAS and never a socket: never healthy"
+done
+touch "$socket"
+report 3 "$(waits)" "member, a file in the place of the formula program's socket: never healthy"
+rm "$socket"
+served
+report 0 "$(waits)" "member, formula program restarting, its socket made: healthy"
+# The other programs' runs count on beside it, also one that began while it was not active.
+FORMULAS=seldom CTL=again
+report 55 "$(healthy_at)" "member, controller program restarted while the formula program was not active: 30 s anew"
+CTL=restarting
+report 3 "$(waits)" "member, controller program restarting, formula program between two runs: never healthy"
+CTL=inactive
+report 3 "$(waits)" "member, controller program not active, formula program between two runs: never healthy"
+CTL=active
 FORMULAS=missing
 report 0 "$(waits)" "member, an extension without the formula program: healthy"
 FORMULAS=active
