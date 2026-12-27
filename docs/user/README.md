@@ -54,7 +54,8 @@ UUID for each create, kept for its retries; ids are per project. No other create
 send the create again, as a create goes on to its end, and may be made, although you closed the connection.
 A create sent again with the same `request_id`
 makes nothing twice: it answers what the first one made (for an instance, its operation, until 30 days after that ended:
-later the `request_id` counts as new; for a volume, the volume, or `404 NOT_FOUND` once it was deleted), makes it now if the first one made nothing, or answers `409 ALREADY_EXISTS` if the
+later the `request_id` counts as new; for a volume, the volume, or `404 NOT_FOUND` once it was deleted), makes it now
+if the first one made nothing, or answers `409 ALREADY_EXISTS` if the
 name was taken by another create, not by yours: then your create made nothing. `503 UNAVAILABLE` means that its outcome
 is not known: try again with the same `request_id`. With a `Retry-After` header it says that this try did nothing, but
 an earlier one may have made it: send the same `request_id` again too. When very many things are being made at once, your

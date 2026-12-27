@@ -760,6 +760,11 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "the prefixes of the index's `Layout`, named in `Layout::new`",
     ),
     (
+        "crates/controller/src/ops.rs",
+        "remove",
+        "an operation's key, held from the pass's listing, and its request record's (`keys::request_of`)",
+    ),
+    (
         "crates/controller/src/removals.rs",
         "take_off",
         "an instance's key, held from the pass's listing",

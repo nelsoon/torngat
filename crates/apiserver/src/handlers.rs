@@ -319,7 +319,8 @@ async fn replay(
         Err(ApiError::NotFound(_)) => {
             // Removed, 30 days after it ended, since the record was read: the next try finds neither.
             // Else not expected: the record, the operation and the instance are written together
-            // (#157, #555), and the first two are removed together. The id is never taken for unused then, which could make the instance twice.
+            // (#157, #555), and the first two are removed together. The id is never taken for unused
+            // then, which could make the instance twice.
             // No instance: the client is asked to retry. One whose operation is still missing
             // after it was seen is not this request's: its name is taken.
             if !target_exists(st, &rec.target).await? {
