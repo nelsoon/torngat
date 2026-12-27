@@ -314,7 +314,7 @@ fn every_create_and_resize_is_checked() {
         "platform/nodes.rs update_node: update_object",
         "tenancy.rs update: update_object",
     ];
-    const DIRECT: [&str; 64] = [
+    const DIRECT: [&str; 66] = [
         // What the ways above write with.
         "auth/proof.rs transact: .transact",
         "auth/proof.rs write_one: .transact",
@@ -346,6 +346,9 @@ fn every_create_and_resize_is_checked() {
         "identity_providers.rs update_in: put",
         "identity_providers.rs write_in: state::write",
         "identity_providers.rs write_in: transact_within",
+        "identity_providers.rs write_in: write_at",
+        // An organization's first administrator, named by the operator: a provider and a role binding.
+        "platform/administrators.rs write: write_in",
         "platform/organizations.rs create_organization_as: .transact",
         "role_bindings.rs write: write_on",
         "role_bindings.rs write_on: write_at",

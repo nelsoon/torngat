@@ -90,6 +90,8 @@ impl Permission {
             | Self::PlatformOrganizationsCreate
             | Self::PlatformOrganizationsGet
             | Self::PlatformOrganizationsDelete
+            | Self::PlatformOrganizationsSetup
+            | Self::PlatformOrganizationsRecover
             | Self::PlatformIdentityProvidersList
             | Self::PlatformIdentityProvidersCreate
             | Self::PlatformIdentityProvidersGet

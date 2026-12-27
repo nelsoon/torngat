@@ -19,8 +19,9 @@ use tokio::sync::OwnedSemaphorePermit;
 use tokio::time::Instant;
 use torngat_api::iam::{
     AccountOwner, AccountRef, CreateRoleBindingRequest, Identity, MAX_ROLE_BINDING_RECORD_LEN,
-    MAX_ROLE_BINDINGS_PER_NODE, NotApplied, Origin, Policy, Principal as Grantee, RoleBinding,
-    RoleBindingError, RoleBindingMeta, RoleBindingSpec, RoleBindingStatus, RoleName, RoleOwner,
+    MAX_ROLE_BINDINGS_PER_NODE, Node, NotApplied, Origin, Policy, Principal as Grantee,
+    RoleBinding, RoleBindingError, RoleBindingMeta, RoleBindingSpec, RoleBindingStatus, RoleName,
+    RoleOwner,
 };
 use torngat_api::identity::IdentityProvider;
 use torngat_api::tenancy::{State as Life, StateKey};
@@ -292,38 +293,7 @@ impl Given {
     /// is said, also when something in it could be. Of one with a condition it is not said that it
     /// applies: that is for the condition to say, at each request.
     fn shown(&self, stored: &StoredBinding) -> RoleBinding {
-        let mut status = self.status(stored);
-        let read = stored.binding.clone();
-        let read = read.filter(|_| status.reason != Some(NotApplied::Unreadable));
-        let mut metadata = RoleBindingMeta {
-            uid: stored.id.clone(),
-            node: self.on.node.clone(),
-            node_uid: None,
-            create_time: None,
-            created_by: None,
-            origin: None,
-        };
-        let spec = read.map(|b| {
-            metadata.node_uid = b.node_uid;
-            metadata.create_time = Some(b.create_time);
-            metadata.created_by = Some(shown_author(b.created_by));
-            metadata.origin = Some(b.origin);
-            if b.condition.is_some() && status.applies == Some(true) {
-                status.applies = None;
-            }
-            RoleBindingSpec {
-                role: b.role,
-                role_owner: b.role_owner,
-                role_uid: b.role_uid,
-                principal: b.principal,
-                condition: b.condition.map(torngat_iam::Condition::shown),
-            }
-        });
-        RoleBinding {
-            metadata,
-            spec,
-            status,
-        }
+        shown_with(stored, &self.on.node, self.status(stored))
     }
 
     /// The uid of the role that a request gives, and the condition that its record is still the
@@ -407,11 +377,7 @@ impl Given {
             });
         }
         if self.on.bindings.len() >= MAX_ROLE_BINDINGS_PER_NODE {
-            return Err(ApiError::FailedPrecondition(format!(
-                "{} has {MAX_ROLE_BINDINGS_PER_NODE} role bindings, the most there can be on it: \
-                 remove one, or give roles to groups",
-                path(&self.of)
-            )));
+            return Err(full(&self.of));
         }
         Ok(())
     }
@@ -429,6 +395,156 @@ impl Given {
         let done = write_on(by, &self.of, at, more, change, log).await?;
         Ok(done.is_some())
     }
+}
+
+/// `stored`, on `node`, as it is answered with `status` ([`Given::shown`]).
+fn shown_with(stored: &StoredBinding, node: &Node, mut status: RoleBindingStatus) -> RoleBinding {
+    let read = stored.binding.clone();
+    let read = read.filter(|_| status.reason != Some(NotApplied::Unreadable));
+    let mut metadata = RoleBindingMeta {
+        uid: stored.id.clone(),
+        node: node.clone(),
+        node_uid: None,
+        create_time: None,
+        created_by: None,
+        origin: None,
+    };
+    let spec = read.map(|b| {
+        metadata.node_uid = b.node_uid;
+        metadata.create_time = Some(b.create_time);
+        metadata.created_by = Some(shown_author(b.created_by));
+        metadata.origin = Some(b.origin);
+        if b.condition.is_some() && status.applies == Some(true) {
+            status.applies = None;
+        }
+        RoleBindingSpec {
+            role: b.role,
+            role_owner: b.role_owner,
+            role_uid: b.role_uid,
+            principal: b.principal,
+            condition: b.condition.map(torngat_iam::Condition::shown),
+        }
+    });
+    RoleBinding {
+        metadata,
+        spec,
+        status,
+    }
+}
+
+/// The role binding that makes a user administrator of an organization, for the operator's request
+/// that names them ([`crate::platform::administrators`]).
+#[derive(Debug)]
+pub(crate) struct Administrator {
+    stored: StoredBinding,
+    of: Scope,
+    /// Its write; `None`: it is there.
+    pub(crate) write: Option<(Condition, Operation)>,
+}
+
+impl Administrator {
+    /// That of `user`, of a provider that is enabled once the request is written, on the organization
+    /// `of` with this `state`: the one there is that gives them the role, or a new one by `origin`.
+    /// Its role bindings are read after its state key, on which the request is then written.
+    pub(crate) async fn to_name(
+        st: &AppState,
+        by: &Principal,
+        (of, state): (&Scope, StateKey),
+        user: &Identity,
+        origin: Origin,
+    ) -> Result<Self, ApiError> {
+        let uid = Uuid::now_v7();
+        let record = BindingRecord {
+            v: Format,
+            uid,
+            node: node(of),
+            node_uid: Some(state.uid),
+            role: RoleName::new("admin")?,
+            role_owner: None,
+            role_uid: None,
+            principal: Grantee::User(user.clone()),
+            create_time: now(),
+            created_by: by.author(),
+            origin,
+            condition: None,
+        };
+        let all = given_on(of, "bindings")?;
+        let rows = st.seam.list(&all, None, MAX_ROLE_BINDINGS_PER_NODE).await?;
+        let on = NodeFacts {
+            node: node(of),
+            parent: None,
+            state: Some(state),
+            bindings: decoded(rows),
+            tags: None,
+        };
+        let enabled = user.provider_uid.map(|uid| Provider {
+            uid,
+            disabled: false,
+        });
+        let providers: Vec<_> = enabled.into_iter().collect();
+        let catalogue = Catalogue::predefined();
+        let same = on.bindings.iter().find(|b| {
+            b.binding.as_ref().is_some_and(|b| b.gives_as(&record))
+                && standing(&catalogue, &on, &providers, b).is_none()
+        });
+        if let Some(same) = same {
+            return Ok(Self {
+                stored: same.clone(),
+                of: of.clone(),
+                write: None,
+            });
+        }
+        if on.bindings.len() >= MAX_ROLE_BINDINGS_PER_NODE {
+            return Err(full(of));
+        }
+        let key = binding_key(of, &uid.to_string())?;
+        let value = record.encode()?.ok_or_else(too_long)?;
+        let absent = Condition::Absent { key: key.clone() };
+        Ok(Self {
+            stored: StoredBinding {
+                id: uid.to_string(),
+                binding: Some(record),
+            },
+            of: of.clone(),
+            write: Some((absent, Operation::Put { key, value })),
+        })
+    }
+
+    /// Whether it is there already, and made by `origin`.
+    pub(crate) fn is_there_by(&self, origin: Origin) -> bool {
+        let made = self.stored.binding.as_ref().map(|b| b.origin);
+        self.write.is_none() && made == Some(origin)
+    }
+
+    /// Logs that it was made, or may have been.
+    pub(crate) fn log(&self, by: &Principal, done: &Result<u64, StoreError>) {
+        if self.write.is_some() {
+            log(by, &self.of, &self.stored, "created", done);
+        }
+    }
+
+    /// As it is answered: it gives its role.
+    pub(crate) fn shown(&self) -> RoleBinding {
+        let gives = RoleBindingStatus {
+            applies: Some(true),
+            reason: None,
+        };
+        shown_with(&self.stored, &node(&self.of), gives)
+    }
+}
+
+fn full(of: &Scope) -> ApiError {
+    ApiError::FailedPrecondition(format!(
+        "{} has {MAX_ROLE_BINDINGS_PER_NODE} role bindings, the most there can be on it: remove one, \
+         or give roles to groups",
+        path(of)
+    ))
+}
+
+fn too_long() -> ApiError {
+    invalid(format!(
+        "the role binding is longer than {MAX_ROLE_BINDING_RECORD_LEN} bytes as stored"
+    ))
 }
 
 /// The state key of the node that a request was decided on as it is now, and its revision:
@@ -947,11 +1063,7 @@ async fn create_in(
             }
             return Err(refused);
         }
-        let value = record.encode()?.ok_or_else(|| {
-            invalid(format!(
-                "the role binding is longer than {MAX_ROLE_BINDING_RECORD_LEN} bytes as stored"
-            ))
-        })?;
+        let value = record.encode()?.ok_or_else(too_long)?;
         let absent = Condition::Absent { key: key.clone() };
         let conditions = [absent, there].into_iter().chain(role).collect();
         let put = Operation::Put {

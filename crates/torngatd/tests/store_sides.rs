@@ -3464,6 +3464,13 @@ const API_OFF_LIST: &[(&str, &str, &str, &str, &str)] = &[
         "by the function that names any scope's: the platform is refused before it",
     ),
     (
+        "crates/apiserver/src/role_bindings.rs",
+        "to_name",
+        "Tenant",
+        "iam/platform",
+        "of the operators' `:setup` and `:recover` only, which name an administrator of an organization",
+    ),
+    (
         "crates/apiserver/src/tokens.rs",
         "read",
         "Tenant",
@@ -4277,7 +4284,8 @@ const READS_THE_SYSTEM_ORGANIZATION_S_NAME: &[(&str, &str)] = &[
     ("crates/apiserver/src/auth.rs", "is_a_customer_s"),
     ("crates/apiserver/src/auth/emergency.rs", "let_in"),
     ("crates/apiserver/src/handlers.rs", "get_operation"),
-    ("crates/apiserver/src/identity_providers.rs", "create_in"),
+    ("crates/apiserver/src/identity_providers.rs", "new_provider"),
+    ("crates/apiserver/src/platform/administrators.rs", "give"),
     ("crates/apiserver/src/routes.rs", "of_organization"),
     ("crates/apiserver/src/tenancy/delete.rs", "delete"),
     (
@@ -4433,6 +4441,7 @@ fn only_these_places_read_the_platform_organization_s_name() {
         [
             ("api/src/tenancy.rs", 2),
             ("crates/apiserver/src/identity_providers.rs", 1),
+            ("crates/apiserver/src/platform/administrators.rs", 1),
             ("crates/apiserver/src/tenancy.rs", 1),
             ("crates/apiserver/src/tenancy/delete.rs", 1),
             ("crates/apiserver/src/tenancy/platform.rs", 1),

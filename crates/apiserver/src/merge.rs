@@ -92,6 +92,14 @@ pub struct Input<S> {
     pub(crate) spec: S,
 }
 
+impl<S> Input<S> {
+    /// Of an object that a request about something else makes too.
+    pub(crate) fn of(spec: S) -> Self {
+        let labels = BTreeMap::new();
+        Self { labels, spec }
+    }
+}
+
 /// [`Input`] as [`Only`] reads it.
 #[derive(Deserialize)]
 struct New<S> {

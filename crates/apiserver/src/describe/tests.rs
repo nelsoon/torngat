@@ -212,17 +212,23 @@ fn the_customers_description_holds_no_operator_route_or_type() {
 /// a tenant's own object of the kind shows too (`ImageSpec`, `VolumePhase`, ...); of a freeze, what
 /// the customer is told of it (`FreezeLevel`, `FreezeDeletes`); and the identity providers, which an
 /// organization has of its own and the platform has too, shown alike (`IdentityProviderView` and
-/// what is in it).
-const SHARED_TYPES: [&str; 31] = [
+/// what is in it); and the role binding of an organization's administrator, which the operator names
+/// (`RoleBinding` and what is in it): the customer lists it too.
+const SHARED_TYPES: [&str; 45] = [
+    "AccountOwner",
     "Burst",
     "Checksum",
     "Cidr",
+    "Condition",
+    "ConditionTag",
+    "ConditionTagValue",
     "Deleted",
     "DiskLimits",
     "Empty",
     "Etag",
     "FreezeDeletes",
     "FreezeLevel",
+    "GrantNode",
     "IdentityProviderSpec",
     "IdentityProviderStatusView",
     "IdentityProviderView",
@@ -234,8 +240,17 @@ const SHARED_TYPES: [&str; 31] = [
     "InstancePhase",
     "Limit",
     "Name",
+    "NotApplied",
     "OrganizationSpec",
+    "Origin",
     "PoolScope",
+    "Principal",
+    "RoleBinding",
+    "RoleBindingMeta",
+    "RoleBindingSpec",
+    "RoleBindingStatus",
+    "RoleName",
+    "RoleOwner",
     "Scope",
     "SubjectClaim",
     "TenancyPhase",
@@ -1155,7 +1170,11 @@ fn a_call_that_no_role_can_hold_is_told_as_the_keys_alone() {
     }
     assert_eq!(
         unmarked,
-        ["GET /v1/platform/backup", "GET /v1/platform/adminKeys"]
+        [
+            "GET /v1/platform/backup",
+            "GET /v1/platform/adminKeys",
+            "POST /v1/platform/organizations/{org}:recover",
+        ]
     );
     let all = operations(&operator);
     let told = all

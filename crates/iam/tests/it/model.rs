@@ -359,6 +359,7 @@ pub fn means(role: &str, permission: &str, on: NodeKind) -> bool {
                     "backup.",
                     "members.forget",
                     "nodes.makeController",
+                    "organizations.recover",
                 ])
         }
         _ => false,

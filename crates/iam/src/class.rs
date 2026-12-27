@@ -10,7 +10,8 @@ pub enum Class {
     /// In predefined roles, and in no custom one: who holds it can become somebody else, let
     /// somebody else in with more than they hold themselves, change how what comes in is checked, or
     /// lift the limits that hold for everybody in the organization, themselves included. Who writes
-    /// an identity provider signs in as any of its users. Who adds a key to a service account is that
+    /// an identity provider signs in as any of its users, and who sets an organization up names its
+    /// administrator. Who adds a key to a service account is that
     /// account, and who changes an account makes a disabled one's keys good again. Who adds a platform image, or changes
     /// where images may come from, gets into the instances that customers start from platform
     /// images. Who deletes a deny rule lifts it, and who makes one takes away what others hold.
@@ -27,6 +28,7 @@ impl Permission {
     pub const fn class(self) -> Class {
         match self {
             Self::PlatformMembersForget
+            | Self::PlatformOrganizationsRecover
             | Self::PlatformAdminKeysList
             | Self::PlatformAdminKeysCreate
             | Self::PlatformAdminKeysDelete
@@ -42,6 +44,7 @@ impl Permission {
             | Self::IamTagKeysDelete
             | Self::IamTagBindingsCreate
             | Self::IamTagBindingsDelete
+            | Self::PlatformOrganizationsSetup
             | Self::PlatformIdentityProvidersCreate
             | Self::PlatformIdentityProvidersUpdate
             | Self::PlatformIdentityProvidersDelete
@@ -249,6 +252,8 @@ platform.organizations.list: Open
 platform.organizations.create: Open
 platform.organizations.get: Open
 platform.organizations.delete: Open
+platform.organizations.setup: PredefinedOnly
+platform.organizations.recover: KeyOnly
 platform.identityProviders.list: Open
 platform.identityProviders.create: PredefinedOnly
 platform.identityProviders.get: Open
