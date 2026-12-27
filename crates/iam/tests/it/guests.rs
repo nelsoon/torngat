@@ -1,18 +1,20 @@
 //! People of one organization in another that lets them in, case by case. What they have in every case
 //! of a small world is in `small_world.rs`, and in random ones in `model.rs`.
 
+use std::collections::BTreeSet;
+
 use torngat_api::deny::{DenyPrincipal, NewDenyRuleSpec, OutsideOrganization, PermissionSet};
 use torngat_api::iam::{Node, NotApplied, Principal as Grantee};
 use torngat_api::identity::Groups;
 use torngat_api::tenancy::State;
 use torngat_iam::{
-    Account, Catalogue, DenyRuleRecord, Format, Frozen, Give, Outcome, Owner, Permission, Provider,
-    StoredDenyRule, Undecided, User, Who, belongs, damaged, decide, is_last_administrator,
-    may_give, standing,
+    Account, Answer, Catalogue, DenyRuleRecord, Format, Frozen, Give, Outcome, Owner, Permission,
+    Provider, StoredDenyRule, Undecided, User, Who, belongs, damaged, decide,
+    is_last_administrator, may_give, standing,
 };
 
 use crate::world::{
-    World, active, name, org, outsider, principal, project, role, scope, stored, uid,
+    World, active, condition, name, org, outsider, principal, project, role, scope, stored, uid,
 };
 
 const READ: Permission = Permission::ComputeInstancesGet;
@@ -173,6 +175,7 @@ fn nobody_is_a_guest_without_the_agreement() {
         let known = Outcome::Deny {
             held_by: ["editor", "admin"].map(role).to_vec(),
             rules: Vec::new(),
+            missing_tags: Default::default(),
         };
         assert_eq!(got, Ok(known));
         let why = standing(
@@ -212,6 +215,109 @@ fn nobody_is_a_guest_without_the_agreement() {
     let w = world();
     for p in Permission::ALL {
         assert!(!w.allows(&guest(), *p, &web), "{p}");
+    }
+}
+
+/// Q810: a role with a condition that needs a tag gives a guest nothing where the node has none, and a
+/// rule with one refuses them; they are told which tag, as anybody. Without the agreement they are told
+/// nothing of either.
+#[test]
+fn a_guest_is_told_of_the_tag_that_a_condition_needs() {
+    let web = project("acme", "web");
+    let env = || BTreeSet::from([name("env")]);
+    let to = || outsider(PARTNER, THEIRS, "ann");
+    let on_role = {
+        let mut w = world();
+        w.grant(100, &web, "editor", to());
+        w.bindings[0].condition = Some(condition("of the role"));
+        w
+    };
+    let on_rule = {
+        let mut w = world();
+        w.grant(100, &web, "editor", to());
+        let all = rule(&[DenyPrincipal::All {}], &[]).rule.unwrap();
+        let mut record = all.record().clone();
+        record.condition = Some(condition("of the rule"));
+        w.rules = vec![StoredDenyRule::decode("r", &record.encode().unwrap())];
+        w
+    };
+    for (w, text, rules) in [
+        (on_role, "of the role", vec![]),
+        (on_rule, "of the rule", vec![name("r")]),
+    ] {
+        let ask = |w: &World, answer: Answer| {
+            let mut facts = w.facts(&web);
+            facts.answers.insert(condition(text).formula, answer);
+            let catalogue = Catalogue::predefined();
+            decide(&catalogue, &facts, &guest(), WRITE, scope(&web)).unwrap()
+        };
+        let Outcome::Deny {
+            rules: by,
+            missing_tags,
+            ..
+        } = ask(&w, Answer::NoTag(env()))
+        else {
+            panic!("{text}: not refused");
+        };
+        assert_eq!((by, missing_tags), (rules.clone(), env()), "{text}");
+        let gives = Answer::from(rules.is_empty());
+        assert!(matches!(ask(&w, gives), Outcome::Allow { .. }), "{text}");
+
+        let mut ended = w.clone();
+        ended.agreed.clear();
+        let Outcome::Deny {
+            rules,
+            missing_tags,
+            ..
+        } = ask(&ended, Answer::NoTag(env()))
+        else {
+            panic!("{text}: a stranger is not refused");
+        };
+        assert!(rules.is_empty() && missing_tags.is_empty(), "{text}");
+    }
+}
+
+/// A condition counts for a guest as for anybody, on their role and on a rule about everybody of their
+/// organization: nothing is decided without its answer. One on a rule about another organization is not
+/// asked for them, and the freeze of their own holds them though the condition of their role is true.
+#[test]
+fn a_condition_counts_for_a_guest() {
+    let web = project("acme", "web");
+    let catalogue = Catalogue::predefined();
+    let given = |under: Option<&str>| {
+        let mut w = world();
+        w.grant(100, &web, "editor", outsider(PARTNER, THEIRS, "ann"));
+        w.bindings[0].condition = under.map(condition);
+        w
+    };
+    let ruled = |about: DenyPrincipal| {
+        let mut w = given(None);
+        let mut record = rule(&[about], &[]).rule.unwrap().record().clone();
+        record.condition = Some(condition("asked"));
+        w.rules = vec![StoredDenyRule::decode("r", &record.encode().unwrap())];
+        w
+    };
+    let asks = |w: &World, answer: Option<bool>, theirs: Frozen| {
+        let mut facts = w.facts(&web);
+        facts.outside[0].frozen = theirs;
+        let answer = answer.map(|a| (condition("asked").formula, Answer::from(a)));
+        facts.answers.extend(answer);
+        decide(&catalogue, &facts, &guest(), WRITE, scope(&web))
+    };
+    let allowed = |got| matches!(got, Ok(Outcome::Allow { .. }));
+
+    let (role, of_theirs) = (given(Some("asked")), ruled(outside("partner", 2)));
+    for (w, lets_in) in [(&role, true), (&of_theirs, false)] {
+        assert!(allowed(asks(w, Some(lets_in), Frozen::No)));
+        let refused = asks(w, Some(!lets_in), Frozen::No);
+        assert!(matches!(refused, Ok(Outcome::Deny { .. })), "{refused:?}");
+        assert_eq!(asks(w, None, Frozen::No), Err(Undecided::NoAnswer));
+        let frozen = asks(w, Some(lets_in), Frozen::Whole);
+        assert_eq!(frozen, Ok(Outcome::Frozen));
+    }
+    let of_others = ruled(outside("other", 3));
+    for answer in [Some(true), Some(false), None] {
+        assert!(allowed(asks(&of_others, answer, Frozen::No)), "{answer:?}");
     }
 }
 
@@ -367,6 +473,7 @@ fn rule(principals: &[DenyPrincipal], except: &[DenyPrincipal]) -> StoredDenyRul
             except: except.to_vec(),
             permissions: Vec::new(),
             sets: vec![PermissionSet::Changes],
+            condition: None,
         },
         create_time: time::OffsetDateTime::UNIX_EPOCH,
         created_by: "laptop".to_owned(),

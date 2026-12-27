@@ -527,16 +527,15 @@ fn guests_have_what_the_model_says() {
             let text = of(b).to_string();
             b.binding.as_mut().unwrap().condition = Some(condition(&text));
         }
-        let formulas = formulas_asked(&catalogue, &facts, who, p, scope(&node)).unwrap();
-        let asked: BTreeSet<_> = formulas.iter().map(|f| f.text.clone()).collect();
+        let formulas = formulas_asked(&catalogue, &facts, who, p, None, scope(&node)).unwrap();
+        let asked: BTreeSet<_> = formulas.keys().map(|f| f.text.clone()).collect();
         let want: BTreeSet<_> = gives.iter().map(ToString::to_string).collect();
         assert_eq!(asked, want, "{told}");
         asked_of += usize::from(is_guest && !asked.is_empty());
         let answer = r.one_in(2);
-        let formulas: Vec<_> = formulas.into_iter().cloned().collect();
-        facts
-            .answers
-            .extend(formulas.into_iter().map(|f| (f, answer)));
+        let formulas: Vec<_> = formulas.into_keys().cloned().collect();
+        let answers = formulas.into_iter().map(|f| (f, answer.into()));
+        facts.answers.extend(answers);
         let after = decide(&catalogue, &facts, who, p, scope(&node)).unwrap();
         let allowed = matches!(after, Outcome::Allow { .. });
         assert_eq!(allowed, answer && !gives.is_empty(), "{told}");

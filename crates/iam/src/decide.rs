@@ -16,7 +16,9 @@
 //! ([`Give::InactivePermission`]). A role binding with a condition gives only when its formula was
 //! answered with true; where one that was not answered could have made the difference, nothing is
 //! decided. A deny rule only ever takes away: one that cannot be read is an error, for all whom it
-//! could be about, and one with a condition refuses unless its formula was answered with false.
+//! could be about, and one with a condition refuses unless its formula was answered with false. A
+//! formula that needs a tag that the node does not have is an answer: it gives nothing, and does
+//! refuse, and the refusal says which tag (owner's decision Q810).
 //!
 //! A person is of the organization of their provider. In another one they are nobody, unless the gate
 //! read that the two agree ([`Facts::outside`]): then they are a *guest*, and have there what the role
