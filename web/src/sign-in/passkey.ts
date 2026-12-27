@@ -17,7 +17,7 @@ export interface Enrolment extends Challenge {
 }
 
 /** `EmergencySignInRequest`: what a passkey answers. */
-export interface Shown {
+interface Shown {
   sealed: string
   credential_id: string
   client_data_json: string
@@ -27,19 +27,19 @@ export interface Shown {
 }
 
 /** `EnrolEmergencyPasskey`, but for the code. */
-export interface Made {
+interface Made {
   sealed: string
   client_data_json: string
   attestation_object: string
 }
 
 /** Base64url without padding, as the API writes bytes. */
-export function toText(bytes: ArrayBuffer): string {
+function toText(bytes: ArrayBuffer): string {
   const text = btoa(String.fromCharCode(...new Uint8Array(bytes)))
   return text.replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '')
 }
 
-export function toBytes(text: string): Uint8Array<ArrayBuffer> {
+function toBytes(text: string): Uint8Array<ArrayBuffer> {
   const plain = atob(text.replaceAll('-', '+').replaceAll('_', '/'))
   return Uint8Array.from(plain, (one) => one.charCodeAt(0))
 }
