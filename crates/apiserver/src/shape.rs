@@ -333,6 +333,7 @@ wire!(
     network::HostNetworkSpec,
     network::NetworkSpec,
     network::ProviderNetworkSpec,
+    torngat_api::outside::PutOutsideAgreementRequest,
     node::ForceRemoveRole,
     node::ForgetMember,
     node::NodeSpec,

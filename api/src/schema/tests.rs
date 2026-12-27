@@ -99,6 +99,7 @@ described! {
         NodeCertificate, Arch, Inventory, NumaNode, DeviceKind, Device, AttrValue, Node,
         HealthState, RoleStatus, RolePlacement, RoleHealth, LastHealth, HealthRemoval, HoldLevel;
     crate::operation: Operation, OperationError;
+    crate::outside: PutOutsideAgreementRequest, AgreementState, OutsideAgreement;
     crate::placement: PlacedKind, Placed<compute::InstancePhase>, Placed<storage::VolumePhase>,
         Placed<image::ImagePhase>;
     crate::read: Consistency, ReadParams;
@@ -648,7 +649,8 @@ impl<'de> Deserialize<'de> for Own {";
 /// The enums that read a value they do not know, and the values of today. One added to an enum is
 /// added here: the description has it. `unknown`, which stands for such a value,
 /// is not one to expect.
-const OPEN: [(&str, &[&str]); 10] = [
+const OPEN: [(&str, &[&str]); 11] = [
+    ("AgreementState", &["agreed", "waiting"]),
     ("ComputeState", &["active", "held", "off"]),
     ("DenyRuleState", &["active", "node_gone", "unreadable"]),
     (

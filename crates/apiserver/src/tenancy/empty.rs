@@ -3,8 +3,9 @@
 //! emergency account is made, and again when that code is used.
 //!
 //! Whoever writes on this answer does it on the revision of the organization's state key that was read
-//! before: a provider, a role binding, a freeze and an emergency account each move that key. A project
-//! does not; one that appears meanwhile was made with an administrator's key, as nobody has a role there.
+//! before: a provider, a role binding, a service account, what the organization says of another
+//! ([`crate::outside`]), a freeze and an emergency account each move that key. A project does not; one
+//! that appears meanwhile was made with an administrator's key, as nobody has a role there.
 
 use torngat_api::{Name, Scope};
 use torngat_store::{KeyError, Prefix};
@@ -15,9 +16,11 @@ use crate::load::given_on;
 use crate::{ApiError, AppState, freezes};
 
 /// Something that `org` has, so that it is not empty; `None`: it is. Asked of the keys: what cannot be
-/// read is there too. Not of what lets nobody in by itself: a custom role, a deny rule, a tag, a
-/// service account. Nor of a code for its emergency account that was not used: `:setup` takes it
-/// away, and a first one is refused once something is there.
+/// read is there too. A service account and what the organization says of another count: whoever is set
+/// up as its administrator could make the account a key, and so be that account where others let it in.
+/// Not asked of what lets nobody in by itself: a custom role, a deny rule, a tag. Nor of a code for its
+/// emergency account that was not used: `:setup` takes it away, and a first one is refused once
+/// something is there.
 pub(crate) async fn what_is_in(
     st: &AppState,
     org: &Name,
@@ -31,6 +34,11 @@ pub(crate) async fn what_is_in(
         ("an identity provider", given_on(&of, "providers")?),
         ("a role binding", given_on(&of, "bindings")?),
         ("a project", projects),
+        ("a service account", given_on(&of, "serviceaccounts")?),
+        (
+            "an agreement with another organization",
+            given_on(&of, "outside")?,
+        ),
         ("an emergency account", local),
     ] {
         if !st.seam.list(&at, None, 1).await?.is_empty() {

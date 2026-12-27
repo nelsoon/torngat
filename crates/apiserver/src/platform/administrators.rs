@@ -5,9 +5,10 @@
 //! Both name a user of an identity provider of the organization, and write the provider and the role
 //! binding in one transaction, by the rules of the organization's own requests
 //! ([`crate::identity_providers::to_sign_in`], [`Administrator`]). It is made on the revision of the
-//! organization's state key that was read first. Every write of a provider, a role binding or a freeze
-//! moves that key, so none of them comes between. A project does not, and one can appear while the
-//! organization is set up: only an administrator's key can make it, as nobody has a role there.
+//! organization's state key that was read first. Every write of a provider, a role binding, a service
+//! account, an agreement with another organization or a freeze moves that key, so none of them comes
+//! between. A project does not, and one can appear while the organization is set up: only an
+//! administrator's key can make it, as nobody has a role there.
 //!
 //! The setup is a role's (`platform.admin`): it opens nothing that somebody has. So it is refused once
 //! anything is there, whether that can be read or not, and while the organization is frozen, as it

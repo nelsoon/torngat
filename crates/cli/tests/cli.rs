@@ -1914,6 +1914,51 @@ async fn deny_rules_are_made_listed_and_deleted() {
     e.store.shutdown().await.unwrap();
 }
 
+/// #559: two organizations agree that the people of one come into the other: each says its half, and
+/// the list says whether the other does.
+#[tokio::test(flavor = "multi_thread")]
+async fn organizations_let_people_in_and_out() {
+    let e = Env::new().await;
+    let run = async |args: &str| e.run(&args.split(' ').collect::<Vec<_>>()).await;
+    let ok = async |args: &str| {
+        let o = run(args).await;
+        assert_eq!(o.code, 0, "{args}: {}", o.stderr);
+        o
+    };
+    let refused = async |args: &str, code: i32, why: &str| {
+        let o = run(args).await;
+        assert_eq!(o.code, code, "{args}: {}", o.stderr);
+        assert!(o.stderr.contains(why), "{args}: {}", o.stderr);
+    };
+    // Neither the spaces between the columns nor those at the end of a line.
+    let table = async |org: &str| {
+        let listed = ok(&format!("outside list --org {org}")).await.stdout;
+        let line = |l: &str| l.split_whitespace().collect::<Vec<_>>().join(" ");
+        listed.lines().map(line).collect::<Vec<_>>()
+    };
+    const HEAD: &str = "ORGANIZATION LETS IN LETS OUT";
+    ok("org create acme").await;
+    ok("org create partner").await;
+    ok("outside set acme/partner --lets-in").await;
+    assert_eq!(table("acme").await, [HEAD, "partner waiting no"]);
+    ok("outside set partner/acme --lets-in --lets-out").await;
+    assert_eq!(table("acme").await, [HEAD, "partner agreed no"]);
+    assert_eq!(table("partner").await, [HEAD, "acme waiting agreed"]);
+    let one = ok("outside show partner/acme").await.json();
+    assert_eq!(one["in_state"], "waiting");
+    // What is not given is not allowed any more.
+    ok("outside set partner/acme --lets-in").await;
+    assert_eq!(table("acme").await, [HEAD, "partner waiting no"]);
+    ok("outside delete partner/acme").await;
+    refused("outside get partner/acme", 1, "NOT_FOUND").await;
+    refused("outside set acme/partner", 2, "--lets-in").await;
+    refused("outside set partner --lets-in", 2, "ORG/OTHER").await;
+    refused("outside set acme/acme --lets-in", 1, "not its own").await;
+    refused("outside list", 2, "--org").await;
+    refused("outside list --org acme --project acme/x", 1, "--project").await;
+    e.store.shutdown().await.unwrap();
+}
+
 /// #561: limits with a formula are made, listed, changed and deleted, with the formula from the
 /// command line or a file; a request that one refuses, or that has no answer, says which and how to
 /// see it; and when they cannot be read, that nothing was made and how all are deleted.
@@ -5353,6 +5398,9 @@ async fn key_armour_is_refused_in_every_free_text_input() {
         vec!["role", "delete", "@"],
         vec!["role", "list", "--org=acme", "--permission=@"],
         vec!["access", "list", "--org=acme", "--role=@"],
+        vec!["outside", "list", "--org=@"],
+        vec!["outside", "get", "@"],
+        vec!["outside", "set", "@", "--lets-in"],
         vec!["deny-rule", "delete", "@"],
         vec!["deny-rule", "create", "acme/x", "--for=@", "--changes"],
         vec![

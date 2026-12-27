@@ -864,9 +864,15 @@ Only the API writes a type's record; the controller's passes read it, whether it
   A **guest** is a person of one organization in another that lets them in, once both organizations' administrators agree
   (#559). `decide` is given those organizations as facts (`Facts::outside`: the uid, the providers, the freeze) and takes a
   person of one as somebody, for whom only a role binding counts that says their organization, with its uid, beside the
-  provider. The role gives them what it gives anybody; docs/SECURITY-NOTES.md says what else holds. Only the types and the
-  decision are there: the gate gives no such organization yet, nothing is stored of an agreement, and the API refuses a role
-  binding or a deny rule that names another organization.
+  provider. The role gives them what it gives anybody; docs/SECURITY-NOTES.md says what else holds. Only the types, the
+  decision and the agreements are there: the gate gives no such organization yet, and the API refuses a role binding or a deny
+  rule that names another organization.
+
+  What each organization says of others (`crates/apiserver/src/outside.rs`, `/v1/orgs/{org}/outsideOrganizations`) is one record
+  a side, `iam/orgs/<org>/outside/<other>` (`crates/iam/src/agreement.rs`), written by that organization alone: whether it lets
+  the other's people in, and its own out. The two agree one way when one lets in and the other lets out. A read answers
+  `agreed`, or `waiting` for all other cases, a name that nobody has among them, from the same reads each time: the other's state
+  key and record. Every write puts the organization's own state key again, so the bounds are exact (32 let in, 1,024 let out to).
 
   A **deny rule** (`api/src/deny.rs`, `crates/iam/src/deny.rs`; #560) says what an organization's callers may not do in it, whatever their roles give. It is on the organization or
   on one of its projects and reaches all that is below; it names up to 4 principals (all, every user, every service

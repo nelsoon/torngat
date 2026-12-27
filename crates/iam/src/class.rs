@@ -53,6 +53,8 @@ impl Permission {
             | Self::IamServiceAccountsUpdate
             | Self::IamServiceAccountKeysCreate
             | Self::IamEmergencyRemovePasskey
+            | Self::IamOutsideOrganizationsSet
+            | Self::IamOutsideOrganizationsDelete
             | Self::PlatformJoinTokensCreate
             | Self::PlatformNodeRegistrationsCreate
             | Self::PlatformTpmSettingsUpdate
@@ -113,6 +115,8 @@ impl Permission {
             | Self::IamServiceAccountsGet
             | Self::IamServiceAccountsDelete
             | Self::IamServiceAccountKeysDelete
+            | Self::IamOutsideOrganizationsList
+            | Self::IamOutsideOrganizationsGet
             | Self::PlatformOrganizationsList
             | Self::PlatformOrganizationsCreate
             | Self::PlatformOrganizationsGet
@@ -254,6 +258,10 @@ iam.serviceAccounts.update: PredefinedOnly
 iam.serviceAccounts.delete: Open
 iam.serviceAccountKeys.create: PredefinedOnly
 iam.serviceAccountKeys.delete: Open
+iam.outsideOrganizations.list: Open
+iam.outsideOrganizations.get: Open
+iam.outsideOrganizations.set: PredefinedOnly
+iam.outsideOrganizations.delete: PredefinedOnly
 platform.organizations.list: Open
 platform.organizations.create: Open
 platform.organizations.get: Open

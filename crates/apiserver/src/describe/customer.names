@@ -1,5 +1,6 @@
 AccountOwner
 AccountOwnerInput
+AgreementState
 BeginEmergencyEnrolment
 BootDisk
 BootDiskInput
@@ -146,6 +147,8 @@ OrganizationSpecPatch
 OrganizationStatusView
 OrganizationView
 Origin
+OutsideAgreement
+OutsideAgreementList
 PermissionDenied
 PermissionSet
 PermissionSetInput

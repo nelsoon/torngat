@@ -1035,6 +1035,24 @@ pub const DENY_RULES: Columns = Columns {
     },
 };
 
+/// What an organization says of others: whether each way is allowed and the other agrees.
+pub const OUTSIDE: Columns = Columns {
+    headers: &["ORGANIZATION", "LETS IN", "LETS OUT"],
+    row: |v| {
+        let way = |says: &str, state: &str| match v[says].as_bool() {
+            // What says neither cannot be read.
+            None => "unreadable".into(),
+            Some(false) => "no".into(),
+            Some(true) => v[state].as_str().unwrap_or("unknown").into(),
+        };
+        vec![
+            field(v, "/name"),
+            way("lets_in", "in_state"),
+            way("lets_out", "out_state"),
+        ]
+    },
+};
+
 /// The limits with a formula of an organization: flat records, no metadata.
 pub const CUSTOM_LIMITS: Columns = Columns {
     headers: &["NAME", "KIND", "ON", "FORMULA", "MESSAGE"],

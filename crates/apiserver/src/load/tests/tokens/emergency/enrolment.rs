@@ -236,6 +236,37 @@ async fn empty_is_asked_again_when_a_first_code_is_used() {
     m.s.end().await;
 }
 
+/// A service account and an agreement with another organization make an organization not empty too: no
+/// first code is made, and one that was made before lets nobody in, up to its last step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_first_code_is_refused_where_others_could_have_let_somebody_in() {
+    let account = "/v1/orgs/fresh/serviceAccounts?service_account_id=app";
+    let agreement = "/v1/orgs/fresh/outsideOrganizations/partner";
+    let says = json!({"lets_in": false, "lets_out": true});
+    for (method, uri, body, what) in [
+        ("POST", account, json!({}), "a service account"),
+        ("PUT", agreement, says, "an agreement with another"),
+    ] {
+        let m = Emergency::new().await;
+        m.make_fresh().await;
+        let mut device = Device::es256();
+        let code = m.code("fresh", FIRST).await;
+        let last = m.until_confirmed("fresh", &code, &mut device).await;
+        let (status, v) = m.operator(method, uri, body).await;
+        assert_eq!(status, 200, "{v}");
+        let before = m.all().await;
+        let begin = json!({"code": code});
+        let refused = |(status, v): (u16, Value)| {
+            assert!(status == 409 && why(&v).contains(what), "{what}: {v}");
+        };
+        refused(m.step("fresh", "beginEnrolment", begin).await);
+        refused(m.step("fresh", "confirmEnrolment", last).await);
+        refused(m.new_code("fresh", FIRST).await);
+        assert_eq!(m.all().await, before, "{what}");
+        m.s.end().await;
+    }
+}
+
 /// A first code that waits keeps nobody from setting the organization up, and is gone with that: it lets
 /// nobody in once the organization is empty again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -119,6 +119,7 @@ pub const PARAMETERS: &[(&str, &str)] = &[
     ("node_registration_id", "The name of the node to register."),
     ("org", "The organization's name."),
     ("organization_id", "The name of the new organization."),
+    ("other", "The other organization's name."),
     (
         "page_size",
         "Most objects in a page: 100 if absent, never more than 1000.",
