@@ -895,6 +895,7 @@ GET /v1/version version.get
 PATCH /v1/orgs/{org}/constraints/custom/{limit} tenancy.customLimits.update
 POST /v1/orgs/{org}/constraints/custom tenancy.customLimits.create
 POST /v1/orgs/{org}/constraints/custom:test tenancy.customLimits.test
+POST /v1/orgs/{org}/emergency:beginEnrolment iam.emergency.beginEnrolment
 POST /v1/orgs/{org}/emergency:challenge iam.emergency.challenge
 POST /v1/orgs/{org}/emergency:confirmEnrolment iam.emergency.confirmEnrolment
 POST /v1/orgs/{org}/emergency:enrol iam.emergency.enrol

@@ -15,6 +15,7 @@ use std::time::Duration;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::value::to_raw_value;
+use time::OffsetDateTime;
 use tokio::net::UnixStream;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
@@ -24,8 +25,8 @@ use torngat_api::custom_limit::{LimitedKind, scan};
 use crate::condition::Input;
 use crate::frame::{MAX_FRAME, read_frame, write_frame};
 use crate::message::{
-    Answer, Checked, Evaluated, Hello, MAX_FORMULAS, MAX_INPUT, Of, Op, PROTOCOL, Request, Run,
-    decode,
+    Answer, Checked, CheckedCondition, Evaluated, Hello, MAX_INPUT, Of, Op, PROTOCOL, Request, Run,
+    View, decode,
 };
 
 /// Most connections, so most requests at once.
@@ -159,7 +160,7 @@ impl Formulas {
         formulas: &[&str],
         input: &impl Serialize,
     ) -> Result<Answered<Evaluated>, CallError> {
-        self.run(kind, formulas, input, true).await
+        self.run(View::Limit(kind), formulas, input, true).await
     }
 
     /// [`Self::evaluate`] for a formula that nothing has stored: the program does not keep it, so that
@@ -170,19 +171,40 @@ impl Formulas {
         formula: &str,
         input: &impl Serialize,
     ) -> Result<Answered<Evaluated>, CallError> {
-        self.run(kind, &[formula], input, false).await
+        self.run(View::Limit(kind), &[formula], input, false).await
+    }
+
+    /// Whether each formula can be kept for a condition, and the tags that it names. Runs none.
+    /// At most [`MAX_CONDITIONS_CHECKED`](crate::MAX_CONDITIONS_CHECKED) of them.
+    pub async fn check_conditions(
+        &self,
+        formulas: &[&str],
+    ) -> Result<Answered<CheckedCondition>, CallError> {
+        self.call(Op::Check, View::Condition, formulas, None).await
+    }
+
+    /// Runs each formula for a node with `tags`, at `time`. A formula that asks for the value of a tag
+    /// that is not there has no answer ([`Reason::MissingKey`](crate::Reason::MissingKey)).
+    pub async fn evaluate_conditions(
+        &self,
+        formulas: &[&str],
+        tags: &BTreeMap<Name, String>,
+        time: OffsetDateTime,
+    ) -> Result<Answered<Evaluated>, CallError> {
+        let input = Input::new(tags, time);
+        self.run(View::Condition, formulas, &input, true).await
     }
 
     async fn run(
         &self,
-        kind: LimitedKind,
+        view: View,
         formulas: &[&str],
         input: &impl Serialize,
         keep: bool,
     ) -> Result<Answered<Evaluated>, CallError> {
         let input = &*to_raw_value(input).map_err(|_| CallError::Unasked)?;
         let run = Run { keep, input };
-        self.call(Op::Evaluate, kind, formulas, Some(run)).await
+        self.call(Op::Evaluate, view, formulas, Some(run)).await
     }
 
     async fn call<T: DeserializeOwned + Serialize + Of + Send + 'static>(
@@ -192,7 +214,8 @@ impl Formulas {
         formulas: &[&str],
         run: Option<Run<'_>>,
     ) -> Result<Answered<T>, CallError> {
-        let fits = (1..=MAX_FORMULAS).contains(&formulas.len())
+        let fits = self.views.contains(&view)
+            && (1..=view.max_formulas(op)).contains(&formulas.len())
             && run.is_none_or(|r| r.input.get().len() <= MAX_INPUT)
             && formulas.iter().all(|f| scan(f).is_ok());
         if !fits {

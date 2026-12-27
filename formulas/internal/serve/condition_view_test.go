@@ -42,12 +42,12 @@ func TestTheProtocolOfConditionsKnownAnswers(t *testing.T) {
 				`{"names":["request.time"],"tags":[],"depth":3,"nodes":5},{"failed":"not_allowed","at":22},{"failed":"not_allowed","at":24}]}`,
 		},
 		{
-			`{"id":2,"op":"evaluate","env":"condition/1","formulas":["resource.tags['cost-center'] == 'r-12'","resource.tags.env == 'dev'","resource.tags.team == 'core'","request.time > timestamp('2027-03-01T00:00:00Z')"],"input":` + input + `}`,
+			`{"id":2,"op":"evaluate","env":"condition/1","formulas":["resource.tags['cost-center'] == 'r-12'","resource.tags.env == 'dev'","resource.tags.team == 'core'","request.time > timestamp('2027-03-01T00:00:00Z')"],"keep":true,"input":` + input + `}`,
 			`{"id":2,"results":[{"value":true},{"value":false},{"failed":"missing_key","at":13},{"value":true}]}`,
 		},
 		// Not a time, in one field.
 		{
-			`{"id":3,"op":"evaluate","env":"condition/1","formulas":["true"],"input":` + strings.Replace(input, "03-01", "02-30", 1) + `}`,
+			`{"id":3,"op":"evaluate","env":"condition/1","formulas":["true"],"keep":true,"input":` + strings.Replace(input, "03-01", "02-30", 1) + `}`,
 			`{"id":3,"results":[{"failed":"other"}]}`,
 		},
 	} {
@@ -109,7 +109,7 @@ func TestTheLargestRequestsOnConditions(t *testing.T) {
 			// A text of its own each: none is kept already.
 			asked = append(asked, fmt.Sprintf("%s//%02d", text, i))
 		}
-		for op, with := range map[string]string{"check": "", "evaluate": `,"input":` + input} {
+		for op, with := range map[string]string{"check": "", "evaluate": `,"keep":true,"input":` + input} {
 			asked := asked
 			if op == "check" && name == "quotes" {
 				asked = asked[:checked]
