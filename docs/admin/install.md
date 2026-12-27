@@ -218,6 +218,8 @@ Good to know:
 - Without `/etc/torngat/names` there is no listener for browsers. With a mistake in that file, or one that the program cannot read, there
   is none either, and the log says why, with the line. The command line and other programs are served all the same.
 - Put nothing else on the API's name, and no page that a customer writes anywhere under your domain.
+- **Cookies that other sites set for your whole domain** (`Domain=example.com`) go to these names too. If the head of a
+  browser's request, cookies among it, is over 16 KiB, the pages answer `431`: remove such cookies, or use a domain that has none.
 - **Put no proxy that opens TLS in front of it**: it would see every session, and all browsers would count as one address. A balancer that
   passes connections on (layer 4) works, with a check that connects to port 8446; all browsers then count as one address too, so
   one that is refused ten times in a minute holds back the others.

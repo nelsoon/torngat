@@ -131,7 +131,7 @@ With the command-line client:
 
 An organization can have one account that needs no identity provider ([what it is for](access.md#the-emergency-account)). It signs in
 in a browser, on a page whose address your platform's operator gives you, such as `https://signin.example.com/#acme`. You need a passkey: a
-security key **with a PIN**, or the passkey of a phone or a computer.
+security key **with a PIN**, or the passkey of a phone or a computer; and Chrome or Edge 116, Firefox 128 or Safari 17.4, or a newer one.
 
 **The first time**, with the code that the operator gave you:
 
