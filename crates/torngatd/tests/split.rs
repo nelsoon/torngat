@@ -769,7 +769,7 @@ fn a_person_and_a_service_account_are_served_by_the_customers_program() {
     done(
         "/v1/orgs/acme/identityProviders?identity_provider_id=idp",
         json!({"spec": {"issuer": torngat_oidc::testing::ISSUER, "audiences": ["torngat"],
-                        "ca": idp.ca()}}),
+                        "web_client_id": "torngat", "ca": idp.ca()}}),
     );
     done(
         "/v1/orgs/acme/serviceAccounts?service_account_id=app",
@@ -874,6 +874,11 @@ fn a_person_and_a_service_account_are_served_by_the_customers_program() {
         let got = common::over(tcp, name, ca, None, request.as_bytes()).unwrap();
         String::from_utf8(got).unwrap()
     };
+    // Where to sign in, asked by the page before anybody is known.
+    let from = format!("Origin: {sign_in}\r\n");
+    let told = page(browsers, "GET /v1/orgs/acme/signIn", &from, "");
+    assert!(told.starts_with("HTTP/1.1 200 "), "{told}");
+    assert!(told.contains(r#""client_id":"torngat""#), "{told}");
     let told = page(
         browsers,
         &format!("POST {SESSIONS}"),

@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
 use crate::image::valid_provider_url;
-use crate::{Etag, Object};
+use crate::{Etag, Name, Object};
 
 /// Most providers an organization has at once, and the platform.
 pub const MAX_PROVIDERS_PER_ORGANIZATION: usize = 4;
@@ -54,6 +54,8 @@ pub enum IdentityProviderError {
          {MAX_PROVIDER_TEXT_LEN} bytes, without spaces, quotes or backslashes"
     )]
     Scopes,
+    #[error("web_client_id must be one of audiences")]
+    WebClient,
     #[error("the issuer of a provider cannot be changed: record another provider")]
     IssuerChanged,
     #[error("the subject_claim of a provider cannot be changed: record another provider")]
@@ -136,6 +138,12 @@ pub struct IdentityProviderSpec {
     /// What clients ask the provider for besides `openid`. Advice to them only.
     #[serde(default)]
     pub scopes: Vec<String>,
+    /// The one of `audiences` that the pages of the web interface sign in with: a client registered at
+    /// the provider without a secret, as the pages can keep none. Without it nobody signs in in a browser with this
+    /// provider. A session of the web interface is made only of a token for this client. Of an
+    /// organization's provider: nobody signs in with the platform's yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_client_id: Option<String>,
 }
 
 fn default_algorithms() -> Vec<TokenAlgorithm> {
@@ -194,6 +202,8 @@ impl IdentityProviderSpec {
             !self.audiences.is_empty() && are_texts(&self.audiences, MAX_AUDIENCES, shown);
         let algorithms = !self.algorithms.is_empty() && !has_twice(&self.algorithms);
         let groups_claim = claim.len() <= MAX_PROVIDER_TEXT_LEN && claim.chars().all(shown);
+        let web_client = self.web_client_id.as_ref();
+        let web_client = web_client.is_none_or(|id| self.audiences.contains(id));
         let token_age = TOKEN_AGE_SECONDS.contains(&self.max_token_age_seconds);
         for (ok, error) in [
             (valid_issuer(&self.issuer), E::Issuer),
@@ -206,6 +216,7 @@ impl IdentityProviderSpec {
             ),
             (token_age, E::TokenAge),
             (are_texts(&self.scopes, MAX_SCOPES, in_scope), E::Scopes),
+            (web_client, E::WebClient),
         ] {
             if !ok {
                 return Err(error);
@@ -283,6 +294,29 @@ pub struct IdentityProviderStatus {
     pub keys_time: Option<OffsetDateTime>,
 }
 
+/// The answer to `GET /v1/orgs/{org}/signIn`: the identity providers that people of the organization sign
+/// in with in a browser, those with a `web_client_id` that are not disabled. It is empty where there is
+/// none, and the same where there is no such organization. Anybody can read it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SignInProviders {
+    pub providers: Vec<SignInProvider>,
+}
+
+/// What a page needs to send a person to an identity provider.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SignInProvider {
+    pub name: Name,
+    /// The provider's address, compared with a token's `iss` byte for byte.
+    pub issuer: String,
+    /// The `web_client_id`.
+    pub client_id: String,
+    /// What to ask for besides `openid`. A page does not ask for `offline_access`, if it is there: it
+    /// keeps nothing to renew a sign-in with.
+    pub scopes: Vec<String>,
+}
+
 /// The groups that a person's token states, by their identifiers at the provider. Not stated is
 /// never the same as none: a rule about a group cannot tell whether the person is in it. In JSON
 /// `null`, or the list.
@@ -354,6 +388,60 @@ mod tests {
             let read = serde_json::from_value::<IdentityProviderSpec>(v);
             assert!(read.is_err(), "{read:?}");
         }
+    }
+
+    /// One of the client ids, and nothing where there is none: a record of before the field reads the
+    /// same, and is written the same (`the_identity_provider_known_answer`).
+    #[test]
+    fn the_web_client_is_one_of_the_client_ids() {
+        let of = |web: Value| {
+            let all = json!({"issuer": "https://idp.example", "audiences": ["a", "b"],
+                "web_client_id": web});
+            serde_json::from_value::<IdentityProviderSpec>(all).unwrap()
+        };
+        for (web, ok) in [
+            (json!(null), true),
+            (json!("a"), true),
+            (json!("b"), true),
+            (json!("c"), false),
+            (json!("A"), false),
+            (json!(""), false),
+        ] {
+            let spec = of(web.clone());
+            let want = ok.then_some(()).ok_or(IdentityProviderError::WebClient);
+            assert_eq!(spec.validate(), want, "{web}");
+            let written = serde_json::to_value(&spec).unwrap();
+            assert_eq!(
+                written.get("web_client_id").cloned(),
+                Some(web).filter(|w| !w.is_null())
+            );
+        }
+        // Its client id cannot go while it is named.
+        let mut without = of(json!("b"));
+        without.audiences.pop();
+        let refused = Err(IdentityProviderError::WebClient);
+        assert_eq!(of(json!("b")).validate_change(&without), refused);
+    }
+
+    #[test]
+    fn the_providers_to_sign_in_with_known_answer() {
+        let told = SignInProviders {
+            providers: vec![SignInProvider {
+                name: Name::new("corp").unwrap(),
+                issuer: "https://idp.example".into(),
+                client_id: "torngat-web".into(),
+                scopes: vec!["profile".into()],
+            }],
+        };
+        let known = concat!(
+            r#"{"providers":[{"name":"corp","issuer":"https://idp.example","#,
+            r#""client_id":"torngat-web","scopes":["profile"]}]}"#
+        );
+        assert_eq!(serde_json::to_string(&told).unwrap(), known);
+        assert_eq!(
+            serde_json::from_str::<SignInProviders>(known).unwrap(),
+            told
+        );
     }
 
     #[test]

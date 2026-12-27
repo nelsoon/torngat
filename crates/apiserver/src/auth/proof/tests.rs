@@ -102,11 +102,12 @@ const KNOWN: &[&str] = &[
     "auth/proof.rs known_leader: to known_leader",
     "auth/proof.rs transact: transact",
     // Reads by a function of its own: the caller's key, the state for a decision, the list of keys,
-    // the level, the members, whether something is on a node.
+    // the level, the members, whether something is on a node, where an organization's people sign in.
     "auth.rs administrator: to ",
     "auth.rs belongs: to read",
     "auth.rs decide: to read",
     "auth.rs signed_in: to check",
+    "auth/emergency/providers.rs list: to providers_of",
     "auth/exchange.rs has_a_role: to read",
     "platform/admin_keys.rs add_key: to read",
     "platform/admin_keys.rs get_keys: to read",

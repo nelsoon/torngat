@@ -182,6 +182,8 @@ ServiceAccountSpecInput
 ServiceAccountSpecPatch
 ServiceAccountStatus
 SessionInfo
+SignInProvider
+SignInProviders
 Status
 StorageConstraints
 StorageConstraintsInput

@@ -49,6 +49,7 @@ A provider is written `ORG/PROVIDER`. Options, for `create` and `update`:
 | Option | Meaning | Default |
 |---|---|---|
 | `--client-id ID` | a client id accepted; give the option again for more (at most 4) | none: needed |
+| `--web-client-id ID` | the client id that the web interface signs people in with ([below](#for-the-web-interface)); it is accepted beside the others, and counts among the 4 | none: nobody signs in in a browser |
 | `--algorithm NAME` | a signature algorithm accepted: `ES256`, `RS256`, `ML-DSA-44`, `ML-DSA-65`, `ML-DSA-87`; again for more | `ES256` |
 | `--subject-claim` | what names a person: `sub` or `oid`. **For `create` only: it never changes** | `sub` |
 | `--groups-claim NAME` | the part of a token that lists the person's groups; `""` reads none | `groups` |
@@ -59,7 +60,8 @@ A provider is written `ORG/PROVIDER`. Options, for `create` and `update`:
 
 An `update` replaces what you give and keeps the rest: to add a client id, give the ones there are too. `update` has
 more: `--tokens-not-before` and `--new-keys` (below), `--no-provider-ca` to trust the system's authorities again, and
-`--no-scopes` to ask for `openid` alone again.
+`--no-scopes` to ask for `openid` alone again, and `--no-web-client-id` to let nobody sign in in a browser.
+**Any change of a provider's settings ends the sessions of its people**: they sign in again.
 
 An organization has at most 4 providers, each with another issuer. A name is used once: after `delete` it is never free
 again in that organization.
@@ -68,7 +70,7 @@ again in that organization.
 
 | | Algorithm | What names a person | Groups |
 |---|---|---|---|
-| Microsoft Entra ID | `--algorithm RS256` | `--subject-claim oid --scope profile`: with `sub`, the same person is another one for each client id. The issuer must be that of your one directory, never the shared `common` address | object ids. A person in more than 200 groups gets a token without the list, which is refused: have the provider send only the groups of this application |
+| Microsoft Entra ID | `--algorithm RS256` | `--subject-claim oid --scope profile`: with `sub`, the same person is another one for each client id. **`oid` is in a token only for the scope `profile`**: without it every sign-in is refused (`NO_SUBJECT`). The issuer must be that of your one directory, never the shared `common` address | object ids. A person in more than 200 groups gets a token without the list, which is refused: have the provider send only the groups of this application |
 | Google | `--algorithm RS256` | `sub` | none: access is granted to each person |
 | Okta | the one your application signs with | `sub` | at most 100 |
 | Keycloak | the one the client's settings give | `sub` | what the client's mapper sends: often names, then add `--groups-are-names true` |
@@ -112,6 +114,45 @@ torngat --api https://api-1.example.com:8443,https://api-2.example.com:8443 \
 
 Without the file, tell people the issuer and the client id, exactly as recorded, and the options they need. A provider that takes the client's
 secret only in an `Authorization` header (`client_secret_basic`) is not supported.
+
+## For the web interface
+
+**The sign-in pages do not offer a provider yet**: you can record the client now, and people use it once they do.
+
+- **Use one registration for both, the command line and the web interface, where the provider allows it**: the same person is then
+  surely one. Add a web page ("single-page application", public) to the registration that you have, **without a secret**, as a page
+  cannot keep one. What its redirect address is will be said here with the pages. Then give the client id that is there already:
+  `torngat provider update acme/corp --web-client-id torngat-acme`.
+- Where the provider wants another registration for a web page, give that client id: it is accepted beside the first. Give the two the
+  **same settings**: the groups in the token, the signature algorithm, and who may use them.
+- **With two client ids, a provider can name one person differently to each.** The person is then two here: they lose their roles when
+  they come by the other way, and get around a [deny rule](../user/access.md#deny-rules-what-nobody-may-do-whatever-their-roles) about
+  them. For Microsoft Entra ID this is so unless the provider was recorded with `--subject-claim oid`, and the client says so. If it was not,
+  use one registration for both, or delete the provider and record it again under another name, and give the roles and rules
+  again. At Keycloak and Okta do not choose "pairwise" subjects.
+- Turn sign-in by device code off for a client id that the web interface has: neither the pages nor `torngat login` use it, and it
+  lets somebody else have a person sign them in.
+- Google wants a secret of a web client, so its people cannot sign in in a browser: they use `torngat login`.
+- **A provider with a certificate of a private authority** (`--provider-ca`): people's browsers must trust that authority too. The setting
+  is for the controllers alone.
+- **Anybody can then ask where the people of an organization sign in**, by the organization's name: the provider's name,
+  issuer, client id and scopes. Where there is nothing to tell, the answer does not say whether there is such an
+  organization. After 30 such answers in a minute an address waits for the rest of it, with this question alone.
+- When you change it to another client id, the old one stays among those accepted: give `--client-id` with the ones to keep.
+
+**What to register for a page.** From the providers' documentation or, where the table says so, not confirmed: none of it was
+tried with a real provider yet. The page itself asks the provider for its description and for the token, so the provider must let
+a page of another site read those two answers (CORS):
+
+| | Registrations | So that a page can ask (CORS) |
+|---|---|---|
+| Microsoft Entra ID | one: an address of the platform "Single-page application" beside those of "Mobile and desktop applications" | allowed for the token by that kind of address. For the description: not confirmed |
+| Keycloak | one public client with all the addresses ("Client authentication" off) | "Web origins" of the client: the origin of the sign-in's pages, such as `https://signin.example.com` |
+| Authentik | one public provider with all the addresses. By default each has an issuer of its own, so two do not fit into one record here | from the return addresses, by itself |
+| Kanidm | one public client: each has an issuer of its own, so two do not fit into one record here | the token is allowed for everybody. For the description: not confirmed |
+| Okta | a "Single-Page Application", client authentication "None". Not confirmed that it takes the command line's addresses too: two if yours does not | add that origin to "Trusted Origins" |
+| Zitadel | an application of the type "User Agent". Not confirmed that it takes the command line's addresses too: two if yours does not | allowed for everybody. Not confirmed for your version |
+| Google | none: it wants a secret of a web client. People use `torngat login` | |
 
 ## The platform's own providers, for operators
 
@@ -195,12 +236,12 @@ fetched again as long as the provider lists it.
   it.** An administrator's key, an `admin` of another provider and a service account are not asked. Nothing asks about another
   change that signs them out for good, such as other client ids. The
   [emergency account](organizations.md#its-emergency-account) of an organization is not asked either, and can enable the provider
-  again once the sign-in pages exist.
+  again once the web interface has that action.
 - **A damaged record.** While a provider's record cannot be read, the organization's people and service accounts are answered
   `UNAVAILABLE`, and nobody signs in with a provider. One thing still works: an `admin` who signed in before, with another provider,
   or a service account that is `admin`, can stop a provider that is not damaged: `torngat provider disable` with its name, as `list`
   does not answer. The [emergency account](organizations.md#its-emergency-account) is not held back at all, once the
-  sign-in pages exist. The repair needs it or an administrator's key, and even for them reading the record and listing the
+  web interface has these actions. The repair needs it or an administrator's key, and even for them reading the record and listing the
   organization's providers answer `UNAVAILABLE`, and recording another one is refused with a message that names it. `torngat provider
   delete acme/corp` then refuses too, and gives an etag: give it back with `--etag` to delete the record all the same. The name
   stays taken: record the provider again under another one. While a deny rule is about a user or a group of it, the delete is
@@ -215,7 +256,7 @@ fetched again as long as the provider lists it.
 since is enabled. Compare `torngat provider list --org` with what you know of each organization, and `torngat provider
 list --platform` with the platform's own, and disable those again first.
 What was changed since the backup is lost too: a sign-out (`--tokens-not-before`), so that older tokens are accepted
-again, and a change of `ca` or of the client ids (`audiences`). Check them with `torngat provider get`, and set them again.
+again, and a change of `ca` or of the client ids (`audiences`, `web_client_id`). Check them with `torngat provider get`, and set them again.
 
 ## The API
 
@@ -225,6 +266,7 @@ again, and a change of `ca` or of the client ids (`audiences`). Check them with 
 | Read, change, delete | `GET`, `PATCH`, `DELETE /v1/orgs/{org}/identityProviders/{name}` |
 | Stop it now | `POST /v1/orgs/{org}/identityProviders/{name}:disable`, no body, or `{"acknowledge_lock_out": true}`, which a person who signed in with it must send |
 | Accept it again | `POST /v1/orgs/{org}/identityProviders/{name}:enable`, body `{"etag": "..."}`: the `metadata.etag` you read |
+| Where people sign in, for the sign-in's pages alone | `GET /v1/orgs/{org}/signIn`, no credential |
 
 The platform's own are at `/v1/platform/identityProviders`, with the same requests.
 

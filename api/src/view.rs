@@ -115,7 +115,7 @@ use crate::deny::DenyRule;
 use crate::emergency::{EmergencyAccount, EmergencyChallenge, EmergencyEnrolment};
 use crate::freeze::{Freeze, FreezeDeletes, FreezeLevel};
 use crate::iam::{Policy, Role, RoleBinding, ServiceAccount, ServiceAccountKey};
-use crate::identity::{IdentityProviderSpec, IdentityProviderStatus};
+use crate::identity::{IdentityProviderSpec, IdentityProviderStatus, SignInProviders};
 use crate::image::{ImageFormat, ImagePhase, ImageSpec, ImageStatus};
 use crate::network::{InterfaceStatus, NetworkSpec, NetworkStatus};
 use crate::session::{CreateSessionResponse, SessionInfo};
@@ -177,6 +177,7 @@ shown!(
     WhoAmI,
     CreateSessionResponse,
     EmergencyChallenge,
+    SignInProviders,
     EmergencyEnrolment,
     EmergencyAccount,
     SessionInfo,

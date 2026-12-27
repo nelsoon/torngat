@@ -882,6 +882,7 @@ GET /v1/orgs/{org}/roleBindings/{binding} iam.organizationRoleBindings.get
 GET /v1/orgs/{org}/roles iam.roles.list
 GET /v1/orgs/{org}/roles/{role} iam.roles.get
 GET /v1/orgs/{org}/sessions/current iam.sessions.getCurrent
+GET /v1/orgs/{org}/signIn iam.signIn.listProviders
 GET /v1/orgs/{org}/tagBindings iam.organizationTagBindings.list
 GET /v1/orgs/{org}/tagKeys/{key} iam.tagKeys.get
 GET /v1/orgs/{org}/whoami iam.whoami.get

@@ -608,6 +608,7 @@ mod tests {
         "note",
         "issuer",
         "client-id",
+        "web-client-id",
         "groups-claim",
         "scope",
         "expression",

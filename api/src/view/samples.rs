@@ -218,6 +218,7 @@ pub const IDENTITY_PROVIDER_SHOWN: &[&str] = &[
     "spec.scopes[]",
     "spec.subject_claim",
     "spec.tokens_not_before",
+    "spec.web_client_id",
     "status.keys_generation",
     "status.keys_time",
 ];
@@ -1073,7 +1074,7 @@ pub fn identity_provider() -> IdentityProvider {
         metadata: meta(in_organization(), "corp", 9),
         spec: IdentityProviderSpec {
             issuer: "https://idp.example".to_owned(),
-            audiences: vec!["torngat".to_owned()],
+            audiences: vec!["torngat".to_owned(), "web".to_owned()],
             subject_claim: SubjectClaim::Oid,
             algorithms: every!(TokenAlgorithm: Es256, Rs256, MlDsa44, MlDsa65, MlDsa87).to_vec(),
             groups_claim: "groups".to_owned(),
@@ -1084,6 +1085,7 @@ pub fn identity_provider() -> IdentityProvider {
             disabled: true,
             keys_generation: 2,
             scopes: vec!["profile".to_owned()],
+            web_client_id: Some("web".to_owned()),
         },
         status: IdentityProviderStatus {
             keys_generation: 3,

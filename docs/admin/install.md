@@ -248,8 +248,8 @@ Good to know:
   And keep the web program to the first address, else the two cannot both have the port: a drop-in of `torngat-web.service` with an empty
   `ExecStart=` and `ExecStart=/usr/bin/torngatd web --listen <first address>:443`.
 
-- At the identity provider, the web interface needs a client of its own, apart from the command line's, with sign-in by device
-  code turned off.
+- What an organization's administrator sets up at the identity provider for these pages is in
+  [its own part](identity-providers.md#for-the-web-interface).
 
 The other listeners are the serving program's: `--platform-api-tls`, `--platform-api`,
 `--control` and `--join` go in a drop-in of `torngat-controller-serve.service`, on the line

@@ -112,6 +112,11 @@ pub(crate) struct Settings {
     /// else. Several (at most 4): the option again
     #[arg(long = "client-id")]
     client_ids: Vec<String>,
+    /// The client id that the web interface signs people in with, registered at the provider without a
+    /// secret. It is accepted beside those of --client-id. Without it nobody signs in in a browser with
+    /// this provider
+    #[arg(long, value_name = "ID")]
+    web_client_id: Option<String>,
     /// A signature algorithm accepted. Several: the option again. A new provider accepts ES256 when
     /// none is given
     #[arg(long = "algorithm", value_parser = ["ES256", "RS256", "ML-DSA-44", "ML-DSA-65", "ML-DSA-87"])]
@@ -144,6 +149,10 @@ impl Settings {
         let list = |l: &Vec<String>| (!l.is_empty()).then(|| json!(l));
         let fields = [
             ("audiences", list(&self.client_ids)),
+            (
+                "web_client_id",
+                self.web_client_id.as_ref().map(|c| json!(c)),
+            ),
             ("algorithms", list(&self.algorithms)),
             ("groups_claim", self.groups_claim.as_ref().map(|c| json!(c))),
             ("groups_are_names", self.groups_are_names.map(Value::from)),
@@ -155,6 +164,20 @@ impl Settings {
         Ok(given.collect())
     }
 
+    /// Puts the client of the web interface, if one is given, among the client ids of `spec`, or of
+    /// `stored` where `spec` gives none.
+    fn accept_web_client(&self, spec: &mut Value, stored: &Value) {
+        let Some(id) = &self.web_client_id else {
+            return;
+        };
+        let all = spec.get("audiences").or(stored.get("audiences"));
+        let mut all = all.and_then(Value::as_array).cloned().unwrap_or_default();
+        if !all.contains(&json!(id)) {
+            all.push(json!(id));
+        }
+        spec["audiences"] = json!(all);
+    }
+
     /// The spec of a new provider with these.
     fn of_new(&self, issuer: &str, subject_claim: Option<&str>) -> Result<Value, String> {
         let mut spec = json!({"issuer": issuer});
@@ -164,11 +187,42 @@ impl Settings {
         for (field, value) in self.fields()? {
             spec[field] = value;
         }
+        self.accept_web_client(&mut spec, &Value::Null);
         if spec.get("audiences").is_none() {
             return Err("give --client-id".into());
         }
+        if is_one_for_each_client(&spec) {
+            eprintln!("{ONE_FOR_EACH_CLIENT}");
+        }
+        if subject_claim == Some("oid") && !self.scopes.iter().any(|s| s == "profile") {
+            eprintln!(
+                "note: Microsoft Entra ID puts `oid` in a token only for the scope `profile`, and \
+                 without it nobody signs in: add --scope profile (also with `torngat provider update`)"
+            );
+        }
         Ok(spec)
     }
+}
+
+const ONE_FOR_EACH_CLIENT: &str = "note: in `sub` Microsoft Entra ID names a person differently to \
+    each client id: who signs in with two of them is two persons here, and the roles and deny rules \
+    of one do not count for the other. With --subject-claim oid they are one. It can only be given when a \
+    provider is recorded: to change it, delete the provider and record it again under another name";
+
+/// Whether the provider of `spec` names a person by something that is another for each client.
+fn is_one_for_each_client(spec: &Value) -> bool {
+    let issuer = spec["issuer"].as_str().unwrap_or_default();
+    let host = issuer.strip_prefix("https://").unwrap_or_default();
+    let host = host.split('/').next().unwrap_or_default();
+    let of_microsoft = host == "sts.windows.net"
+        || [
+            ".microsoftonline.com",
+            ".microsoftonline.us",
+            ".microsoftonline.cn",
+        ]
+        .iter()
+        .any(|domain| host.ends_with(domain));
+    of_microsoft && spec["subject_claim"].as_str() != Some("oid")
 }
 
 /// A provider to record.
@@ -264,6 +318,9 @@ pub(crate) enum ProviderCmd {
         /// Trust the system's certificate authorities again. Throws away the keys held
         #[arg(long, conflicts_with = "provider_ca")]
         no_provider_ca: bool,
+        /// Let nobody sign in in a browser with this provider. The client id stays among those accepted
+        #[arg(long, conflicts_with = "web_client_id")]
+        no_web_client_id: bool,
         /// Refuse every token issued before this time (RFC 3339), so that everybody signs in
         /// again. Give a time 60 seconds ahead: the provider's clock can be a minute ahead of yours
         #[arg(long, value_name = "TIME", value_parser = parse_time)]
@@ -339,6 +396,7 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), 
             settings,
             no_provider_ca,
             no_scopes,
+            no_web_client_id,
             tokens_not_before,
             new_keys,
         } => {
@@ -349,6 +407,9 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), 
             if *no_scopes {
                 fields.push(("scopes", json!([])));
             }
+            if *no_web_client_id {
+                fields.push(("web_client_id", Value::Null));
+            }
             if let Some(time) = tokens_not_before {
                 fields.push(("tokens_not_before", json!(time)));
             }
@@ -358,7 +419,7 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), 
             let given: serde_json::Map<_, _> =
                 fields.into_iter().map(|(k, v)| (k.to_owned(), v)).collect();
             // Of the last try: the one made.
-            let taken_back = Cell::new(false);
+            let (taken_back, two) = (Cell::new(false), Cell::new(false));
             patch_read(c, &one.path()?, |read| {
                 let stored = &read["spec"];
                 let time = stored["tokens_not_before"].as_str();
@@ -368,9 +429,19 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), 
                     let now = stored["keys_generation"].as_u64().unwrap_or(0);
                     spec.insert("keys_generation".into(), json!(now.wrapping_add(1)));
                 }
+                let mut spec = Value::Object(spec);
+                settings.accept_web_client(&mut spec, stored);
+                let several = spec["audiences"]
+                    .as_array()
+                    .is_some_and(|all| all.len() > 1);
+                let web = settings.web_client_id.is_some();
+                two.set(web && several && is_one_for_each_client(stored));
                 json!({"spec": spec})
             })
             .await?;
+            if two.get() {
+                eprintln!("{ONE_FOR_EACH_CLIENT}");
+            }
             if taken_back.get() {
                 eprintln!(
                     "note: this takes a sign-out back: --tokens-not-before is earlier than the \
@@ -417,8 +488,17 @@ fn login_file(
         list.filter_map(|t| t.as_str().map(str::to_owned)).collect()
     };
     let clients = texts("audiences");
+    let of_the_web = |id: &&String| spec["web_client_id"].as_str() == Some(id);
+    let others: Vec<_> = clients.iter().filter(|id| !of_the_web(id)).collect();
     let client = match (client_id, &clients[..]) {
         (None, [one]) => one.clone(),
+        (None, _) if let [one] = others[..] => {
+            eprintln!(
+                "note: the client id in the file is {one}, not the web interface's. If people sign in \
+                 with that one on their machines too, give --client-id"
+            );
+            one.clone()
+        }
         (None, _) => return Err("the provider has several client ids: give --client-id".into()),
         (Some(id), all) if all.iter().any(|a| a == id) => id.to_owned(),
         (Some(_), _) => return Err("--client-id is none of the provider's client ids".into()),
