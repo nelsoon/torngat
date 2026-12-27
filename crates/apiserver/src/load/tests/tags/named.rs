@@ -11,7 +11,7 @@ use crate::load::tests::rules::rule_key;
 const BINDING: &str = "018f0000-0000-7000-8000-00000000000a";
 
 /// A condition that names the tag key `key` and its value `value`, or no value.
-fn naming(key: &Value, value: Option<&str>) -> Value {
+pub(in crate::load::tests) fn naming(key: &Value, value: Option<&str>) -> Value {
     let values = key["values"].as_array().into_iter().flatten();
     let values = values.filter(|v| Some(v["name"].as_str().unwrap()) == value);
     let values = values.map(|v| json!({"name": v["name"], "uid": v["uid"]}));
@@ -31,7 +31,12 @@ fn in_acme(project: &str) -> Scope {
 }
 
 impl Env {
-    async fn rule_naming(&self, on: &Scope, name: &str, condition: Value) {
+    pub(in crate::load::tests) async fn rule_naming(
+        &self,
+        on: &Scope,
+        name: &str,
+        condition: Value,
+    ) {
         let mut rule = self.rule_on(on, name).await;
         rule["condition"] = condition;
         self.put_rule(name, rule.to_string().into_bytes()).await;

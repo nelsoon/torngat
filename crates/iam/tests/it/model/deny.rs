@@ -209,6 +209,7 @@ fn the_evaluator_agrees_with_an_independent_model_of_deny_rules() {
             Outcome::Deny {
                 rules: named,
                 held_by,
+                ..
             } if gives => {
                 assert_eq!(*named, refusing, "{p} on {node}: {plan:?} {rules:?}");
                 assert!(

@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeSet;
+use std::path::Path;
 
 use super::*;
 use crate::seam_sockets::{CONSOLES, SEAM_DIR, TENANT_UPLOADS};
@@ -379,8 +380,26 @@ fn the_formula_program_s_unit_gives_it_nothing_but_its_socket() {
     // The customers' program asks it there.
     assert_eq!(
         values(unit, "ExecStart"),
-        [format!("/usr/bin/torngat-formulas {FORMULAS}")]
+        [format!("/usr/bin/torngat-formulas {}", FORMULAS[0])]
     );
+    assert_eq!(
+        values(unit!("torngat-formulas-conditions"), "ExecStart"),
+        [format!(
+            "/usr/bin/torngat-formulas {} conditions",
+            FORMULAS[1]
+        )]
+    );
+    // Its unit hides neither socket from it: every condition would be without an answer.
+    for (key, hidden) in settings(UNIT) {
+        if ["InaccessiblePaths", "TemporaryFileSystem"].contains(&key) {
+            let mut paths = hidden.split_whitespace().map(|p| {
+                let p = p.trim_start_matches(['-', '+']);
+                p.split(':').next().unwrap()
+            });
+            let hides = |p: &str| FORMULAS.iter().any(|s| Path::new(s).starts_with(p));
+            assert!(!paths.any(hides), "{key}={hidden}");
+        }
+    }
     let sandbox = |unit| -> Vec<(&str, &str)> {
         let from = settings(unit)
             .into_iter()

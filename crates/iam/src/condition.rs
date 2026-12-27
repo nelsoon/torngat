@@ -4,6 +4,8 @@
 //! the formulas that [`crate::formulas_asked`] names of the program that does, and puts its answers
 //! into [`crate::Facts::answers`].
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 use torngat_api::Name;
 use torngat_api::condition::{self, ConditionTag, ConditionTagValue};
@@ -45,6 +47,34 @@ pub struct Formula {
     /// The tags that it names, with the uids that their names had when it was saved: a tag deleted and
     /// made again under its name is another.
     pub tags: Vec<NamedTag>,
+}
+
+/// What a formula says of the node asked about, once it was asked. One without an answer has none of
+/// these.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    True,
+    False,
+    /// It needs the value of a tag that the node does not have, one of these: it says the same to
+    /// every request until the node has it.
+    NoTag(BTreeSet<Name>),
+}
+
+impl From<bool> for Answer {
+    fn from(is_true: bool) -> Self {
+        if is_true { Self::True } else { Self::False }
+    }
+}
+
+/// Where a formula that a decision asks is stored, in the order that they are asked in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FormulaOf {
+    /// In a role binding on the organization, or on the platform.
+    Root,
+    /// In one of the organization's deny rules, on whichever node.
+    Rules,
+    /// In a role binding below the organization, which whoever administers a project can make.
+    Below,
 }
 
 /// A tag key that a formula names, and those of its values that it names.

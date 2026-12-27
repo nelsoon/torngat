@@ -3,6 +3,7 @@
 //! write role bindings are in `grants`.
 #![allow(clippy::unwrap_used)]
 
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use axum::body::{Body, to_bytes};
@@ -122,6 +123,17 @@ impl Evaluator for As {
         scope: torngat_iam::Scope<'_>,
     ) -> Result<Outcome, Undecided> {
         self.1.decide_for_giving(facts, who, permission, scope)
+    }
+
+    fn formulas_asked<'a>(
+        &self,
+        facts: &'a Facts,
+        who: &Who,
+        permission: Permission,
+        gives: Option<&torngat_iam::Gives>,
+        scope: torngat_iam::Scope<'_>,
+    ) -> Result<BTreeMap<&'a Formula, torngat_iam::FormulaOf>, Undecided> {
+        self.1.formulas_asked(facts, who, permission, gives, scope)
     }
 
     fn with_stored(
@@ -1611,6 +1623,7 @@ fn no_decision_is_kept_between_requests() {
 
 mod accounts;
 mod administrators;
+mod conditions;
 mod constraints;
 mod custom;
 mod custom_limits;

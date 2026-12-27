@@ -73,4 +73,6 @@ target=${CARGO_TARGET_DIR:-$top/target}/debug/examples
 # Through the API itself.
 cargo build --quiet --locked -p torngat-apiserver --features test-util --example limits
 "$target/limits" "$tmp/one"
+cargo build --quiet --locked -p torngat-apiserver --features test-util --example conditions
+"$target/conditions" "$tmp/one"
 echo "formulas-check: all checks passed"

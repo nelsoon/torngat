@@ -28,8 +28,8 @@ use torngat_api::tenancy::{State as Life, StateKey};
 use torngat_api::view::Empty;
 use torngat_api::{Name, Scope};
 use torngat_iam::{
-    AccountRecord, BindingRecord, Catalogue, Format, Formula, NodeFacts, Permission, Principal,
-    Provider, StoredBinding, is_last_administrator, standing,
+    AccountRecord, BindingRecord, Catalogue, Format, Formula, Gives, NodeFacts, Permission,
+    Principal, Provider, StoredBinding, is_last_administrator, standing,
 };
 use torngat_store::{
     Condition, Key, MAX_SET_KEYS, Operation, Prefix, ReadSet, Rows, StoreError, Versioned,
@@ -37,7 +37,7 @@ use torngat_store::{
 use uuid::Uuid;
 
 use crate::answer::Show;
-use crate::auth::{Authorized, Gives, Own, no_such_role};
+use crate::auth::{Authorized, Own, no_such_role};
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::handlers::{
     DEFAULT_PAGE, ListResponse, MAX_PAGE, body, in_own_task, last_segment, now, query, store_key,
@@ -384,15 +384,18 @@ impl Given {
 
     /// Writes `change`, on `more` and on the node's state key as it was read, which is put again as
     /// it is: active, or, of a project, `deleting`. Not done (`false`): something moved, to be read again.
+    /// Its turn is given back first: the request can be decided again for this, and wait for the formula
+    /// program.
     async fn write(
-        &self,
+        self,
         by: &Authorized,
         more: Vec<Condition>,
         change: Operation,
         log: impl FnOnce(&Result<u64, StoreError>),
     ) -> Result<bool, ApiError> {
-        let at = (self.state, self.at);
-        let done = write_on(by, &self.of, at, more, change, log).await?;
+        let (of, at) = (self.of.clone(), (self.state, self.at));
+        drop(self);
+        let done = write_on(by, &of, at, more, change, log).await?;
         Ok(done.is_some())
     }
 }
@@ -1047,6 +1050,8 @@ async fn create_in(
             condition: None,
         };
         if let Err(mut refused) = given.takes(&record) {
+            // Gives back its turn: what is asked now can wait for the formula program.
+            drop(given);
             if let ApiError::AlreadyGiven { id, .. } = &mut refused {
                 let list = Permission::IamRoleBindingsList;
                 match authorized.also(list, &on.of).await {
@@ -1074,9 +1079,10 @@ async fn create_in(
             id: uid.to_string(),
             binding: Some(record),
         };
+        let shown = given.shown(&made);
         let logged = |done: &_| log(by, &on.of, &made, "created", done);
         if given.write(authorized, conditions, put, logged).await? {
-            return Ok(Show(given.shown(&made)));
+            return Ok(Show(shown));
         }
     }
     Err(changed(&on.of))
@@ -1108,11 +1114,11 @@ async fn delete_in(
             retry_wait(failed).await;
         }
         let given = Given::read(st, on, true).await?;
-        let found = given.find(id)?;
+        let found = given.find(id)?.clone();
         if matches!(on.of, Scope::Organization { .. }) {
             resolved(&on.of, Some(given.state))?;
         }
-        if given.is_last_administrator(found) {
+        if given.is_last_administrator(&found) {
             return Err(ApiError::WouldLockOut(format!(
                 "{} is the last role binding that gives someone the role admin on {}: without it, \
                  nobody could administer the organization. Give admin to someone else first",
@@ -1121,7 +1127,7 @@ async fn delete_in(
             )));
         }
         let key = binding_key(&on.of, id)?;
-        let logged = |done: &_| log(by, &on.of, found, "removed", done);
+        let logged = |done: &_| log(by, &on.of, &found, "removed", done);
         let gone = Operation::Delete { key };
         if given.write(authorized, Vec::new(), gone, logged).await? {
             return Ok(Show(Empty {}));

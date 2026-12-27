@@ -19,7 +19,7 @@
 //! #157). The loopback listener ([`crate::Listener::Loopback`]) has neither limit: it is the
 //! operator's way in when their network address is held back.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -34,7 +34,7 @@ use torngat_api::iam::{AccountOwner, RoleName, RoleOwner};
 use torngat_api::tenancy::State as Life;
 use torngat_api::{Name, Scope};
 use torngat_iam::{
-    By, CatalogueError, Evaluator, Facts, Frozen, Give, Outcome, Permission, Principal,
+    By, CatalogueError, Evaluator, Facts, Frozen, Give, Gives, Outcome, Permission, Principal,
     StoredRoles, Undecided, UnderFreeze, Who,
 };
 use torngat_members::leader::{Follow, Leading};
@@ -43,6 +43,7 @@ use tracing::field::{DisplayValue, display};
 use uuid::Uuid;
 
 use crate::admin_keys::admin_keys_key;
+use crate::conditions::{Question, judge};
 use crate::error::WouldDo;
 use crate::handlers::{name, project_scope};
 use crate::load::{AskedFor, Loaded, Loads, NodeRead, Stamp};
@@ -1177,15 +1178,6 @@ async fn permit(
 /// before the decision's own read.
 const CALLER_CHECKS: usize = 3;
 
-/// What a request gives of what its caller holds themselves.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Gives {
-    /// A role, and its owner, to someone.
-    Role(RoleName, Option<RoleOwner>),
-    /// Permissions, to a role that is made or changed.
-    Permissions(BTreeSet<Permission>),
-}
-
 /// Whether `caller` has `permission` on `on`, and all of what they give ([`decide`]); with no
 /// permission, whether they belong there ([`belongs`]). When what
 /// their credential was checked against has changed since, they are checked `again`, by the same
@@ -1300,7 +1292,7 @@ async fn decide(
         }
     };
     if is_of_no_organization(&who) {
-        return Err(denied(WouldDo::default()));
+        return Err(denied(Box::default()));
     }
     if matches!((&who, on), (Who::Key, On::Elsewhere(_))) {
         return Err(ApiError::OnOperatorsSide);
@@ -1336,34 +1328,7 @@ async fn decide(
         tracing::error!(%permission, error = %e, "a permission could not be checked: refused");
         ApiError::PermissionUnchecked
     };
-    let undecided = |e: Undecided| match e {
-        Undecided::TooManyDenyRules | Undecided::UnreadableDenyRule => {
-            state.loads.log_unusable_rules(&read.facts, &e);
-            ApiError::DenyRulesUnreadable
-        }
-        e => unchecked(&e),
-    };
     let with = |stored| with_custom(state, evaluator, stored).map_err(|e| unchecked(&e));
-    let would_do = |lacks, predefined, rules: Vec<Name>| {
-        // No role would do then: none is read, and none named.
-        if let (Some(root), false) = (read.facts.chain.first(), rules.is_empty()) {
-            let full_name = |r: &Name| format!("{}/denyRules/{r}", root.node);
-            let rules: Vec<_> = rules.iter().map(full_name).collect();
-            tracing::debug!(caller = %caller.principal.name(), permission = %lacks, ?scope, ?rules,
-                "denied by a rule");
-            return Ok(WouldDo {
-                rules,
-                ..WouldDo::default()
-            });
-        }
-        let all = with(read.roles(|_| true))?;
-        let custom = all.custom_roles(&read.facts, &who, lacks, scope);
-        Ok::<_, ApiError>(WouldDo {
-            predefined,
-            custom,
-            ..WouldDo::default()
-        })
-    };
     let given = match gives {
         Some(Gives::Role(role, _)) => Some(role.as_str()),
         Some(Gives::Permissions(_)) | None => None,
@@ -1373,82 +1338,126 @@ async fn decide(
         .damaged
         .iter()
         .any(|d| given == Some(d.name.as_str()));
-    let evaluator = with(stored)?;
-    state.loads.log_damaged(&evaluator.damaged(&read.facts));
-    match evaluator.decide(&read.facts, &who, permission, scope) {
-        // Nobody holds anything on what is not there.
-        Ok(Outcome::Allow { .. }) if matches!(on, On::Elsewhere(_)) => {
-            Err(denied(WouldDo::default()))
+    let with_stored = with(stored)?;
+    state.loads.log_damaged(&with_stored.damaged(&read.facts));
+    let question = Question {
+        who: &who,
+        permission,
+        scope,
+        gives,
+    };
+    let mut facts = std::mem::take(&mut read.facts);
+    let judged = judge(
+        state,
+        &*with_stored,
+        &mut facts,
+        &mut read.places,
+        &question,
+    )
+    .await;
+    let facts = judged.facts;
+    let undecided = |e: &Undecided| match e {
+        Undecided::TooManyDenyRules | Undecided::UnreadableDenyRule => {
+            state.loads.log_unusable_rules(facts, e);
+            ApiError::DenyRulesUnreadable
         }
+        // Logged with the condition ([`crate::load::Loads::log_unanswered`]).
+        Undecided::NoAnswer => ApiError::ConditionUnanswered,
+        e => unchecked(e),
+    };
+    let would_do = |lacks, refused: &Outcome| {
+        let Outcome::Deny {
+            held_by,
+            rules,
+            missing_tags,
+        } = refused
+        else {
+            return Err(ApiError::PermissionUnchecked);
+        };
+        // Told to who may read the tags there are, as nothing else says what the condition needs.
+        let tells = !missing_tags.is_empty() && judged.may_read_tags();
+        let missing_tags = missing_tags.iter().filter(|_| tells).cloned().collect();
+        // No role would do then: none is read, and none named.
+        if let (Some(root), false) = (facts.chain.first(), rules.is_empty()) {
+            let full_name = |r: &Name| format!("{}/denyRules/{r}", root.node);
+            let rules: Vec<_> = rules.iter().map(full_name).collect();
+            tracing::debug!(caller = %caller.principal.name(), permission = %lacks, ?scope, ?rules,
+                "denied by a rule");
+            return Ok(Box::new(WouldDo {
+                rules,
+                missing_tags,
+                ..WouldDo::default()
+            }));
+        }
+        let all = with(read.roles(|_| true))?;
+        let custom = all.custom_roles(facts, &who, lacks, scope);
+        Ok(Box::new(WouldDo {
+            predefined: held_by.clone(),
+            custom,
+            missing_tags,
+            ..WouldDo::default()
+        }))
+    };
+    match &judged.outcome {
+        // Nobody holds anything on what is not there.
+        Ok(Outcome::Allow { .. }) if matches!(on, On::Elsewhere(_)) => Err(denied(Box::default())),
         Ok(Outcome::Allow { by }) => {
             let not_held = |lacks| {
                 state.places.denied(&caller.principal);
-                match evaluator.decide_for_giving(&read.facts, &who, lacks, scope) {
-                    Ok(Outcome::Deny { held_by, rules }) => would_do(lacks, held_by, rules),
-                    _ => Err(ApiError::PermissionUnchecked),
-                }
+                let why = judged.why_lacking(lacks).map_err(|e| undecided(&e))?;
+                would_do(lacks, &why)
             };
-            // The administrator's key holds everything, and gives any role there is; no custom role
-            // is read for it here: whether this one is there is what the write is made on.
-            let gives = gives.filter(|_| who != Who::Key);
-            if let Some(Gives::Permissions(added)) = gives {
-                let lacks = evaluator.first_lacking(&read.facts, &who, added, scope);
-                if let Some(lacks) = lacks.map_err(undecided)? {
+            let held = judged.gives.as_ref().map(|held| held.as_ref());
+            let held = held.transpose().map_err(undecided)?;
+            match (gives, held) {
+                (None, _) | (_, None | Some(Give::Yes)) => {}
+                (Some(Gives::Permissions(_)), Some(Give::NotHeld(Some(lacks)))) => {
                     return Err(ApiError::PermissionNotHeld {
-                        permission: lacks,
+                        permission: *lacks,
                         resource: scope.to_string(),
-                        roles: not_held(lacks)?,
+                        roles: not_held(*lacks)?,
                     });
                 }
-            }
-            if let Some(Gives::Role(role, owner)) = gives {
-                let may = |owner| {
-                    let may = evaluator.may_give(&read.facts, &who, role, owner, scope);
-                    may.map_err(undecided)
-                };
-                match may(*owner)? {
-                    Give::Yes => {}
-                    Give::NoSuchRole => {
-                        let own = match may(Some(RoleOwner::Organization))? {
-                            _ if unread => Own::Unreadable,
-                            Give::NoSuchRole => Own::None,
-                            _ => Own::There,
-                        };
-                        return Err(no_such_role(role, *owner, own, scope));
-                    }
-                    Give::NotHeld(Some(lacks)) => {
-                        return Err(ApiError::RoleNotHeld {
-                            role: role_as(role, *owner),
-                            permission: lacks,
-                            resource: scope.to_string(),
-                            roles: not_held(lacks)?,
-                        });
-                    }
-                    Give::InactivePermission => {
-                        return Err(crate::crud::invalid(format!(
-                            "the role {} has a permission that gives nothing on this server: only an \
-                             administrator key can give it",
-                            role_as(role, *owner)
-                        )));
-                    }
-                    // Nobody can show that they hold all of it.
-                    Give::NotHeld(None) => {
-                        state.places.denied(&caller.principal);
-                        return Err(ApiError::AdminKeyOnly);
-                    }
+                (Some(Gives::Role(role, owner)), Some(Give::NotHeld(Some(lacks)))) => {
+                    return Err(ApiError::RoleNotHeld {
+                        role: role_as(role, *owner),
+                        permission: *lacks,
+                        resource: scope.to_string(),
+                        roles: not_held(*lacks)?,
+                    });
+                }
+                (Some(Gives::Role(role, owner)), Some(Give::NoSuchRole)) => {
+                    let own = match judged.has_own_role(role) {
+                        _ if unread => Own::Unreadable,
+                        false => Own::None,
+                        true => Own::There,
+                    };
+                    return Err(no_such_role(role, *owner, own, scope));
+                }
+                (Some(Gives::Role(role, owner)), Some(Give::InactivePermission)) => {
+                    return Err(crate::crud::invalid(format!(
+                        "the role {} has a permission that gives nothing on this server: only an \
+                         administrator key can give it",
+                        role_as(role, *owner)
+                    )));
+                }
+                // Nobody can show that they hold all of it.
+                (Some(_), Some(_)) => {
+                    state.places.denied(&caller.principal);
+                    return Err(ApiError::AdminKeyOnly);
                 }
             }
             let session = caller.session.as_ref().map(|open| &open.id);
             let (account_uid, key) = account_of(&caller.principal);
             tracing::debug!(caller = %caller.principal.name(), account_uid, key, session,
                 %permission, ?scope,
-                by = allowed_by(&by, &read.facts), "allowed");
+                by = allowed_by(by, facts), "allowed");
             Ok(Some(Decided {
                 caller: caller.clone(),
                 nodes: read.nodes,
             }))
         }
-        Ok(Outcome::Deny { held_by, rules }) => Err(denied(would_do(permission, held_by, rules)?)),
+        Ok(refused @ Outcome::Deny { .. }) => Err(denied(would_do(permission, refused)?)),
         Ok(Outcome::Frozen) => {
             let delete = permission.under_a_freeze() == UnderFreeze::RefusedUnlessDeletes;
             let (of, hold) = read.named_freeze(delete).ok_or_else(|| {
@@ -2784,6 +2793,7 @@ mod tests {
                     Self::Denies => Ok(Outcome::Deny {
                         held_by: vec![RoleName::new("a-role").unwrap()],
                         rules: Vec::new(),
+                        missing_tags: Default::default(),
                     }),
                     Self::Fails => Err(Undecided::BrokenChain),
                 }

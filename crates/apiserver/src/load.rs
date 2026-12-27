@@ -17,7 +17,8 @@
 //! the freezes, the account and its newest code, and nothing that others of the organization write.
 //!
 //! At most [`SETS`] of these reads run at once in one program for users, and [`KEY_SETS`] for the
-//! administrator's keys, whose reads users therefore cannot hold up. The places of
+//! administrator's keys, whose reads users therefore cannot hold up. A decision that waits for the
+//! formula program has none of them ([`crate::formulas`]). The places of
 //! [`crate::places`] do not bound them, as a request that is sent on has none.
 
 use std::collections::BTreeSet;
@@ -34,7 +35,7 @@ use torngat_api::identity::IdentityProvider;
 use torngat_api::tenancy::{Project, StateKey};
 use torngat_api::{Name, Scope};
 use torngat_iam::{
-    CustomOwner, Facts, Frozen, NodeFacts, Owner, Permission, Provider, StoredBinding,
+    CustomOwner, Facts, Formula, Frozen, NodeFacts, Owner, Permission, Provider, StoredBinding,
     StoredDenyRule, StoredRoles, Tags, Undecided, Who, decode_node_tags, decode_roles,
     emergency_account_path, emergency_code_path, unusable_rules,
 };
@@ -43,6 +44,7 @@ use torngat_seam::holds::{Hold, Terms};
 use torngat_store::{Key, Prefix, ReadSet, Rows, SetRead, StoreError, Versioned};
 use uuid::Uuid;
 
+use crate::conditions::Unanswered;
 use crate::handlers::{last_segment, store_key};
 use crate::identity_providers::whole_record;
 use crate::platform::state;
@@ -52,7 +54,8 @@ use crate::tenancy::{path, read_state, record_key, state_key};
 use crate::{ApiError, freezes};
 
 /// Reads for a user's decision at once in one program, both listeners together. What each found
-/// counts until its decision is made, so together they hold at most this many times
+/// counts until its decision is made, or waits for the formula program
+/// ([`crate::formulas`]), so together they hold at most this many times
 /// [`torngat_store::MAX_SET_BYTES`], as stored.
 pub const SETS: usize = 32;
 /// The same for the administrator's keys, whose reads are five small records at most.
@@ -71,6 +74,8 @@ const DAMAGED_LOGGED: usize = 32;
 /// does.
 const OF_A_ROLE: &str = "role ";
 const OF_RULES: &str = "rules ";
+/// The same of a role binding or a deny rule whose condition has no answer.
+const OF_A_CONDITION: &str = "condition ";
 
 /// The bound on the reads for decisions, shared by its clones.
 #[derive(Debug, Clone)]
@@ -141,8 +146,9 @@ pub(crate) struct Loaded {
     /// For the emergency account, the id of the code that it has answered; `None`: it is not open, or
     /// is not there.
     pub(crate) opened_by: Option<String>,
-    /// Given back with the facts: the memory they take is bounded too.
-    _permit: Option<OwnedSemaphorePermit>,
+    /// Given back with the facts: the memory they take is bounded too. While a decision waits for the
+    /// formula program they are others than those of the reads ([`crate::conditions::judge`]).
+    pub(crate) places: Vec<OwnedSemaphorePermit>,
 }
 
 /// What a freeze says whose record is `hold` if it can be read.
@@ -275,7 +281,7 @@ impl Loads {
             }
         }
         Ok(Loaded {
-            _permit: Some(permit),
+            places: vec![permit],
             ..found
         })
     }
@@ -374,15 +380,40 @@ impl Loads {
         }
     }
 
-    /// Whether this is to be logged now. Role bindings, roles and deny rules are counted apart: none
-    /// hides another. The tags of an earlier object, and a provider that a stop passes over, share the
-    /// places of the role bindings.
+    /// Logs that `formula` had no answer when a decision needed one, for each role binding and deny
+    /// rule of `facts` that has it, as [`Loads::log_damaged`] does. Never the formula, nor a tag's value.
+    pub(crate) fn log_unanswered(&self, facts: &Facts, formula: &Formula, why: &Unanswered) {
+        let bindings = facts.chain.iter().flat_map(|on| {
+            let bindings = on.bindings.iter().filter_map(|b| b.binding.as_ref());
+            let with_it = bindings.filter(|b| b.formula() == Some(formula));
+            with_it.map(|b| format!("{}/roleBindings/{}", on.node, b.uid))
+        });
+        let rules = facts
+            .rules
+            .iter()
+            .flatten()
+            .filter_map(|r| r.rule.as_ref().ok());
+        let rules = rules.filter(|r| r.formula() == Some(formula)).map(|r| {
+            let rule = r.record();
+            format!("{}/denyRules/{}", rule.node, rule.name)
+        });
+        for of in bindings.chain(rules) {
+            if self.first_seen(format!("{OF_A_CONDITION}{of}")) {
+                tracing::warn!(%of, error = %why,
+                    "a condition had no answer: who it could let in, or hold back, is refused");
+            }
+        }
+    }
+
+    /// Whether this is to be logged now. Role bindings, roles, deny rules and conditions are counted
+    /// apart: none hides another. The tags of an earlier object, and a provider that a stop passes
+    /// over, share the places of the role bindings.
     fn first_seen(&self, what: String) -> bool {
         let mut logged = self.damaged.lock().unwrap_or_else(PoisonError::into_inner);
         if logged.0.elapsed() >= DAMAGED_EVERY {
             *logged = (Instant::now(), BTreeSet::new());
         }
-        let kind = |l: &str| [OF_A_ROLE, OF_RULES].map(|of| l.starts_with(of));
+        let kind = |l: &str| [OF_A_ROLE, OF_RULES, OF_A_CONDITION].map(|of| l.starts_with(of));
         let same = logged.1.iter().filter(|l| kind(l) == kind(&what));
         same.count() < DAMAGED_LOGGED && logged.1.insert(what)
     }

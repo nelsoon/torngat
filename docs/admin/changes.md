@@ -90,8 +90,8 @@ What else changes:
   limits: without it none can be made or given another formula, and nothing that an organization has such a limit on (instances,
   volumes, images or networks) can be made or changed there (`503`). Deletes, stops, organizations without such limits and all else go on. The same program runs a
   second time as `torngat-formulas-conditions.service`, with a user of that name, for the conditions of roles and deny
-  rules; nothing uses that one yet. Each takes about 10 MB of memory without work and at
-  most 256 MiB. They start and stop with the controller program, and a later host update's trial boot
+  rules; while that one is away, who gets in or is held back by a role or a deny rule with a condition is answered
+  `503`. Each takes about 10 MB of memory without work and at most 256 MiB. They start and stop with the controller program, and a later host update's trial boot
   waits for both to run. `systemctl cat torngat-formulas` says whether a node has it. `image/build.sh` now needs
   `--formulas PATH` too. After a change to one, the programs that run go on until `systemctl stop torngat-formulas
   torngat-formulas-conditions` or the next reboot.

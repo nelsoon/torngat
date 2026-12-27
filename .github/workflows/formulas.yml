@@ -13,7 +13,9 @@ on:
       - api/src/custom_limit.rs
       - api/src/custom_limit/**
       - api/examples/scan.rs
+      - crates/apiserver/examples/conditions.rs
       - crates/apiserver/examples/limits.rs
+      - crates/apiserver/src/conditions.rs
       - crates/apiserver/src/constraints.rs
       - crates/apiserver/src/custom_limits.rs
       - crates/apiserver/src/custom_limits/**
@@ -40,7 +42,9 @@ on:
       - api/src/custom_limit.rs
       - api/src/custom_limit/**
       - api/examples/scan.rs
+      - crates/apiserver/examples/conditions.rs
       - crates/apiserver/examples/limits.rs
+      - crates/apiserver/src/conditions.rs
       - crates/apiserver/src/constraints.rs
       - crates/apiserver/src/custom_limits.rs
       - crates/apiserver/src/custom_limits/**

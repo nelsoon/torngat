@@ -323,11 +323,19 @@ impl FormulaProgram {
         Some(formulas.iter().map(|_| said.clone()).collect())
     }
 
-    /// The API's side of it, with time enough on a loaded machine.
+    /// The API's side of it, both units of the program in one, with time enough on a loaded machine.
     pub fn formulas(&self) -> crate::Formulas {
-        let mut client = torngat_formula_client::Formulas::new(self.socket.clone());
-        client.set_within(Duration::from_secs(20));
-        crate::Formulas::new(client)
+        self.formulas_within(Duration::from_secs(20))
+    }
+
+    /// The same, with this time for all the conditions of a decision.
+    pub fn formulas_within(&self, decided_within: Duration) -> crate::Formulas {
+        let mut limits = torngat_formula_client::Formulas::new(self.socket.clone());
+        let mut conditions = torngat_formula_client::Formulas::for_conditions(self.socket.clone());
+        for client in [&mut limits, &mut conditions] {
+            client.set_within(Duration::from_secs(20));
+        }
+        crate::Formulas::new(limits, conditions, decided_within)
     }
 
     /// Every request so far.
@@ -363,7 +371,8 @@ async fn answer_formulas(
             json!({"id": request["id"], "results": results})
         } else {
             greeted = true;
-            let views = LimitedKind::ALL.map(LimitedKind::view);
+            let mut views = LimitedKind::ALL.map(LimitedKind::view).to_vec();
+            views.push("condition/1");
             json!({"protocol": PROTOCOL, "views": views, "implementation": "stand-in 1"})
         };
         let said = said.to_string();

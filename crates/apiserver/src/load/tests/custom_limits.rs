@@ -358,7 +358,8 @@ async fn without_the_formula_program_nothing_is_made_and_all_can_be_deleted() {
         // Kept: its socket is open until the end.
         let _program = match says {
             None => {
-                e.env.st.formulas = crate::Formulas::at(e._dir.path().join("none"));
+                let none = e._dir.path().join("none");
+                e.env.st.formulas = crate::Formulas::at(none.clone(), none);
                 None
             }
             Some(says) => {

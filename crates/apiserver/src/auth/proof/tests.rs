@@ -95,6 +95,54 @@ fn no_handler_writes_without_its_proof() {
     assert_eq!(uses_of_the_store(), known);
 }
 
+/// The questions that `code` asks an evaluator, or `crates/iam` itself.
+fn decisions(code: &str) -> Vec<&str> {
+    let asks = [
+        "decide",
+        "may_give",
+        "may_give_role",
+        "first_lacking",
+        "decide_for_giving",
+        "formulas_asked",
+    ];
+    let is_asked = |at: usize, name: &str| {
+        // Called on something, or named in a `use`: the gate has a function `decide` too.
+        let before = code[..at].trim_end();
+        let is_called = [".", "::", "{", ","].iter().any(|b| before.ends_with(b));
+        let goes_on = |c: char| c.is_alphanumeric() || c == '_' || c == ':';
+        is_called && !code[at + name.len()..].starts_with(goes_on)
+    };
+    let asks = asks.into_iter().flat_map(|name| code.match_indices(name));
+    asks.filter(|(at, name)| is_asked(*at, name))
+        .map(|(_, name)| name)
+        .collect()
+}
+
+/// #559: every decision goes through `conditions.rs`, which has the conditions judged first. One asked
+/// past it would find no answer where somebody has a role under a condition, or a rule has one.
+#[test]
+fn nothing_decides_but_where_conditions_are_judged() {
+    let mut found = BTreeSet::new();
+    each_file(|file, code| {
+        if !decisions(code).is_empty() {
+            found.insert(file.to_owned());
+        }
+    });
+    assert_eq!(found, BTreeSet::from(["conditions.rs".to_owned()]));
+    for planted in [
+        "let o = evaluator.decide(&read.facts, &who, p, scope);",
+        "let o = evaluator .decide(&facts);",
+        "let o = Evaluator::decide(&*evaluator, &facts);",
+        "let f = evaluator.may_give(facts, who, role, None, scope);",
+        "use torngat_iam::{Facts, first_lacking, Who};",
+        "use torngat_iam::{decide_for_giving};",
+        "torngat_iam::formulas_asked(&c, facts)",
+    ] {
+        assert!(!decisions(planted).is_empty(), "{planted}");
+    }
+    assert!(decisions("decide(state, evaluator, caller)").is_empty());
+}
+
 const KNOWN: &[&str] = &[
     // The proof itself, and who leads.
     "auth/proof.rs confirm_leader: confirm_leader",

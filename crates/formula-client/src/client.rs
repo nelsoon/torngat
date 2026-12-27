@@ -18,7 +18,7 @@ use serde_json::value::to_raw_value;
 use time::OffsetDateTime;
 use tokio::net::UnixStream;
 use tokio::sync::Semaphore;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout};
 use torngat_api::Name;
 use torngat_api::custom_limit::{LimitedKind, scan};
 
@@ -42,7 +42,7 @@ pub enum CallError {
     /// on a view that this client is not for: nothing was sent.
     #[error("a request that the formula program is not asked")]
     Unasked,
-    /// Every connection was in use all along: nothing was sent.
+    /// Every connection was in use all along, or the call's own time was over: nothing was sent.
     #[error("the formula program is busy")]
     Busy,
     /// No formula was sent.
@@ -149,7 +149,7 @@ impl Formulas {
         kind: LimitedKind,
         formulas: &[&str],
     ) -> Result<Answered<Checked>, CallError> {
-        self.call(Op::Check, View::Limit(kind), formulas, None)
+        self.call(Op::Check, View::Limit(kind), formulas, None, None)
             .await
     }
 
@@ -160,7 +160,8 @@ impl Formulas {
         formulas: &[&str],
         input: &impl Serialize,
     ) -> Result<Answered<Evaluated>, CallError> {
-        self.run(View::Limit(kind), formulas, input, true).await
+        self.run(View::Limit(kind), formulas, input, true, None)
+            .await
     }
 
     /// [`Self::evaluate`] for a formula that nothing has stored: the program does not keep it, so that
@@ -171,7 +172,8 @@ impl Formulas {
         formula: &str,
         input: &impl Serialize,
     ) -> Result<Answered<Evaluated>, CallError> {
-        self.run(View::Limit(kind), &[formula], input, false).await
+        self.run(View::Limit(kind), &[formula], input, false, None)
+            .await
     }
 
     /// Whether each formula can be kept for a condition, and the tags that it names. Runs none.
@@ -180,19 +182,23 @@ impl Formulas {
         &self,
         formulas: &[&str],
     ) -> Result<Answered<CheckedCondition>, CallError> {
-        self.call(Op::Check, View::Condition, formulas, None).await
+        self.call(Op::Check, View::Condition, formulas, None, None)
+            .await
     }
 
     /// Runs each formula for a node with `tags`, at `time`. A formula that asks for the value of a tag
-    /// that is not there has no answer ([`Reason::MissingKey`](crate::Reason::MissingKey)).
+    /// that is not there has no answer ([`Reason::MissingKey`](crate::Reason::MissingKey)). Nothing is
+    /// sent once it is `by`, when nobody waits for the answer any more.
     pub async fn evaluate_conditions(
         &self,
         formulas: &[&str],
         tags: &BTreeMap<Name, String>,
         time: OffsetDateTime,
+        by: Instant,
     ) -> Result<Answered<Evaluated>, CallError> {
         let input = Input::new(tags, time);
-        self.run(View::Condition, formulas, &input, true).await
+        self.run(View::Condition, formulas, &input, true, Some(by))
+            .await
     }
 
     async fn run(
@@ -201,10 +207,11 @@ impl Formulas {
         formulas: &[&str],
         input: &impl Serialize,
         keep: bool,
+        by: Option<Instant>,
     ) -> Result<Answered<Evaluated>, CallError> {
         let input = &*to_raw_value(input).map_err(|_| CallError::Unasked)?;
         let run = Run { keep, input };
-        self.call(Op::Evaluate, view, formulas, Some(run)).await
+        self.call(Op::Evaluate, view, formulas, Some(run), by).await
     }
 
     async fn call<T: DeserializeOwned + Serialize + Of + Send + 'static>(
@@ -213,6 +220,7 @@ impl Formulas {
         view: View,
         formulas: &[&str],
         run: Option<Run<'_>>,
+        by: Option<Instant>,
     ) -> Result<Answered<T>, CallError> {
         let fits = self.views.contains(&view)
             && (1..=view.max_formulas(op)).contains(&formulas.len())
@@ -236,16 +244,25 @@ impl Formulas {
         }
 
         let within = self.within;
-        let Ok(Ok(place)) = timeout(within, self.places.clone().acquire_owned()).await else {
+        let left = || {
+            by.map_or(within, |by| {
+                within.min(by.saturating_duration_since(Instant::now()))
+            })
+        };
+        let Ok(Ok(place)) = timeout(left(), self.places.clone().acquire_owned()).await else {
             return Err(CallError::Busy);
         };
         let connection = match self.kept() {
             Some(c) => c,
-            None => timeout(within, self.connect())
+            None => timeout(left(), self.connect())
                 .await
                 .unwrap_or(Err(Down::Silent))
                 .map_err(CallError::Down)?,
         };
+        // Nothing was sent so far.
+        if left().is_zero() {
+            return Err(CallError::Busy);
+        }
         let formulas: Vec<String> = formulas.iter().map(|&f| f.to_owned()).collect();
         let idle = self.idle.clone();
         // A task of its own, which goes on when this call is dropped.

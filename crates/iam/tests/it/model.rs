@@ -414,8 +414,12 @@ fn the_evaluator_agrees_with_an_independent_model() {
             }
             Outcome::Allow { by } => panic!("a user allowed by {by:?}"),
             Outcome::Frozen => panic!("nothing is frozen"),
-            Outcome::Deny { held_by, rules } => {
-                assert!(rules.is_empty());
+            Outcome::Deny {
+                held_by,
+                rules,
+                missing_tags,
+            } => {
+                assert!(rules.is_empty() && missing_tags.is_empty());
                 assert!(gives.is_empty(), "{p} on {node}: {plan:?}");
                 let holds = |r: &&str| means(r, p.name(), node.kind());
                 let known: Vec<_> = ROLES.into_iter().filter(holds).collect();
@@ -545,7 +549,7 @@ fn a_condition_without_a_clear_answer_never_allows() {
             let b = b.binding.as_mut().unwrap();
             b.condition = text(g).map(|text| condition(&text));
             if let (Some(formula), Ok(Some(answer))) = (b.formula(), when[g]) {
-                facts.answers.insert(formula.clone(), answer);
+                facts.answers.insert(formula.clone(), answer.into());
             }
         }
         let could = |g: &usize| plan.gives(&plan.grants[*g], p, spot);
@@ -566,8 +570,8 @@ fn a_condition_without_a_clear_answer_never_allows() {
             unmet += usize::from(!could.is_empty());
         }
 
-        let asked = formulas_asked(&catalogue, &facts, who, p, scope(&node)).unwrap();
-        let asked: Vec<_> = asked.iter().map(|f| f.text.clone()).collect();
+        let asked = formulas_asked(&catalogue, &facts, who, p, None, scope(&node)).unwrap();
+        let asked: Vec<_> = asked.keys().map(|f| f.text.clone()).collect();
         // None when one of them has no condition.
         let differ: Option<BTreeSet<_>> = could.iter().map(|g| text(*g)).collect();
         let differ: Vec<_> = differ.unwrap_or_default().into_iter().collect();
@@ -611,7 +615,7 @@ fn the_formulas_of_a_decision_are_bounded() {
         }
         let read = Permission::ComputeInstancesGet;
         let facts = w.facts(&acme);
-        let asked = formulas_asked(&catalogue(), &facts, &ann, read, scope(&acme));
+        let asked = formulas_asked(&catalogue(), &facts, &ann, read, None, scope(&acme));
         asked.map(|a| a.len())
     };
     assert_eq!(asked(96), Ok(96));
