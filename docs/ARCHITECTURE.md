@@ -2670,7 +2670,11 @@ no socket to another program, no call outward, nothing of a person. A browser ta
 - *Application* (`src/application/`): `/orgs/<org>`, who is signed in and until when, by `whoami` and `sessions/current`. The end is
   counted from the seconds that were left, not from the computer's clock.
 - *Failures* (`src/shared/request.ts`, `problem.ts`, `src/strings.ts`): each by the answer's status and reason, with a sentence of the
-  page's own. Sent again by itself only with `Retry-After`, which says that nothing was done.
+  page's own. Sent again by itself only with `Retry-After`, which says that nothing was done, and never with a passkey's answer in it: its
+  challenge can be spent before the API says that it is busy. A browser itself can repeat a `POST` that was cut, so after the last step
+  the page says that the passkey may be ready all the same. A request is given up after 15 s, a device once its challenge is over.
+- *The limit of today*: the emergency account can sign in, see that it is, and add a passkey. It can change nothing: these pages
+  have no action, and the command line cannot sign it in yet.
 - *Tests*: the built files as `torngatd web` serves them, an API that the test plays and holds to `api/openapi/customer.json`, and
   Chromium's made-up security key. No release has the pages yet.
 

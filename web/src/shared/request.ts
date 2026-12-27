@@ -7,15 +7,20 @@ export interface Waits {
   signal: AbortSignal
   /** The seconds until it is sent again; 0 once it is. */
   onWait: (seconds: number) => void
+  /** Whether it is a device that is waited for. */
+  onDevice: (asked: boolean) => void
 }
 
 /** Sent again so many times by itself, and only when the API says that nothing was done. */
 const AGAIN = 3
+/** For a whole answer. */
+const LONGEST_REQUEST = 15_000
 /** A longer wait is the person's to decide. */
 const LONGEST_WAIT = 10
 
 const kinds: Record<string, Kind> = {
   UNAUTHENTICATED: 'refused',
+  INVALID_ARGUMENT: 'invalid',
   FAILED_PRECONDITION: 'over',
   ALREADY_EXISTS: 'inUse',
 }
@@ -49,18 +54,23 @@ const pause = (seconds: number, signal: AbortSignal) =>
     })
   })
 
-/** Asks the API, with the session's cookie if there is one. */
+/**
+ * Asks the API, with the session's cookie if there is one. What has a device's answer in it is
+ * `once`: its challenge may be spent also when the API says to come again.
+ */
 export async function request<Answer>(
   method: 'GET' | 'POST' | 'DELETE',
   path: string,
-  { signal, onWait }: Waits,
+  { signal: left, onWait }: Pick<Waits, 'signal' | 'onWait'>,
   body?: object,
+  once = false,
 ): Promise<Answer> {
   const unanswered = () => {
-    signal.throwIfAborted()
+    left.throwIfAborted()
     throw new Problem('unreachable')
   }
   for (let again = 0; ; again++) {
+    const signal = AbortSignal.any([left, AbortSignal.timeout(LONGEST_REQUEST)])
     const answer = await fetch(api(path), {
       method,
       signal,
@@ -72,9 +82,9 @@ export async function request<Answer>(
     }).catch(unanswered)
     if (answer.ok) return (await answer.json().catch(unanswered)) as Answer
     const seconds = retryAfter(answer)
-    if (!seconds || seconds > LONGEST_WAIT || again === AGAIN) throw await problem(answer)
+    if (once || !seconds || seconds > LONGEST_WAIT || again === AGAIN) throw await problem(answer)
     onWait(seconds)
-    await pause(seconds, signal)
+    await pause(seconds, left)
     onWait(0)
   }
 }

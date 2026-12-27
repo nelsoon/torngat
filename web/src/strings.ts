@@ -3,7 +3,8 @@ import type { Kind } from './shared/problem'
 /** What a person reads when a step did not go on, unless the step has its own words for it. */
 const problems: Record<Kind, (org: string) => string> = {
   refused: (org) =>
-    `This passkey does not open an emergency account of ${org}. Check the organization's name, or ask who runs the platform.`,
+    `This passkey did not open the emergency account of ${org}. Try once more. If it stays so, check the organization's name, or ask who runs the platform.`,
+  invalid: () => 'The platform did not take what was sent. Check what you typed, then try again.',
   over: () => 'That took too long, or the platform was just restarted. Try again.',
   frozen: (org) => `${org} is frozen by the platform. No passkey can be added now.`,
   inUse: (org) =>
@@ -14,6 +15,7 @@ const problems: Record<Kind, (org: string) => string> = {
   failed: () => 'Something went wrong. Try again, and if it stays, ask who runs the platform.',
   untouched: () =>
     'Nothing happened yet. Have your security key plugged in, or your phone near, then try again. A security key needs a PIN.',
+  another: () => 'That was another passkey. Show the one that you just made.',
   there: () => 'This device has a passkey of the account already. Use another one.',
   cannot: () => 'This device cannot keep a passkey. If it is a security key, give it a PIN first.',
   noPasskeys: () => 'This browser cannot use a passkey. Use another browser.',
@@ -26,6 +28,8 @@ export const strings = {
   back: 'Back',
   problems,
   tryingAgain: (seconds: number) => `The platform is busy: trying again in ${seconds} s`,
+
+  asking: 'Asking the platform…',
 
   organization: 'Organization',
   organizationHint: 'Its short name, such as acme.',
@@ -51,7 +55,8 @@ export const strings = {
     noCode: 'That is not a whole code. Copy all of it.',
     nameLabel: 'Name of the new passkey',
     nameHint: 'Where it is kept, not whose it is: such as "safe in the office".',
-    noPasskeyName: 'A name of 1 to 64 characters.',
+    noPasskeyName:
+      'A name of 1 to 64 characters, and no hidden ones: type it anew if it looks right.',
     makeIt: 'Make the passkey',
 
     addTitle: (org: string) => `Add a passkey to ${org}`,
@@ -69,18 +74,17 @@ export const strings = {
     doneMore: 'Have a second one, kept in another place: a lost passkey cannot be made again.',
     signInNow: 'Sign in now',
 
-    /** With a code. */
-    codeProblems: {
-      refused: () =>
-        'This code does not work, or no longer. Check the organization, then ask for a new code.',
-      over: () => 'That took too long, or the device was not accepted. Begin again.',
+    /** Of a code. */
+    codeRefused:
+      'This code does not work, or no longer. Check the organization, then ask for a new code.',
+    /** One answer of the API has several causes: those that a step can have. */
+    over: {
+      begin: 'That took too long, or the account has four passkeys already. Begin again.',
+      enrol: 'That took too long, or the device was not accepted. Begin again.',
+      confirm:
+        'That took too long, that name is taken, or the passkey was not accepted. Begin again.',
     },
-    /** One more. */
-    addProblems: {
-      over: () =>
-        'That took too long, or the account has four passkeys already, or one of that name. Begin again.',
-    },
-    /** After the last request, which may have been carried out. */
+    /** After the last request, which may have been carried out: the browser itself can send it twice. */
     maybeDone:
       'If you had just shown the new passkey, it may be ready all the same: try to sign in with it.',
   },
@@ -94,7 +98,9 @@ export const strings = {
     until: 'Until',
     ending: (minutes: number) =>
       `Your session ends in ${minutes === 1 ? 'a minute' : `${minutes} minutes`}. Finish what you do, then sign in again.`,
-    nothingHere: 'Nothing can be managed here yet: use the torngat command.',
+    nothingHere: 'Nothing can be changed here yet: use the torngat command.',
+    emergencyCannot:
+      'So far this account can only sign in, which shows that its passkey works. To change something, use the torngat command with another account, or ask who runs the platform.',
     signOut: 'Sign out',
     notSignedOut: 'You may still be signed in.',
     looking: 'Looking who is signed in…',

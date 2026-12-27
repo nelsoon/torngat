@@ -33,6 +33,8 @@ const test = base.extend<{ api: Api }>({
         sessionStorage.length,
       ])
       expect(stored).toEqual(['', 0, 0])
+      // Nor has a page left anything when it left for another site.
+      expect(await page.context().storageState()).toEqual({ cookies: [], origins: [] })
     },
     { auto: true },
   ],
@@ -92,6 +94,7 @@ test('a code makes the passkey, and the passkey signs in', async ({ page, api })
   })
   await expect(heading(page)).toHaveText('acme')
   await expect(page.getByText('the emergency account')).toBeVisible()
+  await expect(page.getByText('So far this account can only sign in')).toBeVisible()
 })
 
 test('a passkey adds another one, on another device', async ({ page, api }) => {
@@ -146,7 +149,8 @@ test('nothing is asked of the API or of a device before a press', async ({ page,
 })
 
 for (const [title, answer, words] of [
-  ['refused', refused, 'This passkey does not open an emergency account of acme.'],
+  ['refused', refused, 'This passkey did not open the emergency account of acme. Try once more.'],
+  ['busy, with a time', busy, 'The platform is busy.'],
   ['the challenge is over', over, 'That took too long'],
   ['too many tries', failure(429, 'RESOURCE_EXHAUSTED'), 'Wait a minute'],
   ['no answer', 'nothing', 'The platform cannot be reached.'],
@@ -163,8 +167,11 @@ for (const [title, answer, words] of [
     await expect(trouble(page)).toContainText(words)
     await expect(trouble(page)).toBeFocused()
     await expect(page.getByText('A text that no page shows.')).toHaveCount(0)
+    // Its answer was sent once: a second try has a challenge of its own.
+    expect(api.acts().filter((act) => act === 'signIn')).toHaveLength(1)
     await press(page, 'Sign in with the passkey')
     await expect(page).toHaveURL(`${consolePage}/orgs/acme`)
+    expect(api.acts().slice(-4)).toEqual(['challenge', 'signIn', 'challenge', 'signIn'])
   })
 }
 
@@ -242,7 +249,16 @@ for (const [title, act, answer, words] of [
     'acme is frozen by the platform.',
   ],
   ['a device that is not accepted', 'enrol', over, 'the device was not accepted'],
-  ['too late for the last step', 'confirmEnrolment', over, 'That took too long'],
+  ['no place for it now', 'enrol', busy, 'The platform is busy.'],
+  ['a last step too late', 'confirmEnrolment', over, 'That took too long, that name is taken'],
+  ['a last step refused', 'confirmEnrolment', refused, 'This code does not work, or no longer.'],
+  ['no place for the last step', 'confirmEnrolment', busy, 'The platform is busy.'],
+  [
+    'a name that the API does not take',
+    'confirmEnrolment',
+    failure(400, 'INVALID_ARGUMENT'),
+    'The platform did not take what was sent.',
+  ],
 ] as const) {
   test(`${title}: the form is there, as it was`, async ({ page, api }) => {
     await plugIn(page)
@@ -251,7 +267,10 @@ for (const [title, act, answer, words] of [
     await press(page, 'Make the passkey')
     if (act === 'confirmEnrolment') await press(page, 'Show the new passkey')
     await expect(trouble(page)).toContainText(words)
-    await expect(trouble(page)).not.toContainText('it may be ready all the same')
+    const may = trouble(page).getByText('it may be ready all the same')
+    const isUnclear = act === 'confirmEnrolment' && !title.startsWith('a name')
+    await expect(may).toHaveCount(isUnclear ? 1 : 0)
+    expect(api.acts().filter((one) => one === act)).toHaveLength(1)
     await expect(heading(page)).toHaveText('Make a passkey for acme')
     await expect(page.getByLabel('Code')).toHaveValue(code)
     await expect(nameField(page)).toHaveValue('safe in the office')
@@ -261,11 +280,92 @@ for (const [title, act, answer, words] of [
 test('a last step without an answer may have been done, and it is said', async ({ page, api }) => {
   await plugIn(page)
   await makeByCode(page)
-  api.answers['POST emergency:confirmEnrolment'] = ['nothing', refused]
+  api.answers['POST emergency:confirmEnrolment'] = 'nothing'
+  api.answers['POST emergency:beginEnrolment'] = refused
   await press(page, 'Show the new passkey')
   await expect(trouble(page)).toHaveText(/cannot be reached.*it may be ready all the same/)
-  await press(page, 'Show the new passkey')
+  // It was: the code is used.
+  await press(page, 'Make the passkey')
   await expect(trouble(page)).toHaveText(/This code does not work.*it may be ready all the same/)
+})
+
+test('another passkey than the new one is not sent', async ({ page, api }) => {
+  const old = await plugIn(page)
+  await makeByCode(page)
+  await press(page, 'Show the new passkey')
+  await expect(heading(page)).toHaveText('The passkey is ready')
+  const isLast = () => api.acts().filter((act) => act === 'confirmEnrolment').length
+  await openEmergency(page)
+  await press(page, 'Add another passkey')
+  await nameField(page).fill('at home')
+  await press(page, 'Show a passkey the account has')
+  await expect(heading(page)).toHaveText('Now the new one')
+  const held = await old.passkeys()
+  await old.takeAway()
+  const fresh = await plugIn(page)
+  await press(page, 'Make the passkey')
+  await expect(heading(page)).toHaveText('Show the new passkey once')
+  await fresh.takeAway()
+  const again = await plugIn(page)
+  await again.put(held[0]!)
+  await press(page, 'Show the new passkey')
+  await expect(trouble(page)).toHaveText(
+    'That was another passkey. Show the one that you just made.',
+  )
+  await expect(heading(page)).toHaveText('Show the new passkey once')
+  expect(isLast()).toBe(1)
+})
+
+for (const act of ['challenge', 'beginEnrolment'] as const) {
+  test(`a device is waited for as long as the challenge of ${act} lasts`, async ({ page, api }) => {
+    const key = await plugIn(page)
+    await key.takeAway()
+    const body = act === 'challenge' ? challenge : enrolment
+    api.answers[`POST emergency:${act}`] = { body: { ...body, expires_in: 2 } }
+    await (act === 'challenge' ? openEmergency(page) : openCode(page))
+    await press(page, act === 'challenge' ? 'Sign in with the passkey' : 'Make the passkey')
+    await expect(page.getByRole('status')).toHaveText(/it asks for the passkey/)
+    await expect(trouble(page)).toHaveText(/That took too long/)
+  })
+}
+
+test('a challenge that is over is not shown to a device', async ({ page, api }) => {
+  await plugIn(page)
+  api.answers['POST emergency:enrol'] = { body: { ...challenge, expires_in: 1 } }
+  await makeByCode(page)
+  await page.waitForTimeout(1_100)
+  await press(page, 'Show the new passkey')
+  await expect(trouble(page)).toHaveText(/That took too long/)
+  await expect(trouble(page)).not.toContainText('it may be ready all the same')
+  await expect(heading(page)).toHaveText('Make a passkey for acme')
+  expect(api.acts()).not.toContain('confirmEnrolment')
+})
+
+test('an API that never answers is given up', async ({ page, api }) => {
+  api.answers['POST emergency:challenge'] = 'silence'
+  await openEmergency(page)
+  await press(page, 'Sign in with the passkey')
+  await expect(page.getByRole('status')).toHaveText('Asking the platform…')
+  await expect(trouble(page)).toHaveText(/cannot be reached/, { timeout: 20_000 })
+})
+
+test('a page that was left has no code any more', async ({ page }) => {
+  await openCode(page)
+  await page.evaluate(() => window.dispatchEvent(new Event('pagehide')))
+  await expect(page.getByLabel('Code')).toHaveValue('')
+  await expect(nameField(page)).toHaveValue('safe in the office')
+})
+
+test('another address fills in its organization, but not while a step is under way', async ({
+  page,
+}) => {
+  const go = (org: string) => page.evaluate((org) => (location.hash = org), org)
+  await page.goto(`${signInPage}/#acme`)
+  await go('beta')
+  await expect(page.getByLabel('Organization')).toHaveValue('beta')
+  await press(page, 'Use the emergency account')
+  await go('gamma')
+  await expect(heading(page)).toHaveText('Emergency account of beta')
 })
 
 test('a full account is said when a passkey is added', async ({ page, api }) => {
@@ -283,6 +383,8 @@ test('what cannot be right is not sent', async ({ page, api }) => {
   await page.goto(`${signInPage}/#Not%20a%20name`)
   await expect(page.getByLabel('Organization')).toHaveValue('')
   await page.getByLabel('Organization').fill('../acme')
+  await press(page, 'I have a code')
+  await expect(page.getByLabel('Organization')).toBeFocused()
   await press(page, 'Use the emergency account')
   await expect(page.getByText('Small letters, digits and dashes')).toBeVisible()
   await page.getByLabel('Organization').fill(' acme ')
@@ -292,6 +394,12 @@ test('what cannot be right is not sent', async ({ page, api }) => {
   await expect(page.getByLabel('Code')).toBeFocused()
   await expect(page.getByLabel('Code')).toHaveAccessibleDescription(/not a whole code/)
   await expect(nameField(page)).toHaveAccessibleDescription(/1 to 64/)
+  await page.getByLabel('Code').fill(code)
+  for (const name of ['a\u200Db', 'a\u00ADb', 'a'.repeat(65)]) {
+    await nameField(page).fill(name)
+    await press(page, 'Make the passkey')
+    await expect(nameField(page)).toBeFocused()
+  }
   expect(api.acts()).toEqual([])
 })
 
@@ -344,6 +452,7 @@ test.describe('the application', () => {
     await page.keyboard.press('Enter')
     await expect(page).toHaveURL(`${consolePage}/orgs/acme`)
     await expect(page.getByText('00u1, of okta')).toBeVisible()
+    await expect(page.getByText('use the torngat command.')).toBeVisible()
   })
 
   test('nobody signed in: the way to sign in', async ({ page, api }) => {
@@ -367,6 +476,12 @@ test.describe('the application', () => {
     await page.clock.runFor(60_000)
     await expect(heading(page)).toHaveText('Your session at acme is over')
     await expect(heading(page)).toBeFocused()
+  })
+
+  test('a platform that is silent is given up', async ({ page, api }) => {
+    api.answers['GET whoami'] = 'silence'
+    await open(page)
+    await expect(trouble(page)).toHaveText(/cannot be reached/, { timeout: 20_000 })
   })
 
   test('a platform that does not answer is asked again', async ({ page, api }) => {
@@ -396,9 +511,13 @@ test.describe('the application', () => {
 
 for (const colorScheme of ['light', 'dark'] as const) {
   test(`no step has an accessibility violation, ${colorScheme}`, async ({ page, api }) => {
+    // The narrowest that a page has to do with (WCAG 1.4.10).
+    if (colorScheme === 'dark') await page.setViewportSize({ width: 320, height: 640 })
     const check = async (title: string) => {
       await expect(heading(page)).toHaveText(title)
       expect((await new AxeBuilder({ page }).analyze()).violations, title).toEqual([])
+      const wide = await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)
+      expect(wide, title).toBeLessThanOrEqual(0)
     }
     await page.emulateMedia({ colorScheme })
     await plugIn(page)

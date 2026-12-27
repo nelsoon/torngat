@@ -1,6 +1,6 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 
-import { applicationOf } from '../shared/config'
+import { applicationOf, isName } from '../shared/config'
 import { Asks, Going, Press, Shell, Title, Trouble, useOrganization, Words } from '../shared/parts'
 import { useTask } from '../shared/useTask'
 import { strings } from '../strings'
@@ -11,24 +11,35 @@ const text = strings.signIn
 
 type At = 'start' | 'emergency' | 'code' | 'another'
 
+/** What the address fills in: nothing else of it is read. */
+const named = () => window.location.hash.slice(1)
+
 /**
  * The ways in, one step at a time. No device is asked for before a press on a button, so no address
  * and no other page can begin a sign-in.
  */
-export function SignIn({ org: from }: { org: string }) {
+export function SignIn() {
   const [at, setAt] = useState<At>('start')
-  const [org, setOrg] = useState(from)
+  const [org, setOrg] = useState(named)
   // Whether a step was left for this one, whose heading then gets the focus.
   const [moved, setMoved] = useState(false)
   const go = (next: At) => {
     setMoved(true)
     setAt(next)
   }
+  useEffect(() => {
+    // Not while a step is under way.
+    if (at !== 'start') return
+    const read = () => isName(named()) && setOrg(named())
+    window.addEventListener('hashchange', read)
+    return () => window.removeEventListener('hashchange', read)
+  }, [at])
   const emergency = () => go('emergency')
   return (
     <Shell>
       {at === 'start' && (
         <Start
+          key={org}
           org={org}
           first={!moved}
           onGo={(next, name) => {
@@ -83,7 +94,7 @@ function Emergency({
   onAnother: () => void
   onBack: () => void
 }) {
-  const { run, busy, wait, problem } = useTask()
+  const { run, busy, wait, device, problem } = useTask()
   const start = () =>
     run(async (waits) => {
       await signIn(org, waits)
@@ -97,7 +108,7 @@ function Emergency({
       <Press busy={busy} onPress={start}>
         {text.withPasskey}
       </Press>
-      <Going busy={busy} wait={wait} doing={text.waiting} />
+      <Going busy={busy} wait={wait} doing={device ? text.waiting : strings.asking} />
       <Press look="plain" onPress={onAnother}>
         {text.another}
       </Press>

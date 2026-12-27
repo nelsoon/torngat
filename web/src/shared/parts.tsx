@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useRef, useState, type ReactNode, type Ref } from 'react'
 import {
   Button,
   FieldError,
@@ -127,6 +127,7 @@ export function Field({
   value,
   onChange,
   wrong,
+  ref,
 }: {
   label: string
   hint: string
@@ -134,6 +135,7 @@ export function Field({
   onChange: (value: string) => void
   /** What is wrong with it, once the form was sent. */
   wrong: string | false
+  ref?: Ref<HTMLInputElement>
 }) {
   return (
     <TextField
@@ -151,6 +153,7 @@ export function Field({
         {hint}
       </Text>
       <Input
+        ref={ref}
         autoCapitalize="none"
         className={`rounded border border-neutral-500 bg-transparent px-3 py-2 data-invalid:border-red-700 dark:data-invalid:border-red-400 ${ring}`}
       />
@@ -185,6 +188,7 @@ export function Asks({ onSubmit, children }: { onSubmit: () => void; children: R
 export function useOrganization(from = '') {
   const [org, setOrg] = useState(isName(from) ? from : '')
   const [asked, setAsked] = useState(false)
+  const input = useRef<HTMLInputElement>(null)
   const name = org.trim()
   const field = (
     <Field
@@ -193,11 +197,13 @@ export function useOrganization(from = '') {
       value={org}
       onChange={setOrg}
       wrong={asked && !isName(name) && strings.noName}
+      ref={input}
     />
   )
   const withName = (next: (org: string) => void) => {
     setAsked(true)
     if (isName(name)) next(name)
+    else input.current?.focus()
   }
   return { field, withName }
 }

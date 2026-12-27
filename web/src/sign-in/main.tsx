@@ -8,7 +8,7 @@ const root = document.getElementById('root')
 if (root) {
   createRoot(root).render(
     <StrictMode>
-      <SignIn org={window.location.hash.slice(1)} />
+      <SignIn />
     </StrictMode>,
   )
 }

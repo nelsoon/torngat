@@ -13,7 +13,8 @@ export interface Answer {
   body?: object
   headers?: Record<string, string>
 }
-type Told = Answer | 'nothing'
+/** `nothing`: the connection breaks. `silence`: no answer ever comes. */
+type Told = Answer | 'nothing' | 'silence'
 
 /** An error as the API writes one. */
 export const failure = (status: number, name: string, more: object = {}, headers = {}): Answer => ({
@@ -90,7 +91,16 @@ export class Api {
   body = (act: string) => this.asked.filter((one) => one.act === act).at(-1)?.body
 
   async play(page: Page) {
-    page.on('console', (message) => this.console.push(message.text()))
+    await page.addInitScript(() => {
+      document.addEventListener('securitypolicyviolation', (event) => {
+        console.log(`violation: ${event.effectiveDirective}`)
+      })
+      Storage.prototype.setItem = (key) => console.log(`stored: ${key}`)
+    })
+    page.on('console', (message) => {
+      this.console.push(message.text())
+      if (/^(violation|stored): /.test(message.text())) this.wrong.push(message.text())
+    })
     page.on('pageerror', (error) => this.wrong.push(error.message))
     page.on('request', (request) => {
       const { origin, href } = new URL(request.url())
@@ -109,6 +119,7 @@ export class Api {
       this.wrong.push(...(schema ? unfit(schema, body, act) : body ? [`${act}: a body`] : []))
       const told = this.answers[act] ?? usual[act]
       const answer = Array.isArray(told) ? (told.length > 1 ? told.shift() : told[0]) : told
+      if (answer === 'silence') return
       if (!answer || answer === 'nothing') return route.abort()
       return route.fulfill({
         status: answer.status ?? 200,
@@ -137,11 +148,14 @@ export async function plugIn(page: Page, { hasPin = true, isTouched = true } = {
       isUserVerified: isTouched,
     },
   })
+  const credentials = async () =>
+    (await browser.send('WebAuthn.getCredentials', { authenticatorId })).credentials
   return {
-    passkeys: async () =>
-      (await browser.send('WebAuthn.getCredentials', { authenticatorId })).credentials,
+    passkeys: credentials,
     setTouched: (isUserVerified: boolean) =>
       browser.send('WebAuthn.setUserVerified', { authenticatorId, isUserVerified }),
+    put: (credential: Awaited<ReturnType<typeof credentials>>[number]) =>
+      browser.send('WebAuthn.addCredential', { authenticatorId, credential }),
     takeAway: () => browser.send('WebAuthn.removeVirtualAuthenticator', { authenticatorId }),
   }
 }

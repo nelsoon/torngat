@@ -148,7 +148,8 @@ for (const colorScheme of ['light', 'dark'] as const) {
 
 test('the built files hold no inline script or style and name no other origin', () => {
   for (const site of ['dist/sign-in', 'dist/application']) {
-    const html = readFileSync(`${site}/index.html`, 'utf8')
+    const page = site === 'dist/sign-in' ? 'sign-in.html' : 'index.html'
+    const html = readFileSync(`${site}/${page}`, 'utf8')
     expect(html).not.toMatch(/<style|\sstyle=|\son[a-z]+=|<script(?![^>]*\ssrc=)/i)
     const css = readdirSync(`${site}/assets`)
       .filter((name) => name.endsWith('.css'))

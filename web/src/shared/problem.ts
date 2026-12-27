@@ -2,6 +2,8 @@
 export type Kind =
   /** `401`: the API says no more. */
   | 'refused'
+  /** What was typed or answered has a form that the API does not take. */
+  | 'invalid'
   /** What was begun is over, or its answer does not hold: to begin again can help. */
   | 'over'
   | 'frozen'
@@ -14,12 +16,18 @@ export type Kind =
   | 'failed'
   /** The browser: nobody touched the device in time, or they said no. */
   | 'untouched'
+  /** The passkey that was shown is not the one that was just made. */
+  | 'another'
   /** The device has a passkey of the account already. */
   | 'there'
   /** The device cannot make such a passkey. */
   | 'cannot'
   /** The browser has no passkeys. */
   | 'noPasskeys'
+
+/** Of the browser and the device: the API was sent nothing, and what was begun goes on. */
+export const ofTheDevice = (kind: Kind) =>
+  ['untouched', 'another', 'there', 'cannot', 'noPasskeys'].includes(kind)
 
 export class Problem extends Error {
   readonly kind: Kind

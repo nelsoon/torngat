@@ -19,7 +19,7 @@ interface Who {
   subject: string
 }
 
-async function look(org: string, waits: Waits) {
+async function look(org: string, waits: Pick<Waits, 'signal' | 'onWait'>) {
   const asked = Date.now()
   const [who, session] = await Promise.all([
     request<Who>('GET', `/v1/orgs/${org}/whoami`, waits),
@@ -79,6 +79,7 @@ export function Organization({ org }: { org: string }) {
   }
 
   const { who, ends } = data
+  const isEmergency = who.provider === 'emergency'
   const minutes = Math.ceil((ends - now) / 60_000)
   const signOut = () =>
     leaving.run(async (waits) => {
@@ -95,9 +96,7 @@ export function Organization({ org }: { org: string }) {
       <dl className="grid grid-cols-[auto_1fr] gap-x-6 gap-y-2">
         <dt>{text.as}</dt>
         <dd className="break-words">
-          {who.provider === 'emergency'
-            ? text.emergencyAccount
-            : text.person(who.subject, who.provider)}
+          {isEmergency ? text.emergencyAccount : text.person(who.subject, who.provider)}
         </dd>
         <dt>{text.until}</dt>
         <dd>{new Date(ends).toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}</dd>
@@ -105,7 +104,7 @@ export function Organization({ org }: { org: string }) {
       <p role="status" className="font-medium">
         {minutes <= WARNED_MINUTES && text.ending(minutes)}
       </p>
-      <Words>{text.nothingHere}</Words>
+      <Words>{isEmergency ? text.emergencyCannot : text.nothingHere}</Words>
       {leaving.problem && (
         <Trouble>
           {text.notSignedOut} {strings.problems[leaving.problem](org)}

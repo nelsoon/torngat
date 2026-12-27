@@ -41,7 +41,8 @@ The dev server is not under the Content-Security-Policy; the browser tests are.
   the text of the code: a name put together at run time, `document.write` through a variable, and
   what a dependency does are not seen. Texts shown to the user are in `src/strings.ts`.
 - **Failures:** decided by the status and the reason of an answer, never by its text, which is not shown. A request is
-  sent again by itself only when the answer has `Retry-After`: then nothing was done.
+  sent again by itself only when the answer has `Retry-After`, as then nothing was done, and never one with a passkey's
+  answer in it, whose challenge can be spent by then. A browser may still repeat a `POST` that was cut. Each has 15 s.
 - **A device is asked for only after a press on a button,** and nothing is taken from the address but the organization's name.
 - **Tests:** `*.test.ts` or `*.test.tsx` anywhere (Vitest), `e2e/*.spec.ts` (Playwright).
   The browser tests play the API (`e2e/played.ts`) and check every request against `api/openapi/customer.json`; a passkey is

@@ -100,10 +100,12 @@ fn a_name_gives_its_own_files_alone() {
         (SIGN_IN, "/orgs/acme"),
         (CONSOLE, "/orgs"),
         (SIGN_IN, "/index.html"),
+        (SIGN_IN, "/sign-in.html"),
         (SIGN_IN, "/sites.json"),
         (SIGN_IN, "/assets"),
         (SIGN_IN, "/assets/"),
         (SIGN_IN, "/assets/../index.html"),
+        (SIGN_IN, "/assets/../sign-in.html"),
         (SIGN_IN, "/assets/..%2findex.html"),
         (SIGN_IN, "/assets/../../application/index.html"),
         (SIGN_IN, "//assets/index-abcd_-12.js"),
@@ -160,7 +162,7 @@ fn a_file_that_cannot_be_given_rightly_is_an_error() {
     }
     for (gone, says) in [
         ("sites.json", "sites.json: No such file"),
-        ("sign-in/index.html", "sign-in/index.html: No such file"),
+        ("sign-in/sign-in.html", "sign-in/sign-in.html: No such file"),
     ] {
         let e = fails(&|dir| std::fs::remove_file(dir.join(gone)).unwrap());
         assert!(e.contains(says), "{e}");

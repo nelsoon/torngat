@@ -1,4 +1,5 @@
 import { Problem } from '../shared/problem'
+import type { Waits } from '../shared/request'
 
 /** `EmergencyChallenge` of the API. */
 export interface Challenge {
@@ -7,6 +8,9 @@ export interface Challenge {
   sealed: string
   expires_in: number
 }
+
+/** One that came: until when it can be answered, by this computer's clock. */
+export type Until<Asked> = Asked & { until: number }
 
 /** `EmergencyEnrolment`. */
 export interface Enrolment extends Challenge {
@@ -17,7 +21,7 @@ export interface Enrolment extends Challenge {
 }
 
 /** `EmergencySignInRequest`: what a passkey answers. */
-interface Shown {
+export interface Shown {
   sealed: string
   credential_id: string
   client_data_json: string
@@ -53,30 +57,41 @@ const problems: Record<string, Problem['kind']> = {
   NotSupportedError: 'cannot',
 }
 
-/** Asks the browser for a passkey. What it says instead is told as a [`Problem`]. */
+/**
+ * Asks the browser for a passkey, for as long as the challenge lasts: a browser may wait longer. What
+ * it says instead is told as a [`Problem`].
+ */
 async function asked(
-  signal: AbortSignal,
-  ask: (passkeys: CredentialsContainer) => Promise<Credential | null>,
+  { signal: left, onDevice }: Waits,
+  until: number,
+  ask: (signal: AbortSignal, timeout: number) => Promise<Credential | null>,
 ): Promise<PublicKeyCredential> {
   if (!window.PublicKeyCredential) throw new Problem('noPasskeys')
+  const time = until - Date.now()
+  if (time <= 0) throw new Problem('over')
+  onDevice(true)
   try {
-    return (await ask(navigator.credentials)) as PublicKeyCredential
+    const signal = AbortSignal.any([left, AbortSignal.timeout(time)])
+    return (await ask(signal, time)) as PublicKeyCredential
   } catch (error) {
-    signal.throwIfAborted()
+    left.throwIfAborted()
+    if (Date.now() >= until) throw new Problem('over')
     throw new Problem(problems[error instanceof Error ? error.name : ''] ?? 'failed')
+  } finally {
+    onDevice(false)
   }
 }
 
 /** Has a person show a passkey, whichever of this site they choose. */
-export async function show(challenge: Challenge, signal: AbortSignal): Promise<Shown> {
-  const passkey = await asked(signal, (passkeys) =>
-    passkeys.get({
+export async function show(challenge: Until<Challenge>, waits: Waits): Promise<Shown> {
+  const passkey = await asked(waits, challenge.until, (signal, timeout) =>
+    navigator.credentials.get({
       signal,
       publicKey: {
         challenge: toBytes(challenge.challenge),
         rpId: challenge.rp_id,
         userVerification: 'required',
-        timeout: challenge.expires_in * 1000,
+        timeout,
       },
     }),
   )
@@ -92,10 +107,13 @@ export async function show(challenge: Challenge, signal: AbortSignal): Promise<S
   }
 }
 
-/** Has a person make a passkey. */
-export async function make(asks: Enrolment, signal: AbortSignal): Promise<Made> {
-  const passkey = await asked(signal, (passkeys) =>
-    passkeys.create({
+/** Has a person make a passkey: its id beside what the API gets. */
+export async function make(
+  asks: Until<Enrolment>,
+  waits: Waits,
+): Promise<{ id: string; made: Made }> {
+  const passkey = await asked(waits, asks.until, (signal, timeout) =>
+    navigator.credentials.create({
       signal,
       publicKey: {
         challenge: toBytes(asks.challenge),
@@ -112,14 +130,15 @@ export async function make(asks: Enrolment, signal: AbortSignal): Promise<Made> 
           userVerification: 'required',
         },
         attestation: 'none',
-        timeout: asks.expires_in * 1000,
+        timeout,
       },
     }),
   )
   const answer = passkey.response as AuthenticatorAttestationResponse
-  return {
+  const made = {
     sealed: asks.sealed,
     client_data_json: toText(answer.clientDataJSON),
     attestation_object: toText(answer.attestationObject),
   }
+  return { id: toText(passkey.rawId), made }
 }
