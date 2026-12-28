@@ -826,8 +826,31 @@ torngat operation wait ID --project acme/web --timeout 30m
   than `--timeout`: it tries again after a pause that grows to a minute. A session that has ended for good, as at the end of the
   [time from the sign-in](organizations.md#how-long-a-session-lasts), ends the wait: sign
   in again, then run the command again. Ctrl-C at the very moment of a renewal can cost the session: then sign in again.
+- With `-o json` standard output holds the operation as it was read last, also when the command exits with 1 or 3, if it was
+  read at all. It holds nothing after Ctrl-C. Without `-o json` it holds one line, `operation ID is done: ...`, only with
+  exit code 0. Everything else is on standard error.
 - `NOT_FOUND` ends it: the project never had an operation with this id, it is another project's, or it was removed: it ended more
   than 30 days ago, or its project was deleted.
+
+**`--wait`** makes the command that begins an operation wait for it: `instance create`, `instance delete`, `volume delete`,
+`image import` and `image delete`, also of the platform's images.
+
+```sh
+torngat instance delete vm-1 --project acme/web --wait --timeout 30m
+```
+
+- It is the wait of `operation wait`: the same `--timeout` (10 minutes by default), exit codes, output and `-o json`. In place
+  of what the command prints without `--wait`, standard output has what `operation wait` prints.
+- Standard error first names the operation and the command that waits for it again: `note: operation ID began; to wait for it
+  again: ...`. Keep it: it is what you need if the connection to your own machine breaks. What is over at once (the delete of
+  an instance that is on no node) is not waited for, and has no such line. For a platform's image it is `to read it again:
+  torngat api GET ...`, as no command waits for that operation again: it reads once, and exits with 0 also while `done` is
+  `false`.
+- With exit code 1, that line says which of two it is. With it, the operation began and then failed, or could not be followed
+  to its end (the session ended, for example) and goes on. Without it, the change was refused and nothing began, and nothing
+  is on standard output; or it was not answered at all: then look whether it was made, as without `--wait`.
+- `--timeout` without `--wait` is refused (exit code 2), and so is `--wait` for a command that begins no operation. The
+  `--wait` of `node force-remove` is another one: how long the cluster waits before it forces.
 
 The [user guide](../user/README.md#following-an-operation) has a script that waits.
 
@@ -893,7 +916,7 @@ torngat --project acme/web image delete mine
 - `import` (also `create`) takes the `https://` URL, the checksum (`--sha256` or `--sha512`, lowercase hex) and the
   volume type that keeps the image. The command checks them as the API does before it sends anything. It prints the
   [operation](#operations) of the import, which is done once the image is ready: `torngat operation wait ID --project acme/web`
-  waits for it. That of a platform image is read with `torngat api GET /v1/platform/operations/ID`.
+  waits for it, or `--wait` with the import. That of a platform image is read with `torngat api GET /v1/platform/operations/ID`.
 - `delete` prints its operation and the command that follows it; with `-o json` the operation. An image that was never placed
   on a node is removed at once.
 - `list` shows the phase (`pending`, `importing`, `ready`, `failed`, `deleting`), the format and the size of the disk.

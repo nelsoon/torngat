@@ -4,11 +4,14 @@
 use std::process::ExitCode;
 use std::time::Duration;
 
-use clap::Subcommand;
+use clap::{Args, Subcommand};
 use serde_json::Value;
 use tokio::time::Instant;
+use torngat_api::Name;
 
-use crate::common::{org_and_project, parse, place, print, print_json, project_path, show_list};
+use crate::common::{
+    Kind, org_and_project, parse, parse_name, place, print, print_json, project_path, show_list,
+};
 use crate::http::{ApiError, Client, settled};
 use crate::members::parse_wait;
 use crate::tenancy::parse_uuid;
@@ -21,6 +24,36 @@ const INTERRUPTED: u8 = 128 + 2;
 /// The time each address has to answer one question, so that one that does not answer does not hold a
 /// wait far past its limit.
 const ASK_WITHIN: Duration = Duration::from_secs(10);
+
+/// How long a wait lasts at most, if it is not said.
+const DEFAULT_LIMIT: &str = "10m";
+
+// Of a command whose answer is an operation. Not a doc comment: clap would show it as that command's help.
+#[derive(Args, Debug)]
+pub(crate) struct WaitArgs {
+    /// Wait until it is done, as `torngat operation wait` does, and exit as that does: with 0 when it
+    /// is done, 1 when it failed or cannot be followed, 3 when it was not done in time
+    #[arg(long)]
+    wait: bool,
+    /// How long to wait at most: 90s, 30m or 2h, up to 24h
+    #[arg(long, requires = "wait", value_parser = parse_wait, default_value = DEFAULT_LIMIT)]
+    timeout: u64,
+}
+
+impl WaitArgs {
+    /// How long to wait at most, if at all.
+    pub(crate) fn limit(&self) -> Option<Duration> {
+        self.wait.then(|| Duration::from_secs(self.timeout))
+    }
+}
+
+#[derive(Args, Debug)]
+pub(crate) struct DeleteArgs {
+    #[arg(value_parser = parse_name)]
+    pub(crate) name: Name,
+    #[command(flatten)]
+    pub(crate) wait: WaitArgs,
+}
 
 #[derive(Subcommand, Debug)]
 pub(crate) enum OperationCmd {
@@ -41,7 +74,7 @@ pub(crate) enum OperationCmd {
         #[arg(value_parser = parse_uuid)]
         id: String,
         /// How long to wait at most: 90s, 30m or 2h, up to 24h. With 0 it asks once
-        #[arg(long, value_parser = parse_wait, default_value = "10m")]
+        #[arg(long, value_parser = parse_wait, default_value = DEFAULT_LIMIT)]
         timeout: u64,
     },
 }
@@ -57,14 +90,41 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &OperationCmd) -> Result<Exi
         }
         OperationCmd::Wait { id, timeout } => {
             let limit = Duration::from_secs(*timeout);
-            return wait(c, cli, &format!("{all}/{id}"), limit).await;
+            return wait(c, cli, &format!("{all}/{id}"), None, limit).await;
         }
     }
     Ok(ExitCode::SUCCESS)
 }
 
+/// [`wait`] for the operation that `answer` is, of a change to something of `kind`. Which one is said
+/// first: nothing else would name it if the command is killed, or the operation cannot be read.
+pub(crate) async fn follow(
+    c: &Client,
+    cli: &Cli,
+    kind: &Kind,
+    answer: &[u8],
+    limit: Duration,
+) -> Result<ExitCode, String> {
+    let op = operation(answer);
+    let id = op
+        .as_ref()
+        .and_then(|op| parse_uuid(op["id"].as_str()?).ok());
+    let (Some(op), Some(id)) = (op, id) else {
+        return Err(
+            "the API took the request, but its answer is not an operation to wait for".into(),
+        );
+    };
+    let path = format!("{}/operations/{id}", kind.within(cli.project.as_deref())?);
+    if op["done"] != true {
+        let (how, again) = way_back(place(&path));
+        note(&format!("operation {id} began; to {how} again: {again}"));
+    }
+    wait(c, cli, &path, Some(op), limit).await
+}
+
 /// Waits until the operation at `path` (`/v1/<its name>`) is done, `limit` at most, and prints how it
-/// ended: the exit status, or why it failed. For any command that began an operation.
+/// ended: the exit status, or why it failed. `last` is the operation, if it was read already. As JSON
+/// it is printed as it was read last, however the wait ends but by Ctrl-C.
 ///
 /// What may pass (no connection, no leader, a busy API) is asked again until the limit. Neither the
 /// limit nor Ctrl-C, which ends the wait too, ends the operation.
@@ -72,19 +132,19 @@ pub(crate) async fn wait(
     c: &Client,
     cli: &Cli,
     path: &str,
+    mut last: Option<Value>,
     limit: Duration,
 ) -> Result<ExitCode, String> {
     let name = place(path);
     let id = name.rsplit('/').next().unwrap_or(name);
     let goes_on = |why: &str| {
-        let again = wait_command(name);
+        let (how, again) = way_back(name);
         note(&format!(
-            "{why}. Operation {id} goes on without this command; to wait for it: {again}"
+            "{why}. Operation {id} goes on without this command; to {how}: {again}"
         ));
     };
-    let mut last = None;
     let done = tokio::select! {
-        done = until_done(c, path, id, limit, &mut last) => done?,
+        done = until_done(c, path, id, limit, &mut last) => done,
         Ok(()) = tokio::signal::ctrl_c() => {
             goes_on("interrupted");
             return Ok(ExitCode::from(INTERRUPTED));
@@ -94,6 +154,7 @@ pub(crate) async fn wait(
     if let Some(op) = last.as_ref().filter(|_| json) {
         print_json(op);
     }
+    let done = done?;
     let Some(op) = last.filter(|_| done) else {
         goes_on(&format!("not known to be done after {} s", limit.as_secs()));
         return Ok(ExitCode::from(STILL_RUNNING));
@@ -110,8 +171,8 @@ pub(crate) async fn wait(
 }
 
 /// Asks for the operation at `path` until it is done or `limit` is over: whether it is done. `last` is
-/// the operation as it was read last. What it waits for, and why there is no answer, are told when
-/// they change.
+/// the operation as it was read last; one that is there already is looked at first. What it waits for, and
+/// why there is no answer, are told when they change.
 async fn until_done(
     c: &Client,
     path: &str,
@@ -122,8 +183,13 @@ async fn until_done(
     let end = Instant::now() + limit;
     let mut told = None;
     let mut pauses = [1, 2].into_iter();
+    let mut read = last.take();
     loop {
-        let now = match ask(c, path).await {
+        let now = match read.take() {
+            Some(op) => Ok(op),
+            None => ask(c, path).await,
+        };
+        let now = match now {
             Ok(op) => {
                 let op = last.insert(op);
                 if op["done"] == true {
@@ -152,9 +218,12 @@ async fn until_done(
 /// The operation at `path`, as the API has it.
 async fn ask(c: &Client, path: &str) -> Result<Value, ApiError> {
     let answer = c.fetch("GET", path, None, ASK_WITHIN).await?;
-    let op = parse(&answer.bytes().await?).ok();
-    op.filter(|op| op["done"].is_boolean())
+    operation(&answer.bytes().await?)
         .ok_or_else(|| settled("the answer is not an operation".into()))
+}
+
+fn operation(answer: &[u8]) -> Option<Value> {
+    parse(answer).ok().filter(|op| op["done"].is_boolean())
 }
 
 /// Why an operation is not read: of a `404`, also what it can mean, as the API does not say which.
@@ -174,14 +243,20 @@ fn note(text: &str) {
 
 /// The command that waits for the operation `name`, or that reads it when it is no project's.
 pub(crate) fn wait_command(name: &str) -> String {
+    way_back(name).1
+}
+
+/// [`wait_command`], and what it does: one that reads does so once, and exits with 0 whatever it reads.
+fn way_back(name: &str) -> (&'static str, String) {
     if let ["orgs", org, "projects", project, "operations", id] =
         name.split('/').collect::<Vec<_>>()[..]
         && org_and_project(&format!("{org}/{project}")).is_some()
         && parse_uuid(id).is_ok()
     {
-        return format!("torngat operation wait {id} --project {org}/{project}");
+        let wait = format!("torngat operation wait {id} --project {org}/{project}");
+        return ("wait for it", wait);
     }
-    format!("torngat api GET /v1/{name}")
+    ("read it", format!("torngat api GET /v1/{name}"))
 }
 
 #[cfg(test)]
@@ -193,6 +268,20 @@ mod tests {
     use clap::Parser as _;
 
     const ID: &str = "0192f0a0-0000-7000-8000-000000000001";
+
+    /// What the flattened arguments say of themselves is not the help of the command.
+    #[test]
+    fn a_command_that_can_wait_has_a_help_of_its_own() {
+        let cli = <Cli as clap::CommandFactory>::command();
+        let instance = cli.find_subcommand("instance").unwrap();
+        for (command, help) in [
+            ("create", "Create an instance; its answer is an operation"),
+            ("delete", "Delete an instance; its answer is an operation"),
+        ] {
+            let about = instance.find_subcommand(command).unwrap().get_about();
+            assert_eq!(about.unwrap().to_string(), help);
+        }
+    }
 
     #[test]
     fn the_command_to_wait_with_is_one_that_is_taken() {

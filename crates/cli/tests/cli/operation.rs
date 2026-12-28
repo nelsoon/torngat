@@ -4,6 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+use torngat_store::Prefix;
+
 use super::*;
 
 const PROJECT: [&str; 2] = ["--project", "acme/web"];
@@ -182,6 +184,215 @@ async fn a_wait_ends_when_the_operation_cannot_be_read() {
             o.stderr
         );
     }
+    e.store.shutdown().await.unwrap();
+}
+
+const CREATE: [&str; 7] = [
+    "instance",
+    "create",
+    "vm",
+    "--vcpus",
+    "1",
+    "--memory-mib",
+    "512",
+];
+const IMPORT: [&str; 8] = [
+    "image",
+    "import",
+    "debian",
+    "--url",
+    "https://cloud.example/d.raw",
+    "--type",
+    "fast",
+    "--sha256",
+];
+
+/// Makes the volume type `fast`.
+async fn make_type(e: &Env) {
+    let pool = ["--node", "n1", "--driver", "lvm", "--source", "data"];
+    e.ok(&[&["pool", "create", "p1"], &pool[..]].concat()).await;
+    let made = ["volume-type", "create", "fast", "--pool", "p1"];
+    e.ok(&made).await;
+}
+
+/// The one operation of the project that is not done.
+async fn open(e: &Env) -> Value {
+    let all = Prefix::new("ops", ["operations"]).unwrap();
+    let end = Instant::now() + Duration::from_secs(30);
+    loop {
+        assert!(Instant::now() < end, "the command began no operation");
+        let stored = e.store.list(&all, None, 100).await.unwrap();
+        let ops = stored.iter().map(|(_, v)| serde_json::from_slice(&v.value));
+        let mut open = ops
+            .map(Result::unwrap)
+            .filter(|op: &Value| op["done"] == false);
+        if let Some(op) = open.next() {
+            return op;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// Puts the object at `key` on a node, so that its delete waits.
+async fn on_node(e: &Env, keyspace: &str, segs: &[&str], status: Value) {
+    let key = Key::new(keyspace, segs.iter().copied()).unwrap();
+    let stored = e.store.get(&key).await.unwrap().unwrap();
+    let mut object: Value = serde_json::from_slice(&stored.value).unwrap();
+    for (field, value) in status.as_object().unwrap() {
+        object["status"][field] = value.clone();
+    }
+    let put = e
+        .store
+        .put(key, object.to_string().into(), Precondition::None);
+    put.await.unwrap();
+}
+
+/// Every command that begins an operation ends with it under `--wait`, as `operation wait` does, and
+/// names it first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_waits_for_its_operation() {
+    let e = env().await;
+    make_type(&e).await;
+    let volume = ["volume", "create", "data", "--type", "fast"];
+    e.ok(&[&volume[..], &["--size-gib", "1"], &PROJECT[..]].concat())
+        .await;
+    let hex = "ab".repeat(32);
+    let import = [&IMPORT[..], &[&hex]].concat();
+    let of = |kind: &'static str, name: &'static str| {
+        ["orgs", "acme", "projects", "web", kind, name].to_vec()
+    };
+    let n1 = json!({"node": "n1", "node_uid": N1_UID});
+    let pool = json!({"pool": {"name": "p1", "uid": uuid::Uuid::now_v7()}});
+    let steps: [(&[&str], _, _, _); 5] = [
+        (&CREATE, "compute", of("instances", "vm"), &n1),
+        (
+            &["instance", "delete", "vm"],
+            "storage",
+            of("volumes", "data"),
+            &pool,
+        ),
+        (
+            &["volume", "delete", "data"],
+            "",
+            of("volumes", "data"),
+            &pool,
+        ),
+        (&import, "images", of("images", "debian"), &n1),
+        (
+            &["image", "delete", "debian"],
+            "",
+            of("images", "debian"),
+            &n1,
+        ),
+    ];
+    for (command, keyspace, segs, status) in steps {
+        let args = [command, &PROJECT[..], &["--wait"]].concat();
+        let ends = async {
+            let op = open(&e).await;
+            let id = op["id"].as_str().unwrap().to_owned();
+            edit(&e, &id, |op| op["done"] = json!(true)).await;
+            op
+        };
+        let (o, op) = tokio::join!(e.run(&args), ends);
+        assert_eq!(o.code, 0, "{args:?}: {}", o.stderr);
+        let (id, target) = (op["id"].as_str().unwrap(), op["target"].as_str().unwrap());
+        let said = format!("operation {id} is done: {target}\n");
+        assert_eq!(o.stdout, said, "{args:?}");
+        let again = format!("torngat operation wait {id} --project acme/web");
+        let first = format!("note: operation {id} began; to wait for it again: {again}\n");
+        assert!(o.stderr.starts_with(&first), "{}", o.stderr);
+        // What the next command deletes is on a node.
+        if !keyspace.is_empty() {
+            on_node(&e, keyspace, &segs, status.clone()).await;
+        }
+    }
+    e.store.shutdown().await.unwrap();
+}
+
+/// A wait that ends without the operation done: failed, not in time, or not to be read any more. With
+/// `-o json` standard output is the operation as it was read last, each time.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_that_waits_ends_as_a_wait_does() {
+    let e = env().await;
+    make_type(&e).await;
+    let json = ["-o", "json"];
+    let hex = "ab".repeat(32);
+    let import = [&IMPORT[..], &[&hex, "--wait"], &PROJECT[..], &json].concat();
+    let error = json!({"code": "INTERNAL", "message": "the checksum does not match"});
+    let fails = async {
+        let op = open(&e).await;
+        let change = |op: &mut Value| {
+            op["done"] = json!(true);
+            op["error"] = error.clone();
+        };
+        edit(&e, op["id"].as_str().unwrap(), change).await;
+    };
+    let (o, ()) = tokio::join!(e.run(&import), fails);
+    assert_eq!((o.code, &o.json()["error"]), (1, &error), "{}", o.stderr);
+    assert!(o.stderr.contains("failed: INTERNAL: "), "{}", o.stderr);
+
+    // Of the platform: no command but `api` reads its operation.
+    let mut of_platform = [&import[..9], &["--platform", "--wait"], &json].concat();
+    of_platform.extend(["--timeout", "0"]);
+    let o = e.run(&of_platform).await;
+    assert_eq!((o.code, &o.json()["done"]), (3, &json!(false)));
+    assert!(o.stderr.contains(" began; to read it again: torngat api "));
+    let read = o.stderr.trim_end().rsplit_once("to read it: torngat ");
+    let read = read.unwrap().1;
+    let read: Vec<_> = read.split(' ').collect();
+    assert_eq!(read[..2], ["api", "GET"]);
+    assert_eq!(e.ok(&read).await.json(), o.json());
+
+    // The operation is refused to the caller, who saw it begin.
+    let refused = e
+        .api_failing(Arc::new(|_, path, _| {
+            path.contains("/operations/").then_some(401)
+        }))
+        .await;
+    let create = [&CREATE[..], &["--wait"], &PROJECT[..], &json].concat();
+    let o = e.exec(&create, "key", &refused).await;
+    assert_eq!((o.code, &o.json()["done"]), (1, &json!(false)));
+    assert!(o.stderr.contains("UNAUTHENTICATED"), "{}", o.stderr);
+    let id = o.json()["id"].as_str().unwrap().to_owned();
+    let began = format!("note: operation {id} began; ");
+    assert!(o.stderr.starts_with(&began), "{}", o.stderr);
+    e.store.shutdown().await.unwrap();
+}
+
+/// What is over when it is answered is not waited for, and what is refused began nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_change_that_is_over_or_refused_does_not_wait() {
+    let e = env().await;
+    e.ok(&[&CREATE[..], &PROJECT[..]].concat()).await;
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = asked.clone();
+    let api = e
+        .api_failing(Arc::new(move |_, _, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+            None
+        }))
+        .await;
+    let delete = [&["instance", "delete", "vm", "--wait"], &PROJECT[..]].concat();
+    let o = e.exec(&delete, "key", &api).await;
+    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+    let done = " is done: orgs/acme/projects/web/instances/vm\n";
+    assert!(o.stdout.ends_with(done), "{}", o.stdout);
+    assert_eq!(asked.load(Ordering::SeqCst), 1);
+    let o = e.exec(&delete, "key", &api).await;
+    assert_eq!((o.code, o.stdout.as_str()), (1, ""));
+    assert!(o.stderr.starts_with("error: NOT_FOUND"), "{}", o.stderr);
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+
+    // Nothing is sent: a limit without a wait, and a delete that begins no operation.
+    for wrong in [
+        [&delete[..3], &["--timeout", "1m"], &PROJECT[..]].concat(),
+        vec!["pool", "delete", "p1", "--wait"],
+        delete[..4].to_vec(),
+    ] {
+        let o = e.exec(&wrong, "key", &api).await;
+        assert_eq!((o.code, o.stdout.as_str()), (2, ""), "{wrong:?}");
+    }
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
     e.store.shutdown().await.unwrap();
 }
 

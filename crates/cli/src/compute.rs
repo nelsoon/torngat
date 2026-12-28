@@ -1,11 +1,13 @@
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 use crate::common::{
-    Crud, INSTANCE, Kind, NameArg, parse, parse_name, patch_spec, print, print_json,
+    INSTANCE, Kind, NameArg, Read, answer, parse, parse_name, patch_spec, print, print_json,
+    send_create,
 };
 use crate::http::Client;
 use crate::input::path_arg;
-use crate::operation::wait_command;
+use crate::operation::{DeleteArgs, WaitArgs, follow, wait_command};
 use crate::output;
 use crate::{Cli, Format};
 use clap::{Args, Subcommand};
@@ -17,7 +19,10 @@ use torngat_api::image::{Checksum, ImageSource, ImageSpec};
 #[derive(Subcommand, Debug)]
 pub(crate) enum InstanceCmd {
     #[command(flatten)]
-    Crud(Crud),
+    Read(Read),
+    /// Delete an instance; its answer is an operation
+    Delete(DeleteArgs),
+    /// Create an instance; its answer is an operation
     Create(Box<InstanceCreate>),
     Start(NameArg),
     Stop(NameArg),
@@ -59,6 +64,8 @@ pub(crate) struct InstanceCreate {
     /// Create it stopped
     #[arg(long)]
     stopped: bool,
+    #[command(flatten)]
+    pub(crate) wait: WaitArgs,
 }
 
 #[derive(Args, Debug)]
@@ -73,7 +80,9 @@ pub(crate) struct ImageArgs {
 #[derive(Subcommand, Debug)]
 pub(crate) enum ImageCmd {
     #[command(flatten)]
-    Crud(Crud),
+    Read(Read),
+    /// Delete an image; its answer is an operation
+    Delete(DeleteArgs),
     /// Import an image from an https URL
     #[command(alias = "create")]
     Import(ImageImport),
@@ -97,6 +106,8 @@ pub(crate) struct ImageImport {
     volume_type: Name,
     #[arg(long)]
     description: Option<String>,
+    #[command(flatten)]
+    pub(crate) wait: WaitArgs,
 }
 
 /// The body of an image import, checked as the API checks it.
@@ -171,24 +182,44 @@ pub(crate) fn parse_ssh_keys(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Deletes an instance or a volume (`what`), and says how to follow it.
+/// Creates an instance or an image, whose answer is an operation; waits for that if it is asked to.
+pub(crate) async fn create(
+    c: &Client,
+    cli: &Cli,
+    kind: &Kind,
+    (name, body): (&Name, Value),
+    wait: &WaitArgs,
+) -> Result<ExitCode, String> {
+    let op = send_create(c, kind, cli, name, body).await?;
+    if let Some(limit) = wait.limit() {
+        return follow(c, cli, kind, &op, limit).await;
+    }
+    answer(&op);
+    Ok(ExitCode::SUCCESS)
+}
+
+/// Deletes an instance, a volume or an image (`what`), and waits until it is gone or says how to.
 pub(crate) async fn delete(
     c: &Client,
     cli: &Cli,
     (kind, what): (&Kind, &str),
-    name: &Name,
-) -> Result<(), String> {
+    DeleteArgs { name, wait }: &DeleteArgs,
+) -> Result<ExitCode, String> {
     let path = kind.item_path(cli.project.as_deref(), name)?;
-    let op = parse(&c.request("DELETE", &path, None).await?)?;
+    let op = c.request("DELETE", &path, None).await?;
+    if let Some(limit) = wait.limit() {
+        return follow(c, cli, kind, &op, limit).await;
+    }
+    let op = parse(&op)?;
     if cli.output == Some(Format::Json) {
         print_json(&op);
     } else {
         print(&format!("{}\n", delete_text(what, name, &op)));
     }
-    Ok(())
+    Ok(ExitCode::SUCCESS)
 }
 
-/// What the delete of an instance or a volume (`what`) says of the operation it got: one on a node
+/// What the delete of an instance, a volume or an image (`what`) says of the operation it got: one on a node
 /// stays, being deleted, until its node let go of it; one that was on none is gone at once.
 fn delete_text(what: &str, name: &Name, op: &Value) -> String {
     let id = op["id"].as_str().unwrap_or("?");
@@ -397,7 +428,7 @@ mod tests {
         assert!(matches!(
             parsed(&["image", "show", "debian"]),
             Command::Image(ImageArgs {
-                cmd: ImageCmd::Crud(Crud::Get(_)),
+                cmd: ImageCmd::Read(Read::Get(_)),
                 ..
             })
         ));
