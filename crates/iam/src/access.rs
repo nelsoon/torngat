@@ -239,6 +239,7 @@ impl AccessRequestRecord {
         place
             && role
             && self.can_answer(&approved.who)
+            && !self.is_asker(&approved.who)
             && check_seconds(approved.seconds).is_ok()
             && approved.seconds <= asked.seconds
             && approved.time.checked_add(lasts) == Some(approved.until)
@@ -260,12 +261,23 @@ impl AccessRequestRecord {
             }
     }
 
-    /// Whether `who` can answer a request: a person of the organization, or its emergency account.
+    /// Whether `who` can answer the request: a person of the organization, and support's its emergency
+    /// account too, which repairs and hands out no role to a member.
     fn can_answer(&self, who: &Actor) -> bool {
         match who {
             Actor::User(person) => person.organization.is_none() && self.is_somebody(who),
-            Actor::EmergencyAccount {} => true,
+            Actor::EmergencyAccount {} => self.kind == AccessRequestKind::Support,
             Actor::ServiceAccount(_) | Actor::AdminKey { .. } => false,
+        }
+    }
+
+    /// Whether `who` is the person who asked, by the uid of their provider and their identifier.
+    fn is_asker(&self, who: &Actor) -> bool {
+        match (&self.asker, who) {
+            (Actor::User(asker), Actor::User(who)) => {
+                (asker.provider_uid, &asker.id) == (who.provider_uid, &who.id)
+            }
+            _ => false,
         }
     }
 
@@ -279,7 +291,9 @@ impl AccessRequestRecord {
                     && is_there(who.provider_uid)
             }
             Actor::EmergencyAccount {} => true,
-            Actor::ServiceAccount(account) => is_there(account.account_uid),
+            Actor::ServiceAccount(account) => {
+                is_there(account.account_uid) && account.owner.node().org() == self.asked.node.org()
+            }
             Actor::AdminKey { fingerprint, .. } => AdminFingerprint::parse(fingerprint).is_ok(),
         }
     }

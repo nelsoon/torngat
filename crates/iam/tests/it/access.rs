@@ -332,6 +332,13 @@ fn a_request_that_nobody_could_make_is_refused() {
             Some(json!(uid(0))),
             AccessDamage::Approved,
         ),
+        // Nobody approves what they asked for.
+        (
+            approved,
+            "/approved/who/id",
+            Some(json!("ann")),
+            AccessDamage::Approved,
+        ),
         // Who approved is somebody of the organization, told from any other for good.
         (
             approved,
@@ -410,8 +417,8 @@ fn a_request_that_nobody_could_make_is_refused() {
     }
 }
 
-/// The emergency account approves, refuses and ends as a person does; a service account, a guest and an
-/// administrator's key end. Each by what tells it from any other.
+/// The emergency account answers support alone, and ends what either was given; a service account of the
+/// organization, a guest and an administrator's key end. Each by what tells it from any other.
 #[test]
 fn a_request_says_who_approved_and_who_ended_it() {
     let [_, approved, _, support] = REQUESTS;
@@ -420,29 +427,35 @@ fn a_request_says_who_approved_and_who_ended_it() {
         json!({"kind": "admin_key", "label": "laptop",
         "fingerprint": format!("torngatk1-sha256:{}", "0".repeat(digits))})
     };
-    let bot = |uid: Uuid| {
+    let bot = |uid: Uuid, org: &str| {
         json!({"kind": "service_account", "account": "ci", "account_uid": uid,
-        "owner": {"kind": "organization", "org": "acme"}})
+        "owner": {"kind": "project", "org": org, "project": "web"}})
     };
     let guest = |of: Uuid| {
         json!({"kind": "user", "organization": "partner", "organization_uid": of,
             "provider": "corp", "provider_uid": uid(9), "id": "eve"})
     };
-    for known in [approved, support] {
-        let other = changed(known, "/approved/who", Some(emergency.clone()));
-        assert_eq!(
-            request(&other).unwrap().approved.unwrap().who,
-            Actor::EmergencyAccount {}
-        );
-    }
+    let refused = |known: &str| {
+        let end = json!({"cause": "refused", "by": "x", "who": emergency.clone(),
+            "time": "2026-12-28T10:20:00Z"});
+        changed(&changed(known, "/approved", None), "/ended", Some(end))
+    };
+    let of_support = changed(support, "/approved/who", Some(emergency.clone()));
+    let by = request(&of_support).unwrap().approved.unwrap().who;
+    assert_eq!(by, Actor::EmergencyAccount {});
+    assert!(request(&refused(support)).is_ok());
+    let of_member = changed(approved, "/approved/who", Some(emergency.clone()));
+    assert_eq!(request(&of_member), Err(AccessDamage::Approved));
+    assert_eq!(request(&refused(approved)), Err(AccessDamage::Ended));
     for (who, is_read) in [
         (emergency, true),
         (key(64), true),
         (key(63), false),
-        (bot(uid(18)), true),
+        (bot(uid(18), "acme"), true),
+        (bot(uid(18), "partner"), false),
         (guest(uid(8)), true),
         (guest(uid(0)), false),
-        (bot(uid(0)), false),
+        (bot(uid(0), "acme"), false),
     ] {
         let other = changed(approved, "/ended/who", Some(who));
         assert_eq!(request(&other).is_ok(), is_read, "{other}");

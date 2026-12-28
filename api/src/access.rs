@@ -18,6 +18,9 @@ use crate::iam::{
 };
 use crate::{Etag, Name};
 
+// These bound what is stored too: a record beyond one is not read, and a role binding that lasts longer
+// gives nothing. To allow less, give the check of a request a limit of its own and leave these.
+
 /// Most approvers that an eligibility names; it has at least one.
 pub const MAX_APPROVERS: usize = 8;
 /// The shortest time that a role is asked for, in seconds.
@@ -28,6 +31,7 @@ pub const MAX_ACCESS_SECONDS: u32 = 86_400;
 pub const MAX_ACCESS_REASON_LEN: usize = 500;
 /// Longest reference of a request, in bytes.
 pub const MAX_ACCESS_REFERENCE_LEN: usize = 64;
+
 /// What is wrong with an eligibility or a request. No message repeats a text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AccessError {
@@ -248,6 +252,8 @@ pub enum AccessRequestKind {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Actor {
+    // Never a person of the platform. Should one ask for support or end it, they get a kind of their own.
+    /// A person of the organization, or of another one that has a role in it.
     User(Identity),
     /// The organization's own, of which there is one.
     EmergencyAccount {},
