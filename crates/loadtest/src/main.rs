@@ -36,7 +36,7 @@ use clap::{Args, Parser, Subcommand};
 use http::Method;
 use tokio::signal::unix::{SignalKind, signal};
 
-use crate::api::{Api, project_path};
+use crate::api::{Api, needs_a_key, project_path};
 use crate::check::{NodeView, Spread, without_new_set};
 use crate::node::{FakeNode, Flap, FlapKind, Shared};
 use crate::stats::{Phase, Stats};
@@ -71,9 +71,9 @@ struct ApiArgs {
 }
 
 impl ApiArgs {
-    fn client(&self, stats: Arc<Stats>) -> Result<Api, String> {
+    fn client(&self, project_key: Option<&Path>, stats: Arc<Stats>) -> Result<Api, String> {
         let given = (&self.api[..], &self.platform_api[..]);
-        Api::new(given, &self.ca_file, &self.key_file, stats)
+        Api::new(given, &self.ca_file, &self.key_file, project_key, stats)
     }
 }
 
@@ -118,9 +118,12 @@ enum Cmd {
     Api {
         #[command(flatten)]
         api: ApiArgs,
-        /// `org/project`.
+        /// `org/project`: one of the organization `system`, or a customer's with `--project-key-file`.
         #[arg(long)]
         project: String,
+        /// The key file of a service account that has a role on the project, a customer's.
+        #[arg(long)]
+        project_key_file: Option<PathBuf>,
         #[arg(long, default_value_t = 32)]
         concurrency: usize,
         /// Where the timings go (JSON), besides standard output.
@@ -135,7 +138,8 @@ enum Cmd {
 
 #[derive(Subcommand, Clone)]
 enum ApiOp {
-    /// Create `<prefix><n>` for n in `from..from+count`, and the project first if there is none.
+    /// Create `<prefix><n>` for n in `from..from+count`, and a project of `system` first if there
+    /// is none.
     Create {
         #[arg(long)]
         prefix: String,
@@ -258,10 +262,11 @@ async fn main_async(cli: Cli) -> Res<()> {
         Cmd::Api {
             api,
             project,
+            project_key_file,
             concurrency,
             out,
             op,
-        } => api_op(api, project, concurrency, out, op).await,
+        } => api_op(api, (project, project_key_file), concurrency, out, op).await,
         Cmd::Merge { files } => merge(&files),
     }
 }
@@ -307,7 +312,7 @@ where
 async fn provision(args: ApiArgs, nodes: Nodes, join: String, concurrency: usize) -> Res<()> {
     let stats = Arc::new(Stats::default());
     stats.rotate("provision");
-    let api = args.client(stats.clone())?;
+    let api = args.client(None, stats.clone())?;
     std::fs::create_dir_all(&nodes.dir)?;
     let dir = nodes.dir.clone();
     let todo: Vec<String> = nodes
@@ -396,7 +401,7 @@ async fn run(args: RunArgs) -> Res<()> {
     let api = match (&args.api[..], &args.ca_file, &args.key_file) {
         ([_, ..], Some(c), Some(t)) => {
             let given = (&args.api[..], &args.platform_api[..]);
-            Some(Api::new(given, c, t, stats.clone())?)
+            Some(Api::new(given, c, t, None, stats.clone())?)
         }
         _ => None,
     };
@@ -821,16 +826,17 @@ fn report(phase: &Phase, out: &Path) -> Res<()> {
 
 async fn api_op(
     args: ApiArgs,
-    project: String,
+    (project, project_key): (String, Option<PathBuf>),
     concurrency: usize,
     out: Option<PathBuf>,
     op: ApiOp,
 ) -> Res<()> {
     let stats = Arc::new(Stats::default());
     stats.rotate("api");
-    let api = args.client(stats.clone())?;
+    needs_a_key(&project, project_key.as_deref())?;
+    let api = args.client(project_key.as_deref(), stats.clone())?;
     let base = project_path(&project);
-    if matches!(op, ApiOp::Create { .. }) {
+    if matches!(op, ApiOp::Create { .. }) && project_key.is_none() {
         api.make_project(&project).await?;
     }
     let started = Instant::now();

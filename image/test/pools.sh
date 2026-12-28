@@ -42,14 +42,14 @@ echo "ok: marked and reported ($cap bytes)"
 
 echo "== boot disk"
 call POST "/v1/platform/volumeTypes?volume_type_id=fast" '{"spec": {"pools": ["n1-data"]}}' >/dev/null
-base=/v1/orgs/acme/projects/web
+base=/v1/orgs/system/projects/web
 call POST "$base/instances?instance_id=vm" \
   '{"spec": {"vcpus": 1, "memory_mib": 128, "boot_disk": {"volume_type": "fast", "size_gib": 1}}}' >/dev/null
 vol() { call GET "$base/volumes/vm-boot"; }
 vm() { call GET "$base/instances/vm"; }
 # Whether the node has it open: the operator's list says it.
 opened() {
-  [ "$(call GET "/v1/platform/placement/volumes?org=acme&project=web&name=vm-boot" 2>/dev/null |
+  [ "$(call GET "/v1/platform/placement/volumes?org=system&project=web&name=vm-boot" 2>/dev/null |
     jq -r '.items[0].open')" = true ]
 }
 for _ in $(seq 120); do opened && break; sleep 1; done

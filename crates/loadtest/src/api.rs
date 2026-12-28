@@ -1,10 +1,11 @@
 //! A small client of the real API: HTTP/1.1 over TLS, the server verified against the cluster CA,
-//! the client authenticated with the administrator's key file (`torngat admin-key new`; never
-//! printed). Connections are kept open and reused.
+//! the client authenticated with a key file (`torngat admin-key new`; never printed): the
+//! administrator's on the operators' side, a service account's on the customers'. Connections are
+//! kept open and reused.
 //!
-//! The API has two sides (#571): a call for `/v1/platform/...` goes to the operators'
-//! (`--platform-api`, verified as `platform.torngat`), any other to the customers' (`--api`, as
-//! `api.torngat`). Of each it is given one address or more (each controller's). A call goes to the
+//! The API has two sides (#571): a call for `/v1/platform/...` or the organization `system` goes to
+//! the operators' (`--platform-api`, verified as `platform.torngat`), any other to the customers'
+//! (`--api`, as `api.torngat`). Of each it is given one address or more (each controller's). A call goes to the
 //! address that served the last one; if it cannot connect there, or is answered with a redirect
 //! (`307`: that controller does not lead), it tries the next address, never the redirect's
 //! `Location`. A call served that way is counted and timed as `api.<what>.moved`, apart from
@@ -30,6 +31,7 @@ use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use serde::Deserialize;
 use torngat_agent::backoff::spread_seed;
+use torngat_api::tenancy::is_on_operators_side;
 use uuid::Uuid;
 
 use crate::check::ApiView;
@@ -72,7 +74,6 @@ type Sender = SendRequest<Full<Bytes>>;
 pub struct Api {
     customers: Side,
     operators: Side,
-    tls: tokio_rustls::TlsConnector,
     stats: Arc<Stats>,
 }
 
@@ -80,6 +81,8 @@ pub struct Api {
 #[derive(Clone)]
 struct Side {
     name: &'static str,
+    /// With the key that its calls are made with.
+    tls: tokio_rustls::TlsConnector,
     addrs: Arc<[String]>,
     /// The address that served the last call: the next starts there.
     current: Arc<AtomicUsize>,
@@ -88,12 +91,17 @@ struct Side {
 }
 
 impl Side {
-    fn new(name: &'static str, addrs: &[String]) -> Result<Self, String> {
+    fn new(
+        name: &'static str,
+        addrs: &[String],
+        tls: tokio_rustls::TlsConnector,
+    ) -> Result<Self, String> {
         if addrs.is_empty() {
             return Err(format!("no API address for {name}"));
         }
         Ok(Self {
             name,
+            tls,
             addrs: addrs.into(),
             current: Arc::default(),
             idle: addrs.iter().map(|_| Mutex::default()).collect(),
@@ -139,18 +147,46 @@ fn local(e: impl std::fmt::Display) -> ApiError {
     ApiError(0, e.to_string())
 }
 
+fn read(file: &Path) -> Result<Vec<u8>, String> {
+    std::fs::read(file).map_err(|e| format!("{}: {e}", file.display()))
+}
+
+/// What connects to a server that `roots` vouch for, with the key in `key_file`, if any.
+fn connector(
+    roots: &rustls::RootCertStore,
+    key_file: Option<&Path>,
+) -> Result<tokio_rustls::TlsConnector, String> {
+    let config = rustls::ClientConfig::builder_with_provider(torngat_pki::tls::provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .with_root_certificates(roots.clone());
+    let mut config = match key_file {
+        None => config.with_no_client_auth(),
+        Some(path) => {
+            let file = zeroize::Zeroizing::new(read(path)?);
+            let bad = || format!("{}: expected a certificate and a key (PEM)", path.display());
+            let cert = CertificateDer::from_pem_slice(&file).map_err(|_| bad())?;
+            let key = PrivateKeyDer::from_pem_slice(&file).map_err(|_| bad())?;
+            let config = config.with_client_auth_cert(vec![cert], key);
+            config.map_err(|e| format!("{}: {e}", path.display()))?
+        }
+    };
+    config.alpn_protocols = vec![b"http/1.1".to_vec()];
+    Ok(tokio_rustls::TlsConnector::from(Arc::new(config)))
+}
+
 impl Api {
     /// The customers' API at `customers` and the operators' at `operators` (`host:port` each, a
-    /// side's tried in turn), trusting only the CA certificate
-    /// in `ca_file`, as the administrator whose key file (certificate, then key, PEM) is
-    /// `key_file`.
+    /// side's tried in turn), trusting only the CA certificate in `ca_file`: the operators' as the
+    /// administrator whose key file (certificate, then key, PEM) is `key_file`, the customers' as the
+    /// service account whose key file is `project_key`, or with no key.
     pub fn new(
         (customers, operators): (&[String], &[String]),
         ca_file: &Path,
         key_file: &Path,
+        project_key: Option<&Path>,
         stats: Arc<Stats>,
     ) -> Result<Self, String> {
-        let read = |p: &Path| std::fs::read(p).map_err(|e| format!("{}: {e}", p.display()));
         let ca = torngat_pki::pem_certs(&read(ca_file)?)
             .map_err(|_| format!("{}: expected PEM certificates", ca_file.display()))?;
         let mut roots = rustls::RootCertStore::empty();
@@ -159,33 +195,20 @@ impl Api {
                 .add(CertificateDer::from(c))
                 .map_err(|e| format!("{}: {e}", ca_file.display()))?;
         }
-        let file = zeroize::Zeroizing::new(read(key_file)?);
-        let bad = || {
-            format!(
-                "{}: expected a certificate and a key (PEM)",
-                key_file.display()
-            )
-        };
-        let cert = CertificateDer::from_pem_slice(&file).map_err(|_| bad())?;
-        let key = PrivateKeyDer::from_pem_slice(&file).map_err(|_| bad())?;
-        let mut config = rustls::ClientConfig::builder_with_provider(torngat_pki::tls::provider())
-            .with_safe_default_protocol_versions()
-            .map_err(|e| e.to_string())?
-            .with_root_certificates(roots)
-            .with_client_auth_cert(vec![cert], key)
-            .map_err(|e| format!("{}: {e}", key_file.display()))?;
-        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let of_customers = connector(&roots, project_key)?;
+        let of_operators = connector(&roots, Some(key_file))?;
         Ok(Self {
-            customers: Side::new(torngat_pki::API_NAME, customers)?,
-            operators: Side::new(torngat_pki::PLATFORM_NAME, operators)?,
-            tls: tokio_rustls::TlsConnector::from(Arc::new(config)),
+            customers: Side::new(torngat_pki::API_NAME, customers, of_customers)?,
+            operators: Side::new(torngat_pki::PLATFORM_NAME, operators, of_operators)?,
             stats,
         })
     }
 
     /// The side that has `path`.
     fn side(&self, path: &str) -> &Side {
-        if path.starts_with("/v1/platform/") {
+        let org = path.strip_prefix("/v1/orgs/").unwrap_or_default();
+        let org = org.split(['/', '?']).next().unwrap_or_default();
+        if path.starts_with("/v1/platform/") || is_on_operators_side(org) {
             &self.operators
         } else {
             &self.customers
@@ -224,7 +247,7 @@ impl Api {
         let tcp = tokio::net::TcpStream::connect(&side.addrs[at]);
         let tcp = tcp.await.map_err(local)?;
         let name = ServerName::try_from(side.name).map_err(local)?;
-        let tls = self.tls.connect(name, tcp).await.map_err(local)?;
+        let tls = side.tls.connect(name, tcp).await.map_err(local)?;
         let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
             .await
             .map_err(local)?;
@@ -424,25 +447,18 @@ impl Api {
         }
     }
 
-    /// Makes the project `project` (`org/project`) and its organization, where there is none:
-    /// nothing is made in a project that does not exist.
+    /// Makes the project `project` (`org/project`) where there is none: nothing is made in a project
+    /// that does not exist.
     pub async fn make_project(&self, project: &str) -> Result<(), ApiError> {
         let (org, p) = split_project(project);
-        for path in [
-            format!("/v1/platform/organizations?organization_id={org}"),
-            format!("/v1/orgs/{org}/projects?project_id={p}"),
-        ] {
-            let body = br#"{"spec": {}}"#.to_vec();
-            match self
-                .call("make_project", Method::POST, &path, Some(body))
-                .await
-            {
-                // There already.
-                Err(e) if e.0 == 409 => {}
-                r => drop(r?),
-            }
+        let path = format!("/v1/orgs/{org}/projects?project_id={p}");
+        let body = br#"{"spec": {}}"#.to_vec();
+        let made = self.call("make_project", Method::POST, &path, Some(body));
+        match made.await {
+            // There already.
+            Err(e) if e.0 == 409 => Ok(()),
+            r => r.map(drop),
         }
-        Ok(())
     }
 
     /// Every instance of `project` (`org/project`): its node and generation, read page by page
@@ -494,6 +510,18 @@ impl Api {
     }
 }
 
+/// Refuses a customer's project without the key of a service account of theirs: an administrator's key
+/// does nothing there.
+pub fn needs_a_key(project: &str, project_key: Option<&Path>) -> Result<(), String> {
+    if project_key.is_some() || is_on_operators_side(split_project(project).0) {
+        return Ok(());
+    }
+    Err(format!(
+        "{project} is a customer's project: give a service account's key with --project-key-file, or \
+         a project of the organization system"
+    ))
+}
+
 /// The organization and the name of a project given as `org/project`.
 fn split_project(project: &str) -> (&str, &str) {
     project.split_once('/').unwrap_or((project, ""))
@@ -541,7 +569,14 @@ mod tests {
         let stats = Arc::new(Stats::default());
         let [customers, operators] = [customers, operators]
             .map(|addrs| addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>());
-        let api = Api::new((&customers, &operators), &ca, &key, stats.clone()).unwrap();
+        let api = Api::new(
+            (&customers, &operators),
+            &ca,
+            &key,
+            Some(&key),
+            stats.clone(),
+        )
+        .unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         (api, stats)
     }
@@ -565,11 +600,22 @@ mod tests {
             )
         };
         assert_eq!(hits(), (1, 1));
+        get(&right, "/v1/orgs/system/projects").await.unwrap();
+        assert_eq!(hits(), (1, 2), "the platform's own organization");
         let (crossed, _) = client_of(&pki, &[operators], &[customers]);
         for path in ["/v1/platform/nodes", "/v1/orgs/a/projects"] {
             assert_eq!(get(&crossed, path).await.unwrap_err().0, 0, "{path}");
         }
-        assert_eq!(hits(), (1, 1), "a request reached the other side");
+        assert_eq!(hits(), (1, 2), "a request reached the other side");
+    }
+
+    /// An administrator's key does nothing in a customer's project.
+    #[test]
+    fn a_customer_s_project_needs_a_key_of_theirs() {
+        needs_a_key("system/load", None).unwrap();
+        needs_a_key("acme/load", Some(Path::new("app.pem"))).unwrap();
+        let refused = needs_a_key("acme/load", None).unwrap_err();
+        assert!(refused.contains("--project-key-file"), "{refused}");
     }
 
     /// #156, Q455 a (option b): a call tries the next address where it cannot connect or is

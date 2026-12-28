@@ -257,7 +257,7 @@ impl Running {
 
 const TOKENS: &str = "/v1/platform/joinTokens";
 const REPLACED: &str = "replaced";
-const VOLUMES: &str = "/v1/orgs/acme/projects/web/volumes";
+const VOLUMES: &str = "/v1/orgs/system/projects/web/volumes";
 
 #[test]
 fn backup_and_restore() {
@@ -289,7 +289,7 @@ fn backup_and_restore() {
         "/v1/platform/organizations?organization_id=acme",
         r#"{"spec": {}}"#,
     );
-    r.post("/v1/orgs/acme/projects?project_id=web", r#"{"spec": {}}"#);
+    r.post("/v1/orgs/system/projects?project_id=web", r#"{"spec": {}}"#);
     r.post(
         &format!("{VOLUMES}?volume_id=v1"),
         r#"{"spec": {"volume_type": "fast", "size_gib": 1}}"#,
@@ -501,8 +501,7 @@ fn backup_and_restore() {
 /// is the platform's own organization, which `init` made (#553).
 #[test]
 fn a_backup_carries_the_tenancy_keyspace() {
-    const ORG: &str = "/v1/orgs/acme";
-    const WEB: &str = "/v1/orgs/acme/projects/web";
+    const WEB: &str = "/v1/orgs/system/projects/web";
     const SYSTEM: &str = "/v1/orgs/system";
     // As the operator reads it, and as its create answers: with its cell.
     const WHOLE: &str = "/v1/platform/organizations/acme";
@@ -520,9 +519,9 @@ fn a_backup_carries_the_tenancy_keyspace() {
     let r = run(&a);
     let asked = r#"{"spec": {"display_name": "Acme"}}"#;
     r.post(&new, asked);
-    r.post("/v1/orgs/acme/projects?project_id=web", r#"{"spec": {}}"#);
-    let before = [ORG, WEB, WHOLE, SYSTEM].map(|p| parsed(&r.get(p)));
-    assert_eq!(before[3]["status"]["phase"], "active");
+    r.post("/v1/orgs/system/projects?project_id=web", r#"{"spec": {}}"#);
+    let before = [WEB, WHOLE, SYSTEM].map(|p| parsed(&r.get(p)));
+    assert_eq!(before[2]["status"]["phase"], "active");
     let file = dir.path().join("backup");
     std::fs::write(&file, r.backup()).unwrap();
     drop(r);
@@ -531,12 +530,12 @@ fn a_backup_carries_the_tenancy_keyspace() {
     let confirmed = format!("{first}\nyes\n");
     ok(torngatd_with(&restore_args(&file), &b, &confirmed));
     let r = run(&b);
-    assert_eq!([ORG, WEB, WHOLE, SYSTEM].map(|p| parsed(&r.get(p))), before);
+    assert_eq!([WEB, WHOLE, SYSTEM].map(|p| parsed(&r.get(p))), before);
     let create = |path: &str| r.send(Some(&r.key), "POST", path, asked);
     assert_eq!(create(TAKEN).0, 409);
     let (status, again) = create(&new);
     assert_eq!(status, 200);
-    assert_eq!(parsed(std::str::from_utf8(&again).unwrap()), before[2]);
+    assert_eq!(parsed(std::str::from_utf8(&again).unwrap()), before[1]);
 }
 
 /// The platform's own organization (#553): `init` itself makes it, before any program serves; and a
@@ -572,14 +571,12 @@ fn init_and_a_start_without_it_make_the_platform_organization() {
 /// its key, live, so the project's delete is sent again after such a restore.
 #[test]
 fn a_backup_from_before_a_project_s_end_brings_its_key_back() {
-    const WEB: &str = "/v1/orgs/acme/projects/web";
-    const PROJECTS: &str = "/v1/orgs/acme/projects?project_id=web";
+    const WEB: &str = "/v1/orgs/system/projects/web";
+    const PROJECTS: &str = "/v1/orgs/system/projects?project_id=web";
     let dir = tempfile::tempdir().unwrap();
     let a = dir.path().join("a");
     let first = code(&ok(torngatd(&INIT_N1, &a, "")));
     let r = run(&a);
-    let new = "/v1/platform/organizations?organization_id=acme";
-    r.post(new, r#"{"spec": {}}"#);
     r.post(PROJECTS, r#"{"spec": {}}"#);
     let web: serde_json::Value = serde_json::from_str(&r.get(WEB)).unwrap();
     let uid = web["metadata"]["uid"].as_str().unwrap().to_owned();
@@ -587,7 +584,7 @@ fn a_backup_from_before_a_project_s_end_brings_its_key_back() {
     // The key of a project without a disk, as `Volume.Key` left it; nothing reads its bytes here.
     let at = torngat_store::Key::new("keys", ["projects", &uid]).unwrap();
     let live = serde_json::json!({
-        "v": 1, "project": uid, "scope": {"kind": "project", "org": "acme", "project": "web"},
+        "v": 1, "project": uid, "scope": {"kind": "project", "org": "system", "project": "web"},
         "id": "0193b2a4-5c6d-7e8f-9a0b-1c2d3e4f5a6b", "platform_key": "aa", "wrapped": "c0ffee",
     });
     in_store(
