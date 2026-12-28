@@ -731,7 +731,10 @@ impl Place {
             return Ok(s.shown());
         }
         let now = tokio::time::Instant::now();
-        if let Some(failed) = locked(&self.failed).as_ref().filter(|f| now < f.until) {
+        // Past its end there is nothing to wait for.
+        let is_over = s.ends.is_some_and(|ends| ends <= OffsetDateTime::now_utc());
+        let failed = |f: &&Failed| now < f.until && !is_over;
+        if let Some(failed) = locked(&self.failed).as_ref().filter(failed) {
             return Err(local(failed.why.clone()));
         }
         let wait = if lasts { Duration::ZERO } else { LOCK_WAIT };
@@ -950,7 +953,7 @@ impl Place {
         let mut id = None;
         if s.home.is_none() {
             let unspent = locked(&self.unspent).take();
-            id = unspent.filter(|id| issuer::is_ours(s, id));
+            id = unspent.filter(|id| s.can_be_renewed() && issuer::is_ours(s, id));
         }
         let mut kept = id.is_some();
         let made = loop {
@@ -972,8 +975,9 @@ impl Place {
                 Ok(made) => break made,
                 Err(e) => e,
             };
-            // One that was kept may have ended since, or be older than another command's.
-            if matches!(e.status, 400 | 401) && std::mem::take(&mut kept) {
+            // One that was kept may have ended since, or be older than another command's. No token
+            // renews a session that is over.
+            if matches!(e.status, 400 | 401) && !e.settled && std::mem::take(&mut kept) {
                 id = None;
                 continue;
             }
@@ -993,6 +997,9 @@ impl Place {
             } else if e.status != 401 {
                 // Only the API's own text says what helps.
                 ended.advice = None;
+            } else if e.settled && s.refresh.take().is_some() {
+                // Where that fails, the next command finds the same.
+                let _ = self.write(lock, s);
             }
             return Ok(());
         };
@@ -1228,6 +1235,15 @@ impl Place {
         };
         let left = (s.copy_lasts() - OffsetDateTime::now_utc()).whole_seconds();
         if left <= 0 {
+            if let Err(e) = ended
+                && e.status == 0
+            {
+                eprintln!(
+                    "note: the session {} has ended by this machine's clock, and the API was \
+                     not reached to end it: {e}",
+                    self.name
+                );
+            }
             return Ok(());
         }
         ended.map_err(|e| {

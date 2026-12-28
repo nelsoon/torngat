@@ -38,6 +38,8 @@ const READ_THEN_CHANGE: [&str; 3] = ["provider", "enable", "acme/web"];
 const HELD: StatusCode = StatusCode::IM_A_TEAPOT;
 /// The organization has as many sessions as it can: with that reason and no `Retry-After`.
 const FULL: (u16, Option<&str>) = (429, Some("full"));
+/// The session is over, with that reason.
+const OVER: (u16, Option<&str>) = (401, Some("over"));
 const REFRESH: &str = "refresh-secret+1/=";
 
 #[derive(Default)]
@@ -51,7 +53,7 @@ struct State {
     /// The visits, by their token, with that of the session each was made of.
     visits: HashMap<String, String>,
     /// What the API answers to the next sign-ins handed in, before it makes a session of one: a
-    /// status, with a `Retry-After` or, for [`FULL`], a reason; 0 for no answer, 201 for one that is cut, and
+    /// status, with a `Retry-After` or, for [`FULL`] and [`OVER`], a reason; 0 for no answer, 201 for one that is cut, and
     /// 200 for a `201` that cannot be read.
     not_yet: VecDeque<(u16, Option<&'static str>)>,
     /// The API does not end a session: it fails.
@@ -318,11 +320,16 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
         {
             let code = StatusCode::from_u16(status).unwrap_or_default();
             let mut error = json!({"error": {"code": status, "message": "not this one"}});
-            if after == FULL.1 {
-                error["error"]["details"] = json!([{"reason": "ORGANIZATION_SESSIONS_FULL"}]);
+            let reason = match after {
+                Some("full") => Some("ORGANIZATION_SESSIONS_FULL"),
+                Some("over") => Some("SESSION_ENDED"),
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                error["error"]["details"] = json!([{"reason": reason}]);
             }
             let after = after
-                .filter(|_| after != FULL.1)
+                .filter(|_| reason.is_none())
                 .map(|after| [(RETRY_AFTER, after)]);
             return match status {
                 0 => (HELD, "").into_response(),
@@ -987,8 +994,33 @@ async fn a_kept_token_that_has_ended_is_replaced_once() {
     }
 }
 
-/// An API that makes sessions whose answers are lost makes three for a command at most: a person has a
-/// few, and one more ends the oldest.
+/// The session is over, or ends while the command waits: neither the provider nor the API is asked for more,
+/// and the refresh token is gone where it is said to be over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_whose_session_ends_meanwhile_ends() {
+    for by_the_api in [true, false] {
+        let s = Signed::new(-5).await;
+        s.renews();
+        s.state().not_yet = [(201, None), if by_the_api { OVER } else { (201, None) }].into();
+        let ends = async {
+            // The answer to the last one is still to be read, after which nothing is written.
+            until(|| s.state().not_yet.is_empty()).await;
+            if !by_the_api {
+                let mut over = s.kept();
+                over["ends"] = json!(ahead(-1).format(&Rfc3339).unwrap());
+                s.keep(&over);
+            }
+        };
+        let (o, ()) = tokio::join!(s.run(&WAIT), ends);
+        assert_eq!(o.code, 1, "{}", o.stderr);
+        assert!(o.stderr.contains("sign in again"), "{}", o.stderr);
+        assert_eq!(s.kept()["refresh"], Value::Null);
+        assert_eq!((s.sent().len(), s.state().forms.len()), (2, 1));
+    }
+}
+
+/// Each answer that is lost counts. At home the same session is renewed again; of a visit each made another,
+/// and a person has a few: one more ends the oldest.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wait_ends_after_three_sessions_whose_answers_are_lost() {
     let s = Signed::new(-5).await;
@@ -1499,6 +1531,14 @@ async fn logout_removes_the_file_when_the_api_is_not_reached() {
         }
         assert_eq!(o.stderr.contains("your identity provider"), renewed);
     }
+    // One that has ended by a clock that may be wrong.
+    let mut over = s.session(&session_token(0), ahead(-1));
+    over["ends"] = json!(ahead(-1).format(&Rfc3339).unwrap());
+    s.keep(&over);
+    let o = s.run_at(&nowhere().await, &["logout"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stderr.contains("was not reached"), "{}", o.stderr);
+    assert!(!s.path("acme.json").exists());
     assert_eq!(s.sent(), []);
 }
 
@@ -1603,10 +1643,31 @@ async fn a_refused_exchange_is_not_repeated() {
     }
 }
 
+/// The API refuses a new token of the provider, as the session is over: no other token renews it, and the
+/// provider is asked for none again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_the_api_says_is_over_is_not_renewed_again() {
+    for (left, code) in [(30, 0), (-5, 1)] {
+        let s = Signed::new(left).await;
+        s.renews();
+        s.state().not_yet = [OVER].into();
+        let until = s.kept()["until"].clone();
+        for handed_in in [1, 0] {
+            let o = s.run(&["api", "GET", PROJECTS]).await;
+            assert_eq!(o.code, code, "{}", o.stderr);
+            assert_eq!(o.stderr.contains("sign in again"), code == 1);
+            let kept = s.kept();
+            assert_eq!((&kept["refresh"], &kept["until"]), (&Value::Null, &until));
+            let handed = s.sent().iter().filter(|(a, ..)| a == EXCHANGE).count();
+            assert_eq!((handed, s.state().forms.len()), (handed_in, 1));
+        }
+    }
+}
+
 const NO_LEADER: &str =
     "HTTP/1.1 503 Service Unavailable\r\nretry-after: 1\r\ncontent-length: 0\r\n\r\n";
 
-/// The session made for it is nobody's, and ends by itself: the next command asks for another.
+/// The API renewed the session, and until when is not known: the file stays, and the next command renews it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_whose_answer_is_cut_is_not_kept() {
     let s = Signed::new(-5).await;
@@ -1616,9 +1677,12 @@ async fn a_session_whose_answer_is_cut_is_not_kept() {
     let o = s.run(&["whoami"]).await;
     assert_eq!(o.code, 1);
     assert!(o.stderr.contains("try again later"), "{}", o.stderr);
-    assert_eq!(s.kept()["token"], old["token"]);
+    for field in ["token", "until"] {
+        assert_eq!(s.kept()[field], old[field]);
+    }
     let o = s.run(&["whoami"]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_ne!(s.kept()["until"], old["until"]);
 }
 
 /// An API that takes a sign-in and does not answer: tried once in a command, for a few seconds.
@@ -1710,4 +1774,29 @@ async fn a_session_that_cannot_be_written_is_used_by_its_command() {
             assert_eq!(o.code, i32::from(provider), "{}", o.stderr);
         }
     }
+
+    // A visit, of which another is made: the one that the file still holds is not ended, and lets the
+    // next command in.
+    let s = Signed::new(3600).await;
+    assert_eq!(s.run(&["visit", "partner"]).await.code, 0);
+    let mut kept = s.visit_kept();
+    kept["until"] = json!(ahead(50).format(&Rfc3339).unwrap());
+    write_private(&s.path("partner.json"), kept.to_string().as_bytes());
+    std::fs::create_dir(s.path("partner.new")).unwrap();
+    s.sent();
+    for (n, busy) in [(2, false), (1, true)] {
+        if busy {
+            s.state().not_yet = [(503, None)].into();
+        }
+        let o = s.run(&["--session", "partner", "api", "GET", THERE]).await;
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(o.stderr.contains("is not kept"), !busy, "{}", o.stderr);
+        let sent: Vec<_> = s.sent().into_iter().map(|(a, t, _)| (a, t)).collect();
+        let want = [
+            (VISIT.to_owned(), session_token(0)),
+            (format!("GET {THERE}"), visit_token(n)),
+        ];
+        assert_eq!(sent, want);
+    }
+    assert_eq!(s.visit_kept(), kept);
 }
