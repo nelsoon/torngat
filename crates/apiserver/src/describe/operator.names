@@ -334,6 +334,7 @@ ServiceAccountSpecInput
 ServiceAccountSpecPatch
 ServiceAccountStatus
 SessionInfo
+SetWebClientSecret
 SignInProvider
 SignInProviders
 SlotContents

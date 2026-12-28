@@ -9,6 +9,9 @@ use crate::tenancy::race_tests::{Meanwhile, change_state};
 const FIRST: &str = "newSetupCode";
 const RECOVERY: &str = "recoverEmergencyAccount";
 const NAME: &str = "safe, head office";
+const FRESH_ACCOUNT: &str = "iam/orgs/fresh/local/emergency/account";
+const FRESH_CODE: &str = "iam/emergency/orgs/fresh";
+const OVER: &str = "2026-01-01T00:00:00Z";
 
 fn fresh() -> Scope {
     Scope::Organization {

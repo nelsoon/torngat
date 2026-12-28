@@ -540,8 +540,10 @@ torngat project delete acme/web [--uid UID]
   organization's emergency account opens. For a provider that is disabled it asks for the provider's name, or takes it from `--confirm`, and enables it.
 - `org emergency-code` writes a code for the [emergency account](organizations.md#its-emergency-account) of an organization to a new
   file, with mode `0600`, and never to the terminal. This comes first in a new organization. With `--recover` it works in one that
-  is in use too, and every passkey the account has stops at once: it asks for the organization's name, or takes it from `--confirm`, and needs an administrator's key. `org emergency` shows the account, and
-  `org remove-emergency-passkey` takes away one of its passkeys, by name, but not the last.
+  is in use too, and every passkey the account has stops at once: it asks for the organization's name, or takes it from `--confirm`,
+  and needs an administrator's key. `org emergency-status` says whether the account opens, by how many passkeys, and whether a code
+  waits; it is for the platform's operators. `org emergency` shows the account to the organization's own `admin` and `auditor`, with
+  the passkeys' names, and `org remove-emergency-passkey` takes one of them away, by name, but not the last.
 - `--request-id` takes a UUID that you make: the same command sent again with it makes nothing twice, and prints the
   organization the first one made. With another name or other texts, the same id is refused.
 - `update` changes the texts given and keeps the other. An empty text (`--description ""`) clears it.

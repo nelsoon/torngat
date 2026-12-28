@@ -43,6 +43,19 @@ pub(crate) async fn get_emergency_account(
     }))
 }
 
+/// Whether the account opens, and until when a code can be used.
+pub(crate) fn opens(found: &emergency::Found) -> (EmergencyState, Option<time::OffsetDateTime>) {
+    let code = found.code.as_ref();
+    let is_open = (found.account()).is_some_and(|a| a.opened_by(code).is_ok());
+    let state = match &found.account {
+        torngat_accounts::Found::Nothing => EmergencyState::None,
+        _ if is_open => EmergencyState::Open,
+        _ => EmergencyState::Blocked,
+    };
+    let code = code.filter(|c| c.waits(&found.account, now()));
+    (state, code.map(|c| c.expire_time()))
+}
+
 /// Refuses while the emergency account of `org` does not open: an organization has a way in that needs no
 /// identity provider before it records one. The condition that no code was made since. The account's own
 /// record is not in it: each sign-in writes that one.
@@ -55,7 +68,7 @@ pub(crate) async fn comes_first(st: &AppState, org: &Name) -> Result<Condition, 
             "no emergency account yet",
             ", with --recover once the organization is in use",
         ),
-        _ => (
+        EmergencyState::Blocked => (
             "an emergency account that does not open",
             ", with --recover",
         ),

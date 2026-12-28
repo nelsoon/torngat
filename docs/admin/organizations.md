@@ -78,7 +78,7 @@ torngat org recover acme --admin user:next/00u9xy8zw --issuer https://login.exam
 ```
 
 The first is for a provider that the organization has. The second records a new one too, and is refused until the
-[emergency account](#its-emergency-account) opens: `torngat org emergency acme` says `open`. If it does not, make a code with
+[emergency account](#its-emergency-account) opens: `torngat org emergency-status acme` says `open`. If it does not, make a code with
 `torngat org emergency-code acme --recover --out acme-code` and have it used first. **Be sure who asks you for it**: the
 platform cannot tell whether that person speaks for the customer, and whoever you name can do everything there. Each one writes
 a warning with `event=operator_recovery` in the log of the controller that leads.
@@ -141,10 +141,22 @@ torngat org emergency-status acme
   given on it, a project, a service account, or an agreement with [another organization](../user/other-organizations.md), damaged
   ones too. So have it used before you make anything else there. For an organization that is in use and has no emergency account, or
   lost it, an administrator's key makes a code with `--recover` ([below](#when-every-passkey-is-lost)).
-- The second shows whether the account opens (`open`), its passkeys and how often it was used. An `admin` and an `auditor` of the
-  organization can read it too, at `/v1/orgs/acme/emergency`.
-- The code is made with the role `platform.admin` or an administrator's key. The account is not shown to `platform.admin`: only
-  to an administrator's key, and to those of the organization.
+- The second shows whether the account opens, and nothing else of the organization:
+
+  | `state` | It means |
+  |---|---|
+  | `none` | there is no account. With a `code_expire_time`, a code waits to be used until then |
+  | `open` | `passkey_count` passkeys sign in. It has been open since `open_since` at least: that is when the oldest passkey that it still has was made |
+  | `blocked` | none signs in. With a `code_expire_time`, a recovery's code waits until then. Without one, that code is over, or the account cannot be read: recover it, as below |
+
+  `open` means that each passkey worked on the day it was made. It does not know of a key that was lost since, nor that the name
+  in `SIGN_IN` was changed, after which none signs in. **Before you rely on it, ask the organization to sign in with it once.**
+  While an organization is frozen its account still opens, but can change nothing.
+
+- Both take the role `platform.admin` or an administrator's key. The role `platform.viewer` does not see the status: it says which
+  organizations have no way in of their own, and when a code is about.
+- What the passkeys are called, when they were used and how often is the organization's own: an `admin` and an `auditor` of it read that
+  with `torngat org emergency acme`, or at `/v1/orgs/acme/emergency`. Ask them when you need it.
 
 ### A new customer
 
@@ -172,7 +184,7 @@ They do the rest without you, from the code to the first `admin`:
 ### A customer without an identity provider
 
 1. You make the organization and the code (above). They make their passkey, sign in with it once, and add a second one that they keep
-   elsewhere. `torngat org emergency acme` then says `open` and shows both. Do this first.
+   elsewhere. `torngat org emergency-status acme` then says `open`, with a `passkey_count` of 2. Do this first.
 2. Until people can have accounts of the platform's own, what works in that organization is a program, or a person with a program's key. With your
    administrator's key you make a project and a [service account](../user/service-accounts.md), give it a role **on that project**,
    and record the fingerprint of a key that they made on their machine. **Take the fingerprint over a way that you both trust**, such
