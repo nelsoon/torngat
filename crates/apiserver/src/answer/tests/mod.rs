@@ -29,8 +29,8 @@ use torngat_api::view::samples::{self, MARKERS, paths};
 use torngat_api::{Name, Object, Operation};
 use torngat_iam::{
     AccountKeyCount, AccountRecord, BindingRecord, DenyRuleRecord, Format, Formula, FormulaEnv,
-    NamedTag, NamedValue, StoredAgreement, StoredRole, StoredTagKey, StoredTagValue, Tags,
-    encode_tags,
+    NamedTag, NamedValue, StoredAgreement, StoredAllowed, StoredRole, StoredTagKey, StoredTagValue,
+    Tags, encode_tags,
 };
 use torngat_seam::holds::{self, Hold};
 use torngat_store::{Key, Precondition, Prefix, Store};
@@ -46,6 +46,8 @@ use crate::{AppState, Consoles, Listener, testing};
 const PROJECT: &str = "/v1/orgs/{org}/projects/{project}";
 const PROVIDERS: &str = "/v1/orgs/{org}/identityProviders";
 const PROVIDER: &str = "/v1/orgs/{org}/identityProviders/{provider}";
+const ALLOWED_ORGANIZATION: &str =
+    "/v1/orgs/{org}/serviceAccounts/{account}/outsideOrganizations/{other}";
 /// The role binding on the organization, and on the project ([`samples::role_binding`]). Beside it is
 /// one that gives `viewer`.
 const BINDING: &str = "00000000-0000-0000-0000-00000000000a";
@@ -559,6 +561,18 @@ impl Stored {
         );
         let count = AccountKeyCount { v: Format, keys: 1 };
         put_iam("accountkeycount", &[], json_of(&count));
+        let allowed = samples::allowed_outside();
+        let record = StoredAllowed {
+            v: Format,
+            account: account.name.clone(),
+            organization: allowed.name,
+            account_uid: account.uid,
+            reference: allowed.reference.unwrap(),
+            reference_time: time,
+            reference_by: MARKERS[0].to_owned(),
+        };
+        let record = record.encode().unwrap();
+        put_iam("outsideaccounts", &["app", "partner"], record);
         let mut op = Operation::sample();
         op.project_uid = Some(self.project.metadata.uid);
         let id = op.id.to_string();
@@ -1065,6 +1079,28 @@ fn row(route: &Route) -> Option<Row> {
         });
     }
 
+    if route
+        .path
+        .contains("/serviceAccounts/{account}/outsideOrganizations")
+    {
+        // It can be read.
+        let mut all = set(samples::ALLOWED_OUTSIDE_SHOWN);
+        assert!(all.remove("unreadable"));
+        let row = |ok| Row {
+            all: Some(all.clone()),
+            ..Row::new(&[samples::ALLOWED_OUTSIDE_SHOWN], ok)
+        };
+        let seen = json!({"etag": crate::revision::etag(testing::cluster(), 1)});
+        return Some(match route.verb {
+            Verb::Get => row(ask(live(), "", "")),
+            Verb::Put | Verb::Post => row(ask(live(), "", "{}"))
+                .refuses(400, ask(live(), "", "{"))
+                .refuses(409, ask(live(), "", seen)),
+            Verb::Delete => nothing(ask(live(), "", "")).refuses(409, ask(live(), &stale, "")),
+            _ => return None,
+        });
+    }
+
     if route.path.contains("/serviceAccounts") {
         let row = |ok| Row::new(&[samples::SERVICE_ACCOUNT_SHOWN], ok);
         let key = |name: &str, byte: &str| {
@@ -1412,8 +1448,11 @@ async fn no_tenant_route_shows_an_operator_field() {
         }
         let row = row(route).unwrap_or_else(|| panic!("{what}: the walk has no request for it"));
         // Asked with the custom method it is there for.
-        let stop = route.verb == Verb::Post && route.path == PROVIDER;
-        let method = if stop { ":disable" } else { "" };
+        let method = match (route.verb, route.path) {
+            (Verb::Post, PROVIDER) => ":disable",
+            (Verb::Post, ALLOWED_ORGANIZATION) => ":newReference",
+            _ => "",
+        };
         let at = uri(route.path, &names) + method;
         for (status, ask) in &row.refused {
             is_refused(&what, *status, e.send(route, &at, ask, false).await);

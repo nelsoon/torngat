@@ -384,6 +384,15 @@ fn outside_agreement_shown_fields() {
 }
 
 #[test]
+fn allowed_outside_shown_fields() {
+    fn is_shown(_: &impl Shown) {}
+    let allowed = samples::allowed_outside();
+    is_shown(&allowed);
+    let seen = paths(&to_json(&allowed));
+    assert!(seen.iter().eq(samples::ALLOWED_OUTSIDE_SHOWN), "{seen:?}");
+}
+
+#[test]
 fn tag_binding_shown_fields() {
     fn is_shown(_: &impl Shown) {}
     let tag = samples::tag_binding();

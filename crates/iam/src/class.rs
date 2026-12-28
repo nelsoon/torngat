@@ -16,6 +16,7 @@ pub enum Class {
     /// where images may come from, gets into the instances that customers start from platform
     /// images. Who deletes a deny rule lifts it, and who makes one takes away what others hold.
     /// Who removes a passkey of the emergency account can leave it only one that is lost.
+    /// Who allows a service account into another organization lets it out, as an agreement lets people.
     /// Who defines, attaches or removes a tag can lift a rule that reads it. That
     /// nobody gives more than they hold does not catch any of these.
     PredefinedOnly,
@@ -53,6 +54,7 @@ impl Permission {
             | Self::IamServiceAccountsUpdate
             | Self::IamServiceAccountKeysCreate
             | Self::IamEmergencyRemovePasskey
+            | Self::IamServiceAccountsAllowOutside
             | Self::IamOutsideOrganizationsSet
             | Self::IamOutsideOrganizationsDelete
             | Self::PlatformJoinTokensCreate
@@ -261,6 +263,7 @@ iam.serviceAccounts.update: PredefinedOnly
 iam.serviceAccounts.delete: Open
 iam.serviceAccountKeys.create: PredefinedOnly
 iam.serviceAccountKeys.delete: Open
+iam.serviceAccounts.allowOutside: PredefinedOnly
 iam.outsideOrganizations.list: Open
 iam.outsideOrganizations.get: Open
 iam.outsideOrganizations.set: PredefinedOnly

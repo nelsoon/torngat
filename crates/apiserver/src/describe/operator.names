@@ -1,9 +1,12 @@
 AccountOwner
 AccountOwnerInput
+AccountReference
 AdminKeyEntry
 AdminKeyEntryInput
 AdminKeyList
 AgreementState
+AllowedOutside
+AllowedOutsideList
 Arch
 AttrValue
 BeginEmergencyEnrolment
@@ -216,6 +219,7 @@ NewCondition
 NewEmergencyCode
 NewNodesSettings
 NewNodesSettingsInput
+NewReferenceRequest
 NewRoleBindingSpec
 Node
 NodeCertificate

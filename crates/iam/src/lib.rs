@@ -11,6 +11,7 @@
 
 mod account;
 mod agreement;
+mod allowed;
 mod class;
 mod condition;
 mod custom;
@@ -37,6 +38,7 @@ use uuid::Uuid;
 
 pub use account::{AccountKey, AccountKeyCount, AccountKeyRecord, AccountRecord, KeyOwner};
 pub use agreement::{AgreementDamage, MAX_AGREEMENT_RECORD_LEN, StoredAgreement};
+pub use allowed::{MAX_ALLOWED_RECORD_LEN, StoredAllowed};
 pub use class::Class;
 pub use condition::{
     Answer, Condition, ConditionBound, Formula, FormulaEnv, FormulaOf,

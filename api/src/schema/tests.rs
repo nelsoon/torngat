@@ -100,7 +100,8 @@ described! {
         NodeCertificate, Arch, Inventory, NumaNode, DeviceKind, Device, AttrValue, Node,
         HealthState, RoleStatus, RolePlacement, RoleHealth, LastHealth, HealthRemoval, HoldLevel;
     crate::operation: Operation, OperationError, OperationVerb;
-    crate::outside: PutOutsideAgreementRequest, AgreementState, OutsideAgreement;
+    crate::outside: PutOutsideAgreementRequest, AgreementState, OutsideAgreement, AccountReference,
+        AllowOutsideRequest, NewReferenceRequest, AllowedOutside;
     crate::placement: PlacedKind, Placed<compute::InstancePhase>, Placed<storage::VolumePhase>,
         Placed<image::ImagePhase>;
     crate::read: Consistency, ReadParams;
@@ -162,8 +163,9 @@ fn document(contract: Contract) -> (Value, Vec<Described>) {
 }
 
 /// Texts of every form a pattern or a format may ask for.
-const TEXTS: [&str; 9] = [
+const TEXTS: [&str; 10] = [
     "a",
+    "00112233445566778899aabbccddeeff",
     "platform.a",
     "10.0.0.0/24",
     "2026-12-23T01:02:03Z",

@@ -311,26 +311,29 @@ pub struct Store {
     /// [`Store::pause_after_next_put`]: the key whose next write waits once written.
     #[cfg(feature = "test-util")]
     put_pause: PauseSlot,
+    /// [`Store::pause_after_next_list`]: the prefix whose next `list` waits once it has read.
+    #[cfg(feature = "test-util")]
+    list_pause: PauseSlot<Prefix>,
 }
 
 /// A call to hold ([`Store::pause_next_get`], [`Store::pause_after_next_put`]).
 #[cfg(feature = "test-util")]
 #[derive(Debug)]
-struct Pause {
-    key: Key,
+struct Pause<K> {
+    key: K,
     reached: tokio::sync::oneshot::Sender<()>,
     release: tokio::sync::oneshot::Receiver<()>,
 }
 
 #[cfg(feature = "test-util")]
-type PauseSlot = Arc<std::sync::Mutex<Option<Pause>>>;
+type PauseSlot<K = Key> = Arc<std::sync::Mutex<Option<Pause<K>>>>;
 
 #[cfg(feature = "test-util")]
-impl Pause {
+impl<K: PartialEq> Pause<K> {
     /// Puts a pause of `key` in `slot`; returns its two channels.
     fn arm(
-        slot: &PauseSlot,
-        key: Key,
+        slot: &PauseSlot<K>,
+        key: K,
     ) -> (
         tokio::sync::oneshot::Receiver<()>,
         tokio::sync::oneshot::Sender<()>,
@@ -349,7 +352,7 @@ impl Pause {
     }
 
     /// Waits as the pause in `slot` asks, if `key` is the one to hold.
-    async fn hold(slot: &PauseSlot, key: &Key) {
+    async fn hold(slot: &PauseSlot<K>, key: &K) {
         let pause = slot
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -539,6 +542,8 @@ impl Store {
             got_pause: Arc::default(),
             #[cfg(feature = "test-util")]
             put_pause: Arc::default(),
+            #[cfg(feature = "test-util")]
+            list_pause: Arc::default(),
         })
     }
 
@@ -583,6 +588,18 @@ impl Store {
         tokio::sync::oneshot::Sender<()>,
     ) {
         Pause::arm(&self.put_pause, key)
+    }
+
+    /// As [`Store::pause_after_next_get`], for the next [`Store::list`] of `prefix`.
+    #[cfg(feature = "test-util")]
+    pub fn pause_after_next_list(
+        &self,
+        prefix: Prefix,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        Pause::arm(&self.list_pause, prefix)
     }
 
     /// Makes [`Store::confirm_leader`] answer `NotLeader` on this store and its clones (or not),
@@ -1280,7 +1297,10 @@ impl Store {
         start_after: Option<&Key>,
         limit: usize,
     ) -> Result<Vec<(Key, Versioned)>, StoreError> {
-        self.linearize().await?.list(prefix, start_after, limit)
+        let rows = self.linearize().await?.list(prefix, start_after, limit);
+        #[cfg(feature = "test-util")]
+        Pause::hold(&self.list_pause, prefix).await;
+        rows
     }
 
     /// [`Store::list`], which also ends before the row whose key and value would bring its rows' over

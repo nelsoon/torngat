@@ -9,7 +9,7 @@
 //! Every write is one transaction on the organization's state key as it was read before all else,
 //! active, and puts it again. So the writes of an organization's accounts come one after the other,
 //! and what one was decided from (how many there are, whose a fingerprint is) still holds when it is
-//! made.
+//! made. What other organizations an account may act in is written so too ([`crate::allowed`]).
 //!
 //! The gate takes a recorded key ([`crate::auth`]) only on [`crate::customers_router`], the customers'
 //! listener on the network.
@@ -36,6 +36,7 @@ use torngat_pki::admin::AdminFingerprint;
 use torngat_store::{Condition, Key, Operation, Prefix, StoreError, Versioned};
 use uuid::Uuid;
 
+use crate::allowed::end_most;
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
@@ -116,6 +117,22 @@ pub(crate) fn unreadable_account(of: &AccountRef) -> ApiError {
     ))
 }
 
+/// The uid of the account `account` of `org`, which a path names, as it is stored now: `NOT_FOUND` when
+/// there is none, `None` when its record cannot be read.
+pub(crate) async fn uid_there(
+    st: &AppState,
+    org: &Name,
+    account: &Name,
+) -> Result<Option<Uuid>, ApiError> {
+    let a = AccountName {
+        org: org.clone(),
+        name: account.clone(),
+    };
+    let found = st.seam.get(&account_key(org, account)?).await?;
+    let v = found.ok_or_else(|| ApiError::NotFound(a.path()))?;
+    Ok(a.decode(&v).map(|read| read.uid))
+}
+
 /// The uid of the account `asked`, which a request of the organization `org` names, and the condition
 /// that its record is still the same. Only the organization's own are recorded yet (#558). One that is
 /// disabled can be named.
@@ -160,7 +177,7 @@ impl From<KeyLifetimeError> for ApiError {
 }
 
 /// `found`, what `key` held: the condition that it still does.
-fn as_read(key: Key, found: Option<&Versioned>) -> Condition {
+pub(crate) fn as_read(key: Key, found: Option<&Versioned>) -> Condition {
     match found.map(|v| v.revision) {
         Some(revision) => Condition::Revision { key, revision },
         None => Condition::Absent { key },
@@ -227,6 +244,9 @@ async fn write_in(
         let (state, at) = still_there(st, authorized.node()?).await?;
         let organization = resolved(of, Some(state))?;
         let found = st.seam.get(&key).await?;
+        let is = as_read(key.clone(), found.as_ref());
+        // What it is allowed in other organizations, which ends with it.
+        let mut ended = Vec::new();
         let decided = match (&change, &found) {
             (Change::Create(asked), None) => create(st, a, by, organization, &asked.spec).await?,
             (Change::Create(_), Some(_)) => return Err(ApiError::AlreadyExists(a.path())),
@@ -239,12 +259,17 @@ async fn write_in(
                 };
                 check_etag(st.cluster, sent, v)?;
                 let old = a.decode(v);
-                let is = old.as_ref().map(|old| old.uid).ok_or(v.revision);
-                if *first.get_or_insert(is) != is {
+                let which = old.as_ref().map(|old| old.uid).ok_or(v.revision);
+                if *first.get_or_insert(which) != which {
                     return Err(ApiError::Aborted(format!("{} changed: retry", a.path())));
                 }
                 if matches!(change, Change::Delete(_)) {
-                    none_names_account(st, &a.org, &a.name, is.ok(), &a.path()).await?;
+                    none_names_account(st, &a.org, &a.name, which.ok(), &a.path()).await?;
+                    let (which, read) = ((&a.org, &a.name), (state, at));
+                    match end_most(st, authorized, which, read, &is).await? {
+                        Some(last) => ended = last,
+                        None => continue,
+                    }
                 }
                 match (change, old) {
                     (Change::Delete(_), None) => delete_unread(st, a).await?,
@@ -268,7 +293,8 @@ async fn write_in(
             mut conditions,
             mut writes,
         } = decided;
-        conditions.push(as_read(key.clone(), found.as_ref()));
+        conditions.push(is);
+        writes.extend(ended);
         writes.push(match &account {
             None => Operation::Delete { key: key.clone() },
             Some(account) => put(key.clone(), account)?,

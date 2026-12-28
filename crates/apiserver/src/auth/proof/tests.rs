@@ -281,6 +281,7 @@ fn a_second_write_follows_its_first_commit() {
                 "self.operate(ask)",
                 "VOLUMES.create_in(",
                 "write_at(by, of, Some(at)",
+                "end_some(&proved, &on.of, read",
             ];
             let first = writes.iter().filter_map(|w| body.rfind(w)).max();
             assert!(first.is_some(), "{file} {name}: nothing was written before");
@@ -291,6 +292,7 @@ fn a_second_write_follows_its_first_commit() {
     assert_eq!(
         found,
         [
+            "allowed.rs end_most",
             "auth/proof.rs operate_in_turn",
             "platform/nodes.rs remove_node",
             "platform/nodes.rs update_node",
@@ -373,7 +375,7 @@ fn every_create_and_resize_is_checked() {
         "platform/nodes.rs update_node: update_object",
         "tenancy.rs update: update_object",
     ];
-    const DIRECT: [&str; 72] = [
+    const DIRECT: [&str; 74] = [
         // What the ways above write with.
         "auth/proof.rs transact: .transact",
         "auth/proof.rs write_one: .transact",
@@ -438,6 +440,9 @@ fn every_create_and_resize_is_checked() {
         // made, and none of the organization's limits is on them.
         "service_accounts.rs write: write_in",
         "service_accounts.rs write_in: write_at",
+        // What other organizations they may act in, bounded in the same way.
+        "allowed.rs change: write_on",
+        "allowed.rs end_some: write_on",
         // The platform's own organization, which no request makes: an organization is under no limit.
         "tenancy/platform.rs ensure_platform_organization: .transact",
         // The operator's freezes: a record of its own, which makes nothing in a project.

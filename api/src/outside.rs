@@ -122,6 +122,109 @@ pub struct OutsideAgreement {
     pub unreadable: bool,
 }
 
+/// Most organizations that the service accounts of one organization may be allowed into, all of its
+/// accounts together: one that two of them are is counted twice.
+pub const MAX_ACCOUNTS_LET_OUT: usize = 1024;
+
+/// What says for which organization a service account acts, beside the account's name: the platform makes
+/// it, another one for each organization, and it is no secret.
+///
+/// A program that acts for many customers holds one key for all of them. A customer that names another
+/// one's service account to it has another reference than that one, and so does not get in there.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(transparent)]
+pub struct AccountReference(String);
+
+impl AccountReference {
+    /// How many digits it has: 16 random bytes.
+    pub const LEN: usize = 32;
+
+    pub fn new(s: impl Into<String>) -> Result<Self, NoReference> {
+        let s = s.into();
+        let digits = s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        if s.len() != Self::LEN || !digits {
+            return Err(NoReference);
+        }
+        Ok(Self(s))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl<'de> Deserialize<'de> for AccountReference {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Self::new(String::deserialize(d)?).map_err(serde::de::Error::custom)
+    }
+}
+
+/// A text is no reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[error("a reference is {} digits, 0-9 and a-f", AccountReference::LEN)]
+pub struct NoReference;
+
+/// The body of the `PUT` that allows a service account into another organization: `{}`. The platform makes
+/// the reference. When the account is allowed there already nothing changes, and the reference stays.
+///
+/// What is allowed for a name that no organization has yet waits for the one that gets it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct AllowOutsideRequest {
+    /// Of what is there now, as it was read: refused if it has changed since. Absent: whatever is
+    /// there, if anything is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<Etag>,
+}
+
+impl AllowOutsideRequest {
+    /// Checks that a service account of `org` can be allowed into `other`. Whether there is such an
+    /// organization is not told.
+    pub fn validate_between(org: &Name, other: &Name) -> Result<(), OutsideError> {
+        two_customers(org, other)
+    }
+}
+
+/// The body of the `POST` that makes a new reference: the one before is over. The other organization
+/// needs the new one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct NewReferenceRequest {
+    /// Of what is there now, as it was read: refused if it has changed since.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etag: Option<Etag>,
+}
+
+/// Another organization that a service account may act in: that is what its own organization says of it.
+///
+/// By itself it gives nothing, and no request can use it yet. The other organization is to trust the
+/// account too, with this reference, and both have to agree (`outsideOrganizations`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct AllowedOutside {
+    /// The other organization's name.
+    pub name: Name,
+    /// For that organization's administrator, who gives it when they trust the account. Absent when
+    /// what is stored cannot be read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference: Option<AccountReference>,
+    pub etag: Etag,
+    /// When the reference was made.
+    #[cfg_attr(feature = "schema", schemars(with = "Option<crate::schema::Time>"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "time::serde::rfc3339::option"
+    )]
+    pub reference_time: Option<OffsetDateTime>,
+    /// What is stored cannot be read: it allows nothing until the account is allowed there again, or it
+    /// is deleted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unreadable: bool,
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -164,6 +267,45 @@ mod tests {
             json!({"lets_in": true, "lets_out": false, "organization": "partner"}),
         ] {
             assert!(read(bad.clone()).is_err(), "{bad}");
+        }
+    }
+
+    /// Other texts are none: the server makes each, so one of another form was typed wrong.
+    #[test]
+    fn a_reference_is_read_only_as_one() {
+        let one = "0123456789abcdef".repeat(2);
+        let read = AccountReference::new(one.clone()).unwrap();
+        assert_eq!(read.as_str(), one);
+        assert_eq!(json!(read), json!(one));
+        let again: AccountReference = serde_json::from_value(json!(one)).unwrap();
+        assert_eq!(again, read);
+        for bad in [
+            String::new(),
+            one[1..].to_owned(),
+            format!("{one}0"),
+            one.to_uppercase(),
+            one.replace('0', "g"),
+            one.replace('0', " "),
+            "é".repeat(16),
+        ] {
+            assert_eq!(AccountReference::new(bad.clone()), Err(NoReference));
+            assert!(serde_json::from_value::<AccountReference>(json!(bad)).is_err());
+        }
+    }
+
+    /// Nothing but the etag is a client's to say: a reference least of all.
+    #[test]
+    fn who_allows_an_account_chooses_no_reference() {
+        let one = "0123456789abcdef".repeat(2);
+        let asked = |body: Value| serde_json::from_value::<AllowOutsideRequest>(body).is_ok();
+        let anew = |body: Value| serde_json::from_value::<NewReferenceRequest>(body).is_ok();
+        for (body, good) in [
+            (json!({}), true),
+            (json!({"etag": "x"}), true),
+            (json!({"reference": one}), false),
+            (json!({"name": "partner"}), false),
+        ] {
+            assert_eq!((asked(body.clone()), anew(body)), (good, good));
         }
     }
 
