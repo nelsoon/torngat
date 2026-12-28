@@ -30,16 +30,14 @@
 
 use axum::extract::Extension;
 use torngat_api::session::{ActAs, CreateVisitRequest};
-use torngat_api::tenancy::{Organization, State as Life};
+use torngat_api::tenancy::State as Life;
 use torngat_iam::{
     Account, AccountRecord, ActingFor, NewSessionError, ServiceVisit, StoredSession,
 };
 use torngat_pki::{Holder, VisitToken};
 use torngat_store::Key;
 
-use super::exchange::{
-    At, Found, InPlaceOf, MADE_WITHIN, NewSession, Stored, TRIES, Taken, organization, told_once,
-};
+use super::exchange::{At, MADE_WITHIN, NewSession, Stored, TRIES, Taken, organization, told_once};
 use super::proof::Again;
 use super::session::{Open, acting, is_web};
 use super::*;
@@ -330,21 +328,23 @@ impl Visit {
         };
 
         let now = now();
-        let (made, ended, takes) = match &making {
+        let (made, ended) = match &making {
             Making::Person {
                 open,
                 says_how_long,
             } => {
+                let web = says_how_long.is_some();
                 let lasts = says_how_long.as_ref();
-                let lasts = lasts.map(|key| web_session(&found, key, to)).transpose()?;
-                let made = open.stored.visit(&open.id, there.uid, lasts, now);
-                let takes = InPlaceOf::of_person(lasts.is_some());
-                (made, ApiError::SessionEnded, takes)
+                let lasts = lasts.map(|key| found.session_length(key, (to, there.uid), web));
+                let made = open
+                    .stored
+                    .visit(&open.id, there.uid, lasts.transpose()?, now);
+                (made, ApiError::SessionEnded)
             }
             Making::Service { visit, ends, .. } => {
                 let client = name("client", SERVICE_CLIENT)?;
                 let made = StoredSession::make_service(visit, *ends, client, now);
-                (made, ApiError::KeyExpired, InPlaceOf::Nothing)
+                (made, ApiError::KeyExpired)
             }
         };
         let (token, visit) = made.map_err(|e| match e {
@@ -352,9 +352,8 @@ impl Visit {
             NewSessionError::NoVisitor => self.refused(to),
             e => ApiError::Internal(e.to_string()),
         })?;
-        let room = stored
-            .room(&found, count, own, (&token, takes), now)
-            .await?;
+        let new = (&token, &visit);
+        let room = stored.room(&found, count, own, new, now).await?;
         let Some(room) = room else { return Ok(None) };
         let full = room.is_past(MAX_VISITS);
         let made = stored.add(&found, room, full, new, now).await?;

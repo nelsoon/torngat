@@ -22,6 +22,10 @@ pub const ORGANIZATION_SESSIONS_FULL: &str = "ORGANIZATION_SESSIONS_FULL";
 /// The reason in a `429` to the web interface: the person has as many sessions as they can, none of
 /// them of a browser. A sign-in in a browser ends no other kind of session.
 pub const PERSON_SESSIONS_FULL: &str = "PERSON_SESSIONS_FULL";
+/// The reason in a `503` to a sign-in with a provider's code: there is no session, and the code may be
+/// used up. A new sign-in, with another code, may do; if not, an administrator of the organization looks
+/// at the provider.
+pub const SIGN_IN_NOT_FINISHED: &str = "SIGN_IN_NOT_FINISHED";
 /// The reason in a `429` to a service account: it has as many sessions as it can as that account of the
 /// other organization. None of them is ended for a new one: one session is for many requests.
 pub const SERVICE_SESSIONS_FULL: &str = "SERVICE_SESSIONS_FULL";
@@ -139,9 +143,10 @@ impl CreateVisitRequest {
     }
 }
 
-/// A session as the API shows it. It never lasts longer than the token it was made from; one of the
-/// web interface lasts as long as its organization says (`web_session_seconds`), and at most a day from
-/// that token's issue. A person's visit never lasts longer than the session that it was made with; a
+/// A session as the API shows it. One of the web interface lasts as long as its organization says
+/// (`web_session_seconds`). Any other is taken until the provider's token ends, and can be renewed for as
+/// long as the organization says (`cli_session_seconds`). Both count from the sign-in, as the provider's
+/// token dates it. A person's visit never lasts longer than the session that it was made with did then; a
 /// service account's lasts an hour, and never longer than the key that it was made with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

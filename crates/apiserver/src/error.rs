@@ -17,6 +17,7 @@ use torngat_api::iam::{
 };
 use torngat_api::session::{
     ORGANIZATION_SESSIONS_FULL, PERSON_SESSIONS_FULL, SERVICE_SESSIONS_FULL, SESSION_ENDED,
+    SIGN_IN_NOT_FINISHED,
 };
 use torngat_api::{Name, Scope};
 use torngat_seam::OpError;
@@ -1244,7 +1245,7 @@ mod tests {
                 "NotCleared",
             ]
         );
-        assert_eq!(ApiError::kinds().len(), 61);
+        assert_eq!(ApiError::kinds().len(), 63);
     }
 
     /// What an open console waits for: a store that does not answer, in each form that a check of a

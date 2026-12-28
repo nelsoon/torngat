@@ -586,6 +586,11 @@ fn is_visit(route: &routes::Route) -> bool {
     route.access == Access::Session && route.verb == routes::Verb::Post
 }
 
+/// Whether `route` ends the caller's own session, and does nothing else.
+fn is_sign_out(route: &routes::Route) -> bool {
+    route.access == Access::Session && route.verb == routes::Verb::Delete
+}
+
 /// Whether a guest, or a service account that acts as one here, may call `route`, which asks no
 /// permission, as whoever belongs there may: about their own session, and who they are. Everything else
 /// that is for whoever belongs there is not for them.

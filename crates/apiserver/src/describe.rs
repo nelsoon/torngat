@@ -631,7 +631,8 @@ fn operation(table: &Table, call: &Call, writer: &mut Writer) -> Result<Value, S
 /// What a caller proves who they are with: one of these.
 fn security(call: &Call) -> Value {
     match (call.access, call.access.credential()) {
-        (Access::Exchange, _) => json!([{"providerToken": []}]),
+        // With a code, of nobody known yet ([`crate::auth::exchange::code`]).
+        (Access::Exchange, _) => json!([{"providerToken": []}, {}]),
         // The visit: a service account asks with its key.
         (Access::Session, _) if call.verb == Verb::Post => {
             json!([{"adminKey": []}, {"session": []}])

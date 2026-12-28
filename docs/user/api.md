@@ -49,10 +49,11 @@ A request says who makes it in one of two ways:
 - **A service account's key**, for programs. The client proves it in the TLS handshake. The private key is never sent.
   See [Service accounts](service-accounts.md).
 - **A person's session**, in the header `Authorization: Bearer {session}`, on a connection without a client
-  certificate. With a certificate, the header is not read. Keep a session as secret as a password. See
+  certificate. With a certificate, the header is not read, unless it holds a service account's
+  [session in another organization](service-accounts.md#use-it-in-your-program), which is sent with its key. Keep a session as secret as a password. See
   [Signing in](sign-in.md).
 
-A key or a session works in its own organization. `GET /v1/orgs/{org}/whoami` says who your request is made as.
+A key or a session works in its own organization. A service account can get a session in another one with its key. `GET /v1/orgs/{org}/whoami` says who your request is made as.
 
 `401 UNAUTHENTICATED` means that nothing was done. The server then closes the connection. You also get it for a path or
 a method that does not exist, and for calls such as `GET /v1/version` that only an administrator's key may make. So
@@ -236,7 +237,8 @@ The reason `FROZEN` with a `403` means that the platform's operator
 - **With a `Retry-After` header** (`429` or `503`): nothing was done. Wait that many seconds and send the same request.
   Back off more if it comes back, and stop after a while.
 - **`429` without it**: after too many refused requests from your address, wait a minute. With the reason
-  `ORGANIZATION_SESSIONS_FULL` or `PERSON_SESSIONS_FULL`, end a session first.
+  `ORGANIZATION_SESSIONS_FULL` or `PERSON_SESSIONS_FULL`, end a session first; with `SERVICE_SESSIONS_FULL`, use a
+  session that your program has.
 - **`503` without it, `500`, or no answer at all**: a create, change or delete **may have been made**. Read the object
   first, then repeat only what is missing. A `409 ALREADY_EXISTS` on a repeated create, or `404` on a repeated delete,
   can mean that the first one was done.

@@ -10587,7 +10587,7 @@
         "type": "object"
       },
       "SessionInfo": {
-        "description": "A session as the API shows it. It never lasts longer than the token it was made from; one of the web interface lasts as long as its organization says (`web_session_seconds`), and at most a day from that token's issue. A person's visit never lasts longer than the session that it was made with; a service account's lasts an hour, and never longer than the key that it was made with.",
+        "description": "A session as the API shows it. One of the web interface lasts as long as its organization says (`web_session_seconds`). Any other is taken until the provider's token ends, and can be renewed for as long as the organization says (`cli_session_seconds`). Both count from the sign-in, as the provider's token dates it. A person's visit never lasts longer than the session that it was made with did then; a service account's lasts an hour, and never longer than the key that it was made with.",
         "properties": {
           "client": {
             "$ref": "#/components/schemas/Name"

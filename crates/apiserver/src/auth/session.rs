@@ -83,6 +83,8 @@ pub(super) struct Sent {
     cookie: bool,
     /// The key that the connection proved, beside a visit alone.
     key: Option<Proved>,
+    /// Whether it is sent to be ended ([`end_current`]), and for nothing else.
+    signs_out: bool,
     org: Name,
     by: SignIn,
 }
@@ -174,6 +176,7 @@ impl Sent {
             token,
             cookie,
             key: None,
+            signs_out,
             org,
             by,
         }
@@ -182,9 +185,11 @@ impl Sent {
     /// The visit `token`, on a connection that proved `key`.
     pub(super) fn by_key(token: SentToken, key: Proved, org: Name, by: SignIn) -> Self {
         let key = Some(key);
+        // One of a service is not renewed: ended, it is over.
+        let signs_out = false;
         Self {
             key,
-            ..Self::new(Some(token), false, org, by)
+            ..Self::new(Some(token), false, signs_out, org, by)
         }
     }
 
@@ -207,7 +212,8 @@ impl Sent {
     /// Whose session it is, as the store has it now. `401` without a reason unless its secret held;
     /// `503` while that cannot be told. A session of the web interface is one in its cookie alone, and
     /// only such a one is: a text copied out of a browser is no bearer. A service account's is one beside
-    /// its own key alone, and a person's beside none: to any other key nothing more is told of it.
+    /// its own key alone, and a person's beside none: to any other key nothing more is told of it. One that
+    /// lets nobody in until it is renewed can still be ended.
     pub(super) async fn check(&self, state: &AppState) -> Result<Caller, NotIn> {
         let sent = self.token.as_deref().ok_or(ApiError::Unauthenticated)?;
         let token = sent.session();
@@ -265,7 +271,11 @@ impl Sent {
         };
         // One made in the future was not made here: with a time of its own it would last as long as it says.
         let at = now();
-        if stored.ended(at) || stored.create_time() > at.saturating_add(torngat_oidc::LEEWAY) {
+        let ended = match self.signs_out {
+            true => stored.is_over(at),
+            false => stored.ended(at),
+        };
+        if ended || stored.create_time() > at.saturating_add(torngat_oidc::LEEWAY) {
             return Err(ApiError::SessionEnded.into());
         }
         let is_visit = matches!(sent, SentToken::Visit(_));
@@ -277,6 +287,7 @@ impl Sent {
                     issued: stored.token_iat(),
                     generation: stored.provider_generation(),
                     by: SignedInBy::asked(self.cookie),
+                    of_secret: None,
                 };
                 (Principal::User(person), Some(vouched))
             }
