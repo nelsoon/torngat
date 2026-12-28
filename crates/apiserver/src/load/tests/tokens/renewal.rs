@@ -20,7 +20,7 @@ fn renewal(token: &str, session: &str) -> Request<Body> {
     request("POST", SESSIONS, token, asked)
 }
 
-fn time_of(seconds: i64) -> Value {
+pub(super) fn time_of(seconds: i64) -> Value {
     let at = time::OffsetDateTime::from_unix_timestamp(seconds).unwrap();
     json!(at.format(&Rfc3339).unwrap())
 }
@@ -414,46 +414,58 @@ async fn a_renewal_brings_nothing_old_back() {
     s.end().await;
 }
 
-/// Two renewals of one session at once, with a token each, and the newer one is written first: its end and
-/// groups stay. The older one is refused, while the session goes on.
+/// Two renewals of one session at once, with a token each: whichever is written first, the end and groups of
+/// the newer one stay. The older one is refused where it comes second, while the session goes on; where it
+/// comes first, the newer one is written over it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn of_two_renewals_at_once_the_newer_token_stays() {
-    let mut s = SignedIn::new().await;
-    let at = now().unix_timestamp();
-    let ann = s.exchanged(&s.token_with(json!({"iat": at - 60}))).await;
-    let held = s.held_after_reading();
-    let of = |ago, group| {
-        let claims = json!({"iat": at - ago, "exp": at + 900 - ago, "groups": [group]});
-        s.refreshed("ann", claims)
-    };
-    let (older, newer) = (of(30, "before"), of(0, "after"));
-    // Both have read the session before either writes; the first that waits goes on first.
-    let by_newer = async {
-        let answer = s.renews(&newer, &ann).await;
-        held.go.add_permits(20);
-        answer
-    };
-    let by_older = async {
-        held.until_entered(1).await;
-        s.renews(&older, &ann).await
-    };
-    let both_read = async {
-        held.until_entered(2).await;
-        held.go.add_permits(1);
-    };
-    let (by_newer, by_older, ()) = tokio::join!(by_newer, by_older, both_read);
-    assert_eq!(by_newer.0, 201, "{}", by_newer.2);
-    let (status, _, v) = by_older;
-    assert_eq!(
-        (status.as_u16(), &v["error"]["status"]),
-        (400, &json!("FAILED_PRECONDITION")),
-        "{v}"
-    );
-    let (_, _, shown) = s.get(CURRENT, &ann).await;
-    assert_eq!(shown["expire_time"], time_of(at + 900));
-    let (status, _, who) = s.get(WHOAMI, &ann).await;
-    assert_eq!((status.as_u16(), &who["groups"]), (200, &json!(["after"])));
-    s.end().await;
+    for newer_first in [true, false] {
+        let mut s = SignedIn::new().await;
+        let at = now().unix_timestamp();
+        let ann = s.exchanged(&s.token_with(json!({"iat": at - 60}))).await;
+        let held = s.held_after_reading();
+        let of = |ago, group| {
+            let claims = json!({"iat": at - ago, "exp": at + 900 - ago, "groups": [group]});
+            s.refreshed("ann", claims)
+        };
+        let (older, newer) = (of(30, "before"), of(0, "after"));
+        let (first, second) = if newer_first {
+            (&newer, &older)
+        } else {
+            (&older, &newer)
+        };
+        // Both have read the session before either writes; the first that waits goes on first.
+        let by_first = async {
+            let answer = s.renews(first, &ann).await;
+            held.go.add_permits(20);
+            answer
+        };
+        let by_second = async {
+            held.until_entered(1).await;
+            s.renews(second, &ann).await
+        };
+        let both_read = async {
+            held.until_entered(2).await;
+            held.go.add_permits(1);
+        };
+        let (by_first, by_second, ()) = tokio::join!(by_first, by_second, both_read);
+        assert_eq!(by_first.0, 201, "{}", by_first.2);
+        let (status, _, v) = by_second;
+        if newer_first {
+            assert_eq!(
+                (status.as_u16(), &v["error"]["status"]),
+                (400, &json!("FAILED_PRECONDITION")),
+                "{v}"
+            );
+        } else {
+            assert_eq!(status, 201, "{v}");
+        }
+        let (_, _, shown) = s.get(CURRENT, &ann).await;
+        assert_eq!(shown["expire_time"], time_of(at + 900));
+        let (status, _, who) = s.get(WHOAMI, &ann).await;
+        assert_eq!((status.as_u16(), &who["groups"]), (200, &json!(["after"])));
+        s.end().await;
+    }
 }
 
 /// `a_stop_during_an_exchange_wins`, of a renewal: also the organization's end by its state alone, another

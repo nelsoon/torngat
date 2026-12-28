@@ -9,6 +9,7 @@ use torngat_pki::SessionToken;
 use super::super::grants::WEB;
 use super::account::by;
 use super::exchange::{Applied, COUNT_KEY, Sees};
+use super::renewal::time_of;
 use super::session::{key_of, nothing};
 use super::*;
 use crate::SignIns;
@@ -504,10 +505,10 @@ async fn a_web_session_ends_after_its_organization_s_length() {
     let (_, _, v) = s.send(web_exchange(&token, Some(SIGN_IN))).await;
     let left = seconds_left(&v);
     assert!((83_390..=83_400).contains(&left), "{left}");
-    assert_eq!(s.web_lasts(json!(3010)).await.0, 200);
+    // A minute more than the token's age: time for a slow machine.
+    assert_eq!(s.web_lasts(json!(3060)).await.0, 200);
     let (_, _, v) = s.send(web_exchange(&token, Some(SIGN_IN))).await;
-    let left = seconds_left(&v);
-    assert!((0..=10).contains(&left), "{left}");
+    assert_eq!(v["session"]["expire_time"], time_of(iat + 3060), "{v}");
     assert_eq!(s.web_lasts(json!(900)).await.0, 200);
     let (status, _, v) = s.send(web_exchange(&token, Some(SIGN_IN))).await;
     assert_eq!(
