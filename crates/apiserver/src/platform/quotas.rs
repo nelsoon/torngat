@@ -11,8 +11,7 @@ use tokio::time::{Instant, timeout_at};
 use torngat_api::quota::{OrganizationQuota, QuotaUsage};
 use torngat_api::tenancy::Organization;
 use torngat_api::{Name, Scope};
-use torngat_seam::{OpError, QuotaUse};
-use torngat_store::StoreError;
+use torngat_seam::QuotaUse;
 
 use crate::crud::Params;
 use crate::handlers::{ListQuery, ListResponse, query};
@@ -64,8 +63,11 @@ async fn by(
     let scope = of(&organization);
     let usage = match timeout_at(until, st.seam.quota_use(&scope, false)).await {
         Ok(Ok(used)) => Some(shown(used)),
-        Err(_) | Ok(Err(OpError::Store(StoreError::Unavailable))) => None,
-        Ok(Err(e)) => return Err(e.into()),
+        Err(_) => None,
+        Ok(Err(e)) => match e.into() {
+            ApiError::Unavailable => None,
+            e => return Err(e),
+        },
     };
     Ok(OrganizationQuota {
         organization,
