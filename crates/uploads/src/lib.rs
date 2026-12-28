@@ -1,26 +1,39 @@
 //! Image uploads, on the controller's disk.
 //!
-//! An upload comes in numbered parts (any order; a part sent again replaces it), then is put
-//! together and checked against the image's checksum. The image's node then reads it. Each image
-//! has a directory named by its uid under the root; nothing in it is named by the tenant.
+//! An upload comes in numbered parts (any order; a part sent again replaces it), which are then
+//! checked against the image's checksum and listed ([`finished`]). The image's node then reads them.
+//! Each image has a directory named by its uid under the root; no file in it is named by the tenant.
 //!
 //! This is the one place that knows where uploads are kept: shared or object storage replaces it
 //! when there are several controllers.
 
 #![forbid(unsafe_code)]
 
+mod finished;
+mod space;
+
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use sha2::Digest as _;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::sync::OwnedMutexGuard;
+use torngat_api::Name;
 use torngat_api::image::Checksum;
 use uuid::Uuid;
+
+pub use finished::Finished;
+use finished::List;
+pub use space::{Disk, FINISHES_AT_ONCE, PARTS_AT_ONCE, PARTS_AT_ONCE_OF_ONE};
+use space::{Kept, Space};
 
 /// Largest part.
 pub const MAX_PART_BYTES: u64 = 64 << 20;
 /// Parts are numbered 1 to this.
 pub const MAX_PARTS: u32 = 10_000;
+/// The list of a finished upload's parts ([`List`]).
 const FILE: &str = "file";
 
 #[derive(Debug, thiserror::Error)]
@@ -37,13 +50,34 @@ pub enum UploadError {
     TooLarge(u64),
     #[error("the checksum does not match")]
     Checksum,
-    #[error("the upload was put together already")]
+    #[error("the upload was finished already")]
     Finished,
     #[error("the upload is not complete")]
     NotFinished,
     /// What is at a finished upload's place is not a file this program made.
     #[error("the upload is not a regular file of this program's own")]
     NotOurs,
+    /// As many parts are written at once as may be ([`PARTS_AT_ONCE`]).
+    #[error("too many parts are being uploaded at once")]
+    Busy,
+    /// The same of its organization ([`PARTS_AT_ONCE_OF_ONE`]).
+    #[error("the organization uploads too many parts at once")]
+    ShareBusy,
+    /// It would leave less of the disk free than uploads may ([`Disk::floor`]).
+    #[error("uploads leave the rest of the disk free")]
+    DiskFull(Disk),
+    /// The organization's uploads would take more than what is then left for others.
+    #[error("the uploads of the organization take their whole share of the disk")]
+    ShareFull,
+    /// Its parts are being read to finish it: none is taken, and it is not finished twice at once.
+    #[error("the upload is being finished")]
+    Finishing,
+    /// Another upload of the organization is.
+    #[error("another upload of the organization is being finished")]
+    ShareFinishing,
+    /// As many uploads are being finished as may be at once ([`FINISHES_AT_ONCE`]).
+    #[error("too many uploads are being finished at once")]
+    FinishesBusy,
     #[error("upload storage: {0}")]
     Io(#[from] std::io::Error),
 }
@@ -81,10 +115,20 @@ impl Digest {
     }
 }
 
-/// Uploads under one directory.
+/// Uploads under one directory. Clones share the count of what they take ([`space`]).
 #[derive(Debug, Clone)]
 pub struct Uploads {
     root: PathBuf,
+    space: Arc<Space>,
+}
+
+/// What a part is sent to.
+#[derive(Debug, Clone)]
+pub struct Target {
+    pub image: Uuid,
+    /// The organization that its bytes and parts count for; `None`: of the platform, which has no
+    /// share.
+    pub org: Option<Name>,
 }
 
 /// Removes a temporary file unless kept: also when the request that writes it is dropped.
@@ -158,29 +202,106 @@ fn part_number(name: &str) -> Option<u32> {
 
 impl Uploads {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            space: Arc::default(),
+        }
     }
 
     fn dir(&self, image: Uuid) -> PathBuf {
         self.root.join(dir_name(image))
     }
 
-    /// Writes part `n` of `image`'s upload from `body`. The part replaces one of the same number
-    /// only once it is all there.
+    /// These uploads, on a disk of which they leave a part free ([`Disk::floor`]), each organization
+    /// taking its share of the rest. How every program that serves an API keeps its uploads; without
+    /// it, as in tests, only what is done at once is bounded.
+    #[must_use]
+    pub fn keeping_free(self) -> Self {
+        self.keeping_free_of(Disk::of)
+    }
+
+    /// For tests: [`Uploads::keeping_free`], the disk being what `read` says.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn keeping_free_of(
+        self,
+        read: impl Fn(&Path) -> std::io::Result<Disk> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            space: Arc::new(Space::on(read)),
+            ..self
+        }
+    }
+
+    /// Whether they leave a part of the disk free ([`Uploads::keeping_free`]).
+    pub fn keeps_free(&self) -> bool {
+        self.space.keeps_free()
+    }
+
+    /// The turn to give files their names or take them away, once what is there was measured.
+    async fn files(&self) -> Result<OwnedMutexGuard<bool>, UploadError> {
+        let mut turn = self.space.files.clone().lock_owned().await;
+        if !*turn {
+            let (space, root) = (self.space.clone(), self.root.clone());
+            turn = blocking(move || {
+                std::fs::create_dir_all(&root)?;
+                space.measure(&root)?;
+                *turn = true;
+                Ok(turn)
+            })
+            .await?;
+        }
+        Ok(turn)
+    }
+
+    /// For tests: [`Uploads::receive`] of an image without an organization.
+    #[doc(hidden)]
     pub async fn put_part(
         &self,
         image: Uuid,
         n: u32,
+        body: impl AsyncRead + Unpin,
+    ) -> Result<u64, UploadError> {
+        let to = Target { image, org: None };
+        self.receive(to, n, None, body).await
+    }
+
+    /// Writes part `n` of the upload of `to` from `body`, of `len` bytes if that is known. The part
+    /// replaces one of the same number only once it is all there. What is too much (for the
+    /// organization, the disk, or at once) is refused before the byte that would be: before the
+    /// first, with `len`. How large the image may be is [`Uploads::finish`]'s to say.
+    pub async fn receive(
+        &self,
+        to: Target,
+        n: u32,
+        len: Option<u64>,
         mut body: impl AsyncRead + Unpin,
     ) -> Result<u64, UploadError> {
         if !(1..=MAX_PARTS).contains(&n) {
             return Err(UploadError::PartNumber);
         }
-        let dir = self.dir(image);
-        if tokio::fs::try_exists(dir.join(FILE)).await? {
-            return Err(UploadError::Finished);
+        if len.is_some_and(|len| len > MAX_PART_BYTES) {
+            return Err(UploadError::PartTooLarge);
         }
+        let (dir, part) = (self.dir(to.image), self.dir(to.image).join(part_name(n)));
+        let mut turn = self.files().await?;
+        self.takes_parts(to.image)?;
+        // Dropped after the temporary file is gone.
+        let under = (self.space).begin(&self.root, to.clone(), len.unwrap_or(0))?;
         tokio::fs::create_dir_all(&dir).await?;
+        if to.org.is_some() && self.space.org(to.image) != to.org {
+            let (space, dir) = (self.space.clone(), dir.clone());
+            // The turn goes with it: it runs to its end even if the request is dropped.
+            turn = blocking(move || {
+                if let Some(org) = &to.org {
+                    space::name_org(&dir, org)?;
+                }
+                space.set(to.image, Kept::read(&dir)?);
+                Ok(turn)
+            })
+            .await?;
+        }
+        drop(turn);
         let tmp = Tmp(Some(dir.join(format!(
             "{}.{}.tmp",
             part_name(n),
@@ -198,21 +319,50 @@ impl Uploads {
             if total > MAX_PART_BYTES {
                 return Err(UploadError::PartTooLarge);
             }
+            under.may_write(&self.root, total)?;
             f.write_all(&buf[..got]).await?;
+            // Written, not only on its way: else it is in neither count.
+            f.flush().await?;
+            under.wrote(got as u64);
         }
         f.sync_all().await?;
-        // Code scanning flags this path as built from user input (alert 11, dismissed as a false
-        // positive): it is the image's uid (made by the server, not the name in the URL) and the
-        // part's number, a u32 checked above to be 1 to MAX_PARTS. No text of the tenant's is in
-        // it, so it cannot leave the image's directory.
-        tokio::fs::rename(tmp.path(), dir.join(part_name(n))).await?;
-        tmp.keep();
-        Ok(total)
+        let turn = self.files().await?;
+        // In one piece that ends even if the request is dropped: a file is never there uncounted.
+        let uploads = self.clone();
+        blocking(move || {
+            let _turn = turn;
+            uploads.takes_parts(to.image)?;
+            let replaced = len_of(&part)?;
+            // Code scanning flags this path as built from user input (alert 11, dismissed as a
+            // false positive): it is the image's uid (made by the server, not the name in the URL)
+            // and the part's number, a u32 checked above to be 1 to MAX_PARTS. No text of the
+            // tenant's is in it, so it cannot leave the image's directory.
+            std::fs::rename(tmp.path(), &part)?;
+            tmp.keep();
+            under.landed(total, replaced);
+            Ok(total)
+        })
+        .await
     }
 
-    /// The parts received, with their sizes, in order.
+    /// Refuses a part of `image` once its parts are listed, and while they are read for that. The
+    /// caller has the turn ([`Uploads::files`]).
+    fn takes_parts(&self, image: Uuid) -> Result<(), UploadError> {
+        if self.dir(image).join(FILE).try_exists()? {
+            return Err(UploadError::Finished);
+        }
+        if self.space.is_finishing(image) {
+            return Err(UploadError::Finishing);
+        }
+        Ok(())
+    }
+
+    /// The parts received, with their sizes, in order; none once the upload is finished.
     pub async fn parts(&self, image: Uuid) -> Result<Vec<(u32, u64)>, UploadError> {
         let mut out = Vec::new();
+        if tokio::fs::try_exists(self.dir(image).join(FILE)).await? {
+            return Ok(out);
+        }
         let mut rd = match tokio::fs::read_dir(self.dir(image)).await {
             Ok(rd) => rd,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
@@ -228,9 +378,10 @@ impl Uploads {
         Ok(out)
     }
 
-    /// Puts parts 1 to the last together, if none is missing, the whole is at most `max` bytes
-    /// and matches `checksum`. Returns its length. The parts are removed then. Once done, it
-    /// answers the same again (the caller may not have recorded it).
+    /// Lists parts 1 to the last as the whole upload, if none is missing and the whole is at most
+    /// `max` bytes and has `checksum`: it reads all of it for that. Returns its length. Else the
+    /// parts stay as they are. Once done, it answers the same again (the caller may not have
+    /// recorded it).
     pub async fn finish(
         &self,
         image: Uuid,
@@ -238,10 +389,16 @@ impl Uploads {
         max: u64,
     ) -> Result<u64, UploadError> {
         let dir = self.dir(image);
-        match tokio::fs::metadata(dir.join(FILE)).await {
-            Ok(m) => return Ok(m.len()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
+        let turn = self.files().await?;
+        match self.list(image).await {
+            Ok(list) if list.checksum == *checksum => {
+                // Who wrote it may have been stopped before this.
+                blocking(move || Ok(sync_dir(&dir)?)).await?;
+                return Ok(list.len());
+            }
+            Ok(_) => return Err(UploadError::Checksum),
+            Err(UploadError::NotFinished) => {}
+            Err(e) => return Err(e),
         }
         let parts = self.parts(image).await?;
         if parts.is_empty() {
@@ -253,79 +410,86 @@ impl Uploads {
                 return Err(UploadError::Missing(want));
             }
         }
-        let listed: u64 = parts.iter().map(|(_, s)| s).sum();
-        if listed > max {
+        let len: u64 = parts.iter().map(|(_, s)| s).sum();
+        if len > max {
             return Err(UploadError::TooLarge(max));
         }
-        let tmp = Tmp(Some(dir.join(format!("{FILE}.{}.tmp", Uuid::now_v7()))));
-        let joined = async {
-            let mut out = tokio::fs::File::create(tmp.path()).await?;
-            let mut copied: u64 = 0;
-            let mut digest = Digest::new(checksum);
-            let mut buf = vec![0u8; 1 << 20];
-            for (n, _) in &parts {
-                let mut f = tokio::fs::File::open(dir.join(part_name(*n))).await?;
-                loop {
-                    let got = f.read(&mut buf).await?;
-                    if got == 0 {
-                        break;
-                    }
-                    digest.update(&buf[..got]);
-                    copied += got as u64;
-                    if copied > max {
-                        return Err(UploadError::TooLarge(max));
-                    }
-                    out.write_all(&buf[..got]).await?;
-                }
+        // Until the list is there or this ends: no part changes under what is read.
+        let finishing = self.space.finish(image)?;
+        // Nothing else says until the end that it is not given up ([`Uploads::sweep`]).
+        touch(dir.clone()).await?;
+        drop(turn);
+        let list = || List::new(checksum.clone(), parts.iter().map(|(_, s)| *s).collect());
+        let mut whole = self.reader(image, list());
+        let mut digest = Digest::new(checksum);
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let got = whole.read(&mut buf).await?;
+            if got == 0 {
+                break;
             }
-            out.sync_all().await?;
-            if digest.is(checksum) {
-                Ok(copied)
-            } else {
-                Err(UploadError::Checksum)
-            }
+            digest.update(&buf[..got]);
         }
-        .await;
-        let copied = joined?;
-        tokio::fs::rename(tmp.path(), dir.join(FILE)).await?;
-        tmp.keep();
-        for (n, _) in parts {
-            let _ = tokio::fs::remove_file(dir.join(part_name(n))).await;
+        if !digest.is(checksum) {
+            return Err(UploadError::Checksum);
         }
-        Ok(copied)
+        let list = list().to_bytes()?;
+        let turn = self.files().await?;
+        blocking(move || {
+            let _held = (turn, finishing);
+            // The parts have their names on the disk before the list says that they do.
+            sync_dir(&dir)?;
+            write_whole(&dir, FILE, &list)?;
+            Ok(len)
+        })
+        .await
     }
 
-    /// The finished upload of `image`, positioned at `offset`.
-    pub async fn open(&self, image: Uuid, offset: u64) -> Result<tokio::fs::File, UploadError> {
-        use tokio::io::AsyncSeekExt;
-        let mut f = match tokio::fs::File::open(self.dir(image).join(FILE)).await {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(UploadError::NotFinished);
-            }
-            Err(e) => return Err(e.into()),
-        };
-        f.seek(std::io::SeekFrom::Start(offset)).await?;
-        Ok(f)
+    /// The finished upload of `image`, from `offset` on.
+    pub async fn open(&self, image: Uuid, offset: u64) -> Result<Finished, UploadError> {
+        let (whole, _) = self.finished(image).await?;
+        Ok(whole.at(offset))
     }
 
-    /// The finished upload of `image` as another program is given it (#571 AS-4), and its size:
-    /// opened without following a link in any part of its path below the root, nor one at the
-    /// root itself, and only if it is a regular file of this process's own user with one name.
-    pub async fn finished(&self, image: Uuid) -> Result<(tokio::fs::File, u64), UploadError> {
-        let (root, path) = (self.root.clone(), Path::new(&dir_name(image)).join(FILE));
-        let opened = tokio::task::spawn_blocking(move || open_unlinked(&root, &path));
-        let (file, size) = opened.await.map_err(std::io::Error::other)??;
-        Ok((tokio::fs::File::from_std(file), size))
+    /// The finished upload of `image` as another program is given it (#571 AS-4), and its size: its
+    /// list and each of its parts are opened without following a link in any part of their paths
+    /// below the root, nor one at the root itself, and only if they are regular files of this
+    /// process's own user with one name.
+    pub async fn finished(&self, image: Uuid) -> Result<(Finished, u64), UploadError> {
+        let list = self.list(image).await?;
+        let size = list.len();
+        Ok((self.reader(image, list), size))
+    }
+
+    /// What the finished upload of `image` consists of.
+    async fn list(&self, image: Uuid) -> Result<List, UploadError> {
+        let root = self.root.clone();
+        blocking(move || List::read(&root, Path::new(&dir_name(image)))).await
+    }
+
+    fn reader(&self, image: Uuid, list: List) -> Finished {
+        Finished::new(self.root.clone(), dir_name(image).into(), list)
     }
 
     /// Removes everything of `image`'s upload.
     pub async fn remove(&self, image: Uuid) -> Result<(), UploadError> {
-        match tokio::fs::remove_dir_all(self.dir(image)).await {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.into()),
-        }
+        // Not measured first: that is for who writes.
+        let turn = self.space.files.clone().lock_owned().await;
+        let (space, dir) = (self.space.clone(), self.dir(image));
+        blocking(move || {
+            let _turn = turn;
+            match std::fs::remove_dir_all(&dir) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    space.set(image, Kept::read(&dir)?);
+                    Err(e.into())
+                }
+                _ => {
+                    space.forget(image);
+                    Ok(())
+                }
+            }
+        })
+        .await
     }
 
     /// The images whose uploads are here: the directories under the root named by a uid as uploads
@@ -421,6 +585,39 @@ impl Uploads {
             }
         }
         Ok(swept)
+    }
+}
+
+/// Runs `work` on files where it may wait, to its end even if nobody waits for it any more.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, UploadError> + Send + 'static,
+) -> Result<T, UploadError> {
+    let done = tokio::task::spawn_blocking(work).await;
+    done.map_err(std::io::Error::other)?
+}
+
+/// Writes the file `name` in `dir`: whole and on the disk, or not at all.
+fn write_whole(dir: &Path, name: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let tmp = Tmp(Some(dir.join(format!("{name}.{}.tmp", Uuid::now_v7()))));
+    let mut file = std::fs::File::create(tmp.path())?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    std::fs::rename(tmp.path(), dir.join(name))?;
+    tmp.keep();
+    sync_dir(dir)
+}
+
+/// Puts the names in `dir` on the disk.
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    std::fs::File::open(dir)?.sync_all()
+}
+
+/// The size of the file at `path`; `None`: there is none.
+fn len_of(path: &Path) -> std::io::Result<Option<u64>> {
+    match std::fs::metadata(path) {
+        Ok(m) => Ok(Some(m.len())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -671,7 +868,8 @@ mod tests {
             std::fs::read_dir(dir.path().join(finished.to_string()))
                 .unwrap()
                 .count(),
-            1
+            2,
+            "its part and its list"
         );
         assert!(dir.path().join("other").join("x.tmp").exists());
         assert_eq!(u.remove_temporary().await.unwrap().removed, 0);
@@ -771,6 +969,7 @@ mod tests {
         std::fs::write(&secret, b"a key").unwrap();
         let dir = kept.join(img.to_string());
         let file = dir.join(FILE);
+        let list = std::fs::read(&file).unwrap();
         let refused = async |what: &str| {
             let r = u.finished(img).await;
             assert!(matches!(r, Err(UploadError::NotOurs)), "{what}: {r:?}");
@@ -797,7 +996,8 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         let elsewhere = root.path().join("elsewhere");
         std::fs::create_dir(&elsewhere).unwrap();
-        std::fs::write(elsewhere.join(FILE), b"abc").unwrap();
+        std::fs::write(elsewhere.join(FILE), list).unwrap();
+        std::fs::write(elsewhere.join(part_name(1)), b"abc").unwrap();
         std::os::unix::fs::symlink(&elsewhere, &dir).unwrap();
         refused("a directory that is a link").await;
         std::fs::remove_file(&dir).unwrap();

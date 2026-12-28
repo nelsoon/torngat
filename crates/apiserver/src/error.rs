@@ -21,9 +21,14 @@ use torngat_seam::OpError;
 use torngat_seam::holds::Hold;
 use torngat_store::StoreError;
 
+use crate::shares::Place;
+
 /// What `Retry-After` says when nothing was done and the request may be sent again, in seconds:
 /// about an election's length when no leader is known.
 const RETRY_AFTER: &str = "1";
+/// The same where an upload found no room: about as long as until those that are done are removed
+/// (`torngat_controller::uploads::UPLOADS_EVERY`).
+const ROOM_AFTER: &str = "60";
 
 /// The roles that hold a permission where it was asked, from the catalogue: never what the caller,
 /// or anyone, holds. Or, for a caller whose roles would have allowed it, the rules that refuse it.
@@ -101,6 +106,24 @@ pub enum ApiError {
     /// as [`ApiError::PrincipalInFlight`]. Says nothing of who else is served.
     #[error("this controller is serving as many requests at once as it can: retry")]
     ApiBusy,
+    /// As many of this are under way for all callers as may be ([`crate::shares`]): as
+    /// [`ApiError::ApiBusy`].
+    #[error("this controller is serving as many {} at once as it can: retry", .0.plural())]
+    Busy(Place),
+    /// The organization has as many of this at once as one may ([`crate::shares`]): as
+    /// [`ApiError::PrincipalInFlight`].
+    #[error("this organization has as many {} at once as it may: end one, or retry", .0.plural())]
+    OrganizationInFlight(Place),
+    /// No upload may take more of the controller's disk now ([`torngat_uploads::Disk::floor`]):
+    /// `429` with a `Retry-After` of a minute. Nothing was done; earlier parts stay.
+    #[error("there is no room for uploads now, so nothing was done: retry later")]
+    UploadsFull,
+    /// The organization's uploads take their whole share: as [`ApiError::UploadsFull`].
+    #[error(
+        "the uploads of this organization take as much room as they may now, so nothing was done: \
+         finish or delete an image that is being uploaded, or retry later"
+    )]
+    OrganizationUploadsFull,
     /// The request's body did not arrive in its time ([`crate::body_time`]): `408`, and the
     /// connection is closed. Nothing was done.
     #[error("the request's body did not arrive in time: nothing was done")]
@@ -394,6 +417,10 @@ kinds! {
     TooSoon: TOO_MANY_REQUESTS ResourceExhausted true,
     PrincipalInFlight: TOO_MANY_REQUESTS ResourceExhausted true,
     ApiBusy: TOO_MANY_REQUESTS ResourceExhausted true,
+    Busy: TOO_MANY_REQUESTS ResourceExhausted true,
+    OrganizationInFlight: TOO_MANY_REQUESTS ResourceExhausted true,
+    UploadsFull: TOO_MANY_REQUESTS ResourceExhausted true,
+    OrganizationUploadsFull: TOO_MANY_REQUESTS ResourceExhausted true,
     BodyTooSlow: REQUEST_TIMEOUT DeadlineExceeded false,
     NotFound: NOT_FOUND NotFound false,
     OnOperatorsSide: NOT_FOUND NotFound false,
@@ -506,11 +533,15 @@ impl ApiError {
     /// permission it lacks and the roles that would do ([`torngat_api::iam::PermissionDenied`]); or the
     /// limits it goes over ([`torngat_api::constraints::ConstraintViolated`]), or those without an answer.
     fn detail(&self) -> Option<ErrorDetail> {
-        let place = || BTreeMap::from([("place".to_owned(), "request".to_owned())]);
+        let place = |of: &str| BTreeMap::from([("place".to_owned(), of.to_owned())]);
         let none = BTreeMap::new();
         let (reason, metadata) = match self {
-            ApiError::PrincipalInFlight => ("PRINCIPAL_IN_FLIGHT", place()),
-            ApiError::ApiBusy => ("API_BUSY", place()),
+            ApiError::PrincipalInFlight => ("PRINCIPAL_IN_FLIGHT", place("request")),
+            ApiError::ApiBusy => ("API_BUSY", place("request")),
+            ApiError::Busy(of) => ("API_BUSY", place(of.name())),
+            ApiError::OrganizationInFlight(of) => ("ORGANIZATION_IN_FLIGHT", place(of.name())),
+            ApiError::UploadsFull => ("UPLOADS_FULL", none),
+            ApiError::OrganizationUploadsFull => ("ORGANIZATION_UPLOADS_FULL", none),
             ApiError::SessionsFull => (ORGANIZATION_SESSIONS_FULL, none),
             ApiError::PersonSessionsFull => (PERSON_SESSIONS_FULL, none),
             ApiError::SessionEnded => (SESSION_ENDED, none),
@@ -716,6 +747,9 @@ impl IntoResponse for ApiError {
         if kind.retry_after {
             let after = match self {
                 ApiError::TooSoon { wait, .. } => wait.into(),
+                ApiError::UploadsFull | ApiError::OrganizationUploadsFull => {
+                    axum::http::HeaderValue::from_static(ROOM_AFTER)
+                }
                 _ => axum::http::HeaderValue::from_static(RETRY_AFTER),
             };
             resp.headers_mut()
@@ -793,6 +827,22 @@ mod tests {
             (
                 ApiError::ApiBusy,
                 r#"{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"place":"request"},"reason":"API_BUSY"}],"message":"this controller is serving as many requests at once as it can: retry","status":"RESOURCE_EXHAUSTED"}}"#,
+            ),
+            (
+                ApiError::Busy(Place::Upload),
+                r#"{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"place":"upload"},"reason":"API_BUSY"}],"message":"this controller is serving as many parts of uploads at once as it can: retry","status":"RESOURCE_EXHAUSTED"}}"#,
+            ),
+            (
+                ApiError::OrganizationInFlight(Place::ConsoleOutput),
+                r#"{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{"place":"console_output"},"reason":"ORGANIZATION_IN_FLIGHT"}],"message":"this organization has as many console outputs at once as it may: end one, or retry","status":"RESOURCE_EXHAUSTED"}}"#,
+            ),
+            (
+                ApiError::UploadsFull,
+                r#"{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"UPLOADS_FULL"}],"message":"there is no room for uploads now, so nothing was done: retry later","status":"RESOURCE_EXHAUSTED"}}"#,
+            ),
+            (
+                ApiError::OrganizationUploadsFull,
+                r#"{"error":{"code":429,"details":[{"@type":"type.googleapis.com/google.rpc.ErrorInfo","domain":"api.torngat","metadata":{},"reason":"ORGANIZATION_UPLOADS_FULL"}],"message":"the uploads of this organization take as much room as they may now, so nothing was done: finish or delete an image that is being uploaded, or retry later","status":"RESOURCE_EXHAUSTED"}}"#,
             ),
             (
                 ApiError::BodyTooSlow,
@@ -1048,7 +1098,11 @@ mod tests {
             let resp = e.into_response();
             assert_eq!(resp.status(), kind.code, "{kind:?}");
             let retry = resp.headers().get(axum::http::header::RETRY_AFTER);
-            let wait = if kind.name == "TooSoon" { "7" } else { "1" };
+            let wait = match kind.name {
+                "TooSoon" => "7",
+                "UploadsFull" | "OrganizationUploadsFull" => "60",
+                _ => "1",
+            };
             assert_eq!(
                 retry.map(axum::http::HeaderValue::as_bytes),
                 kind.retry_after.then_some(wait.as_bytes()),
@@ -1070,6 +1124,10 @@ mod tests {
                 "TooSoon",
                 "PrincipalInFlight",
                 "ApiBusy",
+                "Busy",
+                "OrganizationInFlight",
+                "UploadsFull",
+                "OrganizationUploadsFull",
                 "FormulasUnanswered",
                 "NoUid",
                 "NoLeader",
@@ -1087,7 +1145,7 @@ mod tests {
                 "NotCleared",
             ]
         );
-        assert_eq!(ApiError::kinds().len(), 52);
+        assert_eq!(ApiError::kinds().len(), 56);
     }
 
     /// What an open console waits for: a store that does not answer, in each form that a check of a

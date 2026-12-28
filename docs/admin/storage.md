@@ -212,8 +212,8 @@ POST /v1/platform/images?image_id=debian-13
   images have platform volumes) with `status.owner.image`, and take space like any volume. The staging volume is deleted
   once the image is ready, or failed.
 - Uploads are kept on the controller, those of platform images in `/var/lib/torngat-controller-serve/uploads/<image uid>/`,
-  those of projects' images in `/var/lib/torngat-controller-tenant/uploads/<image uid>/`: leave room there for the
-  largest image (`max_image_gib`). Every controller removes the upload data it holds within two minutes once the image is
+  those of projects' images in `/var/lib/torngat-controller-tenant/uploads/<image uid>/`: leave room there
+  ([how much](#room-for-uploads)). Every controller removes the upload data it holds within two minutes once the image is
   deleted, imported or failed; a controller that was stopped or cut off from the others does so within two minutes of
   following a leader again. An upload in which nothing changed for a day is removed
   if it is not finished; while its project is [frozen](organizations.md#freeze-a-customer) it is kept. A finished upload whose image stays pending
@@ -253,6 +253,30 @@ PUT /v1/platform/settings/images
 - `platform_private_sources`: platform images may come from private and shared addresses, such as a mirror on your network.
   Project images never do. Loopback and link-local addresses are never reached. Add the mirror's certificate authority to
   the nodes' system store if it is your own.
+
+### Room for uploads
+
+Uploads share the controller's disk with the cluster's store, which stops without room. So they leave a fifth of the disk
+free (at least 5 GiB, at most 50), whatever else fills it, and one organization's uploads take at most half of what is above
+that when it is the only one, less when others upload too. An upload takes its size once: finishing it copies nothing.
+
+So the largest image that a project can upload is half of what is above the part left free, with nobody else uploading,
+whatever `max_image_gib` says. A larger one is imported by its URL, which takes nothing of a controller's disk. Examples (a
+root file system also keeps a twentieth for `root`):
+
+| Root file system | In use | Left free | Largest image of a project |
+|---|---|---|---|
+| 20 GiB | 5 GiB | 5 GiB | about 4 GiB |
+| 40 GiB | 5 GiB | 8 GiB | about 12 GiB |
+| 100 GiB | 10 GiB | 20 GiB | about 32 GiB |
+| 500 GiB | 20 GiB | 50 GiB | about 200 GiB |
+
+- A disk of 5 GiB or less takes no upload.
+- A part that finds no room is answered `429` with the reason `UPLOADS_FULL` or `ORGANIZATION_UPLOADS_FULL`:
+  [what to do](troubleshooting.md#uploads-are-refused). `upload:finish` is never refused for want of room.
+- At most 32 parts are written at once, 4 of them of one organization, and an organization finishes one upload at a time and
+  all together 4, as that reads all of it.
+- None of this can be set.
 
 ## On the node
 

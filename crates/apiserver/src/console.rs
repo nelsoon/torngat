@@ -26,6 +26,7 @@ use crate::answer::{Stream, Upgrade};
 use crate::auth::{Authorized, due};
 use crate::crud::jitter;
 use crate::handlers::{load_instance, name, resource_path};
+use crate::shares::{CONSOLES_OF_ONE, OUTPUTS_OF_ONE, Place, Share, Shares};
 use crate::{ApiError, AppState};
 
 /// What is sent when the request does not say.
@@ -87,8 +88,13 @@ enum Way {
     /// Reads the end of a console log `(node, instance uid, max bytes)`, and opens a session
     /// `(node, instance uid, may type)`. The node is asked by its id ([`ConsoleNode`]).
     Nodes { read: Arc<Read>, open: Arc<Open> },
-    /// Names the instance to the node-facing program, which finds its node.
-    Channel(Arc<Client>),
+    /// Names the instance to the node-facing program, which finds its node. All customers share what it
+    /// serves at once, each organization its share of the sessions and of the outputs.
+    Channel {
+        client: Arc<Client>,
+        sessions: Shares,
+        outputs: Shares,
+    },
 }
 
 /// A session that was opened.
@@ -98,6 +104,8 @@ struct Opened {
     node: Option<Name>,
     /// Whether the node-facing program was lost under it: never, where there is none between.
     cut: Cut,
+    /// Its place in its organization's share, until it ended.
+    share: Option<Share>,
 }
 
 /// The organization, the project and the instance in a request's path.
@@ -143,7 +151,11 @@ impl Consoles {
     /// The consoles that the node-facing program serves on the local channel. It is told the
     /// instance's names and id; no record of a node is read here.
     pub fn by_channel(client: Client) -> Self {
-        Self::of(Way::Channel(Arc::new(client)))
+        Self::of(Way::Channel {
+            client: Arc::new(client),
+            sessions: Shares::new(Place::Console, CONSOLES_OF_ONE),
+            outputs: Shares::new(Place::ConsoleOutput, OUTPUTS_OF_ONE),
+        })
     }
 
     fn of(way: Way) -> Self {
@@ -164,7 +176,7 @@ impl Consoles {
     /// Whether they are asked for on the local channel.
     #[cfg(any(test, feature = "test-util"))]
     pub(crate) fn are_by_channel(&self) -> bool {
-        matches!(self.way, Way::Channel(_))
+        matches!(self.way, Way::Channel { .. })
     }
 
     /// The end of the console log of the instance `at`, at most `bytes`.
@@ -174,8 +186,11 @@ impl Consoles {
                 let (node, uid) = placed(st, at).await?;
                 read(node, uid, bytes).await.map_err(api_error)
             }
-            Way::Channel(client) => {
+            Way::Channel {
+                client, outputs, ..
+            } => {
                 let of = named(st, at).await?;
+                let _share = outputs.take(&of.org)?;
                 let output = client.output(&of, bytes).await;
                 output.map_err(|r| channel_error(r, of))
             }
@@ -193,16 +208,21 @@ impl Consoles {
                     session,
                     node: Some(name),
                     cut: Cut::default(),
+                    share: None,
                 })
             }
-            Way::Channel(client) => {
+            Way::Channel {
+                client, sessions, ..
+            } => {
                 let of = named(st, at).await?;
+                let share = sessions.take(&of.org)?;
                 let held = client.open(&of, may_type).await;
                 let Held { input, output, cut } = held.map_err(|r| channel_error(r, of))?;
                 Ok(Opened {
                     session: Session { input, output },
                     node: None,
                     cut,
+                    share: Some(share),
                 })
             }
         }
@@ -410,7 +430,12 @@ pub async fn console_session(
     let ws = ws.map_err(|e| ApiError::InvalidArgument(e.body_text()))?;
     // Opened before the upgrade: refusals are plain HTTP errors.
     let may_type = q.mode == Mode::Interactive;
-    let Opened { session, node, cut } = st.consoles.open(&st, &at, may_type).await?;
+    let Opened {
+        session,
+        node,
+        cut,
+        share,
+    } = st.consoles.open(&st, &at, may_type).await?;
     let (org, project, instance) = at;
     let what = format!("orgs/{org}/projects/{project}/instances/{instance}");
     let node = node.as_ref().map(tracing::field::display);
@@ -441,6 +466,7 @@ pub async fn console_session(
             let refused = refused(&by, let_in, within);
             let leads = || leads(&st, since);
             let end = relay(socket, session, cut, q.mode, within, leads, refused).await;
+            drop(share);
             closed(started, end);
         });
     Ok(Upgrade(upgraded))

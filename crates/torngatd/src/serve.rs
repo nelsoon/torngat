@@ -455,7 +455,8 @@ pub(crate) async fn uploads(data: &Path) -> Res<torngat_uploads::Uploads> {
         }
         Err(e) => tracing::warn!(error = %e, "cannot remove temporary upload files"),
     }
-    Ok(uploads)
+    // The disk is the store's too.
+    Ok(uploads.keeping_free())
 }
 
 /// Where this member's operators' API listens (#571): on the network at `--platform-api-tls`, else

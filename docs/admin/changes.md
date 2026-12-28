@@ -399,6 +399,20 @@ a project made later under the same name never gets the key of an earlier one. K
   image fails after 30 minutes on one connection to the controller without a new byte, or a day in all; its message names
   the last cause. Nothing is to be done at the update.
 
+## Uploads leave the controller's disk room
+
+- Uploads of images now leave a fifth of a controller's disk free, at least 5 GiB and at most 50, and one organization takes at
+  most half of what is above that, less when others upload too. **On a small disk an image that could be uploaded before may
+  be too large now**: see [how much room an upload needs](storage.md#room-for-uploads), and give a larger one by its URL.
+- **Before you update, let uploads finish and their images be imported**: a finished upload of the version before cannot be
+  read any more. Its import fails; delete the image and upload it again. Do the same if `upload:finish` was cut off by the
+  update and fails when it is sent again. Parts of an unfinished one stay good.
+- An upload needs its size on the controller's disk once, no longer twice while it is finished. An organization finishes one
+  upload at a time, and all together 4 on one controller.
+- An organization sends at most 4 parts at once, of 32 in all, and has at most 16 console sessions and 4 reads of a console
+  output at once, of the 64 and 16 that all customers have together.
+- What is refused is answered `429` with a reason: [what each means](troubleshooting.md#uploads-are-refused).
+
 ## A limit on console sessions of a node
 
 - A node takes at most 16 console sessions at once, 8 of them of one project. One more is refused with `409 ABORTED`:

@@ -1389,6 +1389,13 @@ instance's link cleared (one transaction).
   uploads of images gone, being deleted, ready, failed or from a URL; a failed read removes nothing. It removes an
   unfinished one after 24 hours without a change, which a freeze makes begin again. The scheduler's
   image pass touches no upload.
+- Uploads leave the store room (`crates/uploads/src/space.rs`, #571): the program that writes them refuses a byte that
+  would leave less than a fifth of the disk free (at least 5 GiB, at most 50), or give an organization more than is then
+  left for the others, writes 32 parts at once, 4 of one organization, and finishes 4 uploads at once, one of an
+  organization. It counts in memory, from what it finds on its disk at its first upload: an upload's directory holds a
+  file with its organization's name beside the parts.
+- A finished upload is its parts and a small file that lists their sizes and the checksum (`crates/uploads/src/finished.rs`):
+  the parts are read for the checksum, never copied, and read from part to part by the image's node.
 
 ## Identity and security
 
@@ -2761,7 +2768,8 @@ the scheduler's state, which are the operators'.
   the cluster's. It asks for no client certificate and is open only while this controller leads (`is_open`), since a browser goes on to
   another address of a name after a refused connection and not after an answer. The lead lost, it closes with every
   connection within `STOP_GRACE`. A certificate or an address that cannot be used is said and tried again, and ends nothing.
-- *Its consoles* it asks of the serving program (`Consoles::by_channel`, the local channel, above).
+- *Its consoles* it asks of the serving program (`Consoles::by_channel`, the local channel, above). It counts them by
+  organization (`crates/apiserver/src/shares.rs`: 16 sessions, 4 outputs), as that program is not told for whom it asks.
 
 - *Its socket* is `/run/torngat-controller/tenant/seam.sock`, bound by the controller program with the other two
   once the controller's services run, under the customers' lists (`Seam::for_customers`: `Caller::Tenant`, without the

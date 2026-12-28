@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::AsyncReadExt;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::AbortHandle;
 use tokio::time::Instant;
@@ -22,7 +22,7 @@ use tokio_stream::{Stream, StreamExt};
 use tonic::{Code, Request, Response, Status};
 use torngat_api::image::Checksum;
 use torngat_proto::console::{UPLOAD_CHUNK, v1};
-use torngat_uploads::{Digest, UploadError, Uploads};
+use torngat_uploads::{Digest, Finished, UploadError, Uploads};
 use uuid::Uuid;
 use v1::finished_part::Part;
 use v1::uploads_client::UploadsClient;
@@ -149,35 +149,26 @@ impl Server {
         &self,
         image: Uuid,
         offset: u64,
-    ) -> Result<(OwnedSemaphorePermit, tokio::fs::File, u64), Status> {
+    ) -> Result<(OwnedSemaphorePermit, Finished, u64), Status> {
         let place = self.places.clone().acquire_owned();
         let place = tokio::time::timeout(self.timing.place_within, place)
             .await
             .map_err(|_| Status::resource_exhausted("no place in time"))?
             .map_err(|_| stopping())?;
-        let unread = |e: UploadError| {
+        let (file, size) = self.uploads.finished(image).await.map_err(|e| {
             tracing::warn!(image = %image, error = %e, "a finished upload is not served");
-            match e {
-                UploadError::NotFinished | UploadError::NotOurs => {
-                    Status::not_found("no such upload")
-                }
-                _ => Status::unavailable("the upload cannot be read now"),
-            }
-        };
-        let (mut file, size) = self.uploads.finished(image).await.map_err(unread)?;
+            unread(&e)
+        })?;
         if offset > size {
             return Err(Status::out_of_range("past the end of the upload"));
         }
-        file.seek(std::io::SeekFrom::Start(offset))
-            .await
-            .map_err(|e| unread(e.into()))?;
-        Ok((place, file, size))
+        Ok((place, file.at(offset), size))
     }
 
     /// Sends the `left` last bytes of `file`, whose size is `size`, each chunk whole.
     async fn send(
         &self,
-        mut file: tokio::fs::File,
+        mut file: Finished,
         size: u64,
         mut left: u64,
         tx: &Parts,
@@ -192,7 +183,7 @@ impl Server {
             let mut data = vec![0; chunk(left)];
             file.read_exact(&mut data).await.map_err(|e| {
                 tracing::warn!(error = %e, "a finished upload cannot be read to its end");
-                Status::unavailable("the upload cannot be read now")
+                unread(&e.into())
             })?;
             left -= data.len() as u64;
             if !taken(tx, part(Part::Data(data)), within).await {
@@ -200,6 +191,20 @@ impl Server {
             }
         }
         Ok(())
+    }
+}
+
+/// Why an upload is not read, for the reader: what is not a finished upload, however often it is
+/// asked for, is not there; the rest may be read later.
+fn unread(e: &UploadError) -> Status {
+    let there = match e {
+        UploadError::NotFinished | UploadError::NotOurs => false,
+        UploadError::Io(e) => e.kind() != std::io::ErrorKind::InvalidData,
+        _ => true,
+    };
+    match there {
+        true => Status::unavailable("the upload cannot be read now"),
+        false => Status::not_found("no such upload"),
     }
 }
 

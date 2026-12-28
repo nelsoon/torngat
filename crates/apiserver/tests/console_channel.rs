@@ -17,6 +17,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_tungstenite::tungstenite::{self, Message, client::IntoClientRequest};
 use torngat_api::Name;
 use torngat_apiserver::routes::Side;
+use torngat_apiserver::shares::CONSOLES_OF_ONE;
 use torngat_apiserver::{AppState, ConsoleError, Consoles, Customers, testing};
 use torngat_seam::channel::CONSOLE_SOCKET;
 use torngat_seam::channel::consoles::{self as channel, Answer, Client, InstancePath, Refused};
@@ -155,11 +156,16 @@ type Ws = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
 
 /// A session asked of `app`, served on a socket: the WebSocket, or the answer that refused it.
 async fn session(app: &Router, query: &str) -> Result<Ws, (StatusCode, Bytes)> {
+    session_of(app, VM, query).await
+}
+
+/// The same of the instance `vm`.
+async fn session_of(app: &Router, vm: &str, query: &str) -> Result<Ws, (StatusCode, Bytes)> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let at = listener.local_addr().unwrap();
     let app = app.clone().layer(axum::Extension(testing::admin()));
     tokio::spawn(async move { axum::serve(listener, app).await });
-    let req = format!("ws://{at}{VM}/console{query}");
+    let req = format!("ws://{at}{vm}/console{query}");
     let tcp = tokio::net::TcpStream::connect(at).await.unwrap();
     match tokio_tungstenite::client_async(req.into_client_request().unwrap(), tcp).await {
         Ok((ws, _)) => Ok(ws),
@@ -272,6 +278,60 @@ async fn a_refusal_of_the_channel_is_answered_as_without_it() {
     assert_eq!(ask(&app).await, (503, json!(later)));
     e.serve();
     until(&app, StatusCode::OK).await;
+    e.store.shutdown().await.unwrap();
+}
+
+/// #571: one organization has at most its share of the consoles that all customers have, whoever of it
+/// asks and of whichever instance; another one opens its own meanwhile. A session that ends, and one
+/// that was refused by the node-facing program, gives its place back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_organization_at_its_consoles_leaves_the_others_theirs() {
+    let e = Env::new().await;
+    testing::write_project(&e.store, "beta", "web").await;
+    let vm = json!({
+        "metadata": {"name": "vm-1", "uid": Uuid::from_u128(8), "generation": 1,
+            "scope": {"kind": "project", "org": "beta", "project": "web"}},
+        "spec": {"vcpus": 1, "memory_mib": 64},
+        "status": {"node": "n1", "node_uid": Uuid::from_u128(1), "phase": "running"},
+    });
+    let at = ["orgs", "beta", "projects", "web", "instances", "vm-1"];
+    let (key, vm) = (Key::new("compute", at).unwrap(), vm.to_string());
+    let put = e.store.put(key, vm.into_bytes(), Precondition::None);
+    put.await.unwrap();
+    let app = testing::router_of(Side::Tenant, e.by_channel());
+
+    *e.played.refuses.lock().unwrap() = Some(Refused::Taken);
+    for _ in 0..CONSOLES_OF_ONE {
+        assert_eq!(session(&app, "").await.unwrap_err().0, StatusCode::CONFLICT);
+    }
+    e.played.refuses.lock().unwrap().take();
+    let mut open = Vec::new();
+    for _ in 0..CONSOLES_OF_ONE {
+        open.push(session(&app, "?mode=watch").await.unwrap());
+    }
+    e.played.asked();
+    let (status, body) = session(&app, "?mode=watch").await.unwrap_err();
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let v: Value = serde_json::from_slice(&body).unwrap();
+    let why = &v["error"]["details"][0];
+    assert_eq!(why["reason"], "ORGANIZATION_IN_FLIGHT", "{v}");
+    assert_eq!(why["metadata"]["place"], "console", "{v}");
+    assert!(e.played.asked().is_empty(), "the node is not asked");
+    // The reads of outputs are counted apart.
+    let (status, ..) = get(&app, &format!("{VM}/consoleOutput")).await;
+    assert_eq!(status, StatusCode::OK);
+    let of_beta = VM.replace("acme", "beta");
+    let other = session_of(&app, &of_beta, "?mode=watch").await;
+    other.unwrap();
+
+    open.pop().unwrap().close(None).await.unwrap();
+    let again = async {
+        while session(&app, "?mode=watch").await.is_err() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let again = tokio::time::timeout(Duration::from_secs(20), again).await;
+    again.expect("the place of a session that ended is free");
     e.store.shutdown().await.unwrap();
 }
 
