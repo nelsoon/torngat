@@ -274,7 +274,7 @@ torngat instance start vm-1 --project acme/web --wait
 
   | `code` | `reason` | What to do |
   |---|---|---|
-  | `UNAVAILABLE` | `NODE_UNAVAILABLE` | the machine that holds your instance cannot start it now: it is down, or takes no instance. Start it again later; if it lasts, ask your operator |
+  | `UNAVAILABLE` | `NODE_UNAVAILABLE` | the machine that holds your instance cannot start it now: it is down, or its software is not ready. Start it again later; if it lasts, ask your operator |
   | `FAILED_PRECONDITION` | `FROZEN` | the operator [froze](projects.md#when-the-operator-froze-it) your project or organization just then. Start it after the lift |
 
 - A limit of your organization can refuse a start, at the request itself (`400`).

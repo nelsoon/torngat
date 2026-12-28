@@ -1425,8 +1425,8 @@ A start is asked, and granted by the same passes (#145, `scheduler/starts.rs`): 
 `status.start_asked` and its operation and leaves the wish, `spec.power_state`, at `stopped`. Before its
 placements, and only when the hold below does not hold it, a pass answers what was asked, up to 256: it
 writes the wish, a new generation and the phase `scheduled`, in one transaction on the node's record and the
-instance as the view holds them, pinned to the lead; or, where the instance's node is gone, silent or takes no
-instance, or the project is frozen, it ends the operation with why and writes nothing else but the message. An
+instance as the view holds them, pinned to the lead; or, where the instance's node is gone, silent or cannot run
+instances, or the project is frozen, it ends the operation with why and writes nothing else but the message. An
 instance on no node is wanted running from then on and placed as any other. The agent never reads
 `start_asked`: it goes by the wish. A `:stop` writes the wish itself. Both operations end as a create's does
 (below), but only on what the node reports of the generation that the stop or the grant made.

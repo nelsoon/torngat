@@ -75,6 +75,29 @@ async fn a_start_is_granted_on_its_node() {
     ctl.store.shutdown().await.unwrap();
 }
 
+/// An `ineligible` node is closed to new instances, not to its own: they start there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_is_granted_on_an_ineligible_node() {
+    let (_dir, ctl) = controller().await;
+    let node = node_value("n1", node_uid("n1"), 1024);
+    let mut node: Value = serde_json::from_slice(&node).unwrap();
+    node["spec"]["placement"] = json!("ineligible");
+    node["spec"]["role_placement"] = json!({"compute": "ineligible"});
+    let (key, node) = (keys::node(&n("n1")).unwrap(), node.to_string());
+    let put = ctl
+        .store
+        .put(key, node.into_bytes(), Precondition::None)
+        .await;
+    put.unwrap();
+    ctl.live.touch(&caller("n1"));
+    let op = Uuid::now_v7();
+    asked(&ctl, "a", Some("n1"), op).await;
+    loop_pass(&ctl, Instant::now()).await.unwrap();
+    assert_eq!(get(&ctl, "a").await.spec.power_state, PowerState::Running);
+    assert_eq!(ended(&ctl, op).await, None);
+    ctl.store.shutdown().await.unwrap();
+}
+
 /// One on no node is granted, then placed as any other that waits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_start_on_no_node_is_granted_and_placed() {

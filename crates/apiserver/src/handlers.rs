@@ -727,8 +727,8 @@ async fn delete_then(
     }
 }
 
-/// What the operation of a delete or a stop says while it waits. It does not name the node: tenants are not told
-/// where their instances run.
+/// What the operation of a delete or a stop says while it waits. It does not name the node: tenants are
+/// not told where their instances run.
 pub(crate) const WAITING: &str = "waiting for the instance's node to stop it";
 
 /// A new operation, not done, of the project `scope` with this uid, or with none where no project is; or

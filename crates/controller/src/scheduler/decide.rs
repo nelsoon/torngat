@@ -178,6 +178,6 @@ impl Candidates {
 /// What the node's record says about taking instances: `compute` held, neither the node nor the
 /// role made ineligible, and the role `ready` (one function of `api/`, #167), and the node
 /// `active`.
-pub(super) fn takes(n: &Node) -> bool {
+fn takes(n: &Node) -> bool {
     n.takes_instances() && n.status.phase == NodePhase::Active
 }

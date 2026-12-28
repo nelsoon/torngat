@@ -1,10 +1,10 @@
 //! Completes long-running operations from observed state.
 //!
 //! An instance carries `status.pending_operation`, of its create, a start or a stop, until it reaches
-//! its desired power state (or fails). Its completion writes the operation record (creating it if it is missing) and
-//! clears the link in one write (#157, owner's decision Q297 a+), so a crash or store error at any
-//! point leaves both or neither, and the next pass does what is left. An instance being deleted
-//! carries its delete's operation there instead, which [`crate::deletes`] finishes.
+//! its desired power state (or fails). Its completion writes the operation record (creating it if it
+//! is missing) and clears the link in one write (#157, owner's decision Q297 a+), so a crash or store
+//! error at any point leaves both or neither, and the next pass does what is left. An instance being
+//! deleted carries its delete's operation there instead, which [`crate::deletes`] finishes.
 //!
 //! The scheduler's pass completes the operations its view holds as due, several in flight through
 //! a window of their own beside its placements (#157 PR B2, owner's decision Q357 b): they place

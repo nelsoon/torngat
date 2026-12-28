@@ -85,7 +85,7 @@ node; without them no update can be made.
   created stopped with `power_state` `stopped`.
 - The permission is the one of the change, `compute.instances.update`: no role changes.
 - A start can now be refused after it was asked: its operation then ends with an error, whose new field `reason` is
-  `NODE_UNAVAILABLE` (the instance's node is down, or takes no instance) or `FROZEN`, and the instance stays stopped. Before, it
+  `NODE_UNAVAILABLE` (the instance's node is down, or its `compute` is not ready) or `FROZEN`, and the instance stays stopped. Before, it
   waited for its node.
 - `torngat instance start` and `instance stop` print the operation, not the instance, and take `--wait`.
 - An instance has one operation at a time: `409` names the one to wait for. A stop takes the place of a start.

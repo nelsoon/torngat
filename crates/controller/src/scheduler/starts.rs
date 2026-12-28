@@ -11,12 +11,11 @@ use std::sync::Arc;
 
 use tokio::task::JoinSet;
 use torngat_api::compute::{Instance, InstancePhase, PowerState};
-use torngat_api::node::Node;
+use torngat_api::node::{HealthState, Node, NodePhase, Role};
 use torngat_api::operation::OperationError;
 use torngat_seam::Fence;
 use torngat_store::{Condition, Key, LeadToken, Operation, StoreError, Transaction};
 
-use super::decide::takes;
 use super::view::Why;
 use super::{Outcome, ScheduleError, outcome};
 use crate::Sched;
@@ -65,6 +64,15 @@ impl No {
     }
 }
 
+/// Whether the record of `node` says that it can run what is on it. One made ineligible can: that closes
+/// it to new instances, not to its own.
+fn runs(node: &Node) -> bool {
+    let compute = node.health_of(Role::Compute);
+    node.status.phase == NodePhase::Active
+        && node.spec.roles.contains(&Role::Compute)
+        && compute.is_some_and(|h| h.state == HealthState::Ready)
+}
+
 impl Start {
     /// Whether it is granted; `live` asks whether its node is heard now.
     fn decide(&self, live: impl FnOnce(&Node) -> bool) -> Result<(), No> {
@@ -72,7 +80,7 @@ impl Start {
             return Err(No::Frozen);
         }
         match &self.node {
-            Some((node, _)) if takes(node) && live(node) => Ok(()),
+            Some((node, _)) if runs(node) && live(node) => Ok(()),
             None if self.inst.status.node.is_none() => Ok(()),
             _ => Err(No::NodeUnavailable),
         }
