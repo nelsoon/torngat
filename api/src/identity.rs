@@ -4,6 +4,7 @@ use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 
+use crate::iam::present;
 use crate::image::valid_provider_url;
 use crate::{Etag, Name, Object};
 
@@ -93,7 +94,8 @@ pub enum TokenAlgorithm {
     MlDsa87,
 }
 
-/// It holds no secret: Torngat has none of its own at any provider.
+/// It holds no secret. One that Torngat has at a provider is that of the client `web_client_id`, given
+/// by `:setWebClientSecret` and shown by no answer.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct IdentityProviderSpec {
@@ -139,7 +141,8 @@ pub struct IdentityProviderSpec {
     #[serde(default)]
     pub scopes: Vec<String>,
     /// The one of `audiences` that the pages of the web interface sign in with: a client registered at
-    /// the provider without a secret, as the pages can keep none. Without it nobody signs in in a browser with this
+    /// the provider without a secret, as the pages can keep none, or one whose secret was given by
+    /// `:setWebClientSecret`. Without it nobody signs in in a browser with this
     /// provider. A session of the web interface is made only of a token for this client. Of an
     /// organization's provider: nobody signs in with the platform's yet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -277,6 +280,59 @@ pub struct EnableIdentityProvider {
     /// comes late must not undo a stop made since.
     #[serde(default)]
     pub etag: Option<Etag>,
+}
+
+/// Gives the secret of an identity provider's client `web_client_id`, for a provider that signs nobody in
+/// in a browser without it. It takes the place of the one given before.
+///
+/// The body of `POST .../identityProviders/{provider}:setWebClientSecret`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SetWebClientSecret {
+    /// 1 to 255 printable ASCII characters, spaces among them (RFC 6749, A.2). It is sent to the provider
+    /// alone, and no answer has it. It cannot be used any more once the provider's `ca` or
+    /// `web_client_id` is changed, until it is given again.
+    pub client_secret: String,
+    /// If given, the provider must still be as it was read with this etag. Without it the secret is for
+    /// the provider as it is by then, also when somebody else changed its `ca` or `web_client_id` just
+    /// before.
+    #[cfg_attr(feature = "schema", schemars(with = "Etag"))]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub etag: Option<Etag>,
+}
+
+impl SetWebClientSecret {
+    /// The most characters of a secret.
+    pub const MAX_LEN: usize = 255;
+    /// What a secret is, for who is told that a text is none.
+    pub const WHAT: &str = "1 to 255 printable ASCII characters, spaces among them";
+
+    /// Whether `text` can be a client's secret: [`Self::WHAT`] (RFC 6749, A.2).
+    pub fn takes(text: &str) -> bool {
+        (1..=Self::MAX_LEN).contains(&text.len()) && text.bytes().all(|b| matches!(b, b' '..=b'~'))
+    }
+}
+
+impl std::fmt::Debug for SetWebClientSecret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SetWebClientSecret").finish_non_exhaustive()
+    }
+}
+
+/// What there is of the secret of an identity provider's client `web_client_id`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum WebClientSecret {
+    /// It was given for the provider as it is. One that was damaged since shows so too.
+    Set,
+    /// It was given for another `ca` or `web_client_id`, or cannot be read: give it again.
+    Unusable,
 }
 
 /// Server-set.

@@ -33,7 +33,9 @@ use uuid::Uuid;
 use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, invalid, retry_wait};
 use crate::handlers::{body, in_own_task, name, now, store_key};
-use crate::identity_providers::{Planned, Within, not_ahead, to_sign_in, usable, write_in};
+use crate::identity_providers::{
+    Planned, Within, not_ahead, shown_changed, to_sign_in, usable, write_in,
+};
 use crate::merge::Only;
 use crate::revision::etag;
 use crate::role_bindings::Administrator;
@@ -135,7 +137,7 @@ async fn give(
             Some(Err(StoreError::ConditionFailed { .. })) => continue,
             Some(Err(e)) => return Err(e.into()),
         };
-        return Ok(plan.answer(written));
+        return Ok(plan.answer(st, written).await);
     }
     let org = asked.org;
     Err(changed(&Scope::Organization { org }))
@@ -250,13 +252,13 @@ impl Plan {
     }
 
     /// `written`: the etag of what was written.
-    fn answer(self, written: Option<Etag>) -> Json<OrganizationAdministrator> {
+    async fn answer(self, st: &AppState, written: Option<Etag>) -> Json<OrganizationAdministrator> {
         let mut provider = self.provider;
         if !provider.operations.is_empty() {
             provider.record.metadata.etag = written;
         }
         Json(OrganizationAdministrator {
-            identity_provider: provider.record.into(),
+            identity_provider: shown_changed(st, provider.record).await,
             role_binding: self.administrator.shown(),
         })
     }

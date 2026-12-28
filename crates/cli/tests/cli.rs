@@ -1160,6 +1160,107 @@ async fn an_identity_provider_is_recorded_changed_and_deleted() {
     e.store.shutdown().await.unwrap();
 }
 
+/// The secret of a provider's web client is read on standard input or in a file, and nowhere else: not as
+/// an argument, and no output shows it, whether it was taken or not.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_cli_takes_the_secret_on_stdin_alone() {
+    const SECRET: &str = "Zq7~pX2.wL9_vT4";
+    let e = Env::new().await;
+    let key = torngat_keys::PlatformKey::generate().unwrap();
+    let secrets = torngat_controller::provider_secrets::ProviderSecrets::new(
+        e.store.clone(),
+        std::sync::Arc::new(key),
+    );
+    let mut state = testing::state(&e.store, e.dir.path());
+    let secrets = std::sync::Arc::new(secrets);
+    state.seam = state.seam.with_provider_secret_operations(secrets);
+    let seam = state.seam.clone();
+    let (chain, key) = (e.api_tls.0.as_bytes(), e.api_tls.1.as_bytes());
+    let api = serve_api(state, Listener::Loopback, chain, key).await;
+    e.ok(&["org", "create", "acme"]).await;
+    let issuer = "--issuer=https://idp.example";
+    let web = "--web-client-id=w";
+    e.ok(&["provider", "create", "acme/corp", issuer, web])
+        .await;
+    let opened = async || {
+        let record = Key::new("iam", ["orgs", "acme", "providers", "corp"]).unwrap();
+        let at = corp_as_stored(&e.store, record).await;
+        let opened = seam.open_provider_secret(at).await;
+        opened.ok().map(|secret| secret.expose().to_owned())
+    };
+    let run = async |args: &[&str], stdin: &[u8]| {
+        let args = [&["provider", "web-secret"][..], args].concat();
+        let args: Vec<String> = args.into_iter().map(str::to_owned).collect();
+        let o = exec_with(&e, &api, &args, None, stdin).await;
+        for text in [&o.stdout, &o.stderr] {
+            assert!(!text.contains(SECRET), "{args:?}: {text}");
+        }
+        o
+    };
+    let set = ["set", "acme/corp"];
+    let line = format!("{SECRET}\n");
+    let o = run(&set, line.as_bytes()).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(o.json()["status"]["web_client_secret"], "set");
+    // Without the end of the line.
+    assert_eq!(opened().await.as_deref(), Some(SECRET));
+    let o = run(&["remove", "acme/corp"], b"").await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(opened().await, None);
+    let file = e.dir.path().join("secret");
+    std::fs::write(&file, &line).unwrap();
+    let from_file = ["set", "acme/corp", "--secret-file", file.to_str().unwrap()];
+    let o = run(&from_file, b"another").await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(opened().await.as_deref(), Some(SECRET));
+    // Spaces are of the secret, at its end too; the end of the line, of either kind, is not.
+    let spaced = format!(" {SECRET} {SECRET} ");
+    let etag = o.json()["metadata"]["etag"].as_str().unwrap().to_owned();
+    let with_etag = ["set", "acme/corp", "--etag", etag.trim_matches('"')];
+    let o = run(&with_etag, format!("{spaced}\r\n").as_bytes()).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_eq!(opened().await, Some(spaced));
+    let another = etag.trim_matches('"').replace(|c: char| c != '0', "0");
+    let o = run(&["set", "acme/corp", "--etag", &another], line.as_bytes()).await;
+    assert_eq!(o.code, 1, "{}", o.stderr);
+    let o = run(&set, SECRET.repeat(17).as_bytes()).await;
+    assert_eq!(o.code, 0, "255 characters: {}", o.stderr);
+    let o = run(&set, line.as_bytes()).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    // Nothing of these is sent, and what was given before stays.
+    for (args, stdin, code) in [
+        (&["set", "acme/corp", SECRET][..], &b""[..], 2),
+        (&["set", "acme/corp", "--secret", SECRET], b"", 2),
+        (&set, b"", 1),
+        (&set, format!("{SECRET}\n{SECRET}\n").as_bytes(), 1),
+        (&set, format!("{SECRET}\n\n").as_bytes(), 1),
+        (&set, format!("{SECRET}\t{SECRET}").as_bytes(), 1),
+        (&set, format!("{SECRET}é").as_bytes(), 1),
+        (&set, b"\xff", 1),
+        (&set, b"\n", 1),
+        (&set, SECRET.repeat(400).as_bytes(), 1),
+        (&["set", "acme/corp", "--secret-file", "none"], b"", 1),
+    ] {
+        let o = run(args, stdin).await;
+        assert_eq!(o.code, code, "{args:?}: {}", o.stderr);
+    }
+    // With the reason: one character too many.
+    let o = run(&set, format!("{}s", SECRET.repeat(17)).as_bytes()).await;
+    let why = "1 to 255 printable ASCII characters";
+    assert!(o.code == 1 && o.stderr.contains(why), "{}", o.stderr);
+    assert_eq!(opened().await.as_deref(), Some(SECRET));
+    e.store.shutdown().await.unwrap();
+}
+
+/// `acme/corp` as the store has it now.
+async fn corp_as_stored(store: &torngat_store::Store, record: Key) -> torngat_seam::ProviderAt {
+    torngat_seam::ProviderAt {
+        organization: torngat_api::Name::new("acme").unwrap(),
+        provider: torngat_api::Name::new("corp").unwrap(),
+        revision: store.get(&record).await.unwrap().unwrap().revision,
+    }
+}
+
 /// `--platform` names the platform's own provider: every command, on its own
 /// record, and none of an organization's. One of the two is named, never both.
 #[tokio::test(flavor = "multi_thread")]

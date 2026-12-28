@@ -53,7 +53,7 @@ use crate::role_bindings::role_as;
 use crate::routes::{self, Access, Place, ScopeFrom, Side};
 use crate::sending::Answers;
 use crate::tenancy::path;
-use crate::tokens::{self, Presented, SignedInBy, Vouched};
+use crate::tokens::{self, Presented, SignIn, SignedInBy, Vouched};
 use crate::web::take_cookies;
 use crate::{ApiError, AppState, Gate, Listener, body_time, places, query};
 
@@ -1635,6 +1635,11 @@ pub struct Authorized {
 }
 
 impl Authorized {
+    /// What this side checks sign-ins with; `None` where nobody signs in.
+    pub(crate) fn tokens(&self) -> Option<&SignIn> {
+        self.gate.tokens.as_ref()
+    }
+
     /// Who makes the request.
     pub(crate) fn principal(&self) -> &Principal {
         &self.caller.principal

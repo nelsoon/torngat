@@ -436,6 +436,8 @@ an organization is frozen, its projects. Everything else stays refused.
 - The customer's people still sign in, read everything, list the freezes, and open the consoles of instances.
 - They can disable an identity provider of their organization, as that only takes access away. They cannot enable it again
   before the lift.
+- They can take away the [secret of an identity provider's web client](identity-providers.md#the-secret-of-a-web-client), and give
+  none before the lift.
 - They can turn off a [service account](changes.md#service-accounts-can-be-recorded) and remove a key of it, for the same
   reason. They cannot add a key, nor make, turn on or delete an account.
 - They can delete what their organization says of [another one](../user/other-organizations.md) (`torngat outside delete`),

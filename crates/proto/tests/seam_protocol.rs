@@ -152,6 +152,8 @@ fn the_seam_s_calls_are_the_pinned_list() {
         "Project.End",
         "Uid.New",
         "Scheduler.State",
+        "Provider.SealSecret",
+        "Provider.OpenSecret",
     ];
     /// The calls let through the word `member`, by name: none changes Raft's voters.
     const MEMBER_RECORDS: &[&str] = &[
@@ -332,6 +334,8 @@ fn no_seam_field_is_a_cluster_key() {
         // A volume's key, and a backup sealed for the recovery code.
         "key",
         "chunk",
+        // The client secret of an organization's identity provider (Q829 a).
+        "client_secret",
         // Fingerprints of administrator keys: public.
         "by_sha256",
         "sha256",
@@ -573,6 +577,64 @@ fn seam_uids_encode_as_known_answers() {
         answer: Some(Answer::Failed(not_issued)),
     };
     assert_eq!(failed.encode_to_vec(), [0x12, 2, 0x72, 0]); // failed { uid_not_issued }
+}
+
+/// Protocol 19 (#558): the encoding of the two operations on the client secret of an organization's
+/// identity provider. Added beside the vectors above, which are never edited.
+#[test]
+fn seam_provider_secrets_encode_as_known_answers() {
+    use v1::provider_open_secret_answer::Answer;
+    let provider = || {
+        Some(v1::ProviderAt {
+            organization: "o".into(),
+            provider: "p".into(),
+            revision: 300,
+        })
+    };
+    // provider { organization: "o", provider: "p", revision: 300 }
+    let named = [0x0a, 9, 0x0a, 1, b'o', 0x12, 1, b'p', 0x18, 0xac, 0x02];
+    let seal = v1::ProviderSealSecretRequest {
+        provider: provider(),
+        client_secret: vec![7, 7],
+        by: "b".into(),
+        proof: Some(v1::Proof::default()),
+    };
+    let rest = [0x12, 2, 7, 7, 0x1a, 1, b'b', 0x22, 0]; // client_secret, by, proof {}
+    assert_eq!(seal.encode_to_vec(), [&named[..], &rest].concat());
+    let open = v1::ProviderOpenSecretRequest {
+        provider: provider(),
+    };
+    assert_eq!(open.encode_to_vec(), named);
+    let secret = v1::ProviderOpenSecretAnswer {
+        answer: Some(Answer::ClientSecret(vec![7, 7])),
+    };
+    assert_eq!(secret.encode_to_vec(), [0x0a, 2, 7, 7]);
+    let failed = v1::ProviderOpenSecretAnswer {
+        answer: Some(Answer::Failed(v1::OpFailure {
+            kind: Some(v1::op_failure::Kind::Conflict("b".into())),
+        })),
+    };
+    assert_eq!(failed.encode_to_vec(), [0x12, 3, 0x1a, 1, b'b']); // failed { conflict: "b" }
+}
+
+/// Neither message that carries such a secret shows it when it is printed.
+#[test]
+fn a_provider_s_client_secret_is_in_no_debug_output() {
+    let seal = v1::ProviderSealSecretRequest {
+        provider: None,
+        client_secret: b"wXyZ".to_vec(),
+        by: "b".into(),
+        proof: None,
+    };
+    let opened = v1::ProviderOpenSecretAnswer {
+        answer: Some(v1::provider_open_secret_answer::Answer::ClientSecret(
+            b"wXyZ".to_vec(),
+        )),
+    };
+    for shown in [format!("{seal:?}"), format!("{opened:?}")] {
+        assert!(!shown.contains("wXyZ"), "{shown}");
+        assert!(!shown.contains("119"), "as a list of bytes: {shown}");
+    }
 }
 
 /// Protocol 6 (#144 S2-6b): the encoding of what `Describe` adds (the mode, the run, the release),

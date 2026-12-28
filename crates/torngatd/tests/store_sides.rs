@@ -127,6 +127,8 @@ const OPERATIONS: &[&str] = &[
     "Node.RenewalToken",
     "Node.Remove",
     "Project.End",
+    "Provider.OpenSecret",
+    "Provider.SealSecret",
     "Scheduler.State",
     "Server.Certificate",
     "Uid.New",
@@ -231,6 +233,10 @@ const SIDES: &[(&str, &[Side])] = &[
     ("crates/controller/src/node_index", &[Serving]),
     ("crates/controller/src/node_refs.rs", &[Scheduling]),
     ("crates/controller/src/ops.rs", &[Scheduling]),
+    (
+        "crates/controller/src/provider_secrets.rs",
+        &[Op("Provider.SealSecret"), Op("Provider.OpenSecret")],
+    ),
     ("crates/controller/src/reachability.rs", &[Scheduling]),
     ("crates/controller/src/removals.rs", &[Scheduling]),
     // The scheduling code's context and its round (#144 S2-4b): through the scheduling caller's
@@ -4207,6 +4213,8 @@ fn the_list_of_operations_is_pinned() {
         "Project.End",
         "Uid.New",
         "Scheduler.State",
+        "Provider.SealSecret",
+        "Provider.OpenSecret",
     ];
     /// On the wire in a service of its own, asked the other way (the controller program asks, the
     /// serving program answers), and that service's call (#144 S2-6b).

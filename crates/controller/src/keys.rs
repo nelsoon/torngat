@@ -140,6 +140,11 @@ pub fn all_keys() -> Result<Prefix, KeyError> {
     Prefix::new("keys", [])
 }
 
+/// The record of an organization's identity provider, which the customers' API makes.
+pub fn provider(org: &Name, name: &Name) -> Result<Key, KeyError> {
+    Key::new("iam", ["orgs", org.as_str(), "providers", name.as_str()])
+}
+
 /// Which platform key the cluster uses ([`crate::volume_keys::PlatformKeyRecord`]).
 pub fn platform_key() -> Result<Key, KeyError> {
     Key::new("keys", ["platform"])

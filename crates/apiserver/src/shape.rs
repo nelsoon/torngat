@@ -323,6 +323,7 @@ wire!(
     iam::UpdateRoleRequest,
     identity::DisableIdentityProvider,
     identity::EnableIdentityProvider,
+    identity::SetWebClientSecret,
     iam::CreateServiceAccountKeyRequest,
     iam::CreateServiceAccountRequest,
     iam::ServiceAccountSpec,

@@ -325,6 +325,7 @@ ServiceAccountSpecPatch
 ServiceAccountStatus
 SessionInfo
 SetUpOrganization
+SetWebClientSecret
 SignInProvider
 SignInProviders
 SlotContents
@@ -382,5 +383,6 @@ VolumeTypeSpecInput
 VolumeTypeSpecPatch
 VolumeView
 VolumeViewList
+WebClientSecret
 WhoAmI
 WithdrawForce

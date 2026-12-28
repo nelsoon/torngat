@@ -8,7 +8,8 @@
 //! (`OpFailure`), never a status: `FAILED_PRECONDITION` is the gate's refusal of the protocol
 //! number or of the store only, which the client takes as a fault its program ends on
 //! (`no_operation_answers_failed_precondition_as_a_status`). An answer that holds a volume's key
-//! erases it when dropped, sent or not (`torngat_proto::seam::v1::VolumeKeyAnswer`).
+//! erases it when dropped, sent or not (`torngat_proto::seam::v1::VolumeKeyAnswer`), and so
+//! does one that holds a provider's client secret.
 //!
 //! The eight of S2-3c (#144 S2-5d: the six on member records, `AdminKeys.Replace`, `Level.Hold`)
 //! are plain functions of the handle like the three of S2-2: no rule and no list here, and no time
@@ -243,6 +244,33 @@ impl v1::operations_server::Operations for Ops {
                     .await
                     .to_wire()
             },
+        )
+        .await
+    }
+
+    async fn provider_seal_secret(
+        &self,
+        r: Request<v1::ProviderSealSecretRequest>,
+    ) -> Result<Response<v1::OpAnswer>, Status> {
+        self.op(
+            r,
+            Wire::from_wire,
+            |seam, (at, secret, by, proof)| async move {
+                let sealed = seam.seal_provider_secret(&at, &secret, &by, proof).await;
+                sealed.to_wire()
+            },
+        )
+        .await
+    }
+
+    async fn provider_open_secret(
+        &self,
+        r: Request<v1::ProviderOpenSecretRequest>,
+    ) -> Result<Response<v1::ProviderOpenSecretAnswer>, Status> {
+        self.op(
+            r,
+            |m| wire::required(m.provider, "a provider"),
+            |seam, at| async move { seam.open_provider_secret(at).await.to_wire() },
         )
         .await
     }

@@ -1,6 +1,7 @@
 //! `torngat provider`: the identity providers of an organization, or of the platform.
 
 use std::cell::Cell;
+use std::io::{IsTerminal as _, Read as _};
 use std::path::{Path, PathBuf};
 
 use clap::{Args, Subcommand};
@@ -8,6 +9,8 @@ use serde_json::{Value, json};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use torngat_api::Name;
+use torngat_api::identity::SetWebClientSecret;
+use zeroize::Zeroizing;
 
 use crate::Cli;
 use crate::access::warn_of_few;
@@ -113,7 +116,7 @@ pub(crate) struct Settings {
     #[arg(long = "client-id")]
     client_ids: Vec<String>,
     /// The client id that the web interface signs people in with, registered at the provider without a
-    /// secret. It is accepted beside those of --client-id. Without it nobody signs in in a browser with
+    /// secret, or with one that is given by `torngat provider web-secret set`. It is accepted beside those of --client-id. Without it nobody signs in in a browser with
     /// this provider
     #[arg(long, value_name = "ID")]
     web_client_id: Option<String>,
@@ -361,6 +364,10 @@ pub(crate) enum ProviderCmd {
     /// Accept the tokens of a disabled provider again, with keys fetched again: a minute after the
     /// last change of its keys at the earliest
     Enable(One),
+    /// The secret of the client that --web-client-id names, for a provider that signs nobody in in a
+    /// browser without it
+    #[command(subcommand)]
+    WebSecret(WebSecretCmd),
     /// Delete a provider that is disabled and whose users and groups have no role any more (`torngat
     /// access list`). Its name cannot be used again there
     Delete {
@@ -371,6 +378,95 @@ pub(crate) enum ProviderCmd {
         #[arg(long, value_parser = parse_etag)]
         etag: Option<String>,
     },
+}
+
+#[derive(Subcommand, Debug)]
+pub(crate) enum WebSecretCmd {
+    /// Give it, on standard input or in a file, never as an argument: 1 to 255 printable ASCII
+    /// characters, spaces among them, on one line. It takes the place of the one given before. After a
+    /// change of the provider's certificate authority or of its --web-client-id it is given again
+    Set {
+        /// ORG/PROVIDER
+        #[arg(value_parser = parse_provider)]
+        name: ProviderName,
+        /// A file with the secret, in place of standard input
+        #[arg(long, value_parser = path_arg())]
+        secret_file: Option<PathBuf>,
+        /// Only if the provider is still as this etag names it: nobody changed since where the secret
+        /// is sent
+        #[arg(long, value_parser = parse_etag)]
+        etag: Option<String>,
+    },
+    /// Take it away
+    Remove {
+        /// ORG/PROVIDER
+        #[arg(value_parser = parse_provider)]
+        name: ProviderName,
+    },
+}
+
+/// The secret in `file`, or on standard input, without the end of its line: what the API takes for one.
+/// An error never shows it.
+fn web_secret_in(file: Option<&Path>) -> Result<Zeroizing<String>, String> {
+    // Room for all that is read, so that its growth leaves no copy behind: a secret, the end of its
+    // line, and one byte that is too many.
+    let most = SetWebClientSecret::MAX_LEN + 3;
+    let mut text = Zeroizing::new(String::with_capacity(most));
+    let (from, read) = if let Some(file) = file {
+        let read =
+            std::fs::File::open(file).and_then(|f| f.take(most as u64).read_to_string(&mut text));
+        ("the file given to --secret-file", read)
+    } else {
+        let stdin = std::io::stdin();
+        if stdin.is_terminal() {
+            return Err(
+                "give the secret on standard input from a file or a program, or with --secret-file: \
+                 typed here it would be shown"
+                    .into(),
+            );
+        }
+        let read = stdin.lock().take(most as u64).read_to_string(&mut text);
+        ("standard input", read)
+    };
+    let bad = || {
+        format!(
+            "{from} does not hold a client secret alone, on one line: {}",
+            SetWebClientSecret::WHAT
+        )
+    };
+    match read {
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Err(bad()),
+        Err(e) => return Err(format!("{from} cannot be read: {e}")),
+        Ok(_) => {}
+    }
+    let line = text.strip_suffix('\n').unwrap_or(&text);
+    let secret = line.strip_suffix('\r').unwrap_or(line);
+    if !SetWebClientSecret::takes(secret) {
+        return Err(bad());
+    }
+    Ok(Zeroizing::new(secret.to_owned()))
+}
+
+/// `torngat provider web-secret`.
+async fn web_secret(c: &Client, cmd: &WebSecretCmd) -> Result<(), String> {
+    let (ProviderName { org, provider }, method, body) = match cmd {
+        WebSecretCmd::Set {
+            name,
+            secret_file,
+            etag,
+        } => {
+            let secret = web_secret_in(secret_file.as_deref())?;
+            let mut body = json!({"client_secret": secret.as_str()});
+            if let Some(etag) = etag {
+                body["etag"] = json!(format!("\"{etag}\""));
+            }
+            (name, "setWebClientSecret", body)
+        }
+        WebSecretCmd::Remove { name } => (name, "removeWebClientSecret", json!({})),
+    };
+    let path = format!("{}/{provider}", collection(org));
+    answer(&action(c, &path, method, &body).await?);
+    Ok(())
 }
 
 pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), String> {
@@ -466,6 +562,7 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &ProviderCmd) -> Result<(), 
             login_file(c, org, client_id.as_deref(), redirect, &read["spec"])
         }
         ProviderCmd::Enable(one) => enable(c, one).await,
+        ProviderCmd::WebSecret(cmd) => web_secret(c, cmd).await,
         ProviderCmd::Delete { one, etag } => {
             let named = etag.as_ref().map(|e| format!("?etag=%22{e}%22"));
             let path = one.path()? + &named.unwrap_or_default();

@@ -215,7 +215,7 @@ fn the_customers_description_holds_no_operator_route_or_type() {
 /// what is in it); an operation, of which a tenant reads all that is recorded (`Operation`); and the role
 /// binding of an organization's administrator, which the operator names
 /// (`RoleBinding` and what is in it): the customer lists it too.
-const SHARED_TYPES: [&str; 48] = [
+const SHARED_TYPES: [&str; 49] = [
     "AccountOwner",
     "Burst",
     "Checksum",
@@ -264,6 +264,7 @@ const SHARED_TYPES: [&str; 48] = [
     "UploadPart",
     "ViewMeta",
     "VolumePhase",
+    "WebClientSecret",
 ];
 
 /// A customer is told that and why there is a freeze: not who made it, what changed or what the
@@ -912,6 +913,8 @@ POST /v1/orgs/{org}/emergency:enrol iam.emergency.enrol
 POST /v1/orgs/{org}/emergency:signIn iam.emergency.signIn
 POST /v1/orgs/{org}/identityProviders/{provider}:disable iam.identityProviders.disable
 POST /v1/orgs/{org}/identityProviders/{provider}:enable iam.identityProviders.enable
+POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret iam.identityProviders.removeWebClientSecret
+POST /v1/orgs/{org}/identityProviders/{provider}:setWebClientSecret iam.identityProviders.setWebClientSecret
 POST /v1/orgs/{org}/projects/{project}/images/{image}/upload:finish compute.images.finishUpload
 POST /v1/orgs/{org}/projects/{project}/roleBindings iam.projectRoleBindings.create
 POST /v1/orgs/{org}/projects/{project}/tagBindings iam.projectTagBindings.create

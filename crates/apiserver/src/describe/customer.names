@@ -189,6 +189,7 @@ ServiceAccountSpecInput
 ServiceAccountSpecPatch
 ServiceAccountStatus
 SessionInfo
+SetWebClientSecret
 SignInProvider
 SignInProviders
 Status
@@ -223,4 +224,5 @@ VolumeSpecSample
 VolumeStatusView
 VolumeView
 VolumeViewList
+WebClientSecret
 WhoAmI

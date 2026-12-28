@@ -94,6 +94,24 @@ fn bearer(value: &[u8]) -> Option<Token> {
         .then(|| Token(Arc::new(Zeroizing::new(token.to_vec()))))
 }
 
+impl SignIn {
+    /// Whether the provider of `record`, in the organization of this uid, takes a code with the secret
+    /// of a client. `None`: its document is not held, and is fetched if it may be now.
+    pub(crate) fn takes_a_secret(
+        &self,
+        organization: Uuid,
+        record: &IdentityProvider,
+    ) -> Option<bool> {
+        let of = Record {
+            provider: &checks(record),
+            organization,
+            certificate: record.spec.trusted_certificate(),
+        };
+        let keys = self.0.keys.keys(of, std::time::Instant::now())?;
+        Some(keys.exchanges_codes())
+    }
+}
+
 /// What tokens and service accounts' keys are checked with, shared by its clones, and the address that
 /// asks, if its refusals are counted.
 #[derive(Debug, Clone)]

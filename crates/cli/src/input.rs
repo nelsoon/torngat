@@ -630,6 +630,7 @@ mod tests {
         "provider-ca",
         "issuer-ca-file",
         "client-secret-file",
+        "secret-file",
         "file",
         "expression-file",
         "object-file",

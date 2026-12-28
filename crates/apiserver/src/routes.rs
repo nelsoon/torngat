@@ -1912,16 +1912,34 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
             .with_methods(&[
                 (identity_providers::DISABLE, IamIdentityProvidersUpdate),
                 (identity_providers::ENABLE, IamIdentityProvidersUpdate),
+                (identity_providers::SET_SECRET, IamIdentityProvidersUpdate),
+                (
+                    identity_providers::REMOVE_SECRET,
+                    IamIdentityProvidersUpdate,
+                ),
             ])
-            .with_past_a_freeze(&[identity_providers::DISABLE]),
+            .with_past_a_freeze(&[
+                identity_providers::DISABLE,
+                identity_providers::REMOVE_SECRET,
+            ]),
         custom(
             identity_providers::DISABLE,
             identity_providers::disable_identity_provider,
         ),
-        vec![custom(
-            identity_providers::ENABLE,
-            identity_providers::enable_identity_provider,
-        )],
+        vec![
+            custom(
+                identity_providers::ENABLE,
+                identity_providers::enable_identity_provider,
+            ),
+            custom(
+                identity_providers::SET_SECRET,
+                identity_providers::set_web_client_secret,
+            ),
+            custom(
+                identity_providers::REMOVE_SECRET,
+                identity_providers::remove_web_client_secret,
+            ),
+        ],
     )
     .add(
         Delete,
@@ -2976,10 +2994,11 @@ mod tests {
     /// turning off (`a_frozen_customer_can_still_turn_an_account_off`).
     #[test]
     fn what_passes_a_freeze_known_answer() {
-        const KNOWN: [&str; 6] = [
+        const KNOWN: [&str; 7] = [
             "GET /v1/orgs/{org}/projects/{project}/images/{image}/upload",
             "POST /v1/orgs/{org}/emergency:removePasskey",
             "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
+            "POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret",
             "PATCH /v1/orgs/{org}/serviceAccounts/{account}",
             "DELETE /v1/orgs/{org}/serviceAccounts/{account}/keys/{key}",
             "DELETE /v1/orgs/{org}/outsideOrganizations/{other}",
@@ -3169,6 +3188,7 @@ mod tests {
             named(&|c| !reads(c) && c.shape.body.is_none()),
             known(
                 "POST /v1/orgs/{org}/emergency:challenge\n\
+                 POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret\n\
                  POST /v1/orgs/{org}/projects/{project}/images/{image}/upload:finish\n\
                  POST /v1/platform/images/{image}/upload:finish\n\
                  POST /v1/platform/members/{node}:renew"
@@ -3262,6 +3282,18 @@ mod tests {
                 ":enable",
                 "enable_identity_provider",
                 "EnableIdentityProvider",
+                provider,
+            ),
+            (
+                ":setWebClientSecret",
+                "set_web_client_secret",
+                "SetWebClientSecret",
+                provider,
+            ),
+            (
+                ":removeWebClientSecret",
+                "remove_web_client_secret",
+                "-",
                 provider,
             ),
         ];
@@ -3668,6 +3700,8 @@ PATCH /v1/orgs/{org}/identityProviders/{provider} iam.identityProviders.update
 POST /v1/orgs/{org}/identityProviders/{provider} iam.identityProviders.update
 POST /v1/orgs/{org}/identityProviders/{provider}:disable iam.identityProviders.update
 POST /v1/orgs/{org}/identityProviders/{provider}:enable iam.identityProviders.update
+POST /v1/orgs/{org}/identityProviders/{provider}:setWebClientSecret iam.identityProviders.update
+POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret iam.identityProviders.update
 DELETE /v1/orgs/{org}/identityProviders/{provider} iam.identityProviders.delete
 GET /v1/orgs/{org}/constraints tenancy.constraints.get
 PUT /v1/orgs/{org}/constraints tenancy.constraints.update
@@ -3987,6 +4021,8 @@ PATCH /v1/orgs/{org}/identityProviders/{provider}: admin
 POST /v1/orgs/{org}/identityProviders/{provider}: admin
 POST /v1/orgs/{org}/identityProviders/{provider}:disable: admin
 POST /v1/orgs/{org}/identityProviders/{provider}:enable: admin
+POST /v1/orgs/{org}/identityProviders/{provider}:setWebClientSecret: admin
+POST /v1/orgs/{org}/identityProviders/{provider}:removeWebClientSecret: admin
 DELETE /v1/orgs/{org}/identityProviders/{provider}: admin
 GET /v1/orgs/{org}/emergency: admin, auditor
 POST /v1/orgs/{org}/emergency:removePasskey: admin

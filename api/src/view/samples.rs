@@ -226,6 +226,12 @@ pub const IDENTITY_PROVIDER_SHOWN: &[&str] = &[
 
 pub const IDENTITY_PROVIDER_HIDDEN: &[&str] = &[];
 
+/// What a provider's view shows beside it, of a record of its own.
+pub const IDENTITY_PROVIDER_APART: &[&str] = &[
+    "status.web_client_secret",
+    "status.web_client_secret_set_time",
+];
+
 /// The fields of a [`RoleBinding`] of a predefined role on a project.
 pub const ROLE_BINDING_SHOWN: &[&str] = &[
     "metadata.create_time",

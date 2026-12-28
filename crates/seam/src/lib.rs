@@ -65,6 +65,7 @@ pub mod operations;
 mod organization_state;
 mod platform_images;
 pub mod project_key;
+pub mod provider_secret;
 pub mod record;
 pub mod relay;
 mod remove_instance;
@@ -103,8 +104,9 @@ pub use on_node::{compute_removal, on_node};
 pub use operations::{
     AdminKey, AdminKeys, AskLeader, BACKUP_BUSY, BackupFuture, BackupOperations, BootQuote,
     Certificate, Challenge, EndWait, FileKeyJoin, FirstCertificates, FromLeader, KeyFuture,
-    OpError, OpFuture, Operations, PlatformKeyOperations, Proof, SealedBackup, Secret,
-    ServerCertificates, TpmAnswer, TpmJoin, VolumeKeyAnswer, VolumeKeyRecord,
+    OpError, OpFuture, Operations, PlatformKeyOperations, Proof, ProviderAt,
+    ProviderSecretOperations, SealedBackup, Secret, ServerCertificates, TpmAnswer, TpmJoin,
+    VolumeKeyAnswer, VolumeKeyRecord,
 };
 pub use remove_instance::remove_instance;
 pub use scheduler_state::SchedulerSays;
@@ -651,6 +653,9 @@ struct Here {
     /// The controller program's operation that uses the platform key, `Volume.Key`
     /// ([`PlatformKeyOperations`]), on every controller's handle.
     platform: Option<Arc<dyn PlatformKeyOperations>>,
+    /// Its two on the client secret of an identity provider ([`ProviderSecretOperations`]), on every
+    /// controller's handle.
+    provider_secrets: Option<Arc<dyn ProviderSecretOperations>>,
     /// The controller program's backup, `Backup.Make` ([`BackupOperations`]), on the handle the
     /// API asks.
     backup: Option<Arc<dyn BackupOperations>>,
@@ -759,6 +764,7 @@ impl Seam {
                 node,
                 operations: None,
                 platform: None,
+                provider_secrets: None,
                 backup: None,
                 server_certificates: None,
                 fence,
@@ -774,8 +780,8 @@ impl Seam {
     }
 
     /// The customers' program's handle (#571) on what this one, of the first form, is on: under
-    /// that caller's lists, with the operations it was given but the backup's and the platform
-    /// key's, which no call of those lists asks. In the second form it is returned as it is, for its own
+    /// that caller's lists, with the operations it was given but the backup's and the volumes'
+    /// keys', which no call of those lists asks. In the second form it is returned as it is, for its own
     /// caller, which [`server::Server::new`] refuses.
     pub fn for_customers(&self) -> Self {
         let mut seam = self.clone();
@@ -857,6 +863,19 @@ impl Seam {
     ) -> Self {
         if let Some(h) = self.here_mut() {
             h.platform = Some(platform);
+        }
+        self
+    }
+
+    /// This handle, with the controller program's operations on the client secrets of identity
+    /// providers (`torngat_controller`'s, given by `Controller::new`). Without them, both are refused
+    /// ([`OpError::Unimplemented`]). In the second form the handle is returned unchanged.
+    pub fn with_provider_secret_operations(
+        mut self,
+        secrets: Arc<dyn ProviderSecretOperations>,
+    ) -> Self {
+        if let Some(h) = self.here_mut() {
+            h.provider_secrets = Some(secrets);
         }
         self
     }
@@ -1763,6 +1782,41 @@ impl Seam {
                 key: Err(OpError::Unimplemented(operations::NO_VOLUME_KEYS.into())),
             },
         }
+    }
+
+    /// `Provider.SealSecret` ([`ProviderSecretOperations::seal_provider_secret`]).
+    pub async fn seal_provider_secret(
+        &self,
+        at: &ProviderAt,
+        secret: &Arc<torngat_keys::Text>,
+        by: &str,
+        proof: Proof,
+    ) -> Result<(), OpError> {
+        let secrets = self.provider_secrets("ProviderSealSecret")?;
+        if let Form::Here(_) = self.form {
+            self.may_rest_on(&proof)?;
+        }
+        let (at, secret, by) = (at.clone(), secret.clone(), by.to_owned());
+        secrets.seal_provider_secret(at, secret, by, proof).await
+    }
+
+    /// `Provider.OpenSecret` ([`ProviderSecretOperations::open_provider_secret`]).
+    pub async fn open_provider_secret(
+        &self,
+        at: ProviderAt,
+    ) -> Result<torngat_keys::Text, OpError> {
+        let secrets = self.provider_secrets("ProviderOpenSecret")?;
+        secrets.open_provider_secret(at).await
+    }
+
+    /// The operations on providers' secrets, for the one called `call` on the caller's list.
+    fn provider_secrets(&self, call: &str) -> Result<&dyn ProviderSecretOperations, OpError> {
+        self.may_operate(call)?;
+        let secrets: Option<&dyn ProviderSecretOperations> = match &self.form {
+            Form::Here(h) => h.provider_secrets.as_deref(),
+            Form::There(c) => Some(c),
+        };
+        secrets.ok_or_else(|| OpError::Unimplemented(operations::NO_PROVIDER_SECRETS.into()))
     }
 
     /// `Backup.Make` ([`BackupOperations::make_backup`]): the backup sealed for the recovery code,

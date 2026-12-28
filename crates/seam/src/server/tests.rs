@@ -224,6 +224,7 @@ async fn serve(with: With) -> Served {
         seam = seam
             .with_operations(f.clone())
             .with_platform_key_operations(f.clone())
+            .with_provider_secret_operations(f.clone())
             .with_backup_operations(f);
     }
     if let Some(m) = with.member_certificates {
@@ -1987,6 +1988,33 @@ impl crate::PlatformKeyOperations for Fake {
     }
 }
 
+/// The secret a test's `Provider.OpenSecret` gives.
+const CLIENT_SECRET: &str = "a+secret/é ";
+
+fn client_secret(text: &str) -> torngat_keys::Text {
+    torngat_keys::Text::new(zeroize::Zeroizing::new(text.to_owned())).unwrap()
+}
+
+impl crate::ProviderSecretOperations for Fake {
+    fn seal_provider_secret(
+        &self,
+        at: crate::ProviderAt,
+        secret: Arc<torngat_keys::Text>,
+        by: String,
+        proof: crate::Proof,
+    ) -> crate::OpFuture<'_, ()> {
+        let asked = format!("seal {at:?} {} {by} {proof:?}", secret.expose());
+        Box::pin(self.answer(asked, ()))
+    }
+
+    fn open_provider_secret(
+        &self,
+        at: crate::ProviderAt,
+    ) -> crate::OpFuture<'_, torngat_keys::Text> {
+        Box::pin(self.answer(format!("open {at:?}"), client_secret(CLIENT_SECRET)))
+    }
+}
+
 impl crate::BackupOperations for Fake {
     fn make_backup(&self) -> crate::BackupFuture<'_> {
         let backup = self
@@ -2007,6 +2035,7 @@ fn handle(s: &Served, f: &Arc<Fake>) -> Seam {
     Seam::serving(s.store.clone(), Some(n("n1")))
         .with_operations(f.clone())
         .with_platform_key_operations(f.clone())
+        .with_provider_secret_operations(f.clone())
         .with_backup_operations(f.clone())
 }
 
@@ -2058,6 +2087,7 @@ fn file_join() -> crate::FileKeyJoin {
 #[tokio::test(flavor = "multi_thread")]
 async fn every_operation_crosses_the_socket_with_its_arguments_and_answer() {
     use crate::{BackupOperations as _, Operations as _, PlatformKeyOperations as _};
+    use crate::{Proof, ProviderSecretOperations as _};
     let f = Arc::new(Fake {
         backup: std::sync::Mutex::new(Some(vec![5; 3])),
         ..Default::default()
@@ -2170,6 +2200,31 @@ async fn every_operation_crosses_the_socket_with_its_arguments_and_answer() {
                 .await;
             assert_eq!(*key.key.unwrap().expose(), KEY);
         }
+        let at = || crate::ProviderAt {
+            organization: n("o"),
+            provider: n("p"),
+            revision: 300,
+        };
+        let secret = Arc::new(client_secret("s ê"));
+        let proof = || {
+            Proof::new(vec![torngat_store::Condition::Revision {
+                key: self::key("iam/orgs/o/a"),
+                revision: 4,
+            }])
+        };
+        let shown = alike(
+            Some(&f),
+            c.seal_provider_secret(at(), secret.clone(), "b".into(), proof()),
+            h.seal_provider_secret(&at(), &secret, "b", proof()),
+        )
+        .await;
+        assert_eq!(shown == "Ok(())", refused.is_none(), "{shown}");
+        let opened = c.open_provider_secret(at()).await;
+        if let Ok(opened) = &opened {
+            assert_eq!(opened.expose(), CLIENT_SECRET);
+        }
+        let shown = alike(Some(&f), async { opened }, h.open_provider_secret(at())).await;
+        assert!(!shown.contains("secret/"), "{shown}");
         alike(Some(&f), c.make_backup(), h.make_backup()).await;
         assert_eq!(c.fault(), None);
     }

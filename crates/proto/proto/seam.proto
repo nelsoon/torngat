@@ -233,6 +233,14 @@ service Operations {
   // and until the scheduling program said something; `paused { scheduler_not_running }` on a leader
   // that has had no scheduling program for 5 s, since when. Reads and writes no record.
   rpc SchedulerState(SchedulerStateRequest) returns (SchedulerStateAnswer);
+  // `Provider.SealSecret` (protocol 19, #558): keeps the client secret of an organization's
+  // identity provider, sealed by the controller program for that provider as it is at the
+  // revision named, in place of any it had. `failed { conflict }` when it is at another one.
+  rpc ProviderSealSecret(ProviderSealSecretRequest) returns (OpAnswer);
+  // `Provider.OpenSecret` (protocol 19, #558): that secret, for one request to the provider as it is
+  // at the revision named. `failed { refused }` for one that is disabled, or whose `ca` or
+  // `web_client_id` is not what the secret was set for.
+  rpc ProviderOpenSecret(ProviderOpenSecretRequest) returns (ProviderOpenSecretAnswer);
 }
 
 // `Node.ProveBoot` (protocol 6, #144 S2-6b), the boot proof's relay: the serving caller only, a
@@ -1109,6 +1117,34 @@ message VolumeKeyAnswer {
   oneof answer {
     bytes key = 2;
     OpFailure failed = 3;
+  }
+}
+
+// An organization's identity provider as its caller read it.
+message ProviderAt {
+  string organization = 1;
+  string provider = 2;
+  // Of its record.
+  uint64 revision = 3;
+}
+
+message ProviderSealSecretRequest {
+  ProviderAt provider = 1;
+  // 1 to 255 bytes of text.
+  bytes client_secret = 2;
+  // Who sets it, for the record.
+  string by = 3;
+  Proof proof = 4;
+}
+
+message ProviderOpenSecretRequest {
+  ProviderAt provider = 1;
+}
+
+message ProviderOpenSecretAnswer {
+  oneof answer {
+    bytes client_secret = 1;
+    OpFailure failed = 2;
   }
 }
 

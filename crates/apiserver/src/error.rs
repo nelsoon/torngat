@@ -179,6 +179,13 @@ pub enum ApiError {
     /// all along ([`crate::formulas`]). Nothing was done: `503` with `Retry-After`.
     #[error("a formula cannot be checked now, so nothing was made or changed: retry")]
     FormulasUnanswered,
+    /// The discovery document of an organization's identity provider is not held, and is asked for if
+    /// that may be now ([`torngat_oidc::ProviderKeys::keys`]). Nothing was done.
+    #[error(
+        "the identity provider's own description is not here yet, so nothing was done: retry. If it \
+         stays so, the provider does not answer, or its ca is not right"
+    )]
+    ProviderUnread,
     #[error("service unavailable, retry")]
     Unavailable,
     /// The controller program gives no uid now for the object to make (too many are asked for, it does
@@ -441,6 +448,7 @@ kinds! {
     LimitsUnreadable: SERVICE_UNAVAILABLE Unavailable false,
     CustomLimitsUnreadable: SERVICE_UNAVAILABLE Unavailable false,
     FormulasUnanswered: SERVICE_UNAVAILABLE Unavailable true,
+    ProviderUnread: SERVICE_UNAVAILABLE Unavailable true,
     Unavailable: SERVICE_UNAVAILABLE Unavailable false,
     NoUid: SERVICE_UNAVAILABLE Unavailable true,
     NoLeader: SERVICE_UNAVAILABLE Unavailable true,
@@ -902,6 +910,10 @@ mod tests {
                 r#"{"error":{"code":503,"message":"a formula cannot be checked now, so nothing was made or changed: retry","status":"UNAVAILABLE"}}"#,
             ),
             (
+                ApiError::ProviderUnread,
+                r#"{"error":{"code":503,"message":"the identity provider's own description is not here yet, so nothing was done: retry. If it stays so, the provider does not answer, or its ca is not right","status":"UNAVAILABLE"}}"#,
+            ),
+            (
                 ApiError::Unavailable,
                 r#"{"error":{"code":503,"message":"service unavailable, retry","status":"UNAVAILABLE"}}"#,
             ),
@@ -1142,6 +1154,7 @@ mod tests {
                 "UploadsFull",
                 "OrganizationUploadsFull",
                 "FormulasUnanswered",
+                "ProviderUnread",
                 "NoUid",
                 "NoLeader",
                 "NotCaughtUp",
@@ -1158,7 +1171,7 @@ mod tests {
                 "NotCleared",
             ]
         );
-        assert_eq!(ApiError::kinds().len(), 57);
+        assert_eq!(ApiError::kinds().len(), 58);
     }
 
     /// What an open console waits for: a store that does not answer, in each form that a check of a
