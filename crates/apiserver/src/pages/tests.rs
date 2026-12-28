@@ -213,6 +213,7 @@ fn what_is_read_with_no_bound_of_bytes_is_no_page() {
         "tag_bindings.rs tags_by_name: list",
         "tokens.rs read: read_set",
         // To count, or to look for one of a name, before a write.
+        "allowed.rs has_room: list",
         "auth/exchange.rs count_again: list",
         "auth/exchange.rs room: list",
         "custom_roles.rs create_in: list",
@@ -233,6 +234,7 @@ fn what_is_read_with_no_bound_of_bytes_is_no_page() {
         "tenancy/delete.rs what_is_in: list",
         "tenancy/empty.rs what_is_in: list",
         // To delete.
+        "allowed.rs end_most: list",
         "auth/exchange.rs clear: list",
         "auth/exchange.rs more_ended: list",
         "platform/join_tokens.rs delete_bound_to: list",

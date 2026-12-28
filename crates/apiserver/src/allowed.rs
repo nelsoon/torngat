@@ -30,10 +30,11 @@ use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, Params, retry_wait};
 use crate::handlers::{
-    DeleteQuery, ListQuery, ListResponse, MAX_PAGE, OrEmpty, body, in_own_task, last_segment, name,
-    now, page, query, store_key,
+    DeleteQuery, ListQuery, ListResponse, OrEmpty, body, in_own_task, last_segment, name, now,
+    page, query, store_key,
 };
 use crate::merge::Flat;
+use crate::pages::MAX_PAGE;
 use crate::revision::{check_etag, etag};
 use crate::role_bindings::{still_there, write_on};
 use crate::routes::Target;
@@ -144,16 +145,12 @@ pub async fn list_allowed_organizations(
     authorized.there()?;
     let of = uid_there(&st, &org, &account).await?;
     let key = |other: &Name| stored_at(&org, &account, other);
-    let (rows, next_page_token) = page(&st, q, &all_of_account(&org, &account)?, key).await?;
-    let one = |(key, v): (Key, Versioned)| {
+    let found = page(&st, q, &all_of_account(&org, &account)?, key).await?;
+    let found = found.map(|(key, v)| {
         let other = name(KIND, last_segment(&key))?;
         Ok(shown(&st, &account, of, other, &v))
-    };
-    let items = rows.into_iter().map(one).collect::<Result<_, ApiError>>()?;
-    Ok(Show(ListResponse {
-        items,
-        next_page_token,
-    }))
+    })?;
+    Ok(Show(found.page()))
 }
 
 pub async fn get_allowed_organization(

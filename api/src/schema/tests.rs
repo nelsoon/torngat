@@ -99,7 +99,7 @@ described! {
         BootResult, BootReason, HostStatus, SlotName, HostSlots, SlotContents, HostUpdate,
         NodeCertificate, Arch, Inventory, NumaNode, DeviceKind, Device, AttrValue, Node,
         HealthState, RoleStatus, RolePlacement, RoleHealth, LastHealth, HealthRemoval, HoldLevel;
-    crate::operation: Operation, OperationError;
+    crate::operation: Operation, OperationError, OperationVerb;
     crate::outside: PutOutsideAgreementRequest, AgreementState, OutsideAgreement, AccountReference,
         AllowOutsideRequest, NewReferenceRequest, AllowedOutside;
     crate::placement: PlacedKind, Placed<compute::InstancePhase>, Placed<storage::VolumePhase>,

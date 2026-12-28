@@ -3038,7 +3038,7 @@ mod tests {
     /// turning off (`a_frozen_customer_can_still_turn_an_account_off`).
     #[test]
     fn what_passes_a_freeze_known_answer() {
-        const KNOWN: [&str; 7] = [
+        const KNOWN: [&str; 8] = [
             "GET /v1/orgs/{org}/projects/{project}/images/{image}/upload",
             "POST /v1/orgs/{org}/emergency:removePasskey",
             "POST /v1/orgs/{org}/identityProviders/{provider}:disable",
@@ -3328,6 +3328,18 @@ mod tests {
                 ":enable",
                 "enable_identity_provider",
                 "EnableIdentityProvider",
+                provider,
+            ),
+            (
+                ":setWebClientSecret",
+                "set_web_client_secret",
+                "SetWebClientSecret",
+                provider,
+            ),
+            (
+                ":removeWebClientSecret",
+                "remove_web_client_secret",
+                "-",
                 provider,
             ),
             (

@@ -573,7 +573,8 @@ impl Stored {
         };
         let record = record.encode().unwrap();
         put_iam("outsideaccounts", &["app", "partner"], record);
-        let op = Operation::sample();
+        let mut op = Operation::sample();
+        op.project_uid = Some(self.project.metadata.uid);
         let id = op.id.to_string();
         put(
             "ops",
