@@ -90,6 +90,8 @@ pub struct InstanceSpec {
     pub memory_mib: u64,
     #[serde(default)]
     pub capabilities: BTreeSet<Capability>,
+    /// Whether it is to run. It is chosen at the create; afterwards `:start` and `:stop` alone change it,
+    /// and a `PATCH` that changes it is refused.
     #[serde(default)]
     pub power_state: PowerState,
     /// Claims (by name, in the same project) for devices this instance needs. Not available yet:

@@ -6,6 +6,7 @@ use torngat_api::operation::{Operation as Record, OperationVerb};
 
 use super::*;
 use crate::node_index::tests::{freeze, projects};
+use crate::scheduler::WINDOW;
 
 /// The instance `name`, stopped on `node` at its second generation, whose start is asked, and the record
 /// of its operation `op`.
@@ -75,20 +76,23 @@ async fn a_start_is_granted_on_its_node() {
     ctl.store.shutdown().await.unwrap();
 }
 
+/// Puts the node `name`, closed to new instances.
+async fn put_ineligible(ctl: &Controller, name: &str) {
+    let node = node_value(name, node_uid(name), 1024);
+    let mut node: Value = serde_json::from_slice(&node).unwrap();
+    node["spec"]["placement"] = json!("ineligible");
+    node["spec"]["role_placement"] = json!({"compute": "ineligible"});
+    let (key, node) = (keys::node(&n(name)).unwrap(), node.to_string());
+    let store = plain(ctl);
+    let put = store.put(key, node.into_bytes(), Precondition::None);
+    put.await.unwrap();
+}
+
 /// An `ineligible` node is closed to new instances, not to its own: they start there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_start_is_granted_on_an_ineligible_node() {
     let (_dir, ctl) = controller().await;
-    let node = node_value("n1", node_uid("n1"), 1024);
-    let mut node: Value = serde_json::from_slice(&node).unwrap();
-    node["spec"]["placement"] = json!("ineligible");
-    node["spec"]["role_placement"] = json!({"compute": "ineligible"});
-    let (key, node) = (keys::node(&n("n1")).unwrap(), node.to_string());
-    let put = ctl
-        .store
-        .put(key, node.into_bytes(), Precondition::None)
-        .await;
-    put.unwrap();
+    put_ineligible(&ctl, "n1").await;
     ctl.live.touch(&caller("n1"));
     let op = Uuid::now_v7();
     asked(&ctl, "a", Some("n1"), op).await;
@@ -193,6 +197,104 @@ async fn a_start_waits_for_the_hold() {
     ctl.live.touch(&caller("n1"));
     loop_pass(&ctl, Instant::now()).await.unwrap();
     assert_eq!(get(&ctl, "a").await.spec.power_state, PowerState::Running);
+    ctl.store.shutdown().await.unwrap();
+}
+
+/// The hold ends once the nodes that take new instances are heard. An `ineligible` one may only be late
+/// then: a start on it waits as long as the hold could have lasted, and is refused after that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_waits_for_an_ineligible_node_that_is_late() {
+    let (_dir, st) = store().await;
+    let ctl = controller_of(st).with_placement_hold(HOLD);
+    put_node(&ctl, "n1", 1024, true).await;
+    put_ineligible(&ctl, "n2").await;
+    let op = Uuid::now_v7();
+    let before = asked(&ctl, "a", Some("n2"), op).await;
+    let t0 = Instant::now();
+    // n1 is heard after the lead's first confirmation, and the hold is over.
+    loop_pass(&ctl, t0).await.unwrap();
+    ctl.live.touch(&caller("n1"));
+    for at in [t0, t0 + HOLD - Duration::from_millis(1)] {
+        loop_pass(&ctl, at).await.unwrap();
+        assert_eq!(ctl.scheduler_state(), Some(SchedulerState::Placing));
+        assert_eq!(get(&ctl, "a").await, before);
+        assert_eq!(ended(&ctl, op).await, None);
+    }
+    loop_pass(&ctl, t0 + HOLD).await.unwrap();
+    let error = ("UNAVAILABLE".to_owned(), "NODE_UNAVAILABLE".to_owned());
+    assert_eq!(ended(&ctl, op).await, Some(Some(error)));
+    ctl.store.shutdown().await.unwrap();
+}
+
+/// The operation of one start cannot be read: that one stays asked, and the others are answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_start_whose_operation_is_damaged_holds_up_no_other() {
+    let (_dir, ctl) = controller().await;
+    put_node(&ctl, "n1", 1024, false).await;
+    let (damaged, op) = (Uuid::now_v7(), Uuid::now_v7());
+    let before = asked(&ctl, "a", Some("n1"), damaged).await;
+    asked(&ctl, "b", Some("n1"), op).await;
+    let store = plain(&ctl);
+    let put = store.put(okey(damaged), b"{".to_vec(), Precondition::None);
+    put.await.unwrap();
+    for _ in 0..2 {
+        loop_pass(&ctl, Instant::now()).await.unwrap();
+        assert!(ended(&ctl, op).await.is_some_and(|e| e.is_some()));
+        assert_eq!(get(&ctl, "a").await, before);
+    }
+    ctl.store.shutdown().await.unwrap();
+}
+
+/// A store that does not answer a grant is asked nothing more in that pass: neither the starts after the
+/// first wave nor a placement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_store_that_answers_no_grant_is_sent_one_wave() {
+    let (_dir, ctl) = controller().await;
+    put_node(&ctl, "n1", 1 << 20, true).await;
+    // Its view is built before the store stops to answer.
+    loop_pass(&ctl, Instant::now()).await.unwrap();
+    for i in 0..=WINDOW {
+        asked(&ctl, &format!("a{i}"), Some("n1"), Uuid::now_v7()).await;
+    }
+    put_instance(&ctl, "z", instance("z", None, &[])).await;
+    let short = {
+        let store =
+            (ctl.store.clone()).with_timeouts(Duration::from_secs(60), Duration::from_millis(300));
+        Sched {
+            seam: torngat_seam::Seam::scheduling(store),
+            ..ctl.sched.clone()
+        }
+    };
+    ctl.live.touch(&caller("n1"));
+    let writes = ctl.store.op_counts().1;
+    let held = tokio::time::Instant::now() + Duration::from_secs(4);
+    ctl.store.stall_apply_until(held).unwrap();
+    let r = loop_pass_on(&short, Instant::now()).await;
+    assert!(
+        matches!(r, Err(ScheduleError::Store(StoreError::Unavailable))),
+        "{r:?}"
+    );
+    assert_eq!(ctl.store.op_counts().1 - writes, WINDOW as u64);
+    assert!(
+        !ctl.sched.views.current().unwrap().2,
+        "the view is not settled"
+    );
+    ctl.store.shutdown().await.unwrap();
+}
+
+/// A start that was granted, and that a freeze then kept from running, ends with that.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_granted_start_that_is_frozen_says_so() {
+    let (_dir, ctl) = controller().await;
+    put_node(&ctl, "n1", 1024, true).await;
+    let op = Uuid::now_v7();
+    asked(&ctl, "a", Some("n1"), op).await;
+    loop_pass(&ctl, Instant::now()).await.unwrap();
+    freeze(&ctl.store, &projects()[0]).await;
+    reported(&ctl, "a", InstancePhase::Stopped, 3).await;
+    loop_pass(&ctl, Instant::now()).await.unwrap();
+    let error = ("FAILED_PRECONDITION".to_owned(), "FROZEN".to_owned());
+    assert_eq!(ended(&ctl, op).await, Some(Some(error)));
     ctl.store.shutdown().await.unwrap();
 }
 

@@ -424,7 +424,7 @@ async fn end_create(kv: &impl Kv, image: &Image, revision: u64) -> Result<bool, 
     cleared.metadata.etag = None;
     let key = keys::image(&image.metadata.scope, &image.metadata.name)?;
     let cleared = (key, revision, serde_json::to_vec(&cleared)?);
-    ops::complete_of(kv, cleared, ops::Of::image(image), id, error).await
+    ops::complete_of(kv, cleared, ops::Of::image(image), id, |_| error.clone()).await
 }
 
 /// Gives a pending image its node `node`, read as `read`, in one write on the condition that the

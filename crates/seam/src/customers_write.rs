@@ -165,35 +165,30 @@ impl Status for InstanceStatus {
         was.power_state == now.power_state || now.power_state == PowerState::Stopped
     }
 
-    /// The operation of its create, then that of its delete. Between them, each beside its operation:
-    /// that a start is asked, of one that is wanted stopped and that no operation is open on; and a
-    /// stop, in place of any operation that is open, which takes back a start that was asked.
+    /// The operation of its create, then that of its delete. Between them, where none is open: that of a
+    /// start, which is asked of an instance that is wanted stopped, and of one that is wanted running
+    /// already only waits for that; and that of a stop. A stop that changes the wish, or takes back a
+    /// start that was asked, also takes the place of any that is open. That the same write ends that one
+    /// is not checked.
     fn take(&mut self, new: &Self, specs: (&InstanceSpec, &InstanceSpec), with: &With<'_>) {
         let Some(op) = new.pending_operation.and_then(|id| with.recorded(id)) else {
             return;
         };
         let stopped = |spec: &InstanceSpec| spec.power_state == PowerState::Stopped;
-        let (was, now) = specs;
-        let (starts, stops) = match op.verb {
-            _ if with.makes || with.marks || with.marked => (false, false),
-            Some(OperationVerb::Start) => {
-                let free = self.pending_operation.is_none();
-                (
-                    stopped(was) && stopped(now) && free && new.start_asked,
-                    false,
-                )
-            }
-            Some(OperationVerb::Stop) => {
-                (false, stopped(now) && (!stopped(was) || self.start_asked))
-            }
-            _ => (false, false),
-        };
-        if starts || stops {
-            self.start_asked = starts;
-        }
-        if with.makes || with.marks || starts || stops {
+        let (was, now) = (stopped(specs.0), stopped(specs.1));
+        let free = self.pending_operation.is_none();
+        if with.makes || with.marks {
             self.pending_operation = new.pending_operation;
+            return;
         }
+        let asks = match op.verb {
+            _ if with.marked => return,
+            Some(OperationVerb::Start) if free && was == now => was,
+            Some(OperationVerb::Stop) if now && (!was || self.start_asked || free) => false,
+            _ => return,
+        };
+        self.start_asked = asks;
+        self.pending_operation = new.pending_operation;
     }
 }
 

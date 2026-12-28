@@ -8,6 +8,7 @@
 //! then on, and is placed as any other that waits.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use tokio::task::JoinSet;
 use torngat_api::compute::{Instance, InstancePhase, PowerState};
@@ -17,10 +18,10 @@ use torngat_seam::Fence;
 use torngat_store::{Condition, Key, LeadToken, Operation, StoreError, Transaction};
 
 use super::view::Why;
-use super::{Outcome, ScheduleError, outcome};
+use super::{Outcome, ScheduleError, WINDOW, outcome};
 use crate::Sched;
 use crate::node_refs::{self, Placed};
-use crate::ops::{Of, complete_of};
+use crate::ops::{self, Of, complete_of};
 
 /// A start that is asked, as the view holds it.
 pub(super) struct Start {
@@ -44,20 +45,15 @@ enum No {
 impl No {
     /// Its tenant is told nothing of the node.
     fn error(self) -> OperationError {
-        let (code, reason, message) = match self {
-            No::Frozen => (
-                "FAILED_PRECONDITION",
-                "FROZEN",
-                "the project or its organization is frozen",
-            ),
+        let (reason, message) = match self {
+            No::Frozen => return ops::frozen(),
             No::NodeUnavailable => (
-                "UNAVAILABLE",
                 "NODE_UNAVAILABLE",
                 "the machine that holds this instance cannot start it now: start it again later",
             ),
         };
         OperationError {
-            code: code.into(),
+            code: "UNAVAILABLE".into(),
             reason: Some(reason.into()),
             message: message.into(),
         }
@@ -86,8 +82,10 @@ impl Start {
         }
     }
 
-    /// Writes the answer, in the lead `lead` and behind `fence`. Whether it was written: not where the
-    /// instance or its node changed, which the next pass sees.
+    /// Writes the answer. Whether it was written: not where the instance or its node changed, which the
+    /// next pass sees. A grant lands in the lead `lead` and behind `fence`, or never. A refusal is only
+    /// on the condition that the instance and the operation are as read, as a completion is: it starts
+    /// nothing, and the start can be asked again.
     async fn answer(
         self,
         s: Sched,
@@ -106,7 +104,7 @@ impl Start {
             inst.status.message = Some(error.message.clone());
             let refused = (at.0, at.1, serde_json::to_vec(&inst)?);
             let of = Of::instance(&self.inst);
-            return complete_of(&s.seam, refused, of, id, Some(error)).await;
+            return complete_of(&s.seam, refused, of, id, |_| Some(error.clone())).await;
         }
         inst.spec.power_state = PowerState::Running;
         inst.metadata.generation += 1;
@@ -135,47 +133,111 @@ impl Start {
     }
 }
 
-/// Answers the starts that the view `number` of `lead` holds, at most `cap`. `from` is the start of the
-/// hold, as in [`super::place`]: once the liveness source opened later, or cannot tell, nothing more is
-/// decided. How many were answered.
+/// The lead of a pass.
+#[derive(Clone, Copy)]
+pub(super) struct Lead {
+    pub(super) token: LeadToken,
+    /// The start of its hold, if there is one: as in [`super::place`], once the liveness source opened
+    /// later, or cannot tell, nothing more is decided.
+    pub(super) from: Option<Instant>,
+    /// Whether it is younger than the hold's limit: a node not heard in it yet may only be late.
+    pub(super) young: bool,
+}
+
+/// The answers of a pass in flight. Those of a pass dropped are left to end, as placements are
+/// ([`super::Burst`]).
+struct Answers<'a> {
+    s: &'a Sched,
+    number: u64,
+    writes: JoinSet<Result<bool, ScheduleError>>,
+    answered: usize,
+    /// The first error: nothing more is decided.
+    failed: Option<ScheduleError>,
+}
+
+impl Drop for Answers<'_> {
+    fn drop(&mut self) {
+        if !self.writes.is_empty() {
+            self.s.views.unsettle(self.number, Why::Dropped);
+        }
+        self.writes.detach_all();
+    }
+}
+
+impl Answers<'_> {
+    /// Takes the next one.
+    async fn settle(&mut self) {
+        let Some(joined) = self.writes.join_next().await else {
+            return;
+        };
+        match joined.unwrap_or_else(|e| Err(e.into())) {
+            Ok(written) => self.answered += usize::from(written),
+            // Of its operation's record: it fails this one alone, at every pass.
+            Err(ScheduleError::Json(e)) => {
+                tracing::warn!(error = %e, "a start is not answered: its operation cannot be read");
+            }
+            Err(e) => {
+                if outcome(&e) == Outcome::Unknown {
+                    self.s.views.unsettle(self.number, Why::Unknown);
+                } else if matches!(e, ScheduleError::Store(StoreError::Refused(_))) {
+                    self.s.views.unsettle(self.number, Why::Refused);
+                }
+                self.failed.get_or_insert(e);
+            }
+        }
+    }
+}
+
+/// Answers the starts that the view `number` of `lead` holds, at most `cap`: how many. After an error
+/// nothing more is sent, so a store that answers nothing takes one timeout and not one per wave.
 pub(super) async fn answer(
     s: &Sched,
-    lead: LeadToken,
+    lead: Lead,
     number: u64,
-    from: Option<std::time::Instant>,
     cap: usize,
 ) -> Result<usize, ScheduleError> {
     let fence = Fence {
         run: s.run,
         view: number,
     };
-    let mut writes = JoinSet::new();
-    for start in s.views.starts(number, &lead, cap).unwrap_or_default() {
+    let mut answers = Answers {
+        s,
+        number,
+        writes: JoinSet::new(),
+        answered: 0,
+        failed: None,
+    };
+    for start in s.views.starts(number, &lead.token, cap).unwrap_or_default() {
+        while answers.writes.len() >= WINDOW {
+            answers.settle().await;
+        }
+        if answers.failed.is_some() {
+            break;
+        }
         let decided = start.decide(|n| s.live.is_live(n.metadata.uid));
         // After liveness was asked, so that no answer of a table opened since is used.
-        if from.is_some_and(|f| s.live.since().is_none_or(|opened| opened > f)) {
+        if (lead.from).is_some_and(|f| s.live.since().is_none_or(|opened| opened > f)) {
             break;
+        }
+        // The hold waits only for the nodes that take new instances.
+        let late = |(node, _): &(Node, u64)| {
+            lead.young && s.live.last_heard(node.metadata.uid) < lead.from
+        };
+        if decided == Err(No::NodeUnavailable) && start.node.as_ref().is_some_and(late) {
+            continue;
         }
         let permit = s.placing.permit().await;
         let s = s.clone();
-        writes.spawn(async move {
+        answers.writes.spawn(async move {
             let _permit = permit;
-            start.answer(s, (lead, fence), decided).await
+            start.answer(s, (lead.token, fence), decided).await
         });
     }
-    let (mut answered, mut failed) = (0, None);
-    while let Some(joined) = writes.join_next().await {
-        match joined.unwrap_or_else(|e| Err(e.into())) {
-            Ok(written) => answered += usize::from(written),
-            Err(e) => {
-                if outcome(&e) == Outcome::Unknown {
-                    s.views.unsettle(number, Why::Unknown);
-                } else if matches!(e, ScheduleError::Store(StoreError::Refused(_))) {
-                    s.views.unsettle(number, Why::Refused);
-                }
-                failed.get_or_insert(e);
-            }
-        }
+    while !answers.writes.is_empty() {
+        answers.settle().await;
     }
-    failed.map_or(Ok(answered), Err)
+    match answers.failed.take() {
+        Some(e) => Err(e),
+        None => Ok(answers.answered),
+    }
 }

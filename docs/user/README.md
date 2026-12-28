@@ -277,12 +277,19 @@ torngat instance start vm-1 --project acme/web --wait
   | `UNAVAILABLE` | `NODE_UNAVAILABLE` | the machine that holds your instance cannot start it now: it is down, or its software is not ready. Start it again later; if it lasts, ask your operator |
   | `FAILED_PRECONDITION` | `FROZEN` | the operator [froze](projects.md#when-the-operator-froze-it) your project or organization just then. Start it after the lift |
 
-- A limit of your organization can refuse a start, at the request itself (`400`).
+- A limit of your organization can refuse a start, at the request itself (`400`). Until the start is granted, a change of the
+  instance is held to the limits as if it ran.
+- **A start that fails is not a start that was refused.** Its `code` is `INTERNAL`, its `message` is what the machine said,
+  and the instance is wanted `running` from then on: the platform goes on trying. Stop it if you want it off.
+- A stop waits for the machine that holds the instance: while that machine is down, its operation stays open, and a start is
+  refused with `409` until it is back.
 - An instance has one operation at a time. The same request again answers the one that goes on. A start while it is being stopped,
   and either while it is being created, is refused with `409 ABORTED`, which names the operation to wait for. An instance that waits
   for a machine to run on is still being created: to give up, delete it.
 - A stop can be asked while a start goes on: it takes its place, and the start ends `CANCELLED`.
-- What is so already is done at once: a stop of a stopped instance answers an operation that is `done`.
+- What is so already is done at once: a stop of a stopped instance answers an operation that is `done`. What is wanted
+  already and is not so yet waits as any other, and says the error if it failed: a start of an instance that keeps ending, for
+  example.
 
 ### Deleting an instance
 

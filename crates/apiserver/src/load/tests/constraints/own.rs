@@ -33,10 +33,13 @@ fn names(formula: &str) -> Vec<String> {
 }
 
 /// A formula of which `<field> <= <number>`, `<field> == '<text>'`, and `true` and `false`, joined by
-/// `&&`, is what it is, before a comment; a field that is not there has no answer, nor has anything
-/// else.
+/// `&&` or by one `||`, is what it is, before a comment; a field that is not there has no answer, nor
+/// has anything else.
 fn run(formula: &str, input: &Value) -> Option<bool> {
     let (formula, _) = formula.split_once(" // ").unwrap_or((formula, ""));
+    if let Some((one, other)) = formula.split_once(" || ") {
+        return Some(run(one, input)? || run(other, input)?);
+    }
     let of = |part: &str| {
         let words: Vec<_> = part.split(' ').collect();
         let [field, op, value] = words[..] else {
@@ -302,6 +305,34 @@ async fn without_the_program_only_what_its_limits_are_on_waits() {
         }
         e.store.shutdown().await.unwrap();
     }
+}
+
+/// #145: between a start that is asked and its grant, the instance changes as one that runs: a limit on
+/// what runs, which the start was held to, is not passed by a change made then.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_that_is_asked_holds_the_changes_after_it() {
+    let (e, _program) = with_program().await;
+    let made = e.create("instances", "one", &instance(1, 64, 1)).await;
+    assert_eq!(made.0, 200, "{}", made.1);
+    let small = "resource.spec.power_state == 'stopped' || resource.spec.vcpus <= 1";
+    e.own(&[("small", "instance", UPDATE, small)]).await;
+    let of = |vcpus: u32| json!({"spec": {"vcpus": vcpus}});
+    assert_eq!(e.power("one", "stop").await.0, 200);
+    // Stopped, it may be larger; and then it may not start.
+    assert_eq!(e.patch("instances", "one", of(2)).await.0, 200);
+    assert_eq!(violated(&e.power("one", "start").await), ["custom/small"]);
+    assert_eq!(e.patch("instances", "one", of(1)).await.0, 200);
+    let (status, said) = e.power("one", "start").await;
+    assert_eq!(status, 200, "{said}");
+    let before = e.made().await;
+    let larger = e.patch("instances", "one", of(2)).await;
+    assert_eq!(violated(&larger), ["custom/small"]);
+    assert_eq!(e.made().await, before);
+    let (status, said) = e
+        .patch("instances", "one", json!({"labels": {"a": "b"}}))
+        .await;
+    assert_eq!(status, 200, "{said}");
+    e.store.shutdown().await.unwrap();
 }
 
 /// #561: a limit that the program had no time for is no answer for good: to come again is what

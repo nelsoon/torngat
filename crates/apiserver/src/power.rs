@@ -7,9 +7,12 @@
 //! One operation is open on an instance at a time. The same method again answers the open one; another
 //! is refused, naming it. But a stop takes the place of a start, asked or granted, which it ends
 //! cancelled in the same write: nobody is held by a start that does not come to an end.
+//!
+//! What an instance is wanted for already is done only once it is so. Until then the operation waits
+//! for it, and where its node says that it failed, the operation says that.
 
 use axum::extract::{Extension, Path, State};
-use torngat_api::compute::{Instance, PowerState};
+use torngat_api::compute::{Instance, InstancePhase, PowerState};
 use torngat_api::operation::{Operation, OperationError, OperationVerb};
 use torngat_store::{Condition, Operation as Write, StoreError, Transaction};
 use uuid::Uuid;
@@ -19,8 +22,8 @@ use crate::auth::Authorized;
 use crate::constraints::held;
 use crate::crud::{CAS_RETRIES, retry_wait};
 use crate::handlers::{
-    WAITING, decode, end_open, get_op, instance_key, name, new_operation, now, op_key,
-    project_scope, resource_path,
+    WAITING, decode, end_open, instance_key, name, new_operation, now, op_key, project_scope,
+    resource_path,
 };
 use crate::routes::Target;
 use crate::tenancy::uid_now;
@@ -59,7 +62,8 @@ enum Open {
     Nothing,
     /// What the request asks for: its operation is the answer.
     Same(Box<Operation>),
-    /// A start, or an operation whose record is lost: a stop takes its place.
+    /// A start: a stop takes its place. So does one that has something to stop take that of an operation
+    /// whose record is lost.
     Replaced(Uuid),
 }
 
@@ -68,22 +72,32 @@ async fn open(st: &AppState, inst: &Instance, to: PowerState) -> Result<Open, Ap
     let Some(id) = inst.status.pending_operation else {
         return Ok(Open::Nothing);
     };
-    let op = match get_op(st, scope, id).await {
-        Ok(op) => Some(op),
-        Err(ApiError::NotFound(_)) => None,
-        Err(e) => return Err(e),
-    };
+    // One that does not decode is as good as lost.
+    let read = st.seam.get(&op_key(scope, id)?).await?;
+    let op = read.and_then(|v| serde_json::from_slice::<Operation>(&v.value).ok());
     let verb = op.as_ref().and_then(|op| op.verb);
     match (to, verb, op) {
         (PowerState::Running, Some(OperationVerb::Start), Some(op))
         | (PowerState::Stopped, Some(OperationVerb::Stop), Some(op)) => Ok(Open::Same(op.into())),
-        (PowerState::Stopped, Some(OperationVerb::Start), _) | (PowerState::Stopped, _, None) => {
+        (PowerState::Stopped, Some(OperationVerb::Start), _) => Ok(Open::Replaced(id)),
+        (PowerState::Stopped, _, None)
+            if inst.status.start_asked || inst.spec.power_state != to =>
+        {
             Ok(Open::Replaced(id))
         }
         _ => Err(ApiError::Aborted(format!(
             "{}/operations/{id} is not done: wait for it, then send this again",
             scope.segments().join("/")
         ))),
+    }
+}
+
+/// Whether `inst` is `to` already, by what its node says of it.
+fn is(inst: &Instance, to: PowerState) -> bool {
+    let (on_a_node, phase) = (inst.status.node.is_some(), inst.status.phase);
+    match to {
+        PowerState::Running => on_a_node && phase == InstancePhase::Running,
+        PowerState::Stopped => !on_a_node || phase == InstancePhase::Stopped,
     }
 }
 
@@ -130,21 +144,26 @@ async fn change(
         let uid = uid_now(st, &scope).await?;
         let mut op = new_operation(&scope, uid, id, verb, &target, now);
         let (mut conditions, mut writes) = (vec![as_read], Vec::new());
-        if replaced.is_none() && old.spec.power_state == to {
-            op = op.ended(None, now);
+        let error = torngat_seam::failure(&old).filter(|_| !is(&old, to));
+        let wanted = replaced.is_none() && old.spec.power_state == to;
+        if wanted && (error.is_some() || is(&old, to)) {
+            // Nothing is written of the instance. One that failed is tried again by its node all the same.
+            op = op.ended(error, now);
         } else {
             let mut new = old.clone();
             new.metadata.etag = None;
             new.metadata.update_time = Some(now);
             new.status.pending_operation = Some(id);
-            new.status.start_asked = to == PowerState::Running;
-            if new.status.start_asked {
+            new.status.start_asked = to == PowerState::Running && !wanted;
+            if to == PowerState::Running {
                 op.message = Some(ASKED.to_owned());
+            }
+            if new.status.start_asked {
                 // Held to the limits as the instance that it is once it is granted.
                 let mut started = old.clone();
                 started.spec.power_state = to;
                 conditions.extend(held(st, &scope, Some(&old), &started).await?);
-            } else {
+            } else if to == PowerState::Stopped {
                 op.message = old.status.node.is_some().then(|| WAITING.to_owned());
                 if old.spec.power_state != to {
                     new.spec.power_state = to;

@@ -563,7 +563,13 @@ async fn update_then(
         }
         Ok(old.spec.validate_update(&old.status, &new)?)
     };
-    let write = async |change: Change<Instance>| {
+    let write = async |mut change: Change<Instance>| {
+        // A start that is asked was held to the limits as the instance that runs, and is not held to
+        // them again as it is granted: until then the instance changes as one that runs (#145).
+        if change.old.status.start_asked {
+            change.old.spec.power_state = PowerState::Running;
+            change.new.spec.power_state = PowerState::Running;
+        }
         between().await;
         put_held(st, &by, scope, change).await
     };

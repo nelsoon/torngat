@@ -646,7 +646,14 @@ async fn a_start_is_asked_and_never_granted() {
         ((on, &free), (off, &ends), Some(stop()), true),
         ((on, &open), (off, &ends), Some(stop()), true),
         ((off, &asked), (off, &ends), Some(stop()), true),
-        ((off, &free), (off, &ends), Some(stop()), false),
+        // What it is wanted for already is only waited for, where nothing is open.
+        ((off, &free), (off, &ends), Some(stop()), true),
+        ((off, &open), (off, &ends), Some(stop()), false),
+        ((on, &free), (on, &ends), Some(start()), true),
+        ((on, &open), (on, &ends), Some(start()), false),
+        ((on, &free), (on, &ends), Some(stop()), false),
+        ((on, &free), (on, &ends), None, false),
+        ((off, &free), (off, &ends), None, false),
         ((on, &free), (off, &ends), Some(start()), false),
         ((on, &free), (off, &asks), Some(stop()), false),
         // A start that was asked is taken back by a stop alone.

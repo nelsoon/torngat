@@ -89,7 +89,9 @@ node; without them no update can be made.
   waited for its node.
 - `torngat instance start` and `instance stop` print the operation, not the instance, and take `--wait`.
 - An instance has one operation at a time: `409` names the one to wait for. A stop takes the place of a start.
-- Update the controllers and the client together: a client of the version before starts and stops nothing.
+- Update the controllers and the client together: a client of the version before starts and stops nothing. If a controller of
+  the version before leads while a start is asked, it ends that start as done, without an error, though nothing was started: the
+  instance is still `stopped`, and its start has to be asked again.
 
 See [Starting and stopping an instance](../user/README.md#starting-and-stopping-an-instance).
 

@@ -1243,12 +1243,13 @@ async fn vm_1_and(e: &Env, op: &Value) -> (Value, Value) {
     (vm, op)
 }
 
-/// `vm-1` on `n1`, wanted `power`, with no operation open.
+/// `vm-1` on `n1`, wanted `power` and so, with no operation open.
 async fn settled(power: &str) -> Env {
     let e = env().await;
     created(&e, true).await;
     edit(&e.store, &instance_segs("vm-1"), "compute", |v| {
         v["spec"]["power_state"] = json!(power);
+        v["status"]["phase"] = json!(power);
         let status = v["status"].as_object_mut().unwrap();
         status.remove("pending_operation");
     })
@@ -1369,6 +1370,72 @@ async fn a_start_and_a_stop_wait_for_the_create_and_are_done_where_nothing_chang
     }
     let e = env().await;
     assert_eq!(asks(&e, "start").await.0, StatusCode::NOT_FOUND);
+    e.store.shutdown().await.unwrap();
+}
+
+/// What is asked is the wish already, and the instance is not so: where its node says that it failed, the
+/// operation says so, and until then it waits. Neither changes the wish.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_and_a_stop_are_done_only_once_the_instance_is_so() {
+    for (power, method, between) in [
+        ("running", "start", "starting"),
+        ("stopped", "stop", "stopping"),
+    ] {
+        let e = settled(power).await;
+        let of_vm = instance_segs("vm-1");
+        edit(&e.store, &of_vm, "compute", |v| {
+            v["status"]["phase"] = json!("failed");
+            v["status"]["message"] = json!("it broke");
+        })
+        .await;
+        let (_, before) = call(&e.app, "GET", &format!("{BASE}/vm-1"), None, true).await;
+        let (s, op) = asks(&e, method).await;
+        assert_eq!((s, &op["done"]), (StatusCode::OK, &json!(true)), "{op}");
+        let error = json!({"code": "INTERNAL", "message": "it broke"});
+        assert_eq!(op["error"], error, "{method}");
+        assert_eq!(vm_1_and(&e, &op).await.1, op);
+        let (_, after) = call(&e.app, "GET", &format!("{BASE}/vm-1"), None, true).await;
+        assert_eq!(after, before, "{method}: the instance is not written");
+
+        edit(&e.store, &of_vm, "compute", |v| {
+            v["status"]["phase"] = json!(between);
+        })
+        .await;
+        let (s, op) = asks(&e, method).await;
+        assert_eq!((s, &op["done"]), (StatusCode::OK, &json!(false)), "{op}");
+        let (vm, stored) = vm_1_and(&e, &op).await;
+        assert_eq!(stored, op);
+        assert_eq!(vm["status"]["pending_operation"], op["id"]);
+        assert!(vm["status"].get("start_asked").is_none(), "{vm}");
+        assert_eq!(vm["spec"]["power_state"], power);
+        assert_eq!(vm["metadata"]["generation"], 1);
+        assert_eq!(asks(&e, method).await, (StatusCode::OK, op.clone()));
+
+        // Its record lost, or not to be read: a stop with nothing to stop waits as a start does.
+        for damaged in [true, false] {
+            use torngat_store::Precondition;
+            let key = op_key(op["id"].as_str().unwrap());
+            if damaged {
+                let put = e.store.put(key, b"{".to_vec(), Precondition::None);
+                put.await.unwrap();
+            } else {
+                e.store.delete(key, Precondition::None).await.unwrap();
+            }
+            let (s, v) = asks(&e, method).await;
+            assert_eq!(s, StatusCode::CONFLICT, "{method}: {v}");
+        }
+        e.store.shutdown().await.unwrap();
+    }
+
+    // On no node nothing of it runs, whatever its phase says.
+    let e = settled("stopped").await;
+    edit(&e.store, &instance_segs("vm-1"), "compute", |v| {
+        v["status"] = json!({"phase": "failed", "message": "it broke"});
+    })
+    .await;
+    let (_, op) = asks(&e, "stop").await;
+    assert_eq!(op["done"], true);
+    assert!(op.get("error").is_none(), "{op}");
     e.store.shutdown().await.unwrap();
 }
 
@@ -4699,15 +4766,17 @@ async fn instance_disks() {
     // Stopped: they can.
     let mut stopped = bigger.clone();
     stopped["power_state"] = json!("stopped");
-    edit(
-        &e.store,
-        &["orgs", "acme", "projects", "web", "instances", "web"],
-        "compute",
-        |v| {
-            v["spec"]["power_state"] = json!("stopped");
-            v["status"]["phase"] = json!("stopped");
-        },
-    )
+    let of_web = ["orgs", "acme", "projects", "web", "instances", "web"];
+    edit(&e.store, &of_web, "compute", |v| {
+        let status = v["status"].as_object_mut().unwrap();
+        status.remove("pending_operation");
+    })
+    .await;
+    let (s, v) = call(&e.app, "POST", &format!("{one}:stop"), None, true).await;
+    assert_eq!(s, StatusCode::OK, "{v}");
+    edit(&e.store, &of_web, "compute", |v| {
+        v["status"]["phase"] = json!("stopped");
+    })
     .await;
     stopped["disks"] = json!([]);
     let (s, v) = patch(stopped).await;

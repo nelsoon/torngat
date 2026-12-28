@@ -44,23 +44,31 @@ pub(crate) const COMPLETE_WINDOW: usize = torngat_seam::bounds::COMPLETE_WINDOW;
 /// at once, takes the rest.
 pub(crate) const COMPLETE_CAP: usize = 4 * COMPLETE_WINDOW;
 
-/// The error `i`'s pending operation ends with, once it is finished ([`is_due`]).
-fn failure(i: &Instance) -> Option<OperationError> {
-    (i.status.phase == InstancePhase::Failed).then(|| OperationError {
-        code: "INTERNAL".into(),
-        reason: None,
-        message: i
-            .status
-            .message
-            .clone()
-            .unwrap_or_else(|| "instance failed".into()),
+/// What a start ends with that a freeze keeps from running.
+pub(crate) fn frozen() -> OperationError {
+    OperationError {
+        code: "FAILED_PRECONDITION".into(),
+        reason: Some("FROZEN".into()),
+        message: "the project or its organization is frozen".into(),
+    }
+}
+
+/// The error the pending operation `op` of `i` ends with, once it is finished ([`is_due`]).
+fn failure(i: &Instance, op: Option<&Operation>) -> Option<OperationError> {
+    torngat_seam::failure(i).or_else(|| {
+        // Finished without running: only a freeze does that to one that is wanted running.
+        let kept = i.spec.power_state == PowerState::Running
+            && i.status.phase != InstancePhase::Running
+            && op.is_some_and(|op| op.verb == Some(OperationVerb::Start));
+        kept.then(frozen)
     })
 }
 
 /// Whether `i`'s pending operation is due: it has one, it is not being deleted (its operation is
 /// the delete's, finished by [`crate::deletes`]), and it is finished: the instance failed or is as
 /// wanted. One that is `frozen` (#552) is as wanted once stopped, whatever its customer asked for:
-/// a create under a freeze would otherwise wait without end for an instance nothing starts.
+/// a create under a freeze would otherwise wait without end for an instance nothing starts. A start says
+/// then that it was frozen ([`failure`]).
 ///
 /// Not while a start is asked: the scheduler answers it first. And what a node said of an earlier
 /// generation says nothing of the stop or the start that came since: it may have been "failed" before,
@@ -256,17 +264,18 @@ async fn complete(
     cleared.status.pending_operation = None;
     cleared.metadata.etag = None;
     let cleared = (key, rev, serde_json::to_vec(&cleared)?);
-    complete_of(kv, cleared, Of::instance(inst), id, failure(inst)).await
+    complete_of(kv, cleared, Of::instance(inst), id, |op| failure(inst, op)).await
 }
 
-/// Ends the create's operation `id` of the instance or image `of`, with this `error`, and writes in its
-/// place at `key`, where it was read at `rev`, what clears its link: one write. Whether it did.
+/// Ends the operation `id` of the instance or image `of`, with the `error` of it as it is stored, and
+/// writes in its place at `key`, where it was read at `rev`, what clears its link: one write. Whether it
+/// did.
 pub(crate) async fn complete_of(
     kv: &impl Kv,
     (key, rev, cleared): (Key, u64, Vec<u8>),
     of: Of<'_>,
     id: Uuid,
-    error: Option<OperationError>,
+    error: impl Fn(Option<&Operation>) -> Option<OperationError>,
 ) -> Result<bool, ScheduleError> {
     let op_key = keys::operation(&of.0.scope, id)?;
     for _ in 0..TRIES {
@@ -284,7 +293,10 @@ pub(crate) async fn complete_of(
         if !stored.as_ref().is_some_and(|op| op.done) {
             writes.push(Write::Put {
                 key: op_key.clone(),
-                value: serde_json::to_vec(&ended(stored, of, id, error.clone()))?,
+                value: {
+                    let error = error(stored.as_ref());
+                    serde_json::to_vec(&ended(stored, of, id, error))?
+                },
             });
         }
         let at = Condition::Revision {

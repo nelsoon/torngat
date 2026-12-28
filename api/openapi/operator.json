@@ -5544,7 +5544,8 @@
             "type": "integer"
           },
           "power_state": {
-            "$ref": "#/components/schemas/PowerState"
+            "$ref": "#/components/schemas/PowerState",
+            "description": "Whether it is to run. It is chosen at the create; afterwards `:start` and `:stop` alone change it, and a `PATCH` that changes it is refused."
           },
           "ssh_keys": {
             "description": "SSH public keys (`authorized_keys` lines without options) the guest gets at its first boot.",
@@ -5622,7 +5623,8 @@
             "type": "integer"
           },
           "power_state": {
-            "$ref": "#/components/schemas/PowerStateInput"
+            "$ref": "#/components/schemas/PowerStateInput",
+            "description": "Whether it is to run. It is chosen at the create; afterwards `:start` and `:stop` alone change it, and a `PATCH` that changes it is refused."
           },
           "ssh_keys": {
             "description": "SSH public keys (`authorized_keys` lines without options) the guest gets at its first boot.",
@@ -5756,7 +5758,8 @@
             "type": "integer"
           },
           "power_state": {
-            "$ref": "#/components/schemas/PowerStateInput"
+            "$ref": "#/components/schemas/PowerStateInput",
+            "description": "Whether it is to run. It is chosen at the create; afterwards `:start` and `:stop` alone change it, and a `PATCH` that changes it is refused."
           },
           "ssh_keys": {
             "description": "SSH public keys (`authorized_keys` lines without options) the guest gets at its first boot.",

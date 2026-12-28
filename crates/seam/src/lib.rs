@@ -82,8 +82,9 @@ use std::time::Duration;
 
 use openraft::async_runtime::WatchReceiver as _;
 use time::OffsetDateTime;
-use torngat_api::iam::Node;
+use torngat_api::compute::{Instance, InstancePhase};
 use torngat_api::node::MemberKind;
+use torngat_api::operation::OperationError;
 use torngat_api::{Name, Scope};
 use torngat_members::Record;
 use torngat_members::cleared::Mark;
@@ -126,11 +127,20 @@ pub fn operation_key(scope: &Scope, id: Uuid) -> Result<Key, KeyError> {
     Key::new("ops", segs)
 }
 
-/// Where the state key ([`torngat_api::tenancy::StateKey`]) of the organization, folder or project
-/// `of` is stored: which object has the name now. The API writes it; the API and the controller both
-/// take the key from here. The platform has none: nothing is at the key this gives for it.
-pub fn tenancy_state_key(of: impl Into<Node>) -> Result<Key, KeyError> {
-    let of = &of.into();
+/// The error that ends an open operation of `i`, and a start or a stop asked of it now, if its node says
+/// that it failed. The API and the controller both take it from here.
+pub fn failure(i: &Instance) -> Option<OperationError> {
+    (i.status.phase == InstancePhase::Failed).then(|| OperationError {
+        code: "INTERNAL".into(),
+        reason: None,
+        message: (i.status.message.clone()).unwrap_or_else(|| "instance failed".into()),
+    })
+}
+
+/// Where the state key ([`torngat_api::tenancy::StateKey`]) of the organization or project `of` is
+/// stored: which object has the name now. The API writes it; the API and the controller both take
+/// the key from here. The platform has none: nothing is at the key this gives for it.
+pub fn tenancy_state_key(of: &Scope) -> Result<Key, KeyError> {
     let segs = match of {
         Node::Organization { org } => vec!["organizations", org.as_str()],
         of => of.segments(),
