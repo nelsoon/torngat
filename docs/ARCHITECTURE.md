@@ -1137,7 +1137,7 @@ Only the API writes a type's record; the controller's passes read it, whether it
   A **session** (#558) is what a person who signed in sends in place of their
   provider's token, which they exchange for it at each sign-in; it ends the organization's
   `cli_session_seconds` after that token's issue, or, of the web interface (`client: web`), its `web_session_seconds` after
-  it is made. One that is not of
+  it. One that is not of
   the web interface has a second time, `vouched_until`, the end of the provider's token: past it the gate takes the
   session no more until it is renewed, but to end it. A renewal is a request to the exchange with a new token of the same person and the
   session's own text; it moves that second time and takes the new groups, writes over the one record on the condition that it is as

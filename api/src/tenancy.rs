@@ -101,9 +101,9 @@ pub struct OrganizationSpec {
     /// it.
     #[serde(default)]
     pub description: String,
-    /// How long a session of the web interface lasts from its sign-in, in seconds: 900 (15 minutes) to
-    /// 86400 (24 hours), 3600 (1 hour) when there is none. It never lasts longer than a day from the
-    /// issue of the provider's token. A change is for the sessions made after it.
+    /// How long a session of the web interface lasts from its sign-in, as the provider's token dates it, in
+    /// seconds: 900 (15 minutes) to 86400 (24 hours), 3600 (1 hour) when there is none. A change is for the
+    /// sessions made after it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_session_seconds: Option<u32>,
     /// How long a session of the command line, or of any other program that a person signs in with, can

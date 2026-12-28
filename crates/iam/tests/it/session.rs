@@ -190,13 +190,14 @@ fn a_session_ends_when_its_token_does() {
     ));
 }
 
-/// One that lasts as long as it was told to is the same record: it ends then, before its token or after
-/// it, and never later than a day from the token's issue. A token that has ended makes none.
+/// One that lasts as long as it was told to is the same record: it ends that long after its token's issue,
+/// before the token or after it, and never later than a day from it. A token that has ended makes none, nor
+/// one that was issued that long ago.
 #[test]
 fn a_web_session_never_passes_a_day_from_its_token() {
     let person = ann(Groups::Stated(vec!["dev".into()]));
     let make = |lasts, now| make_as(&person, "web", Some(Duration::seconds(lasts)), now);
-    let (token, made) = make(8 * 3600, at(5)).unwrap();
+    let (token, made) = make(8 * 3600 + 5, at(5)).unwrap();
     let value = String::from_utf8(made.encode().unwrap().unwrap()).unwrap();
     // A format: vectors are only ever added.
     let known = with("23T11:00:00Z", "23T18:00:05Z").replace(r#""cli""#, r#""web""#);
@@ -205,12 +206,22 @@ fn a_web_session_never_passes_a_day_from_its_token() {
     assert_eq!(made.person().unwrap().until, at(8 * 3600 + 5));
 
     let day = MAX_SESSION_LIFE.whole_seconds();
-    for (lasts, now, end) in [(900, 5, 905), (day, 0, day), (day, 3599, day)] {
+    // Also of a provider whose clock is a minute ahead: from its making then.
+    let cases = [
+        (900, 5, 900),
+        (900, -60, 840),
+        (day, 0, day),
+        (day, 3599, day),
+        (2 * day, 5, day),
+    ];
+    for (lasts, now, end) in cases {
         let (_, session) = make(lasts, at(now)).unwrap();
         assert_eq!(session.expire_time(), at(end), "{lasts} {now}");
     }
-    let late = make(day, at(3600)).unwrap_err();
-    assert!(matches!(late, NewSessionError::Ended));
+    for (lasts, now) in [(day, 3600), (900, 900)] {
+        let late = make(lasts, at(now)).unwrap_err();
+        assert!(matches!(late, NewSessionError::Ended), "{lasts} {now}");
+    }
 }
 
 /// The program's session of `ann`, which is renewed, as stored: a format, so what it has here never

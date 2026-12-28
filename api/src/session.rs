@@ -91,10 +91,9 @@ impl CreateVisitRequest {
 }
 
 /// A session as the API shows it. One of the web interface lasts as long as its organization says
-/// (`web_session_seconds`), and at most a day from the issue of the token it was made from. Any other
-/// is taken until the provider's token ends, and can be renewed for as long as the organization says
-/// (`cli_session_seconds`) from the sign-in, as the provider's token dates it. A visit never lasts longer
-/// than the session that it was made with did then.
+/// (`web_session_seconds`). Any other is taken until the provider's token ends, and can be renewed for as
+/// long as the organization says (`cli_session_seconds`). Both count from the sign-in, as the provider's
+/// token dates it. A visit never lasts longer than the session that it was made with did then.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SessionInfo {

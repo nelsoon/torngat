@@ -479,8 +479,8 @@ async fn a_token_without_the_web_nonce_makes_no_web_session() {
     s.end().await;
 }
 
-/// It lasts as long as its organization says, whatever the token's own end, and at most a day from the
-/// token's issue; then it is over, in its cookie too.
+/// It lasts as long as its organization says from the token's issue, whatever the token's own end, so that
+/// the same token again makes none that ends later; then it is over, in its cookie too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_web_session_ends_after_its_organization_s_length() {
     let s = SignedIn::with_web().await;
@@ -504,6 +504,16 @@ async fn a_web_session_ends_after_its_organization_s_length() {
     let (_, _, v) = s.send(web_exchange(&token, Some(SIGN_IN))).await;
     let left = seconds_left(&v);
     assert!((83_390..=83_400).contains(&left), "{left}");
+    assert_eq!(s.web_lasts(json!(3010)).await.0, 200);
+    let (_, _, v) = s.send(web_exchange(&token, Some(SIGN_IN))).await;
+    let left = seconds_left(&v);
+    assert!((0..=10).contains(&left), "{left}");
+    assert_eq!(s.web_lasts(json!(900)).await.0, 200);
+    let (status, _, v) = s.send(web_exchange(&token, Some(SIGN_IN))).await;
+    assert_eq!(
+        (status.as_u16(), reason(&v)),
+        (401, &json!("TOKEN_EXPIRED"))
+    );
 
     let (status, _, v) = s.send(get(WHOAMI, &s.web_stored(16).await)).await;
     assert_eq!((status.as_u16(), reason(&v)), (401, &json!(SESSION_ENDED)));

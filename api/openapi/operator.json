@@ -7878,7 +7878,7 @@
             "type": "string"
           },
           "web_session_seconds": {
-            "description": "How long a session of the web interface lasts from its sign-in, in seconds: 900 (15 minutes) to 86400 (24 hours), 3600 (1 hour) when there is none. It never lasts longer than a day from the issue of the provider's token. A change is for the sessions made after it.",
+            "description": "How long a session of the web interface lasts from its sign-in, as the provider's token dates it, in seconds: 900 (15 minutes) to 86400 (24 hours), 3600 (1 hour) when there is none. A change is for the sessions made after it.",
             "format": "uint32",
             "maximum": 4294967295,
             "minimum": 0,
@@ -7916,7 +7916,7 @@
             "type": "string"
           },
           "web_session_seconds": {
-            "description": "How long a session of the web interface lasts from its sign-in, in seconds: 900 (15 minutes) to 86400 (24 hours), 3600 (1 hour) when there is none. It never lasts longer than a day from the issue of the provider's token. A change is for the sessions made after it.",
+            "description": "How long a session of the web interface lasts from its sign-in, as the provider's token dates it, in seconds: 900 (15 minutes) to 86400 (24 hours), 3600 (1 hour) when there is none. A change is for the sessions made after it.",
             "format": "uint32",
             "maximum": 4294967295,
             "minimum": 0,
@@ -7950,7 +7950,7 @@
             "type": "string"
           },
           "web_session_seconds": {
-            "description": "How long a session of the web interface lasts from its sign-in, in seconds: 900 (15 minutes) to 86400 (24 hours), 3600 (1 hour) when there is none. It never lasts longer than a day from the issue of the provider's token. A change is for the sessions made after it.",
+            "description": "How long a session of the web interface lasts from its sign-in, as the provider's token dates it, in seconds: 900 (15 minutes) to 86400 (24 hours), 3600 (1 hour) when there is none. A change is for the sessions made after it.",
             "format": "uint32",
             "maximum": 4294967295,
             "minimum": 0,
@@ -10417,7 +10417,7 @@
         "type": "object"
       },
       "SessionInfo": {
-        "description": "A session as the API shows it. One of the web interface lasts as long as its organization says (`web_session_seconds`), and at most a day from the issue of the token it was made from. Any other is taken until the provider's token ends, and can be renewed for as long as the organization says (`cli_session_seconds`) from the sign-in, as the provider's token dates it. A visit never lasts longer than the session that it was made with did then.",
+        "description": "A session as the API shows it. One of the web interface lasts as long as its organization says (`web_session_seconds`). Any other is taken until the provider's token ends, and can be renewed for as long as the organization says (`cli_session_seconds`). Both count from the sign-in, as the provider's token dates it. A visit never lasts longer than the session that it was made with did then.",
         "properties": {
           "client": {
             "$ref": "#/components/schemas/Name"

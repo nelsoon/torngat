@@ -414,8 +414,8 @@ async fn a_renewal_brings_nothing_old_back() {
     s.end().await;
 }
 
-/// Two renewals of one session at once, with a token each: the newer one's end and groups stay, whichever
-/// is written first. The older one may be refused, while the session goes on.
+/// Two renewals of one session at once, with a token each, and the newer one is written first: its end and
+/// groups stay. The older one is refused, while the session goes on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn of_two_renewals_at_once_the_newer_token_stays() {
     let mut s = SignedIn::new().await;
@@ -427,17 +427,27 @@ async fn of_two_renewals_at_once_the_newer_token_stays() {
         s.refreshed("ann", claims)
     };
     let (older, newer) = (of(30, "before"), of(0, "after"));
+    // Both have read the session before either writes; the first that waits goes on first.
+    let by_newer = async {
+        let answer = s.renews(&newer, &ann).await;
+        held.go.add_permits(20);
+        answer
+    };
+    let by_older = async {
+        held.until_entered(1).await;
+        s.renews(&older, &ann).await
+    };
     let both_read = async {
         held.until_entered(2).await;
-        held.go.add_permits(20);
+        held.go.add_permits(1);
     };
-    let (by_older, by_newer, ()) =
-        tokio::join!(s.renews(&older, &ann), s.renews(&newer, &ann), both_read);
+    let (by_newer, by_older, ()) = tokio::join!(by_newer, by_older, both_read);
     assert_eq!(by_newer.0, 201, "{}", by_newer.2);
     let (status, _, v) = by_older;
-    assert!(
-        status == 201 || status == 400 && v["error"]["status"] == "FAILED_PRECONDITION",
-        "{status} {v}"
+    assert_eq!(
+        (status.as_u16(), &v["error"]["status"]),
+        (400, &json!("FAILED_PRECONDITION")),
+        "{v}"
     );
     let (_, _, shown) = s.get(CURRENT, &ann).await;
     assert_eq!(shown["expire_time"], time_of(at + 900));
