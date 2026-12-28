@@ -1033,7 +1033,8 @@ async fn a_kept_token_renews_without_the_refresh_token() {
     };
     let (o, ()) = tokio::join!(s.run(&WAIT), lost);
     assert_eq!(o.code, 0, "{}", o.stderr);
-    assert_eq!((s.state().made, s.state().forms.len()), (1, 1));
+    let state = s.state();
+    assert_eq!((state.made, state.forms.len()), (1, 1));
 }
 
 /// Each answer that is lost counts. At home the same session is renewed again; of a visit each made another,
