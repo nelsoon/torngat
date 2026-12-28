@@ -278,6 +278,9 @@ pub fn state(store: &Store, dir: &Path) -> AppState {
     }
 }
 
+/// What the program for formulas is given in tests: time enough on a loaded machine.
+const ENOUGH: Duration = Duration::from_secs(20);
+
 /// A stand-in for the formula program (`formulas/`), on a socket: it speaks the protocol and knows
 /// no CEL. Ends when it is dropped.
 #[derive(Debug)]
@@ -325,17 +328,26 @@ impl FormulaProgram {
 
     /// The API's side of it, both units of the program in one, with time enough on a loaded machine.
     pub fn formulas(&self) -> crate::Formulas {
-        self.formulas_within(Duration::from_secs(20))
+        self.formulas_within(ENOUGH)
     }
 
     /// The same, with this time for all the conditions of a decision.
     pub fn formulas_within(&self, decided_within: Duration) -> crate::Formulas {
+        self.formulas_of(decided_within, ENOUGH)
+    }
+
+    /// The same, with this time for a formula to be saved or tried to wait for its turn.
+    pub fn formulas_with_turn_within(&self, turn_within: Duration) -> crate::Formulas {
+        self.formulas_of(ENOUGH, turn_within)
+    }
+
+    fn formulas_of(&self, decided_within: Duration, turn_within: Duration) -> crate::Formulas {
         let mut limits = torngat_formula_client::Formulas::new(self.socket.clone());
         let mut conditions = torngat_formula_client::Formulas::for_conditions(self.socket.clone());
         for client in [&mut limits, &mut conditions] {
-            client.set_within(Duration::from_secs(20));
+            client.set_within(ENOUGH);
         }
-        crate::Formulas::new(limits, conditions, decided_within)
+        crate::Formulas::new(limits, conditions, decided_within, turn_within)
     }
 
     /// Every request so far.

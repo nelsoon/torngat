@@ -82,6 +82,8 @@ struct Program {
     /// Taken before one of [`Program::waiting_of_one`].
     waiting_of_projects: Turns,
     decided_within: Duration,
+    /// How long a formula to be saved or tried waits for its turn.
+    turn_within: Duration,
 }
 
 /// The turns of each organization that has one or waits for one.
@@ -130,10 +132,15 @@ impl Formulas {
     /// The programs that serve these sockets, for limits and for conditions. Nothing is asked yet.
     pub fn at(limits: PathBuf, conditions: PathBuf) -> Self {
         let clients = (Client::new(limits), Client::for_conditions(conditions));
-        Self::new(clients.0, clients.1, DECIDED_WITHIN)
+        Self::new(clients.0, clients.1, DECIDED_WITHIN, ANSWER_WITHIN)
     }
 
-    pub(crate) fn new(limits: Client, conditions: Client, decided_within: Duration) -> Self {
+    pub(crate) fn new(
+        limits: Client,
+        conditions: Client,
+        decided_within: Duration,
+        turn_within: Duration,
+    ) -> Self {
         Self(Some(Arc::new(Program {
             limits,
             conditions,
@@ -144,6 +151,7 @@ impl Formulas {
             waiting_of_one: Turns::default(),
             waiting_of_projects: Turns::default(),
             decided_within,
+            turn_within,
         })))
     }
 
@@ -162,7 +170,7 @@ impl Formulas {
             )));
         };
         let turn = program.of_limits.of(org, PER_ORGANIZATION);
-        match timeout(ANSWER_WITHIN, turn).await {
+        match timeout(program.turn_within, turn).await {
             Ok(Some(permit)) => Ok(Turn {
                 limits: &program.limits,
                 _permit: permit,
@@ -237,7 +245,7 @@ impl Formulas {
                 program.of_conditions.of(org, PER_ORGANIZATION).await,
             )
         };
-        let Ok(_turns) = timeout(ANSWER_WITHIN, turns).await else {
+        let Ok(_turns) = timeout(program.turn_within, turns).await else {
             return Err(unanswered(org, CallError::Busy));
         };
         let answer = program.conditions.check_conditions(&[formula]).await;
