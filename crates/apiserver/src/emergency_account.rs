@@ -11,7 +11,7 @@ use torngat_api::emergency::{
 };
 use torngat_api::view::Empty;
 use torngat_api::{Name, Scope};
-use torngat_store::StoreError;
+use torngat_store::{Condition, StoreError};
 
 use crate::answer::Show;
 use crate::auth::{Authorized, emergency};
@@ -43,17 +43,29 @@ pub(crate) async fn get_emergency_account(
     }))
 }
 
-/// Whether the account opens, and until when a code can be used.
-pub(crate) fn opens(found: &emergency::Found) -> (EmergencyState, Option<time::OffsetDateTime>) {
+/// Refuses while the emergency account of `org` does not open: an organization has a way in that needs no
+/// identity provider before it records one. The condition that no code was made since. The account's own
+/// record is not in it: each sign-in writes that one.
+pub(crate) async fn comes_first(st: &AppState, org: &Name) -> Result<Condition, ApiError> {
+    let found = emergency::read(st, org).await?;
     let code = found.code.as_ref();
-    let is_open = (found.account()).is_some_and(|a| a.opened_by(code).is_ok());
-    let state = match &found.account {
-        torngat_accounts::Found::Nothing => EmergencyState::None,
-        _ if is_open => EmergencyState::Open,
-        _ => EmergencyState::Blocked,
+    if found.account().is_some_and(|a| a.opened_by(code).is_ok()) {
+        return Ok(found.code_as_read());
+    }
+    let (has, how) = match &found.account {
+        torngat_accounts::Found::Nothing => (
+            "no emergency account yet",
+            "makes the code for its first passkey, with --recover once the organization is in use",
+        ),
+        _ => (
+            "an emergency account that does not open",
+            "makes, with --recover, the code for a new passkey",
+        ),
     };
-    let code = code.filter(|c| c.waits(&found.account, now()));
-    (state, code.map(|c| c.expire_time()))
+    Err(ApiError::FailedPrecondition(format!(
+        "orgs/{org} has {has}, and an identity provider is recorded only when it opens: `torngat org \
+         emergency-code {org}` {how}"
+    )))
 }
 
 pub(crate) const REMOVE: &str = "/v1/orgs/{org}/emergency:removePasskey";

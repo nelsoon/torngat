@@ -45,6 +45,7 @@ use crate::crud::{
     update_object,
 };
 use crate::custom_roles::as_read;
+use crate::emergency_account;
 use crate::handlers::{
     DeleteQuery, ListQuery, ListResponse, OrEmpty, body, in_own_task, last_segment, name, now,
     page, query, resource_path, store_key,
@@ -639,6 +640,7 @@ async fn new_provider(
     };
     let object = (p.owner.scope.clone(), p.name.clone(), Uuid::now_v7());
     let record: IdentityProvider = new_object(object, input, status)?;
+    let way_in = way_in(st, &p.owner).await?;
 
     // The turn is read before the other providers: none is made or deleted between the two that its
     // condition does not see. Its refusal comes last: waiting does not help against the others.
@@ -646,11 +648,12 @@ async fn new_provider(
     has_room(st, p, &record.spec.issuer).await?;
     let (turn, take_turn) = turn?;
     let (key, gone) = (p.key()?, p.gone_key()?);
-    let conditions = vec![
+    let mut conditions = vec![
         Condition::Absent { key: key.clone() },
         Condition::Absent { key: gone },
         turn,
     ];
+    conditions.extend(way_in);
     let value = serde_json::to_vec(&record)?;
     let operations = vec![Operation::Put { key, value }, take_turn];
     Ok(Planned {
@@ -659,6 +662,15 @@ async fn new_provider(
         operations,
         change: "created",
     })
+}
+
+/// Refuses a new provider of an organization whose emergency account does not open. The condition that no
+/// code blocked it since; for the platform's there is none.
+async fn way_in(st: &AppState, owner: &Owner) -> Result<Option<Condition>, ApiError> {
+    match &owner.scope {
+        Scope::Organization { org } => emergency_account::comes_first(st, org).await.map(Some),
+        _ => Ok(None),
+    }
 }
 
 /// Records the provider `p`.
@@ -679,6 +691,7 @@ pub(crate) async fn create_in(
             Ok(Show(obj.into()))
         }
         Err(StoreError::ConditionFailed { .. }) => {
+            way_in(st, &p.owner).await?;
             has_room(st, &p, &obj.spec.issuer).await?;
             Err(changed_meanwhile(&p.owner))
         }

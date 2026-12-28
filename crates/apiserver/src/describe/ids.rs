@@ -258,10 +258,6 @@ pub(super) const SHARED: [(&str, &str); 85] = [
         "iam.emergency.confirmEnrolment",
     ),
     (
-        "POST /v1/platform/organizations/{org}:setup",
-        "platform.organizations.setup",
-    ),
-    (
         "POST /v1/platform/organizations/{org}:newSetupCode",
         "platform.organizations.newSetupCode",
     ),

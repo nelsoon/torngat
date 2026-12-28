@@ -1661,7 +1661,6 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         PLATFORM_ORGANIZATION,
         Security,
         platform(PlatformOrganizationsSetup).with_methods(&[
-            (administrators::SETUP, PlatformOrganizationsSetup),
             (administrators::RECOVER, PlatformOrganizationsRecover),
             (emergency_codes::FIRST, PlatformOrganizationsSetup),
             (
@@ -1669,12 +1668,11 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
                 PlatformOrganizationsRecoverEmergencyAccount,
             ),
         ]),
-        custom(administrators::SETUP, administrators::set_up_organization),
+        custom(
+            administrators::RECOVER,
+            administrators::recover_organization,
+        ),
         vec![
-            custom(
-                administrators::RECOVER,
-                administrators::recover_organization,
-            ),
             custom(emergency_codes::FIRST, emergency_codes::new_setup_code),
             custom(
                 emergency_codes::RECOVERY,

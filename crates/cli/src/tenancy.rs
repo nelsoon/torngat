@@ -7,7 +7,7 @@ use torngat_api::Name;
 use torngat_api::iam::{Identity, Principal};
 
 use crate::Cli;
-use crate::access::{parse_principal, warn_after_setup, warn_of_few};
+use crate::access::{parse_principal, warn_of_few};
 use crate::common::{
     NameArg, answer, org_and_project, parse, parse_name, patch_spec, print_json, show_list,
 };
@@ -221,22 +221,9 @@ pub(crate) enum OrgCmd {
         #[arg(long, value_name = "SECONDS", value_parser = parse_session_length)]
         cli_session: Option<Value>,
     },
-    /// Record the first identity provider of an organization in which there is nothing yet, and make
-    /// one person of it the organization's administrator. Shows both and, at a terminal, asks: a wrong
-    /// address or person is put right with an administrator's key alone. Sent again, it changes nothing
-    Setup {
-        #[arg(value_parser = parse_name)]
-        name: Name,
-        #[command(flatten)]
-        admin: Administrator,
-        #[command(flatten)]
-        new: NewProvider,
-        /// Confirm at a terminal too: the organization's name again
-        #[arg(long, value_parser = parse_name)]
-        confirm: Option<Name>,
-    },
     /// Make one person administrator of an organization that nobody administers any more, whatever is
-    /// in it: with an administrator's key only. Be sure who asks you for it
+    /// in it: with an administrator's key only. Be sure who asks you for it. A new provider is recorded
+    /// only once the emergency account opens
     Recover {
         #[arg(value_parser = parse_name)]
         name: Name,
@@ -261,8 +248,8 @@ pub(crate) enum OrgCmd {
         name: Name,
     },
     /// Make the code with which somebody of an organization enrols the first passkey of its emergency
-    /// account, on the sign-in's page. Without --recover the organization must be empty. The newest code
-    /// alone can be used
+    /// account, on the sign-in's page. This comes before the first identity provider. Without --recover
+    /// the organization must be empty. The newest code alone can be used
     EmergencyCode {
         #[arg(value_parser = parse_name)]
         name: Name,
@@ -273,8 +260,8 @@ pub(crate) enum OrgCmd {
         #[arg(long, value_name = "SECONDS")]
         ttl_seconds: Option<u64>,
         /// For an account that nobody can open, or that somebody hostile can: every passkey it has stops
-        /// at once, and the code makes one new passkey its only one. With an administrator's key only. Be
-        /// sure who asks you for it
+        /// at once, and the code makes one new passkey its only one. Also for an organization that is in
+        /// use and has no account. With an administrator's key only. Be sure who asks you for it
         #[arg(long)]
         recover: bool,
         /// Recover without a terminal: the organization's name again
@@ -316,9 +303,7 @@ pub(crate) struct Administrator {
 fn parse_user(s: &str) -> Result<Identity, &'static str> {
     match parse_principal(s) {
         Ok(Principal::User(who)) if who.organization.is_none() => Ok(who),
-        _ => {
-            Err("user:PROVIDER/ID: the first administrator is a person of the organization itself")
-        }
+        _ => Err("user:PROVIDER/ID: the administrator is a person of the organization itself"),
     }
 }
 
@@ -326,32 +311,6 @@ impl Administrator {
     fn body(&self) -> Value {
         json!({"user": self.user})
     }
-}
-
-/// `:setup` with `body`, once it was shown and, at a terminal, confirmed.
-async fn set_up(
-    c: &Client,
-    name: &Name,
-    body: Value,
-    confirmed: Option<&Name>,
-) -> Result<(), String> {
-    // A certificate is long, and the file it came from was named on the command line.
-    let mut shown = body.clone();
-    if let Some(ca) = shown["identity_provider"].get_mut("ca") {
-        *ca = json!("(the certificate given)");
-    }
-    eprintln!("This is recorded for the organization {name}, and its user made its administrator:");
-    eprintln!("{shown:#}");
-    if confirmed.is_some() || std::io::stdin().is_terminal() {
-        confirm(("organization", name), confirmed)?;
-    }
-    let path = format!("{ORGS_PATH}/{name}:setup");
-    answer(
-        &c.request("POST", &path, Some(body.to_string().into()))
-            .await?,
-    );
-    warn_after_setup(c, name).await;
-    Ok(())
 }
 
 /// `:recover` with `body`. A provider that is disabled is enabled as it was read, once that is
@@ -492,16 +451,6 @@ pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), Strin
                 }
             }
             patch_spec(c, &path, spec).await.map(drop)
-        }
-        OrgCmd::Setup {
-            name,
-            admin,
-            new,
-            confirm: confirmed,
-        } => {
-            let mut body = admin.body();
-            body["identity_provider"] = new.spec()?;
-            set_up(c, name, body, confirmed.as_ref()).await
         }
         OrgCmd::Recover {
             name,

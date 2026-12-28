@@ -509,14 +509,13 @@ pub(crate) struct Administrator {
 
 impl Administrator {
     /// That of `user`, of a provider that is enabled once the request is written, on the organization
-    /// `of` with this `state`: the one there is that gives them the role, or a new one by `origin`.
+    /// `of` with this `state`: the one there is that gives them the role, or a new one.
     /// Its role bindings are read after its state key, on which the request is then written.
     pub(crate) async fn to_name(
         st: &AppState,
         by: &Principal,
         (of, state): (&Scope, StateKey),
         user: &Identity,
-        origin: Origin,
     ) -> Result<Self, ApiError> {
         let uid = Uuid::now_v7();
         let record = BindingRecord {
@@ -530,7 +529,7 @@ impl Administrator {
             principal: Grantee::User(user.clone()),
             create_time: now(),
             created_by: by.author(),
-            origin,
+            origin: Origin::Recovery,
             condition: None,
         };
         let all = given_on(of, "bindings")?;
@@ -573,12 +572,6 @@ impl Administrator {
             of: of.clone(),
             write: Some((absent, Operation::Put { key, value })),
         })
-    }
-
-    /// Whether it is there already, and made by `origin`.
-    pub(crate) fn is_there_by(&self, origin: Origin) -> bool {
-        let made = self.stored.binding.as_ref().map(|b| b.origin);
-        self.write.is_none() && made == Some(origin)
     }
 
     /// Logs that it was made, or may have been.

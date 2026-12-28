@@ -334,8 +334,6 @@ ServiceAccountSpecInput
 ServiceAccountSpecPatch
 ServiceAccountStatus
 SessionInfo
-SetUpOrganization
-SetWebClientSecret
 SignInProvider
 SignInProviders
 SlotContents

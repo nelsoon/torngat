@@ -57,7 +57,7 @@ pub struct CodeRecord {
 pub enum CodeKind {
     /// Makes an account where there is none.
     First,
-    /// Puts one new passkey in the place of all that an account has.
+    /// Puts one new passkey in the place of all that an account has, or makes the account.
     Recovery,
 }
 
@@ -128,7 +128,7 @@ pub enum What {
     CounterBack,
     /// The account was made, with its first passkey.
     Made,
-    /// Every passkey went and one came.
+    /// Every passkey went, if there were any, and one came.
     Recovered,
     /// One more came, by the account itself.
     Added,
@@ -166,8 +166,8 @@ impl CodeRecord {
     /// `newest`, no passkey signs in.
     ///
     /// One of the two records is enough to know the account, `newest` first, which is not written by
-    /// whoever serves the sign-ins. Where neither can be read, the account gets another uid. Refused
-    /// where no `newest` can be read and nothing is at the account's place: that takes a first code.
+    /// whoever serves the sign-ins. Where neither can be read, or there never was an account, it gets a
+    /// new uid.
     pub fn recovery(
         organization: Uuid,
         newest: Option<&Self>,
@@ -178,8 +178,7 @@ impl CodeRecord {
         let uid = match (newest, account) {
             (Some(code), _) => code.account,
             (None, Found::Account(account)) => account.uid,
-            (None, Found::Unreadable) => Uuid::new_v4(),
-            (None, Found::Nothing) => return Err(Refused::NotTheAccounts),
+            (None, Found::Unreadable | Found::Nothing) => Uuid::new_v4(),
         };
         Self::make(organization, uid, CodeKind::Recovery, lasts, now)
     }

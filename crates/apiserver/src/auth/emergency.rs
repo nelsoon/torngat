@@ -260,6 +260,12 @@ impl Found {
         self.owner() == before.owner() && self.stamps[1..] == before.stamps[1..]
     }
 
+    /// The condition that its newest code is the one that was read.
+    pub(crate) fn code_as_read(&self) -> Condition {
+        let [_, _, code] = &self.stamps;
+        as_it_was(code.key.clone(), code.revision)
+    }
+
     /// The uid of the organization.
     pub(crate) fn owner(&self) -> Option<Uuid> {
         self.state.map(|s| s.uid)
