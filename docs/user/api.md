@@ -28,8 +28,16 @@ api() {
 api /v1/orgs/acme/whoami
 ```
 
-It needs `bash`, `jq` and curl 7.76 or newer. `--fail-with-body` makes the function fail on an error answer. `key.pem` holds
+It needs `bash`, `jq`, `uuidgen` and curl 7.76 or newer. `--fail-with-body` makes the function fail on an error answer. `key.pem` holds
 the key's certificate and private key. `--connect-to` sends the connection to your address.
+
+The examples are parts of a script: `exit` ends it. They stop on any error, also on one that you may send again (see
+[What to send again](#what-to-send-again)): your program waits and repeats. Do not leave that to curl's `--retry` for a
+change: it also sends again after a `500` or a `503` without `Retry-After`, when the change may have been made.
+
+An answer can take a while. A `503` may come only after 10 seconds, a create may first wait for its turn (6 seconds,
+rarely twice), and `upload:finish` of a large image takes minutes. Set your client's own time limit well above that: a
+minute, and more for `upload:finish`.
 
 Your administrator may give you several addresses. An address that cannot serve you now answers `503` with
 `Retry-After`: try the next one. Your program is not redirected: only an administrator's key is sent on with `307`.
@@ -49,6 +57,9 @@ A key or a session works in its own organization. `GET /v1/orgs/{org}/whoami` sa
 `401 UNAUTHENTICATED` means that nothing was done. The server then closes the connection. You also get it for a path or
 a method that does not exist, and for calls such as `GET /v1/version` that only an administrator's key may make. So
 check the path before you doubt your key.
+
+Each of these counts as a refused request, as a wrong key does: after 10 in a minute, everything from your address gets
+`429`. So never use such a call as a health check. `GET /v1/orgs/{org}/whoami` is a good one.
 
 ## Names and paths
 
@@ -85,8 +96,9 @@ without control or hidden characters.
 
 ## Create
 
-Create with `POST` on the collection. The name is a query parameter, such as `instance_id` or `volume_id`. Most bodies
-are `{"labels": {...}, "spec": {...}}`; the OpenAPI file shows the others.
+Create with `POST` on the collection. For most kinds the name is a query parameter, such as `instance_id` or
+`volume_id`. Role bindings, tag bindings, tag keys and their values, and a service account's keys take none, and a few
+things are made with `PUT`. Most bodies are `{"labels": {...}, "spec": {...}}`. The OpenAPI file shows each call.
 
 ```sh
 P=/v1/orgs/acme/projects/web
@@ -113,21 +125,23 @@ For other creates, read the object before you send the create again.
 `PATCH` holds only what you change, as a JSON merge patch (RFC 7396): `{"spec": {...}, "labels": {...}}`.
 
 - What you leave out stays. Objects are merged field by field. A list is replaced whole.
-- `null` removes a label, or clears a field that can be empty. On any other field it is refused.
+- `null` means remove, not "leave as it is": it removes a label, or clears a field that can be empty, and is refused on
+  any other field. `"labels": null` removes **all** labels, and `"etag": null` sets no condition. Leave out what you do
+  not change, and never send `null` for it.
 - A change that changes nothing answers the object and writes nothing.
 
 `PUT` sets the whole of what it names, such as the limits of an organization.
 
 **Sending back what you read.** You may send `metadata` and `status` with a `PATCH`. A value equal to what the object has
 now is ignored. A different one is refused with `400`, and the message names it. This includes `metadata.etag` and
-`metadata.labels`: change labels in `labels`. `null` counts as left out. Values are compared as JSON, so `1.0` is not
-`1`. The platform writes `status` at any time, so it is safest to send only `labels`, `spec` and `etag`.
+`metadata.labels`: change labels in `labels`. A `null` there is compared too: it is ignored only for a field that the
+object does not have. Values are compared as JSON, so `1.0` is not `1`. The platform writes `status` at any time, so it is safest to send only `labels`, `spec` and `etag`.
 
 **`etag`.** Put the object's `metadata.etag` in `etag`, at the **top level** of the body. The change is then made only
 if the object is still the one you read:
 
 ```sh
-etag=$(api "$P/volumes/data" | jq .metadata.etag)
+etag=$(api "$P/volumes/data" | jq -e .metadata.etag) || exit 1
 api "$P/volumes/data" -X PATCH -H 'Content-Type: application/json' \
   -d "{\"etag\": $etag, \"spec\": {\"size_gib\": 20}}"
 ```
@@ -203,7 +217,7 @@ is one, `details[0]`: it has an `@type`, and often a `reason`.
 | 400 | `FAILED_PRECONDITION` | the object is not in a state for this | after that changes |
 | 400 | `CONSTRAINT_VIOLATED` | over a [limit of the organization](projects.md#limits-of-the-organization) | ask for less |
 | 400 | `CONSTRAINT_FAILED` | a [limit with a formula](projects.md#limits-with-a-formula) could not be checked | no, an admin corrects it |
-| 401 | `UNAUTHENTICATED` | no valid key or session | after you sign in or change the key |
+| 401 | `UNAUTHENTICATED` | no valid key or session, or no such call | after you correct it |
 | 403 | `PERMISSION_DENIED` | you may not; `details` can name what is missing | no |
 | 404 | `NOT_FOUND` | there is no such object | no |
 | 408 | `DEADLINE_EXCEEDED` | your body came too slowly; nothing was done | yes |
@@ -224,8 +238,10 @@ The reason `FROZEN` with a `403` means that the platform's operator
 - **`429` without it**: after too many refused requests from your address, wait a minute. With the reason
   `ORGANIZATION_SESSIONS_FULL` or `PERSON_SESSIONS_FULL`, end a session first.
 - **`503` without it, `500`, or no answer at all**: a create, change or delete **may have been made**. Read the object
-  first, then repeat only what is missing. With a `request_id`, send it again with the same id. A `409 ALREADY_EXISTS`
-  on a repeated create, or `404` on a repeated delete, can mean that the first one was done.
+  first, then repeat only what is missing. A `409 ALREADY_EXISTS` on a repeated create, or `404` on a repeated delete,
+  can mean that the first one was done.
+- **A create with a `request_id`**: send it again with the same id, no need to read first. A `409 ALREADY_EXISTS` then
+  means that another create took the name, and yours made nothing.
 - **`503` with the reason `LIMITS_UNREADABLE` or `CUSTOM_LIMITS_UNREADABLE`**: nothing was done, and sending again does
   not help. An admin of the organization sets the limits again.
 
@@ -241,7 +257,7 @@ A read (`GET`) is always safe to send again.
 | Idle connection | closed after about 10 seconds: your client must reconnect |
 | Reading the answer | a client that reads nothing for 30 seconds is cut off |
 | Requests of one caller being served at once | 128 per controller (`429`, reason `PRINCIPAL_IN_FLIGHT`) |
-| Refused keys or sessions (`401`) from one address | 10 a minute, then `429` for everything from that address |
+| Refused requests (`401`) from one address | 10 a minute, then `429` for everything from that address |
 | Console sessions of an organization | 16 |
 | Console outputs of an organization read at once | 4 |
 | Image parts of an organization sent at once | 4; finishing uploads: 1 |
