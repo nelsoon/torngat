@@ -93,7 +93,7 @@ fn refusal(body: &[u8]) -> &'static str {
 /// some providers leave the ID token out without it. Without an answer that says what came of it, the
 /// refresh token counts as used: there are providers that end the whole sign-in at its second use.
 pub async fn renew(s: &Session) -> Result<Renewed, NotRenewed> {
-    let Some(refresh) = &s.refresh else {
+    let (Some(refresh), Some(at)) = (&s.refresh, &s.provider) else {
         return Err(NotRenewed::Refused);
     };
     let mut scopes = refresh.scopes.clone();
@@ -104,7 +104,7 @@ pub async fn renew(s: &Session) -> Result<Renewed, NotRenewed> {
     let mut fields = vec![
         ("grant_type", "refresh_token"),
         ("refresh_token", refresh.token.expose()),
-        ("client_id", &s.client_id),
+        ("client_id", &at.client_id),
         ("scope", &scope),
     ];
     if let Some(secret) = &refresh.client_secret {
@@ -145,9 +145,12 @@ fn answered(status: StatusCode) -> String {
 /// the person who signed in (OpenID Connect Core, 12.2). It came from the provider itself, over TLS;
 /// the API checks the signature.
 pub fn is_ours(s: &Session, token: &Secret) -> bool {
-    let provider = record(&s.issuer, &s.client_id);
+    let Some(at) = &s.provider else {
+        return false;
+    };
+    let provider = record(&at.issuer, &at.client_id);
     Unverified::parse(token.expose().as_bytes())
-        .is_ok_and(|new| new.vouched_by(&provider).is_ok() && new.is_of(&s.subject))
+        .is_ok_and(|new| new.vouched_by(&provider).is_ok() && new.is_of(&at.subject))
 }
 
 /// The provider as this client knows it, for the checks of a token. Which algorithms, groups and

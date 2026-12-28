@@ -1518,16 +1518,19 @@ instance's link cleared (one transaction).
   (`status.keys_time`) unless the provider is left disabled; `ProviderKeys` holds keys for one generation only.
   `disabled` is changed by `POST .../{provider}:disable`, on whatever the provider is by then, and `:enable`, with the
   etag read; a `PATCH` that changes it is refused.
-- A person's session at the CLI (`crates/cli/src/session.rs`): a file (format 2) with the token of a session that the
-  API made, until when it lasts, the `sub` of who signed in, the refresh token and the
+- A person's session at the CLI (`crates/cli/src/session.rs`): a file (format 3) with the token of a session that the
+  API made, until when the API takes it (`until`) and renews it (`ends`), the issuer, client id and `sub` of who signed in, as one part
+  that a sign-in without a provider leaves out, the refresh token and the
   cluster's CA (another cluster's API gets nothing). `Client::fetch` reads the
   file for each request and sends the session's token with no client certificate. A minute before the end, or once in a
   command after a `401`, it renews under a lock on `<name>.lock`: a new ID token from the provider, handed to
-  `POST /v1/orgs/{org}/sessions` for a new session, and the old one is ended (`DELETE .../sessions/current`). `issuer.rs` is the client for the provider's
+  `POST /v1/orgs/{org}/sessions` with the session's token, which stays and is taken for longer; the time in the file tells another command
+  that it was. Past `ends` nobody is asked, and the refresh token goes. `issuer.rs` is the client for the provider's
   documents and token endpoint: the system's certificate authorities or one given, and private addresses
   and any port too, unlike `crates/fetch`, of which it uses the TLS setup, the roots and the writing of a form.
   `torngat login` (`login.rs`) makes a session: discovery, the browser, a listener on loopback for its
-  answer, the code exchanged, the ID token checked by `torngat_oidc` and its nonce, the exchange for a session, the file.
+  answer, the code exchanged, the ID token checked by `torngat_oidc` and its nonce, the exchange for a session with the secret that
+  the nonce is made of, the file.
   `torngat visit` makes one at another organization of a session kept beside it, whose name its file holds (`home`): it is
   renewed by another visit, after that session is renewed if it must be, and holds nothing of the provider's.
 - The platform's identity providers, those that operators will sign in through (`/v1/platform/identityProviders`,

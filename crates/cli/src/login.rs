@@ -36,6 +36,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use torngat_api::Name;
+use torngat_api::session::PROGRAM_NONCE_PREFIX;
 use zeroize::Zeroizing;
 
 use crate::Cli;
@@ -46,7 +47,7 @@ use crate::issuer::{Issuer, known_error};
 use crate::login_file;
 use crate::output::sanitize;
 use crate::provider::read_ca;
-use crate::session::{Place, Refresh, Secret, SignedIn};
+use crate::session::{AtProvider, Place, Refresh, Secret, SignedIn, Told};
 
 /// How long the person has to sign in.
 const WAIT: Duration = Duration::from_secs(300);
@@ -171,7 +172,10 @@ pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
 
     let issuer = Issuer::discover(issuer_url, client_id, ca.as_deref()).await?;
     let listener = Listener::bind(host.unwrap_or(RedirectHost::Address), &ports).await?;
-    let (state, nonce, verifier) = (random()?, random()?, random()?);
+    let (state, sign_in, verifier) = (random()?, random()?, random()?);
+    // The API makes a session only for who has the secret of this: not for the token of a refresh alone.
+    let hash = URL_SAFE_NO_PAD.encode(Sha256::digest(sign_in.expose()));
+    let nonce = Secret::new(format!("{PROGRAM_NONCE_PREFIX}{hash}"));
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.expose()));
     let redirect = format!("http://{}", listener.authority);
     let url = issuer.sign_in_address(&[
@@ -205,7 +209,7 @@ pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
         .await?;
 
     let refresh = tokens.refresh.filter(|_| !a.no_refresh);
-    let renewable = refresh.is_some();
+    let given = refresh.is_some();
     let offline = scopes.iter().any(|s| s == "offline_access");
     let refresh = refresh.map(|token| Refresh {
         token,
@@ -217,13 +221,21 @@ pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
     });
     let new = SignedIn {
         organization: organization.clone(),
-        issuer: issuer_url.clone(),
-        client_id: client_id.clone(),
-        subject: tokens.subject,
+        provider: AtProvider {
+            issuer: issuer_url.clone(),
+            client_id: client_id.clone(),
+            subject: tokens.subject,
+        },
         refresh,
     };
-    let (subject, until) = place.keep(&api, new, &tokens.id, replaced).await?;
-    let end = if renewable { ", then renewed" } else { "" };
+    let by = (&tokens.id, &sign_in);
+    let Told {
+        subject,
+        until,
+        renewed,
+    } = place.keep(&api, new, by, replaced).await?;
+    let end = renewed.map(|end| format!(", then renewed until {end}"));
+    let end = end.unwrap_or_default();
     let called = tokens
         .name
         .map(|n| format!(" (your provider calls this person {n:?})"));
@@ -232,7 +244,7 @@ pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
         "signed in to {organization} as {subject}{called}, session {name}, until {until}{end}\n"
     );
     print(&sanitize(text.as_bytes()));
-    if !renewable && !a.no_refresh {
+    if !given && !a.no_refresh {
         let ask = if offline {
             "Its settings for this client decide that"
         } else {

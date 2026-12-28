@@ -210,21 +210,25 @@ then, with the passkeys that the recovery ended.
 Each recovery writes a warning with `event=operator_recovery` in the log of the controller that leads. If the person got no
 answer to the last step of the code's use, they should try to sign in first: the passkey may be the account's already.
 
-## How long a session in a browser lasts
+## How long a session lasts
 
-A person who signs in to the web interface stays signed in for 1 hour. An organization can have another time, from 15 minutes
-to 24 hours, in seconds:
+A person who signs in to the web interface stays signed in for 1 hour, and with `torngat login` for 8 hours. An organization can
+have other times, from 15 minutes to 24 hours, in seconds:
 
 ```sh
-torngat org update acme --web-session 28800     # 8 hours
+torngat org update acme --web-session 28800     # in a browser: 8 hours
+torngat org update acme --cli-session 43200     # with torngat login, or another program: 12 hours
 torngat org update acme --web-session unset     # 1 hour again
+torngat org update acme --cli-session unset     # 8 hours again
 ```
 
+- Both count from the sign-in, as the identity provider's token dates it. After that the person signs in again.
 - It is for the sign-ins after the change. Sessions that are open keep the end they have.
-- No session lasts longer than 24 hours from the moment the identity provider issued its token.
-- **Somebody whom you remove at the provider alone stays signed in until then.** The longer the time, the longer that is:
-  [how to stop them at once](identity-providers.md).
-- It says nothing about `torngat login`, whose session ends when the provider's token would.
+- **In a browser, somebody whom you remove at the provider alone stays signed in until then.** The longer the time, the longer that
+  is: [how to stop them at once](identity-providers.md).
+- With `torngat login` the provider is asked again each time its token ends, so somebody removed there is out at the end of their
+  last token. Where the provider gives no refresh token, the session ends with the first one.
+- A script that must run longer uses a [service account](../user/service-accounts.md), which has no such end.
 
 People cannot sign in to the web interface with their provider yet: this sets what they will get. The [emergency
 account](#its-emergency-account)'s session is always 1 hour.

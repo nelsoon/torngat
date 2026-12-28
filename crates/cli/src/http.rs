@@ -700,14 +700,15 @@ impl Client {
         let Some(session) = &self.session else {
             return self.rounds(&method, path, body, within, None).await;
         };
-        let token = session.token(self, path, None).await?;
-        let answer = self.rounds(&method, path, body, within, Some(&token)).await;
+        let shown = session.token(self, path, None).await?;
+        let sent = Some(&shown.token);
+        let answer = self.rounds(&method, path, body, within, sent).await;
         let refused = match answer {
             Err(e) if e.status == 401 => e,
             answer => return answer,
         };
-        let token = session.token(self, path, Some(&token)).await;
-        let token = token.map_err(|why| ApiError {
+        let shown = session.token(self, path, Some(&shown)).await;
+        let shown = shown.map_err(|why| ApiError {
             // A `401` never passes; a renewal that failed may.
             status: if why.may_pass() {
                 why.status
@@ -717,7 +718,8 @@ impl Client {
             text: format!("{refused}; {why}"),
             settled: why.settled,
         })?;
-        self.rounds(&method, path, body, within, Some(&token)).await
+        let sent = Some(&shown.token);
+        self.rounds(&method, path, body, within, sent).await
     }
 
     /// [`Client::rounds_at`] the addresses of the side that has `path`.

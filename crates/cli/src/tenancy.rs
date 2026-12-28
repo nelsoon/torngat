@@ -58,8 +58,8 @@ impl Texts {
     }
 }
 
-/// How long a session in a browser lasts: `null` for `unset`, which takes away what was set.
-fn parse_web_session(s: &str) -> Result<Value, &'static str> {
+/// How long a person's session lasts: `null` for `unset`, which takes away what was set.
+fn parse_session_length(s: &str) -> Result<Value, &'static str> {
     if s == "unset" {
         return Ok(Value::Null);
     }
@@ -213,8 +213,13 @@ pub(crate) enum OrgCmd {
         texts: Texts,
         /// How many seconds a person's session in the web interface lasts from the sign-in: 900 (15
         /// minutes) to 86400 (24 hours), or `unset` for the platform's 1 hour. For the sign-ins after it
-        #[arg(long, value_name = "SECONDS", value_parser = parse_web_session)]
+        #[arg(long, value_name = "SECONDS", value_parser = parse_session_length)]
         web_session: Option<Value>,
+        /// How many seconds a person's session of `torngat login`, or of another program, can be renewed
+        /// from the sign-in: 900 (15 minutes) to 86400 (24 hours), or `unset` for the platform's 8
+        /// hours. For the sign-ins after it
+        #[arg(long, value_name = "SECONDS", value_parser = parse_session_length)]
+        cli_session: Option<Value>,
     },
     /// Record the first identity provider of an organization in which there is nothing yet, and make
     /// one person of it the organization's administrator. Shows both and, at a terminal, asks: a wrong
@@ -463,13 +468,22 @@ pub(crate) async fn org(c: &Client, cli: &Cli, cmd: &OrgCmd) -> Result<(), Strin
             name,
             texts,
             web_session,
+            cli_session,
         } => {
             let path = format!("/v1/orgs/{name}");
-            let Some(lasts) = web_session else {
+            let lengths = [
+                ("web_session_seconds", web_session),
+                ("cli_session_seconds", cli_session),
+            ];
+            if lengths.iter().all(|(_, lasts)| lasts.is_none()) {
                 return texts.update(c, &path).await;
-            };
+            }
             let mut spec = texts.spec();
-            spec["web_session_seconds"] = lasts.clone();
+            for (field, lasts) in lengths {
+                if let Some(lasts) = lasts {
+                    spec[field] = lasts.clone();
+                }
+            }
             patch_spec(c, &path, spec).await.map(drop)
         }
         OrgCmd::Setup {
