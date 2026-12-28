@@ -134,7 +134,7 @@ described! {
         NetworkView, OrganizationView, FolderView, ProjectView, IdentityProviderView,
         CatalogMeta, CatalogImage, CatalogImageSpec, CatalogImageStatus, CatalogVolumeType,
         CatalogVolumeTypeSpec, CatalogNetwork, CatalogNetworkSpec, CatalogPool;
-    crate::whoami: WhoAmI;
+    crate::whoami: WhoAmI, ActingService;
 }
 
 /// The types that no client sends or reads, and where they are instead.

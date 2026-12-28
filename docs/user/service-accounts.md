@@ -82,7 +82,8 @@ torngat service-account usable-from acme/deploy --anywhere      # from every add
   that nobody knows.
 - Another program on the same machine, or behind the same translation, has the same address.
 - **They hold this account's own keys, not another organization's service that [acts as it](#trust-another-organizations-service-account).**
-  That one is held by the addresses that its own organization set on its account.
+  That one is held by the addresses that its own organization set on its account. For it, `whoami` has `acting_for`, and `source` is
+  the address that is compared with those.
 - A service account cannot change its own, also with `admin`. A person with `admin` can, from anywhere.
 
 ## Put a new key in place of an old one

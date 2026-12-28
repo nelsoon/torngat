@@ -294,6 +294,24 @@
         ],
         "type": "object"
       },
+      "ActingService": {
+        "description": "A service account that acts as one of another organization.",
+        "properties": {
+          "account": {
+            "$ref": "#/components/schemas/Name",
+            "description": "Its name there."
+          },
+          "organization": {
+            "$ref": "#/components/schemas/Name",
+            "description": "Its organization."
+          }
+        },
+        "required": [
+          "organization",
+          "account"
+        ],
+        "type": "object"
+      },
       "AdminKeyEntry": {
         "description": "One administrator key. Body of `POST /v1/platform/adminKeys`, and an entry of `AdminKeyList`.",
         "properties": {
@@ -12399,6 +12417,17 @@
           },
           {
             "properties": {
+              "acting_for": {
+                "anyOf": [
+                  {
+                    "$ref": "#/components/schemas/ActingService"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ],
+                "description": "The service account of another organization that makes the request as this one. Left out when the account itself does, with a key of its own."
+              },
               "kind": {
                 "const": "service_account",
                 "type": "string"
@@ -12408,7 +12437,7 @@
                 "type": "string"
               },
               "source": {
-                "description": "The address that the API sees the caller at: what `usable_from` of the account is compared with.",
+                "description": "The address that the API sees the caller at: what `usable_from` of the account is compared with, or, with `acting_for`, that of the service account named there and not of this one.",
                 "format": "ip",
                 "type": [
                   "string",
