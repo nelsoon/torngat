@@ -48,10 +48,16 @@ fn torngatd(args: &[&str], data: &Path, input: &str) -> Output {
 
 /// The real program, `args` on `data`, as they are.
 fn torngatd_as_given(args: &[&str], data: &Path, input: &str) -> Output {
+    torngatd_env(args, data, input, &[])
+}
+
+/// [`torngatd_as_given`] with `env` added to its environment.
+fn torngatd_env(args: &[&str], data: &Path, input: &str, env: &[(&str, &str)]) -> Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_torngatd"))
         .args(common::halves(args))
         .arg("--data")
         .arg(data)
+        .envs(env.iter().copied())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1515,15 +1521,14 @@ fn a_restore_in_place_refused_leaves_the_node_as_it_was() {
         !common::ctl(&a).join(REPLACED).exists(),
         "answered no: nothing set aside"
     );
-    let said = String::from_utf8(
-        torngatd_with(
-            &restore_args(&dir.path().join("backup")),
-            &a,
-            &format!("{first}\nyes\n"),
-        )
-        .stderr,
-    )
-    .unwrap();
+    // Without logs: what the controller half says and what it logs come to the node half on two
+    // pipes, so a log line of after the answer may be shown before the note, after `Type yes: `.
+    let args = restore_args(&dir.path().join("backup"));
+    let mut args: Vec<&str> = args.iter().map(String::as_str).collect();
+    args.extend(["--admin-key", KEY.1.as_str()]);
+    let input = format!("{first}\nyes\n");
+    let o = torngatd_env(&args, &a, &input, &[("RUST_LOG", "off")]);
+    let said = String::from_utf8(o.stderr).unwrap();
     assert!(
         said.contains("This node is one of the old controllers: the others must be off"),
         "{said}"

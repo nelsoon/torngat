@@ -254,6 +254,12 @@ impl StoredRoster {
             roster.refresh().await;
         });
     }
+
+    /// Whether a refresh started for the source filter has not ended.
+    #[cfg(test)]
+    pub(crate) fn soon_running(&self) -> bool {
+        self.soon.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// Waits, at most [`CATCH_UP`], until the store's state machine has applied the entry of its
