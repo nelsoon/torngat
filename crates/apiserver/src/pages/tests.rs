@@ -95,6 +95,34 @@ async fn a_page_ends_at_the_bound_of_what_is_read_or_of_what_is_answered() {
     store.shutdown().await.unwrap();
 }
 
+/// `text` without its modules of tests (`#[cfg(test)]`, `#[cfg(all(test, ..))]`), each up to the first
+/// line that is a `}` alone: what comes after one is kept.
+fn without_tests(text: &str) -> String {
+    let mut lines = text.lines();
+    let mut kept = String::new();
+    while let Some(line) = lines.next() {
+        let mut item = vec![line];
+        if line.starts_with("#[cfg(test)") || line.starts_with("#[cfg(all(test") {
+            for next in lines.by_ref() {
+                item.push(next);
+                if !next.starts_with("#[") {
+                    break;
+                }
+            }
+            let last = item.last().unwrap();
+            if last.ends_with('{') && last.split(' ').any(|word| word == "mod") {
+                let _ = lines.by_ref().find(|l| *l == "}");
+                continue;
+            }
+        }
+        for line in item {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+    }
+    kept
+}
+
 /// The code of this crate, tests aside, by file.
 fn code() -> Vec<(String, String)> {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
@@ -109,9 +137,8 @@ fn code() -> Vec<(String, String)> {
                 }
             } else if name.ends_with(".rs") && name != "tests.rs" && name != "testing.rs" {
                 let text = std::fs::read_to_string(&path).unwrap();
-                let end = text.find("#[cfg(test)]\nmod tests").unwrap_or(text.len());
                 let path = path.strip_prefix(&src).unwrap().to_str().unwrap();
-                found.push((path.to_owned(), text[..end].to_owned()));
+                found.push((path.to_owned(), without_tests(&text)));
             }
         }
     }
@@ -147,18 +174,18 @@ fn a_list_is_made_here_only() {
 }
 
 /// The reads of rows in `code` with no bound of bytes, by function: `<function>: <method>`. They are
-/// calls on anything but a constant (a `Kind`, whose list is a page) or the store of a test; so also on
-/// a handle that has another name than `seam`.
+/// calls on anything but a constant (a `Kind`, whose list is a page), so also on a handle that has
+/// another name than `seam`.
 fn unbounded(code: &str) -> Vec<String> {
     let lines = code.lines().map(|l| l.split("//").next().unwrap().trim());
     let code: String = lines.collect();
     let mut found = Vec::new();
-    for method in ["list", "read_prefixes", "read_set"] {
+    for method in ["list", "read_prefixes", "read_set", "read_behind_leader"] {
         for (at, _) in code.match_indices(&format!(".{method}(")) {
             let word = |c: char| c.is_alphanumeric() || c == '_';
             let on = code[..at].rsplit(|c| !word(c)).next().unwrap();
             let constant = !on.is_empty() && !on.contains(|c: char| c.is_lowercase());
-            if !constant && on != "store" {
+            if !constant {
                 found.push(format!("{}: {method}", function(&code, at)));
             }
         }
@@ -245,6 +272,14 @@ fn what_is_read_with_no_bound_of_bytes_is_no_page() {
             "a: read_prefixes",
         ),
         ("fn a() { handle(st).list(&all, None, 9) }", "a: list"),
+        (
+            "fn a() { let store = &st.seam; store.list(&all, None, 9) }",
+            "a: list",
+        ),
+        (
+            "fn a() { seam.read_behind_leader(node, all, by) }",
+            "a: read_behind_leader",
+        ),
     ] {
         assert_eq!(unbounded(planted), [seen], "{planted}");
     }
@@ -253,5 +288,11 @@ fn what_is_read_with_no_bound_of_bytes_is_no_page() {
         "fn a() { st.seam.list_within(&all) }",
     ] {
         assert!(unbounded(not).is_empty(), "{not}");
+    }
+    let after = "#[cfg(test)]\nmod b;\n#[cfg(test)]\nfn c() {}\nfn d() {}\n";
+    for cfg in ["#[cfg(test)]", "#[cfg(all(test, feature = \"x\"))]"] {
+        let text =
+            format!("fn a() {{}}\n{cfg}\n#[allow(x)]\npub(crate) mod t {{\n    x\n}}\n{after}");
+        assert_eq!(without_tests(&text), format!("fn a() {{}}\n{after}"));
     }
 }
