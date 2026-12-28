@@ -225,6 +225,42 @@ async fn a_request_that_arrived_before_the_bind_goes_on_by_its_cookie() {
     s.end().await;
 }
 
+/// So does one whose pass ran out meanwhile: it was good when the request came.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_pass_that_runs_out_before_the_write_is_good_for_it() {
+    let s = SignedIn::with_web().await;
+    s.e.grant(&web(), "editor", "ann").await;
+    let (cookie, both) = s.bound(&Browser::new()).await;
+    let new = cooked("POST", NEW_NETWORK, &both, network());
+    assert_eq!(s.send(new).await.0, 200);
+    let its = s.makes(&cookie).await;
+    let ends = its.pass(now() - Span::minutes(10) + Span::seconds(3));
+    let nearly = format!("{cookie}; {PASS}={}", *ends);
+    let change = json!({"labels": {"at": "one"}});
+    let change = cooked("PATCH", NETWORK, &nearly, change);
+    let meanwhile = async || {
+        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        assert_eq!(s.who(&nearly).await, 503);
+        // Another record: the session is looked at again before the write.
+        s.was(&cookie, "bound_time", 2 * MINUTE).await;
+    };
+    let (status, v) = s.write(change, NETWORK_KEY, meanwhile).await;
+    assert_eq!(status, 200, "{v}");
+    assert_eq!(s.who(&nearly).await, 401);
+    s.end().await;
+}
+
+/// The clock of the controller that bound it may be ahead of this one's: that lets nobody in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bind_by_a_clock_that_is_ahead_still_asks_for_a_pass() {
+    let s = SignedIn::with_web().await;
+    let (cookie, both) = s.bound(&Browser::new()).await;
+    s.was(&cookie, "bound_time", -5 * MINUTE).await;
+    assert_eq!(s.who(&cookie).await, 503);
+    assert_eq!(s.who(&both).await, 200);
+    s.end().await;
+}
+
 /// The one write that a request makes for its session (`a_request_with_a_session_writes_nothing`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_bind_is_the_one_write_that_a_request_makes_for_its_session() {
@@ -255,6 +291,26 @@ async fn passes_that_come_together_bind_once() {
     let both = format!("{}; {pass}", made.cookie);
     let all = futures_util::future::join_all((0..6).map(|_| s.who(&both))).await;
     assert_eq!(all, [200; 6]);
+    s.end().await;
+}
+
+/// Nobody is let in by a bind that is not known to be written: the browser comes again, and binds the session
+/// or finds it bound.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bind_that_the_store_does_not_answer_is_told_to_come_again() {
+    let s = SignedIn::with_web().await;
+    let (made, pass) = s.registered(&Browser::new()).await;
+    let both = format!("{}; {pass}", made.cookie);
+    let mut st = s.e.st.clone();
+    let hurried = s.e.store.clone();
+    let hurried = hurried.with_timeouts(torngat_store::READ_TIMEOUT, std::time::Duration::ZERO);
+    st.seam = torngat_seam::Seam::serving(hurried, None);
+    let app = web_app(&st, &s.keys);
+    let told = app.oneshot(get(WHOAMI, &both)).await.unwrap();
+    assert_eq!(told.status(), 503);
+    assert_eq!(told.headers()["retry-after"], "1");
+    assert_eq!(s.who(&both).await, 200);
+    assert!(s.binding(&made.cookie).await["bound_time"].is_string());
     s.end().await;
 }
 
@@ -542,6 +598,32 @@ async fn an_ended_session_is_told_to_stop_and_counts_nothing() {
     }
     assert_eq!(ask(&good).await, 429);
     s.end().await;
+}
+
+/// It is over as on every other route: no key is taken for it, and no pass is given.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_session_whose_provider_changed_gets_no_pass() {
+    for (field, value) in [
+        ("disabled", json!(true)),
+        ("audiences", json!(["torngat", "another"])),
+    ] {
+        let s = SignedIn::with_web().await;
+        let browser = Browser::new();
+        let (cookie, both) = s.bound(&browser).await;
+        let made = s.offers().await;
+        s.change(|r| r["spec"][field] = value).await;
+        assert_eq!(s.who(&both).await, 401, "{field}");
+        let shown = browser.answers(&s.makes(&cookie).await.challenge(now()));
+        for shown in [None, Some(&*shown)] {
+            let told = s.send(asks(REFRESH, &cookie, shown)).await;
+            assert!(!told.1.contains_key(CHALLENGE));
+            over(&told);
+        }
+        let offered = s.binding(&made.cookie).await;
+        over(&s.registers(&made, &browser).await);
+        assert_eq!(s.binding(&made.cookie).await, offered);
+        s.end().await;
+    }
 }
 
 /// Nor does one that leads and cannot read the session now.

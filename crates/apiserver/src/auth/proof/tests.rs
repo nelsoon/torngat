@@ -158,11 +158,13 @@ const KNOWN: &[&str] = &[
     "auth/proof.rs known_leader: to known_leader",
     "auth/proof.rs transact: transact",
     // Reads by a function of its own: the caller's key, the state for a decision, the list of keys,
-    // the level, the members, whether something is on a node, where an organization's people sign in.
+    // the level, the members, whether something is on a node, where an organization's people sign in, and
+    // whether a provider still vouches for a browser that asks for its next pass.
     "auth.rs administrator: to ",
     "auth.rs belongs: to read",
     "auth.rs decide: to read",
     "auth.rs signed_in: to check",
+    "auth/browser.rs let_in: to read",
     "auth/emergency/providers.rs list: to providers_of",
     "auth/exchange.rs has_a_role: to read",
     // Of a sign-in with a provider's code: the providers, and the controller program's opening of the

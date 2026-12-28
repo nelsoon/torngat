@@ -29,8 +29,8 @@ use torngat_pki::SessionId;
 use torngat_store::{Condition, Key, Operation, StoreError, Transaction};
 use zeroize::Zeroizing;
 
-use super::exchange::{TRIES, encoded};
-use super::session::{Current, NotIn, Open, Sent};
+use super::exchange::{TRIES, encoded, organization};
+use super::session::{Current, NotIn, Open, Sent, still_vouched};
 use super::*;
 use crate::answer::{Answer, Answered, Show};
 use crate::handlers::{in_own_task, now};
@@ -79,6 +79,8 @@ pub(super) struct Beside {
     /// By the clock of this controller, as the time of the bind is. The pass is judged as it was then,
     /// however long the request takes.
     arrived: OffsetDateTime,
+    /// Whether the request was let in already ([`Self::let_in`]).
+    is_let_in: bool,
 }
 
 /// Not the pass.
@@ -96,6 +98,16 @@ impl Beside {
             pass: cookies.pass_at(org),
             skipped: headers.contains_key(SKIPPED),
             arrived: now(),
+            is_let_in: false,
+        }
+    }
+
+    /// The same of a request that was let in, for whatever looks at its session again: it needs no pass any
+    /// more, as another request may have bound the session meanwhile.
+    pub(super) fn let_in(self) -> Self {
+        Self {
+            is_let_in: true,
+            ..self
         }
     }
 
@@ -103,8 +115,8 @@ impl Beside {
     /// as it is once it is bound. `None`: it changed since it was read.
     ///
     /// A pass that is none, or of another session of this browser, is passed over until the session is
-    /// bound. Then who has none is refused, and nobody pays for it: they have the session's own cookie. A
-    /// request that came before the bind goes on, however long it takes.
+    /// bound. Then who has none is refused, and nobody pays for it: they have the session's own cookie. By
+    /// no clock: only a request that was let in already goes on without one.
     pub(super) async fn admits(
         &self,
         state: &AppState,
@@ -119,7 +131,8 @@ impl Beside {
         let pass = self.pass.as_ref();
         let has_one = pass.is_some_and(|p| PassSecret::new(&secret).is_pass(p, self.arrived));
         match browser.bound_time() {
-            Some(since) if !has_one && self.arrived >= since => {
+            Some(_) if has_one || self.is_let_in => return Ok(Some((stored, revision))),
+            Some(since) => {
                 return Err(
                     match self.skipped || self.arrived < since + SETTLES_WITHIN {
                         // It is good for the choice of the error alone: anybody can send that header.
@@ -128,8 +141,8 @@ impl Beside {
                     },
                 );
             }
-            None if has_one => {}
-            _ => return Ok(Some((stored, revision))),
+            None if !has_one => return Ok(Some((stored, revision))),
+            None => {}
         }
         let bound = stored.bound(id, now());
         let (Some(bound), Some(read)) = (bound, revision) else {
@@ -229,6 +242,13 @@ pub(super) async fn let_in(
         };
         let places = &state.places;
         let held = Arc::new(places.take(Listener::Browsers, &caller.principal)?);
+        // Every other route finds this in its decision's read.
+        let (who, on) = (gate.evaluator.who(&caller.principal), organization(&org));
+        let loads = &state.loads;
+        let read = loads.read(&state.seam, &who, &on, caller.checked_by(), false, None);
+        if still_vouched(&caller, &read.await?).is_err() {
+            return over();
+        }
         let (mut head, body) = req.into_parts();
         // It has none.
         drain(body);

@@ -1,8 +1,11 @@
+import { readFileSync } from 'node:fs'
+import { createServer } from 'node:https'
 import { expect, test, type BrowserContext, type Page } from '@playwright/test'
 
 const signInPage = 'https://signin.example.com'
 const consolePage = 'https://console.example.com'
 const api = 'https://api.example.com:8446'
+const sibling = 'https://blog.example.com'
 const current = `${api}/v1/orgs/acme/sessions/current`
 const session = '__Host-torngat-session-acme'
 const pass = '__Host-torngat-pass-acme'
@@ -80,10 +83,13 @@ test('Chrome binds a session, and a copy of its cookie is refused elsewhere', as
   expect((await asks(theirs)).status).toBe(503)
   await thief.close()
 
-  // A pass that is over: Chrome asks for the next one, and the page notices nothing.
-  await context.clearCookies({ name: pass })
-  expect(await asks(page), events.join(' ')).toEqual({ status: 200, bound: true })
-  expect(await cookie(context, pass)).toBeDefined()
+  // A pass that is over: Chrome asks for the next one, and the page notices nothing. Twice, as it goes on with
+  // the instructions of its last answer.
+  for (let time = 0; time < 2; time++) {
+    await context.clearCookies({ name: pass })
+    expect(await asks(page), events.join(' ')).toEqual({ status: 200, bound: true })
+    expect(await cookie(context, pass)).toBeDefined()
+  }
   await page.reload()
   await expect(page.getByText('ann, of corp')).toBeVisible()
 
@@ -94,4 +100,44 @@ test('Chrome binds a session, and a copy of its cookie is refused elsewhere', as
   // A second sign-in in the same browser is bound too.
   await signIn(page, events)
   expect(await asks(page), events.join(' ')).toEqual({ status: 200, bound: true })
+})
+
+/** A page of another site of the same domain, whose answer has an offer for our session. */
+async function served(offer: string, then: () => Promise<void>) {
+  const file = (name: string) => readFileSync(`${process.env.SIBLING_FILES!}/${name}`)
+  const headers = { 'content-type': 'text/html', 'secure-session-registration': offer }
+  const server = createServer({ key: file('key.pem'), cert: file('cert.pem') }, (_, answer) => {
+    answer.writeHead(200, headers).end('<!doctype html><title>blog</title>')
+  })
+  await new Promise<void>((there) =>
+    server.listen(Number(process.env.SIBLING_PORT), '127.0.0.1', there),
+  )
+  try {
+    await then()
+  } finally {
+    server.close()
+    server.closeAllConnections()
+  }
+}
+
+test('a site of the same domain cannot end the session by an offer for our route', async ({
+  page,
+}) => {
+  test.setTimeout(90_000)
+  const context = page.context()
+  const events = await said(page)
+  await signIn(page, events)
+  const path = `${current}:register`
+  await served(`(ES256);path="${path}";challenge="c";authorization="a"`, async () => {
+    const other = await context.newPage()
+    const theirs = await said(other)
+    await other.goto(sibling)
+    for (let tried = 0; tried < 50 && !theirs.length; tried++) await other.waitForTimeout(200)
+    // Chrome asked, and was refused for the page's origin.
+    expect(theirs.join(' ')).toMatch(/current:register","responseError":403/)
+    await other.close()
+  })
+  await context.clearCookies({ name: pass })
+  expect(await asks(page), events.join(' ')).toEqual({ status: 200, bound: true })
+  expect(await cookie(context, pass)).toBeDefined()
 })

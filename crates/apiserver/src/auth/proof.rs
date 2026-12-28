@@ -52,7 +52,10 @@ impl Again {
     /// What the request came with (`presented`), a key checked as `check` says. No refusal is counted:
     /// it was let in once.
     pub(super) fn by(state: AppState, presented: impl Into<Credential>, check: KeyCheck) -> Self {
-        let presented = presented.into();
+        let presented = match presented.into() {
+            Credential::Session(sent) => Credential::Session(sent.let_in()),
+            presented => presented,
+        };
         Self(Arc::new(move || {
             let (state, presented) = (state.clone(), presented.clone());
             Box::pin(async move {

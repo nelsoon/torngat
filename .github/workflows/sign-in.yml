@@ -14,6 +14,7 @@ on:
       - crates/apiserver/**
       - crates/cli/**
       - crates/controller/src/tls.rs
+      - crates/iam/**
       - crates/oidc/**
       - crates/torngatd/**
       - Cargo.lock
@@ -27,6 +28,7 @@ on:
       - crates/apiserver/**
       - crates/cli/**
       - crates/controller/src/tls.rs
+      - crates/iam/**
       - crates/oidc/**
       - crates/torngatd/**
       - Cargo.lock

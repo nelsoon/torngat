@@ -10,8 +10,8 @@
 
 use aws_lc_rs::hmac;
 use aws_lc_rs::signature::{ECDSA_P256_SHA256_FIXED, ParsedPublicKey};
-use serde::Deserialize;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, Error as _};
+use serde::{Deserialize, Deserializer};
 use time::{Duration, OffsetDateTime};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -68,6 +68,13 @@ struct Header {
     alg: String,
     typ: String,
     jwk: Option<Jwk>,
+    /// Whoever does not know what it names must refuse the token (RFC 7515, 4.1.11), and nothing here does.
+    #[serde(default, rename = "crit", deserialize_with = "critical")]
+    _crit: (),
+}
+
+fn critical<'de, D: Deserializer<'de>>(_: D) -> Result<(), D::Error> {
+    Err(D::Error::custom("the token has a critical header"))
 }
 
 #[derive(Deserialize)]

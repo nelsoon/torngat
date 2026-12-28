@@ -109,6 +109,8 @@ fn only_the_one_form_of_a_token_is_read() {
         json!({"alg": "ES256"}),
         json!(["ES256", "dbsc+jwt", null]),
         json!({"alg": "ES256", "typ": "dbsc+jwt", "jwk": key}),
+        json!({"alg": "ES256", "typ": "dbsc+jwt", "crit": ["exp"], "exp": 1}),
+        json!({"alg": "ES256", "typ": "dbsc+jwt", "crit": null}),
         json!({"alg": "ES256", "typ": "dbsc+jwt", "jwk": {"kty": "RSA"}}),
     ] {
         assert!(

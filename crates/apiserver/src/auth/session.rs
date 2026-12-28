@@ -195,6 +195,14 @@ impl Sent {
         }
     }
 
+    /// The same once its request was let in ([`Beside::let_in`]).
+    pub(super) fn let_in(self) -> Self {
+        Self {
+            cookie: self.cookie.map(Beside::let_in),
+            ..self
+        }
+    }
+
     /// The key that came beside it.
     pub(super) fn key(&self) -> Option<&AdminFingerprint> {
         self.key.as_ref().map(|proved| &proved.key)

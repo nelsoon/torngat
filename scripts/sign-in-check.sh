@@ -33,9 +33,9 @@ end() {
 }
 trap end EXIT
 mkdir "$tmp/log"
-read -r control api api_tls browsers operators operators_tls join pages < <(python3 -I -c '
+read -r control api api_tls browsers operators operators_tls join pages sibling < <(python3 -I -c '
 import socket
-held = [socket.create_server(("127.0.0.1", 0)) for _ in range(8)]
+held = [socket.create_server(("127.0.0.1", 0)) for _ in range(9)]
 print(*(s.getsockname()[1] for s in held))')
 at=127.0.0.1
 
@@ -68,7 +68,7 @@ until_done() { # WHAT COMMAND...
 
 # The names of docs/admin/install.md and a certificate for each program, of an authority of this run's own.
 sites=$tmp/sites
-mkdir -p "$sites"/tls/{api,pages}
+mkdir -p "$sites"/tls/{api,pages} "$tmp/sibling"
 printf '%s\n' SIGN_IN=https://signin.example.com APPLICATION=https://console.example.com \
   API=https://api.example.com:8446 >"$sites/names"
 certificate() { # DIR NAMES
@@ -81,6 +81,8 @@ certificate() { # DIR NAMES
 key_hash() { openssl x509 -noout -pubkey | openssl pkey -pubin -outform der | openssl dgst -sha256 -binary | base64; }
 trusted=$(certificate "$sites/tls/api" DNS:api.example.com)
 trusted+=,$(certificate "$sites/tls/pages" DNS:signin.example.com,DNS:console.example.com)
+# Another site of the same domain, which the test in Chrome serves.
+trusted+=,$(certificate "$tmp/sibling" DNS:blog.example.com)
 
 fingerprint=$("$torngat" admin-key new --key-file "$tmp/admin.pem" | grep -o 'torngatk1-sha256:[0-9a-f]*' | head -1)
 data=$tmp/a seam=$tmp/a-controller.seam
@@ -117,7 +119,8 @@ mkdir "$tmp/home"
 export TRUSTED=$trusted CODE_FILE=$tmp/acme-code RESULTS=$tmp/results TORNGAT=$torngat
 # The network's address: the one of this machine alone takes administrators' keys and no session.
 export COMMAND_HOME=$tmp/home COMMAND_API=https://$at:$api_tls
-export WHERE="MAP signin.example.com:443 $at:$pages,MAP console.example.com:443 $at:$pages,MAP api.example.com:8446 $at:$browsers,MAP idp.test:443 $providers"
+export WHERE="MAP signin.example.com:443 $at:$pages,MAP console.example.com:443 $at:$pages,MAP api.example.com:8446 $at:$browsers,MAP idp.test:443 $providers,MAP blog.example.com:443 $at:$sibling"
+export SIBLING_PORT=$sibling SIBLING_FILES=$tmp/sibling
 browse() { (cd web && corepack pnpm exec playwright test --config real/playwright.config.ts "$1"); }
 browse real/sign-in.spec.ts
 # The emergency account goes on in the command that it let in: the provider (docs/admin/identity-providers.md, "For
