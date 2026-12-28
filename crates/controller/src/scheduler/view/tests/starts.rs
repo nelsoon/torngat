@@ -257,14 +257,7 @@ async fn a_store_that_answers_no_grant_is_sent_one_wave() {
         asked(&ctl, &format!("a{i}"), Some("n1"), Uuid::now_v7()).await;
     }
     put_instance(&ctl, "z", instance("z", None, &[])).await;
-    let short = {
-        let store =
-            (ctl.store.clone()).with_timeouts(Duration::from_secs(60), Duration::from_millis(300));
-        Sched {
-            seam: torngat_seam::Seam::scheduling(store),
-            ..ctl.sched.clone()
-        }
-    };
+    let short = hurried(&ctl);
     ctl.live.touch(&caller("n1"));
     let writes = ctl.store.op_counts().1;
     let held = tokio::time::Instant::now() + Duration::from_secs(4);

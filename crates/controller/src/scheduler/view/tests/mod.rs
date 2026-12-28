@@ -124,6 +124,17 @@ fn unhurried(ctl: &Controller) -> Sched {
     }
 }
 
+/// `ctl`'s scheduler, as [`unhurried`], whose writes are waited for 300 ms: for a pass that the store is
+/// to leave without an answer.
+fn hurried(ctl: &Controller) -> Sched {
+    let store =
+        (ctl.store.clone()).with_timeouts(Duration::from_secs(60), Duration::from_millis(300));
+    Sched {
+        seam: torngat_seam::Seam::scheduling(store),
+        ..ctl.sched.clone()
+    }
+}
+
 /// Waits until `f` holds, at most `limit`.
 async fn until(limit: Duration, mut f: impl FnMut() -> bool) -> bool {
     let by = tokio::time::Instant::now() + limit;

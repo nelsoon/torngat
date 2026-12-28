@@ -249,3 +249,42 @@ async fn a_grant_in_flight_of_a_dropped_pass_keeps_its_room() {
     assert_eq!(settles(&ctl, Why::Dropped).await, 1);
     ctl.store.shutdown().await.unwrap();
 }
+
+/// The store gives no answer to a grant that lands all the same, and a new instance waits for the same
+/// room: the pass places nothing, and the next one sees the grant and does not place it either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_grant_whose_answer_is_unknown_keeps_its_room() {
+    let (_dir, ctl) = controller().await;
+    put_node(&ctl, "n1", 64, true).await;
+    loop_pass(&ctl, Instant::now()).await.unwrap();
+    parked(&ctl, "z", Uuid::now_v7()).await;
+    put_instance(&ctl, "a", instance("a", None, &[])).await;
+    let short = hurried(&ctl);
+    ctl.live.touch(&caller("n1"));
+    let until_then = tokio::time::Instant::now() + Duration::from_secs(4);
+    ctl.store.stall_apply_until(until_then).unwrap();
+    let r = loop_pass_on(&short, Instant::now()).await;
+    assert!(
+        matches!(r, Err(ScheduleError::Store(StoreError::Unavailable))),
+        "{r:?}"
+    );
+    assert!(
+        !ctl.sched.views.current().unwrap().2,
+        "the view is not settled"
+    );
+    // The grant is in the log before the next pass confirms its view.
+    (ctl.store.raft().wait(Some(Duration::from_secs(3))))
+        .metrics(
+            |m| m.local_committed.map(|l| l.index) > m.last_applied.map(|l| l.index),
+            "the grant committed, not applied",
+        )
+        .await
+        .unwrap();
+    ctl.live.touch(&caller("n1"));
+    assert_eq!(loop_pass(&ctl, Instant::now()).await.unwrap(), 0);
+    assert_eq!(get(&ctl, "z").await.spec.power_state, PowerState::Running);
+    assert_eq!(on(&ctl, "a").await, None);
+    assert_eq!(on_n1(&ctl), (64, 1));
+    assert_eq!(settles(&ctl, Why::Unknown).await, 1);
+    ctl.store.shutdown().await.unwrap();
+}
