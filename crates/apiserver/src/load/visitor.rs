@@ -180,10 +180,10 @@ impl By {
                 session, provider, ..
             } => {
                 let (keyspace, session) = session_path(home, session);
-                let provider = ["orgs", home.as_str(), "providers", provider.as_str()];
+                let (org, name) = (home.as_str(), provider.as_str());
                 Ok(vec![
                     store_key(keyspace, &session)?,
-                    store_key("iam", &provider)?,
+                    store_key("iam", &["orgs", org, "providers", name])?,
                 ])
             }
             Self::Service { visit, .. } => {
