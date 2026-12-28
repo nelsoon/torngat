@@ -21,6 +21,9 @@
 //! person's own, whose name its file holds, and is over when that one is. So nothing else renews it: that
 //! one is renewed if it must be, and another visit is made of it.
 //!
+//! A visit of a service account ([`ByKey`]) is made of its key instead, and used beside it alone. Its file
+//! says where the key's file is, and holds nothing of the key.
+//!
 //! A session is of one cluster, whose CA certificate it holds: with another cluster's address and CA,
 //! nothing is sent, neither to its API nor to the provider.
 
@@ -39,12 +42,15 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use torngat_api::Name;
-use torngat_api::session::CreateVisitRequest;
+use torngat_api::outside::AccountReference;
+use torngat_api::session::{ActAs, CreateVisitRequest};
 use zeroize::Zeroizing;
 
 use crate::Cli;
-use crate::common::{config_file, make_folder_of, parse, print, print_json, write_new_private};
-use crate::http::{ApiError, Client, ClusterCa, TIMEOUT, local, settled};
+use crate::common::{
+    config_file, key_file, make_folder_of, parse, print, print_json, write_new_private,
+};
+use crate::http::{ApiError, Client, ClusterCa, KeyFile, TIMEOUT, local, settled};
 use crate::issuer::{self, NotRenewed, Renewed};
 use crate::login_file::LoginFile;
 use crate::output::{self, FileArg};
@@ -125,7 +131,7 @@ pub struct Session {
     ends: Option<OffsetDateTime>,
     /// What it is renewed with; absent: it ends at `until`.
     pub refresh: Option<Refresh>,
-    /// Of a visit, what it was made of.
+    /// Of a person's visit, what it was made of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     home: Option<Home>,
 }
@@ -139,18 +145,24 @@ enum Whose {
     Provider(AtProvider),
     /// The organization's emergency account.
     Emergency {},
+    /// A service account of another organization, on a visit.
+    ServiceAccount(ByKey),
 }
 
 impl Whose {
-    const KINDS: [&str; 2] = ["provider", "emergency"];
+    const KINDS: [&str; 3] = ["provider", "emergency", "service_account"];
 
-    /// Whether both are one person: a subject names one at one issuer only.
+    /// Whether both are one person: a subject names one at one issuer only. Or one service as one account,
+    /// with whatever reference and file of its key.
     fn is(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Provider(a), Self::Provider(b)) => {
                 a.issuer == b.issuer && a.subject == b.subject
             }
             (Self::Emergency {}, Self::Emergency {}) => true,
+            (Self::ServiceAccount(a), Self::ServiceAccount(b)) => {
+                a.organization == b.organization && a.act_as.account == b.act_as.account
+            }
             _ => false,
         }
     }
@@ -164,6 +176,39 @@ pub struct AtProvider {
     pub client_id: String,
     /// The `sub` of the provider's token. A person's identifier: in no message.
     pub subject: String,
+}
+
+/// A service account of `organization`, by its key, and whom it acts as.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ByKey {
+    /// Where each command reads the key: another one put there later is as good.
+    key_file: PathBuf,
+    organization: Name,
+    act_as: ActAs,
+}
+
+impl ByKey {
+    /// A session at `to`, by the key that `c` proves. `need` as in [`exchange`].
+    async fn visited(&self, c: &Client, to: &Name, need: bool) -> Result<Made, ApiError> {
+        let (path, body) = visit_request(&self.organization, to, Some(self.act_as.clone()))?;
+        ask(c, &path, &body, None, None, need).await
+    }
+}
+
+/// The path and the body that ask `home` for a session at `to`.
+fn visit_request(
+    home: &Name,
+    to: &Name,
+    act_as: Option<ActAs>,
+) -> Result<(String, Bytes), ApiError> {
+    let organization = to.clone();
+    let asked = CreateVisitRequest {
+        organization,
+        act_as,
+    };
+    let body = serde_json::to_vec(&asked).map_err(|e| settled(e.to_string()))?;
+    Ok((format!("/v1/orgs/{home}/visits"), body.into()))
 }
 
 /// A session at a person's own organization, kept beside.
@@ -262,8 +307,10 @@ impl Made {
         let text = |t: OffsetDateTime| t.format(&Rfc3339).map_err(|e| e.to_string());
         let Answer { session, who, .. } = &self.answer;
         let renewed = session.renewable_until.filter(|_| s.refresh.is_some());
+        // A service account has a name.
+        let subject = who["subject"].as_str().or(who["name"].as_str());
         Ok(Told {
-            subject: who["subject"].as_str().unwrap_or("?").into(),
+            subject: subject.unwrap_or("?").into(),
             until: text(session.expire_time)?,
             renewed: renewed.map(text).transpose()?,
         })
@@ -355,8 +402,28 @@ impl Session {
     pub fn at_provider(&self) -> Option<&AtProvider> {
         match &self.whose {
             Whose::Provider(at) => Some(at),
-            Whose::Emergency {} => None,
+            Whose::Emergency {} | Whose::ServiceAccount(_) => None,
         }
+    }
+
+    fn by_key(&self) -> Option<&ByKey> {
+        match &self.whose {
+            Whose::ServiceAccount(by) => Some(by),
+            Whose::Provider(_) | Whose::Emergency {} => None,
+        }
+    }
+
+    /// The key that the token is used beside, if it is a service account's.
+    fn key(&self) -> Result<Option<KeyFile>, String> {
+        let by = self.by_key();
+        by.map(|by| KeyFile::read(&FileArg::default(by.key_file.clone())))
+            .transpose()
+    }
+
+    /// Whether it is at another organization than its holder's own: another one takes its place, and
+    /// nothing makes it longer.
+    fn is_visit(&self) -> bool {
+        self.home.is_some() || self.by_key().is_some()
     }
 
     fn shown(&self) -> Shown {
@@ -385,7 +452,7 @@ impl Session {
     /// Whether a renewal can make it last longer. A visit is renewed by another one.
     fn can_be_renewed(&self) -> bool {
         let ahead = |ends| ends > self.until && !self.is_over();
-        self.home.is_some() || (self.refresh.is_some() && self.ends.is_some_and(ahead))
+        self.is_visit() || (self.refresh.is_some() && self.ends.is_some_and(ahead))
     }
 
     /// Takes over what the API answered. What renews it goes when nothing is left to renew.
@@ -486,8 +553,8 @@ async fn exchange(
     ask(c, &path, &Bytes::from_owner(body), Some(id), kept, need).await
 }
 
-/// Asks for a session with `body` at `path`, with the token `shown` if one is wanted, in the time that [`exchange`] says.
-/// An answer without a token is of the session whose token is `kept`.
+/// Asks for a session with `body` at `path`, with the token `shown` or by the key alone, in the time that
+/// [`exchange`] says. An answer without a token is of the session whose token is `kept`.
 async fn ask(
     c: &Client,
     path: &str,
@@ -810,7 +877,8 @@ impl Place {
         let mut s = self.read_for(c, path).map_err(settled)?;
         let mut ended = Ended {
             why: format!("the session {} has ended", self.name),
-            advice: Some("sign in again"),
+            // Nobody signs in with a key: the API's own text says what helps.
+            advice: s.by_key().is_none().then_some("sign in again"),
             may_pass: false,
         };
         if s.until <= OffsetDateTime::now_utc() {
@@ -961,13 +1029,7 @@ impl Place {
     /// A session at `to` for the one kept here, which is the person's own. `need` as in [`exchange`].
     async fn visited(&self, c: &Client, to: &Name, need: bool) -> Result<Made, ApiError> {
         let of = self.read().map_err(settled)?.organization;
-        let path = format!("/v1/orgs/{of}/visits");
-        let asked = CreateVisitRequest {
-            organization: to.clone(),
-            act_as: None,
-        };
-        let body = serde_json::to_vec(&asked).map_err(|e| settled(e.to_string()))?;
-        let body = Bytes::from(body);
+        let (path, body) = visit_request(&of, to, None)?;
         let shown = self.token(c, &path, None).await?;
         match ask(c, &path, &body, Some(&shown.token), None, need).await {
             // Refused before its time: renewed once, as for any request.
@@ -1000,8 +1062,8 @@ impl Place {
         Ok(place)
     }
 
-    /// Has the API take the session for longer, for a new token of the provider; or makes another visit, of the
-    /// session that this one was made of, and ends the old one. What came of it is stored. Without that, `s`
+    /// Has the API take the session for longer, for a new token of the provider; or makes another visit, of what
+    /// this one was made of, and ends the old one. What came of it is stored. Without that, `s`
     /// stays as it was, and says why in `ended`.
     async fn renew(
         &self,
@@ -1013,7 +1075,7 @@ impl Place {
     ) -> Result<(), String> {
         let lasted = s.lasts(Duration::ZERO, refused);
         let mut id = None;
-        if s.home.is_none() {
+        if !s.is_visit() {
             let unspent = locked(&self.unspent).take();
             id = unspent.filter(|id| !s.is_over() && issuer::is_ours(s, id));
         }
@@ -1023,6 +1085,8 @@ impl Place {
                 let home = self.home_of(s, home)?;
                 // Boxed: it renews that session by this same function.
                 Box::pin(home.visited(c, &s.organization, !lasted)).await
+            } else if let Some(by) = s.by_key() {
+                by.visited(c, &s.organization, !lasted).await
             } else {
                 if id.is_none() {
                     id = self.new_token(lock, s, ended).await?;
@@ -1043,7 +1107,7 @@ impl Place {
                 id = None;
                 continue;
             }
-            let what = if s.home.is_some() {
+            let what = if s.is_visit() {
                 "gives no new session"
             } else {
                 "does not renew the session"
@@ -1117,11 +1181,13 @@ impl Place {
         Err(self.taken(&other))
     }
 
-    /// Where the session was made: the API's addresses and the cluster's CA.
-    pub fn api(&self) -> Result<(Vec<String>, ClusterCa), String> {
+    /// Where the session was made: the API's addresses and the cluster's CA. And the key that it is used
+    /// beside, of a service account's.
+    pub fn api(&self) -> Result<(Vec<String>, ClusterCa, Option<KeyFile>), String> {
         let s = self.read()?;
         let ca = ClusterCa::of(s.ca.as_bytes(), self.file("json"))?;
-        Ok((s.apis, ca))
+        let key = s.key()?;
+        Ok((s.apis, ca, key))
     }
 
     /// The session kept, if it can be used. Refused where a sign-in with `file` could never take its
@@ -1267,7 +1333,7 @@ impl Place {
     /// an earlier one of the same: for whom and until when.
     async fn keep_visit(&self, c: &Client, home: &Self, to: &Name) -> Result<Told, String> {
         let of = home.read()?;
-        if of.home.is_some() {
+        if of.is_visit() {
             return Err(format!(
                 "the session {} is at another organization than your own already, and no other is \
                  reached from there: choose the one at your own with --session",
@@ -1300,6 +1366,38 @@ impl Place {
             refresh: None,
             home: Some(from),
             ..of
+        };
+        self.put(c, &lock, &s).await?;
+        made.told(&s)
+    }
+
+    /// Goes to the organization `to` as `by` says, whose key `c` proves, and keeps the session made there, in
+    /// place of an earlier one of the same: for whom and until when.
+    async fn keep_visit_by_key(&self, c: &Client, by: ByKey, to: &Name) -> Result<Told, String> {
+        make_folder_of(&self.file("json"))?;
+        self.has_folder()?;
+        let lock = self.lock(LOCK_WAIT).await?.ok_or_else(|| self.in_use())?;
+        let cluster = c.ca().cluster().to_string();
+        let whose = Whose::ServiceAccount(by.clone());
+        if let Ok(there) = self.read()
+            && (there.organization != *to || !there.whose.is(&whose) || there.cluster != cluster)
+        {
+            return Err(self.taken_by("that is not one of these", "--as"));
+        }
+        let made = by.visited(c, to, true).await;
+        let made = made.map_err(|e| format!("no session at {to}: {e}"))?;
+        let s = Session {
+            version: VERSION,
+            ca: c.ca().pem().to_owned(),
+            cluster,
+            apis: c.addresses(),
+            organization: to.clone(),
+            whose,
+            token: made.token.clone(),
+            until: made.until,
+            ends: None,
+            refresh: None,
+            home: None,
         };
         self.put(c, &lock, &s).await?;
         made.told(&s)
@@ -1357,7 +1455,9 @@ impl Place {
     /// Ends `s`, whose file is removed, at the API: at the addresses `given`, or its own.
     async fn sign_out(&self, s: Session, given: Option<&[String]>) -> Result<(), String> {
         let ca = ClusterCa::of(s.ca.as_bytes(), self.file("json"))?;
-        let ended = match Client::anonymous(given.unwrap_or(&s.apis), ca) {
+        let apis = given.unwrap_or(&s.apis);
+        let client = s.key().and_then(|key| Client::anonymous(apis, key, ca));
+        let ended = match client {
             Ok(c) => end(&c, &s.organization, &s.token, LONG).await,
             Err(e) => Err(local(e)),
         };
@@ -1377,6 +1477,7 @@ impl Place {
         ended.map_err(|e| {
             let minutes = left / 60 + 1;
             let plural = if minutes == 1 { "" } else { "s" };
+            let key = s.by_key().map_or("", |_| " and the key");
             let refresh = if s.refresh.is_some() {
                 ", as it is renewed with your sign-in at your identity provider: end that one there"
             } else {
@@ -1384,7 +1485,7 @@ impl Place {
             };
             format!(
                 "the session {} is removed from this machine, but the API did not end it: {e}. \
-                 Whoever has a copy of its file can use it for {minutes} more minute{plural}{refresh}",
+                 Whoever has a copy of its file{key} can use it for {minutes} more minute{plural}{refresh}",
                 self.name
             )
         })
@@ -1509,19 +1610,54 @@ pub(crate) struct VisitArgs {
     /// The name to keep the session there by. Default: the organization's
     #[arg(long = "as", value_name = "NAME", value_parser = crate::common::parse_name)]
     name: Option<Name>,
+    /// With the key of a service account (--key-file): the organization that it is of
+    #[arg(long, value_name = "ORG", requires = "account", value_parser = crate::common::parse_name)]
+    from: Option<Name>,
+    /// With a key: the service account of the other organization to act as, which trusts the key's
+    #[arg(long, requires = "reference", value_parser = crate::common::parse_name)]
+    account: Option<Name>,
+    /// With a key: the reference that your organization has for the other one (`torngat service-account
+    /// outside show`)
+    #[arg(long, requires = "from", value_parser = crate::service_account::parse_reference)]
+    reference: Option<AccountReference>,
 }
 
-/// `torngat visit`: a session at another organization for the one chosen, which is at the person's own.
-pub(crate) async fn visit(c: &Client, a: &VisitArgs) -> Result<(), String> {
-    let home = c.session();
-    let home =
-        home.ok_or("this needs your session (--session): a key reaches no other organization")?;
-    let (to, name) = (&a.organization, a.name.as_ref());
-    let place = Place::new(home.dir.clone(), name.unwrap_or(to).clone());
-    let Told { subject, until, .. } = place.keep_visit(c, home, to).await?;
+/// `torngat visit`: a session at another organization for the one chosen, which is at the person's own, or
+/// for the service account whose key is chosen.
+pub(crate) async fn visit(c: &Client, cli: &Cli, a: &VisitArgs) -> Result<(), String> {
+    const NOT_BY_SESSION: &str = "--from, --account and --reference are for the key of a service \
+                                  account (--key-file), not for a session";
+    const BY_WHAT: &str = "this needs your session (--session), or with the key of a service \
+                           account --from, --account and --reference";
+    let to = &a.organization;
+    let name = a.name.as_ref().unwrap_or(to).clone();
+    let place = Place::new(config_file("sessions")?, name);
+    let by = (&a.from, &a.account, &a.reference);
+    let (told, with) = match (c.session(), by) {
+        (Some(home), (None, None, None)) => {
+            let told = place.keep_visit(c, home, to).await?;
+            (told, format!("the session {}", home.name))
+        }
+        (None, (Some(from), Some(account), Some(reference))) => {
+            let file = std::path::absolute(key_file(cli)?.path());
+            let by = ByKey {
+                key_file: file.map_err(|e| format!("cannot tell where the key file is: {e}"))?,
+                organization: from.clone(),
+                act_as: ActAs {
+                    account: account.clone(),
+                    reference: reference.clone(),
+                },
+            };
+            let told = place.keep_visit_by_key(c, by, to).await?;
+            (told, "the key file, which stays where it is".into())
+        }
+        (Some(_), _) => return Err(NOT_BY_SESSION.into()),
+        (None, _) => return Err(BY_WHAT.into()),
+    };
+    let Told { subject, until, .. } = told;
     let text = format!(
-        "at {to} as {subject}, session {}, until {until}, then renewed with the session {}\n",
-        place.name, home.name
+        "at {to} as {subject}, session {}, until {until}, then renewed with {with}\n",
+        place.name
     );
     print(&output::sanitize(text.as_bytes()));
     Ok(())
@@ -1619,7 +1755,7 @@ mod tests {
         };
         let lock = place().lock(Duration::ZERO).await.unwrap().unwrap();
         place().write(&lock, &held).unwrap();
-        let c = Client::signed_in((&apis, &[]), place(), ca).unwrap();
+        let c = Client::signed_in((&apis, &[]), place(), None, ca).unwrap();
         let asked = async || {
             let answer = c.request("GET", "/v1/orgs/acme/projects", None).await;
             answer.unwrap_err()

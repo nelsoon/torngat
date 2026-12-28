@@ -55,7 +55,7 @@ pub(crate) struct One {
     name: AccountName,
 }
 
-fn parse_reference(s: &str) -> Result<AccountReference, NoReference> {
+pub(crate) fn parse_reference(s: &str) -> Result<AccountReference, NoReference> {
     AccountReference::new(s)
 }
 

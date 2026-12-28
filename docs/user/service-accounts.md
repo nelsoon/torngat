@@ -184,6 +184,18 @@ POST /v1/orgs/acme/visits
   leaves the entry there.
 - Your organization's freeze stops what your program changes at all your customers, a customer's freeze what it changes there.
 
+To try it, or in a script, `torngat` does all of this:
+
+```sh
+torngat --key-file deploy.pem visit partner --from acme --account backups --reference 00112233445566778899aabbccddeeff
+torngat --session partner whoami                  # orgs/partner/serviceAccounts/backups
+torngat --session partner logout
+```
+
+It keeps the session under the name `partner` (another one with `--as NAME`), and asks for the next one with the key when it is near
+its end. The key stays in its file, which must stay where it is: the session is of no use without it. When you
+[replace the key](#put-a-new-key-in-place-of-an-old-one), put the new one in the same file.
+
 | You see | It means |
 |---|---|
 | `403` when you ask for a session, "cannot act there as that account" | The two organizations did not agree, your account is not allowed there, or theirs does not trust it with this reference or is disabled. You are not told which: check your side, then ask them. |

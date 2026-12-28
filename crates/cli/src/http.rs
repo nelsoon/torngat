@@ -1,7 +1,7 @@
 //! A small HTTP/1.1 client for the API, over TLS only, verified against the cluster CA whatever the
 //! address, in which the client proves the administrator's key (its
 //! certificate in the handshake), or sends the token of a session ([`crate::session`]) and no
-//! certificate. The API has no plain HTTP.
+//! certificate, or both for a session made with a service account's key. The API has no plain HTTP.
 //!
 //! The API has two sides, each with addresses and a name of its own (#571, [`Side`]): a request for
 //! `/v1/platform/...`, or for the platform's own organization (`/v1/orgs/system`, #553), goes to the
@@ -217,8 +217,7 @@ pub struct Client {
     customers: Vec<Api>,
     /// The operators', likewise.
     operators: Vec<Api>,
-    /// TLS that trusts only the cluster CA and presents the administrator's key, or nothing with a
-    /// session.
+    /// TLS that trusts only the cluster CA and presents the key there is; with a person's session, nothing.
     tls: Arc<rustls::ClientConfig>,
     ca: ClusterCa,
     /// The session whose token is sent.
@@ -604,16 +603,25 @@ impl Client {
         Self::with(given, Some(key), None, ClusterCa::read(ca_file)?)
     }
 
-    /// For the API at the addresses `given`, as the person signed in with `session`: its token is
-    /// sent, and no certificate.
-    pub fn signed_in(given: Given<'_>, session: Place, ca: ClusterCa) -> Result<Self, String> {
-        Self::with(given, None, Some(session), ca)
+    /// For the API at the addresses `given`, with `session`: its token is sent, and no certificate but
+    /// that of the `key` it is used beside, if it is a service account's.
+    pub fn signed_in(
+        given: Given<'_>,
+        session: Place,
+        key: Option<KeyFile>,
+        ca: ClusterCa,
+    ) -> Result<Self, String> {
+        Self::with(given, key, Some(session), ca)
     }
 
-    /// For the customers' API at `apis`, with neither a key nor a session: to be given a token
-    /// ([`Client::rounds`]).
-    pub fn anonymous(apis: &[String], ca: ClusterCa) -> Result<Self, String> {
-        Self::with((apis, &[]), None, None, ca)
+    /// For the customers' API at `apis`, without a session, and with the `key` of the token that it is
+    /// given ([`Client::rounds`]), if that has one.
+    pub fn anonymous(
+        apis: &[String],
+        key: Option<KeyFile>,
+        ca: ClusterCa,
+    ) -> Result<Self, String> {
+        Self::with((apis, &[]), key, None, ca)
     }
 
     pub fn session(&self) -> Option<&Place> {
