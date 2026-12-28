@@ -182,6 +182,9 @@ POST /v1/orgs/acme/visits
 - **On any `401` from the customer's organization, ask for a new session, once**, also when it gives no reason: a session that ended may
   be gone already. If that is refused, or the new session gets a `401` too, stop: somebody ended it.
 - On a `503` with `Retry-After`, nothing was done: wait that many seconds and send the same request again.
+- **A customer can limit the addresses that your program calls from.** Give each one your addresses, as `whoami` at your own
+  organization shows them in `source`, and tell them before these change: from an address that is not on their list your program is
+  refused.
 - **When a customer leaves, take the entry away**: `torngat service-account outside delete acme/deploy partner`. A new reference alone
   leaves the entry there.
 - Your organization's freeze stops what your program changes at all your customers, a customer's freeze what it changes there.
