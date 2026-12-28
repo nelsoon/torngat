@@ -15017,7 +15017,7 @@
             }
           },
           {
-            "description": "`true`: all the tags are taken off, also those that cannot be read. In place of `key_uid`, and only with an administrator's key.",
+            "description": "`true`: all the tags are taken off, also those that cannot be read. In place of `key_uid`, and only for the organization's emergency account and an administrator's key.",
             "in": "query",
             "name": "all",
             "required": false,
@@ -18859,7 +18859,7 @@
             }
           },
           {
-            "description": "`true`: all the tags are taken off, also those that cannot be read. In place of `key_uid`, and only with an administrator's key.",
+            "description": "`true`: all the tags are taken off, also those that cannot be read. In place of `key_uid`, and only for the organization's emergency account and an administrator's key.",
             "in": "query",
             "name": "all",
             "required": false,

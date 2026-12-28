@@ -155,6 +155,10 @@ torngat org emergency-status acme
   | `open` | `passkey_count` passkeys sign in. It has been open since `open_since` at least: that is when the oldest passkey that it still has was made |
   | `blocked` | none signs in. With a `code_expire_time`, a recovery's code waits until then. Without one, that code is over, or the account cannot be read: recover it, as below |
 
+  `open` means that each passkey worked on the day it was made. It does not know of a key that was lost since, nor that the name
+  in `SIGN_IN` was changed, after which none signs in. **Before you rely on it, ask the organization to sign in with it once.**
+  While an organization is frozen its account still opens, but can change nothing.
+
 - Both take the role `platform.admin` or an administrator's key. The role `platform.viewer` does not see the status: it says which
   organizations have no way in of their own, and when a code is about.
 - What the passkeys are called, when they were used and how often is the organization's own: an `admin` and an `auditor` of it read that

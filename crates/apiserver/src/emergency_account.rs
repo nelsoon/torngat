@@ -43,7 +43,7 @@ pub(crate) async fn get_emergency_account(
     }))
 }
 
-/// Whether the account opens, and until when a code waits that it did not answer.
+/// Whether the account opens, and until when a code can be used.
 pub(crate) fn opens(found: &emergency::Found) -> (EmergencyState, Option<time::OffsetDateTime>) {
     let code = found.code.as_ref();
     let is_open = (found.account()).is_some_and(|a| a.opened_by(code).is_ok());
@@ -52,8 +52,8 @@ pub(crate) fn opens(found: &emergency::Found) -> (EmergencyState, Option<time::O
         _ if is_open => EmergencyState::Open,
         _ => EmergencyState::Blocked,
     };
-    let until = code.filter(|_| !is_open).map(|c| c.expire_time());
-    (state, until.filter(|until| *until > now()))
+    let code = code.filter(|c| c.waits(&found.account, now()));
+    (state, code.map(|c| c.expire_time()))
 }
 
 pub(crate) const REMOVE: &str = "/v1/orgs/{org}/emergency:removePasskey";

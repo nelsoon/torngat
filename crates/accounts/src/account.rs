@@ -227,21 +227,27 @@ impl CodeRecord {
         self.expire_time
     }
 
-    /// Who enrols with `code`, for both steps ([`crate::Passkeys::enrol`]): if it is the newest, not past
-    /// its end and not used. Only the account tells that it was used: any code where there is no account, and
-    /// a recovery's over one that cannot be read, is taken until its end.
+    /// Whether the code that this is of can still be used: it is not past its end and not used. Only the
+    /// account tells that it was used: any code where there is no account, and a recovery's over one that
+    /// cannot be read, is taken until its end.
+    pub fn waits(&self, account: &Found, now: OffsetDateTime) -> bool {
+        let in_the_way = match (self.kind, account) {
+            (_, Found::Nothing) | (CodeKind::Recovery, Found::Unreadable) => false,
+            (CodeKind::First, _) => true,
+            (CodeKind::Recovery, Found::Account(a)) => answers(&a.answer, &self.lock),
+        };
+        !in_the_way && now < self.expire_time
+    }
+
+    /// Who enrols with `code`, for both steps ([`crate::Passkeys::enrol`]): if it is the newest, and
+    /// [`CodeRecord::waits`].
     pub fn takes(
         &self,
         code: &EnrolmentCode,
         account: &Found,
         now: OffsetDateTime,
     ) -> Result<Enrolling, Refused> {
-        let in_the_way = match (self.kind, account) {
-            (_, Found::Nothing) | (CodeKind::Recovery, Found::Unreadable) => false,
-            (CodeKind::First, _) => true,
-            (CodeKind::Recovery, Found::Account(a)) => answers(&a.answer, &self.lock),
-        };
-        if !code.matches(&self.lock) || in_the_way || now >= self.expire_time {
+        if !code.matches(&self.lock) || !self.waits(account, now) {
             return Err(Refused::Code);
         }
         Ok(Enrolling {

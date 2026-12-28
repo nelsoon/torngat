@@ -19,6 +19,8 @@ fn fresh() -> Scope {
 const SETUP: &str = "/v1/platform/organizations/fresh:setup";
 
 const FRESH_ACCOUNT: &str = "iam/orgs/fresh/local/emergency/account";
+const FRESH_CODE: &str = "iam/emergency/orgs/fresh";
+const OVER: &str = "2026-01-01T00:00:00Z";
 
 fn set_up() -> Value {
     json!({
@@ -210,8 +212,25 @@ async fn the_operator_sees_whether_an_emergency_account_opens() {
     let shows = async |what: Value| assert_eq!(status("olga", "fresh").await, (200, what));
     let until = async || m.seen("fresh").await["code_expire_time"].clone();
     let first = async || m.seen("fresh").await["passkeys"][0]["create_time"].clone();
+    // The end of the newest code is past.
+    let code_is_over = async || {
+        let code = e.value(FRESH_CODE).await.unwrap();
+        let mut code: Value = serde_json::from_slice(&code).unwrap();
+        code["expire_time"] = json!(OVER);
+        e.put(FRESH_CODE, code).await;
+    };
+    shows(json!({"state": "none", "passkey_count": 0})).await;
+    m.code("fresh", FIRST).await;
+    code_is_over().await;
     shows(json!({"state": "none", "passkey_count": 0})).await;
     let code = m.code("fresh", FIRST).await;
+    // A first code is refused where anything is at the account's place, so it does not wait.
+    e.put_raw(FRESH_ACCOUNT, b"{}".to_vec()).await;
+    shows(json!({"state": "blocked", "passkey_count": 0})).await;
+    assert_eq!(until().await, Value::Null);
+    let begin = json!({"code": code});
+    assert_eq!(m.step("fresh", "beginEnrolment", begin).await.0, 401);
+    e.delete(FRESH_ACCOUNT).await;
     let waits = until().await;
     assert!(waits.is_string());
     shows(json!({"state": "none", "passkey_count": 0, "code_expire_time": waits})).await;
@@ -242,7 +261,9 @@ async fn the_operator_sees_whether_an_emergency_account_opens() {
         shows(json!({"state": "blocked", "passkey_count": 0, "code_expire_time": waits})).await;
         e.put_raw(FRESH_ACCOUNT, b"{}".to_vec()).await;
     }
-    e.put_raw("iam/emergency/orgs/fresh", b"{}".to_vec()).await;
+    code_is_over().await;
+    shows(json!({"state": "blocked", "passkey_count": 0})).await;
+    e.put_raw(FRESH_CODE, b"{}".to_vec()).await;
     shows(json!({"state": "blocked", "passkey_count": 0})).await;
 
     // The platform's own organization has none, as any other can have none.
@@ -579,7 +600,7 @@ async fn a_code_that_does_not_hold_tells_nothing() {
     }
     let over = m.s.e.value(CODE_KEY).await.unwrap();
     let mut over: Value = serde_json::from_slice(&over).unwrap();
-    over["expire_time"] = json!("2026-01-01T00:00:00Z");
+    over["expire_time"] = json!(OVER);
     m.s.e.put(CODE_KEY, over).await;
     told("acme", &good).await;
     m.s.end().await;
@@ -703,6 +724,8 @@ async fn a_deleted_organization_leaves_no_code() {
     let uri = "/v1/platform/organizations/fresh";
     let (status, v) = m.operator("DELETE", uri, json!({})).await;
     assert_eq!(status, 200, "{v}");
+    let status = format!("{uri}/emergency");
+    assert_eq!(m.operator("GET", &status, json!({})).await.0, 404);
     let left = m.all().await.into_iter().map(|(k, _)| k.to_string());
     let left: Vec<_> = left
         .filter(|k| k.starts_with("iam/") && k.contains("/fresh"))

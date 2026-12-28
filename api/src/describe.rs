@@ -68,7 +68,7 @@ pub const PARAMETERS: &[(&str, &str)] = &[
     (
         "all",
         "`true`: all the tags are taken off, also those that cannot be read. In place of `key_uid`, \
-         and only with an administrator's key.",
+         and only for the organization's emergency account and an administrator's key.",
     ),
     ("binding", "The role binding's id: its `metadata.uid`."),
     (
