@@ -180,6 +180,9 @@ pub(crate) async fn delete(
     of: &Node,
     asked: DeleteTenancyQuery,
 ) -> Result<Deleted, ApiError> {
+    // Not of a folder: nothing here looks for what is in one, or tells its role bindings from its
+    // organization's.
+    scope_of(of)?;
     if let Node::Organization { org } = of {
         refuse_for_the_platform_s(org, "it cannot be deleted")?;
     }
@@ -516,6 +519,8 @@ async fn clear_after_end(st: &AppState, of: &Node, gone: Option<(Uuid, u64)>) ->
 /// Removes what an earlier project left under the name `of`, for a create that finds the name free,
 /// so that the new one starts with nothing.
 pub(super) async fn clear_before_create(st: &AppState, of: &Node) -> Result<(), ApiError> {
+    // As in [`delete`].
+    scope_of(of)?;
     // A name in use is the create's own refusal.
     if state_now(st, of).await?.is_some() {
         return Ok(());
@@ -653,9 +658,61 @@ async fn clear_request(st: &AppState, of: &Node, uid: Uuid, at: u64) -> Result<(
 
 #[cfg(test)]
 mod tests {
+    #![allow(clippy::unwrap_used)]
     use std::collections::BTreeSet;
 
+    use torngat_store::Precondition;
+
     use super::*;
+
+    /// The delete, and what clears before a create, know no folder: each refuses one before it writes,
+    /// and what is stored of it and of its organization stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_folder_is_neither_deleted_nor_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        crate::testing::write_project(&store, "acme", "web").await;
+        let st = crate::testing::state(&store, dir.path());
+        let [org, folder] = ["acme", "eng"].map(|n| Name::new(n).unwrap());
+        let eng = Node::Folder { org, folder };
+        let put = async |key, value| {
+            let done = store.put(key, value, Precondition::None).await;
+            done.unwrap();
+        };
+        let all = async || {
+            let mut all = Vec::new();
+            for (keyspace, segs) in [
+                ("iam", ["orgs"]),
+                ("tenancy", ["orgs"]),
+                ("tenancy", ["state"]),
+            ] {
+                let of = Prefix::new(keyspace, segs).unwrap();
+                all.extend(store.list(&of, None, usize::MAX).await.unwrap());
+            }
+            all
+        };
+        let binding = Key::new("iam", ["orgs", "acme", "folders", "eng", "bindings", "b"]);
+        put(binding.unwrap(), b"{}".to_vec()).await;
+        let before = all().await;
+        let refused = clear_before_create(&st, &eng).await;
+        assert!(matches!(refused, Err(ApiError::Internal(_))), "{refused:?}");
+        assert!(all().await == before);
+
+        let uid = Uuid::now_v7();
+        let state = Life::Active;
+        let state = StateKey { uid, state }.encode().unwrap();
+        put(state_key(&eng).unwrap(), state).await;
+        let before = all().await;
+        let by = crate::auth::proof::let_in(&st, &Scope::Platform).await;
+        let asked = DeleteTenancyQuery {
+            uid: Some(uid),
+            etag: None,
+        };
+        let refused = delete(&st, &by.unwrap(), &eng, asked).await;
+        assert!(matches!(refused, Err(ApiError::Internal(_))), "{refused:?}");
+        assert!(all().await == before);
+        store.shutdown().await.unwrap();
+    }
 
     /// Every keyspace that the serving program writes, but the platform's, says what a project's
     /// delete does with it: what is there keeps the project from being deleted, or goes with it

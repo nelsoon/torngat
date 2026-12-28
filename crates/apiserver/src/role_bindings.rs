@@ -1293,6 +1293,21 @@ mod tests {
         assert_eq!(path(&eng), "orgs/acme/folders/eng");
         assert!(crate::tenancy::scope_of(&eng).is_err());
         assert!(crate::tags::tags_at(&eng).is_err());
+        // Its state is read as a folder's, which is never `gone`. No decision reads one yet.
+        let read = |state| {
+            let value = StateKey {
+                uid: Uuid::now_v7(),
+                state,
+            }
+            .encode()
+            .unwrap();
+            crate::tenancy::read_state(&eng, &Versioned { value, revision: 1 })
+        };
+        assert_eq!(read(Life::Active).unwrap().state, Life::Active);
+        assert!(read(Life::Gone(now())).is_err());
+        let asked = Permission::TenancyProjectsGet;
+        let refused = crate::load::Loads::absent(&torngat_iam::Who::Key, &eng, asked);
+        assert!(matches!(refused, Err(ApiError::Internal(_))));
     }
 
     fn idp() -> Key {
