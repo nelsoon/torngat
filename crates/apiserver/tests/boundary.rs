@@ -12,7 +12,8 @@ use axum::http::{Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use torngat_api::administrator::RecoverOrganization;
+use torngat_api::access::CreateEligibilityRequest;
+use torngat_api::administrator::{RecoverOrganization, SetUpOrganization};
 use torngat_api::constraints::PutConstraintsRequest;
 use torngat_api::custom_limit::{
     CreateCustomLimitRequest, TestCustomLimitRequest, UpdateCustomLimitRequest,
@@ -827,6 +828,13 @@ fn creates() -> Vec<(String, Value)> {
     let access = [
         ("/v1/orgs/acme/denyRules?deny_rule_id=new".into(), rule),
         ("/v1/orgs/acme/roles?role_id=billing".into(), role),
+        (
+            "/v1/orgs/acme/eligibilities".into(),
+            json!({"node": project, "spec": {
+                "role": "viewer", "principal": ann, "max_seconds": 3600,
+                "approvers": [{"kind": "group", "provider": "corp", "id": "ann"}],
+            }}),
+        ),
         ("/v1/orgs/acme/tagKeys".into(), key),
         (
             "/v1/orgs/acme/tagKeys/env/values".into(),
@@ -1178,7 +1186,7 @@ async fn every_validate_runs_on_the_other_requests() {
         let asked: PutConstraintsRequest = serde_json::from_value(body.clone()).unwrap();
         asked.spec.validate().err().map(|e| e.to_string())
     };
-    let cases: [(Method, &str, Value, Refusal); 22] = [
+    let cases: [(Method, &str, Value, Refusal); 24] = [
         (
             Method::POST,
             "/v1/orgs/acme/constraints/custom?custom_limit_id=size",
@@ -1230,6 +1238,15 @@ async fn every_validate_runs_on_the_other_requests() {
             "/v1/orgs/acme/denyRules?deny_rule_id=new",
             json!({"node": {"kind": "organization", "org": "acme"}, "spec": {"principals": []}}),
             refusal!(CreateDenyRuleRequest),
+        ),
+        (
+            Method::POST,
+            "/v1/orgs/acme/eligibilities",
+            json!({"node": {"kind": "organization", "org": "acme"}, "spec": {
+                "role": "viewer", "max_seconds": 3600, "approvers": [],
+                "principal": {"kind": "user", "provider": "corp", "id": "ann"},
+            }}),
+            refusal!(CreateEligibilityRequest),
         ),
         (
             Method::POST,
@@ -1367,6 +1384,7 @@ fn the_kinds_checked_are_every_kind_a_client_writes() {
                 | "/v1/orgs/{org}/roles"
                 | "/v1/orgs/{org}/roles/{role}"
                 | "/v1/orgs/{org}/denyRules"
+                | "/v1/orgs/{org}/eligibilities"
                 | "/v1/orgs/{org}/constraints/custom"
                 | "/v1/orgs/{org}/constraints/custom/{limit}"
                 | "/v1/orgs/{org}/constraints/custom:test"

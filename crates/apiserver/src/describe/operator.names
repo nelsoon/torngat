@@ -68,6 +68,7 @@ ConstraintsSpecInput
 ControllerKeys
 CreateCustomLimitRequest
 CreateDenyRuleRequest
+CreateEligibilityRequest
 CreateFreezeRequest
 CreateJoinTokenRequest
 CreateNodeRegistrationRequest
@@ -101,6 +102,12 @@ DiskLimits
 DiskLimitsInput
 DiskRef
 DiskRefInput
+Eligibility
+EligibilityList
+EligibilityMeta
+EligibilitySpec
+EligibilitySpecInput
+EligibilityStatus
 EmergencyAccount
 EmergencyAccountStatus
 EmergencyChallenge
@@ -208,7 +215,9 @@ LimitedMethod
 LimitedMethodInput
 MaxInstance
 MaxInstanceInput
+Member
 MemberHealth
+MemberInput
 MemberKind
 MemberList
 MemberState

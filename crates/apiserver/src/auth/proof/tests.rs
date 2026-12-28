@@ -390,7 +390,7 @@ fn every_create_and_resize_is_checked() {
         "platform/nodes.rs update_node: update_object",
         "tenancy.rs update: update_object",
     ];
-    const DIRECT: [&str; 78] = [
+    const DIRECT: [&str; 77] = [
         // What the ways above write with.
         "auth/proof.rs transact: .transact",
         "auth/proof.rs write_one: .transact",
@@ -417,6 +417,7 @@ fn every_create_and_resize_is_checked() {
         "custom_roles.rs write: write_on",
         "deny_rules.rs create_in: write_on",
         "deny_rules.rs delete_in: write_on",
+        "eligibilities.rs delete_in: write_on",
         "identity_providers.rs create_in: write_in",
         "identity_providers.rs delete_in: write_in",
         "identity_providers.rs put: write_in",
@@ -611,7 +612,7 @@ mod stored {
             .unwrap();
         let read = {
             let now = by.proof.now();
-            let too = now.also[0].2.as_ref().unwrap();
+            let too = now.also[0].decided.as_ref().unwrap();
             (now.times, too.nodes[0].stamp.revision)
         };
         assert_eq!(read, (2, Some(moved)));
@@ -827,7 +828,7 @@ mod stored {
                 {
                     let mut now = by.proof.now();
                     match is_also {
-                        true => now.also[0].2.as_mut().unwrap().asked_at = asked_at,
+                        true => now.also[0].decided.as_mut().unwrap().asked_at = asked_at,
                         false => now.decided.asked_at = asked_at,
                     }
                 }

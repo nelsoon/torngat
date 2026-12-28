@@ -965,8 +965,8 @@ Only the API writes a type's record; the controller's passes read it, whether it
   same, and that of removing the last `admin` of an organization hold when requests come at once. One is removed while its project is `deleting`
   too, and the delete goes on after it.
 
-  **Access for a time** (#557) has its types and records alone yet, and no route (`api/src/access.rs`,
-  `crates/iam/src/access.rs`). An eligibility (`iam/orgs/<org>/eligible/<uid>`) says who may ask for which role, where and
+  **Access for a time** (#557; `api/src/access.rs`, `crates/iam/src/access.rs`) has the routes of its eligibilities, and none
+  of its requests yet. An eligibility (`iam/orgs/<org>/eligible/<uid>`) says who may ask for which role, where and
   for how long at most, and who may approve it, who needs no role for that. A request (`iam/orgs/<org>/requests/<uid>`,
   one of the platform's support `iam/orgs/<org>/supportrequests/<uid>`)
   keeps what was asked, what was approved and how it ended. Neither gives anything: an approval is to make an ordinary role
@@ -974,13 +974,18 @@ Only the API writes a type's record; the controller's passes read it, whether it
   (`Formula::until`). `decide` treats it as any other with a condition. The format of an eligibility takes a folder, which a
   request for one refuses until role bindings on folders exist.
 
-  The **first administrator of an organization** is named by its emergency account, which comes before its first identity
-  provider: a provider is recorded only while that account opens (`emergency_account::comes_first`, #557), on the condition that
-  no code was made since. **One more administrator, for an organization that lost its own**
-  (`crates/apiserver/src/platform/administrators.rs`, #556), is named by the operators' API with an administrator's key: `POST
-  /v1/platform/organizations/{org}:recover`. It writes the identity provider, if it is a new one, and the role binding of a user
-  of it in one transaction, by the same rules as the organization's own routes, on the revision of its state key that was read
-  before them.
+  Eligibilities are made, listed, read and deleted at `/v1/orgs/{org}/eligibilities` (`crates/apiserver/src/eligibilities.rs`),
+  those on a project too. A create asks that its caller hold all of the role in its place: for a project, with
+  `Authorized::giving_in`, which decides on the project beside the organization. The writes are made as those of deny rules
+  are. Both reads let in whoever belongs to the organization, and ask for `iam.eligibilities.list` or `.get` themselves:
+  without it, a caller gets those that name them, so a page can be shorter than it was asked for. The answer's status judges
+  each of those named as a role binding's status does (`Given::status_on`).
+
+  The **first administrator of an organization**, and one more for an organization that lost its own
+  (`crates/apiserver/src/platform/administrators.rs`, #556), are named by the operators' API: `POST
+  /v1/platform/organizations/{org}:setup` for an empty organization, and `:recover`, with an administrator's key,
+  for any. Each writes an identity provider and the role binding of a user of it in one transaction, by the same
+  rules as the organization's own routes, on the revision of its state key that was read before them.
 
   `GET .../policy` answers all that counts on an organization or a project in one list: its own role bindings
   and, for who may list those of the organization, the organization's, each with the node it is on.

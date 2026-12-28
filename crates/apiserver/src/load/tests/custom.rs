@@ -610,9 +610,11 @@ fn a_grant_s_role_is_printed_with_its_owner() {
         // Given to `role_as`.
         "role_bindings.rs: role_as(&new.role, new.role_owner),",
         "role_bindings.rs: let (what, who) = (role_as(&b.role, b.role_owner), shown_as(&b.principal));",
+        "eligibilities.rs: role_as(&spec.role, spec.role_owner),",
         // No text.
         "role_bindings.rs: role: b.role,",
         "role_bindings.rs: let (role_uid, role) = given.role(&spec.role, spec.role_owner)?;",
+        "eligibilities.rs: let (role_uid, role) = given.role(&record.spec.role, record.spec.role_owner)?;",
         "role_bindings.rs: spec.is_some_and(|s| (&s.role, s.role_owner) == (role, q.role_owner))",
         "custom_roles.rs: (&named.role, uid),",
         "custom_roles.rs: let role = catalogue.role(&self.role).cloned();",
@@ -632,7 +634,7 @@ fn a_grant_s_role_is_printed_with_its_owner() {
         "tests.rs: GET /v1/roles/{role} iam.predefinedRoles.get",
         "tests.rs: GET /v1/orgs/{org}/roles/{role} iam.roles.get",
         // The table of role bindings, where one has an owner.
-        r#"output.rs: role = format!("{role} ({owner}'s)");"#,
+        r#"output.rs: Some(owner) => format!("{role} ({owner}'s)"),"#,
         // `role_as` itself.
         r#"role_bindings.rs: Some(RoleOwner::Organization) => format!("{role} of the organization"),"#,
         r#"role_bindings.rs: Some(RoleOwner::Platform) => format!("{role} of the platform"),"#,

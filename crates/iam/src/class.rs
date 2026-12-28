@@ -123,6 +123,10 @@ impl Permission {
             | Self::IamServiceAccountsDeleteTrust
             | Self::IamOutsideOrganizationsList
             | Self::IamOutsideOrganizationsGet
+            | Self::IamEligibilitiesList
+            | Self::IamEligibilitiesGet
+            | Self::IamEligibilitiesCreate
+            | Self::IamEligibilitiesDelete
             | Self::PlatformOrganizationsList
             | Self::PlatformOrganizationsCreate
             | Self::PlatformOrganizationsGet
@@ -274,6 +278,10 @@ iam.outsideOrganizations.list: Open
 iam.outsideOrganizations.get: Open
 iam.outsideOrganizations.set: PredefinedOnly
 iam.outsideOrganizations.delete: PredefinedOnly
+iam.eligibilities.list: Open
+iam.eligibilities.get: Open
+iam.eligibilities.create: Open
+iam.eligibilities.delete: Open
 platform.organizations.list: Open
 platform.organizations.create: Open
 platform.organizations.get: Open

@@ -94,6 +94,7 @@ pub const PARAMETERS: &[(&str, &str)] = &[
     ),
     ("custom_limit_id", "The name of the new custom limit."),
     ("deny_rule_id", "The name of the new deny rule."),
+    ("eligibility", "The eligibility's id: its `metadata.uid`."),
     (
         "etag",
         "The object's `metadata.etag` as it was read: refused if the object has changed since.",

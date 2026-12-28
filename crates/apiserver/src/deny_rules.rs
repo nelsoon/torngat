@@ -69,8 +69,8 @@ fn rule_path(org: &Name, rule: &str) -> String {
     format!("orgs/{org}/denyRules/{rule}")
 }
 
-/// The project that a rule is on; `None`: it is on the organization itself.
-fn project_of(on: &Node) -> Option<Scope> {
+/// The project that a rule, or an eligibility, is on; `None`: it is on the organization itself.
+pub(crate) fn project_of(on: &Node) -> Option<Scope> {
     match on.clone() {
         Node::Project { org, project } => Some(Scope::Project { org, project }),
         _ => None,

@@ -11,13 +11,15 @@ use serde::{Deserialize, Serialize};
 use time::{Duration, OffsetDateTime};
 use torngat_api::access::{
     AccessError, AccessRequestKind, Actor, ApprovedAccess, AskedAccess, EligibilitySpec, EndCause,
-    EndedAccess, check_member, check_node, check_seconds, check_words,
+    EndedAccess, Member, check_member, check_node, check_seconds, check_words,
 };
 use torngat_api::iam::{Node, NodeKind, RoleOwner, present};
+use torngat_api::identity::Groups;
 use torngat_pki::admin::AdminFingerprint;
 use uuid::Uuid;
 
 use crate::Format;
+use crate::decide::Who;
 use crate::record::{Misread, exactly, written};
 
 /// Longest eligibility as stored, in bytes: every one that a request can ask for fits.
@@ -83,6 +85,14 @@ impl EligibilityRecord {
     pub fn encode(&self) -> Result<Vec<u8>, AccessDamage> {
         self.check()?;
         Ok(written(self, MAX_ELIGIBILITY_RECORD_LEN)?)
+    }
+
+    /// Whether `who` is one of those it names, as who may ask or as an approver.
+    pub fn names(&self, who: &Who) -> bool {
+        let mut members = [&self.spec.principal]
+            .into_iter()
+            .chain(&self.spec.approvers);
+        members.any(|m| is_member(m, who))
     }
 
     fn check(&self) -> Result<(), AccessDamage> {
@@ -297,6 +307,20 @@ impl AccessRequestRecord {
             Actor::AdminKey { fingerprint, .. } => AdminFingerprint::parse(fingerprint).is_ok(),
         }
     }
+}
+
+/// Whether `who` is the person that `member` names, or one of that group: by the uid of their provider,
+/// so never somebody of another organization. Whoever does not state their groups is in none.
+fn is_member(member: &Member, who: &Who) -> bool {
+    let Who::User(user) = who else {
+        return false;
+    };
+    let named = match (member, &user.groups) {
+        (Member::User(to), _) => to.id == user.id,
+        (Member::Group(to), Groups::Stated(groups)) => groups.contains(&to.id),
+        (Member::Group(_), _) => false,
+    };
+    named && !user.emergency && member.identity().provider_uid == Some(user.provider_uid)
 }
 
 fn is_there(uid: Option<Uuid>) -> bool {

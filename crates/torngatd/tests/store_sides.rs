@@ -3414,13 +3414,14 @@ const SHARED: &str = "routes of the platform use it";
 const OF_SYSTEM: &str = "the routes in the platform's own organization (#553)";
 
 /// The files outside `platform/` whose functions the operators' side runs too, each with why.
-const OPERATORS_TOO: [(&str, &str); 20] = [
+const OPERATORS_TOO: [(&str, &str); 21] = [
     ("admin_keys.rs", SHARED),
     ("auth.rs", SHARED),
     ("creates.rs", SHARED),
     ("crud.rs", SHARED),
     ("custom_roles.rs", OF_SYSTEM),
     ("deny_rules.rs", OF_SYSTEM),
+    ("eligibilities.rs", OF_SYSTEM),
     ("freezes.rs", SHARED),
     ("handlers.rs", SHARED),
     ("identity_providers.rs", SHARED),

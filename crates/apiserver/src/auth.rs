@@ -1742,6 +1742,11 @@ impl Authorized {
         &self.caller.principal
     }
 
+    /// The same, as the evaluator knows them.
+    pub(crate) fn who(&self) -> Who {
+        self.gate.evaluator.who(&self.caller.principal)
+    }
+
     /// The nodes above [`Authorized::node`], from the top, as they were decided on.
     pub(crate) fn above(&self) -> &[NodeRead] {
         self.nodes.split_last().map_or(&[], |(_, above)| above)

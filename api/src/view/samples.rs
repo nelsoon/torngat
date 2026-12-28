@@ -14,6 +14,7 @@ use serde_json::Value;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use crate::access::{Eligibility, EligibilityMeta, EligibilitySpec, EligibilityStatus, Member};
 use crate::compute::{
     BootDisk, Capability, DiskRef, ImageRef, Instance, InstancePhase, InstanceSpec, InstanceStatus,
     PowerState, Runtime,
@@ -306,6 +307,33 @@ pub const POLICY_SHOWN: &[&str] = &[
     "node.kind",
     "node.org",
     "node.project",
+];
+
+/// The fields of an eligibility ([`eligibility`]), all shown.
+pub const ELIGIBILITY_SHOWN: &[&str] = &[
+    "metadata.create_time",
+    "metadata.created_by",
+    "metadata.node.kind",
+    "metadata.node.org",
+    "metadata.node.project",
+    "metadata.node_uid",
+    "metadata.uid",
+    "spec.approvers[].id",
+    "spec.approvers[].kind",
+    "spec.approvers[].provider",
+    "spec.approvers[].provider_uid",
+    "spec.max_seconds",
+    "spec.principal.id",
+    "spec.principal.kind",
+    "spec.principal.provider",
+    "spec.principal.provider_uid",
+    "spec.role",
+    "spec.role_owner",
+    "spec.role_uid",
+    "status.approvers[].applies",
+    "status.approvers[].reason",
+    "status.principal.applies",
+    "status.principal.reason",
 ];
 
 /// The fields of a deny rule ([`deny_rule`]), all shown.
@@ -1184,6 +1212,40 @@ pub fn condition() -> Condition {
                 uid: Uuid::from_u128(17),
             }],
         }],
+    }
+}
+
+/// Who may ask for a role that the organization made, on a project.
+pub fn eligibility() -> Eligibility {
+    // An eligibility names nobody of another organization, so no answer has that of its identities.
+    let of_corp = |id: &str| Identity::at_home(name("corp"), Uuid::from_u128(9), id.to_owned());
+    let whether = RoleBindingStatus {
+        applies: Some(true),
+        reason: Some(NotApplied::ProviderDisabled),
+    };
+    Eligibility {
+        metadata: EligibilityMeta {
+            uid: Uuid::from_u128(19).to_string(),
+            node: Some(Node::Project {
+                org: name("acme"),
+                project: name("web"),
+            }),
+            node_uid: Some(Uuid::from_u128(8)),
+            create_time: Some(time(1)),
+            created_by: Some("test".to_owned()),
+        },
+        spec: RoleName::new("viewer").ok().map(|role| EligibilitySpec {
+            role,
+            role_owner: Some(RoleOwner::Organization),
+            role_uid: Some(Uuid::from_u128(13)),
+            principal: Member::Group(of_corp("ops")),
+            max_seconds: 3600,
+            approvers: vec![Member::User(of_corp("ann"))],
+        }),
+        status: EligibilityStatus {
+            principal: whether,
+            approvers: vec![whether],
+        },
     }
 }
 

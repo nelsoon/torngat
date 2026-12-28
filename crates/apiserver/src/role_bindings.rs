@@ -104,12 +104,12 @@ enum AccountRead {
 type Accounts = BTreeMap<Name, AccountRead>;
 
 /// The role bindings on a node, and what else a change of them is decided from.
-struct Given {
-    of: Node,
-    state: StateKey,
+pub(crate) struct Given {
+    of: Scope,
+    pub(crate) state: StateKey,
     /// The revision of its state key.
     at: u64,
-    on: NodeFacts,
+    pub(crate) on: NodeFacts,
     providers: Vec<ProviderRead>,
     org: Name,
     /// Of the organization's own accounts, those that were asked for: no project's and none of the
@@ -133,7 +133,11 @@ impl Given {
     /// `whole`: with no bound on how much there is, so that a node with more than one read takes can
     /// be repaired. The few such reads at once are shared with the controller program, so it is for
     /// a removal alone.
-    async fn read(st: &AppState, decided: &NodeRead, whole: bool) -> Result<Self, ApiError> {
+    pub(crate) async fn read(
+        st: &AppState,
+        decided: &NodeRead,
+        whole: bool,
+    ) -> Result<Self, ApiError> {
         Self::read_with(st, decided, whole, None).await
     }
 
@@ -267,8 +271,13 @@ impl Given {
     /// Whether `stored` gives its role now, and why not. Not said while it could be of a provider
     /// or an account whose record cannot be read. An account that is disabled keeps its roles.
     /// Nor is it said of one that was not asked for ([`Given::show`]).
-    fn status(&self, stored: &StoredBinding) -> RoleBindingStatus {
-        let mut reason = self.standing(&self.providers(), stored);
+    pub(crate) fn status(&self, stored: &StoredBinding) -> RoleBindingStatus {
+        self.status_on(&self.on, stored)
+    }
+
+    /// [`Given::status`] of one on `on`, which is this node or in it.
+    pub(crate) fn status_on(&self, on: &NodeFacts, stored: &StoredBinding) -> RoleBindingStatus {
+        let mut reason = self.standing_on(on, &self.providers(), stored);
         let to = stored.binding.as_ref().map(|b| &b.principal);
         if let (None, Some(to @ Grantee::ServiceAccount(a))) = (reason, to) {
             match self.account(to) {
@@ -290,10 +299,38 @@ impl Given {
         }
     }
 
+    /// Whether the provider of `who`, somebody of the organization itself, counts: as [`Given::status`],
+    /// and of no role.
+    pub(crate) fn vouched(&self, who: &Identity) -> RoleBindingStatus {
+        let providers = self.providers();
+        let theirs = providers.iter().filter(|p| Some(p.uid) == who.provider_uid);
+        let reason = match theirs.map(|p| p.disabled).max() {
+            None if self.providers.iter().any(|p| p.record.is_none()) => {
+                return RoleBindingStatus::default();
+            }
+            None => Some(NotApplied::ProviderGone),
+            Some(true) => Some(NotApplied::ProviderDisabled),
+            Some(false) => None,
+        };
+        RoleBindingStatus {
+            applies: Some(reason.is_none()),
+            reason,
+        }
+    }
+
     /// Why `stored` gives nothing, as [`standing`] says it by what was read here.
     fn standing(&self, providers: &[Provider], stored: &StoredBinding) -> Option<NotApplied> {
+        self.standing_on(&self.on, providers, stored)
+    }
+
+    fn standing_on(
+        &self,
+        on: &NodeFacts,
+        providers: &[Provider],
+        stored: &StoredBinding,
+    ) -> Option<NotApplied> {
         let outside: Vec<_> = self.outside.values().map(Agreed::outside).collect();
-        standing(&self.catalogue, &self.on, providers, &outside, stored)
+        standing(&self.catalogue, on, providers, &outside, stored)
     }
 
     /// Whether nobody could administer the organization without `stored`. While the record of a
@@ -323,7 +360,7 @@ impl Given {
     /// same; neither for a predefined one. On a project the proof alone does not keep a role made
     /// again out: that moves the organization's state key, on which the request is decided again
     /// and its write then sent as it was, with the uid of the first.
-    fn role(
+    pub(crate) fn role(
         &self,
         role: &RoleName,
         owner: Option<RoleOwner>,
@@ -343,6 +380,14 @@ impl Given {
         let read = self.roles.get(role.as_str()).cloned();
         let read = read.ok_or_else(|| ApiError::Internal("a role without its record".into()))?;
         Ok((Some(custom.uid), Some(read)))
+    }
+
+    /// The uid of the provider that has the name now, to name somebody of it, and the condition that its
+    /// record is still the same.
+    pub(crate) fn provider(&self, name: &Name) -> Result<(Uuid, Condition), ApiError> {
+        let found = self.providers.iter().find(|p| p.name == name.as_str());
+        let found = found.ok_or_else(|| no_such_provider(name))?;
+        Ok((uid_to_name(name, found.record.as_ref())?, found.at.clone()))
     }
 
     /// Whom a request gives a role to, as it is stored: with the uid of the provider or the account
@@ -381,14 +426,12 @@ impl Given {
             };
             return Ok((grantee(who), agreed.as_read()));
         }
-        let found = self.providers.iter().find(|p| p.name == name.as_str());
-        let found = found.ok_or_else(|| no_such_provider(name))?;
-        let uid = uid_to_name(name, found.record.as_ref())?;
+        let (uid, at) = self.provider(name)?;
         let who = Identity {
             provider_uid: Some(uid),
             ..who.clone()
         };
-        Ok((grantee(who), found.at.clone()))
+        Ok((grantee(who), at))
     }
 
     /// Refuses `new` where one that gives its role gives the same, and where there are as many as
@@ -430,7 +473,7 @@ impl Given {
     /// it is: active, or, of a project, `deleting`. Not done (`false`): something moved, to be read again.
     /// Its turn is given back first: the request can be decided again for this, and wait for the formula
     /// program.
-    async fn write(
+    pub(crate) async fn write(
         self,
         by: &Authorized,
         more: Vec<Condition>,
@@ -948,7 +991,7 @@ pub(crate) async fn named_to(
 }
 
 /// A user, a group or an account, for messages and the log: an identifier in quotes, and escaped.
-fn shown_as(who: &Grantee) -> String {
+pub(crate) fn shown_as(who: &Grantee) -> String {
     let of = |who: &Identity| match &who.organization {
         Some(org) => format!("{:?} of {} of orgs/{org}", who.id, who.provider),
         None => format!("{:?} of {}", who.id, who.provider),

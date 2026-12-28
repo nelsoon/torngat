@@ -390,6 +390,17 @@ pub struct Identity {
 }
 
 impl Identity {
+    /// Somebody of the organization itself, as it is stored: it names no other one.
+    pub fn at_home(provider: Name, provider_uid: Uuid, id: String) -> Self {
+        Self {
+            organization: None,
+            organization_uid: None,
+            provider,
+            provider_uid: Some(provider_uid),
+            id,
+        }
+    }
+
     /// Whether what it says of another organization can be so in `own`, which is absent on the
     /// platform: nothing, or its name and its uid, of another one than `own`.
     pub fn is_proper_in(&self, own: Option<&Name>) -> bool {

@@ -1625,6 +1625,8 @@ async fn a_person_without_a_role_is_denied_on_every_route_of_an_organization() {
         let want = match (route.access, route.path.ends_with("/{role}")) {
             // The organization has no role `role`.
             (crate::routes::Access::SignedIn { .. }, true) => 404,
+            // Whether there is one that does not name them is not said.
+            _ if route.path.ends_with("/{eligibility}") => 403,
             // Let in, and told that it names no other organization.
             (crate::routes::Access::Session, _) if route.path.ends_with("/visits") => 400,
             (crate::routes::Access::SignedIn { .. } | crate::routes::Access::Session, _) => 200,

@@ -44,8 +44,8 @@ use axum::extract::{Extension, Path, Query, State};
 use serde::de::DeserializeOwned;
 use torngat_api::view::{Deleted, Empty, List, Upload, UploadPart};
 use torngat_api::{
-    admin, administrator, compute, constraints, custom_limit, deny, freeze, iam, identity, image,
-    join, network, node, placement, registration, session, settings, storage, tag, tenancy,
+    access, admin, administrator, compute, constraints, custom_limit, deny, freeze, iam, identity,
+    image, join, network, node, placement, registration, session, settings, storage, tag, tenancy,
     version,
 };
 
@@ -313,6 +313,7 @@ wire!(
     custom_limit::CreateCustomLimitRequest,
     custom_limit::TestCustomLimitRequest,
     custom_limit::UpdateCustomLimitRequest,
+    access::CreateEligibilityRequest,
     deny::CreateDenyRuleRequest,
     freeze::ChangeFreeze,
     freeze::LiftFreeze,

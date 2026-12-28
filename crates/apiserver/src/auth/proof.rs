@@ -127,7 +127,7 @@ pub(super) struct Proof {
 struct Now {
     decided: Decided,
     /// What [`Authorized::also`] was asked, and the decision on it once there is one.
-    also: Vec<(Permission, On, Option<Decided>)>,
+    also: Vec<Also>,
     /// What the request gives ([`Authorized::giving`]).
     gives: Option<Gives>,
     /// How often the request was decided.
@@ -138,10 +138,42 @@ struct Now {
     wrote: bool,
 }
 
+/// One more question of a request, in one view with the decision on it.
+#[derive(Debug, Clone)]
+struct Also {
+    permission: Permission,
+    on: On,
+    /// What the request gives there ([`Authorized::giving_in`]).
+    gives: Option<Gives>,
+    decided: Option<Decided>,
+}
+
+impl Also {
+    fn new(permission: Permission, on: On) -> Self {
+        Self {
+            permission,
+            on,
+            gives: None,
+            decided: None,
+        }
+    }
+
+    /// Whether it asks the same as `other`; what is given is never taken for the permission alone.
+    fn is(&self, other: &Self) -> bool {
+        self.gives.is_none() && self.permission == other.permission && self.on == other.on
+    }
+}
+
 impl Now {
+    /// Adds `asked`, in the place of the same question asked before.
+    fn ask(&mut self, asked: Also) {
+        self.also.retain(|a| !a.is(&asked));
+        self.also.push(asked);
+    }
+
     /// The decision on the request, and those on what else it was asked.
     fn decisions(&self) -> impl Iterator<Item = &Decided> {
-        let also = self.also.iter().filter_map(|(_, _, d)| d.as_ref());
+        let also = self.also.iter().filter_map(|a| a.decided.as_ref());
         std::iter::once(&self.decided).chain(also)
     }
 
@@ -282,13 +314,11 @@ impl Authorized {
     }
 
     /// [`Authorized::also`], a refusal as it was decided.
-    async fn also_as_decided(&self, permission: Permission, on: Node) -> Result<(), ApiError> {
-        let on = On::Node(on);
+    async fn also_as_decided(&self, permission: Permission, on: &Scope) -> Result<(), ApiError> {
+        let mut asked = Also::new(permission, On::Node(on.clone()));
         let decided = self.proof.now().decided.clone();
-        let too = self.second(&decided, permission, &on).await?;
-        let mut now = self.proof.now();
-        now.also.retain(|(p, o, _)| (p, o) != (&permission, &on));
-        now.also.push((permission, on, Some(too)));
+        asked.decided = Some(self.second(&decided, &asked).await?);
+        self.proof.now().ask(asked);
         Ok(())
     }
 
@@ -304,12 +334,8 @@ impl Authorized {
             Needs::NoProof => self.needing(Needs::Nothing),
             _ => self.clone(),
         };
-        let on = On::Node(on.into());
-        {
-            let mut now = by.proof.now();
-            now.also.retain(|(p, o, _)| (p, o) != (&permission, &on));
-            now.also.push((permission, on, None));
-        }
+        let asked = Also::new(permission, On::Node(on.clone()));
+        by.proof.now().ask(asked);
         by.decide_again().await?;
         Ok(by)
     }
@@ -372,15 +398,25 @@ impl Authorized {
         self.decide_again().await
     }
 
-    /// The decision that allows `permission` too, in one view with `first`.
-    async fn second(
+    /// [`Authorized::giving`], of a request that gives something on `on`, which is in what it is about:
+    /// the caller must have `permission` there too, and hold all of what is given there.
+    pub(crate) async fn giving_in(
         &self,
-        first: &Decided,
         permission: Permission,
-        on: &On,
-    ) -> Result<Decided, ApiError> {
+        on: &Scope,
+        gives: Gives,
+    ) -> Result<(), ApiError> {
+        let mut asked = Also::new(permission, On::Node(on.clone()));
+        asked.gives = Some(gives);
+        self.proof.now().ask(asked);
+        self.decide_again().await
+    }
+
+    /// The decision that allows what is `asked` too, in one view with `first`.
+    async fn second(&self, first: &Decided, asked: &Also) -> Result<Decided, ApiError> {
+        let (permission, on, gives) = (asked.permission, &asked.on, asked.gives.as_ref());
         let (state, evaluator) = (&self.gate.state, &self.gate.evaluator);
-        let decided = decide(state, evaluator, &first.caller, permission, on, None, true).await?;
+        let decided = decide(state, evaluator, &first.caller, permission, on, gives, true).await?;
         let moved = |was: &NodeRead, now: &NodeRead| {
             was.stamp.key == now.stamp.key && was.stamp != now.stamp
         };
@@ -485,9 +521,9 @@ impl Authorized {
             authorize(&self.gate, caller, check, asked.0, &asked.1, gives.as_ref()).await?;
         self.meets(&decided.nodes)?;
         let mut also = Vec::new();
-        for (permission, on, _) in asked_too {
-            let too = self.second(&decided, permission, &on).await?;
-            also.push((permission, on, Some(too)));
+        for mut asked in asked_too {
+            asked.decided = Some(self.second(&decided, &asked).await?);
+            also.push(asked);
         }
         let mut now = self.proof.now();
         (now.decided, now.also) = (decided, also);

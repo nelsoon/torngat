@@ -896,6 +896,8 @@ GET /v1/orgs/{org}/catalog/volumeTypes catalog.volumeTypes.list
 GET /v1/orgs/{org}/catalog/volumeTypes/{type} catalog.volumeTypes.get
 GET /v1/orgs/{org}/constraints/custom tenancy.customLimits.list
 GET /v1/orgs/{org}/constraints/custom/{limit} tenancy.customLimits.get
+GET /v1/orgs/{org}/eligibilities iam.eligibilities.list
+GET /v1/orgs/{org}/eligibilities/{eligibility} iam.eligibilities.get
 GET /v1/orgs/{org}/policy iam.organizationPolicy.get
 GET /v1/orgs/{org}/projects/{project}/images/{image}/upload compute.images.getUpload
 GET /v1/orgs/{org}/projects/{project}/policy iam.projectPolicy.get

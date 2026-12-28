@@ -48,6 +48,7 @@ mod custom_roles;
 mod deny_rules;
 #[cfg(feature = "describe")]
 pub mod describe;
+mod eligibilities;
 mod emergency_account;
 mod error;
 mod formulas;

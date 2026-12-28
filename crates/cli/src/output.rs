@@ -947,13 +947,66 @@ fn given_to(who: Principal) -> String {
     }
 }
 
+/// The role of a role binding or an eligibility, with its owner when it is not a predefined one.
+fn role_of(v: &Value) -> String {
+    let role = field(v, "/spec/role");
+    match v.pointer("/spec/role_owner").and_then(Value::as_str) {
+        Some(owner) => format!("{role} ({owner}'s)"),
+        None => role,
+    }
+}
+
+/// Where a role binding or an eligibility is.
+fn node_of(v: &Value) -> String {
+    let node = serde_json::from_value(v["metadata"]["node"].clone());
+    node.map_or_else(|_| "-".into(), |n: Node| n.to_string())
+}
+
+fn who_of(who: &Value) -> String {
+    serde_json::from_value(who.clone()).map_or_else(|_| "-".into(), given_to)
+}
+
+/// Whether somebody that an eligibility names counts, for beside their name: nothing when they do.
+fn not_counted(status: &Value) -> String {
+    match status["applies"].as_bool() {
+        Some(true) => String::new(),
+        Some(false) => format!(" (no: {})", field(status, "/reason")),
+        None => " (unknown)".into(),
+    }
+}
+
+/// Who may ask for a role for a time, and who approves it.
+pub const ELIGIBILITIES: Columns = Columns {
+    headers: &["ID", "ROLE", "ON", "WHO MAY ASK", "AT MOST", "WHO APPROVES"],
+    row: |v| {
+        let status = &v["status"];
+        let approvers = v["spec"]["approvers"].as_array().into_iter().flatten();
+        let approvers = approvers.enumerate().map(|(i, who)| {
+            let counts = not_counted(&status["approvers"][i]);
+            quoted(who_of(who)) + &counts
+        });
+        let approvers: Vec<_> = approvers.collect();
+        vec![
+            field(v, "/metadata/uid"),
+            role_of(v),
+            node_of(v),
+            who_of(&v["spec"]["principal"]) + &not_counted(&status["principal"]),
+            v["spec"]["max_seconds"].as_u64().map_or_else(
+                || "-".into(),
+                |s| match s % 3600 {
+                    0 => format!("{}h", s / 3600),
+                    _ if s % 60 == 0 => format!("{}m", s / 60),
+                    _ => format!("{s}s"),
+                },
+            ),
+            joined(approvers),
+        ]
+    },
+};
+
 pub const ROLE_BINDINGS: Columns = Columns {
     headers: &["ID", "ROLE", "GIVEN TO", "ON", "COUNTS"],
     row: |v| {
-        let mut role = field(v, "/spec/role");
-        if let Some(owner) = v.pointer("/spec/role_owner").and_then(Value::as_str) {
-            role = format!("{role} ({owner}'s)");
-        }
         let counts = match v["status"]["applies"].as_bool() {
             Some(true) => "yes".into(),
             Some(false) => format!("no: {}", field(v, "/status/reason")),
@@ -961,13 +1014,11 @@ pub const ROLE_BINDINGS: Columns = Columns {
             // A provider's record cannot be read.
             None => "unknown".into(),
         };
-        let who = serde_json::from_value(v["spec"]["principal"].clone());
-        let node = serde_json::from_value(v["metadata"]["node"].clone());
         vec![
             field(v, "/metadata/uid"),
-            role,
-            who.map_or_else(|_| "-".into(), given_to),
-            node.map_or_else(|_| "-".into(), |n: Node| n.to_string()),
+            role_of(v),
+            who_of(&v["spec"]["principal"]),
+            node_of(v),
             counts,
         ]
     },
@@ -1019,12 +1070,11 @@ fn joined(items: Vec<String>) -> String {
 pub const DENY_RULES: Columns = Columns {
     headers: &["NAME", "ON", "FOR", "EXCEPT", "DENIES", "STATE"],
     row: |v| {
-        let node = serde_json::from_value(v["metadata"]["node"].clone());
         let mut denies = vec![list(v, "/spec/sets"), list(v, "/spec/permissions")];
         denies.retain(|d| !d.is_empty());
         vec![
             field(v, "/metadata/name"),
-            node.map_or_else(|_| "-".into(), |n: Node| n.to_string()),
+            node_of(v),
             denied_list(v, "/spec/principals"),
             denied_list(v, "/spec/except"),
             joined(denies),
@@ -1451,6 +1501,36 @@ mod tests {
             let t = render(cols, &[plain.clone(), unreadable.clone()]);
             assert!(!t.contains("CONDITION"), "{t}");
         }
+    }
+
+    /// An eligibility's line has all that it says, and beside each name that does not count, why.
+    #[test]
+    fn an_eligibility_is_shown_with_who_does_not_count() {
+        let who = |id: &str| json!({"kind": "user", "provider": "corp", "id": id});
+        let mut v = json!({
+            "metadata": {"uid": "e1", "node": {"kind": "project", "org": "acme", "project": "web"}},
+            "spec": {"role": "ops", "role_owner": "organization", "principal": who("ann"),
+                "max_seconds": 5400, "approvers": [who("bob"), who("carl")]},
+            "status": {"principal": {"applies": true}, "approvers": [{"applies": true},
+                {"applies": false, "reason": "provider_gone"}]},
+        });
+        let line = |v: &Value| render(&ELIGIBILITIES, std::slice::from_ref(v));
+        let shown = line(&v);
+        for says in [
+            "ops (organization's)",
+            "orgs/acme/projects/web",
+            "  user:corp/ann  ",
+            "  90m  ",
+            "user:corp/bob",
+            "user:corp/carl (no: provider_gone)",
+        ] {
+            assert!(shown.contains(says), "{says}: {shown}");
+        }
+        v["spec"]["max_seconds"] = json!(7200);
+        assert!(line(&v).contains("  2h  "));
+        let unreadable = json!({"metadata": {"uid": "e2"}, "status": {"approvers": [],
+            "principal": {"applies": false, "reason": "unreadable"}}});
+        assert!(line(&unreadable).contains("(no: unreadable)"));
     }
 
     /// Who is of another organization is never shown as the organization's own user of that name.
