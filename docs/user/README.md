@@ -145,7 +145,7 @@ A change is a `PATCH` that holds only what you change (a JSON merge patch, RFC 7
 - **Send only `labels`, `spec` and an `etag`.** `metadata` and `status` are the platform's. An object sent back as you read
   it is taken, and they are ignored; a field of them that is not what the object has now refuses the change with `400`,
   and the message names it, or the part it is in: remove it, or read the object again. Values are compared as JSON: `1.0`
-  is not `1`, a time written in another form is another one, and only `null` counts as left out. The platform changes them
+  is not `1`, a time written in another form is another one, and `null` is ignored only for a field that the object does not have. The platform changes them
   at any time, so an object sent back whole can be refused while it starts or is busy. If the answer to a change was lost and you send the change again
   with its `metadata`, it can be refused because the first one was made. Labels are changed in `labels`, not in
   `metadata.labels`.
