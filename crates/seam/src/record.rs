@@ -11,6 +11,7 @@ use std::borrow::Cow;
 use serde::Serialize;
 use serde::de::{DeserializeOwned, Error as _};
 use torngat_api::compute::Instance;
+use torngat_api::identity::IdentityProvider;
 use torngat_api::image::{Image, ImagePhase, ImageStatus};
 use torngat_api::network::{HostNetwork, Network, NetworkStatus, ProviderNetwork};
 use torngat_api::node::Node;
