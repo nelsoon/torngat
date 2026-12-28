@@ -38,24 +38,30 @@ const READ_THEN_CHANGE: [&str; 3] = ["provider", "enable", "acme/web"];
 const HELD: StatusCode = StatusCode::IM_A_TEAPOT;
 /// The organization has as many sessions as it can: with that reason and no `Retry-After`.
 const FULL: (u16, Option<&str>) = (429, Some("full"));
+/// The session is over, with that reason.
+const OVER: (u16, Option<&str>) = (401, Some("over"));
 const REFRESH: &str = "refresh-secret+1/=";
 
 #[derive(Default)]
 struct State {
     /// The provider's tokens that the API takes for a session, and until when.
     takes: HashMap<String, OffsetDateTime>,
-    /// The sessions, by their token, and until when.
+    /// The sessions that the API takes, by their token, and until when.
     sessions: HashMap<String, OffsetDateTime>,
+    /// Those that it renews, and until when: also one that it does not take until then.
+    renewable: HashMap<String, OffsetDateTime>,
     /// The visits, by their token, with that of the session each was made of.
     visits: HashMap<String, String>,
     /// What the API answers to the next sign-ins handed in, before it makes a session of one: a
-    /// status, with a `Retry-After` or, for [`FULL`], a reason; 0 for no answer, 201 for one that is cut, and
+    /// status, with a `Retry-After` or, for [`FULL`] and [`OVER`], a reason; 0 for no answer, 201 for one that is cut, and
     /// 200 for a `201` that cannot be read.
     not_yet: VecDeque<(u16, Option<&'static str>)>,
     /// The API does not end a session: it fails.
     ends_none: bool,
-    /// How many sessions the API made.
+    /// How many sessions the API made or renewed.
     made: usize,
+    /// The secrets of the sign-ins that it got.
+    secrets: Vec<String>,
     /// How long the API says that a session lasts, if not until its time.
     lasts: Option<i64>,
     /// After how many requests it takes none of them any more; 0: never.
@@ -87,9 +93,23 @@ fn ahead(seconds: i64) -> OffsetDateTime {
     OffsetDateTime::now_utc() + time::Duration::seconds(seconds)
 }
 
+/// For how long the API renews a session from its sign-in.
+const LENGTH: i64 = 8 * 3600;
+
+/// Whether `token` is of a sign-in with `secret`: its `nonce` has the hash.
+fn is_of_sign_in(token: &str, secret: &str) -> bool {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use sha2::Digest as _;
+    let claims = URL_SAFE_NO_PAD.decode(token.split('.').nth(1).unwrap());
+    let claims: Value = serde_json::from_slice(&claims.unwrap()).unwrap();
+    let hash = URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(secret));
+    claims["nonce"] == format!("torngatc1.{hash}")
+}
+
 impl Signed {
-    /// The two doubles, a session `acme` that the API takes for `seconds` more, and no key
-    /// file at the default place.
+    /// The two doubles, a session `acme` that the API takes for `seconds` more and renews for [`LENGTH`],
+    /// and no key file at the default place.
     async fn new(seconds: i64) -> Self {
         let e = Env::new().await;
         let state = Arc::new(Mutex::new(State::default()));
@@ -141,6 +161,7 @@ impl Signed {
         };
         let token = session_token(0);
         s.state().sessions.insert(token.clone(), ahead(seconds));
+        s.state().renewable.insert(token.clone(), ahead(LENGTH));
         std::fs::create_dir_all(s.path("")).unwrap();
         std::fs::set_permissions(s.path(""), Permissions::from_mode(0o700)).unwrap();
         s.keep(&s.session(&token, ahead(seconds)));
@@ -182,9 +203,11 @@ impl Signed {
     }
 
     fn session(&self, token: &str, until: OffsetDateTime) -> Value {
-        json!({"version": 2, "ca": kept_ca(&self.e.ca), "apis": [self.api], "organization": "acme", "issuer": "https://idp.test",
-            "client_id": "torngat-cli", "subject": "ada", "token": token,
-            "until": until.format(&Rfc3339).unwrap(),
+        json!({"version": 3, "ca": kept_ca(&self.e.ca), "apis": [self.api], "organization": "acme",
+            "whose": {"kind": "provider", "issuer": "https://idp.test", "client_id": "torngat-cli",
+                "subject": "ada"},
+            "token": token, "until": until.format(&Rfc3339).unwrap(),
+            "ends": ahead(LENGTH).format(&Rfc3339).unwrap(),
             "refresh": {"token": REFRESH, "token_endpoint": self.endpoint,
                 "scopes": ["profile"]}})
     }
@@ -268,7 +291,8 @@ async fn serve_double(e: &Env, app: axum::Router) -> String {
 }
 
 /// The API: `401` for a token it does not take, which a provider's is but where it is handed in, and a
-/// session's there; else a session for it, its end, who it is of at `whoami`, or [`OBJECT`].
+/// session's there; else a session for it, new or the one it has, its end, who it is of at `whoami`, or
+/// [`OBJECT`].
 fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
     let answer = |state: &Mutex<State>, req: &axum::http::request::Parts, body: &[u8]| {
         let mut s = state.lock().unwrap();
@@ -296,11 +320,16 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
         {
             let code = StatusCode::from_u16(status).unwrap_or_default();
             let mut error = json!({"error": {"code": status, "message": "not this one"}});
-            if after == FULL.1 {
-                error["error"]["details"] = json!([{"reason": "ORGANIZATION_SESSIONS_FULL"}]);
+            let reason = match after {
+                Some("full") => Some("ORGANIZATION_SESSIONS_FULL"),
+                Some("over") => Some("SESSION_ENDED"),
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                error["error"]["details"] = json!([{"reason": reason}]);
             }
             let after = after
-                .filter(|_| after != FULL.1)
+                .filter(|_| reason.is_none())
                 .map(|after| [(RETRY_AFTER, after)]);
             return match status {
                 0 => (HELD, "").into_response(),
@@ -313,35 +342,64 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
             let error = json!({"error": {"code": 500, "message": "\u{1b}[2J\nsigned out"}});
             return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(error)).into_response();
         }
+        if asked == END && s.renewable.remove(&token).is_some() {
+            s.sessions.remove(&token);
+            return StatusCode::NO_CONTENT.into_response();
+        }
         let taken = if asked == EXCHANGE {
             &s.takes
         } else {
             &s.sessions
         };
-        let Some(until) = taken.get(&token).copied() else {
+        let refused = || {
             let refused = json!({"error": {"code": 401, "message": "too old"}});
-            return (StatusCode::UNAUTHORIZED, axum::Json(refused)).into_response();
+            (StatusCode::UNAUTHORIZED, axum::Json(refused)).into_response()
+        };
+        let Some(until) = taken.get(&token).copied() else {
+            return refused();
         };
         let at = |t: OffsetDateTime| t.format(&Rfc3339).unwrap();
         let who = json!({"kind": "user", "subject": "ada", "until": at(until)});
         if [EXCHANGE, VISIT].contains(&asked.as_str()) {
             let body: Value = serde_json::from_slice(body).unwrap();
-            s.made += 1;
-            let made = if asked == VISIT {
+            let renewal = body["grant"] == "renewal";
+            let (made, ends) = if asked == VISIT {
                 assert_eq!(body, json!({"organization": "partner"}));
-                let made = visit_token(s.made);
+                let made = visit_token(s.made + 1);
                 s.visits.insert(made.clone(), token);
-                made
+                (made, None)
+            } else if renewal {
+                let session = body["session"].as_str().unwrap().to_owned();
+                assert_eq!(body, json!({"grant": "renewal", "session": session}));
+                let Some(ends) = s.renewable.get(&session).copied() else {
+                    return refused();
+                };
+                (session, Some(ends))
             } else {
-                assert_eq!(body, json!({"grant": "provider_token", "client": "cli"}));
-                session_token(s.made)
+                let secret = body["secret"].as_str().unwrap().to_owned();
+                let sign_in = json!({"grant": "provider_token", "client": "cli", "secret": secret});
+                assert_eq!(body, sign_in);
+                assert!(is_of_sign_in(&token, &secret), "{token}");
+                s.secrets.push(secret);
+                (session_token(s.made + 1), Some(ahead(LENGTH)))
             };
+            s.made += 1;
+            let until = ends.map_or(until, |ends| until.min(ends));
             s.sessions.insert(made.clone(), until);
-            let left = (until - ahead(0)).whole_seconds().max(0);
-            let session = json!({"id": "1", "client": "cli", "create_time": at(ahead(0)),
-                "expire_time": at(until), "expires_in": s.lasts.unwrap_or(left)});
-            let made = json!({"token": made, "session": session, "who": who});
-            return (StatusCode::CREATED, axum::Json(made)).into_response();
+            let now = ahead(0);
+            let left = |t: OffsetDateTime| (t - now).whole_seconds().max(0);
+            let mut session = json!({"id": "1", "client": "cli", "create_time": at(now),
+                "expire_time": at(until), "expires_in": s.lasts.unwrap_or_else(|| left(until))});
+            if let Some(ends) = ends {
+                session["renewable_until"] = json!(at(ends));
+                session["renewable_for"] = json!(left(ends));
+                s.renewable.insert(made.clone(), ends);
+            }
+            let mut answer = json!({"session": session, "who": who});
+            if !renewal {
+                answer["token"] = json!(made);
+            }
+            return (StatusCode::CREATED, axum::Json(answer)).into_response();
         }
         if asked == END || asked == LEAVE {
             s.sessions.remove(&token);
@@ -350,7 +408,7 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
         if req.uri.path() == WHOAMI {
             return axum::Json(who).into_response();
         }
-        // An operation is done once the API made a session: a wait sees that with a renewed one only.
+        // An operation is done once the API made or renewed a session: a wait sees that with a renewed one only.
         if req.uri.path().contains("/operations/") {
             let op = json!({"id": "1", "target": "vm", "done": s.made > 0});
             return axum::Json(op).into_response();
@@ -485,8 +543,27 @@ async fn the_session_file_is_private_and_of_a_known_format() {
     };
     let two = kept_ca(&s.e.ca) + &kept_ca(&torngat_pki::Ca::generate().unwrap());
     for (bad, why) in [
-        (changed("version", json!(3)), "has format 3"),
+        (changed("version", json!(4)), "has format 4"),
+        (changed("version", json!(2)), "has format 2"),
         (changed("subject", json!(null)), "not a session file"),
+        (
+            changed(
+                "whose",
+                json!({"kind": "provider", "issuer": "https://idp.test", "client_id": "torngat-cli"}),
+            ),
+            "not a session file",
+        ),
+        (
+            changed("whose", json!({"kind": "emergency", "subject": "ada"})),
+            "not a session file",
+        ),
+        (changed("whose", json!({})), "not a session file"),
+        // Of a later client: refused like another format, whatever else it says.
+        (
+            changed("whose", json!({"kind": "local", "person": "ada"})),
+            "a kind of sign-in that this torngat does not know: sign in again",
+        ),
+        (changed("ends", json!("secret")), "not a session file"),
         (changed("later", json!("secret")), "not a session file"),
         (changed("until", json!("secret")), "not a session file"),
         (json!("secret"), "not a session file"),
@@ -520,7 +597,9 @@ async fn a_file_of_format_1_is_refused() {
     let s = Signed::new(3600).await;
     let mut old = s.session(&s.token("1", "https://idp.test"), ahead(3600));
     old["version"] = json!(1);
-    old.as_object_mut().unwrap().remove("subject");
+    let fields = old.as_object_mut().unwrap();
+    fields.remove("whose");
+    fields.remove("ends");
     s.renews();
     s.keep(&old);
     let o = s.run(&["whoami"]).await;
@@ -534,10 +613,12 @@ async fn a_file_of_format_1_is_refused() {
     assert_eq!((s.sent().len(), s.state().forms.len()), (0, 0));
 }
 
-/// The provider's token itself ends in 12 hours; the session in 30 seconds.
+/// The provider's token itself ends in 12 hours; the API takes the session for 30 seconds more. It is the
+/// same session then, until the same end.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_cli_renews_by_the_api_s_bound_not_the_token_s_end() {
     let s = Signed::new(30).await;
+    let old = s.kept();
     let id = s.renews();
     let o = s.run(&["api", "GET", PROJECTS]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
@@ -546,11 +627,7 @@ async fn the_cli_renews_by_the_api_s_bound_not_the_token_s_end() {
     let get = format!("GET {PROJECTS}");
     assert_eq!(
         s.sent(),
-        [
-            asked(EXCHANGE, &id),
-            asked(END, &session_token(0)),
-            asked(&get, &session_token(1)),
-        ]
+        [asked(EXCHANGE, &id), asked(&get, &session_token(0)),]
     );
     assert_eq!(
         s.state().forms,
@@ -560,7 +637,14 @@ async fn the_cli_renews_by_the_api_s_bound_not_the_token_s_end() {
         ]
     );
     let kept = s.kept();
-    assert_eq!(kept["token"], session_token(1));
+    assert_eq!(kept["token"], session_token(0));
+    let time = |session: &Value, name: &str| {
+        OffsetDateTime::parse(session[name].as_str().unwrap(), &Rfc3339).unwrap()
+    };
+    let hour = time(&kept, "until") - ahead(3600);
+    assert!(hour.whole_seconds().abs() < 60, "{hour}");
+    let moved = time(&kept, "ends") - time(&old, "ends");
+    assert!(moved.whole_seconds().abs() < 60, "{moved}");
     assert_eq!(kept["refresh"]["token"], "refresh-secret-2");
     // The next command uses it as it is.
     let o = s.run(&["api", "GET", PROJECTS]).await;
@@ -622,7 +706,7 @@ async fn a_renewal_does_not_bring_back_a_removed_session() {
     assert!(!s.path("acme.json").exists() && !s.path("acme.new").exists());
     // What was removed is the renewed session.
     let state = s.state();
-    assert!(state.made == 1 && !state.sessions.contains_key(&session_token(1)));
+    assert!(state.made == 1 && state.sessions.is_empty() && state.renewable.is_empty());
 }
 
 /// A provider may take each refresh token once: the new one is kept though the API does not answer,
@@ -636,12 +720,15 @@ async fn a_refresh_is_stored_before_the_exchange() {
     assert_eq!(o.code, 1);
     assert!(!o.stderr.contains("sign in again"), "{}", o.stderr);
     let kept = s.kept();
-    assert_eq!(kept["token"], old["token"]);
+    assert_eq!(
+        (&kept["token"], &kept["until"]),
+        (&old["token"], &old["until"])
+    );
     assert_eq!(kept["refresh"]["token"], "refresh-secret-2");
     assert_eq!(kept["refresh"]["sent"], Value::Null);
     let o = s.run(&["whoami"]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
-    assert_eq!(s.kept()["token"], session_token(1));
+    assert_ne!(s.kept()["until"], old["until"]);
     let forms = &s.state().forms;
     assert_eq!(forms.len(), 2);
     assert!(forms[1].contains("&refresh_token=refresh-secret-2&"));
@@ -789,6 +876,65 @@ async fn a_session_without_a_refresh_token_ends_with_its_token() {
     assert!(!o.stderr.contains("asking again"), "{}", o.stderr);
 }
 
+/// The end that the API set at the sign-in: nobody is asked for more than that, and what would is not kept.
+/// Up to then the session is used.
+#[tokio::test(flavor = "multi_thread")]
+async fn past_its_end_the_provider_is_not_asked() {
+    let get = ["api", "GET", PROJECTS];
+    let s = Signed::new(-5).await;
+    // The last renewal: the API's answer ends with the session.
+    let id = s.renews();
+    s.state().renewable.insert(session_token(0), ahead(40));
+    let o = s.run(&get).await;
+    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+    let kept = s.kept();
+    assert_eq!(kept["until"], kept["ends"]);
+    assert_eq!(kept["refresh"], Value::Null);
+    let sent = s.sent();
+    assert_eq!((sent.len(), sent[0].1 == id), (2, true));
+    let o = s.run(&get).await;
+    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+    assert_eq!((s.sent().len(), s.state().forms.len()), (1, 1));
+
+    // Nobody used it between its last renewal and its end.
+    let mut over = s.session(&session_token(0), ahead(-3600));
+    over["ends"] = json!(ahead(-1).format(&Rfc3339).unwrap());
+    s.keep(&over);
+    for _ in 0..2 {
+        let o = s.run(&get).await;
+        assert_eq!(o.code, 1);
+        assert!(
+            o.stderr.contains("the session acme has ended"),
+            "{}",
+            o.stderr
+        );
+        assert!(o.stderr.contains("sign in again"), "{}", o.stderr);
+        assert_eq!(s.kept()["refresh"], Value::Null);
+    }
+    assert_eq!((s.sent().len(), s.state().forms.len()), (0, 1));
+}
+
+/// A renewal leaves the token as it is: that another command renewed the session is seen by the time in
+/// the file, and the provider is not asked again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_session_that_another_command_renewed_is_used() {
+    let s = Signed::new(3600).await;
+    s.renews();
+    s.state().sessions.clear();
+    s.state().holds = true;
+    let other = async {
+        until(|| !s.state().api.is_empty()).await;
+        s.keep(&s.session(&session_token(0), ahead(3000)));
+        let mut state = s.state();
+        state.sessions.insert(session_token(0), ahead(3000));
+        state.holds = false;
+    };
+    let get = ["api", "GET", PROJECTS];
+    let (o, ()) = tokio::join!(s.run(&get), other);
+    assert_eq!((o.code, o.stderr.as_str()), (0, ""));
+    assert_eq!((s.sent().len(), s.state().forms.len()), (2, 0));
+}
+
 const WAIT: [&str; 7] = [
     "operation",
     "wait",
@@ -819,10 +965,10 @@ async fn a_wait_goes_on_when_the_api_comes_back_after_the_session_ended() {
 }
 
 /// The provider's token that the API could not take ends before the API is back: the provider is asked
-/// for another, once.
+/// for another, once. So it is when the API says that another command renewed with a newer one (`400`).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_kept_token_that_has_ended_is_replaced_once() {
-    for good in [true, false] {
+    for (good, older) in [(true, false), (false, false), (true, true)] {
         let s = Signed::new(-5).await;
         s.renews();
         s.state().not_yet = [(201, None)].into();
@@ -830,6 +976,9 @@ async fn a_kept_token_that_has_ended_is_replaced_once() {
             until(|| s.state().not_yet.is_empty()).await;
             let token = s.token("3", "https://idp.test");
             let mut state = s.state();
+            if older {
+                state.not_yet = [(400, None)].into();
+            }
             state.takes.clear();
             if good {
                 state.takes.insert(token.clone(), ahead(3600));
@@ -845,8 +994,51 @@ async fn a_kept_token_that_has_ended_is_replaced_once() {
     }
 }
 
-/// An API that makes sessions whose answers are lost makes three for a command at most: a person has a
-/// few, and one more ends the oldest.
+/// The session is over, or ends while the command waits: neither the provider nor the API is asked for more,
+/// and the refresh token is gone where it is said to be over.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wait_whose_session_ends_meanwhile_ends() {
+    for by_the_api in [true, false] {
+        let s = Signed::new(-5).await;
+        s.renews();
+        s.state().not_yet = [(201, None), if by_the_api { OVER } else { (201, None) }].into();
+        let ends = async {
+            // The answer to the last one is still to be read, after which nothing is written.
+            until(|| s.state().not_yet.is_empty()).await;
+            if !by_the_api {
+                let mut over = s.kept();
+                over["ends"] = json!(ahead(-1).format(&Rfc3339).unwrap());
+                s.keep(&over);
+            }
+        };
+        let (o, ()) = tokio::join!(s.run(&WAIT), ends);
+        assert_eq!(o.code, 1, "{}", o.stderr);
+        assert!(o.stderr.contains("sign in again"), "{}", o.stderr);
+        assert_eq!(s.kept()["refresh"], Value::Null);
+        assert_eq!((s.sent().len(), s.state().forms.len()), (2, 1));
+    }
+}
+
+/// Another command lost the refresh token meanwhile: the provider's token that is kept still renews.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_kept_token_renews_without_the_refresh_token() {
+    let s = Signed::new(-5).await;
+    s.renews();
+    s.state().not_yet = [(201, None)].into();
+    let lost = async {
+        until(|| s.state().not_yet.is_empty()).await;
+        let mut kept = s.kept();
+        kept["refresh"] = Value::Null;
+        s.keep(&kept);
+    };
+    let (o, ()) = tokio::join!(s.run(&WAIT), lost);
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    let state = s.state();
+    assert_eq!((state.made, state.forms.len()), (1, 1));
+}
+
+/// Each answer that is lost counts. At home the same session is renewed again; of a visit each made another,
+/// and a person has a few: one more ends the oldest.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_wait_ends_after_three_sessions_whose_answers_are_lost() {
     let s = Signed::new(-5).await;
@@ -901,11 +1093,11 @@ async fn a_session_lasts_as_long_as_the_api_said_whatever_the_clock_says() {
         assert_eq!(o.code, 0, "{}", o.stderr);
         let sent = s.sent();
         assert_eq!(sent.len(), requests);
-        let new = session_token(1);
+        let own = session_token(0);
         assert!(
             sent[requests - 2..]
                 .iter()
-                .all(|(_, token, _)| *token == new)
+                .all(|(_, token, _)| *token == own)
         );
     }
     assert_eq!(s.state().forms.len(), 1);
@@ -1072,8 +1264,9 @@ async fn a_refused_token_is_renewed_once() {
     assert_eq!(o.code, 0, "{}", o.stderr);
     let sent = s.sent();
     assert_eq!(sent.len(), 3);
+    assert_eq!(sent[1].0, EXCHANGE);
     assert_eq!(sent[2].0, format!("POST {PROJECTS}"));
-    assert_eq!(sent[2].1, session_token(1));
+    assert_eq!(sent[2].1, session_token(0));
 
     // The next one is refused as well.
     s.state().takes.clear();
@@ -1091,7 +1284,7 @@ async fn a_command_renews_a_refused_token_once_in_all() {
     let s = Signed::new(3600).await;
     s.state().sessions.clear();
     s.renews();
-    // The old session refused, a new one made and taken for the read, not for the change.
+    // The session refused, then renewed and taken for the read, not for the change.
     s.state().ends_after = 3;
     let o = s.run(&READ_THEN_CHANGE).await;
     assert_eq!(o.code, 1);
@@ -1099,8 +1292,8 @@ async fn a_command_renews_a_refused_token_once_in_all() {
     let sent = s.sent();
     assert_eq!((sent.len(), s.state().forms.len()), (4, 1));
     assert_eq!(sent[1].0, EXCHANGE);
-    let new = session_token(1);
-    assert!(sent[2..].iter().all(|(_, token, _)| *token == new));
+    let own = session_token(0);
+    assert!(sent[2..].iter().all(|(_, token, _)| *token == own));
 }
 
 /// The provider's certificate must be one the system trusts, and its address `https`.
@@ -1138,11 +1331,27 @@ async fn logout_ends_the_session_at_the_api() {
         assert_eq!(s.sent(), [(END.to_owned(), session_token(0), false)]);
     }
     // One that the API does not know any more, and one that has ended by a clock that may be wrong:
-    // the API is asked. That it then fails is no matter.
-    for (until, fails) in [(3600, false), (-1, false), (-1, true)] {
+    // the API is asked. That it then fails is no matter, but of one that could still be renewed.
+    for (until, fails, renewable) in [
+        (3600, false, true),
+        (-1, false, true),
+        (-1, true, false),
+        (-1, true, true),
+    ] {
         s.state().ends_none = fails;
-        s.keep(&s.session(&session_token(0), ahead(until)));
+        let mut session = s.session(&session_token(0), ahead(until));
+        if !renewable {
+            session["refresh"] = Value::Null;
+        }
+        s.keep(&session);
         let o = s.run(&["logout"]).await;
+        if fails && renewable {
+            assert_eq!(o.code, 1);
+            assert!(o.stderr.contains("for 480 more minutes"), "{}", o.stderr);
+            assert!(!s.path("acme.json").exists());
+            s.sent();
+            continue;
+        }
         assert_eq!((o.code, o.stderr.as_str()), (0, ""));
         assert!(!s.path("acme.json").exists());
         assert_eq!(s.sent(), [(END.to_owned(), session_token(0), false)]);
@@ -1193,7 +1402,7 @@ async fn a_person_goes_to_another_organization() {
 }
 
 /// It is renewed by another visit: before its end, for which the session at home is renewed first, and
-/// when that one was renewed by another command, which ended it.
+/// when another sign-in took that one's place, which ended it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_visit_is_renewed_with_the_session_at_home() {
     let s = Signed::new(3600).await;
@@ -1207,7 +1416,8 @@ async fn a_visit_is_renewed_with_the_session_at_home() {
     let get = format!("GET {THERE}");
     let step = |what: &str, token: String| (what.to_owned(), token);
 
-    // Another command renewed the session at home, which ended the one that the visit is of.
+    // A new sign-in at home, which ended the session that the visit is of.
+    s.state().renewable.insert(session_token(9), ahead(LENGTH));
     s.state().sessions.remove(&session_token(0));
     s.state().sessions.insert(session_token(9), ahead(3600));
     s.keep(&s.session(&session_token(9), ahead(3600)));
@@ -1233,8 +1443,7 @@ async fn a_visit_is_renewed_with_the_session_at_home() {
     assert_eq!((o.code, o.stderr.as_str()), (0, ""));
     let want = [
         step(EXCHANGE, id),
-        step(END, session_token(9)),
-        step(VISIT, session_token(3)),
+        step(VISIT, session_token(9)),
         step(LEAVE, visit_token(2)),
         step(&get, visit_token(4)),
     ];
@@ -1306,7 +1515,7 @@ async fn a_visit_is_made_of_one_s_own_session_alone() {
     s.sent();
     refused(&["--session", "partner", "visit", "third"], "--session").await;
     let mut other = s.session(&session_token(0), ahead(3600));
-    other["subject"] = json!("bob");
+    other["whose"]["subject"] = json!("bob");
     s.keep(&other);
     let made = s.state().visits.len();
     s.state()
@@ -1329,12 +1538,25 @@ async fn logout_removes_the_file_when_the_api_is_not_reached() {
         let o = s.run_at(&nowhere().await, &["logout"]).await;
         assert_eq!(o.code, 1);
         assert!(!s.path("acme.json").exists());
-        let lasts = "for 60 more minutes";
+        // Of one that is renewed, to its last end.
+        let lasts = if renewed {
+            "for 480 more minutes"
+        } else {
+            "for 60 more minutes"
+        };
         for said in ["removed from this machine", "did not end it", lasts] {
             assert!(o.stderr.contains(said), "{}", o.stderr);
         }
         assert_eq!(o.stderr.contains("your identity provider"), renewed);
     }
+    // One that has ended by a clock that may be wrong.
+    let mut over = s.session(&session_token(0), ahead(-1));
+    over["ends"] = json!(ahead(-1).format(&Rfc3339).unwrap());
+    s.keep(&over);
+    let o = s.run_at(&nowhere().await, &["logout"]).await;
+    assert_eq!(o.code, 0, "{}", o.stderr);
+    assert!(o.stderr.contains("was not reached"), "{}", o.stderr);
+    assert!(!s.path("acme.json").exists());
     assert_eq!(s.sent(), []);
 }
 
@@ -1439,10 +1661,31 @@ async fn a_refused_exchange_is_not_repeated() {
     }
 }
 
+/// The API refuses a new token of the provider, as the session is over: no other token renews it, and the
+/// provider is asked for none again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_that_the_api_says_is_over_is_not_renewed_again() {
+    for (left, code) in [(30, 0), (-5, 1)] {
+        let s = Signed::new(left).await;
+        s.renews();
+        s.state().not_yet = [OVER].into();
+        let until = s.kept()["until"].clone();
+        for handed_in in [1, 0] {
+            let o = s.run(&["api", "GET", PROJECTS]).await;
+            assert_eq!(o.code, code, "{}", o.stderr);
+            assert_eq!(o.stderr.contains("sign in again"), code == 1);
+            let kept = s.kept();
+            assert_eq!((&kept["refresh"], &kept["until"]), (&Value::Null, &until));
+            let handed = s.sent().iter().filter(|(a, ..)| a == EXCHANGE).count();
+            assert_eq!((handed, s.state().forms.len()), (handed_in, 1));
+        }
+    }
+}
+
 const NO_LEADER: &str =
     "HTTP/1.1 503 Service Unavailable\r\nretry-after: 1\r\ncontent-length: 0\r\n\r\n";
 
-/// The session made for it is nobody's, and ends by itself: the next command asks for another.
+/// The API renewed the session, and until when is not known: the file stays, and the next command renews it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_whose_answer_is_cut_is_not_kept() {
     let s = Signed::new(-5).await;
@@ -1452,9 +1695,12 @@ async fn a_session_whose_answer_is_cut_is_not_kept() {
     let o = s.run(&["whoami"]).await;
     assert_eq!(o.code, 1);
     assert!(o.stderr.contains("try again later"), "{}", o.stderr);
-    assert_eq!(s.kept()["token"], old["token"]);
+    for field in ["token", "until"] {
+        assert_eq!(s.kept()[field], old[field]);
+    }
     let o = s.run(&["whoami"]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
+    assert_ne!(s.kept()["until"], old["until"]);
 }
 
 /// An API that takes a sign-in and does not answer: tried once in a command, for a few seconds.
@@ -1520,7 +1766,9 @@ async fn a_session_that_cannot_be_written_is_used_by_its_command() {
             };
             let (o, ()) = tokio::join!(s.run(&READ_THEN_CHANGE), fills);
             assert_eq!(o.code, 0, "{}", o.stderr);
-            assert_eq!(s.kept()["token"], old["token"]);
+            for field in ["token", "until"] {
+                assert_eq!(s.kept()[field], old[field]);
+            }
             assert_eq!(s.state().forms.len(), 1);
             // While the old one lasts, a busy API is not waited for: nothing is left to write.
             let written = !provider && left > 0;
@@ -1528,12 +1776,10 @@ async fn a_session_that_cannot_be_written_is_used_by_its_command() {
             assert_eq!(told, usize::from(!written), "{}", o.stderr);
             assert_eq!(o.stderr.contains("sign in again"), provider, "{}", o.stderr);
             let sent = s.sent();
-            let used = if written { 0 } else { 1 };
+            // Renewed for this command alone: both its requests go with that.
+            assert_eq!(s.state().made, usize::from(!written));
             let last = &sent[sent.len() - 2..];
-            assert!(
-                last.iter()
-                    .all(|(_, token, _)| *token == session_token(used))
-            );
+            assert!(last.iter().all(|(_, token, _)| *token == session_token(0)));
             // The session that the file still holds is not ended.
             assert!(sent.iter().all(|(asked, ..)| asked != END));
 
@@ -1546,4 +1792,29 @@ async fn a_session_that_cannot_be_written_is_used_by_its_command() {
             assert_eq!(o.code, i32::from(provider), "{}", o.stderr);
         }
     }
+
+    // A visit, of which another is made: the one that the file still holds is not ended, and lets the
+    // next command in.
+    let s = Signed::new(3600).await;
+    assert_eq!(s.run(&["visit", "partner"]).await.code, 0);
+    let mut kept = s.visit_kept();
+    kept["until"] = json!(ahead(50).format(&Rfc3339).unwrap());
+    write_private(&s.path("partner.json"), kept.to_string().as_bytes());
+    std::fs::create_dir(s.path("partner.new")).unwrap();
+    s.sent();
+    for (n, busy) in [(2, false), (1, true)] {
+        if busy {
+            s.state().not_yet = [(503, None)].into();
+        }
+        let o = s.run(&["--session", "partner", "api", "GET", THERE]).await;
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert_eq!(o.stderr.contains("is not kept"), !busy, "{}", o.stderr);
+        let sent: Vec<_> = s.sent().into_iter().map(|(a, t, _)| (a, t)).collect();
+        let want = [
+            (VISIT.to_owned(), session_token(0)),
+            (format!("GET {THERE}"), visit_token(n)),
+        ];
+        assert_eq!(sent, want);
+    }
+    assert_eq!(s.visit_kept(), kept);
 }

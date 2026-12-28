@@ -47,7 +47,7 @@ page, and the client says who you are signed in as, and what your provider calls
 | `--session NAME` | the session's name | the organization's name |
 | `--file FILE` | the login file, in place of the organization, the issuer and the client id. One of these, or the API's address (`--api`, `TORNGAT_API`), given as well must be the same | |
 | `--scope NAME` | something more to ask the provider for, besides what the login file asks for; again for more. Many providers let the client renew the session only with `offline_access` | none |
-| `--no-refresh` | keep nothing to renew the session with: sign in again when it ends | |
+| `--no-refresh` | keep nothing to renew the session with: sign in again when your provider's token ends | |
 | `--no-browser` | only show the address: open it yourself, on this machine | |
 | `--redirect-host localhost` | the browser comes back to `http://localhost`, not `http://127.0.0.1`: what is registered at the provider decides | the login file's, else `127.0.0.1` |
 | `--redirect-port PORT` | the port it comes back to, when the provider wants an exact one; again for more, and the first free one is used | the login file's, else any free one |
@@ -117,17 +117,22 @@ always sign in**. Go there, sign in, and you come back signed in.
 
 ## How long it lasts
 
-When you sign in, the platform gives the client a session of its own. It lasts as long as your identity provider's sign-in
-token would, or less: from a few minutes to some hours, as your administrators set it. The client renews it by itself a minute
-before its end, if your provider gave it what it needs for that. When it cannot, the command says why and asks you to
-sign in again.
+When you sign in, the platform gives the client a session of its own. **It ends 8 hours after the sign-in**, or after what
+your organization chose (15 minutes to 24 hours): then sign in again. `torngat login` says until when.
+
+Up to then your identity provider must go on vouching for you. Its sign-in token lasts from a few minutes to some hours, and the client
+renews the session by itself a minute before that ends, if your provider gave it what it needs for that. It stays the same session. When
+the client cannot renew it, the command says why and asks you to sign in again. `torngat whoami` shows both: `until`, the time of the next
+renewal, and in a note the end.
+
+**A script that must run longer uses a [service account](service-accounts.md)**, not a session of yours.
 
 In a browser, a session lasts 1 hour from the sign-in, or as long as your organization chose (15 minutes to 24 hours), and is not
 renewed: sign in again. It ends sooner when you sign out, and when your administrator changes or stops the identity provider.
 
 You can have 8 sessions in an organization, of the command line and in browsers together. One more:
 
-- with `torngat login` ends the oldest of them, whichever it is;
+- with `torngat login` ends one that waits for its renewal, if there is one, or else the oldest of them, whichever it is;
 - in a browser ends the oldest in a browser. If all 8 are of the command line, none ends and the sign-in is refused: sign out of
   one with `torngat logout`.
 
@@ -135,12 +140,12 @@ With the command-line client:
 
 - If a command is stopped, or the connection to your provider is cut, at the very moment the session is renewed, the client does not
   try again: some providers would end your whole sign-in. The session works to its end; then sign in again.
-- While the platform is too busy to make the next session, the client uses the one it has, or tries for up to 30 seconds when that has
-  ended. It then says `try again later`: you do not have to sign in again.
+- While the platform is too busy to renew the session, the client uses it as it is, or tries for up to 30 seconds when your provider's
+  token has ended. It then says `try again later`: you do not have to sign in again.
 - When your organization has as many sessions as it can, the client shows what the platform says and does not try again: sign out where you do
   not need a session, or ask your administrator.
 - When the session's file cannot be written (a full disk), the command goes on with a note. The note says so if you will have to sign in again.
-- After an update of the client that says that the session's file `has format 1`, sign in again.
+- After an update of the client that says that the session's file `has format 1` or `has format 2`, sign in again.
 
 ## The emergency account
 
@@ -175,7 +180,7 @@ sign in the usual way, call the operator.
 
 ## The session's file
 
-**Whoever can read the file is you, until the sign-in ends.** It is `~/.config/torngat/sessions/NAME.json`. Do not copy
+**Whoever can read the file is you, until the session ends** (8 hours after the sign-in, or as your organization chose). It is `~/.config/torngat/sessions/NAME.json`. Do not copy
 it, send it or put it in a backup that others can read.
 
 - The client makes it readable by you alone, and refuses a file or a folder that others can open. If it does, somebody
@@ -186,5 +191,5 @@ it, send it or put it in a backup that others can read.
   may then still work.
 - A new sign-in in place of a session ends the old one too.
 - `torngat logout` does not tell your identity provider. **If somebody may have a copy of the file, end the sign-in at the provider too**:
-  a copy can be used to renew the session until then.
+  the copy holds what asks your provider for new tokens. It makes no session here: a sign-in needs you in the browser.
 - The empty file `NAME.lock` beside it stays: it keeps two commands from renewing the session at the same time.

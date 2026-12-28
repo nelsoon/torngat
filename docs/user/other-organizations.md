@@ -93,7 +93,8 @@ torngat --session acme logout                # leaves acme, and not your own org
 ```
 
 - You do not sign in again: the session there is made of the one you have at your own organization, and **ends with it**. When
-  you sign out at your own, you are out everywhere. While you can renew your own session, the client renews the other too.
+  you sign out at your own, you are out everywhere. A visit lasts until your own session is to be renewed; the client then makes
+  another one by itself, until your own ends.
 - Give it another name with `--as NAME`.
 - You are out at once when your organization changes or stops the identity provider you signed in with, and when either
   organization changes **anything** of what it says of the other: a half taken back, but also the other direction added. That ends

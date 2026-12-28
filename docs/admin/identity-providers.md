@@ -8,9 +8,9 @@ Once one is recorded and a person has a [role](cli.md#roles-and-access), they si
 [`torngat login`](../user/sign-in.md). Sign-ins are taken on the customers' address for the network (port 8443), not on the
 controller's own `127.0.0.1:8080`, which stays for administrators' keys.
 
-**Somebody whom you remove at the provider keeps the session they have until it ends**, 1 hour after they signed in unless
-you chose another `--max-token-age`, 24 hours at most. In a browser it lasts [as long as the organization
-says](organizations.md#how-long-a-session-in-a-browser-lasts), 1 hour unless it was changed. To stop them at once, do one of these:
+**Somebody whom you remove at the provider keeps the session they have for a while.** With `torngat login` that is until their last
+token of the provider ends, at most 1 hour after it was issued unless you chose another `--max-token-age` (24 hours at most). In a browser it lasts [as long as the organization
+says](organizations.md#how-long-a-session-lasts), 1 hour unless it was changed. To stop them at once, do one of these:
 
 - Make a [deny rule](../user/access.md#deny-rules-what-nobody-may-do-whatever-their-roles) about that person that denies
   everything. The session stays, and is refused what the rule denies.
@@ -87,8 +87,11 @@ application. The browser comes back to a port of the person's own machine. In th
   first, or the second with `--redirect-host localhost`, and any free port. Where the provider compares the port, register
   a few, as `http://127.0.0.1:8250`, and tell people to give them with `--redirect-port`.
 - To let sessions be renewed, allow refresh tokens. Many providers give one only for the scope `offline_access`.
-- A session at the platform ends when the provider's ID token would, and the client renews it by itself: ID tokens of 30 minutes to a few
-  hours are a good choice. Each renewal asks the provider for a new one.
+- A session of `torngat login` lasts 8 hours from the sign-in, or [what the organization chose](organizations.md#how-long-a-session-lasts).
+  In that time the client renews it by itself each time the provider's ID token ends, and each renewal asks the provider for a new
+  one. **So the ID token's lifetime is how long somebody whom you remove at the provider stays signed in**: 5 minutes to an hour is a good choice.
+  Without refresh tokens the session ends with the first ID token.
+- The provider needs nothing else for this. The `nonce` that `torngat login` sends is longer than most, 53 characters.
 
 | | At the provider |
 |---|---|

@@ -696,6 +696,9 @@ of its reads, lists, creates and changes:
 - **A program of your own that calls `POST /v1/orgs/{org}/sessions` needs a change**: it asks the provider with a `nonce`
   made of a secret, and sends that `secret` with the token. A provider's token alone, or one that a refresh gave, makes no session.
   A session is renewed at the same address with `"grant": "renewal"`.
+- **Update `torngat` with the controllers, and sign in again once**: the client of before cannot sign in to these, and the session's file has a new
+  format (3). `torngat login` and `torngat whoami` say until when the session is renewed.
+- `torngat org update --cli-session SECONDS|unset` sets the length, as `--web-session` does for the web interface.
 
 ## Sessions for a web interface
 
@@ -716,7 +719,7 @@ of its reads, lists, creates and changes:
   ([the secret of a web client](identity-providers.md#the-secret-of-a-web-client)). The sign-in in a browser does not use it yet. Update all controllers
   before you set one.
 - An organization has a new setting, how long such a session lasts: `torngat org update ORG --web-session SECONDS`
-  ([organizations](organizations.md#how-long-a-session-in-a-browser-lasts)). Update all controllers before you set it: an older
+  ([organizations](organizations.md#how-long-a-session-lasts)). Update all controllers before you set it: an older
   one can remove it at the next change of the organization.
 
 ## The command-line client can keep a person's sign-in

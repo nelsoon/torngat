@@ -71,12 +71,13 @@ impl Login {
     fn end(mut self) -> Out {
         // Without the person's yes, it ended before the address.
         let addressed = self.url().starts_with("https://");
-        let random = ["state", "nonce", "code_challenge"].iter();
-        let random = random.filter(|_| addressed).map(|name| self.asked(name));
-        let random: Vec<String> = random.collect();
+        let random = [("state", 43), ("nonce", 53), ("code_challenge", 43)].iter();
+        let random = random.filter(|_| addressed);
+        let random = random.map(|(name, len)| (self.asked(name), *len));
+        let random: Vec<(String, usize)> = random.collect();
         let (mut stdout, mut stderr) = (String::new(), self.said);
-        for value in random {
-            assert_eq!(value.len(), 43, "{value}");
+        for (value, len) in random {
+            assert_eq!(value.len(), len, "{value}");
             stderr = stderr.replace(&value, "");
         }
         self.stderr.read_to_string(&mut stderr).unwrap();
@@ -332,15 +333,48 @@ async fn a_person_signs_in_in_a_browser() {
     assert_eq!(mode & 0o777, 0o700);
     let kept = s.kept();
     let mut whole = s.session(&session_token(1), ahead(0));
-    whole["issuer"] = json!(s.issuer());
+    whole["whose"]["issuer"] = json!(s.issuer());
     whole["refresh"]["scopes"] = json!(["openid", "offline_access"]);
-    whole["until"] = kept["until"].clone();
+    for time in ["until", "ends"] {
+        whole[time] = kept[time].clone();
+    }
     assert_eq!(kept, whole);
     assert_eq!(s.sent(), [(EXCHANGE.to_owned(), token, false)]);
-    // The session is used as it is.
+    // The session is used as it is. The API's answer has its next end, not the last.
     let o = s.run(&["whoami"]).await;
     assert_eq!(o.code, 0, "{}", o.stderr);
+    let ends = kept["ends"].as_str().unwrap();
+    let said = format!("the session acme is renewed until {ends}\n");
+    assert!(o.stderr.contains(&said), "{}", o.stderr);
     assert_eq!((s.sent().len(), s.state().forms.len()), (1, 0));
+}
+
+/// The API makes a session only with the secret that the sign-in was begun with, which would make more of
+/// a provider's token: it goes there alone, and nothing keeps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_secret_of_a_sign_in_is_not_in_the_file() {
+    let s = Signed::unsigned().await;
+    let mut before = String::new();
+    for _ in 0..2 {
+        let l = s.login(&[]);
+        let nonce = l.asked("nonce");
+        assert!(nonce.starts_with("torngatc1."), "{nonce}");
+        s.signs_in(&l, &json!({}));
+        let address = l.url().to_owned();
+        l.succeed();
+        let o = l.end();
+        assert_eq!(o.code, 0, "{}", o.stderr);
+        assert!(o.stdout.contains(", then renewed until "), "{}", o.stdout);
+        let secret = s.state().secrets.pop().unwrap();
+        assert_eq!(secret.len(), 43);
+        assert_ne!(secret, before);
+        let file = std::fs::read_to_string(s.path("acme.json")).unwrap();
+        let forms = s.state().forms.concat();
+        for text in [&address, &o.stdout, &o.stderr, &file, &forms] {
+            assert!(!text.contains(&secret), "{text}");
+        }
+        before = secret;
+    }
 }
 
 /// Both names that providers register, and everything that is not the answer: refused, and waited
@@ -455,8 +489,8 @@ async fn a_session_is_not_replaced_by_another_person_s() {
     let mut session = Value::Null;
     for (subject, issuer) in [("bob", s.issuer()), ("ada", "https://idp.test".to_owned())] {
         session = s.session(&session_token(0), ahead(3600));
-        session["issuer"] = json!(issuer);
-        session["subject"] = json!(subject);
+        session["whose"]["issuer"] = json!(issuer);
+        session["whose"]["subject"] = json!(subject);
         s.keep(&session);
         let l = s.login(&[]);
         s.signs_in(&l, &json!({}));
@@ -484,7 +518,7 @@ async fn a_session_is_not_replaced_by_another_person_s() {
 async fn a_new_sign_in_ends_the_session_it_replaces() {
     let s = Signed::unsigned().await;
     let mut session = s.session(&session_token(0), ahead(3600));
-    session["issuer"] = json!(s.issuer());
+    session["whose"]["issuer"] = json!(s.issuer());
     for (n, mode, fails) in [(1, 0o600, false), (2, 0o644, false), (3, 0o600, true)] {
         s.keep(&session);
         std::fs::set_permissions(s.path("acme.json"), Permissions::from_mode(mode)).unwrap();
@@ -727,7 +761,7 @@ async fn login_stops_at_a_document_or_a_session_that_is_not_ours() {
 async fn a_sign_in_waits_for_a_renewal_and_replaces_it() {
     let s = Signed::unsigned().await;
     let mut session = s.session(&session_token(0), ahead(-5));
-    session["issuer"] = json!(s.issuer());
+    session["whose"]["issuer"] = json!(s.issuer());
     s.keep(&session);
     let renewed = s.token("2", &s.issuer());
     s.state().takes.insert(renewed.clone(), ahead(3600));
@@ -997,7 +1031,7 @@ async fn a_login_file_cannot_replace_the_ca() {
     s.keeps_nothing();
 
     let mut session = s.session(&session_token(0), ahead(3600));
-    session["issuer"] = json!(s.issuer());
+    session["whose"]["issuer"] = json!(s.issuer());
     session["ca"] = json!(kept_ca(&other));
     s.keep(&session);
     let o = checked_output(output(s.file_command(&file, &all)).await);
@@ -1029,7 +1063,7 @@ async fn a_session_that_a_login_file_cannot_replace_ends_it_before_anything() {
     file["ca_fingerprint"] = json!(fingerprint(&other));
     let (mut issuer, mut organization) = (file.clone(), file);
     issuer["issuer"] = json!(address(&idp));
-    organization["issuer"] = session["issuer"].clone();
+    organization["issuer"] = session["whose"]["issuer"].clone();
     organization["organization"] = json!("other");
     for (file, why) in [
         (issuer, "of another identity provider"),
@@ -1059,8 +1093,8 @@ async fn a_new_ca_takes_one_confirmed_sign_in() {
     let old = torngat_pki::Ca::generate().unwrap();
     for (subject, code) in [("bob", 1), ("ada", 0)] {
         let mut session = s.session(&session_token(0), ahead(3600));
-        session["subject"] = json!(subject);
-        session["issuer"] = json!(s.issuer());
+        session["whose"]["subject"] = json!(subject);
+        session["whose"]["issuer"] = json!(s.issuer());
         session["ca"] = json!(kept_ca(&old));
         session["apis"] = json!(["https://192.0.2.1:8443"]);
         s.keep(&session);

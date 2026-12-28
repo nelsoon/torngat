@@ -43,6 +43,8 @@ use tokio::net::TcpStream;
 use tokio::time::Instant;
 use tokio_rustls::client::TlsStream;
 
+use torngat_api::session::SESSION_ENDED;
+
 use crate::output::FileArg;
 use crate::session::{Place, Secret};
 
@@ -65,7 +67,8 @@ pub struct ApiError {
     pub status: u16,
     pub text: String,
     /// Not a matter of waiting: a `429` that names a reason and no time to come back (a bound that is
-    /// full), or a session that gives no token until the person does something.
+    /// full), a `401` that says that the session is over, or a session that gives no token until the
+    /// person does something.
     pub settled: bool,
 }
 
@@ -700,14 +703,15 @@ impl Client {
         let Some(session) = &self.session else {
             return self.rounds(&method, path, body, within, None).await;
         };
-        let token = session.token(self, path, None).await?;
-        let answer = self.rounds(&method, path, body, within, Some(&token)).await;
+        let shown = session.token(self, path, None).await?;
+        let sent = Some(&shown.token);
+        let answer = self.rounds(&method, path, body, within, sent).await;
         let refused = match answer {
             Err(e) if e.status == 401 => e,
             answer => return answer,
         };
-        let token = session.token(self, path, Some(&token)).await;
-        let token = token.map_err(|why| ApiError {
+        let shown = session.token(self, path, Some(&shown)).await;
+        let shown = shown.map_err(|why| ApiError {
             // A `401` never passes; a renewal that failed may.
             status: if why.may_pass() {
                 why.status
@@ -717,7 +721,8 @@ impl Client {
             text: format!("{refused}; {why}"),
             settled: why.settled,
         })?;
-        self.rounds(&method, path, body, within, Some(&token)).await
+        let sent = Some(&shown.token);
+        self.rounds(&method, path, body, within, sent).await
     }
 
     /// [`Client::rounds_at`] the addresses of the side that has `path`.
@@ -907,10 +912,10 @@ impl Client {
             }
             if answer.status != 307 {
                 let (status, after) = (answer.status, answer.retry_after());
-                let (text, named, nothing_done) = match answer.bytes().await {
+                let (text, settles, nothing_done) = match answer.bytes().await {
                     Ok(body) => (
                         error_text(status, &body),
-                        names_reason(&body),
+                        settles(status, &body),
                         says_nothing_done(&body),
                     ),
                     // A controller that does not lead may close before its refusal is read whole:
@@ -921,7 +926,7 @@ impl Client {
                 let mut e = ApiError {
                     status,
                     text,
-                    settled: status == 429 && after.is_none() && named,
+                    settled: settles && after.is_none(),
                 };
                 return Err(match (status, after) {
                     (503 | 429, Some(after)) => Failed::ComeBack(e, after),
@@ -1276,11 +1281,17 @@ fn what_would_do(message: &str, detail: &Value) -> String {
     would_do
 }
 
-/// Whether an API error body names a reason (AIP-193, `ErrorInfo`).
-fn names_reason(body: &[u8]) -> bool {
+/// Whether the reason (AIP-193, `ErrorInfo`) in the API's error `body` makes it [`ApiError::settled`]:
+/// any of a `429`, and of a `401` that the session is over.
+fn settles(status: u16, body: &[u8]) -> bool {
     let v: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
     let details = v["error"]["details"].as_array();
-    details.is_some_and(|details| details.iter().any(|d| d["reason"].is_string()))
+    let settles = |reason: &Value| match status {
+        401 => reason == SESSION_ENDED,
+        429 => reason.is_string(),
+        _ => false,
+    };
+    details.is_some_and(|details| details.iter().any(|d| settles(&d["reason"])))
 }
 
 #[cfg(test)]

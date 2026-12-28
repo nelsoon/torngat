@@ -504,7 +504,7 @@ See [storage](storage.md).
 torngat org create acme --display-name "Acme Inc." [--description TEXT] [--request-id UUID]
 torngat org list
 torngat org show acme
-torngat org update acme --display-name "Acme Group" [--description TEXT] [--web-session SECONDS|unset]
+torngat org update acme --display-name "Acme Group" [--description TEXT] [--web-session SECONDS|unset] [--cli-session SECONDS|unset]
 torngat org setup acme --admin user:corp/00u1ab2cd --issuer URL --client-id ID [--confirm acme]
 torngat org recover acme --admin user:corp/00u1ab2cd [--issuer URL --client-id ID] [--confirm corp]
 torngat org emergency acme
@@ -823,7 +823,8 @@ torngat operation wait ID --project acme/web --timeout 30m
   the time is over. A controller that does not answer at that moment can make it last a little longer than `--timeout`.
 - With a session of `torngat login` the wait renews it when needed. An API or an identity provider that is away then, or
   another command that is renewing the session, does not end the wait either, but can make it last up to about 2 minutes longer
-  than `--timeout`: it tries again after a pause that grows to a minute. A session that has ended for good ends the wait: sign
+  than `--timeout`: it tries again after a pause that grows to a minute. A session that has ended for good, as at the end of the
+  [time from the sign-in](organizations.md#how-long-a-session-lasts), ends the wait: sign
   in again, then run the command again. Ctrl-C at the very moment of a renewal can cost the session: then sign in again.
 - `NOT_FOUND` ends it: the project never had an operation with this id, it is another project's, or it was removed: it ended more
   than 30 days ago, or its project was deleted.
