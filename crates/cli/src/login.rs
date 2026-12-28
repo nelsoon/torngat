@@ -26,8 +26,8 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use clap::Args;
 use http::header::{CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, REFERRER_POLICY};
 use http::{HeaderValue, Method, Request, Response, StatusCode};
-use http_body_util::Full;
-use hyper::body::Bytes;
+use http_body_util::{BodyExt as _, Full, Limited};
+use hyper::body::{Bytes, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
@@ -49,12 +49,16 @@ use crate::output::sanitize;
 use crate::provider::read_ca;
 use crate::session::{AtProvider, Place, Refresh, Secret, SignedIn, Told};
 
+mod emergency;
+
 /// How long the person has to sign in.
 const WAIT: Duration = Duration::from_secs(300);
 /// How long one connection to the listener may take.
 const CONNECTION: Duration = Duration::from_secs(10);
 /// Longest request read by the listener.
 const MAX_REQUEST: usize = 16 << 10;
+/// Longest form: some times that of a code.
+const MAX_FORM: usize = 8 << 10;
 /// The most connections open on each address; the next ones wait.
 const MAX_CONNECTIONS: usize = 16;
 /// Longest client secret.
@@ -83,11 +87,21 @@ pub(crate) struct LoginArgs {
     /// The organization to sign in to
     #[arg(long, value_parser = parse_name, required_unless_present = "file")]
     pub organization: Option<Name>,
+    /// Sign in as the organization's emergency account, with one of its passkeys, on the platform's sign-in
+    /// page: for when nobody can sign in at an identity provider, or there is none yet
+    #[arg(long, requires_all = ["organization", "sign_in"], conflicts_with_all = [
+        "file", "issuer", "client_id", "scopes", "no_refresh", "redirect_host", "issuer_ca_file",
+        "client_secret_file",
+    ])]
+    emergency: bool,
+    /// The address of the platform's sign-in page, as your operator told you
+    #[arg(long, value_name = "URL", requires = "emergency")]
+    sign_in: Option<String>,
     /// The identity provider's address, exactly as the organization recorded it
-    #[arg(long, required_unless_present = "file")]
+    #[arg(long, required_unless_present_any = ["file", "emergency"])]
     pub issuer: Option<String>,
     /// The client id made at the provider for signing in to Torngat
-    #[arg(long, required_unless_present = "file")]
+    #[arg(long, required_unless_present_any = ["file", "emergency"])]
     pub client_id: Option<String>,
     /// Another scope to ask for besides `openid` and the login file's; again for more. Many providers let a session be
     /// renewed only with `offline_access`
@@ -120,6 +134,9 @@ pub(crate) struct LoginArgs {
 pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
     if let Some(organization) = &a.organization {
         refuse_the_platform_s(organization)?;
+        if let Some(sign_in) = &a.sign_in {
+            return emergency::login(cli, a, organization, sign_in).await;
+        }
     }
     let (file, cluster_ca, replaced) = match &a.file {
         Some(path) => {
@@ -194,9 +211,7 @@ pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
         issuer.token_endpoint()
     );
     eprint!("{}", sanitize(text.as_bytes()));
-    if !a.no_browser && !open_browser(&url) {
-        eprintln!("No browser could be opened: open the address yourself.");
-    }
+    a.show(&url);
     let expected = Expected {
         authority: listener.authority.clone(),
         state,
@@ -254,6 +269,20 @@ pub(crate) async fn login(cli: &Cli, a: &LoginArgs) -> Result<(), String> {
             "note: the session ends at that time: the provider gave nothing to renew it with. {ask}"
         );
     }
+    note_a_key_file(cli, name)
+}
+
+impl LoginArgs {
+    /// Opens the address `url` for the person, unless they do that themselves.
+    fn show(&self, url: &str) {
+        if !self.no_browser && !open_browser(url) {
+            eprintln!("No browser could be opened: open the address yourself.");
+        }
+    }
+}
+
+/// Says that the new session `name` is not what the next command takes, if it is not.
+fn note_a_key_file(cli: &Cli, name: &Name) -> Result<(), String> {
     if cli.key_file.is_some() || config_file("admin.pem")?.exists() {
         eprintln!("note: there is a key file, which is used first: give --session {name}");
     }
@@ -350,34 +379,12 @@ impl Listener {
     }
 
     /// The code of the one answer that is `expected`, within `wait`. Everything else is refused and
-    /// waited past; connections are served side by side, as a browser opens some that it does not
-    /// use.
+    /// waited past.
     async fn answer(self, expected: Expected, wait: Duration) -> Answer {
-        let (tx, mut rx) = mpsc::channel(1);
-        let expected = Arc::new(expected);
-        let mut listening = JoinSet::new();
-        for socket in self.sockets {
-            let (tx, expected) = (tx.clone(), expected.clone());
-            listening.spawn(async move {
-                let mut connections = JoinSet::new();
-                loop {
-                    // Each ends within `CONNECTION`.
-                    while connections.len() >= MAX_CONNECTIONS {
-                        connections.join_next().await;
-                    }
-                    match socket.accept().await {
-                        Ok((tcp, _)) => {
-                            connections.spawn(serve(tcp, expected.clone(), tx.clone()));
-                        }
-                        Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
-                    }
-                    while connections.try_join_next().is_some() {}
-                }
-            });
-        }
-        let answer = tokio::time::timeout(wait, rx.recv()).await;
+        let mut listening = self.listen(Expects::Provider(expected));
+        let answer = tokio::time::timeout(wait, listening.next()).await;
         // Nothing listens any more once there is an answer.
-        listening.shutdown().await;
+        listening.connections.shutdown().await;
         match answer {
             Ok(Some(answer)) => answer,
             _ => Err(format!(
@@ -387,20 +394,63 @@ impl Listener {
             )),
         }
     }
+
+    /// Takes the answers that are what it `expects`, until that is dropped. Connections are served side by
+    /// side, as a browser opens some that it does not use.
+    fn listen(self, expects: Expects) -> Listening {
+        let (tx, answers) = mpsc::channel(1);
+        let expects = Arc::new(expects);
+        let mut connections = JoinSet::new();
+        for socket in self.sockets {
+            let (tx, expects) = (tx.clone(), expects.clone());
+            connections.spawn(async move {
+                let mut connections = JoinSet::new();
+                loop {
+                    // Each ends within `CONNECTION`.
+                    while connections.len() >= MAX_CONNECTIONS {
+                        connections.join_next().await;
+                    }
+                    match socket.accept().await {
+                        Ok((tcp, _)) => {
+                            connections.spawn(serve(tcp, expects.clone(), tx.clone()));
+                        }
+                        Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+                    }
+                    while connections.try_join_next().is_some() {}
+                }
+            });
+        }
+        Listening {
+            connections,
+            answers,
+        }
+    }
+}
+
+/// A [`Listener`] that serves; its sockets are closed when it is dropped.
+struct Listening {
+    connections: JoinSet<()>,
+    answers: mpsc::Receiver<Answer>,
+}
+
+impl Listening {
+    async fn next(&mut self) -> Option<Answer> {
+        self.answers.recv().await
+    }
 }
 
 /// The code, or why there is none.
 type Answer = Result<Secret, String>;
 
 /// Serves one connection; its answer is passed on once the browser has its page.
-async fn serve(tcp: TcpStream, expected: Arc<Expected>, tx: mpsc::Sender<Answer>) {
+async fn serve(tcp: TcpStream, expects: Arc<Expects>, tx: mpsc::Sender<Answer>) {
     let answer = Mutex::new(None);
-    let service = service_fn(|request| {
-        let (status, found) = expected.read(&request);
+    let service = service_fn(async |request| {
+        let (status, found) = expects.read(request).await;
         if found.is_some() {
             *answer.lock().unwrap_or_else(PoisonError::into_inner) = found;
         }
-        std::future::ready(Ok::<_, Infallible>(page(status)))
+        Ok::<_, Infallible>(page(status))
     });
     let connection = hyper::server::conn::http1::Builder::new()
         .keep_alive(false)
@@ -435,7 +485,49 @@ fn page(status: StatusCode) -> Response<Full<Bytes>> {
     page
 }
 
-/// What the browser must bring back.
+/// What the browser is to bring.
+enum Expects {
+    Provider(Expected),
+    /// The code for this command, in a form that the platform's sign-in page posts to `authority`.
+    /// Nothing says who sent it: whether it holds is the API's to say, with this sign-in's secret.
+    Code {
+        authority: String,
+    },
+}
+
+impl Expects {
+    /// The status to answer `request` with, and what it says if it is an answer to take.
+    async fn read(&self, request: Request<Incoming>) -> (StatusCode, Option<Answer>) {
+        match self {
+            Self::Provider(expected) => expected.read(&request),
+            Self::Code { authority } => {
+                if request.method() != Method::POST || request.uri().path() != "/" {
+                    return (StatusCode::NOT_FOUND, None);
+                }
+                let refused = (StatusCode::BAD_REQUEST, None);
+                if !is_sent_to(authority, &request) {
+                    return refused;
+                }
+                let body = Limited::new(request.into_body(), MAX_FORM).collect().await;
+                let body = body.map(|b| b.to_bytes()).unwrap_or_default();
+                let form = std::str::from_utf8(&body).unwrap_or_default();
+                match parameter(form, "code") {
+                    Ok(Some(code)) if !code.expose().is_empty() => (StatusCode::OK, Some(Ok(code))),
+                    _ => refused,
+                }
+            }
+        }
+    }
+}
+
+/// Whether `request` names this listener as `authority`, and nothing else: a page of a site whose name
+/// leads here does not.
+fn is_sent_to<B>(authority: &str, request: &Request<B>) -> bool {
+    let mut hosts = request.headers().get_all(HOST).iter();
+    hosts.next().is_some_and(|h| h == authority) && hosts.next().is_none()
+}
+
+/// What an identity provider's page must bring back.
 struct Expected {
     authority: String,
     state: Secret,
@@ -453,9 +545,7 @@ impl Expected {
             return (StatusCode::NOT_FOUND, None);
         }
         let refused = (StatusCode::BAD_REQUEST, None);
-        let mut hosts = request.headers().get_all(HOST).iter();
-        let ours = hosts.next().is_some_and(|h| h == self.authority.as_str());
-        if !ours || hosts.next().is_some() {
+        if !is_sent_to(&self.authority, request) {
             return refused;
         }
         let query = request.uri().query().unwrap_or_default();

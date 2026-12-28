@@ -4,12 +4,13 @@
 //! sign-in would find it without a list. So the first step gives a passkey that counts for nothing,
 //! sealed into a second challenge, and one sign-in with it makes it count ([`Passkeys::confirm`]).
 
+use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::passkey::Library;
 use crate::seal::{Bound, Purpose, Seal};
-use crate::{EnrolmentAnswer, Passkey, Refused, SignInAnswer};
+use crate::{Account, CodeRecord, EnrolmentAnswer, Passkey, Refused, SignInAnswer, base64url};
 
 /// What a browser is asked for.
 pub struct Asked {
@@ -32,7 +33,38 @@ pub struct Enrolling {
     pub changes: Option<u64>,
 }
 
-shows_nothing!(Asked, Enrolling, Passkeys);
+/// What a program's code stands for, once it held ([`Passkeys::redeemed`]): the account as it was right
+/// after its passkey was shown.
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForProgram {
+    account: Uuid,
+    code: String,
+    changes: u64,
+    /// The next use of the account is that of this code, or the code is over: so it does once.
+    uses: u64,
+    #[serde(with = "base64url")]
+    pub(crate) credential_id: Vec<u8>,
+}
+
+impl ForProgram {
+    /// By the passkey `credential_id` of `account`, if that is open.
+    pub(crate) fn of(
+        account: &Account,
+        code: Option<&CodeRecord>,
+        credential_id: &[u8],
+    ) -> Result<Self, Refused> {
+        Ok(Self {
+            account: account.uid(),
+            code: account.opened_by(code)?.to_owned(),
+            changes: account.changes(),
+            uses: account.uses(),
+            credential_id: credential_id.to_owned(),
+        })
+    }
+}
+
+shows_nothing!(Asked, Enrolling, ForProgram, Passkeys);
 
 impl Enrolling {
     fn bound(&self, purpose: Purpose) -> Bound {
@@ -42,6 +74,7 @@ impl Enrolling {
             account: Some(self.account),
             code: self.code.clone(),
             changes: self.changes,
+            program: None,
         }
     }
 }
@@ -54,6 +87,7 @@ fn of_any(purpose: Purpose, organization: Uuid) -> Bound {
         account: None,
         code: None,
         changes: None,
+        program: None,
     }
 }
 
@@ -147,18 +181,31 @@ impl Passkeys {
         self.asked(of_any(Purpose::Prove, organization), now)
     }
 
+    /// The same for a program on the person's computer, which keeps a secret: `program` is the hash of that
+    /// (SHA-256, as the S256 of RFC 7636). The answer signs that program in and no browser.
+    pub fn begin_program(
+        &self,
+        organization: Uuid,
+        program: [u8; 32],
+        now: OffsetDateTime,
+    ) -> Result<Asked, Refused> {
+        let mut bound = of_any(Purpose::Program, organization);
+        bound.program = Some(torngat_pki::hex(&program));
+        self.asked(bound, now)
+    }
+
     fn asked(&self, bound: Bound, now: OffsetDateTime) -> Result<Asked, Refused> {
         let (options, state) = self.library.begin_sign_in()?;
         let sealed = self.seal.close(bound, state, None, now)?;
         Ok(Asked { options, sealed })
     }
 
-    /// Whether `sealed` is a challenge for a sign-in or a proof at the organization `org` that is not
+    /// Whether `sealed` is a challenge for a passkey of an account of the organization `org` that is not
     /// over: what can be said of an answer before anything is read for it.
     pub fn is_asked(&self, org: Uuid, sealed: &str, now: OffsetDateTime) -> Result<(), Refused> {
         let bound = self.seal.bound(sealed, now)?;
-        let asked = [Purpose::SignIn, Purpose::Prove].map(|purpose| of_any(purpose, org));
-        let held = asked.contains(&bound);
+        let any = [Purpose::SignIn, Purpose::Prove, Purpose::Program];
+        let held = any.contains(&bound.purpose) && bound.organization == org;
         held.then_some(()).ok_or(Refused::Challenge)
     }
 
@@ -194,6 +241,62 @@ impl Passkeys {
     ) -> Result<Passkey, Refused> {
         let bound = of_any(Purpose::Prove, organization);
         self.signed_in(&bound, sealed, answer, account, Some(has), now)
+    }
+
+    /// The same for a program. It is not signed in yet: [`Passkeys::code_for`].
+    pub fn finish_program(
+        &self,
+        organization: Uuid,
+        sealed: &str,
+        answer: &SignInAnswer,
+        account: Uuid,
+        has: &[Passkey],
+        now: OffsetDateTime,
+    ) -> Result<Passkey, Refused> {
+        let mut bound = of_any(Purpose::Program, organization);
+        bound.program = self.seal.bound(sealed, now)?.program;
+        self.signed_in(&bound, sealed, answer, account, Some(has), now)
+    }
+
+    /// The code for the program that the challenge `sealed` was for, once its answer held, by the passkey
+    /// `credential_id`, and `account` is written as it is now. It passes through a page and a browser: it is
+    /// worth nothing without the program's secret, and lasts [`crate::LIFETIME`].
+    pub fn code_for(
+        &self,
+        sealed: &str,
+        account: &Account,
+        code: Option<&CodeRecord>,
+        credential_id: &[u8],
+        now: OffsetDateTime,
+    ) -> Result<String, Refused> {
+        let asked = self.seal.bound(sealed, now)?;
+        let bound = Bound {
+            purpose: Purpose::Code,
+            ..asked
+        };
+        let of = ForProgram::of(account, code, credential_id)?;
+        let of = serde_json::to_value(of).map_err(|_| Refused::Unusable)?;
+        self.seal.close(bound, of, None, now)
+    }
+
+    /// Whether `code` was given for `organization` and for the program that has `secret`, and is not over.
+    /// Whether it was used is for [`Account::redeemed`] to say: nothing here remembers it.
+    pub fn redeemed(
+        &self,
+        organization: Uuid,
+        code: &str,
+        secret: &str,
+        now: OffsetDateTime,
+    ) -> Result<ForProgram, Refused> {
+        let mut bound = of_any(Purpose::Code, organization);
+        bound.program = self.seal.bound(code, now)?.program;
+        let (_, of, _) = self.seal.open(code, &bound, now)?;
+        let sent = torngat_pki::hex_sha256(secret.as_bytes());
+        let its = bound.program.unwrap_or_default();
+        if !torngat_pki::digest_eq(&its, &sent) {
+            return Err(Refused::Code);
+        }
+        serde_json::from_value(of).map_err(|_| Refused::Unusable)
     }
 
     /// `has`: the passkeys that count, or `None` for the one that is inside the challenge.

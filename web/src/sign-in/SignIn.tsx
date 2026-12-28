@@ -6,21 +6,34 @@ import type { Provider } from '../shared/journey'
 import { useTask } from '../shared/useTask'
 import { strings } from '../strings'
 import { Company, providersOf } from './Company'
-import { signIn } from './emergency'
+import { signIn, signInProgram } from './emergency'
 import { NewPasskey } from './NewPasskey'
+import { handOver, programIn, type Program } from './program'
 
 const text = strings.signIn
 
 type At = 'start' | 'company' | 'emergency' | 'code' | 'another'
 
-/** What the address fills in: nothing else of it is read. */
+/** What the address fills in: an organization, or a program that waits. Nothing else of it is read. */
 const named = () => window.location.hash.slice(1)
+
+/** The page of an address that names a program has nothing but that. */
+export function SignIn() {
+  const [program] = useState(() => programIn(named()))
+  useEffect(() => {
+    // Another address that names a program, or no longer: begun anew, so that what is shown is what is done.
+    const read = () => (program || programIn(named())) && window.location.reload()
+    window.addEventListener('hashchange', read)
+    return () => window.removeEventListener('hashchange', read)
+  }, [program])
+  return program ? <LetIn program={program} /> : <WaysIn />
+}
 
 /**
  * The ways in, one step at a time. No device is asked for before a press on a button, so no address
  * and no other page can begin a sign-in.
  */
-export function SignIn() {
+function WaysIn() {
   const [at, setAt] = useState<At>('start')
   const [org, setOrg] = useState(named)
   const [providers, setProviders] = useState<Provider[]>([])
@@ -134,5 +147,27 @@ function Emergency({
         {strings.back}
       </Press>
     </>
+  )
+}
+
+/** Says what is let in before a device is asked: the device's own window names this site alone. */
+function LetIn({ program }: { program: Program }) {
+  const { run, busy, wait, device, problem } = useTask()
+  const { org } = program
+  const start = () =>
+    run(async (waits) => {
+      handOver(program, await signInProgram(program, waits))
+    })
+  return (
+    <Shell>
+      <Title first>{text.program(org)}</Title>
+      <Words>{text.programText(org)}</Words>
+      <Words>{text.programClose}</Words>
+      {problem && <Trouble>{strings.problems[problem](org)}</Trouble>}
+      <Press busy={busy} onPress={start}>
+        {text.programLetIn}
+      </Press>
+      <Going busy={busy} wait={wait} doing={device ? text.waiting : strings.asking} />
+    </Shell>
   )
 }

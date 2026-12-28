@@ -241,6 +241,14 @@ pub(super) const SHARED: [(&str, &str); 83] = [
         "iam.emergency.signIn",
     ),
     (
+        "POST /v1/orgs/{org}/emergency:signInProgram",
+        "iam.emergency.signInProgram",
+    ),
+    (
+        "POST /v1/orgs/{org}/emergency:redeem",
+        "iam.emergency.redeem",
+    ),
+    (
         "POST /v1/orgs/{org}/emergency:beginEnrolment",
         "iam.emergency.beginEnrolment",
     ),

@@ -32,6 +32,10 @@ pub(crate) enum Purpose {
     SignIn,
     /// A passkey that the account has is to be shown, for another to be enrolled.
     Prove,
+    /// A passkey is to sign a program in ([`Bound::program`]).
+    Program,
+    /// No challenge: the code that this program is given for it.
+    Code,
 }
 
 /// What a challenge is for. The answer must be for the same.
@@ -43,6 +47,8 @@ pub(crate) struct Bound {
     pub account: Option<Uuid>,
     pub code: Option<String>,
     pub changes: Option<u64>,
+    /// The hash of the secret that the program keeps, in hex.
+    pub program: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]

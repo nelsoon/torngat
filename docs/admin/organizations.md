@@ -128,10 +128,9 @@ An organization can have one account that needs no identity provider: it signs i
 of a phone or a computer), is administrator of the organization, and no deny rule and no provider that is down keeps it out.
 You make a code, and somebody of the organization uses it, once, to make their passkey the account's.
 
-**What it can do today is sign in**, on the pages of the [web interface](install.md#browsers), and get more passkeys. It cannot change
-anything yet: those pages have no action, and the command-line client cannot sign it in. So it does not yet open a door to somebody who is
-locked out: until it does, [you help them](#when-nobody-administers-it-any-more). Make it all the same with each new organization, as it can be
-made for an empty one alone.
+It gets its passkeys on the pages of the [web interface](install.md#browsers), and does its work with the command-line client
+([`torngat login --emergency`](../user/sign-in.md#the-emergency-account)), for an hour at a time. Make it with each new organization, before anything
+else, as it can be made for an empty one alone.
 
 **Before the first code, be sure of the name in [`SIGN_IN`](install.md#browsers), and open that address in a browser.** Every passkey is bound to it for ever: under
 another name none signs in, and each organization needs a recovery.
@@ -153,6 +152,26 @@ torngat org emergency acme
 - The code is made with the role `platform.admin` or an administrator's key. The account is not shown to `platform.admin`: only
   to an administrator's key, and to those of the organization.
 
+**A new customer** does the rest without you, from the code to the first `admin`:
+
+1. They use the code: a passkey, a sign-in to see that it works, a second passkey that they keep elsewhere.
+2. They install the client, take the cluster's CA certificate (`torngat trust`, with the fingerprint that you tell them by another way), and sign in:
+
+   ```sh
+   torngat login --emergency --organization acme --sign-in https://signin.example.com
+   ```
+
+3. They record their [identity provider](identity-providers.md#record-it) and give one of their people `admin`:
+
+   ```sh
+   torngat provider create acme/corp --issuer https://login.example.com/realms/acme --client-id torngat-acme
+   torngat access grant admin user:corp/00u1ab2cd --org acme
+   torngat logout
+   ```
+
+   `00u1ab2cd` stands for the person's id at the provider ([where it is](../user/access.md#give-list-and-take-back-a-role)).
+4. That person signs in with the provider, and the passkeys go back where they are kept.
+
 **A customer without an identity provider** begins like this:
 
 1. You make the organization and the code (above). They make their passkey, sign in with it once, and add a second one that they keep
@@ -170,8 +189,8 @@ torngat org emergency acme
    ```
 
    Do not give it `admin` on the organization: whoever gets the key would then have everything.
-3. Everything that needs `admin` goes through you: more projects, roles, more service accounts. When they get an identity provider,
-   record it, and give one of its people `admin`: from then on they do it themselves.
+3. What needs `admin`, more projects, roles, more service accounts, they do with the emergency account, or you do. When they get an identity
+   provider, they go on as a new customer does (above).
 
 **Up to four passkeys.** Whoever has one of them adds another on the sign-in's page, where they use the one they have first; it
 needs nothing of you, and is refused while the organization is frozen. An `admin` of the organization takes one away, or you do,

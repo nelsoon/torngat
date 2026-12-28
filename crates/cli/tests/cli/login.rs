@@ -9,6 +9,9 @@ use sha2::Digest as _;
 
 use super::*;
 
+#[path = "emergency.rs"]
+mod emergency;
+
 const CODE: &str = "code-secret+1/=";
 const CLIENT_SECRET: &str = "client-secret+1/=";
 

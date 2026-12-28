@@ -1,5 +1,6 @@
 //! The two records and how they answer each other.
 
+use aws_lc_rs::digest::{SHA256, digest};
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
@@ -311,6 +312,78 @@ fn a_code_leads_to_a_sign_in() {
     );
     let refused = account.signed_in(device(9).1, now());
     assert_eq!(refused.err(), Some(Refused::NotTheAccounts));
+}
+
+fn hash(secret: &str) -> [u8; 32] {
+    let hash = digest(&SHA256, secret.as_bytes());
+    hash.as_ref().try_into().unwrap()
+}
+
+/// The account, as [`opened`] makes it, right after its device was shown for the program with `secret`; and
+/// that program's code.
+fn shown_for(secret: &str) -> (crate::Passkeys, CodeRecord, Account, String) {
+    let (s, mut d) = (site(), Device::es256());
+    let (record, account) = opened(&s, &mut d, ORG, now());
+    let asked = s.begin_program(ORG, hash(secret), now()).unwrap();
+    let has = account.passkeys(Some(&record)).unwrap();
+    let answer = d.signed(&asked);
+    let shown = s.finish_program(ORG, &asked.sealed, &answer, account.uid(), &has, now());
+    let (account, used) = account.proved(shown.unwrap(), now()).unwrap();
+    assert_eq!((used.what(), used.number()), (What::Proved, 0));
+    let code = s.code_for(&asked.sealed, &account, Some(&record), &d.id, now());
+    (s, record, account, code.unwrap())
+}
+
+/// The code of a program holds with its secret alone, at its organization, until its end.
+#[test]
+fn a_program_s_code_holds_with_its_secret_alone() {
+    let (s, _, _, code) = shown_for("ours");
+    let held = |org, code: &str, secret: &str, seconds| {
+        s.redeemed(org, code, secret, after(seconds)).err()
+    };
+    let end = LIFETIME.whole_seconds();
+    assert_eq!(held(ORG, &code, "ours", end - 1), None);
+    assert_eq!(held(ORG, &code, "ours", end), Some(Refused::AskAgain));
+    assert_eq!(held(ORG, &code, "theirs", 0), Some(Refused::Code));
+    assert_eq!(held(ORG, &code, "", 0), Some(Refused::Code));
+    let other = held(Uuid::nil(), &code, "ours", 0);
+    assert_eq!(other, Some(Refused::Challenge));
+    let elsewhere = site().redeemed(ORG, &code, "ours", now()).err();
+    assert_eq!(elsewhere, Some(Refused::AskAgain), "another program");
+    // What a passkey is asked with is no code, for this program neither.
+    let asked = s.begin_program(ORG, hash("ours"), now()).unwrap();
+    let sign_in = s.begin_sign_in(ORG, now()).unwrap();
+    for sealed in [asked.sealed, sign_in.sealed] {
+        assert_eq!(held(ORG, &sealed, "ours", 0), Some(Refused::Challenge));
+    }
+}
+
+/// By the account's record alone: nothing else remembers that a code was used. Whatever is done with the
+/// account ends it, and what the code's record says of a recovery.
+#[test]
+fn a_program_s_code_does_once_and_not_after_a_change() {
+    let (s, record, account, code) = shown_for("ours");
+    let its = || s.redeemed(ORG, &code, "ours", now()).unwrap();
+    let code = Some(&record);
+    let (once, used) = account.redeemed(&its(), code, after(1)).unwrap();
+    assert_eq!((used.what(), used.number()), (What::SignIn, 1));
+    let used = |account: &Account, code| account.redeemed(&its(), code, now()).err();
+    assert_eq!(used(&once, code), Some(Refused::Code), "twice");
+
+    let (_, other) = device(9);
+    let mine = account.passkeys(code).unwrap().remove(0);
+    let more = account.added(other.clone(), "safe", now()).unwrap().0;
+    let gone = more.removed("blue key", now()).unwrap().0;
+    let signed_in = account.signed_in(mine, now()).unwrap().0;
+    for changed in [more, gone, signed_in] {
+        assert_eq!(used(&changed, code), Some(Refused::Code));
+    }
+    let found = Found::Account(account.clone());
+    let newer = CodeRecord::recovery(ORG, code, &found, DAY, now());
+    let newer = newer.unwrap().1;
+    assert_eq!(used(&account, Some(&newer)), Some(Refused::Blocked));
+    assert_eq!(used(&account, None), Some(Refused::Blocked));
+    assert_eq!(used(&account, code), None);
 }
 
 /// F10. The places of each kind are used in turn, those of the changes apart.

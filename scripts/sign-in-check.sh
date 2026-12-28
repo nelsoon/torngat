@@ -108,15 +108,21 @@ until_done "the operators' API does not answer" "$torngat" org list
 until_done "the API is not open to browsers" python3 -I -c "import socket; socket.create_connection(('$at', $browsers), 1)"
 until_done "the pages are not served" python3 -I -c "import socket; socket.create_connection(('$at', $pages), 1)"
 
-export TRUSTED=$trusted CODE_FILE=$tmp/acme-code RESULTS=$tmp/results
+mkdir "$tmp/home"
+export TRUSTED=$trusted CODE_FILE=$tmp/acme-code RESULTS=$tmp/results TORNGAT=$torngat COMMAND_HOME=$tmp/home
 export WHERE="MAP signin.example.com:443 $at:$pages,MAP console.example.com:443 $at:$pages,MAP api.example.com:8446 $at:$browsers,MAP idp.test:443 $providers"
 browse() { (cd web && corepack pnpm exec playwright test --config real/playwright.config.ts "$1"); }
 browse real/sign-in.spec.ts
-# And its administrator (docs/admin/identity-providers.md, "For the web interface"). After the account has its
-# passkey: a first code does nothing in an organization that has a provider.
-"$torngat" provider create acme/corp --issuer https://idp.test --client-id torngat --web-client-id torngat-web \
+# The emergency account goes on in the command that it let in: the provider (docs/admin/identity-providers.md, "For
+# the web interface"), and the first administrator. The operator's key does nothing for that organization any more.
+as_emergency() { HOME=$tmp/home "$torngat" --session acme-emergency "$@"; }
+as_emergency provider create acme/corp --issuer https://idp.test --client-id torngat --web-client-id torngat-web \
   --provider-ca "$tmp/provider/ca.pem" >/dev/null
+as_emergency access grant admin user:corp/ann --org acme >/dev/null
+as_emergency whoami >"$tmp/who" 2>&1
+grep -q '^as the emergency account of acme, until ' "$tmp/who" || { cat "$tmp/who" >&2; echo "sign-in-check: the command does not say who it is" >&2; exit 1; }
 browse real/sso.spec.ts
+as_emergency logout >/dev/null
 # What the operator sees then.
 "$torngat" org emergency acme >"$tmp/account"
 grep -q '"state": "open"' "$tmp/account" || { cat "$tmp/account" >&2; echo "sign-in-check: the account does not open" >&2; exit 1; }

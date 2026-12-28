@@ -26,6 +26,11 @@ const ofAPage = {
 }
 const ofTheSignIn = {
   ...ofAPage,
+  // It hands a code to a program on this computer, and a form to nobody else.
+  'Content-Security-Policy': ofAPage['Content-Security-Policy'].replace(
+    "form-action 'none'",
+    'form-action http://127.0.0.1:*',
+  ),
   'Permissions-Policy': 'publickey-credentials-create=(self), publickey-credentials-get=(self)',
 }
 /** Where an identity provider sends people back to. It asks that provider, wherever it is. */

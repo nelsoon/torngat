@@ -136,7 +136,11 @@ async fn an_address_has_a_share_of_the_lookups_places() {
     assert_eq!(held.len(), AT_ONCE_EACH);
     assert!(one.stranger(StrangerAsks::ForProviders).is_none());
     assert!(two.stranger(StrangerAsks::ForProviders).is_some());
-    for other in [StrangerAsks::ToSignIn, StrangerAsks::WithACode] {
+    for other in [
+        StrangerAsks::ToSignIn,
+        StrangerAsks::WithACode,
+        StrangerAsks::WithAProgramsCode,
+    ] {
         assert!(one.stranger(other).is_some(), "{other:?}");
     }
     s.end().await;

@@ -2,6 +2,7 @@
 
 mod enrolment;
 mod passkeys;
+mod program;
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -298,7 +299,8 @@ async fn an_address_has_a_share_of_the_strangers_places() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_sign_in_s_pages_alone_ask() {
     let m = Emergency::new().await;
-    for uri in [CHALLENGE, SIGN_IN] {
+    let program = "/v1/orgs/acme/emergency:signInProgram";
+    for uri in [CHALLENGE, SIGN_IN, program] {
         for origin in [None, Some(APP), Some("https://blog.example")] {
             let (status, _, v) = m.s.send(from(origin, page(uri, json!(null)))).await;
             assert_eq!(status, 403, "{uri} {origin:?}: {v}");

@@ -27,6 +27,8 @@ fn every_answer_has_these_headers_and_no_other() {
     let files = Files::read(dir.path(), &names()).unwrap();
     // Its page asks an identity provider, wherever that is, and has no passkeys to be asked for.
     let any = POLICY.replace(":8446;", ":8446 https:;");
+    // This one alone sends a form, and that to a program on the person's computer.
+    let first = POLICY.replace("form-action 'none'", "form-action http://127.0.0.1:*");
     let own_page = "publickey-credentials-create=(self), publickey-credentials-get=(self)";
     let html = ("text/html; charset=utf-8", "no-cache");
     let script = (
@@ -35,7 +37,7 @@ fn every_answer_has_these_headers_and_no_other() {
     );
     let refusal = ("text/plain", "no-store");
     for (method, host, path, status, policy, passkeys, (kind, kept)) in [
-        ("GET", SIGN_IN, "/", 200, POLICY, own_page, html),
+        ("GET", SIGN_IN, "/", 200, &first, own_page, html),
         (
             "GET",
             SIGN_IN,

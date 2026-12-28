@@ -112,7 +112,9 @@ use crate::compute::{InstancePhase, InstanceSpec, InstanceStatus};
 use crate::constraints::Constraints;
 use crate::custom_limit::{CustomLimitView, TestCustomLimitResult};
 use crate::deny::DenyRule;
-use crate::emergency::{EmergencyAccount, EmergencyChallenge, EmergencyEnrolment};
+use crate::emergency::{
+    EmergencyAccount, EmergencyChallenge, EmergencyEnrolment, EmergencyProgramCode,
+};
 use crate::freeze::{Freeze, FreezeDeletes, FreezeLevel};
 use crate::iam::{Policy, Role, RoleBinding, ServiceAccount, ServiceAccountKey};
 use crate::identity::{
@@ -183,6 +185,7 @@ shown!(
     WhoAmI,
     CreateSessionResponse,
     EmergencyChallenge,
+    EmergencyProgramCode,
     SignInProviders,
     EmergencyEnrolment,
     EmergencyAccount,

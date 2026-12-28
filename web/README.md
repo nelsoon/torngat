@@ -37,7 +37,7 @@ The dev server is not under the Content-Security-Policy; the browser tests are.
   packages of the machine it runs on, so an entry for another platform's binary stays while the
   lock file has it, and its licence is read only on that platform (CI is Linux x86-64).
 - **Code** (`eslint.config.js`, errors, and no comment turns them off): no raw HTML, nothing in
-  browser storage (but for `src/shared/journey.ts`, which keeps a sign-in under way in its tab), no inline script or style, no `eval`, no third-party origin. A file of `src/`
+  browser storage (but for `src/shared/journey.ts`, which keeps a sign-in under way in its tab), no inline script or style, no `eval`, no third-party origin (but for `src/sign-in/program.ts`, which names this computer). A file of `src/`
   imports only `src/` (no test file) and the packages under `dependencies`. The rules match names in
   the text of the code: a name put together at run time, `document.write` through a variable, and
   what a dependency does are not seen. Texts shown to the user are in `src/strings.ts`.

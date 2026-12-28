@@ -7,6 +7,9 @@ export const consolePage = 'http://console.localhost:4173'
 const api = 'http://api.localhost:4173'
 
 export const code = `torngate1.0123456789abcdef.${'5a'.repeat(32)}`
+/** Of a program that waits to be let in: the hash of its secret, and what the API gives for it. */
+export const hash = 'dSyXDVhV18p5iWfENsclhwYrwbkve1U3P76CMn-khSU'
+export const programCode = 'c2VhbGVk.dGFn-_x'
 
 export interface Answer {
   status?: number
@@ -43,6 +46,8 @@ export const enrolment = {
 const usual: Record<string, Answer> = {
   'POST emergency:challenge': { body: challenge },
   'POST emergency:challenge?purpose=enrolment': { body: challenge },
+  [`POST emergency:challenge?purpose=program&program=${hash}`]: { body: challenge },
+  'POST emergency:signInProgram': { body: { code: programCode, expires_in: 60 } },
   'POST emergency:signIn': { status: 201, body: {} },
   'POST emergency:beginEnrolment': { body: enrolment },
   'POST emergency:enrol': { body: { ...challenge, sealed: 'sealed-3' } },

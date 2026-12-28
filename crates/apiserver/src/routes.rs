@@ -213,7 +213,7 @@ pub enum Access {
     /// No permission: a person of the organization in the path, about the session they came with. An
     /// administrator's key has none, and is told so.
     Session,
-    /// Nobody known: the sign-in of an organization's emergency account, and which providers its people
+    /// Nobody known: the sign-in of an organization's emergency account, in a browser and of a program, and which providers its people
     /// sign in with ([`crate::auth::emergency`]). It looks at no credential. No other route takes a caller that is
     /// not authenticated.
     Stranger,
@@ -880,8 +880,7 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
         renewal_tokens, settings, volume_types,
     };
     use crate::{
-        allowed,
-        auth::emergency::{enrolment, providers},
+        auth::emergency::{enrolment, program, providers},
         catalog, console, constraints, custom_limits, custom_roles, deny_rules, emergency_account,
         freezes, identity_providers, images, networks, outside, role_bindings, roles,
         service_accounts, storage, tag_bindings, tags, tenancy, tokens, trusts,
@@ -1849,6 +1848,20 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     )
     .add(
         Post,
+        program::SIGN_IN,
+        Writes,
+        Access::Stranger,
+        program::sign_in,
+    )
+    .add(
+        Post,
+        program::REDEEM,
+        Writes,
+        Access::Stranger,
+        program::redeem,
+    )
+    .add(
+        Post,
         enrolment::BEGIN,
         Writes,
         Access::Stranger,
@@ -2789,6 +2802,9 @@ mod tests {
             (Verb::Get, "/v1/orgs/{org}/signIn"),
             (Verb::Post, "/v1/orgs/{org}/emergency:challenge"),
             (Verb::Post, "/v1/orgs/{org}/emergency:signIn"),
+            // A program's: the code by a page, the session by the program.
+            (Verb::Post, "/v1/orgs/{org}/emergency:signInProgram"),
+            (Verb::Post, "/v1/orgs/{org}/emergency:redeem"),
             // With a code of the platform's operator, or a passkey of the account.
             (Verb::Post, "/v1/orgs/{org}/emergency:beginEnrolment"),
             (Verb::Post, "/v1/orgs/{org}/emergency:enrol"),
@@ -2944,6 +2960,8 @@ mod tests {
 /v1/orgs/{org}/signIn
 /v1/orgs/{org}/emergency:challenge
 /v1/orgs/{org}/emergency:signIn
+/v1/orgs/{org}/emergency:signInProgram
+/v1/orgs/{org}/emergency:redeem
 /v1/orgs/{org}/emergency:beginEnrolment
 /v1/orgs/{org}/emergency:enrol
 /v1/orgs/{org}/emergency:confirmEnrolment
@@ -3069,7 +3087,7 @@ mod tests {
         // passes. A change that comes here is decided as one of `KNOWN`: those that are here make a
         // session, as a frozen customer's people still sign in and read, its emergency account too, also
         // at another organization that agreed, where they change nothing either, and end one's own.
-        const NO_PERMISSION: [&str; 16] = [
+        const NO_PERMISSION: [&str; 18] = [
             "GET /v1/version",
             "GET /v1/roles",
             "GET /v1/roles/{role}",
@@ -3081,6 +3099,8 @@ mod tests {
             "POST /v1/orgs/{org}/visits",
             "POST /v1/orgs/{org}/emergency:challenge",
             "POST /v1/orgs/{org}/emergency:signIn",
+            "POST /v1/orgs/{org}/emergency:signInProgram",
+            "POST /v1/orgs/{org}/emergency:redeem",
             // The use of a code of the operator. Its handler refuses a first one while the organization is
             // frozen (`empty_is_asked_again_when_a_first_code_is_used`) and lets a recovery's through, as
             // it resets an account that was there. Without a code, by the account itself, it is refused too
@@ -3847,6 +3867,8 @@ GET /v1/orgs/{org}/signIn nobody-known
 POST /v1/orgs/{org}/visits own-session
 POST /v1/orgs/{org}/emergency:challenge nobody-known
 POST /v1/orgs/{org}/emergency:signIn nobody-known
+POST /v1/orgs/{org}/emergency:signInProgram nobody-known
+POST /v1/orgs/{org}/emergency:redeem nobody-known
 POST /v1/orgs/{org}/emergency:beginEnrolment nobody-known
 POST /v1/orgs/{org}/emergency:enrol nobody-known
 POST /v1/orgs/{org}/emergency:confirmEnrolment nobody-known
@@ -4203,6 +4225,8 @@ GET /v1/orgs/{org}/signIn: nobody known
 POST /v1/orgs/{org}/visits: whose session it is
 POST /v1/orgs/{org}/emergency:challenge: nobody known
 POST /v1/orgs/{org}/emergency:signIn: nobody known
+POST /v1/orgs/{org}/emergency:signInProgram: nobody known
+POST /v1/orgs/{org}/emergency:redeem: nobody known
 POST /v1/orgs/{org}/emergency:beginEnrolment: nobody known
 POST /v1/orgs/{org}/emergency:enrol: nobody known
 POST /v1/orgs/{org}/emergency:confirmEnrolment: nobody known

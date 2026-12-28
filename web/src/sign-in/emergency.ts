@@ -1,6 +1,7 @@
 import { Problem } from '../shared/problem'
 import { request, type Waits } from '../shared/request'
 import { make, show, type Challenge, type Enrolment, type Shown, type Until } from './passkey'
+import type { Program } from './program'
 
 /** Asks for a challenge. `once` when the answer to one is in `body`. */
 async function challenge<Asked extends Challenge>(
@@ -19,6 +20,20 @@ const at = (org: string, act: string) => `/v1/orgs/${org}/emergency:${act}`
 export async function signIn(org: string, waits: Waits): Promise<void> {
   const answer = await show(await challenge(org, 'challenge', waits), waits)
   await request('POST', at(org, 'signIn'), waits, answer, true)
+}
+
+/** Has the passkey let `program` in: a code for it, and nothing for this browser. */
+export async function signInProgram({ org, hash }: Program, waits: Waits): Promise<string> {
+  const asked = await challenge(org, `challenge?purpose=program&program=${hash}`, waits)
+  const answer = await show(asked, waits)
+  const { code } = await request<{ code: string }>(
+    'POST',
+    at(org, 'signInProgram'),
+    waits,
+    answer,
+    true,
+  )
+  return code
 }
 
 /** Begins the enrolment of a passkey with a code. */

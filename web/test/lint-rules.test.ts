@@ -157,6 +157,24 @@ test('one file keeps something, for its tab alone', async () => {
   }
 })
 
+test('one file names this computer, and no other', async () => {
+  const code = 'export const a = (port: number) => `http://127.0.0.1:${port}/`'
+  expect(await errors(code, 'src/sign-in/program.ts')).toEqual([])
+  for (const path of ['src/program.ts', 'src/sso/program.ts', 'src/sign-in/emergency.ts']) {
+    expect(await errors(code, path), path).toEqual(['no-restricted-syntax'])
+  }
+  for (const other of [
+    'export const a = (host: string) => `http://${host}:4000/`',
+    'export const a = (path: string) => `http://127.0.0.1:4000/${path}`',
+    'export const a = "http://127.0.0.1:@example.com/"',
+    'export const a = "https://127.0.0.1:"',
+    'export const a = "//example.com/x.js"',
+    'window.sessionStorage.clear()',
+  ]) {
+    expect(await errors(other, 'src/sign-in/program.ts'), other).toEqual(['no-restricted-syntax'])
+  }
+})
+
 test('the page loads one script, of src/', () => {
   const scripts = readFileSync('index.html', 'utf8').match(/<script[^>]*>/g)
   expect(scripts).toEqual(['<script type="module" src="/src/main.tsx">'])

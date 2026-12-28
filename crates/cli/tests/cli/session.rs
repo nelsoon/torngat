@@ -30,6 +30,8 @@ const END: &str = "DELETE /v1/orgs/acme/sessions/current";
 const VISIT: &str = "POST /v1/orgs/acme/visits";
 const LEAVE: &str = "DELETE /v1/orgs/partner/sessions/current";
 const THERE: &str = "/v1/orgs/partner/projects";
+/// Where a code for a passkey of the emergency account is handed in for a session.
+const REDEEM: &str = "POST /v1/orgs/acme/emergency:redeem";
 /// What the API answers to anything but `whoami`.
 const OBJECT: &str = r#"{"metadata": {"etag": "1"}, "spec": {}}"#;
 /// A command of two requests: it reads the object, then changes it on the etag read.
@@ -62,6 +64,9 @@ struct State {
     made: usize,
     /// The secrets of the sign-ins that it got.
     secrets: Vec<String>,
+    /// The codes for a passkey of the emergency account that it takes once, each with the hash of the secret
+    /// that it is good with.
+    codes: HashMap<String, String>,
     /// How long the API says that a session lasts, if not until its time.
     lasts: Option<i64>,
     /// After how many requests it takes none of them any more; 0: never.
@@ -96,15 +101,20 @@ fn ahead(seconds: i64) -> OffsetDateTime {
 /// For how long the API renews a session from its sign-in.
 const LENGTH: i64 = 8 * 3600;
 
+fn hash_of(secret: &str) -> String {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use sha2::Digest as _;
+    URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(secret))
+}
+
 /// Whether `token` is of a sign-in with `secret`: its `nonce` has the hash.
 fn is_of_sign_in(token: &str, secret: &str) -> bool {
     use base64::Engine as _;
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-    use sha2::Digest as _;
     let claims = URL_SAFE_NO_PAD.decode(token.split('.').nth(1).unwrap());
     let claims: Value = serde_json::from_slice(&claims.unwrap()).unwrap();
-    let hash = URL_SAFE_NO_PAD.encode(sha2::Sha256::digest(secret));
-    claims["nonce"] == format!("torngatc1.{hash}")
+    claims["nonce"] == format!("torngatc1.{}", hash_of(secret))
 }
 
 impl Signed {
@@ -355,10 +365,30 @@ fn api_double(state: Arc<Mutex<State>>) -> axum::Router {
             let refused = json!({"error": {"code": 401, "message": "too old"}});
             (StatusCode::UNAUTHORIZED, axum::Json(refused)).into_response()
         };
+        let at = |t: OffsetDateTime| t.format(&Rfc3339).unwrap();
+        if asked == REDEEM {
+            assert_eq!(header, None);
+            let body: Value = serde_json::from_slice(body).unwrap();
+            let (code, secret) = (body["code"].as_str().unwrap(), &body["secret"]);
+            assert_eq!(body, json!({"code": code, "secret": secret}));
+            let hash = s.codes.get(code).cloned();
+            if hash.is_none_or(|hash| hash != hash_of(secret.as_str().unwrap())) {
+                return refused();
+            }
+            s.codes.remove(code);
+            s.made += 1;
+            let (made, until) = (session_token(s.made), ahead(3600));
+            s.sessions.insert(made.clone(), until);
+            // What END looks for.
+            s.renewable.insert(made.clone(), until);
+            let answer = json!({"token": made, "session": {"id": "1", "client": "cli",
+                "create_time": at(ahead(0)), "expire_time": at(until), "expires_in": 3600},
+                "who": {"kind": "user", "subject": "emergency", "until": at(until)}});
+            return (StatusCode::CREATED, axum::Json(answer)).into_response();
+        }
         let Some(until) = taken.get(&token).copied() else {
             return refused();
         };
-        let at = |t: OffsetDateTime| t.format(&Rfc3339).unwrap();
         let who = json!({"kind": "user", "subject": "ada", "until": at(until)});
         if [EXCHANGE, VISIT].contains(&asked.as_str()) {
             let body: Value = serde_json::from_slice(body).unwrap();

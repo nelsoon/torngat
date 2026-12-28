@@ -80,6 +80,38 @@ fn a_proof_is_no_sign_in_and_a_sign_in_no_proof() {
     }
 }
 
+/// Nor does an answer for a browser's sign-in, or for a proof, sign a program in, nor the reverse.
+#[test]
+fn an_answer_for_the_browser_is_no_good_for_a_program() {
+    let s = site();
+    let d = Device::es256();
+    let has = [passkey(&s, &d)];
+    let asked = [
+        s.begin_sign_in(ORG, now()).unwrap(),
+        s.begin_proof(ORG, now()).unwrap(),
+        s.begin_program(ORG, [7; 32], now()).unwrap(),
+    ];
+    let elsewhere = s.is_asked(Uuid::nil(), &asked[2].sealed, now());
+    assert_eq!(elsewhere, Err(Refused::Challenge));
+    for (given, asked) in asked.iter().enumerate() {
+        assert_eq!(s.is_asked(ORG, &asked.sealed, now()), Ok(()));
+        let (answer, account) = (d.signed(asked), who().account);
+        let ends = |as_a: usize| {
+            let check = [
+                Passkeys::finish_sign_in,
+                Passkeys::finish_proof,
+                Passkeys::finish_program,
+            ][as_a];
+            check(&s, ORG, &asked.sealed, &answer, account, &has, now()).err()
+        };
+        for other in (0..3).filter(|n| *n != given) {
+            assert_eq!(ends(other), Some(Refused::Challenge), "{given} as {other}");
+        }
+        assert_eq!(ends(given), None);
+        assert_eq!(ends(given), Some(Refused::Challenge), "twice");
+    }
+}
+
 /// What an account enrols by itself is for the passkeys it had when it began, and no code's.
 #[test]
 fn an_enrolment_by_the_account_ends_with_any_change_of_it() {

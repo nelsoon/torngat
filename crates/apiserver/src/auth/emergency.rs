@@ -1,7 +1,7 @@
 //! The sign-in of an organization's emergency account (#557), with a passkey, and the account's session.
 //! The use of a code, with which it gets that passkey, is in [`enrolment`]. Their routes, and the
 //! one that says which providers a page can send somebody to ([`providers`]), are the only ones that take a
-//! request of nobody known. The checks of the passkey and what is stored of
+//! request of nobody known. The sign-in of a program on the person's computer is in [`program`]. The checks of the passkey and what is stored of
 //! the account are `torngat-accounts`'; this reads, asks it, and writes.
 //!
 //! - What a stranger learns is one answer, whether there is no such organization, no account in it, one
@@ -47,6 +47,7 @@ use crate::tenancy::{Body, read_state, resolved, state_key};
 use crate::tokens::{SignIn, StrangerAsks};
 
 pub(crate) mod enrolment;
+pub(crate) mod program;
 pub(crate) mod providers;
 
 /// Requests of strangers here at once in one program, and from one address. Chosen, not measured.
@@ -68,8 +69,8 @@ pub(crate) struct Stranger {
 
 /// The gate for a route that takes nobody known ([`Access::Stranger`]): no credential is looked at,
 /// and each is taken off the request (its key by [`gate`]). `401` where nobody can sign in so: on another
-/// listener than the customers' for browsers, without a web interface, and for an organization of the
-/// other side. The body is read before a place is taken, so that a slow one holds none.
+/// listener than the customers' for browsers (of a program that comes for its session: on that one),
+/// without a web interface, and for an organization of the other side. The body is read before a place is taken, so that a slow one holds none.
 pub(super) async fn let_in(
     gate: &Gate,
     admitted: Admitted<'_>,
@@ -80,16 +81,21 @@ pub(super) async fn let_in(
     drop(take_cookies(req.headers_mut()));
     read_params(req.uri(), gate.state.cluster)?;
     query::check(req.uri(), admitted.route.map_or(&[], |r| r.query))?;
+    let path = admitted.route.map(|r| r.path);
+    let from_a_page = path != Some(program::REDEEM);
     let browsers = req.extensions().get::<Listener>() == Some(&Listener::Browsers);
     // One whose name is written another way is of no side.
     let ours = organization_in(req.uri().path()).is_some_and(|org| {
         let side = Side::of_organization(org.as_str());
         gate.only.is_none_or(|only| only == side)
     });
-    let tokens = gate.tokens.as_ref().filter(|_| browsers && ours);
+    let tokens = gate
+        .tokens
+        .as_ref()
+        .filter(|_| browsers == from_a_page && ours);
     let tokens = tokens.ok_or(ApiError::Unauthenticated)?;
     let web = tokens.web().ok_or(ApiError::Unauthenticated)?;
-    if !web.is_sign_in(req.headers()) {
+    if from_a_page && !web.is_sign_in(req.headers()) {
         return Err(ApiError::OtherOrigin);
     }
     if admitted.place != Place::Here || admitted.check != KeyCheck::Current {
@@ -104,8 +110,9 @@ pub(super) async fn let_in(
         true => ApiError::BodyTooSlow,
         false => invalid("the body is too long, or was cut"),
     })?;
-    let asks = match admitted.route.map(|r| r.path) {
+    let asks = match path {
         Some(providers::PATH) => StrangerAsks::ForProviders,
+        Some(program::REDEEM) => StrangerAsks::WithAProgramsCode,
         Some(path) if enrolment::PATHS.contains(&path) => StrangerAsks::WithACode,
         _ => StrangerAsks::ToSignIn,
     };
@@ -136,6 +143,7 @@ fn bound_to(org: &Name) -> Uuid {
 pub struct ChallengeQuery {
     #[serde(default)]
     purpose: ChallengePurpose,
+    program: Option<String>,
 }
 
 /// `POST /v1/orgs/{org}/emergency:challenge`: a challenge for a passkey of the account. Nothing is read,
@@ -146,9 +154,20 @@ pub(crate) async fn challenge(
     q: Params<ChallengeQuery>,
 ) -> Result<Show<EmergencyChallenge>, ApiError> {
     let (passkeys, org) = (by.passkeys()?, bound_to(&org));
-    let asked = match query(q)?.purpose {
-        ChallengePurpose::SignIn => passkeys.begin_sign_in(org, now()),
-        ChallengePurpose::Enrolment => passkeys.begin_proof(org, now()),
+    let ChallengeQuery { purpose, program } = query(q)?;
+    let asked = match (purpose, program) {
+        (ChallengePurpose::SignIn, None) => passkeys.begin_sign_in(org, now()),
+        (ChallengePurpose::Enrolment, None) => passkeys.begin_proof(org, now()),
+        (ChallengePurpose::Program, Some(hash)) => {
+            let hash = bytes(&hash)?.try_into();
+            let hash = hash.map_err(|_| invalid("program must be a SHA-256, in base64url"))?;
+            passkeys.begin_program(org, hash, now())
+        }
+        _ => {
+            return Err(invalid(
+                "program is for the purpose program, which needs it",
+            ));
+        }
     };
     to_sign(asked.map_err(|e| not_made(&e))?)
 }
@@ -186,7 +205,7 @@ fn text(bytes: &[u8]) -> String {
 /// The bytes of a part of an answer.
 fn bytes(text: &str) -> Result<Vec<u8>, ApiError> {
     let read = URL_SAFE_NO_PAD.decode(text);
-    read.map_err(|_| invalid("a part of the answer is not base64url text"))
+    read.map_err(|_| invalid("a part of the request is not base64url text"))
 }
 
 /// The answer to a sign-in's challenge.
@@ -365,18 +384,28 @@ impl Stranger {
         answer: &SignInAnswer,
     ) -> Result<NewSession, ApiError> {
         let how: (Check, After) = (Passkeys::finish_sign_in, Account::signed_in);
-        let shown = self.shown(org, sealed, answer, how);
+        let shown = self.shown(org, sealed, answer, how).await?;
+        self.session(org, shown, WEB_CLIENT).await
+    }
+
+    /// The account's session for `client`, in the place of the one before, in one write with what is `shown`.
+    async fn session(
+        &self,
+        org: &Name,
+        shown: Shown,
+        client: &str,
+    ) -> Result<NewSession, ApiError> {
         let Shown {
             found,
             after,
             used,
             at,
-        } = shown.await?;
+        } = shown;
         let owner = found.owner().ok_or(ApiError::Unauthenticated)?;
         let code = after.opened_by(found.code.as_ref());
         let code = code.map_err(|_| ApiError::Unauthenticated)?;
-        let web = Name::new(WEB_CLIENT).map_err(|e| ApiError::Internal(e.to_string()))?;
-        let made = StoredSession::make_emergency(org, owner, after.uid(), code, web, at);
+        let named = Name::new(client).map_err(|e| ApiError::Internal(e.to_string()))?;
+        let made = StoredSession::make_emergency(org, owner, after.uid(), code, named, at);
         let (token, session) = made.map_err(|e| ApiError::Internal(e.to_string()))?;
         let value = session.encode()?;
         let value = value.ok_or_else(|| ApiError::Internal("a session is too long".into()))?;
@@ -385,7 +414,7 @@ impl Stranger {
         writes.push(Operation::Put { key, value });
         self.write(org, found, writes, None).await?;
         let id = token.id().id();
-        tracing::warn!(%org, session = id, source = ?self.source,
+        tracing::warn!(%org, session = id, client, source = ?self.source,
             "the emergency account of an organization signed in");
         let person = session.person().ok_or(ApiError::Unauthenticated)?;
         let told = (token.id().id(), token.encode());
@@ -437,9 +466,14 @@ impl Stranger {
     /// What is told of an answer that did not hold. That its challenge is over says nothing of the account:
     /// every one ends so.
     fn refused(&self, org: &Name, why: Refused) -> ApiError {
-        if why == Refused::AskAgain {
-            return ask_again();
+        match why {
+            Refused::AskAgain => ask_again(),
+            why => self.unknown(org, why),
         }
+    }
+
+    /// The one answer to everything that says nothing of why.
+    fn unknown(&self, org: &Name, why: Refused) -> ApiError {
         let source = self.source;
         tracing::info!(%org, ?source, ?why, "a request for an emergency account was refused");
         ApiError::Unauthenticated

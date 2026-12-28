@@ -46,7 +46,7 @@ pub use account::{
     SIGN_INS_KEPT, Use, What,
 };
 pub use answer::{EnrolmentAnswer, SignInAnswer};
-pub use ceremony::{Asked, Enrolling, Passkeys};
+pub use ceremony::{Asked, Enrolling, ForProgram, Passkeys};
 pub use code::EnrolmentCode;
 pub use seal::LIFETIME;
 pub use stored::Passkey;

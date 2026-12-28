@@ -285,6 +285,9 @@ What else changes:
   where a code is used are in the web interface (next).
 - With `--recover` it ends every passkey of the account at once, takes an administrator's key, and writes a warning with
   `event=operator_recovery` in the log.
+- `torngat login --emergency --organization ORG --sign-in URL` signs the command-line client in with a passkey of the account, for an hour, with
+  everything that `admin` can do ([how](../user/sign-in.md#the-emergency-account)). It needs the web interface, and a controller and pages of
+  this version. The session's file is beside the person's own. Without `--session`, commands use the person's.
 - The account can have up to four passkeys. It adds one itself on those pages; `torngat org remove-emergency-passkey` takes one away.
 - **Before the first code, be sure of the name in `SIGN_IN`** ([Browsers](install.md#browsers)): the passkeys are bound to it for ever.
 

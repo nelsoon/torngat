@@ -166,13 +166,32 @@ security key **with a PIN**, or the passkey of a phone or a computer; and Chrome
 **Later**: "Use the emergency account", then "Sign in with the passkey". The session lasts an hour; the page
 says when it ends. "Sign out" ends it at once, and so does another sign-in of the account.
 
-What the account can do today is this, and no more: **it cannot change anything yet**, here or with the command-line client. If nobody can
-sign in the usual way, call the operator.
+These pages change nothing yet: for that, use the command-line client.
+
+**With the command-line client**, on the machine where your browser is:
+
+```sh
+torngat login --emergency --organization acme --sign-in https://signin.example.com
+```
+
+1. The client needs the API's address and the cluster's CA certificate, as for every command ([Connect](../admin/cli.md#connect)). `--sign-in` is
+   the address of the page that your operator told you.
+2. Your browser opens that page. It says that a command on this computer asks for the emergency account. **If you did not just type the
+   command yourself, close the page**: whoever sent you there would get full control of your organization.
+3. Show the passkey. Go back to the terminal: it says until when you are signed in, an hour. Nothing makes it longer: sign in again.
+
+- The session is named `acme-emergency`, or as `--session NAME` says, and your own session stays as it is. While you have
+  another one, commands use that: give `--session acme-emergency` for this one. Each command that uses it says "as the emergency account of acme".
+- It is administrator of the organization. Do what is needed and no more, then `torngat --session acme-emergency logout`.
+- The account has one session: signing in here ends the one in a browser, and the other way round.
+- `--no-browser` and `--redirect-port PORT` are as [above](#sign-in), also for a machine that you reach over SSH.
+- Nobody else should use the machine at that moment: another user of it could open such a page of their own.
 
 | The page says | What to do |
 |---|---|
 | This code does not work, or no longer | A code works once, for a day at most if the operator said nothing else, and a newer one ends it. If you had shown the new passkey already, try to sign in with it: it may be ready. Else ask for a new code |
 | That took too long | You have a minute for each step. Begin again |
+| The usual ways to sign in, though a command sent you there | The address was cut. Run the command again, and open the whole address that it shows |
 | This passkey did not open the emergency account | Is the name of the organization right? Is this passkey one of the account's? After a recovery none of the earlier ones is |
 | Nothing happened yet | The device was not touched, is not there, or has no PIN. Set a PIN on the security key with its maker's program or in your system's settings |
 | The platform is busy, or cannot be reached | Try again in a minute |

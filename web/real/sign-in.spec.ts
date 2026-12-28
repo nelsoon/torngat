@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 
 import { expect, test, type Page } from '@playwright/test'
@@ -82,4 +83,23 @@ test('the emergency account: its first passkey by the code, a second one, in and
   await expect(heading(page)).toHaveText('You are signed out of acme')
   await page.goto(`${consolePage}/orgs/acme`)
   await expect(heading(page)).toHaveText('You are not signed in to acme')
+
+  // The command: it opens no browser here, and says where to go. Its session is for the script's next steps.
+  const args = ['login', '--emergency', '--organization', 'acme', '--sign-in', signInPage]
+  const command = spawn(process.env.TORNGAT!, [...args, '--no-browser'], {
+    env: { ...process.env, HOME: process.env.COMMAND_HOME },
+  })
+  let said = ''
+  for (const stream of [command.stdout, command.stderr]) stream.on('data', (part) => (said += part))
+  const ended = new Promise((over) => command.on('close', over))
+  const address = /https:\/\/signin\.example\.com\/#acme\/program\/\d+\/\S{43}\n/
+  await expect.poll(() => said).toMatch(address)
+  await page.goto('about:blank')
+  await page.goto(address.exec(said)![0].trim())
+  await expect(heading(page)).toHaveText('Let the torngat command into acme?')
+  await press(page, 'Let it in with the passkey')
+  await expect(page.getByText('Go back to the terminal')).toBeVisible()
+  expect(page.url()).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/$/)
+  expect(await ended, said).toBe(0)
+  expect(said).toContain('signed in to acme as its emergency account, session acme-emergency')
 })

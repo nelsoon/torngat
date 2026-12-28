@@ -386,6 +386,7 @@ fn client(cli: &Cli) -> Result<Client, String> {
     match session::chosen(cli)? {
         Some(session) => {
             let (mut apis, mut ca) = session.api()?;
+            session.say_if_emergency()?;
             if cli.api_given {
                 apis.clone_from(&cli.api);
             }
