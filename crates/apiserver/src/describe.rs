@@ -30,7 +30,9 @@ use crate::ApiError;
 use crate::auth::browser::{REFRESH, REGISTER};
 use crate::auth::emergency::program::REDEEM;
 use crate::merge::{Flat, Input, Only, Tagged, Update};
-use crate::routes::{Access, Call, Credential, ScopeFrom, Side, Table, Verb};
+use crate::routes::{
+    Access, Call, Credential, ELIGIBILITIES, ELIGIBILITY, ScopeFrom, Side, Table, Verb,
+};
 use crate::shape::{BYTES, Form, MERGE_PATCH};
 
 mod ids;
@@ -592,7 +594,10 @@ fn operation(table: &Table, call: &Call, writer: &mut Writer) -> Result<Value, S
             operation["description"] = match on {
                 Some(on) => {
                     operation["x-torngat-scope"] = scope(on).into();
-                    texts::BELONGS
+                    match call.path {
+                        ELIGIBILITIES | ELIGIBILITY => texts::ELIGIBILITIES,
+                        _ => texts::BELONGS,
+                    }
                 }
                 None => texts::SIGNED_IN,
             }

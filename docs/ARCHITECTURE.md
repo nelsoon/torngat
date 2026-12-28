@@ -976,9 +976,11 @@ Only the API writes a type's record; the controller's passes read it, whether it
 
   Eligibilities are made, listed, read and deleted at `/v1/orgs/{org}/eligibilities` (`crates/apiserver/src/eligibilities.rs`),
   those on a project too. A create asks that its caller hold all of the role in its place: for a project, with
-  `Authorized::giving_in`, which decides on the project beside the organization. The writes are made as those of deny rules
-  are. Both reads let in whoever belongs to the organization, and ask for `iam.eligibilities.list` or `.get` themselves:
-  without it, a caller gets those that name them, so a page can be shorter than it was asked for. The answer's status judges
+  `Authorized::giving_in`, which decides on the project beside the organization. It asks for `iam.roleBindings.create` there too, so
+  that a deny rule about giving roles holds it. The writes are made as those of deny rules
+  are. Both reads let in whoever belongs to the organization, and guests, and ask for `iam.eligibilities.list` or `.get` themselves
+  (`Authorized::lacks`): without it, a caller gets those that name them, and a guest `403`. A list is then read on until the page is
+  full, so that its token is of one that was shown. The answer's status judges
   each of those named as a role binding's status does (`Given::status_on`).
 
   The **first administrator of an organization**, and one more for an organization that lost its own

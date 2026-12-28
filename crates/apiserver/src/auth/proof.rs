@@ -145,6 +145,8 @@ struct Also {
     on: On,
     /// What the request gives there ([`Authorized::giving_in`]).
     gives: Option<Gives>,
+    /// [`When::ToNarrow`].
+    narrows: bool,
     decided: Option<Decided>,
 }
 
@@ -154,6 +156,7 @@ impl Also {
             permission,
             on,
             gives: None,
+            narrows: false,
             decided: None,
         }
     }
@@ -304,18 +307,14 @@ impl Authorized {
     /// request needs it. Decided from the store as it is now, and only together with the decision
     /// that the request rests on: when a node both read, or what the caller was checked against, has
     /// changed in between, `503` to try again. It is then part of the proof.
-    pub(crate) async fn also(
-        &self,
-        permission: Permission,
-        on: impl Into<Node>,
-    ) -> Result<(), ApiError> {
-        let asked = self.also_as_decided(permission, on.into()).await;
+    pub(crate) async fn also(&self, permission: Permission, on: &Scope) -> Result<(), ApiError> {
+        let asked = Also::new(permission, On::Node(on.clone()));
+        let asked = self.also_as_decided(asked).await;
         asked.map_err(|e| self.as_answer(e))
     }
 
     /// [`Authorized::also`], a refusal as it was decided.
-    async fn also_as_decided(&self, permission: Permission, on: &Scope) -> Result<(), ApiError> {
-        let mut asked = Also::new(permission, On::Node(on.clone()));
+    async fn also_as_decided(&self, mut asked: Also) -> Result<(), ApiError> {
         let decided = self.proof.now().decided.clone();
         asked.decided = Some(self.second(&decided, &asked).await?);
         self.proof.now().ask(asked);
@@ -379,14 +378,47 @@ impl Authorized {
         permission: Permission,
         on: impl Into<Node>,
     ) -> Result<(), ApiError> {
-        let on = on.into();
-        match self.also_as_decided(permission, on.clone()).await {
+        let asked = Also::new(permission, On::Node(on.clone()));
+        self.asked_now(asked).await
+    }
+
+    async fn asked_now(&self, asked: Also) -> Result<(), ApiError> {
+        let done = match self.also_as_decided(asked.clone()).await {
             Err(ApiError::PermissionUnchecked | ApiError::PermissionUnread) => {
                 self.decide_again().await?;
-                self.also(permission, on).await
+                self.also_as_decided(asked).await
             }
-            asked => asked.map_err(|e| self.as_answer(e)),
+            done => done,
+        };
+        done.map_err(|e| self.as_answer(e))
+    }
+
+    /// [`Authorized::also_now`] for a request that says less to who lacks `permission`: the refusal, if
+    /// they do. It is no refused request, and is counted only once it is the answer
+    /// ([`Authorized::denied`]).
+    pub(crate) async fn lacks(
+        &self,
+        permission: Permission,
+        on: &Scope,
+    ) -> Result<Option<ApiError>, ApiError> {
+        let mut asked = Also::new(permission, On::Node(on.clone()));
+        asked.narrows = true;
+        match self.asked_now(asked).await {
+            Ok(()) => Ok(None),
+            Err(e @ ApiError::PermissionDenied { .. }) => Ok(Some(e)),
+            Err(e) => Err(e),
         }
+    }
+
+    /// `refusal`, of [`Authorized::lacks`], as the request's answer.
+    pub(crate) fn denied(&self, refusal: ApiError) -> ApiError {
+        self.gate.state.places.denied(&self.caller.principal);
+        refusal
+    }
+
+    /// Whether the caller is of another organization, a person or a service.
+    pub(crate) fn is_a_guest_s(&self) -> bool {
+        self.caller.visitor().is_some()
     }
 
     /// Asks whether the caller holds all of what the request gives, on what it is about, as nobody
@@ -416,7 +448,12 @@ impl Authorized {
     async fn second(&self, first: &Decided, asked: &Also) -> Result<Decided, ApiError> {
         let (permission, on, gives) = (asked.permission, &asked.on, asked.gives.as_ref());
         let (state, evaluator) = (&self.gate.state, &self.gate.evaluator);
-        let decided = decide(state, evaluator, &first.caller, permission, on, gives, true).await?;
+        let when = if asked.narrows {
+            When::ToNarrow
+        } else {
+            When::Later
+        };
+        let decided = decide(state, evaluator, &first.caller, permission, on, gives, when).await?;
         let moved = |was: &NodeRead, now: &NodeRead| {
             was.stamp.key == now.stamp.key && was.stamp != now.stamp
         };

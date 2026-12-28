@@ -5,7 +5,7 @@ use time::OffsetDateTime;
 use torngat_api::access::{
     AccessError, AccessRequestKind, Actor, EndCause, EndedAccess, MAX_APPROVERS, Member,
 };
-use torngat_api::iam::{Identity, MAX_PRINCIPAL_ID_LEN, Node, RoleOwner};
+use torngat_api::iam::{Identity, MAX_PRINCIPAL_ID_LEN, Node, RoleName, RoleOwner};
 use torngat_api::identity::Groups;
 use torngat_iam::{
     AccessDamage, AccessRequestRecord, EligibilityRecord, MAX_ACCESS_REQUEST_RECORD_LEN,
@@ -550,6 +550,37 @@ fn the_longest_record_of_access_fits() {
     let value = longest.encode().unwrap();
     let read = AccessRequestRecord::decode(&long, longest.kind, ID, &value);
     assert_eq!(read, Ok(longest));
+}
+
+/// Two say the same by whom they let ask, for which role and where, each by its uid: not by who
+/// approves, how long it is for, who made it or when.
+#[test]
+fn which_eligibilities_say_the_same() {
+    let known = eligibility(ELIGIBLE[1]).unwrap();
+    let with = |change: fn(&mut EligibilityRecord)| {
+        let mut other = known.clone();
+        change(&mut other);
+        known.lets_as(&other)
+    };
+    assert!(with(|r| {
+        r.uid = Uuid::from_u128(1);
+        r.created_by = "another".into();
+        r.create_time += time::Duration::HOUR;
+        r.spec.max_seconds = 300;
+        r.spec.approvers.truncate(1);
+        r.spec.approvers[0].identity_mut().id = "another".into();
+    }));
+    let differs: [fn(&mut EligibilityRecord); 6] = [
+        |r| r.node_uid = Uuid::from_u128(1),
+        |r| r.spec.role = RoleName::new("another").unwrap(),
+        |r| r.spec.role_owner = None,
+        |r| r.spec.role_uid = Some(Uuid::from_u128(1)),
+        |r| r.spec.principal.identity_mut().id = "another".into(),
+        |r| r.spec.principal.identity_mut().provider_uid = Some(Uuid::from_u128(1)),
+    ];
+    for (i, change) in differs.into_iter().enumerate() {
+        assert!(!with(change), "{i}");
+    }
 }
 
 /// An eligibility names a person by the uid of their provider and their identifier there, and whoever

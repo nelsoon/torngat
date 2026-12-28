@@ -4,6 +4,7 @@ use torngat_api::deny::{MAX_DENY_EXCEPTIONS, MAX_DENY_PRINCIPALS};
 use torngat_store::MAX_SET_KEYS;
 
 use super::super::super::conditions::saved::knows_tags;
+use super::services::{CI, beside};
 use super::*;
 
 const ON_ORG: &str = "/v1/orgs/partner/roleBindings";
@@ -427,6 +428,51 @@ async fn a_guest_administrator_is_an_administrator() {
     let (status, v) = asks("DELETE", &guest, json!({})).await;
     assert_eq!(status, 200, "{v}");
     assert_eq!(asks("GET", ON_ORG, json!({})).await.0, 403);
+    s.end().await;
+}
+
+/// Who may ask for a role for a time is read by a guest whose role lets them, and by a service that acts
+/// as an account with one. Without it neither is told that there are any: none names somebody of another
+/// organization, not where it names their provider and identifier.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guest_reads_who_may_ask_for_a_role_by_a_role_alone() {
+    let s = SignedIn::agreed().await;
+    s.provider_at("partner").await;
+    let all = "/v1/orgs/partner/eligibilities";
+    let own = |id: &str| json!({"kind": "user", "provider": "idp", "id": id});
+    let asked = json!({
+        "node": {"kind": "organization", "org": "partner"},
+        "spec": {"role": "viewer", "principal": own("ann"), "max_seconds": 300,
+            "approvers": [own("bob")]},
+    });
+    let made = s.e.done("POST", all, asked).await;
+    let one = format!("{all}/{}", made["metadata"]["uid"].as_str().unwrap());
+
+    let (reference, _) = s.has_services().await;
+    let service = s.acts(&reference).await;
+    let visit = s.visits(&s.signed("ann").await).await;
+    let read = async |status: u16| {
+        let of_service = |uri: &str| beside(CI, &service, "GET", uri, json!(null));
+        let of_guest = |uri: &str| request("GET", uri, &visit, json!(null));
+        for (uri, want) in [(all, json!({"items": [made]})), (&one, made.clone())] {
+            for asked in [of_service(uri), of_guest(uri)] {
+                let (got, _, v) = s.send(asked).await;
+                assert_eq!(got, status, "{uri}: {v}");
+                assert!(status != 200 || v == want, "{uri}: {v}");
+            }
+        }
+    };
+    read(403).await;
+    let owner = json!({"kind": "organization", "org": "partner"});
+    let app = json!({"kind": "service_account", "owner": owner, "account": "app"});
+    for to in [&ann(), &app] {
+        s.e.done("POST", ON_ORG, role("viewer", to.clone())).await;
+    }
+    read(403).await;
+    for to in [ann(), app] {
+        s.e.done("POST", ON_ORG, role("auditor", to)).await;
+    }
+    read(200).await;
     s.end().await;
 }
 

@@ -155,7 +155,7 @@ pub(crate) async fn run(c: &Client, cli: &Cli, cmd: &EligibleCmd) -> Result<(), 
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::unwrap_used, clippy::panic)]
 mod tests {
     use super::*;
 
@@ -196,6 +196,53 @@ mod tests {
             "orgs/acme/serviceAccounts/bot",
         ] {
             assert!(parse_member(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// What is typed names one who may ask, one approver or more, and one place; the time is an hour unless
+    /// it is given.
+    #[test]
+    fn what_makes_an_eligibility_is_typed() {
+        let parsed = |args: &str| {
+            let words = "torngat access eligible add --org acme --role admin".split(' ');
+            let typed = <Cli as clap::Parser>::try_parse_from(words.chain(args.split(' ')));
+            typed.map(|cli| match cli.command {
+                crate::Command::Access(crate::access::AccessCmd::Eligible(add)) => add,
+                other => panic!("{other:?}"),
+            })
+        };
+        let EligibleCmd::Add {
+            role,
+            user,
+            group,
+            approvers,
+            for_at_most,
+            ..
+        } = parsed("--user corp/ann --approver user:corp/bob --approver group:corp/ops").unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!((role.as_str(), for_at_most), ("admin", 3600));
+        assert_eq!(json!(user), json!(parse_user("corp/ann").unwrap()));
+        assert!(group.is_none());
+        let named = ["user:corp/bob", "group:corp/ops"].map(|w| parse_member(w).unwrap());
+        assert_eq!(approvers, named);
+        for good in [
+            "--group corp/dev --approver user:corp/bob --for-at-most 30m",
+            "--user corp/ann --approver user:corp/bob --role-owner organization",
+        ] {
+            assert!(parsed(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "--user corp/ann",
+            "--approver user:corp/bob",
+            "--user corp/ann --group corp/dev --approver user:corp/bob",
+            "--user ann --approver user:corp/bob",
+            "--user corp/ann --approver corp/bob",
+            "--user corp/ann --approver user:corp/bob --for-at-most 1d",
+            "--user corp/ann --approver user:corp/bob --role-owner platform",
+        ] {
+            assert!(parsed(bad).is_err(), "{bad}");
         }
     }
 

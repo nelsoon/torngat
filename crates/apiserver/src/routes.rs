@@ -870,6 +870,9 @@ impl Routes {
 
 /// Who the caller is.
 pub(crate) const WHOAMI: &str = "/v1/orgs/{org}/whoami";
+/// Who may ask for a role for a time, and one of them ([`crate::eligibilities`]).
+pub(crate) const ELIGIBILITIES: &str = "/v1/orgs/{org}/eligibilities";
+pub(crate) const ELIGIBILITY: &str = "/v1/orgs/{org}/eligibilities/{eligibility}";
 /// The exchange ([`crate::auth::exchange`]).
 pub(crate) const SESSIONS: &str = "/v1/orgs/{org}/sessions";
 
@@ -955,8 +958,6 @@ pub(crate) fn all(only: Option<Side>) -> (Router<AppState>, Table) {
     const CUSTOM_ROLE: &str = "/v1/orgs/{org}/roles/{role}";
     const DENY_RULES: &str = "/v1/orgs/{org}/denyRules";
     const DENY_RULE: &str = "/v1/orgs/{org}/denyRules/{rule}";
-    const ELIGIBILITIES: &str = "/v1/orgs/{org}/eligibilities";
-    const ELIGIBILITY: &str = "/v1/orgs/{org}/eligibilities/{eligibility}";
     const TAG_KEYS: &str = "/v1/orgs/{org}/tagKeys";
     const TAG_KEY: &str = "/v1/orgs/{org}/tagKeys/{key}";
     const TAG_VALUES: &str = "/v1/orgs/{org}/tagKeys/{key}/values";

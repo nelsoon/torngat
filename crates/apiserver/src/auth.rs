@@ -593,10 +593,18 @@ fn is_sign_out(route: &routes::Route) -> bool {
 }
 
 /// Whether a guest, or a service account that acts as one here, may call `route`, which asks no
-/// permission, as whoever belongs there may: about their own session, and who they are. Everything else
-/// that is for whoever belongs there is not for them.
+/// permission, as whoever belongs there may: about their own session, and who they are; and the reads
+/// whose handler asks for a permission itself, and refuses a guest who lacks it. Everything else that is
+/// for whoever belongs there is not for them.
 fn is_for_guests(route: &routes::Route) -> bool {
-    route.access == Access::Session || route.path == routes::WHOAMI
+    let asked_by_its_handler = [routes::ELIGIBILITIES, routes::ELIGIBILITY];
+    match route.access {
+        Access::Session => true,
+        Access::SignedIn { .. } => {
+            route.path == routes::WHOAMI || asked_by_its_handler.contains(&route.path)
+        }
+        _ => false,
+    }
 }
 
 /// Says in the log, once for a request, that it goes to its handler, and by whom: an administrator
@@ -1354,7 +1362,7 @@ where
     let (state, evaluator) = (&gate.state, &gate.evaluator);
     for checks in 1..=CALLER_CHECKS {
         let decided = match permission {
-            Some(p) => decide(state, evaluator, &caller, p, on, gives, false).await?,
+            Some(p) => decide(state, evaluator, &caller, p, on, gives, When::First).await?,
             None if gives.is_none() => belongs(state, evaluator, &caller, on).await?,
             None => {
                 return Err(ApiError::Internal(
@@ -1428,11 +1436,22 @@ async fn belongs(
     }
 }
 
+/// When [`decide`] is asked about a caller.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum When {
+    /// Right after they were checked.
+    First,
+    /// Some time after, so that what they were checked against is then looked at also where nothing else
+    /// is read.
+    Later,
+    /// The same, only to know how much is answered: a denial refuses no request, and is not counted.
+    ToNarrow,
+}
+
 /// Whether `caller` has `permission` on `on`, from what the store says now, and from the same read
 /// whether they hold all of what they give there (`gives`). Only an allow goes on:
 /// a denial is `403`, what cannot be read or decided `503`. `None`: what the caller was checked
-/// against is another now. `later`: some time after that check, which is then looked at also where
-/// nothing else is read.
+/// against is another now.
 async fn decide(
     state: &AppState,
     evaluator: &Arc<dyn Evaluator>,
@@ -1440,11 +1459,13 @@ async fn decide(
     permission: Permission,
     on: &On,
     gives: Option<&Gives>,
-    later: bool,
+    when: When,
 ) -> Result<Option<Decided>, ApiError> {
     let who = evaluator.who(&caller.principal);
     let denied = |roles| {
-        state.places.denied(&caller.principal);
+        if when != When::ToNarrow {
+            state.places.denied(&caller.principal);
+        }
         ApiError::PermissionDenied {
             permission,
             resource: on.scope().to_string(),
@@ -1466,7 +1487,14 @@ async fn decide(
                 stops_a_provider: matches!(on, On::Stop(_)),
             };
             loads
-                .read(&state.seam, &who, of, caller.checked_by(), later, asked)
+                .read(
+                    &state.seam,
+                    &who,
+                    of,
+                    caller.checked_by(),
+                    when != When::First,
+                    asked,
+                )
                 .await?
         }
         On::Elsewhere(on) => Loads::absent(&who, on, permission)?,

@@ -69,11 +69,15 @@ fn rule_path(org: &Name, rule: &str) -> String {
     format!("orgs/{org}/denyRules/{rule}")
 }
 
-/// The project that a rule, or an eligibility, is on; `None`: it is on the organization itself.
-pub(crate) fn project_of(on: &Node) -> Option<Scope> {
+/// The project that a rule, or an eligibility, is on; `None`: it is on the organization itself. No
+/// request makes one on anything else yet.
+pub(crate) fn project_of(on: &Node) -> Result<Option<Scope>, ApiError> {
     match on.clone() {
-        Node::Project { org, project } => Some(Scope::Project { org, project }),
-        _ => None,
+        Node::Organization { .. } => Ok(None),
+        Node::Project { org, project } => Ok(Some(Scope::Project { org, project })),
+        Node::Folder { .. } | Node::Platform {} => Err(ApiError::Internal(format!(
+            "what is on {on} is not judged yet"
+        ))),
     }
 }
 
@@ -102,9 +106,10 @@ async fn shown(st: &AppState, on: &NodeRead, rule: &str, v: &Versioned) -> DenyR
     };
     let record = read.record().clone();
     let state = match project_of(&record.node) {
-        None => Some(DenyRuleState::Active),
+        Ok(None) => Some(DenyRuleState::Active),
         // Not said when it cannot be read, which is in the log: that holds up no list.
-        Some(of) => state_now(st, &of).await.ok().map(|now| {
+        Err(_) => None,
+        Ok(Some(of)) => state_now(st, &of).await.ok().map(|now| {
             let is_it = now.is_some_and(|(s, _)| {
                 s.uid == record.node_uid && !matches!(s.state, Life::Gone(_))
             });
@@ -215,7 +220,7 @@ async fn create_in(
     mut asked: CreateDenyRuleRequest,
 ) -> Result<Show<DenyRule>, ApiError> {
     let (key, what) = (rule_key(org, id.as_str())?, rule_path(org, id.as_str()));
-    let project = project_of(&asked.node);
+    let project = project_of(&asked.node)?;
     let condition = Checked::of(st, org, asked.spec.condition.take()).await?;
     let mut record = DenyRuleRecord {
         v: Format,

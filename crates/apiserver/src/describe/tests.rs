@@ -1161,6 +1161,9 @@ fn an_operation_says_how_it_is_called() {
             let text = match (access, on) {
                 (None, Some(_)) | (Some("any-caller"), None) => None,
                 (Some("signed-in"), None) => Some(texts::SIGNED_IN),
+                (Some("signed-in"), Some("organization")) if call.contains("/eligibilities") => {
+                    Some(texts::ELIGIBILITIES)
+                }
                 (Some("signed-in"), Some("organization")) => Some(texts::BELONGS),
                 (Some("provider-token"), Some("organization")) => Some(texts::EXCHANGE),
                 (Some("own-session"), Some("organization")) => Some(match &*call {

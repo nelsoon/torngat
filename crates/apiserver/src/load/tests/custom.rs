@@ -611,6 +611,7 @@ fn a_grant_s_role_is_printed_with_its_owner() {
         "role_bindings.rs: role_as(&new.role, new.role_owner),",
         "role_bindings.rs: let (what, who) = (role_as(&b.role, b.role_owner), shown_as(&b.principal));",
         "eligibilities.rs: role_as(&spec.role, spec.role_owner),",
+        "eligibilities.rs: role_as(&spec.role, spec.role_owner)",
         // No text.
         "role_bindings.rs: role: b.role,",
         "role_bindings.rs: let (role_uid, role) = given.role(&spec.role, spec.role_owner)?;",

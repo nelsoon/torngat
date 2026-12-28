@@ -45,6 +45,12 @@ pub const REDEEM: &str = "Asks for no credential, and looks at none: for a progr
 /// Of one that also asks that they belong to the organization in the path.
 pub const BELONGS: &str = "Asks no permission: for people who are signed in to this organization, \
     whatever their roles, and for an administrator's key.";
+/// Of the reads of who may ask for a role for a time, whose handler asks for the permission.
+pub const ELIGIBILITIES: &str = "For people who are signed in to this organization, whatever their \
+    roles, and for an administrator's key. Without the permission `iam.eligibilities.list`, or \
+    `iam.eligibilities.get` for one, it answers only those that name the caller, as who may ask or as \
+    an approver, and `403` for any other, whether it is there or not. Somebody of another organization \
+    needs the permission.";
 /// Of a call for an administrator's key alone: no role holds its permission, or its handler refuses
 /// everyone else.
 pub const KEY_ALONE: &str = "Only an administrator's key can make this call: anyone else is \

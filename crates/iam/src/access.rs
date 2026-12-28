@@ -95,6 +95,15 @@ impl EligibilityRecord {
         members.any(|m| is_member(m, who))
     }
 
+    /// Whether both let the same ask for the same role in the same place, for however long and whoever
+    /// approves.
+    pub fn lets_as(&self, other: &Self) -> bool {
+        let of = |r: &Self| (r.node_uid, r.spec.role_owner, r.spec.role_uid);
+        of(self) == of(other)
+            && self.spec.role == other.spec.role
+            && self.spec.principal == other.spec.principal
+    }
+
     fn check(&self) -> Result<(), AccessDamage> {
         let spec = &self.spec;
         spec.check_on(&self.node)?;

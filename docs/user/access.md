@@ -314,15 +314,22 @@ torngat access eligible remove 0f8c2f0e-6c1d-4a55-8a53-0d8f0c7f9b11 --org acme
 - **Name two approvers or more**, up to 8. With one, nobody can approve while they are away.
   Nobody approves what they ask for themself, so the person who may ask cannot be the only approver: that is refused.
 - You can only make one for a role of which you hold everything yourself, in that place, as when you give it. An `admin` of the
-  organization can; the `admin` of one project alone cannot.
+  organization can; the `admin` of one project alone cannot. A deny rule that keeps you from giving roles there
+  (`iam.roleBindings.create`) keeps you from this too. You are asked when you make it, and not again: it stays when you lose the role
+  later.
 - With `--project acme/web` the role is for that project. With `--group` in place of `--user`, each person of the group may ask, for
   themselves alone. All of them are people of your own organization: no service account, and nobody of another organization.
 - The time is 5 minutes (`5m`) to 24 hours (`24h`) at most.
-- An `admin` and an `auditor` see all of them. Everybody else sees those that name them, as who may ask or as an approver, with the
-  others whom they name.
+- An `admin` and an `auditor` see all of them, also one from another organization to whom you gave that role. Everybody else in your
+  organization sees those that name them, as who may ask or as an approver, with the others whom they name.
 - `(no: provider_disabled)` or `(no: provider_gone)` beside a name in the list says that the person or the group no longer counts, and why.
   Whether somebody has left, only your identity provider knows: look at the list now and then.
-- An eligibility cannot be changed: remove it, and make another. An organization can have 256, those on its projects included.
+- Beside who may ask, the reason can also be the role or the project: `unknown_role` (the role was deleted), `role_replaced` (deleted, and
+  another made with its name) or `another_incarnation` (the project was deleted, also when another has its name now). Such an eligibility never counts again: remove it, and make
+  another if you still want one.
+- An eligibility cannot be changed: remove it, and make another. A second one for the same person or group, role and place is refused.
+- An organization can have 256, those on its projects included. One whose project was deleted stays in the list, and counts, until you
+  remove it.
 
 ## The emergency account
 

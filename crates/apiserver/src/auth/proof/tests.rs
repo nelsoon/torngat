@@ -619,6 +619,54 @@ mod stored {
         store.shutdown().await.unwrap();
     }
 
+    /// What a request gives in a place stays asked when the permission alone is asked there too: each is
+    /// decided again before the write. Asked first, the permission alone is in it and goes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn what_is_given_is_not_taken_for_the_permission_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::testing::open_store(dir.path()).await;
+        crate::testing::write_project(&store, "acme", "web").await;
+        let st = crate::testing::state(&store, dir.path());
+        let org = torngat_api::Name::new("acme").unwrap();
+        let project = torngat_api::Name::new("web").unwrap();
+        let acme = Scope::Organization { org: org.clone() };
+        let web = Scope::Project { org, project };
+        let by = let_in(&st, &acme).await.unwrap();
+        let give = Permission::IamRoleBindingsCreate;
+        let gives = || Gives::Role(torngat_api::iam::RoleName::new("editor").unwrap(), None);
+        let asked = || {
+            let now = by.proof.now();
+            let also = now
+                .also
+                .iter()
+                .map(|a| (a.gives.clone(), a.decided.clone()));
+            also.map(|(gives, decided)| (gives, decided.unwrap().nodes))
+                .collect::<Vec<_>>()
+        };
+        by.also(give, &web).await.unwrap();
+        by.giving_in(give, &web, gives()).await.unwrap();
+        by.also(give, &web).await.unwrap();
+        by.also(give, &web).await.unwrap();
+        let before = asked();
+        let what: Vec<_> = before.iter().map(|(gives, _)| gives.clone()).collect();
+        assert_eq!(what, [Some(gives()), None]);
+
+        let state = crate::tenancy::state_key(&web).unwrap();
+        let value = store.get(&state).await.unwrap().unwrap().value;
+        let moves = store.put(state, value, Precondition::None);
+        moves.await.unwrap();
+        let key = Key::new("platform", ["settings", "images"]).unwrap();
+        by.put(key, b"{}".to_vec(), Precondition::None)
+            .await
+            .unwrap();
+        for ((gave, was), (gives, now)) in before.iter().zip(asked()) {
+            assert_eq!(*gave, gives);
+            let stamp = |nodes: &[NodeRead]| nodes.last().unwrap().stamp.revision;
+            assert!(stamp(&now) > stamp(was));
+        }
+        store.shutdown().await.unwrap();
+    }
+
     /// A condition of the handler's own on a key of the proof (a delete of a project has one on its
     /// state key) is written once. When it is older than what was decided on it fails; when it is
     /// newer the request is decided again.

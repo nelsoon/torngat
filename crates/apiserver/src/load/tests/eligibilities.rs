@@ -162,15 +162,73 @@ async fn who_an_eligibility_names_reads_it() {
     e.store.shutdown().await.unwrap();
 }
 
+/// A page of who lacks the permission has all of those that name them that fit, and says that more
+/// follow only when one more names them. So no token names another's, nor says that there is one: it
+/// would tell its id, when it was made and how many there are.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_page_tells_nothing_of_what_names_somebody_else() {
+    let e = Env::new().await;
+    let make = async |who: &str, role: &str| {
+        let mut asked = body(&org(), role);
+        asked["spec"]["principal"] = person(who);
+        e.key_gets(post(asked), 200).await
+    };
+    make("zoe", "viewer").await;
+    let first = make("ann", "viewer").await;
+    make("zoe", "editor").await;
+    let second = make("ann", "editor").await;
+    let last = make("zoe", "admin").await;
+    let page = async |who: &str, size: usize, after: Option<&str>| {
+        let after = after.map_or_else(String::new, |t| format!("&page_token={t}"));
+        let uri = format!("{ALL}?page_size={size}{after}");
+        e.gets(e.user(who), get(&uri), 200).await
+    };
+    let with_next = json!({"items": [first], "next_page_token": id_of(&first)});
+    assert_eq!(page("ann", 1, None).await, with_next);
+    let next = page("ann", 1, Some(&id_of(&first))).await;
+    assert_eq!(next, json!({"items": [second]}));
+    for size in [2, 3, 1000] {
+        let all = json!({"items": [first, second]});
+        assert_eq!(page("ann", size, None).await, all, "{size}");
+    }
+    let nothing = json!({"items": []});
+    assert_eq!(page("ann", 1, Some(&id_of(&last))).await, nothing);
+    assert_eq!(page("x", 1, None).await, nothing);
+    e.store.shutdown().await.unwrap();
+}
+
+/// Who may not list them all and gets theirs was refused nothing, so the count of those who were does
+/// not have them; who asks for one that does not name them was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_list_of_one_s_own_is_no_refused_request() {
+    let e = Env::new().await;
+    let made = e.key_gets(post(body(&org(), "viewer")), 200).await;
+    let refused = || e.st.places.denied_so_far();
+    e.gets(e.user("ann"), get(ALL), 200).await;
+    e.gets(e.user("ann"), get(&of(&id_of(&made))), 200).await;
+    assert_eq!(refused(), 0);
+    e.gets(e.user("x"), get(&of(&id_of(&made))), 403).await;
+    assert_eq!(refused(), 1);
+    e.store.shutdown().await.unwrap();
+}
+
 /// Whoever makes an eligibility holds all of its role in its place, as whoever gives the role: on the
-/// organization, or on the project that it is on. To be let make eligibilities is not enough.
+/// organization, or on the project that it is on. To be let make eligibilities is not enough, nor is it
+/// without being let give roles.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_eligibility_is_made_by_who_holds_its_role() {
     let e = Env::new().await;
-    e.role("maker", 41, &["iam.eligibilities.create"]).await;
+    let makes = ["iam.eligibilities.create", "iam.roleBindings.create"];
+    e.role("maker", 41, &makes).await;
     for who in ["mia", "max"] {
         e.give_own(ACME, "maker", who).await;
     }
+    e.role("half", 43, &makes[..1]).await;
+    e.give_own(ACME, "half", "hal").await;
+    e.grant(&org(), "viewer", "hal").await;
+    let v = e.gets(e.user("hal"), post(body(&org(), "viewer")), 403);
+    let lacks = v.await["error"]["details"][0]["permission"].clone();
+    assert_eq!(lacks, "iam.roleBindings.create");
     e.grant(&org(), "viewer", "max").await;
     e.grant(&web(), "editor", "max").await;
     for (who, on, role, status) in [
@@ -196,7 +254,7 @@ async fn an_eligibility_is_made_by_who_holds_its_role() {
     let made = e.gets(e.user("mia"), post(own.clone()), 200).await;
     assert_eq!(made["spec"]["role_uid"], json!(Uuid::from_u128(41)));
     // Made again under its name, it is another role.
-    e.role("maker", 42, &["iam.eligibilities.create"]).await;
+    e.role("maker", 42, &makes).await;
     let one = of(&id_of(&made));
     let now = e.key_gets(get(&one), 200).await;
     let replaced = json!({"applies": false, "reason": "role_replaced"});
@@ -206,18 +264,70 @@ async fn an_eligibility_is_made_by_who_holds_its_role() {
 }
 
 /// A deny rule on a project that takes the making of eligibilities away there does so for one on that
-/// project, whoever holds its role, and not for one on the organization.
+/// project, whoever holds its role, and not for one on the organization. So does a rule about giving
+/// roles, which says nothing of eligibilities; on the organization it holds everywhere in it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_deny_rule_on_a_project_refuses_an_eligibility_there() {
+    for permission in ["iam.eligibilities.create", "iam.roleBindings.create"] {
+        let e = Env::new().await;
+        e.grant(&org(), "admin", "ada").await;
+        let rule = async |name: &str, on: Scope| {
+            let rule = json!({"node": node(&on), "spec": {
+                "principals": [{"kind": "all"}], "permissions": [permission],
+            }});
+            let uri = format!("/v1/orgs/acme/denyRules?deny_rule_id={name}");
+            e.key_gets(("POST", &uri, rule), 200).await;
+        };
+        let makes = async |on: Scope, role: &str, status: u16| {
+            let v = e.gets(e.user("ada"), post(body(&on, role)), status).await;
+            if status == 403 {
+                let lacks = &v["error"]["details"][0]["permission"];
+                assert_eq!(*lacks, permission, "{v}");
+            }
+        };
+        rule("there", web()).await;
+        makes(web(), "viewer", 403).await;
+        makes(org(), "viewer", 200).await;
+        rule("everywhere", org()).await;
+        makes(org(), "editor", 403).await;
+        e.store.shutdown().await.unwrap();
+    }
+}
+
+/// One that lets the same person or group ask for the same role in the same place is refused, whoever
+/// approves and for however long, and the one there is named to who may list them. Another role, place or
+/// person is another.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_eligibility_is_not_made_twice() {
     let e = Env::new().await;
+    e.role(
+        "maker",
+        41,
+        &["iam.eligibilities.create", "iam.roleBindings.create"],
+    )
+    .await;
+    e.give_own(ACME, "maker", "max").await;
     e.grant(&org(), "admin", "ada").await;
-    let rule = json!({"node": node(&web()), "spec": {
-        "principals": [{"kind": "all"}], "permissions": ["iam.eligibilities.create"],
-    }});
-    let rules = "/v1/orgs/acme/denyRules?deny_rule_id=no";
-    e.key_gets(("POST", rules, rule), 200).await;
-    e.gets(e.user("ada"), post(body(&web(), "viewer")), 403)
+    e.grant(&org(), "viewer", "max").await;
+    let made = e
+        .gets(e.user("ada"), post(body(&org(), "viewer")), 200)
         .await;
+    let mut again = body(&org(), "viewer");
+    again["spec"]["max_seconds"] = json!(300);
+    again["spec"]["approvers"] = json!([person("carl")]);
+    for (who, told) in [("ada", true), ("max", false)] {
+        let v = e.gets(e.user(who), post(again.clone()), 409).await;
+        assert_eq!(v["error"]["status"], "ALREADY_EXISTS");
+        let same = r#"user "ann" of idp for the role viewer"#;
+        assert!(why(&v).contains(same), "{v}");
+        assert_eq!(why(&v).contains(&id_of(&made)), told, "{v}");
+    }
+    let mut to_group = again;
+    to_group["spec"]["principal"] = group("ann");
+    for other in [body(&org(), "editor"), body(&web(), "viewer"), to_group] {
+        e.gets(e.user("ada"), post(other), 200).await;
+    }
+    e.gets(e.user("ada"), delete(&of(&id_of(&made))), 200).await;
     e.gets(e.user("ada"), post(body(&org(), "viewer")), 200)
         .await;
     e.store.shutdown().await.unwrap();
@@ -299,18 +409,18 @@ async fn an_eligibility_is_made_only_of_what_there_is() {
 }
 
 /// There are never more than an organization can have, one that cannot be read counted: of two that
-/// would be the last, made at once, one is.
+/// would be the last, made at once, one is; and one that found room, and is overtaken, is not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_eligibility_count_is_exact() {
     let e = Env::new().await;
     for i in 1..MAX_ELIGIBILITIES_PER_ORGANIZATION {
         e.put_eligible(format!("e{i:03}"), json!({})).await;
     }
-    let make = async || {
-        let made = e.call(Roles::default(), "POST", ALL, body(&org(), "viewer"));
+    let make = async |role: &str| {
+        let made = e.call(Roles::default(), "POST", ALL, body(&org(), role));
         made.await.0
     };
-    let (a, b) = tokio::join!(make(), make());
+    let (a, b) = tokio::join!(make("viewer"), make("editor"));
     let mut both = [a, b];
     both.sort();
     assert_eq!(both, [StatusCode::OK, StatusCode::BAD_REQUEST]);
@@ -319,7 +429,20 @@ async fn the_eligibility_count_is_exact() {
         MAX_ELIGIBILITIES_PER_ORGANIZATION
     );
     e.key_gets(delete(&of("e001")), 200).await;
-    assert_eq!(make().await, StatusCode::OK);
+    // Read again once the request was decided with what it gives: what it goes on from has room.
+    let (reached, go) = e.store.pause_after_next_get(state_key(&org()).unwrap());
+    let overtakes = async {
+        reached.await.unwrap();
+        assert_eq!(make("admin").await, StatusCode::OK);
+        drop(go);
+    };
+    let asked = post(body(&web(), "viewer"));
+    let (status, said) = e.call_beside(Roles::default(), asked, overtakes).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{said}");
+    assert_eq!(
+        e.stored_eligible().await,
+        MAX_ELIGIBILITIES_PER_ORGANIZATION
+    );
     e.store.shutdown().await.unwrap();
 }
 
@@ -370,7 +493,8 @@ async fn an_eligibility_says_who_does_not_count() {
     e.store.shutdown().await.unwrap();
 }
 
-/// Under a freeze an eligibility is read and deleted, which only takes access away, and none is made.
+/// Under a freeze an eligibility is read and deleted, which only takes access away, and none is made; under
+/// one of a project alone, or while that is being deleted, none on it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_eligibility_is_deleted_past_a_freeze_and_not_made() {
     let e = Env::new().await;
@@ -384,6 +508,25 @@ async fn an_eligibility_is_deleted_past_a_freeze_and_not_made() {
     assert_eq!(e.gets(e.user("ann"), get(&one), 200).await, made);
     e.gets(e.user("ada"), delete(&one), 200).await;
     e.store.shutdown().await.unwrap();
+
+    let e = Env::new().await;
+    e.grant(&org(), "admin", "ada").await;
+    let freeze = e.freeze_to(&web(), "changes").await;
+    let refused = e.gets(e.user("ada"), post(body(&web(), "viewer")), 403);
+    assert_eq!(refused.await["error"]["details"][0]["reason"], "FROZEN");
+    e.gets(e.user("ada"), post(body(&org(), "viewer")), 200)
+        .await;
+    e.lift(&freeze).await;
+    let deleting = torngat_api::tenancy::StateKey {
+        uid: uid(&e.store, &web()).await,
+        state: torngat_api::tenancy::State::Deleting(time::OffsetDateTime::UNIX_EPOCH),
+    };
+    let state = state_key(&web()).unwrap();
+    e.put_raw(state.as_str(), deleting.encode().unwrap()).await;
+    let refused = e.gets(e.user("ada"), post(body(&web(), "viewer")), 400);
+    assert!(why(&refused.await).contains("being deleted"));
+    assert_eq!(e.stored_eligible().await, 1);
+    e.store.shutdown().await.unwrap();
 }
 
 /// A role is given up between the decision and the write: the eligibility is not made.
@@ -391,7 +534,8 @@ async fn an_eligibility_is_deleted_past_a_freeze_and_not_made() {
 async fn an_eligibility_racing_the_loss_of_its_maker_s_role_is_refused() {
     for on in [org(), web()] {
         let e = Env::new().await;
-        e.role("maker", 41, &["iam.eligibilities.create"]).await;
+        let makes = ["iam.eligibilities.create", "iam.roleBindings.create"];
+        e.role("maker", 41, &makes).await;
         e.give_own(ACME, "maker", "max").await;
         let key = e.grant(&on, "editor", "max").await;
         // Read again once the request was decided with what it gives.

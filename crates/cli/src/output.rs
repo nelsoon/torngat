@@ -990,7 +990,7 @@ pub const ELIGIBILITIES: Columns = Columns {
             field(v, "/metadata/uid"),
             role_of(v),
             node_of(v),
-            who_of(&v["spec"]["principal"]) + &not_counted(&status["principal"]),
+            quoted(who_of(&v["spec"]["principal"])) + &not_counted(&status["principal"]),
             v["spec"]["max_seconds"].as_u64().map_or_else(
                 || "-".into(),
                 |s| match s % 3600 {
@@ -1526,6 +1526,9 @@ mod tests {
         ] {
             assert!(shown.contains(says), "{says}: {shown}");
         }
+        // Who may ask reads as one word, as each approver does.
+        v["spec"]["principal"] = who("ann (no: x)");
+        assert!(line(&v).contains(r#"  "user:corp/ann (no: x)"  "#));
         v["spec"]["max_seconds"] = json!(7200);
         assert!(line(&v).contains("  2h  "));
         let unreadable = json!({"metadata": {"uid": "e2"}, "status": {"approvers": [],
