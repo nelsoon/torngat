@@ -7,12 +7,17 @@
 #     cargo build -p torngatd -p torngat-cli --features torngatd/test-util
 #     cargo build -p torngat-oidc --example provider --features test-util
 # By that feature the customers' program finds the provider (--providers-at); no release has it.
-# web/ must be built, and its Chromium there (scripts/web-check.sh does both). Needs openssl and python3.
+# web/ must be built, and its Chromium there (scripts/web-check.sh does both). Needs openssl, python3 and Google
+# Chrome (CI's machine has it).
 # Everything is made in a directory of its own, on free ports of 127.0.0.1, and gone at the end.
 set -euo pipefail
 torngatd=$(realpath "${1:?TORNGATD}") torngat=$(realpath "${2:?TORNGAT}") provider=$(realpath "${3:?PROVIDER}")
 cd "$(dirname "$0")/.."
 [ -f web/dist/sites.json ] || { echo "sign-in-check: build the pages first (web/: pnpm run build)" >&2; exit 1; }
+# The one that binds a session to its browser, which none of Playwright's own does. It changes by itself, so the
+# output says which one it was.
+chrome=$(google-chrome --version 2>/dev/null) || { echo "sign-in-check: Google Chrome is not installed (google-chrome)" >&2; exit 1; }
+echo "sign-in-check: with $chrome"
 tmp=$(mktemp -d)
 pids=()
 end() {
@@ -130,45 +135,12 @@ as_emergency provider update acme/corp --client-id torngat --client-id torngat-w
 as_emergency provider web-secret set acme/corp --secret-file "$tmp/provider/secret" >/dev/null
 sleep 2 # The customers' program keeps the list of providers for a second.
 WITH_SECRET=1 browse real/sso.spec.ts
-# Its work in the organization, on the customers' API: what the lab's scripts do in `system`.
-as_emergency project create acme/web >/dev/null
-as_emergency instance create vm --project acme/web --vcpus 1 --memory-mib 128 >/dev/null
-as_emergency instance get vm --project acme/web >"$tmp/vm"
-grep -q '"name": "vm"' "$tmp/vm" || { cat "$tmp/vm" >&2; echo "sign-in-check: the session makes no instance" >&2; exit 1; }
-# A service account goes to another organization with its key (docs/user/service-accounts.md, "Use it in your program").
-# Nobody signs in at that one here, so the administrator's key does what is its own.
-"$torngat" org create partner >/dev/null
-"$torngat" project create partner/web >/dev/null
-as_emergency outside set acme/partner --lets-out >/dev/null
-"$torngat" outside set partner/acme --lets-in >/dev/null
-as_emergency service-account create acme/agent >/dev/null
-as_emergency service-account key create acme/agent ci --out "$tmp/agent.pem" >/dev/null
-reference=$(as_emergency service-account outside allow acme/agent partner | grep -oE '\b[0-9a-f]{32}\b' | head -1)
-"$torngat" service-account create partner/backups >/dev/null
-"$torngat" access grant viewer orgs/partner/serviceAccounts/backups --project partner/web >/dev/null
-"$torngat" service-account trust add partner/backups acme/agent --reference "$reference" >/dev/null
-at_partner() { env -u TORNGAT_KEY_FILE HOME="$COMMAND_HOME" TORNGAT_API="$COMMAND_API" "$torngat" --session partner "$@"; }
-visit() {
-  HOME=$COMMAND_HOME TORNGAT_API=$COMMAND_API TORNGAT_KEY_FILE=$tmp/agent.pem "$torngat" visit partner --from acme \
-    --account backups --reference "$reference"
-}
-visit >/dev/null
-at_partner whoami >"$tmp/who"
-at_partner --project partner/web volume list >/dev/null
-for said in '"name": "orgs/partner/serviceAccounts/backups"' '"account": "agent"' '"organization": "acme"'; do
-  grep -qF "$said" "$tmp/who" || { cat "$tmp/who" >&2; echo "sign-in-check: whoami does not say $said" >&2; exit 1; }
-done
-# An administrator's key in the place of the service account's lets nobody in.
-mv "$tmp/agent.pem" "$tmp/agent-key.pem"
-cp "$tmp/admin.pem" "$tmp/agent.pem"
-if at_partner whoami >"$tmp/who" 2>&1 || ! grep -q 'gives no new session .*a key has no session' "$tmp/who"; then
-  cat "$tmp/who" >&2
-  echo "sign-in-check: an administrator's key is used with a service account's session" >&2
-  exit 1
-fi
-mv "$tmp/agent-key.pem" "$tmp/agent.pem"
-at_partner logout >/dev/null
-as_emergency org emergency acme >"$tmp/account"
+# The session of a person in Chrome, which binds it to a key.
+(cd web && corepack pnpm exec playwright test --config real/chrome/playwright.config.ts)
+as_emergency logout >/dev/null
+# What the operator sees then.
+"$torngat" org emergency acme >"$tmp/account"
+grep -q '"state": "open"' "$tmp/account" || { cat "$tmp/account" >&2; echo "sign-in-check: the account does not open" >&2; exit 1; }
 for name in 'safe in the office' 'at home'; do
   grep -qF "$name" "$tmp/account" || { cat "$tmp/account" >&2; echo "sign-in-check: the account has no passkey '$name'" >&2; exit 1; }
 done

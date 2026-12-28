@@ -55,6 +55,7 @@ The dev server is not under the Content-Security-Policy; the browser tests are.
   The browser tests play the API (`e2e/played.ts`) and check every request against `api/openapi/customer.json`; a passkey is
   made and used with Chromium's made-up security key. `scripts/sign-in-check.sh` runs `real/` with the real
   programs, a cluster and an identity provider of its own (`crates/oidc/examples/provider.rs`); CI does it too (workflow `sign-in`).
+  Its last step (`real/chrome/`) needs Google Chrome itself, as only that binds a session to a key; without it the script fails.
   `scripts/test-integrity.sh` reports a test or a case that is removed, renamed or skipped.
 - **What the pages are served with on a controller:** `sites.json`, read by `torngatd web` (`crates/torngatd/src/web/files.rs`):
   the pages of each of the two names, by path, and every header. The build has to give one folder for each name
