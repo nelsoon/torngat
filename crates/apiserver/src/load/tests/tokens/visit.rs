@@ -5,11 +5,12 @@ use torngat_iam::SessionCount;
 use torngat_pki::{SessionToken, VisitToken};
 use torngat_store::Prefix;
 
-use super::super::conditions::cond;
+use super::super::conditions::{Says, cond};
 use super::super::tags::{env_key, named::naming};
 use super::exchange::endless;
+use super::judged::passes;
 use super::session::key_of;
-use super::web::{APP, cooked, from, web_app_at};
+use super::web::{APP, cooked, from};
 use super::*;
 use crate::auth::exchange::{ARRIVING_IN_ORGANIZATION, MAX_SESSIONS_PER_PERSON};
 use crate::auth::visit::{MAX_VISITS, clear};
@@ -29,7 +30,6 @@ const LETS_OUT_KEY: &str = "iam/orgs/acme/outside/partner";
 const LETS_IN_KEY: &str = "iam/orgs/partner/outside/acme";
 const COUNT: &str = "iam/orgs/partner/visits/acme/count";
 const ACME_STATE: &str = "tenancy/state/organizations/acme";
-const SIGN_IN: &str = "https://login.example";
 
 fn site() -> Scope {
     Scope::Project {
@@ -534,6 +534,35 @@ async fn a_condition_holds_a_guest_as_anybody() {
     s.end().await;
 }
 
+/// The write of the rule with the most conditions (`the_largest_deny_rule_is_made`) is taken from a guest
+/// too, whose request has two more of their own organization.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_guest_makes_the_largest_deny_rule() {
+    use torngat_api::deny::{MAX_DENY_EXCEPTIONS, MAX_DENY_PRINCIPALS};
+    let s = SignedIn::agreed().await;
+    let partner = Scope::Organization {
+        org: Name::new("partner").unwrap(),
+    };
+    s.grant_guest(&partner, "admin", "ann").await;
+    let visit = s.visits(&s.signed("ann").await).await;
+    let mut accounts = Vec::new();
+    for i in 0..MAX_DENY_PRINCIPALS + MAX_DENY_EXCEPTIONS {
+        let name = format!("a{i}");
+        let make = format!("/v1/orgs/partner/serviceAccounts?service_account_id={name}");
+        s.e.done("POST", &make, json!({})).await;
+        let owner = json!({"kind": "organization", "org": "partner"});
+        accounts.push(json!({"kind": "service_account", "owner": owner, "account": name}));
+    }
+    let (about, except) = accounts.split_at(MAX_DENY_PRINCIPALS);
+    let on = json!({"kind": "project", "org": "partner", "project": "web"});
+    let spec = json!({"principals": about, "except": except, "sets": ["changes"]});
+    let rule = json!({"node": on, "spec": spec});
+    let make = "/v1/orgs/partner/denyRules?deny_rule_id=wide";
+    let (status, _, v) = s.send(request("POST", make, &visit, rule)).await;
+    assert_eq!(status, 200, "{v}");
+    s.end().await;
+}
+
 /// A guest without a role is told of every route what a stranger there is, but for who they are and the
 /// session they came with: what is for the organization's own people is not for them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -817,7 +846,7 @@ async fn what_ends_while_a_visit_is_made_wins() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_visit_in_a_browser_is_a_cookie_of_the_other_organization() {
     let mut s = SignedIn::agreed().await;
-    s.app = web_app_at(&s.e.st, &s.keys, SIGN_IN);
+    s.opens_to_browsers().await;
     // As long as the organization lets a session in a browser last, which is not as long as at home.
     let short = json!({"spec": {"web_session_seconds": 900}});
     s.e.done("PATCH", "/v1/orgs/partner", short).await;

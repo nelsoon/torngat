@@ -263,8 +263,9 @@ impl Loads {
         later: bool,
         asked: impl Into<AskedFor>,
     ) -> Result<Loaded, ApiError> {
-        let checked = checked.into();
-        let plan = Plan::new(who, on, checked, asked)?;
+        let (checked, asked) = (checked.into(), asked.into());
+        let mut plan = Plan::new(who, on, checked, asked.permission)?;
+        plan.stops_a_provider = asked.stops_a_provider;
         if plan.nodes.is_empty() && !(later && checked.record.is_some()) {
             return Ok(Loaded::default());
         }
@@ -501,6 +502,10 @@ struct Plan {
     /// code are stored. Of the rest that is read for a user it needs nothing, and nothing of that can
     /// refuse it: no role binding, provider, tag or deny rule. Custom roles are read when it gives a role.
     emergency: Option<[Key; 2]>,
+    /// Whether it is for the stop of an identity provider, and nothing else (Q762 a). A provider whose
+    /// record cannot be read is then left out, and gives nobody anything. A person whose own provider is
+    /// not among those that can be read is refused as for all else.
+    stops_a_provider: bool,
     /// For a guest, what is read of their own organization, after everything else. The providers of
     /// the one they visit are not read then: none of them vouches for the guest, and beside the
     /// guest's own the longest would not fit [`torngat_store::MAX_SET_BYTES`].
@@ -550,6 +555,7 @@ impl Plan {
             prefixes: Vec::new(),
             rules: user && *on != Scope::Platform && asked.is_some_and(Permission::deniable),
             emergency,
+            stops_a_provider: false,
             at_home,
         };
         match on {

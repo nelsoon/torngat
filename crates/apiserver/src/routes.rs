@@ -2990,7 +2990,7 @@ mod tests {
         // passes. A change that comes here is decided as one of `KNOWN`: those that are here make a
         // session, as a frozen customer's people still sign in and read, its emergency account too, also
         // at another organization that agreed, where they change nothing either, and end one's own.
-        const NO_PERMISSION: [&str; 15] = [
+        const NO_PERMISSION: [&str; 16] = [
             "GET /v1/version",
             "GET /v1/roles",
             "GET /v1/roles/{role}",
@@ -2998,6 +2998,7 @@ mod tests {
             "POST /v1/orgs/{org}/sessions",
             "GET /v1/orgs/{org}/sessions/current",
             "DELETE /v1/orgs/{org}/sessions/current",
+            "GET /v1/orgs/{org}/signIn",
             "POST /v1/orgs/{org}/visits",
             "POST /v1/orgs/{org}/emergency:challenge",
             "POST /v1/orgs/{org}/emergency:signIn",
@@ -3734,6 +3735,7 @@ GET /v1/orgs/{org}/whoami signed-in
 POST /v1/orgs/{org}/sessions exchange
 GET /v1/orgs/{org}/sessions/current own-session
 DELETE /v1/orgs/{org}/sessions/current own-session
+GET /v1/orgs/{org}/signIn nobody-known
 POST /v1/orgs/{org}/visits own-session
 POST /v1/orgs/{org}/emergency:challenge nobody-known
 POST /v1/orgs/{org}/emergency:signIn nobody-known
@@ -4079,6 +4081,7 @@ GET /v1/orgs/{org}/whoami: who belongs
 POST /v1/orgs/{org}/sessions: a provider's token
 GET /v1/orgs/{org}/sessions/current: whose session it is
 DELETE /v1/orgs/{org}/sessions/current: whose session it is
+GET /v1/orgs/{org}/signIn: nobody known
 POST /v1/orgs/{org}/visits: whose session it is
 POST /v1/orgs/{org}/emergency:challenge: nobody known
 POST /v1/orgs/{org}/emergency:signIn: nobody known

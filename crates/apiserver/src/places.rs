@@ -419,7 +419,7 @@ impl Places {
 
     /// The places taken: by requests being served, and by tasks that outlived theirs.
     #[cfg(test)]
-    fn in_flight(&self) -> u32 {
+    pub(crate) fn in_flight(&self) -> u32 {
         self.lock().in_flight(&self.0.bounds)
     }
 

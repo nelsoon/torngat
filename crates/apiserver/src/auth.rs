@@ -47,7 +47,8 @@ use crate::conditions::{Question, judge};
 use crate::error::WouldDo;
 use crate::handlers::{name, project_scope};
 use crate::load::visitor::{CheckedBy, Visitor};
-use crate::load::{Loaded, Loads, NodeRead, Stamp};
+use crate::load::{AskedFor, Loaded, Loads, NodeRead, Stamp};
+use crate::places::Held;
 use crate::role_bindings::role_as;
 use crate::routes::{self, Access, Place, ScopeFrom, Side};
 use crate::sending::Answers;
@@ -1034,6 +1035,9 @@ enum On {
     /// The same, by a method that a freeze does not refuse though it does refuse its permission
     /// ([`routes::Needs::past_a_freeze`]).
     PastAFreeze(Scope),
+    /// The same, by the stop of an identity provider of the organization: nor does another one's record
+    /// that cannot be read refuse it ([`routes::Needs::stops_a_provider`]).
+    Stop(Scope),
     /// The same, on a route for whoever belongs there that is for guests too ([`is_for_guests`]).
     WithGuests(Scope),
     /// A node that the operators' side serves, asked of the customers' (#553): answered as one that
@@ -1069,7 +1073,9 @@ impl On {
             Scope::Platform => false,
         };
         match self {
-            Self::Node(of) | Self::PastAFreeze(of) | Self::WithGuests(of) if elsewhere(&of) => {
+            Self::Node(of) | Self::PastAFreeze(of) | Self::Stop(of) | Self::WithGuests(of)
+                if elsewhere(&of) =>
+            {
                 Self::Elsewhere(of)
             }
             on => on,
@@ -1080,16 +1086,18 @@ impl On {
         use torngat_iam::Scope as InPath;
         match self {
             Self::Operation(id) => InPath::Operation { id },
-            Self::Node(of) | Self::PastAFreeze(of) | Self::WithGuests(of) | Self::Elsewhere(of) => {
-                match of {
-                    Scope::Platform => InPath::Platform,
-                    Scope::Organization { org } => InPath::Organization { org: org.as_str() },
-                    Scope::Project { org, project } => InPath::Project {
-                        org: org.as_str(),
-                        project: project.as_str(),
-                    },
-                }
-            }
+            Self::Node(of)
+            | Self::PastAFreeze(of)
+            | Self::Stop(of)
+            | Self::WithGuests(of)
+            | Self::Elsewhere(of) => match of {
+                Scope::Platform => InPath::Platform,
+                Scope::Organization { org } => InPath::Organization { org: org.as_str() },
+                Scope::Project { org, project } => InPath::Project {
+                    org: org.as_str(),
+                    project: project.as_str(),
+                },
+            },
         }
     }
 }
@@ -1135,11 +1143,13 @@ async fn needs_of(route: Option<&routes::Route>, req: &mut Request) -> Result<As
     };
     let (permission, scope) =
         asked.ok_or_else(|| ApiError::Internal(format!("{access:?}: no scope in its path")))?;
-    let past_a_freeze = matches!(access, Access::Needs(needs) if needs.passes_a_freeze(&params));
-    let on = match On::new(scope)? {
-        On::Node(on) if past_a_freeze => On::PastAFreeze(on),
-        On::Node(on) if route.is_some_and(is_for_guests) => On::WithGuests(on),
-        on => on,
+    let on = match (On::new(scope)?, access) {
+        (On::Node(on), Access::Needs(needs)) if needs.stops_a_provider(&params) => On::Stop(on),
+        (On::Node(on), Access::Needs(needs)) if needs.passes_a_freeze(&params) => {
+            On::PastAFreeze(on)
+        }
+        (On::Node(on), _) if route.is_some_and(is_for_guests) => On::WithGuests(on),
+        (on, _) => on,
     };
     Ok(match access {
         Access::Session => Asked::Session(on),
@@ -1298,7 +1308,7 @@ async fn belongs(
         ApiError::NotOf(on.scope().to_string())
     };
     let node = match on {
-        On::Node(node) | On::PastAFreeze(node) | On::WithGuests(node) => node,
+        On::Node(node) | On::PastAFreeze(node) | On::Stop(node) | On::WithGuests(node) => node,
         On::Elsewhere(_) if who == Who::Key => return Err(ApiError::OnOperatorsSide),
         On::Elsewhere(_) => return Err(refused()),
         On::Operation(_) => {
@@ -1368,14 +1378,14 @@ async fn decide(
     }
     let checked = caller.checked.as_ref();
     let mut read = match on {
-        On::Node(on) | On::PastAFreeze(on) | On::WithGuests(on) => {
+        On::Node(of) | On::PastAFreeze(of) | On::Stop(of) | On::WithGuests(of) => {
             let loads = &state.loads;
             let asked = AskedFor {
                 permission: Some(permission),
                 stops_a_provider: matches!(on, On::Stop(_)),
             };
             loads
-                .read(&state.seam, &who, on, caller.checked_by(), later, asked)
+                .read(&state.seam, &who, of, caller.checked_by(), later, asked)
                 .await?
         }
         On::Elsewhere(on) => Loads::absent(&who, on, permission)?,
@@ -1389,7 +1399,7 @@ async fn decide(
         return Ok(None);
     }
     session::still_vouched(caller, &read)?;
-    if let On::PastAFreeze(_) = on {
+    if let On::PastAFreeze(_) | On::Stop(_) = on {
         read.pass_freezes();
     }
     let scope = on.scope();

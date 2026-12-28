@@ -24,8 +24,12 @@ use torngat_api::Name;
 use torngat_oidc::ProviderKeys;
 use zeroize::Zeroizing;
 
-use crate::ApiError;
 use crate::auth::session::SentToken;
+use crate::{ApiError, Listener};
+
+/// A browser that was here comes back over TLS alone, for a year. The names beside this one are not
+/// spoken for.
+const TLS_ONLY: HeaderValue = HeaderValue::from_static("max-age=31536000");
 
 /// How long a browser keeps the answer to its question whether it may send a request, in seconds.
 const PREFLIGHT_KEPT: HeaderValue = HeaderValue::from_static("600");
