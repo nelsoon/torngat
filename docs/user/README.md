@@ -119,6 +119,7 @@ GET /v1/orgs/{org}/catalog/networks        GET /v1/orgs/{org}/catalog/networks/{
 - Each has its `metadata.name`, `uid` and `create_time`. An image that is not ready, a network that is not open to
   projects, and anything being deleted is not in the catalog: it answers `404 NOT_FOUND`.
 - Lists take `page_size` (100, at most 1000) and `page_token`: while an answer has a `next_page_token`, ask again with it.
+  A page ends at 4 MiB, so it can have fewer objects than you asked for and not be the last.
 - With the [command-line client](../admin/cli.md#what-the-platform-offers): `torngat catalog images --org acme`,
   `catalog volume-types`, `catalog networks`, and with a name, such as `catalog images debian-13 --org acme`, that one whole.
 

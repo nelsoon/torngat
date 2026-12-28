@@ -36,10 +36,11 @@ use crate::auth::proof::{answered, one_failed};
 use crate::auth::{Authorized, account_of};
 use crate::crud::{Change, Input, Kind, Params, invalid, new_object, update_object};
 use crate::handlers::{
-    DEFAULT_PAGE, ListQuery, ListResponse, body, decode, in_own_task, last_segment, name, page,
-    project_scope, query,
+    ListQuery, ListResponse, body, decode, in_own_task, last_segment, name, page, project_scope,
+    query,
 };
 use crate::merge::Update;
+use crate::pages::{DEFAULT_PAGE, MAX_PAGE, Page};
 use crate::revision::etag;
 use crate::{ApiError, AppState};
 
@@ -364,34 +365,25 @@ pub(crate) async fn list_shown<S, So>(
     of: impl Fn(&Name) -> Scope,
 ) -> Result<Json<ListResponse<Object<S, So>>>, ApiError>
 where
-    S: DeserializeOwned,
-    So: DeserializeOwned + Default + Phased,
+    S: DeserializeOwned + Serialize,
+    So: DeserializeOwned + Default + Phased + Serialize,
 {
     let token = q.page_token.as_deref();
     let mut after = token
         .map(|t| name("page_token", t).and_then(|n| state_key(&of(&n))))
         .transpose()?;
-    let (records, next_page_token) =
-        page(st, q, &kind.prefix(scope)?, |n| kind.key(scope, n)).await?;
-    let mut read = Vec::with_capacity(records.len());
-    for (key, v) in records {
+    let records = page(st, q, &kind.prefix(scope)?, |n| kind.key(scope, n)).await?;
+    let read = records.map(|(key, v)| {
         let of = of(&name(kind.segment, last_segment(&key))?);
         let obj: Object<S, So> = decode_record(st, &of, v)?;
-        read.push((state_key(&of)?, of, obj));
-    }
-    let mut items = Vec::with_capacity(read.len());
-    let Some((last, ..)) = read.last() else {
-        return Ok(Json(ListResponse {
-            items,
-            next_page_token,
-        }));
-    };
+        Ok((state_key(&of)?, of, obj))
+    })?;
     // More state keys than records: a gone organization keeps its own.
     let prefix = Prefix::new("tenancy", state_segments(kind, scope))
         .map_err(|e| ApiError::Internal(e.to_string()))?;
-    let size = read.len().max(DEFAULT_PAGE);
+    let size = read.items().len().max(DEFAULT_PAGE);
     let mut states: HashMap<Key, Versioned> = HashMap::new();
-    loop {
+    while let Some((last, ..)) = read.items().last() {
         let rows = st.seam.list(&prefix, after.as_ref(), size).await?;
         after = rows.last().map(|(k, _)| k.clone());
         let more = rows.len() == size && after.as_ref().is_some_and(|k| k < last);
@@ -400,18 +392,22 @@ where
             break;
         }
     }
-    for (key, of, obj) in read {
+    let (read, next) = read.parts();
+    let mut page = Page::new(Some(MAX_PAGE));
+    for (token, (key, of, obj)) in read {
         let state = states.get(&key);
         let state = state.map(|v| decode_state(&of, v)).transpose()?;
-        items.extend(match state {
+        let item = match state {
             Some(s) if s.uid == obj.metadata.uid => shown(obj, s.state),
             _ => load(st, &of).await?,
-        });
+        };
+        if let Some(item) = item
+            && !page.push(token, item)
+        {
+            break;
+        }
     }
-    Ok(Json(ListResponse {
-        items,
-        next_page_token,
-    }))
+    Ok(Json(page.end(next)))
 }
 
 /// The write of the new object `of`: its record and its state key, where neither is.

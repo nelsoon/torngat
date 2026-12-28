@@ -39,7 +39,7 @@ fn each_file(mut f: impl FnMut(&str, &str)) {
 }
 
 /// The function that byte `at` of `code` is in.
-fn function(code: &str, at: usize) -> &str {
+pub(crate) fn function(code: &str, at: usize) -> &str {
     let (_, named) = code[..at].rsplit_once("fn ").unwrap();
     named.split(['(', '<']).next().unwrap()
 }
@@ -48,7 +48,15 @@ fn function(code: &str, at: usize) -> &str {
 /// is called on the handle, or what it is handed to (for one that is given a name, whatever call is
 /// open there).
 fn uses_of_the_store() -> BTreeSet<String> {
-    const READS: [&str; 6] = ["get", "list", "read_prefixes", "read_set", "node", "view"];
+    const READS: [&str; 7] = [
+        "get",
+        "list",
+        "list_within",
+        "read_prefixes",
+        "read_set",
+        "node",
+        "view",
+    ];
     let mut uses = BTreeSet::new();
     each_file(|file, code| {
         // A line that breaks before the dot is one call.

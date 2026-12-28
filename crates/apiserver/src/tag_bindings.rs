@@ -23,12 +23,10 @@ use uuid::Uuid;
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
-use crate::handlers::{
-    DEFAULT_PAGE, ListQuery, ListResponse, MAX_PAGE, body, in_own_task, last_segment, name, now,
-    query,
-};
+use crate::handlers::{ListQuery, ListResponse, body, in_own_task, last_segment, name, now, query};
 use crate::load::node;
 use crate::merge::Only;
+use crate::pages;
 use crate::role_bindings::{still_there, write_on};
 use crate::tags::{Named, keys_of, tags_at};
 use crate::tenancy::{Body, changed, log_change, path, resolved, state_key, state_now, unreadable};
@@ -88,9 +86,7 @@ pub async fn list_tag_bindings(
         }
     }
     all.retain(|key_uid, _| Some(*key_uid) > after);
-    let size = q.page_size.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
-    let more = all.len() > size;
-    let mut items: Vec<_> = all.into_values().take(size).collect();
+    let mut items: Vec<_> = all.into_values().collect();
     for (at, v) in st.seam.list(&keys_of(&org)?, None, usize::MAX).await? {
         let Ok(key) = StoredTagKey::decode(last_segment(&at), &v.value) else {
             continue;
@@ -100,10 +96,8 @@ pub async fn list_tag_bindings(
             (tag.key, tag.value) = (Some(key.name), value.map(|v| v.name));
         }
     }
-    Ok(Show(ListResponse {
-        next_page_token: items.last().filter(|_| more).map(|t| t.key_uid.to_string()),
-        items,
-    }))
+    let items = items.into_iter().map(|t| (t.key_uid.to_string(), t));
+    Ok(Show(pages::of(q.page_size, items, None)))
 }
 
 /// What a request changes of the tags of a node.

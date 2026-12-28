@@ -398,7 +398,7 @@
         "type": "object"
       },
       "CatalogImageList": {
-        "description": "One page of a list.",
+        "description": "One page of a list. It can have fewer items than asked for, or none, and not be the last.",
         "properties": {
           "items": {
             "items": {
@@ -407,7 +407,7 @@
             "type": "array"
           },
           "next_page_token": {
-            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one.",
+            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one only.",
             "type": [
               "string",
               "null"
@@ -490,7 +490,7 @@
         "type": "object"
       },
       "CatalogNetworkList": {
-        "description": "One page of a list.",
+        "description": "One page of a list. It can have fewer items than asked for, or none, and not be the last.",
         "properties": {
           "items": {
             "items": {
@@ -499,7 +499,7 @@
             "type": "array"
           },
           "next_page_token": {
-            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one.",
+            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one only.",
             "type": [
               "string",
               "null"
@@ -551,7 +551,7 @@
         "type": "object"
       },
       "CatalogVolumeTypeList": {
-        "description": "One page of a list.",
+        "description": "One page of a list. It can have fewer items than asked for, or none, and not be the last.",
         "properties": {
           "items": {
             "items": {
@@ -560,7 +560,7 @@
             "type": "array"
           },
           "next_page_token": {
-            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one.",
+            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one only.",
             "type": [
               "string",
               "null"
@@ -1192,7 +1192,7 @@
         "type": "object"
       },
       "CustomLimitViewList": {
-        "description": "One page of a list.",
+        "description": "One page of a list. It can have fewer items than asked for, or none, and not be the last.",
         "properties": {
           "items": {
             "items": {
@@ -1201,7 +1201,7 @@
             "type": "array"
           },
           "next_page_token": {
-            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one.",
+            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one only.",
             "type": [
               "string",
               "null"
@@ -1599,7 +1599,7 @@
         "type": "object"
       },
       "DenyRuleList": {
-        "description": "One page of a list.",
+        "description": "One page of a list. It can have fewer items than asked for, or none, and not be the last.",
         "properties": {
           "items": {
             "items": {
@@ -1608,7 +1608,7 @@
             "type": "array"
           },
           "next_page_token": {
-            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one.",
+            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one only.",
             "type": [
               "string",
               "null"
@@ -2433,7 +2433,7 @@
         "type": "object"
       },
       "FreezeViewList": {
-        "description": "One page of a list.",
+        "description": "One page of a list. It can have fewer items than asked for, or none, and not be the last.",
         "properties": {
           "items": {
             "items": {
@@ -2442,7 +2442,7 @@
             "type": "array"
           },
           "next_page_token": {
-            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one.",
+            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one only.",
             "type": [
               "string",
               "null"
@@ -2739,7 +2739,7 @@
         "type": "object"
       },
       "IamRoleList": {
-        "description": "One page of a list.",
+        "description": "One page of a list. It can have fewer items than asked for, or none, and not be the last.",
         "properties": {
           "items": {
             "items": {
@@ -2748,7 +2748,7 @@
             "type": "array"
           },
           "next_page_token": {
-            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one.",
+            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one only.",
             "type": [
               "string",
               "null"
@@ -3085,7 +3085,7 @@
         "type": "object"
       },
       "IdentityProviderViewList": {
-        "description": "One page of a list.",
+        "description": "One page of a list. It can have fewer items than asked for, or none, and not be the last.",
         "properties": {
           "items": {
             "items": {
@@ -3094,7 +3094,7 @@
             "type": "array"
           },
           "next_page_token": {
-            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one.",
+            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one only.",
             "type": [
               "string",
               "null"
@@ -3380,7 +3380,7 @@
         "type": "object"
       },
       "ImageViewList": {
-        "description": "One page of a list.",
+        "description": "One page of a list. It can have fewer items than asked for, or none, and not be the last.",
         "properties": {
           "items": {
             "items": {
@@ -3389,7 +3389,7 @@
             "type": "array"
           },
           "next_page_token": {
-            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one.",
+            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one only.",
             "type": [
               "string",
               "null"
@@ -3770,7 +3770,7 @@
         "type": "object"
       },
       "InstanceViewList": {
-        "description": "One page of a list.",
+        "description": "One page of a list. It can have fewer items than asked for, or none, and not be the last.",
         "properties": {
           "items": {
             "items": {
@@ -3779,7 +3779,7 @@
             "type": "array"
           },
           "next_page_token": {
-            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one.",
+            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one only.",
             "type": [
               "string",
               "null"
@@ -4196,7 +4196,7 @@
         "type": "object"
       },
       "NetworkViewList": {
-        "description": "One page of a list.",
+        "description": "One page of a list. It can have fewer items than asked for, or none, and not be the last.",
         "properties": {
           "items": {
             "items": {
@@ -4205,7 +4205,7 @@
             "type": "array"
           },
           "next_page_token": {
-            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one.",
+            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one only.",
             "type": [
               "string",
               "null"
@@ -4381,7 +4381,7 @@
         "type": "object"
       },
       "OperationList": {
-        "description": "One page of a list.",
+        "description": "One page of a list. It can have fewer items than asked for, or none, and not be the last.",
         "properties": {
           "items": {
             "items": {
@@ -4390,7 +4390,7 @@
             "type": "array"
           },
           "next_page_token": {
-            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one.",
+            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one only.",
             "type": [
               "string",
               "null"
@@ -4563,7 +4563,7 @@
         "type": "object"
       },
       "OutsideAgreementList": {
-        "description": "One page of a list.",
+        "description": "One page of a list. It can have fewer items than asked for, or none, and not be the last.",
         "properties": {
           "items": {
             "items": {
@@ -4572,7 +4572,7 @@
             "type": "array"
           },
           "next_page_token": {
-            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one.",
+            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one only.",
             "type": [
               "string",
               "null"
@@ -5055,7 +5055,7 @@
         "type": "object"
       },
       "ProjectViewList": {
-        "description": "One page of a list.",
+        "description": "One page of a list. It can have fewer items than asked for, or none, and not be the last.",
         "properties": {
           "items": {
             "items": {
@@ -5064,7 +5064,7 @@
             "type": "array"
           },
           "next_page_token": {
-            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one.",
+            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one only.",
             "type": [
               "string",
               "null"
@@ -5117,7 +5117,7 @@
         "type": "object"
       },
       "RoleBindingList": {
-        "description": "One page of a list.",
+        "description": "One page of a list. It can have fewer items than asked for, or none, and not be the last.",
         "properties": {
           "items": {
             "items": {
@@ -5126,7 +5126,7 @@
             "type": "array"
           },
           "next_page_token": {
-            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one.",
+            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one only.",
             "type": [
               "string",
               "null"
@@ -5443,7 +5443,7 @@
         "type": "object"
       },
       "ServiceAccountList": {
-        "description": "One page of a list.",
+        "description": "One page of a list. It can have fewer items than asked for, or none, and not be the last.",
         "properties": {
           "items": {
             "items": {
@@ -5452,7 +5452,7 @@
             "type": "array"
           },
           "next_page_token": {
-            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one.",
+            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one only.",
             "type": [
               "string",
               "null"
@@ -5796,7 +5796,7 @@
         "type": "object"
       },
       "TagBindingList": {
-        "description": "One page of a list.",
+        "description": "One page of a list. It can have fewer items than asked for, or none, and not be the last.",
         "properties": {
           "items": {
             "items": {
@@ -5805,7 +5805,7 @@
             "type": "array"
           },
           "next_page_token": {
-            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one.",
+            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one only.",
             "type": [
               "string",
               "null"
@@ -5872,7 +5872,7 @@
         "type": "object"
       },
       "TagKeyList": {
-        "description": "One page of a list.",
+        "description": "One page of a list. It can have fewer items than asked for, or none, and not be the last.",
         "properties": {
           "items": {
             "items": {
@@ -5881,7 +5881,7 @@
             "type": "array"
           },
           "next_page_token": {
-            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one.",
+            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one only.",
             "type": [
               "string",
               "null"
@@ -6420,7 +6420,7 @@
         "type": "object"
       },
       "VolumeViewList": {
-        "description": "One page of a list.",
+        "description": "One page of a list. It can have fewer items than asked for, or none, and not be the last.",
         "properties": {
           "items": {
             "items": {
@@ -6429,7 +6429,7 @@
             "type": "array"
           },
           "next_page_token": {
-            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one.",
+            "description": "Given back as `page_token`, it asks for the next page. Absent on the last one only.",
             "type": [
               "string",
               "null"
@@ -6810,7 +6810,7 @@
             }
           },
           {
-            "description": "Most objects in a page: 100 if absent, never more than 1000.",
+            "description": "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more would be over 4 MiB: only a page without `next_page_token` is the last.",
             "in": "query",
             "name": "page_size",
             "required": false,
@@ -7024,7 +7024,7 @@
             }
           },
           {
-            "description": "Most objects in a page: 100 if absent, never more than 1000.",
+            "description": "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more would be over 4 MiB: only a page without `next_page_token` is the last.",
             "in": "query",
             "name": "page_size",
             "required": false,
@@ -7238,7 +7238,7 @@
             }
           },
           {
-            "description": "Most objects in a page: 100 if absent, never more than 1000.",
+            "description": "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more would be over 4 MiB: only a page without `next_page_token` is the last.",
             "in": "query",
             "name": "page_size",
             "required": false,
@@ -7728,7 +7728,7 @@
             }
           },
           {
-            "description": "Most objects in a page: 100 if absent, never more than 1000.",
+            "description": "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more would be over 4 MiB: only a page without `next_page_token` is the last.",
             "in": "query",
             "name": "page_size",
             "required": false,
@@ -8335,7 +8335,7 @@
             }
           },
           {
-            "description": "Most objects in a page: 100 if absent, never more than 1000.",
+            "description": "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more would be over 4 MiB: only a page without `next_page_token` is the last.",
             "in": "query",
             "name": "page_size",
             "required": false,
@@ -9295,7 +9295,7 @@
             }
           },
           {
-            "description": "Most objects in a page: 100 if absent, never more than 1000.",
+            "description": "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more would be over 4 MiB: only a page without `next_page_token` is the last.",
             "in": "query",
             "name": "page_size",
             "required": false,
@@ -9408,7 +9408,7 @@
             }
           },
           {
-            "description": "Most objects in a page: 100 if absent, never more than 1000.",
+            "description": "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more would be over 4 MiB: only a page without `next_page_token` is the last.",
             "in": "query",
             "name": "page_size",
             "required": false,
@@ -10135,7 +10135,7 @@
             }
           },
           {
-            "description": "Most objects in a page: 100 if absent, never more than 1000.",
+            "description": "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more would be over 4 MiB: only a page without `next_page_token` is the last.",
             "in": "query",
             "name": "page_size",
             "required": false,
@@ -10694,7 +10694,7 @@
             }
           },
           {
-            "description": "Most objects in a page: 100 if absent, never more than 1000.",
+            "description": "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more would be over 4 MiB: only a page without `next_page_token` is the last.",
             "in": "query",
             "name": "page_size",
             "required": false,
@@ -11254,7 +11254,7 @@
             }
           },
           {
-            "description": "Most objects in a page: 100 if absent, never more than 1000.",
+            "description": "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more would be over 4 MiB: only a page without `next_page_token` is the last.",
             "in": "query",
             "name": "page_size",
             "required": false,
@@ -12152,7 +12152,7 @@
             }
           },
           {
-            "description": "Most objects in a page: 100 if absent, never more than 1000.",
+            "description": "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more would be over 4 MiB: only a page without `next_page_token` is the last.",
             "in": "query",
             "name": "page_size",
             "required": false,
@@ -12992,7 +12992,7 @@
             }
           },
           {
-            "description": "Most objects in a page: 100 if absent, never more than 1000.",
+            "description": "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more would be over 4 MiB: only a page without `next_page_token` is the last.",
             "in": "query",
             "name": "page_size",
             "required": false,
@@ -13578,7 +13578,7 @@
             }
           },
           {
-            "description": "Most objects in a page: 100 if absent, never more than 1000.",
+            "description": "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more would be over 4 MiB: only a page without `next_page_token` is the last.",
             "in": "query",
             "name": "page_size",
             "required": false,
@@ -13912,7 +13912,7 @@
             }
           },
           {
-            "description": "Most objects in a page: 100 if absent, never more than 1000.",
+            "description": "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more would be over 4 MiB: only a page without `next_page_token` is the last.",
             "in": "query",
             "name": "page_size",
             "required": false,
@@ -14443,7 +14443,7 @@
             }
           },
           {
-            "description": "Most objects in a page: 100 if absent, never more than 1000.",
+            "description": "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more would be over 4 MiB: only a page without `next_page_token` is the last.",
             "in": "query",
             "name": "page_size",
             "required": false,
@@ -14748,7 +14748,7 @@
             }
           },
           {
-            "description": "Most objects in a page: 100 if absent, never more than 1000.",
+            "description": "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more would be over 4 MiB: only a page without `next_page_token` is the last.",
             "in": "query",
             "name": "page_size",
             "required": false,
@@ -15335,7 +15335,7 @@
             }
           },
           {
-            "description": "Most objects in a page: 100 if absent, never more than 1000.",
+            "description": "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more would be over 4 MiB: only a page without `next_page_token` is the last.",
             "in": "query",
             "name": "page_size",
             "required": false,
@@ -15731,7 +15731,7 @@
             }
           },
           {
-            "description": "Most objects in a page: 100 if absent, never more than 1000.",
+            "description": "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more would be over 4 MiB: only a page without `next_page_token` is the last.",
             "in": "query",
             "name": "page_size",
             "required": false,
@@ -16335,7 +16335,7 @@
             }
           },
           {
-            "description": "Most objects in a page: 100 if absent, never more than 1000.",
+            "description": "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more would be over 4 MiB: only a page without `next_page_token` is the last.",
             "in": "query",
             "name": "page_size",
             "required": false,
@@ -17474,7 +17474,7 @@
             }
           },
           {
-            "description": "Most objects in a page: 100 if absent, never more than 1000.",
+            "description": "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more would be over 4 MiB: only a page without `next_page_token` is the last.",
             "in": "query",
             "name": "page_size",
             "required": false,
@@ -17752,7 +17752,7 @@
             }
           },
           {
-            "description": "Most objects in a page: 100 if absent, never more than 1000.",
+            "description": "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more would be over 4 MiB: only a page without `next_page_token` is the last.",
             "in": "query",
             "name": "page_size",
             "required": false,
@@ -18499,7 +18499,7 @@
         "operationId": "iam.predefinedRoles.list",
         "parameters": [
           {
-            "description": "Most objects in a page: 100 if absent, never more than 1000.",
+            "description": "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more would be over 4 MiB: only a page without `next_page_token` is the last.",
             "in": "query",
             "name": "page_size",
             "required": false,

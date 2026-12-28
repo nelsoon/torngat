@@ -40,13 +40,12 @@ use crate::answer::Show;
 use crate::auth::{Authorized, Own, no_such_role};
 use crate::conditions::save::Checked;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
-use crate::handlers::{
-    DEFAULT_PAGE, ListResponse, MAX_PAGE, body, in_own_task, last_segment, now, query, store_key,
-};
+use crate::handlers::{ListResponse, body, in_own_task, last_segment, now, query, store_key};
 use crate::identity_providers::{no_such_provider, uid_to_name, whole_record};
 use crate::load::{NodeRead, SearchTurn, custom_roles, decoded, given_on, node};
 use crate::merge::Tagged;
 use crate::outside::{Agreed, Others, agreed_with, not_agreed};
+use crate::pages;
 use crate::revision::etag;
 use crate::service_accounts::{account_key, no_such_account, unreadable_account};
 use crate::tenancy::delete::state_as;
@@ -1031,7 +1030,6 @@ pub async fn list_role_bindings(
         binding_key(&on.of, t).map_err(|_| invalid("page_token is no id of a role binding"))?;
     }
     let mut given = Given::read(&st, on, false).await?;
-    let size = q.page_size.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
     // One that cannot be read says no role.
     let asked = |b: &StoredBinding| {
         role.as_ref().is_none_or(|role| {
@@ -1041,17 +1039,17 @@ pub async fn list_role_bindings(
     };
     // In the order of their ids, which is their keys'.
     let after = |b: &StoredBinding| q.page_token.as_ref().is_none_or(|t| b.id > *t);
-    let (these, next_page_token) = {
+    let (these, next) = {
         let all = given.on.bindings.iter();
         let mut left = all.filter(|b| after(b) && asked(b)).peekable();
+        let size = pages::size(q.page_size);
         let these: Vec<_> = left.by_ref().take(size).cloned().collect();
         let next = left.peek().and(these.last()).map(|b| b.id.clone());
         (these, next)
     };
-    Ok(Show(ListResponse {
-        items: given.show(&st, &these).await?,
-        next_page_token,
-    }))
+    let shown = given.show(&st, &these).await?;
+    let items = these.into_iter().map(|b| b.id).zip(shown);
+    Ok(Show(pages::of(q.page_size, items, next)))
 }
 
 pub async fn get_role_binding(

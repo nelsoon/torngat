@@ -829,17 +829,17 @@ pub async fn list_nodes(
     let q = query(q)?;
     let prefix =
         Prefix::new("platform", ["nodes"]).map_err(|e| ApiError::Internal(e.to_string()))?;
-    let Json(mut page) = list::<NodeSpec, NodeStatus>(&st, q, &prefix, node_key).await?;
+    let mut found = list::<NodeSpec, NodeStatus>(&st, q, &prefix, node_key).await?;
     let members = super::members::read(&st).await?;
     // The page's records are read together (#160), after the nodes' own.
-    let names: Vec<&Name> = page.items.iter().map(|n| &n.metadata.name).collect();
+    let names: Vec<&Name> = found.items().iter().map(|n| &n.metadata.name).collect();
     let records = NodeRecords::read(&st, &names).await?;
     // The instances by node are read once for the page, by the first node with a removal.
     let mut holders = None;
-    for node in &mut page.items {
+    for node in found.items_mut() {
         with_server_status(&st, node, &members, &records, &mut holders).await?;
     }
-    Ok(Json(page))
+    Ok(Json(found.page()))
 }
 
 #[cfg(all(test, feature = "test-util"))]

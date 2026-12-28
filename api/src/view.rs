@@ -192,13 +192,13 @@ shown!(
 impl<T: Shown> sealed::Sealed for List<T> {}
 impl<T: Shown> Shown for List<T> {}
 
-/// One page of a list.
+/// One page of a list. It can have fewer items than asked for, or none, and not be the last.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[cfg_attr(feature = "schema", schemars(rename = "{T}List"))]
 pub struct List<T> {
     pub items: Vec<T>,
-    /// Given back as `page_token`, it asks for the next page. Absent on the last one.
+    /// Given back as `page_token`, it asks for the next page. Absent on the last one only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_page_token: Option<String>,
 }

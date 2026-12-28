@@ -19,3 +19,4 @@
 15 96242af1b0b173bb073860b04cd741175c03faaff85186b508372d41ab4669ce number raised: Uid.New, the uids of what the customers' API makes, and the store failure of a create that says another (#571)
 16 ebcf943738608a2c0944f21edfba8a82ba00d4ec494c8ea11dc77c8981ee1ab1 number raised: the scheduler's state, said by the scheduling program on a stream of its own socket (Scheduling.State) and asked by the operators' API and the serving program (SchedulerState) (#571 AS-3)
 17 432a89e2ae355ffa8603615583b0e516465392ef80906b9deb8887677d23ef84 number raised: the customers' program says on its own socket that it serves (Serving.State) (#571)
+18 97db9cad68e4712de836f439746ff2fcffd4cf71d956c8bdff2cd956185f42e7 number raised: List within a bound of bytes, whose last page says whether more follows (#555)

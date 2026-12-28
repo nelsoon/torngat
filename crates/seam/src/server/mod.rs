@@ -983,10 +983,17 @@ impl v1::store_server::Store for Handler {
             .transpose()
             .map_err(invalid)?;
         let limit = usize::try_from(m.limit).unwrap_or(usize::MAX);
-        let pages = match self.0.seam.list(&prefix, after.as_ref(), limit).await {
-            Ok(rows) => wire::pages(rows, None),
-            Err(e) => vec![wire::failed_page(e)],
+        let seam = &self.0.seam;
+        let pages = if let Some(most) = m.max_bytes {
+            // Capped by the store, as the rows are.
+            let most = usize::try_from(most).unwrap_or(usize::MAX);
+            let listed = seam.list_within(&prefix, after.as_ref(), limit, most).await;
+            listed.map(wire::listed_pages)
+        } else {
+            let rows = seam.list(&prefix, after.as_ref(), limit).await;
+            rows.map(|rows| wire::pages(rows, None))
         };
+        let pages = pages.unwrap_or_else(|e| vec![wire::failed_page(e)]);
         Ok(stream(pages, place))
     }
 

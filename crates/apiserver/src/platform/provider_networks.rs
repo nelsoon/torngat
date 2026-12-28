@@ -44,6 +44,7 @@ use crate::crud::{Change, Input, Params, any, invalid, put_held, update_object};
 use crate::handlers::{DeleteQuery, ListQuery, ListResponse, body, decode, name, query};
 use crate::merge::Update;
 use crate::networks::PROVIDER_NETWORKS;
+use crate::pages::Found;
 use crate::tenancy::Body;
 use crate::{ApiError, AppState};
 
@@ -108,7 +109,7 @@ pub async fn list_provider_networks(
     State(st): State<AppState>,
     q: Params<ListQuery>,
 ) -> Result<Json<ListResponse<ProviderNetwork>>, ApiError> {
-    let Json(mut page) = PROVIDER_NETWORKS.list(&st, &Scope::Platform, q).await?;
+    let found: Found<ProviderNetwork> = PROVIDER_NETWORKS.found(&st, &Scope::Platform, q).await?;
     // The page's objects read again with their records, from one view of every provider network
     // and record (two prefixes: one per item would pass the seam's limit), as `get` reads one; one
     // deleted since the page was read is left out.
@@ -118,17 +119,16 @@ pub async fn list_provider_networks(
     ];
     let (rows, _) = st.seam.read_prefixes(&prefixes).await?;
     let mut rows: std::collections::BTreeMap<Key, Versioned> = rows.into_iter().collect();
-    let mut items = Vec::new();
-    for n in page.items.iter().map(|pn| &pn.metadata.name) {
+    let found = found.filter_map(|pn| {
+        let n = &pn.metadata.name;
         let Some(obj) = rows.remove(&PROVIDER_NETWORKS.key(&Scope::Platform, n)?) else {
-            continue;
+            return Ok(None);
         };
         let mut pn: ProviderNetwork = decode(&st, obj)?;
         with_allocations(&mut pn, rows.get(&allocations_key(n)?));
-        items.push(pn);
-    }
-    page.items = items;
-    Ok(Json(page))
+        Ok(Some(pn))
+    })?;
+    Ok(Json(found.page()))
 }
 
 pub async fn update_provider_network(

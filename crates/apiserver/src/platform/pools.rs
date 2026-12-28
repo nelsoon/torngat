@@ -12,6 +12,7 @@ use crate::auth::Authorized;
 use crate::crud::{Input, Kind, Params, any};
 use crate::handlers::{DeleteQuery, ListQuery, ListResponse, body, decode, name, query};
 use crate::merge::Update;
+use crate::pages::Found;
 use crate::storage::{TYPES, VOLUMES};
 use crate::tenancy::Body;
 use crate::{ApiError, AppState};
@@ -67,12 +68,12 @@ pub async fn list_pools(
     State(st): State<AppState>,
     q: Params<ListQuery>,
 ) -> Result<Json<ListResponse<StoragePool>>, ApiError> {
-    let mut page: Json<ListResponse<StoragePool>> = POOLS.list(&st, &Scope::Platform, q).await?;
+    let mut found: Found<StoragePool> = POOLS.found(&st, &Scope::Platform, q).await?;
     // Long; reading one pool shows them.
-    for p in &mut page.items {
+    for p in found.items_mut() {
         p.status.reservations.clear();
     }
-    Ok(page)
+    Ok(Json(found.page()))
 }
 
 pub async fn update_pool(

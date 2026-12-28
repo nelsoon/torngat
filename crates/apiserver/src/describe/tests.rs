@@ -1208,7 +1208,7 @@ fn a_call_that_no_role_can_hold_is_told_as_the_keys_alone() {
 #[test]
 fn the_limits_told_are_the_servers() {
     use crate::console::{DEFAULT_BYTES, MAX_BYTES};
-    use crate::handlers::{DEFAULT_PAGE, MAX_PAGE};
+    use crate::pages::{DEFAULT_PAGE, MAX_PAGE, PAGE_BYTES};
     let text = |name: &str| {
         let mut all = texts::PARAMETERS.iter();
         all.find(|(n, _)| *n == name).unwrap().1
@@ -1219,6 +1219,7 @@ fn the_limits_told_are_the_servers() {
     assert!(page.contains(&format!(
         "{DEFAULT_PAGE} if absent, never more than {MAX_PAGE}"
     )));
+    assert!(page.contains(&format!("over {} MiB", PAGE_BYTES >> 20)));
 
     use torngat_api::{join, node};
     let life = (

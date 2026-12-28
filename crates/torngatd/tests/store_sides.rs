@@ -76,7 +76,8 @@
 //! a binding; a key put into a value (a transaction) by a function that does not write
 //! counts as read only (`platform/bootchecks`, deleted with a node by the API); a store reached
 //! under another name than those above; a key passed as a value from a function of one side to a
-//! function of another counts for the side that names it. Keys are told apart by keyspace, and by
+//! function of another counts for the side that names it; a page's read through a function that is
+//! given the prefix is a keyed call of its caller only for those of [`PAGE_READS`]. Keys are told apart by keyspace, and by
 //! their first segment in `platform` and `keys` (their second in `platform/settings` and
 //! `platform/raft`); a prefix read whole shows as `platform/raft/`. A function that writes counts
 //! every key it names as written, also those it only reads or puts in a condition. A store named
@@ -640,24 +641,55 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "the key of its caller: the handle that a request writes with, on the proof of its decision",
     ),
     (
+        "crates/apiserver/src/pages.rs",
+        "rows",
+        "the prefix of its caller, a list, which names it or is here itself (`PAGE_READS`)",
+    ),
+    (
+        "crates/apiserver/src/pages.rs",
+        "read",
+        "the prefix of its caller, as `rows`",
+    ),
+    (
+        "crates/apiserver/src/handlers.rs",
+        "page",
+        "the prefix of its caller, as `rows` of `pages.rs`",
+    ),
+    (
+        "crates/apiserver/src/handlers.rs",
+        "list",
+        "the prefix of its caller, as `rows` of `pages.rs`",
+    ),
+    (
+        "crates/apiserver/src/crud.rs",
+        "found",
+        "the prefix of the `Kind` it is a method of, named by the constant it is called on",
+    ),
+    (
         "crates/apiserver/src/catalog.rs",
         "list",
-        "the prefix of the platform's objects of the `Kind` it is given (`IMAGES`, `TYPES`, `PROVIDER_NETWORKS`)",
+        "the platform's objects of the `Kind` given, named by its caller's constant (`IMAGES`, `TYPES`, `PROVIDER_NETWORKS`)",
     ),
     (
         "crates/apiserver/src/platform/placement.rs",
         "list",
-        "the prefix of the `Kind` it is given (`INSTANCES`, `VOLUMES`, `IMAGES`), or the part of it of one organization or project",
+        "the prefix of the `Kind` given, named by its caller's constant (`INSTANCES`, `VOLUMES`, `IMAGES`), or the part of it \
+         of one organization or project",
+    ),
+    (
+        "crates/apiserver/src/freezes.rs",
+        "page",
+        "the prefix of its caller: the freezes in force or those lifted, all or those of an organization or project",
+    ),
+    (
+        "crates/apiserver/src/identity_providers.rs",
+        "list_of",
+        "the providers of the `Owner` it is given, as `has_room`",
     ),
     (
         "crates/apiserver/src/freezes.rs",
         "find_row",
         "the prefix of its caller: the freezes in force (`holds::prefix`), or the instances of an organization or project (`instances_of`)",
-    ),
-    (
-        "crates/apiserver/src/freezes.rs",
-        "page",
-        "the prefix of its caller, a list: the freezes in force or those lifted, all or those of an organization or project",
     ),
     (
         "crates/apiserver/src/crud.rs",
@@ -688,11 +720,6 @@ const KEYLESS: &[(&str, &str, &str)] = &[
         "crates/apiserver/src/crud.rs",
         "put_held",
         "the key in the `Change` its caller made: a `Kind`'s, named by the constant it is called on (`update`), or an instance's (`handlers.rs`); the limits' as a condition (`held`)",
-    ),
-    (
-        "crates/apiserver/src/handlers.rs",
-        "page_after",
-        "the prefix of its caller, `list`'s too: a `Kind`'s, the instances', the nodes', a project's operations",
     ),
     (
         "crates/apiserver/src/platform/nodes.rs",
@@ -1885,6 +1912,17 @@ fn unbuilt_in(t: &[Tok]) -> BTreeSet<String> {
         .collect()
 }
 
+/// The functions that read a page of the prefix they are given ((file, function)), and the associated
+/// one that does: a call of one touches keys as a store call does, so its caller names them or is in
+/// [`KEYLESS`].
+const PAGE_READS: &[(&str, &str)] = &[
+    ("crates/apiserver/src/pages.rs", "rows"),
+    ("crates/apiserver/src/handlers.rs", "page"),
+    ("crates/apiserver/src/handlers.rs", "list"),
+    ("crates/apiserver/src/freezes.rs", "page"),
+];
+const FOUND_READ: [&str; 2] = ["Found", "read"];
+
 /// The sites of `files`, the store having `methods` and the serving program's handle `seam`.
 fn analyze(
     files: &[File],
@@ -1959,8 +1997,23 @@ fn analyze(
                             .filter(|&&(gi, k)| on_const || files[gi].funcs[k].maker),
                     );
                 }
+                // The reads of a page for a caller that gives the prefix: calls that touch keys.
+                let mut pages: BTreeSet<String> = callees
+                    .iter()
+                    .map(|&(gi, k)| (files[gi].path.as_str(), files[gi].funcs[k].name.as_str()))
+                    .filter(|at| PAGE_READS.contains(at))
+                    .map(|(_, name)| name.to_owned())
+                    .collect();
+                if calls(body)
+                    .iter()
+                    .any(|p| p.ends_with(&FOUND_READ.map(str::to_owned)))
+                {
+                    pages.insert(FOUND_READ.join("::"));
+                }
                 Seen {
                     families,
+                    keyed: !pages.is_empty(),
+                    methods: pages,
                     maker: g.maker,
                     callees,
                     names_store: names_store(&f.toks[g.sig..g.body.1], &names),
@@ -3954,6 +4007,55 @@ fn the_scan_follows_calls() {
     );
     assert_eq!(at(a, "no_key"), (String::new(), false, false));
     assert!(!sites.contains_key(&(a.to_string(), "maker_only".to_string())));
+}
+
+/// A call of a function that reads a page of the prefix it is given touches keys, however it is
+/// named: a list that hands it a prefix the scan cannot read is a keyless call of its own.
+#[test]
+fn a_read_of_a_page_is_a_call_that_touches_keys() {
+    let (krate, a) = ("torngat_apiserver", "crates/apiserver/src/a.rs");
+    let files = [
+        file(
+            a,
+            krate,
+            "a",
+            r#"
+            use crate::handlers::page;
+            use crate::pages::{self, Found, rows as read_rows};
+            fn by_path(st: &S, p: &Prefix) { pages::rows(st, p, None, 1); }
+            fn by_alias(st: &S, p: &Prefix) { read_rows(st, p, None, 1); }
+            fn by_type(st: &S, p: &Prefix) { Found::read(st, p, None, None, f); }
+            fn by_whole_path(st: &S, p: &Prefix) { crate::pages::Found::read(st, p, None, None, f); }
+            fn by_page(st: &S, p: &Prefix) { page(st, q, p, key); }
+            fn named(st: &S) { pages::rows(st, &Prefix::new("iam", ["x"]), None, 1); }
+            fn another(found: Found<T>) { found.page(); }
+            "#,
+        ),
+        file(
+            "crates/apiserver/src/pages.rs",
+            krate,
+            "pages",
+            "pub fn rows(st: &S, prefix: &Prefix) {}",
+        ),
+        file(
+            "crates/apiserver/src/handlers.rs",
+            krate,
+            "handlers",
+            "pub fn page(st: &S, q: Q, prefix: &Prefix) { Found::read(st, prefix); }",
+        ),
+    ];
+    let sites = analyze(&files, &BTreeMap::new(), &BTreeMap::new());
+    let at = |f: &str, g: &str| {
+        let s = sites.get(&(f.to_string(), g.to_string()));
+        s.map(|s| (s.keyed, s.families.len()))
+    };
+    for keyless in ["by_path", "by_alias", "by_type", "by_whole_path", "by_page"] {
+        assert_eq!(at(a, keyless), Some((true, 0)), "{keyless}");
+    }
+    let page = at("crates/apiserver/src/handlers.rs", "page");
+    assert_eq!(page, Some((true, 0)));
+    assert_eq!(at(a, "named"), Some((true, 1)));
+    assert_eq!(at(a, "another"), None);
 }
 
 /// `iam` is told apart by whose key it is, and one that cannot be read is all of it: a serving

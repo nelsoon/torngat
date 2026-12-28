@@ -218,6 +218,28 @@ impl StateMachine {
         self.list_in(&self.files.db.snapshot(), prefix, start_after, limit)
     }
 
+    /// [`Self::list`] within `limit` rows and `max_bytes` of keys and values
+    /// ([`crate::Store::list_within`]).
+    pub(crate) fn list_within(
+        &self,
+        prefix: &Prefix,
+        start_after: Option<&Key>,
+        (limit, max_bytes): (usize, usize),
+    ) -> io::Result<crate::Listed> {
+        let view = self.files.db.snapshot();
+        let mut rows = crate::Rows::new();
+        let mut bytes = 0;
+        for item in self.under(&view, prefix, start_after) {
+            let (key, v) = item.and_then(|(k, v)| decode_entry(&k, &v))?;
+            bytes += key.as_str().len() + v.value.len();
+            if rows.len() == limit || (bytes > max_bytes && !rows.is_empty()) {
+                return Ok(crate::Listed { rows, more: true });
+            }
+            rows.push((key, v));
+        }
+        Ok(crate::Listed { rows, more: false })
+    }
+
     /// Every key under each of `prefixes` (in the order given, each in key order) and the index
     /// of the last entry applied, all from one view of the local state: the view reflects every
     /// entry up to that index and none after it.
@@ -1306,6 +1328,48 @@ mod tests {
                 let prefix = Prefix::from(&at_path(p));
                 let listed = sm.list(&prefix, after.as_ref(), usize::MAX).unwrap();
                 assert!(listed == rest, "{p} after {after:?}: {listed:?}");
+            }
+        }
+    }
+
+    /// Within every bound of rows and of bytes there is: the rows that are within both, the first
+    /// whatever its bytes, and whether one follows. It loads one row more than it gives at most.
+    #[tokio::test]
+    async fn a_listing_within_bounds_ends_at_the_first_and_says_what_follows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sm = StateMachine::open(dir.path()).unwrap();
+        // With their keys of five bytes: 9, 6, 13, 5 and 7.
+        let lens = [
+            ("s/p/1", 4),
+            ("s/p/2", 1),
+            ("s/p/3", 8),
+            ("s/p/4", 0),
+            ("s/p/5", 2),
+        ];
+        let mut all: Vec<_> = lens.map(|(p, len)| put_at(p, vec![7; len])).into();
+        all.push(put_at("s/q", b"no".to_vec()));
+        apply_at(&mut sm, 1, all).await.unwrap();
+        let prefix = Prefix::from(&at_path("s/p"));
+        let whole = sm.list(&prefix, None, 100).unwrap();
+        for from in 0..=whole.len() {
+            let after = from.checked_sub(1).map(|i| &whole[i].0);
+            let rest = &whole[from..];
+            for limit in 0..=6 {
+                for bytes in 0..=42 {
+                    let fit = |n: &usize| {
+                        let sizes = rest[..*n].iter().map(|(_, v)| 5 + v.value.len());
+                        *n <= limit && (*n <= 1 || sizes.sum::<usize>() <= bytes)
+                    };
+                    let given = (0..=rest.len()).rev().find(fit).unwrap();
+                    let list = || sm.list_within(&prefix, after, (limit, bytes)).unwrap();
+                    let (listed, loaded) = loading(list);
+                    let want = crate::Listed {
+                        rows: rest[..given].to_vec(),
+                        more: given < rest.len(),
+                    };
+                    assert_eq!(listed, want, "from {from}: {limit} rows, {bytes} bytes");
+                    assert!(loaded <= given + 1, "{loaded} loaded for {given}");
+                }
             }
         }
     }

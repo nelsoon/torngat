@@ -511,6 +511,34 @@ async fn cli_against_the_api() {
     }
 }
 
+/// A page that ends at its bytes has fewer objects than the CLI asks for, and is not the last: the
+/// list goes on by its token, and shows every object once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_list_goes_on_after_a_page_that_is_short() {
+    let e = Env::new().await;
+    let mut want = vec!["n1".to_owned()];
+    for i in 0..12 {
+        let name = format!("o{i:02}");
+        let node = json!({"metadata": {"name": name, "scope": {"kind": "platform"},
+                "uid": N1_UID, "labels": {"large": "x".repeat(900 << 10)}},
+            "spec": {"roles": ["compute"]}, "status": {}});
+        let key = Key::new("platform", ["nodes", &name]).unwrap();
+        let value = serde_json::to_vec(&node).unwrap();
+        let put = e.store.put(key, value, Precondition::Absent);
+        put.await.unwrap();
+        want.push(name);
+    }
+    let first = e.ok(&["api", "GET", "/v1/platform/nodes"]).await.json();
+    assert!(first["items"].as_array().unwrap().len() < want.len());
+    let listed = e.ok(&["node", "list", "-o", "json"]).await.json();
+    let listed = listed.as_array().or(listed["items"].as_array()).unwrap();
+    let names = listed
+        .iter()
+        .map(|n| n["metadata"]["name"].as_str().unwrap());
+    assert_eq!(names.collect::<Vec<_>>(), want);
+    e.store.shutdown().await.unwrap();
+}
+
 /// The limits of an organization are shown and changed: those not given are kept, or taken away with
 /// `--replace`, which also sets them again when what is stored cannot be read.
 #[tokio::test(flavor = "multi_thread")]

@@ -89,7 +89,7 @@ use torngat_members::leader::{Read, ReadIndexError, ReadIndexed};
 use torngat_members::level::Stored as LevelStored;
 use torngat_pki::ServerRole;
 use torngat_store::{
-    Condition, GroupView, Key, KeyError, Kv, LeadToken, Leadership, NodeId, Operation,
+    Condition, GroupView, Key, KeyError, Kv, LeadToken, Leadership, Listed, NodeId, Operation,
     Precondition, Prefix, ReadSet, Rows, SetRead, Store, StoreError, Transaction, TypeConfig,
     Unconfirmed, Versioned,
 };
@@ -1141,16 +1141,36 @@ impl Seam {
             Form::Here(h) => {
                 if platform_images::cut(self.caller, prefix.as_str()) {
                     let rows = h.store.list(prefix, start_after, limit).await?;
-                    let cut = rows.into_iter().map(|(k, v)| {
-                        let shown = platform_images::shown(&k, v);
-                        (k, shown)
-                    });
-                    return Ok(cut.collect());
+                    return Ok(platform_images::all_shown(rows));
                 }
                 self.may_read_prefix(prefix)?;
                 h.store.list(prefix, start_after, limit).await
             }
             Form::There(c) => c.list(prefix, start_after, limit).await,
+        }
+    }
+
+    /// `List` with `max_bytes`: as [`Store::list_within`].
+    pub async fn list_within(
+        &self,
+        prefix: &Prefix,
+        start_after: Option<&Key>,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<Listed, StoreError> {
+        match &self.form {
+            Form::Here(h) => {
+                if platform_images::cut(self.caller, prefix.as_str()) {
+                    let (store, after) = (&h.store, start_after);
+                    return platform_images::list_within(store, prefix, after, limit, max_bytes)
+                        .await;
+                }
+                self.may_read_prefix(prefix)?;
+                h.store
+                    .list_within(prefix, start_after, limit, max_bytes)
+                    .await
+            }
+            Form::There(c) => c.list_within(prefix, start_after, limit, max_bytes).await,
         }
     }
 

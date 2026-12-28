@@ -10,7 +10,9 @@
 
 use torngat_api::ObjectMeta;
 use torngat_api::image::{Image, ImageSource, ImageSpec, ImageStatus};
-use torngat_store::{Key, Versioned};
+use torngat_store::{
+    Key, Listed, MAX_LIST, MAX_LIST_BYTES, Prefix, Rows, Store, StoreError, Versioned,
+};
 
 use crate::record::Record;
 use crate::{Caller, List};
@@ -24,6 +26,45 @@ const IMAGES: List = List {
 /// Whether `caller` reads the key or the prefix `path` cut only ([`shown`]).
 pub(crate) fn cut(caller: Caller, path: &str) -> bool {
     caller == Caller::Tenant && IMAGES.holds_prefix(path)
+}
+
+/// Each row as [`shown`].
+pub(crate) fn all_shown(rows: Rows) -> Rows {
+    let shown = rows.into_iter().map(|(k, v)| {
+        let v = shown(&k, v);
+        (k, v)
+    });
+    shown.collect()
+}
+
+/// [`Store::list_within`] with each row as [`shown`], and counted so: where it ends tells nothing of
+/// the size of what is left out, such as a source URL.
+pub(crate) async fn list_within(
+    store: &Store,
+    prefix: &Prefix,
+    start_after: Option<&Key>,
+    limit: usize,
+    max_bytes: usize,
+) -> Result<Listed, StoreError> {
+    let (limit, max_bytes) = (limit.min(MAX_LIST), max_bytes.min(MAX_LIST_BYTES));
+    let (mut rows, mut bytes) = (Rows::new(), 0);
+    loop {
+        let after = rows.last().map(|(k, _)| k).or(start_after);
+        // With the row past the last one, which says whether more follow.
+        let left = limit + 1 - rows.len();
+        let read = store.list_within(prefix, after, left, MAX_LIST_BYTES);
+        let read = read.await?;
+        for (key, v) in all_shown(read.rows) {
+            bytes += key.as_str().len() + v.value.len();
+            if rows.len() == limit || (bytes > max_bytes && !rows.is_empty()) {
+                return Ok(Listed { rows, more: true });
+            }
+            rows.push((key, v));
+        }
+        if !read.more {
+            return Ok(Listed { rows, more: false });
+        }
+    }
 }
 
 /// `v`, stored at `key`, with what the catalog shows of it, and the checksum and the volume type,

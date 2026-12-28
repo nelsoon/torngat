@@ -7,13 +7,16 @@ use torngat_api::Name;
 use torngat_api::join::{CreateJoinTokenRequest, JoinTokenInfo};
 use torngat_api::view::Empty;
 use torngat_pki::{JoinToken, JoinTokenRecord};
-use torngat_store::{Condition, Key, Operation, Precondition, Prefix, StoreError, Transaction};
+use torngat_store::{
+    Condition, Key, Operation, Precondition, Prefix, StoreError, Transaction, Versioned,
+};
 
 use super::nodes::identity_key;
 use crate::answer::Once;
 use crate::auth::Authorized;
-use crate::handlers::{ListQuery, ListResponse, body, node_key, query};
+use crate::handlers::{ListQuery, ListResponse, body, name_of, node_key, query};
 use crate::merge::Only;
+use crate::pages::Found;
 use crate::{ApiError, AppState};
 
 fn key(id: &str) -> Result<Key, ApiError> {
@@ -174,37 +177,23 @@ pub async fn list_join_tokens(
     q: Result<Query<ListQuery>, QueryRejection>,
 ) -> Result<Json<ListResponse<JoinTokenInfo>>, ApiError> {
     let q = query(q)?;
-    let size = q.page_size.unwrap_or(100).clamp(1, 1000);
     let after = match q.page_token.as_deref() {
         Some(t) if torngat_pki::token::valid_id(t) => Some(key(t)?),
         Some(_) => return Err(ApiError::InvalidArgument("invalid page_token".into())),
         None => None,
     };
-    let rows = st.seam.list(&prefix()?, after.as_ref(), size).await?;
-    let full = rows.len() == size;
-    let next_page_token = full
-        .then(|| {
-            rows.last()
-                .map(|(k, _)| k.as_str().rsplit('/').next().unwrap_or_default().to_owned())
-        })
-        .flatten();
-    let items = rows
-        .into_iter()
-        .filter_map(
-            |(k, v)| match serde_json::from_slice::<JoinTokenRecord>(&v.value) {
-                Ok(r) => Some(info(r, None)),
-                // Possibly written by a newer version: skip it rather than fail the whole list.
-                Err(e) => {
-                    tracing::warn!(key = %k, error = %e, "skipping undecodable join token record");
-                    None
-                }
-            },
-        )
-        .collect();
-    Ok(Json(ListResponse {
-        items,
-        next_page_token,
-    }))
+    let found = Found::read(&st, &prefix()?, after.as_ref(), q.page_size, name_of).await?;
+    let read = |(k, v): (Key, Versioned)| {
+        match serde_json::from_slice::<JoinTokenRecord>(&v.value) {
+            Ok(r) => Some(info(r, None)),
+            // Possibly written by a newer version: skip it rather than fail the whole list.
+            Err(e) => {
+                tracing::warn!(key = %k, error = %e, "skipping undecodable join token record");
+                None
+            }
+        }
+    };
+    Ok(Json(found.filter_map(|row| Ok(read(row)))?.page()))
 }
 
 pub async fn get_join_token(

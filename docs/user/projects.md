@@ -53,7 +53,7 @@ torngat project delete acme/web
 - `status.phase` is `active`, or `deleting` while the project is being deleted. `status.ancestors`, in the answer when you read one project, lists the folders above it: always
   empty for now.
 - A list has 100 projects a page, or `page_size` (at most 1000). While the answer has a `next_page_token`, ask again with
-  `page_token` set to it.
+  `page_token` set to it. A page can have fewer than you asked for and not be the last.
 
 ## Limits of the organization
 

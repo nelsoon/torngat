@@ -512,7 +512,7 @@ For the create:
 - Store the organization's **name and `uid`** (`metadata.uid`). To check later that it is still the same organization, read
   `GET /v1/platform/organizations/acme` and compare the `uid`.
 - To compare all of them, read `GET /v1/platform/organizations`. A page has 100 organizations, or `page_size` (at most
-  1000); while the answer has a `next_page_token`, ask again with `page_token` set to it.
+  1000), or fewer when they come to 4 MiB; while the answer has a `next_page_token`, ask again with `page_token` set to it.
 - A project's create takes no request id. Sent again after it was made, it answers `409 ALREADY_EXISTS`: read the project.
   `503` with a `Retry-After` header can mean that a deleted project of that name is still being cleaned up: send it again.
 - To delete a project, send its `uid`; without it the answer is `400`. An organization's `uid` can be left out, but send it

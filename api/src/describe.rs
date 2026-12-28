@@ -124,7 +124,8 @@ pub const PARAMETERS: &[(&str, &str)] = &[
     ("other", "The other organization's name."),
     (
         "page_size",
-        "Most objects in a page: 100 if absent, never more than 1000.",
+        "Most objects in a page: 100 if absent, never more than 1000. A page has fewer when more \
+         would be over 4 MiB: only a page without `next_page_token` is the last.",
     ),
     (
         "page_token",

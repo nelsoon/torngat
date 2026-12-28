@@ -25,6 +25,7 @@ use crate::handlers::{
 };
 pub(crate) use crate::merge::Input;
 use crate::merge::Update;
+use crate::pages::Found;
 use crate::revision::{check_etag, etag};
 use crate::tenancy::Resolved;
 use crate::{ApiError, AppState};
@@ -234,6 +235,20 @@ impl Kind {
         scope: &Scope,
         q: Params<ListQuery>,
     ) -> Result<Json<ListResponse<Object<S, So>>>, ApiError>
+    where
+        S: DeserializeOwned + Serialize,
+        So: DeserializeOwned + Default + Serialize,
+    {
+        Ok(Json(self.found(st, scope, q).await?.page()))
+    }
+
+    /// The objects of one page of them, for a list that says more, or less, of each.
+    pub(crate) async fn found<S, So>(
+        &self,
+        st: &AppState,
+        scope: &Scope,
+        q: Params<ListQuery>,
+    ) -> Result<Found<Object<S, So>>, ApiError>
     where
         S: DeserializeOwned,
         So: DeserializeOwned + Default,

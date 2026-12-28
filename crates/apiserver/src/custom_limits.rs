@@ -35,10 +35,10 @@ use crate::auth::Authorized;
 use crate::crud::{CAS_RETRIES, Params, invalid, retry_wait};
 use crate::formulas::{Turn, unanswered};
 use crate::handlers::{
-    DEFAULT_PAGE, DeleteQuery, ListQuery, ListResponse, MAX_PAGE, body, in_own_task, name, now,
-    query, store_key,
+    DeleteQuery, ListQuery, ListResponse, body, in_own_task, name, now, query, store_key,
 };
 use crate::merge::{Flat, Only};
+use crate::pages;
 use crate::revision::{check_etag, etag};
 use crate::tag_bindings::as_read;
 use crate::tenancy::{Body, Resolved, log_change, transact_within};
@@ -212,18 +212,11 @@ pub async fn list_custom_limits(
     let org = name("organization", &org)?;
     authorized.there()?;
     let after = q.page_token.map(|t| name("page_token", &t)).transpose()?;
-    let size = q.page_size.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
     let (record, read) = stored(&st, &org).await?;
     let limits = record.limits().iter();
-    let mut left = limits.skip_while(|l| after.as_ref().is_some_and(|a| l.limit.name <= *a));
-    let page = left.by_ref().take(size);
-    let items: Vec<_> = page.map(|l| shown(&st, l, read.revision)).collect();
-    let last = items.last().filter(|_| left.next().is_some());
-    let next_page_token = last.map(|l| l.name.to_string());
-    Ok(Show(ListResponse {
-        items,
-        next_page_token,
-    }))
+    let left = limits.skip_while(|l| after.as_ref().is_some_and(|a| l.limit.name <= *a));
+    let items = left.map(|l| (l.limit.name.to_string(), shown(&st, l, read.revision)));
+    Ok(Show(pages::of(q.page_size, items, None)))
 }
 
 pub async fn get_custom_limit(

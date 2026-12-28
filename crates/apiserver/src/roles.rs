@@ -9,7 +9,8 @@ use torngat_iam::Catalogue;
 use crate::ApiError;
 use crate::answer::Show;
 use crate::crud::{Params, invalid};
-use crate::handlers::{DEFAULT_PAGE, ListQuery, ListResponse, MAX_PAGE, query};
+use crate::handlers::{ListQuery, ListResponse, query};
+use crate::pages;
 
 /// Whichever it is. When a custom one was made and what it is now the caller adds, from its record.
 pub(crate) fn shown(role: &torngat_iam::Role) -> Role {
@@ -51,14 +52,8 @@ pub async fn list_roles(q: Params<ListQuery>) -> Result<Show<ListResponse<Role>>
         let at = at.ok_or_else(|| invalid("page_token is no role"))?;
         left = &left[at + 1..];
     }
-    let size = q.page_size.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
-    let items: Vec<_> = left.iter().take(size).map(shown).collect();
-    let last = items.last().filter(|_| left.len() > size);
-    let next_page_token = last.map(|r| r.name.to_string());
-    Ok(Show(ListResponse {
-        items,
-        next_page_token,
-    }))
+    let items = left.iter().map(|r| (r.name.to_string(), shown(r)));
+    Ok(Show(pages::of(q.page_size, items, None)))
 }
 
 pub async fn get_role(Path(role): Path<String>) -> Result<Show<Role>, ApiError> {

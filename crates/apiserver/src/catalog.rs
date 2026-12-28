@@ -15,11 +15,10 @@ use torngat_api::{Object, Scope};
 use crate::answer::Show;
 use crate::auth::Authorized;
 use crate::crud::{Kind, Params};
-use crate::handlers::{
-    DEFAULT_PAGE, ListQuery, ListResponse, MAX_PAGE, decode, last_segment, name, query,
-};
+use crate::handlers::{ListQuery, ListResponse, decode, last_segment, name, query};
 use crate::images::IMAGES;
 use crate::networks::PROVIDER_NETWORKS;
+use crate::pages::{Page, rows};
 use crate::storage::TYPES;
 use crate::{ApiError, AppState};
 
@@ -48,9 +47,9 @@ where
 }
 
 /// One page of the platform's `kind`, each as [`get`] answers it. It reads on over what is no item,
-/// so a page is full unless it is the last, and its token, the name of its last item, is there only
-/// when another item follows. How much it reads is so bounded only by how many of the kind the
-/// operator made; it holds one chunk of them at a time.
+/// so a page has all that was asked for unless it is the last or full ([`crate::pages`]), and its
+/// token, the name of its last item, is there only when another item follows. How much it reads
+/// is so bounded only by how many of the kind the operator made; it holds one chunk of them at a time.
 async fn list<S, So, V>(
     st: &AppState,
     authorized: &Authorized,
@@ -65,34 +64,24 @@ where
 {
     let q = query(q)?;
     authorized.there()?;
-    let size = q.page_size.unwrap_or(DEFAULT_PAGE).clamp(1, MAX_PAGE);
     let prefix = kind.prefix(&Scope::Platform)?;
     let key_of = |token: &str| kind.key(&Scope::Platform, &name("page_token", token)?);
     let mut after = q.page_token.as_deref().map(key_of).transpose()?;
-    let mut items = Vec::new();
-    let mut last = None;
+    let mut page = Page::new(q.page_size);
     let mut more = true;
-    while more {
-        let rows = st.seam.list(&prefix, after.as_ref(), CHUNK).await?;
-        more = rows.len() == CHUNK;
-        for (key, v) in rows {
-            if let Some(item) = of(decode(st, v)?) {
-                if items.len() == size {
-                    return Ok(Show(ListResponse {
-                        items,
-                        next_page_token: last,
-                    }));
-                }
-                items.push(item);
-                last = Some(last_segment(&key).to_owned());
+    'full: while more {
+        let read = rows(st, &prefix, after.as_ref(), CHUNK).await?;
+        more = read.more;
+        for (key, v) in read.rows {
+            if let Some(item) = of(decode(st, v)?)
+                && !page.push(last_segment(&key), item)
+            {
+                break 'full;
             }
             after = Some(key);
         }
     }
-    Ok(Show(ListResponse {
-        items,
-        next_page_token: None,
-    }))
+    Ok(Show(page.end(None)))
 }
 
 pub async fn list_images(

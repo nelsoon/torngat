@@ -378,6 +378,10 @@ async fn a_read_of_a_key_record_is_refused() {
             "list {path}"
         );
         assert!(
+            refused(seam.list_within(&prefix(path), None, 10, 10).await),
+            "list within {path}"
+        );
+        assert!(
             refused(seam.read_prefixes(&[prefix(path)]).await),
             "read_prefixes {path}"
         );
@@ -390,6 +394,7 @@ async fn a_read_of_a_key_record_is_refused() {
     for path in WIDER {
         let p = prefix(path);
         assert!(refused(seam.list(&p, None, 10).await), "list {path}");
+        assert!(refused(seam.list_within(&p, None, 10, 10).await), "{path}");
         assert!(
             refused(seam.read_prefixes(std::slice::from_ref(&p)).await),
             "{path}"
